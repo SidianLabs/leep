@@ -1386,9 +1386,11 @@ whole frame the walk's base (`write_order_redelta`) and copying every
 delta frame; the chain cap holds where chains join. Where the walk would
 stop at a root tree that is in no store (a lazy create's: a fast-forwarded
 stack's members, a head moved by a plain ref update), it goes through
-that changeset's derived nodes, kept by the walk (capped at 256 MiB) and
-never listed; a node based on one takes its base, and a tree that does
-not derive ends the walk there with a warning. The largest pack's own
+that changeset's derived nodes, kept by the walk (a hard cap of 256 MiB)
+and listed only if stored since; a node based on an unstored one takes
+its base, and a tree that does not derive ends the walk there with a
+warning. A walk cut short is flagged (`PackOrder::truncated`) and its
+figures are not remembered. The largest pack's own
 history is walked once per pack and process, which finds frames older
 merges left whole next to their bases, so upgraded stores need no manual
 `repack --full`. A delta run also compresses again the whole frames of the

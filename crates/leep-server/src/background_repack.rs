@@ -1435,21 +1435,30 @@ impl BackgroundRepack {
                     &whole_packs,
                 )
                 .await?;
-                if deep {
-                    self.auto.inside.insert(largest_id.clone(), w.inside);
+                // A walk that stopped early under-counts: judged again at
+                // the next check rather than remembered.
+                if w.order.truncated {
+                    self.auto.judged = None;
+                } else {
+                    if deep {
+                        self.auto.inside.insert(largest_id.clone(), w.inside);
+                    }
+                    self.auto.judged = Some(Judged {
+                        largest: largest_id.clone(),
+                        whole_outside: w_rest,
+                        outside: w.outside,
+                    });
                 }
-                self.auto.judged = Some(Judged {
-                    largest: largest_id.clone(),
-                    whole_outside: w_rest,
-                    outside: w.outside,
-                });
                 walked_cs += w.order.changesets;
                 let g = w.outside;
                 walked = Some((w, deep));
                 g
             }
         };
-        let inside = self.auto.inside.get(&largest_id).copied().unwrap_or(0);
+        let inside = match &walked {
+            Some((w, true)) => w.inside,
+            _ => self.auto.inside.get(&largest_id).copied().unwrap_or(0),
+        };
         let gain = dead + inside + outside;
         let now = Instant::now();
         if gain >= age_floor {
