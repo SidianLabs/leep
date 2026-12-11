@@ -2541,15 +2541,19 @@ async fn run() -> anyhow::Result<()> {
         std::time::Duration::from_secs(60),
     );
     let index_leases = index_policy(&args, &mut repo)?;
+    // The same gates as the lease candidates and the search retention's
+    // filter backfill (`warms_indexes`, `warms_search`).
     let warm = match (args.indexing, &index_leases) {
-        (Indexing::Off, _) => {
-            tracing::info!(
-                "index warming off (--indexing off): the index lease holders build the indexes"
-            );
-            None
-        }
-        _ if args.warm_interval.is_zero() => {
-            tracing::info!("index warming off: the first query on new history derives its indexes");
+        _ if !warms_indexes(&args) => {
+            if args.indexing == Indexing::Off {
+                tracing::info!(
+                    "index warming off (--indexing off): the index lease holders build the indexes"
+                );
+            } else {
+                tracing::info!(
+                    "index warming off: the first query on new history derives its indexes"
+                );
+            }
             None
         }
         (Indexing::Lease, Some(leases)) => {
@@ -2559,19 +2563,19 @@ async fn run() -> anyhow::Result<()> {
                 "warming the indexes whose lease this server holds"
             );
             Some(
-                leep_derive::warm::Warmer::new(repo.clone(), args.warm_search)
+                leep_derive::warm::Warmer::new(repo.clone(), warms_search(&args))
                     .with_leases(leases.clone()),
             )
         }
         _ => {
             tracing::info!(
                 interval_s = args.warm_interval.as_secs_f64(),
-                search = args.warm_search,
+                search = warms_search(&args),
                 "warming indexes of moved refs in the background"
             );
             Some(leep_derive::warm::Warmer::new(
                 repo.clone(),
-                args.warm_search,
+                warms_search(&args),
             ))
         }
     };
@@ -2706,6 +2710,7 @@ async fn run() -> anyhow::Result<()> {
                 interval: args.search_retention_interval,
                 pass: leep_derive::search::retention::RetentionOptions {
                     keep,
+                    filters: warms_search(&args),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -2848,6 +2853,63 @@ async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether this server warms indexes in the background: `--indexing local`
+/// or `lease` (as a candidate for each group's lease) with warming on. The
+/// search group is among them when `--warm-search` is set too. Shared by
+/// the warmer, the lease candidates and the search retention's filter
+/// backfill, so they cannot disagree on where filters are built.
+fn warms_indexes(args: &Args) -> bool {
+    args.indexing != Indexing::Off && !args.warm_interval.is_zero()
+}
+
+/// Whether this server warms the code-search index, so the search row
+/// retention's backfill checks the current heads' directory filters and
+/// derives the missing ones: elsewhere a head is expected to lack them. In
+/// `lease` mode only when the search group is among the groups it competes
+/// for ([`index_groups`], what [`index_policy`] uses), so `--index-kinds
+/// history` never derives search rows; `local` mode ignores the flag.
+fn warms_search(args: &Args) -> bool {
+    if !warms_indexes(args) {
+        return false;
+    }
+    match args.indexing {
+        Indexing::Lease => {
+            index_groups(args).is_ok_and(|g| g.contains(&leep_derive::indexing::IndexGroup::Search))
+        }
+        _ => args.warm_search,
+    }
+}
+
+/// The index groups `--index-kinds` names (every group when empty), less
+/// the search group without `--warm-search`: those a `lease` server
+/// competes for. The search group's lease name before ADR 0094 counts as
+/// `search`.
+fn index_groups(args: &Args) -> anyhow::Result<Vec<leep_derive::indexing::IndexGroup>> {
+    use leep_derive::indexing::IndexGroup;
+    let mut groups = Vec::new();
+    for k in &args.index_kinds {
+        let k = k.trim();
+        let k = if k == leep_derive::search::RETIRED_TREE_KIND {
+            "search"
+        } else {
+            k
+        };
+        let g = IndexGroup::parse(k).ok_or_else(|| {
+            anyhow::anyhow!("--index-kinds: unknown index {k:?}; use history, log-filter or search")
+        })?;
+        if !groups.contains(&g) {
+            groups.push(g);
+        }
+    }
+    if groups.is_empty() {
+        groups = IndexGroup::ALL.to_vec();
+    }
+    if !args.warm_search {
+        groups.retain(|g| *g != IndexGroup::Search);
+    }
+    Ok(groups)
+}
+
 /// The index leases and query policy of `--indexing lease|off` (ADR 0058),
 /// set on `repo`; `None` in `local` mode.
 fn index_policy(
@@ -2872,33 +2934,18 @@ fn index_policy(
             "--indexing lease and off need a metadata store with leases (Postgres, SQLite)"
         );
     }
-    let mut groups = Vec::new();
+    // The search group's lease name before ADR 0094, still accepted so a
+    // configuration written for it keeps its meaning.
     for k in &args.index_kinds {
         let k = k.trim();
-        // The search group's lease name before ADR 0094, still accepted
-        // so a configuration written for it keeps its meaning.
-        let k = if k == leep_derive::search::RETIRED_TREE_KIND {
+        if k == leep_derive::search::RETIRED_TREE_KIND {
             tracing::warn!(
                 "--index-kinds {k} is deprecated: the search group is now {}; use `search`",
                 IndexGroup::Search.lease_name()
             );
-            "search"
-        } else {
-            k
-        };
-        let g = IndexGroup::parse(k).ok_or_else(|| {
-            anyhow::anyhow!("--index-kinds: unknown index {k:?}; use history, log-filter or search")
-        })?;
-        if !groups.contains(&g) {
-            groups.push(g);
         }
     }
-    if groups.is_empty() {
-        groups = IndexGroup::ALL.to_vec();
-    }
-    if !args.warm_search {
-        groups.retain(|g| *g != IndexGroup::Search);
-    }
+    let groups = index_groups(args)?;
     let mut id = [0u8; 16];
     getrandom::fill(&mut id).map_err(|e| anyhow::anyhow!("random holder id: {e}"))?;
     let cfg = IndexLeaseConfig::new(
@@ -2906,7 +2953,8 @@ fn index_policy(
         args.advertise_url.clone().unwrap_or_default(),
     )
     .with_candidates(
-        if mode == IndexMode::Lease && !args.warm_interval.is_zero() {
+        // `mode` is `Lease` exactly when `--indexing` is not `off` here.
+        if warms_indexes(args) {
             groups
         } else {
             Vec::new()
@@ -3308,6 +3356,50 @@ mod tests {
         assert_eq!(a.search_retention_skew, Duration::from_secs(1));
         let a = parse_args(["leep-server", "--debug-search-retention-skew", "0s"]).unwrap();
         assert_eq!(a.search_retention_skew, Duration::ZERO);
+    }
+
+    /// The search retention derives directory filters only where this
+    /// server warms the search index: never with `--indexing off`, warming
+    /// off or `--warm-search false`.
+    #[test]
+    fn retention_derives_filters_only_where_search_is_warmed() {
+        let warms = |flags: &[&str]| {
+            let mut argv = vec!["leep-server"];
+            argv.extend_from_slice(flags);
+            warms_search(&parse_args(argv).unwrap())
+        };
+        assert!(warms(&[]));
+        assert!(warms(&["--indexing", "local"]));
+        assert!(warms(&["--indexing", "lease"]));
+        assert!(!warms(&["--indexing", "off"]));
+        assert!(!warms(&["--warm-interval", "0s"]));
+        assert!(!warms(&["--indexing", "lease", "--warm-interval", "0s"]));
+        assert!(!warms(&["--warm-search", "false"]));
+        // In `lease` mode only where the search group is a candidate.
+        assert!(!warms(&["--indexing", "lease", "--index-kinds", "history"]));
+        assert!(!warms(&[
+            "--indexing",
+            "lease",
+            "--index-kinds",
+            "history,log-filter"
+        ]));
+        assert!(warms(&["--indexing", "lease", "--index-kinds", "search"]));
+        assert!(warms(&[
+            "--indexing",
+            "lease",
+            "--index-kinds",
+            leep_derive::search::RETIRED_TREE_KIND
+        ]));
+        assert!(!warms(&[
+            "--indexing",
+            "lease",
+            "--index-kinds",
+            "search",
+            "--warm-search",
+            "false"
+        ]));
+        // `local` mode ignores `--index-kinds`.
+        assert!(warms(&["--indexing", "local", "--index-kinds", "history"]));
     }
 
     /// A server keeps a warm floor of 4 by default; 0 turns it off. Only

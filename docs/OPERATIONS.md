@@ -164,7 +164,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_changeset_compact_rows_total` / `leep_changeset_compact_saved_bytes_total` | counter | none | Changeset rows it rewrote, and the bytes that saved. |
 | `leep_changeset_compact_seconds` | histogram | none | Time of each step that passed over the rows. |
 | `leep_search_retention_passes_total` | counter | `outcome` = `ok`, `busy`, `skipped`, `error` | Passes of the search row retention (ADR 0102). `busy`: another server held its lease. `skipped`: nothing moved since a pass that deleted nothing. An error is logged and retried at the next interval; nothing is deleted after an error in the walk, and a failed restore is retried first. |
-| `leep_search_retention_rows_total` | counter | `kind` = `blob-trigrams-v2`, `blob-trigrams-v1`; `outcome` = `deleted`, `restored`, `backfilled` | Blob rows it deleted; deleted rows it derived again because a ref moved to a head holding the blob during the pass (a revert to old content); and missing rows of current heads' blobs its backfill derived. |
+| `leep_search_retention_rows_total` | counter | `kind` = `blob-trigrams-v2`, `blob-trigrams-v1`, `tree-trigrams-v2`; `outcome` = `deleted`, `restored`, `backfilled`, `failed` | Blob rows it deleted; deleted rows it derived again because a ref moved to a head holding the blob during the pass (a revert to old content); missing rows of current heads' blobs, and (`tree-trigrams-v2`) missing directory filters, its backfill derived; and those its backfill could not derive (a blob that cannot be read), tried again by the next pass. Alert on `failed` rising pass after pass. |
 | `leep_search_retention_seconds` | histogram | none | Time of each pass that ran (walk, listing, deletes and rests). |
 | `leep_search_retention_live_blobs` | gauge | none | Blob entries the last pass found below every head current now or within `--search-retention` (a blob under several trees counts once per tree). |
 | `leep_derived_segment_passes_total` | counter | `outcome` = `ok`, `busy`, `error` | Passes of the derived segment compactor (ADR 0104). `busy`: another server held its lease. An error is logged and retried at the next interval. |
@@ -2328,6 +2328,23 @@ Use index leases instead (ADR 0058):
   and a drop checks them once more right before it deletes.
   Servers in `local` mode take no leases: a drop of a current kind still
   needs them stopped, or not deriving that kind.
+- **A drop of search kinds and the search retention.** The search row
+  retention derives directory filters and blob rows under its own lease
+  (in every `--indexing` mode), so `repair drop` of a search kind also
+  takes that lease, first, and waits out what is left of `--index-fence`
+  after it if any server ever held it. A released lease keeps its row, so
+  once any retention pass has run, every drop of a search kind waits the
+  full `--index-fence` (60 s by default). It is refused, with exit code 2,
+  while a retention pass runs ("a search retention pass is running ...")
+  or another drop holds the lease ("another repair drop holds the search
+  retention lease ..."). A pass holds the lease for its whole run, rests
+  included, and a server's first pass on a large store can take a long
+  time; `--ignore-lease` does not override this (it is refused with
+  `repair drop`). Run the drop again once the pass ends; to keep passes
+  away for longer, restart the servers with `--search-retention off` (a
+  pass stopped part way leaves the lease live for up to 60 s). No pass runs while the
+  drop holds it, and the drop gives it back as soon as it ends, refused or
+  failed included.
 
 ## Bulk loads and planner statistics (Postgres)
 
@@ -3799,15 +3816,44 @@ it uses the index connections and never the land path's. It:
 Before deleting, a pass also **backfills**: it walks the current heads'
 tree nodes it has not checked yet (all of them on a server's first pass,
 then only what lands changed), asks which of their blobs lack a row (keys
-only) and derives up to 4,096 of them a pass
+only) and derives missing ones, about 4,096 rows a pass
 (`leep_search_retention_rows_total{outcome="backfilled"}`). That repairs a
 head whose directory filters are stored but whose blob rows are not: a ref
 created at a commit older than the window, a revert to old content, a
-rollback, or a restore lost with a restarted process.
+rollback, or a restore lost with a restarted process. On a server that
+warms the search index (`--indexing local`, or `lease` with `search`
+among its `--index-kinds`; a non-zero `--warm-interval`; `--warm-search
+true`) it also checks that each current
+head's root directory filter is stored and derives a missing one, with its
+subtree's missing filters and rows, as the warmer would
+(`leep_search_retention_rows_total{kind="tree-trigrams-v2",outcome="backfilled"}`).
+Every current root is asked about every pass, so filters removed since
+(by `repair drop`, or by an expiry on another server) come back even for
+a head checked before; the nodes it remembers as checked are forgotten
+once a day, so blob rows removed under stored filters are found too. The
+rows its filter derivations write count against the same 4,096; past
+them it leaves the rest to the next pass, and the pass still deletes. The
+4,096 is a soft bound: it is asked before each write batch, and a batch
+it lets through writes up to 1,024 rows, so a pass may overshoot by one
+batch (keyframe rows are not counted). An unfinished backfill goes on at
+about 4,096 rows a pass, one pass every `--search-retention-interval`
+(hourly by default), so a head of 100,000 missing rows takes about a
+day. A row or filter it cannot derive, such as one whose blob cannot be read, is
+counted (`leep_search_retention_rows_total{outcome="failed"}`, by kind)
+and reported in one warning a pass ("search retention's backfill could not
+derive ..."), with the first error, and in the pass's log line
+(`backfill_failed`); the pass still deletes, and the next pass tries
+again. A `failed` count that keeps rising means a head that cannot be
+indexed (a blob lost from the blob store): see `verify`. A lost lease
+stops the pass, and every write the pass makes (its own rows, its filter
+derivations' and its restores) asks the lease first, so a server that
+lost it to a `repair drop` stops deriving.
 
 A pass is skipped (`leep_search_retention_passes_total{outcome="skipped"}`)
 when the ref log has not moved since the last pass, that pass deleted
-nothing and its backfill finished, and less than a day has passed. Memory: a
+nothing and its backfill finished, every current root's directory filter
+is stored (on a server that derives them), and less than a day has
+passed. Memory: a
 Bloom filter over the window's blobs (10 bits a row of the kind, so about
 2.5 bytes a row; a false positive, about 1%, only keeps a row) and the set
 of tree nodes walked (exact, about 60 bytes a node, since skipping a node

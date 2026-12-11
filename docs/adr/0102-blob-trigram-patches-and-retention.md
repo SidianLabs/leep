@@ -262,3 +262,67 @@ FULL derived` or `pg_repack` returns it to the filesystem. Measured below.
 - Not done: retiring keyframes nothing live patches on, retiring the
   directory filters of trees no head holds, and an encoding or rule change,
   which needs `blob-trigrams-v3`.
+
+## Amendments
+
+### The backfill also derives missing directory filters (2026-12-11)
+Retiring the directory filters of trees no head holds (above) needs a
+safety net first: a current head whose filters are gone must get them back
+without waiting for a search. On a server that warms the search index
+(`--indexing local`, or `lease` with the search group among its
+`--index-kinds`; warming on; `--warm-search`), the backfill
+now asks, for the roots of the current heads it has not checked, whether
+their filters are stored (`derived_present`, keys only, segments
+included) and derives a missing one as the warmer does (`tree_row_after`
+the first parent's tree), which stores its subtree's missing filters and
+rows. A stored filter means its whole subtree is stored, so only roots are
+asked, and the children of a node whose derivation failed. A node is
+remembered as checked only once its filter is stored too. Where no warmer
+derives filters (`--indexing off`, warming off, `--warm-search false`,
+or a `lease` server whose `--index-kinds` leave out search) a head is
+expected to lack them, and the pass does not build them.
+
+A row or filter the backfill cannot derive (a blob that cannot be read) no
+longer stops the pass: it is counted (`backfill_failed`, and
+`leep_search_retention_rows_total{outcome="failed"}` by kind), warned
+about once a pass with the count and the first error, leaves the backfill
+unfinished so the next pass runs and tries again, and the deletes go
+ahead.
+
+Filters can go while a head is not current, or with no ref moving at all
+(`repair drop`, an expiry on another server), so remembering a node as
+checked is not enough:
+- Every pass asks about every current root's filter in one keys-only
+  read, remembered or not, and a root whose filter is missing is checked
+  again. A pass that would be skipped because nothing moved runs when one
+  is missing.
+- Below a root whose derivation failed, directories remembered as checked
+  are asked again.
+- What the backfill remembers is forgotten once a day (when a pass is
+  forced anyway), so blob rows removed under stored filters are found too.
+
+The rows filter derivations write count against `backfill_rows` (4,096)
+with the blob rows: past it a derivation stops at its next write (leaving
+whole subtrees stored, as a lost lease does) and the pass leaves the rest
+to the next one, so one large head cannot hold the deletes up. The budget
+is soft: it is asked before each write batch, and a batch let through
+writes up to 1,024 rows, so a pass can overshoot it by one batch;
+keyframe rows are not counted. An unfinished backfill goes on at about
+4,096 rows a pass, one pass every `--search-retention-interval` (hourly):
+a head of 100,000 rows with none stored takes about a day. Rows a refused
+batch computed are dropped unwritten and computed again by the next pass,
+never written twice. Every write the pass makes asks its lease first (the
+backfill's own rows, the filter derivations' batches and the blob rows a
+derivation stores on its own, and restores), and a lost lease stops the
+pass instead of counting a failure for every directory below.
+
+Not closed yet: a node counts as having a filter when its key is present
+(`derived_present`), so a root filter that is a patch on a keyframe since
+deleted counts as stored, and the backfill does not derive it again.
+Nothing deletes filter keyframes today; stage 3, which expires filters
+and keyframes at rest, must close this by checking a patch's keyframe
+before it counts a filter as present. In `--indexing
+lease` mode the retention lease is not an index lease: the pass may run on
+a server that does not hold the `search` lease, and derives as the warmer
+would. A `repair drop` of search kinds therefore takes the retention lease
+as well (ADR 0058, amendment of 2026-12-11).

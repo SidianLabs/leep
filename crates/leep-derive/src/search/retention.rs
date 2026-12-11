@@ -25,6 +25,16 @@
 //!   backfill: each pass walks the current heads' tree nodes it has not
 //!   checked yet, asks which of their blobs lack a row (keys only) and
 //!   derives a bounded number of them.
+//! - **A head whose directory filters are not stored** (a filter removed
+//!   at rest, a warmer that never reached it) has them derived by the same
+//!   walk when [`RetentionOptions::filters`] is set: a node whose filter is
+//!   missing is derived as the warmer derives it, which stores its whole
+//!   subtree's filters and missing rows. A stored filter means its whole
+//!   subtree is stored, so only roots, and the children of a node whose
+//!   derivation failed, are asked about. A derivation that fails (a blob
+//!   that cannot be read) is counted and warned about once a pass, leaves
+//!   the backfill unfinished for the next pass, and never stops the
+//!   deletes.
 //! - **Keyframes** (`blob-trigrams-keyframe-v2`) are never deleted here: a
 //!   live patch may stand on the keyframe of a blob no head holds.
 //!
@@ -37,11 +47,13 @@
 //! lane (`leep-server`, `search_retention`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use leep_core::{ChangesetId, Error, FileKind, Hash, LeaseKey, Result, TreeEntry};
 
-use super::index::{Counters, BLOB_KIND, RETIRED_BLOB_KIND};
+use super::index::{Counters, BLOB_KIND, RETIRED_BLOB_KIND, TREE_KIND};
 use super::trigram::BlobRow;
 use crate::gc_lease::{self, GcLease};
 use crate::Repo;
@@ -95,10 +107,101 @@ pub async fn retention_pass(
         Err(Error::Conflict(_)) => return Ok(None),
         Err(e) => return Err(e),
     };
+    let checker = lease.as_ref().map(GcLease::checker);
     let result = repo
-        .retire_search_rows(opts, now, state, &|| gc_lease::check(&lease))
+        .retire_search_rows(opts, now, state, move || {
+            checker.as_ref().map_or(Ok(()), |c| c())
+        })
         .await;
     gc_lease::release(lease, result).await.map(Some)
+}
+
+/// Whether dropping `kinds` must exclude the retention pass: it derives
+/// directory filters and blob rows, and a drop of the search index's kinds
+/// racing that derivation could leave a filter over rows the drop removed
+/// (ADR 0058, "A drop must not race derivation").
+pub fn drop_excludes_retention(kinds: &[&str]) -> bool {
+    kinds.iter().any(|k| {
+        crate::indexing::IndexGroup::of_kind(k) == Some(crate::indexing::IndexGroup::Search)
+    })
+}
+
+/// The job a drop holds [`lease_key`]'s lease as.
+pub const DROP_JOB: &str = "repair-drop";
+
+/// [`lease_key`]'s lease, held by a drop of search kinds so no retention
+/// pass derives beside it. A pass holding it is refused (`Conflict`), not
+/// waited for; a holder that lapsed may still have a write in flight, which
+/// [`DropFence::wait`] lets land first.
+pub struct DropFence {
+    lease: Option<GcLease>,
+    had_holder: bool,
+    /// On tokio's clock, as the sleeps it is measured against.
+    taken: tokio::time::Instant,
+}
+
+impl DropFence {
+    /// Take the lease for `job`. A store without leases runs unguarded.
+    pub async fn take(repo: &Repo, job: &str) -> Result<DropFence> {
+        let meta = repo.meta();
+        let had_holder = meta.supports_leases()
+            && meta
+                .lease(&lease_key(), gc_lease::timing())
+                .await?
+                .is_some();
+        let lease = match GcLease::acquire_key(meta, lease_key(), job).await {
+            Ok(l) => l,
+            Err(Error::Conflict(e)) => {
+                // The holder publishes its job: another drop, or a pass.
+                let other = meta
+                    .lease(&lease_key(), gc_lease::timing())
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|l| l.meta == DROP_JOB);
+                return Err(Error::Conflict(if other {
+                    format!(
+                        "another repair drop holds the search retention lease ({e}); \
+                         run the drop again once it ends"
+                    )
+                } else {
+                    format!(
+                        "a search retention pass is running ({e}); run the drop again once it ends"
+                    )
+                }));
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(DropFence {
+            lease,
+            had_holder,
+            taken: tokio::time::Instant::now(),
+        })
+    }
+
+    /// Wait until `fence` has passed since the lease was taken, if anyone
+    /// held it before: a former holder's flush may still be in flight. Time
+    /// spent meanwhile (the index leases' own fence) counts.
+    pub async fn wait(&self, fence: Duration, say: &(dyn Fn(&str) + Send + Sync)) {
+        let left = fence.saturating_sub(self.taken.elapsed());
+        if self.had_holder && self.lease.is_some() && !left.is_zero() {
+            say(&format!(
+                "holding the search retention lease; waiting {}s for a former holder's writes",
+                left.as_secs()
+            ));
+            tokio::time::sleep(left).await;
+        }
+    }
+
+    /// `Err` once the lease may have passed to a retention pass.
+    pub fn check(&self) -> Result<()> {
+        gc_lease::check(&self.lease)
+    }
+
+    /// Give the lease up.
+    pub async fn release(self) -> Result<()> {
+        gc_lease::release(self.lease, Ok(())).await
+    }
 }
 
 /// How a pass runs.
@@ -119,6 +222,11 @@ pub struct RetentionOptions {
     pub skew: Duration,
     /// Most missing blob rows the backfill derives in one pass.
     pub backfill_rows: usize,
+    /// Whether the backfill also derives the current heads' missing
+    /// directory filters. Set only where a warmer derives filters (the
+    /// server's `--warm-search` with warming on): elsewhere heads are
+    /// expected to lack them, and a pass would build every head's.
+    pub filters: bool,
 }
 
 impl Default for RetentionOptions {
@@ -129,6 +237,7 @@ impl Default for RetentionOptions {
             rest_factor: 3,
             skew: DEFAULT_SKEW,
             backfill_rows: 4096,
+            filters: false,
         }
     }
 }
@@ -136,17 +245,38 @@ impl Default for RetentionOptions {
 /// What a server keeps from one pass to the next.
 #[derive(Default)]
 pub struct RetentionState {
-    /// The newest ref log entry when the last complete pass started.
+    /// The newest ref log entry when the last pass that ran to the end
+    /// started, whether or not its backfill finished (`backfilled` says).
     last_seq: Option<u64>,
-    /// Rows the last complete pass deleted.
+    /// Rows that pass deleted.
     last_deleted: u64,
+    /// When that pass ended.
     last_full: Option<Instant>,
     /// Deleted rows a head holds whose restore failed: derived again first.
     pending: Vec<Hash>,
     /// Tree nodes whose files all had rows when the backfill looked.
     verified: HashSet<Hash>,
+    /// When `verified` was last cleared: it is cleared every
+    /// [`FORCE_EVERY`], so rows removed since are found again.
+    verified_since: Option<Instant>,
     /// Whether the last backfill checked every current head to the end.
     backfilled: bool,
+}
+
+impl RetentionState {
+    /// The state a day later: the next pass runs, and checks every node
+    /// again.
+    #[cfg(test)]
+    pub(crate) fn as_if_a_day_passed(&mut self) {
+        self.last_full = None;
+        self.verified_since = None;
+    }
+
+    /// Whether the last backfill finished, so a quiet next pass may skip.
+    #[cfg(test)]
+    pub(crate) fn backfilled(&self) -> bool {
+        self.backfilled
+    }
 }
 
 /// What one pass did.
@@ -169,6 +299,83 @@ pub struct RetentionReport {
     pub restored: u64,
     /// Missing rows of current heads' blobs the backfill derived.
     pub backfilled: u64,
+    /// Missing directory filters of current heads the backfill derived.
+    pub filters: u64,
+    /// Rows and filters the backfill could not derive (a blob that cannot
+    /// be read): left to the next pass, which tries them again.
+    pub backfill_failed: u64,
+}
+
+/// What one backfill derived, and what it could not.
+struct Backfill {
+    rows: u64,
+    filters: u64,
+    failed: u64,
+}
+
+/// Derivations a backfill could not do (blob rows and filters), and the
+/// first error, for its one warning.
+#[derive(Default)]
+struct Failures {
+    n: u64,
+    rows: u64,
+    filters: u64,
+    first: Option<String>,
+}
+
+impl Failures {
+    fn add(&mut self, kind: &str, e: &Error) {
+        self.n += 1;
+        if kind == TREE_KIND {
+            self.filters += 1;
+        } else {
+            self.rows += 1;
+        }
+        if self.first.is_none() {
+            self.first = Some(e.to_string());
+        }
+    }
+}
+
+/// What a pass asks before each delete and each write: the server's lease
+/// check. An error stops the pass.
+pub type Check = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+
+/// The backfill's filter derivations write only while the pass's lease is
+/// held (`check`) and its row budget lasts: asked before every flush, so a
+/// holder that lost the lease to a `repair drop` stops before it writes a
+/// filter over rows the drop removed (ADR 0058), and one large subtree
+/// cannot hold the deletes up.
+struct BackfillGuard {
+    check: Check,
+    /// Rows the filter derivations wrote.
+    c: Arc<Counters>,
+    /// Blob rows the backfill wrote itself.
+    direct: AtomicU64,
+    budget: u64,
+    /// Whether a flush was refused for the budget.
+    over: AtomicBool,
+}
+
+impl BackfillGuard {
+    /// Rows written so far, against the budget.
+    fn spent(&self) -> u64 {
+        self.direct.load(Ordering::Relaxed) + self.c.blob_rows() + self.c.tree_rows()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::repo::WriteGuard for BackfillGuard {
+    async fn allowed(&self) -> bool {
+        if (self.check)().is_err() {
+            return false;
+        }
+        if self.spent() >= self.budget {
+            self.over.store(true, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
 }
 
 /// A Bloom filter over blob hashes: no false negatives, so a blob it does
@@ -356,21 +563,24 @@ impl Repo {
     }
 
     /// One retention pass over the blob trigram rows (see the module docs),
-    /// at `now` (Unix seconds). `check` is asked before every delete, and an
-    /// error from it stops the pass: the server passes its lease check.
+    /// at `now` (Unix seconds). `check` is asked before every delete and
+    /// every write (the backfill's rows, its filter derivations' batches,
+    /// restores), and an error from it stops the pass: the server passes
+    /// its lease check.
     pub async fn retire_search_rows(
         &self,
         opts: &RetentionOptions,
         now: i64,
         state: &mut RetentionState,
-        check: &(dyn Fn() -> Result<()> + Send + Sync),
+        check: impl Fn() -> Result<()> + Send + Sync + 'static,
     ) -> Result<RetentionReport> {
+        let check: Check = Arc::new(check);
         let walker = self.without_node_caching();
         let mut report = RetentionReport::default();
         // Restores an earlier pass could not finish come first.
         if !state.pending.is_empty() {
             let pending = std::mem::take(&mut state.pending);
-            let (done, left) = self.restore(&pending).await;
+            let (done, left) = self.restore(&pending, &check).await;
             report.restored += done;
             if let Some((rest, e)) = left {
                 state.pending = rest;
@@ -378,16 +588,25 @@ impl Repo {
             }
         }
         let seq = self.newest_seq().await?;
-        let quiet = seq == state.last_seq
+        let mut quiet = seq == state.last_seq
             && state.last_deleted == 0
             && state.backfilled
             && state.last_full.is_some_and(|t| t.elapsed() < FORCE_EVERY);
+        // Filters removed with no ref moving (a `repair drop`, an expiry)
+        // still wake a pass: one keys-only read of the current roots.
+        if quiet && opts.filters {
+            let refs = self.meta().list_refs().await?;
+            quiet = walker.missing_root_filters(&refs).await?.is_empty();
+        }
         if quiet {
             report.skipped = true;
             return Ok(report);
         }
         let refs = self.meta().list_refs().await?;
-        report.backfilled = walker.backfill(&refs, opts, state).await?;
+        let done = walker.backfill(&refs, opts, state, &check).await?;
+        report.backfilled = done.rows;
+        report.filters = done.filters;
+        report.backfill_failed = done.failed;
 
         let cutoff = now
             .saturating_sub(opts.keep.as_secs().min(i64::MAX as u64) as i64)
@@ -443,7 +662,7 @@ impl Repo {
                     .copied()
                     .collect();
                 if !back.is_empty() {
-                    let (done, left) = self.restore(&back).await;
+                    let (done, left) = self.restore(&back, &check).await;
                     report.restored += done;
                     if let Some((rest, e)) = left {
                         state.pending = rest;
@@ -477,11 +696,15 @@ impl Repo {
     }
 
     /// Derive the whole rows of deleted `blobs` again, each tried
-    /// [`RESTORE_TRIES`] times. Returns how many were stored and, if one
-    /// could not be, those left (it included) with the error.
-    async fn restore(&self, blobs: &[Hash]) -> (u64, Option<(Vec<Hash>, Error)>) {
+    /// [`RESTORE_TRIES`] times, each write after asking `check` (the
+    /// pass's lease). Returns how many were stored and, if one could not
+    /// be or the lease was lost, those left (it included) with the error.
+    async fn restore(&self, blobs: &[Hash], check: &Check) -> (u64, Option<(Vec<Hash>, Error)>) {
         let mut done = 0;
         for (i, blob) in blobs.iter().enumerate() {
+            if let Err(e) = check() {
+                return (done, Some((blobs[i..].to_vec(), e)));
+            }
             let mut last = None;
             for _ in 0..RESTORE_TRIES {
                 match self.restore_one(*blob).await {
@@ -564,14 +787,24 @@ impl Repo {
     /// The root trees of `ids`, those whose changeset is gone (collected,
     /// holding nothing a search can reach) left out.
     async fn roots_of(&self, ids: &[ChangesetId]) -> Result<Vec<Hash>> {
+        Ok(self
+            .heads_and_roots(ids)
+            .await?
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect())
+    }
+
+    /// [`Repo::roots_of`], each root beside its changeset.
+    async fn heads_and_roots(&self, ids: &[ChangesetId]) -> Result<Vec<(ChangesetId, Hash)>> {
         let mut out = Vec::new();
         for chunk in ids.chunks(TREE_BATCH) {
             match self.root_trees(chunk).await {
-                Ok(roots) => out.extend(roots),
+                Ok(roots) => out.extend(chunk.iter().copied().zip(roots)),
                 Err(_) => {
                     for id in chunk {
                         match self.root_tree(*id).await {
-                            Ok(t) => out.push(t),
+                            Ok(t) => out.push((*id, t)),
                             Err(Error::NotFound(_)) => {}
                             Err(e) => return Err(e),
                         }
@@ -622,18 +855,31 @@ impl Repo {
         Ok(added)
     }
 
-    /// Derive the missing rows of the current heads' blobs, at most
-    /// `opts.backfill_rows` per pass, walking only the tree nodes not
-    /// checked before. A node is remembered once every searchable file
-    /// below it has a row. Returns the rows derived.
+    /// Derive the missing rows of the current heads' blobs and, with
+    /// `opts.filters`, their missing directory filters, walking only the
+    /// tree nodes not checked before. Every row written, by either, counts
+    /// against `opts.backfill_rows`; past it the pass leaves the rest to the
+    /// next pass. A node is remembered once every searchable file below it
+    /// has a row (and, with `opts.filters`, its filter is stored); a current
+    /// root is asked about its filter every pass, remembered or not, and the
+    /// memory is cleared every [`FORCE_EVERY`], so filters or rows removed
+    /// since (an expiry, a `repair drop`) are found again. A row or filter
+    /// that cannot be derived is counted, warned about once, and left to the
+    /// next pass; a lost lease (`check`) stops the pass, and every write
+    /// asks it first.
     async fn backfill(
         &self,
         refs: &BTreeMap<String, ChangesetId>,
         opts: &RetentionOptions,
         state: &mut RetentionState,
-    ) -> Result<u64> {
-        if state.verified.len() > VERIFIED_CAP {
+        check: &Check,
+    ) -> Result<Backfill> {
+        let stale = state
+            .verified_since
+            .is_none_or(|t| t.elapsed() >= FORCE_EVERY);
+        if state.verified.len() > VERIFIED_CAP || stale {
             state.verified.clear();
+            state.verified_since = Some(Instant::now());
         }
         let heads: Vec<ChangesetId> = refs
             .values()
@@ -641,32 +887,120 @@ impl Repo {
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
+        let pairs = self.heads_and_roots(&heads).await?;
+        // Every current root's filter, asked every pass in one keys-only
+        // read: a root remembered as checked whose filter is gone since is
+        // checked again.
+        let missing_roots = if opts.filters {
+            self.roots_without_filters(pairs.iter().map(|(_, r)| *r))
+                .await?
+        } else {
+            HashSet::new()
+        };
+        for root in &missing_roots {
+            state.verified.remove(root);
+        }
         let mut seen: HashSet<Hash> = HashSet::new();
-        let mut level: Vec<Hash> = self
-            .roots_of(&heads)
-            .await?
-            .into_iter()
-            .filter(|t| !state.verified.contains(t) && seen.insert(*t))
-            .collect();
-        let c = Counters::default();
-        let mut derived = 0u64;
+        // The head of each root, for its predecessor.
+        let mut head_of: HashMap<Hash, ChangesetId> = HashMap::new();
+        let mut level: Vec<Hash> = Vec::new();
+        for (head, root) in pairs {
+            if !state.verified.contains(&root) && seen.insert(root) {
+                head_of.insert(root, head);
+                level.push(root);
+            }
+        }
+        // Nodes whose filter is asked about: the roots (answered above),
+        // then the children of a node whose derivation failed. A stored
+        // filter means its whole subtree is stored, so no other node can
+        // lack one.
+        let mut ask: HashSet<Hash> = HashSet::new();
+        // Filter derivations write through a guard that asks the lease and
+        // the budget before each flush.
+        let guard = Arc::new(BackfillGuard {
+            check: check.clone(),
+            c: Arc::new(Counters::default()),
+            direct: AtomicU64::new(0),
+            budget: opts.backfill_rows as u64,
+            over: AtomicBool::new(false),
+        });
+        let deriver = self.with_write_guard(guard.clone());
+        let c = &*guard.c;
+        // Nodes whose filter derivation failed, and those left for the next
+        // pass because the budget ran out (not walked below).
+        let mut unfiltered: HashSet<Hash> = HashSet::new();
+        let mut deferred: HashSet<Hash> = HashSet::new();
+        let mut failed = Failures::default();
         let mut complete = true;
-        // Per level, each node walked: whether its own files all have rows,
-        // and its subdirectories. A node is remembered only once its whole
-        // subtree is, so the levels are judged bottom up afterwards.
+        // Per level, each node walked: whether its own files all have rows
+        // (and its filter is stored), and its subdirectories. A node is
+        // remembered only once its whole subtree is, so the levels are
+        // judged bottom up afterwards.
         let mut walked: Vec<Vec<(Hash, bool, Vec<Hash>)>> = Vec::new();
         while !level.is_empty() {
             let mut this_level = Vec::new();
             let mut next = Vec::new();
             for chunk in level.chunks(TREE_BATCH) {
                 let nodes = self.read_trees_shared(chunk).await?;
+                let mut lacking: Vec<Hash> = chunk
+                    .iter()
+                    .filter(|t| missing_roots.contains(t))
+                    .copied()
+                    .collect();
+                let want: Vec<Hash> = chunk
+                    .iter()
+                    .filter(|t| ask.contains(t) && !missing_roots.contains(t))
+                    .copied()
+                    .collect();
+                if !want.is_empty() {
+                    let have = self.meta().derived_present(TREE_KIND, &want).await?;
+                    lacking.extend(
+                        want.into_iter()
+                            .zip(have)
+                            .filter(|(_, h)| !h)
+                            .map(|(t, _)| t),
+                    );
+                }
+                for tree in lacking {
+                    check()?;
+                    if guard.spent() >= guard.budget {
+                        deferred.insert(tree);
+                        complete = false;
+                        continue;
+                    }
+                    if let Err(e) = deriver.derive_filter(tree, head_of.get(&tree), c).await {
+                        // A lost lease stops the pass rather than failing
+                        // every directory below.
+                        check()?;
+                        if guard.over.load(Ordering::Relaxed) {
+                            deferred.insert(tree);
+                        } else {
+                            failed.add(TREE_KIND, &e);
+                            unfiltered.insert(tree);
+                        }
+                        complete = false;
+                    }
+                }
                 let mut files: Vec<(Hash, u64)> = Vec::new();
-                for node in &nodes {
+                for (tree, node) in chunk.iter().zip(&nodes) {
+                    if deferred.contains(tree) {
+                        continue;
+                    }
+                    let lost = unfiltered.contains(tree);
                     for entry in node.entries.values() {
                         match *entry {
                             TreeEntry::Dir { tree } => {
+                                // Below a filter that could not be derived,
+                                // a child checked before may have lost its
+                                // filter too: asked again.
+                                if lost {
+                                    state.verified.remove(&tree);
+                                }
                                 if !state.verified.contains(&tree) && seen.insert(tree) {
                                     next.push(tree);
+                                    if lost {
+                                        ask.insert(tree);
+                                    }
                                 }
                             }
                             TreeEntry::File {
@@ -682,23 +1016,34 @@ impl Repo {
                 files.dedup();
                 let mut short: HashSet<Hash> = HashSet::new();
                 for (blob, size) in self.blobs_without_rows(&files).await? {
-                    if derived as usize >= opts.backfill_rows {
+                    if guard.spent() >= guard.budget {
                         short.insert(blob);
                         complete = false;
                         continue;
                     }
-                    let row =
-                        bytes::Bytes::from(self.fresh_blob_row(blob, size, &c).await?.encode());
+                    let row = match self.fresh_blob_row(blob, size, c).await {
+                        Ok(row) => row,
+                        Err(e) => {
+                            failed.add(BLOB_KIND, &e);
+                            short.insert(blob);
+                            complete = false;
+                            continue;
+                        }
+                    };
+                    // Every write of the pass asks its lease, these too.
+                    check()?;
                     self.meta()
-                        .put_derived_if_absent(BLOB_KIND, &blob, row)
+                        .put_derived_if_absent(BLOB_KIND, &blob, bytes::Bytes::from(row.encode()))
                         .await?;
-                    derived += 1;
+                    guard.direct.fetch_add(1, Ordering::Relaxed);
                 }
                 for (tree, node) in chunk.iter().zip(&nodes) {
-                    let own = node.entries.values().all(|e| match e {
-                        TreeEntry::File { content, .. } => !short.contains(content),
-                        TreeEntry::Dir { .. } => true,
-                    });
+                    let own = !unfiltered.contains(tree)
+                        && !deferred.contains(tree)
+                        && node.entries.values().all(|e| match e {
+                            TreeEntry::File { content, .. } => !short.contains(content),
+                            TreeEntry::Dir { .. } => true,
+                        });
                     let dirs = node
                         .entries
                         .values()
@@ -721,11 +1066,84 @@ impl Repo {
             }
         }
         state.backfilled = complete;
-        if derived > 0 {
+        // Rows the filter derivations computed count as backfilled too.
+        let rows = guard.direct.load(Ordering::Relaxed) + c.blob_rows();
+        let filters = c.tree_rows();
+        if rows > 0 {
             metrics::counter!("leep_search_retention_rows_total", "kind" => BLOB_KIND, "outcome" => "backfilled")
-                .increment(derived);
+                .increment(rows);
         }
-        Ok(derived)
+        if filters > 0 {
+            metrics::counter!("leep_search_retention_rows_total", "kind" => TREE_KIND, "outcome" => "backfilled")
+                .increment(filters);
+        }
+        for (kind, n) in [(BLOB_KIND, failed.rows), (TREE_KIND, failed.filters)] {
+            if n > 0 {
+                metrics::counter!("leep_search_retention_rows_total", "kind" => kind, "outcome" => "failed")
+                    .increment(n);
+            }
+        }
+        if let Some(first) = &failed.first {
+            tracing::warn!(
+                failed = failed.n,
+                error = %first,
+                "search retention's backfill could not derive some rows or directory filters of current heads; the next pass tries again"
+            );
+        }
+        Ok(Backfill {
+            rows,
+            filters,
+            failed: failed.n,
+        })
+    }
+
+    /// The current heads' roots whose directory filter is not stored, asked
+    /// for keys only.
+    async fn missing_root_filters(
+        &self,
+        refs: &BTreeMap<String, ChangesetId>,
+    ) -> Result<HashSet<Hash>> {
+        let heads: Vec<ChangesetId> = refs
+            .values()
+            .copied()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let pairs = self.heads_and_roots(&heads).await?;
+        self.roots_without_filters(pairs.into_iter().map(|(_, r)| r))
+            .await
+    }
+
+    /// Those of `roots` whose directory filter is not stored.
+    async fn roots_without_filters(
+        &self,
+        roots: impl Iterator<Item = Hash>,
+    ) -> Result<HashSet<Hash>> {
+        let roots: Vec<Hash> = roots.collect::<HashSet<_>>().into_iter().collect();
+        let mut missing = HashSet::new();
+        for chunk in roots.chunks(TREE_BATCH) {
+            let have = self.meta().derived_present(TREE_KIND, chunk).await?;
+            missing.extend(chunk.iter().zip(have).filter(|(_, h)| !h).map(|(r, _)| *r));
+        }
+        Ok(missing)
+    }
+
+    /// Derive the missing filter of the tree node `tree` as the warmer
+    /// does, with its subtree's missing filters and rows: patched after
+    /// the first parent's tree when `head` is the changeset it is the root
+    /// of.
+    async fn derive_filter(
+        &self,
+        tree: Hash,
+        head: Option<&ChangesetId>,
+        c: &Counters,
+    ) -> Result<()> {
+        let pred = match head {
+            Some(id) => self.search_pred(*id).await?,
+            None => None,
+        };
+        self.tree_row_after(tree, pred, c).await?;
+        Ok(())
     }
 
     /// Those of `files` with neither a `blob-trigrams-v2` nor a

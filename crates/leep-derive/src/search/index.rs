@@ -225,6 +225,14 @@ impl Repo {
             }
             return Ok(StoredBlobRow::whole(row));
         }
+        // A derivation under a write guard (the warmer's index lease, the
+        // search retention's lease and budget) asks it before this write
+        // too, as before each flush.
+        if !self.write_allowed().await {
+            return Err(Error::Other(
+                "stopped deriving: the index lease was lost".into(),
+            ));
+        }
         self.meta()
             .put_derived(BLOB_KIND, &hash, row.clone())
             .await?;

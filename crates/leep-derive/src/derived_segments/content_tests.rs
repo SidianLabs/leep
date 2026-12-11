@@ -801,35 +801,32 @@ async fn retention_deleting_rows_a_pass_is_sealing() {
     let fired = Arc::new(Mutex::new(false));
     let (r2, f2) = (r.clone(), fired.clone());
     let mut o = opts(Mode::Build);
-    o.pause =
-        Some(PauseHook(Arc::new(move |point| {
-            let (r, fired) = (r2.clone(), f2.clone());
-            Box::pin(async move {
-                if point != "content-v1:seal-stored"
-                    || std::mem::replace(&mut *fired.lock().unwrap(), true)
-                {
-                    return;
-                }
-                assert!(r
-                    .meta()
-                    .cas_ref("main", Some(head), Some(base))
-                    .await
-                    .unwrap());
-                let keep = RetentionOptions {
-                    keep: Duration::ZERO,
-                    skew: Duration::ZERO,
-                    rest_factor: 0,
-                    ..RetentionOptions::default()
-                };
-                let rep = r
-                    .retire_search_rows(&keep, now() + 10, &mut RetentionState::default(), &|| {
-                        Ok(())
-                    })
-                    .await
-                    .unwrap();
-                assert!(rep.deleted > 0, "{rep:?}");
-            })
-        })));
+    o.pause = Some(PauseHook(Arc::new(move |point| {
+        let (r, fired) = (r2.clone(), f2.clone());
+        Box::pin(async move {
+            if point != "content-v1:seal-stored"
+                || std::mem::replace(&mut *fired.lock().unwrap(), true)
+            {
+                return;
+            }
+            assert!(r
+                .meta()
+                .cas_ref("main", Some(head), Some(base))
+                .await
+                .unwrap());
+            let keep = RetentionOptions {
+                keep: Duration::ZERO,
+                skew: Duration::ZERO,
+                rest_factor: 0,
+                ..RetentionOptions::default()
+            };
+            let rep = r
+                .retire_search_rows(&keep, now() + 10, &mut RetentionState::default(), || Ok(()))
+                .await
+                .unwrap();
+            assert!(rep.deleted > 0, "{rep:?}");
+        })
+    })));
     let mut st = CompactState::default();
     settle(&r, &o, &mut st, None).await;
     assert!(*fired.lock().unwrap());

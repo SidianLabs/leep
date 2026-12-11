@@ -394,7 +394,8 @@ memory. A request over the budget gets `Error::Indexing` (503) with
 ancestor with `stale-ok`, and without the header waits, scans more, then
 gets the 503. With no live lease queries derive inline. `repair drop`,
 `rederive --missing` and `upgrade-index --yes` take the leases and wait a
-fence before touching rows (`ToolLease`). Add new kinds with the
+fence before touching rows (`ToolLease`); a drop of search kinds also takes
+the search row retention's lease, whose backfill derives them too. Add new kinds with the
 [`add-derived-data-kind`](../.claude/skills/add-derived-data-kind/SKILL.md)
 skill. A new kind never requires a client change.
 
@@ -708,7 +709,16 @@ next pass). Each pass first backfills: it walks the current heads' tree
 nodes it has not checked, finds blobs without a row by key
 (`MetaStore::derived_present`) and derives a bounded number, which repairs
 a head that reused old directory filters (a branch from an old commit, a
-revert, a rollback). Searches of older revisions derive the missing rows on
+revert, a rollback). On a server that warms the search index (in `lease` mode, one
+competing for the search group) it also
+derives a current head's missing directory filters, asking about every
+current root each pass (a stored filter has its whole subtree stored), the
+safety net for retiring filters at rest; what it remembers as checked is
+forgotten daily. Rows it writes, filter derivations' included, count
+against one soft budget a pass, and every write the pass makes asks its
+lease. A row or filter it cannot derive is counted
+(`outcome="failed"`) and warned about once a pass, and never stops the
+deletes. Searches of older revisions derive the missing rows on
 their first probe and store them. Keyframes and directory filters are not
 retired. `repair drop --kind blob-trigrams-v1` copies v1 rows without a v2
 row into `blob-trigrams-v2` before deleting them.
