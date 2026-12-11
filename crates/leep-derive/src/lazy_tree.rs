@@ -488,6 +488,17 @@ impl Repo {
         self.unstored_closure(vec![root], &HashMap::new()).await
     }
 
+    /// [`Repo::unstored_tree`], taking the nodes `local` holds from there:
+    /// a walk through a stack of lazy creates derives each node once.
+    pub(crate) async fn unstored_tree_with(
+        &self,
+        id: ChangesetId,
+        local: &HashMap<Hash, Arc<TreeNode>>,
+    ) -> Result<Vec<(Hash, Bytes, Arc<TreeNode>)>> {
+        let root = self.root_tree(id).await?;
+        self.unstored_closure(vec![root], local).await
+    }
+
     /// The nodes of the unstored tree `base` that `built` (built on it)
     /// keeps: what storing `built`'s own nodes would leave out. Empty, after
     /// one read of `base`'s root, when `base` is stored, which is the usual

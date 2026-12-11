@@ -569,6 +569,56 @@ async fn the_walk_stops_at_the_largest_pack() {
     assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "walk").await;
 }
 
+/// Heads whose trees are not stored (lazy creates, ADR 0069, moved by a
+/// plain ref update as a git mirror import or a working copy's unlanded
+/// commit is) do not stop the consolidation's walk: it goes down their
+/// derived trees to the history the delta runs packed, and compresses the
+/// versions each run stored whole against their bases in older packs.
+#[tokio::test]
+async fn the_walk_goes_through_trees_not_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = fs_store(dir.path());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let repo = Repo::new(Arc::new(store.clone()), meta.clone());
+    import(&repo, &meta, 30).await;
+    let mut bg = task(&store, &meta, opts(no_consolidation()));
+    ran(bg.tick().await.unwrap().auto);
+    bg.finish_all().await.unwrap();
+    let lazy = Repo::new(Arc::new(store.clone()), meta.clone()).with_lazy_create_trees(true);
+    for round in 0..4 {
+        for v in 0..2 {
+            land_one(&lazy, &meta, 30 + 2 * round + v).await;
+        }
+        ran(bg.tick().await.unwrap().auto);
+        bg.finish_all().await.unwrap();
+    }
+    let head = meta.get_ref("main").await.unwrap().unwrap();
+    let root = repo.root_tree(head).await.unwrap();
+    assert!(
+        !store.contains(&root).await.unwrap(),
+        "the head's tree is lazy"
+    );
+    let before = whole_frames(&store);
+
+    let mut bg = task(&store, &meta, opts(consolidating(u64::MAX)));
+    let tick = bg.tick().await.unwrap();
+    assert_eq!(tick.auto, AutoOutcome::Nothing);
+    let (r, gain, walked) = consolidated(tick.consolidate);
+    assert!(
+        walked >= 8 && gain > 0,
+        "{r:?} walked {walked}, gain {gain}"
+    );
+    bg.finish_all().await.unwrap();
+    assert!(whole_frames(&store) < before, "{r:?}");
+    assert_main_readable(
+        Arc::new(FsBlobStore::new(dir.path())),
+        &meta,
+        "consolidated",
+    )
+    .await;
+    check_blob_store_contract(&FsBlobStore::new(dir.path())).await;
+}
+
 /// A consolidation may pass the cap on bytes waiting for cleanup when no
 /// other cleanup waits (a store that is mostly one pack could never
 /// consolidate otherwise), and is held while a large one does; delta runs

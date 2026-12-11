@@ -74,6 +74,33 @@ whole, so a joined chain stores one whole frame per 64. Tombstoned
 objects are dropped, and frames whose base GC deleted are compressed
 again, as in any merge.
 
+### 2a. Trees that are not stored
+Amended 2026-12-11. A lazy create's root tree (ADR 0069) is in no store,
+so neither callback accepts it, and the walk used to stop there: at the
+members of a fast-forwarded stack below its tip, and at heads set by a
+plain ref update (git mirror imports, a working copy's unlanded commit).
+On a busy store a consolidation then judged little or none of the history
+below them. Now, only where the walk would stop, it asks whether the root
+is stored at all (`Repo::unstored_tree`: one read when it is). If it is
+not, the walk goes through that changeset and down its derived nodes:
+
+- The derived nodes are kept by the walk itself, not only in the bounded
+  caches, which under many lazy heads evicted them before the walk read
+  them, failing it with "not found". They are capped at 256 MiB (counted
+  as the node caches count, three times the encoding); past it the walk
+  stops at the next unstored tree, as before. Without the cap they would
+  scale only with the walked range, each distinct node once, but that
+  range is unbounded for a full repack.
+- A derived node is never listed (no store holds it). A node based on one
+  takes that node's own base instead, so a stack's tip is compressed
+  against the stored tree below the stack.
+- A tree that neither is stored nor derives (damage) ends the walk at that
+  changeset with a warning, instead of failing every repack: the walk only
+  orders the repack, which still packs what it misses, whole.
+
+The walk stays iterative and bounded by `walk_limit`, never walks all of
+history, and `leep-derive` gains no backend dependency.
+
 ### 3. The largest pack's own frames, and upgrades
 Frames whole inside `L` (left there by older tiered merges or geometric
 folds, or by servers before this change) are judged once per pack and

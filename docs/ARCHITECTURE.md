@@ -1381,7 +1381,12 @@ day old (by their files and records, so restarts keep the clock;
 tombstoned bytes count too), an incremental repack merges exactly those
 packs (`fold_only`: none written since the walk), giving each listed
 whole frame the walk's base (`write_order_redelta`) and copying every
-delta frame; the chain cap holds where chains join. The largest pack's own
+delta frame; the chain cap holds where chains join. Where the walk would
+stop at a root tree that is in no store (a lazy create's: a fast-forwarded
+stack's members, a head moved by a plain ref update), it goes through
+that changeset's derived nodes, kept by the walk (capped at 256 MiB) and
+never listed; a node based on one takes its base, and a tree that does
+not derive ends the walk there with a warning. The largest pack's own
 history is walked once per pack and process, which finds frames older
 merges left whole next to their bases, so upgraded stores need no manual
 `repack --full`. A delta run also compresses again the whole frames of the
