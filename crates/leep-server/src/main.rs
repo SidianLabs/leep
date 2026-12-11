@@ -543,10 +543,19 @@ struct Args {
     /// start (default 10 minutes, plus up to 5 of jitter).
     #[arg(long, hide = true, value_parser = parse_interval)]
     debug_search_retention_first: Option<std::time::Duration>,
-    /// Testing only: the clock skew a search row retention pass allows
-    /// for in the ref log's times (default 5 minutes).
-    #[arg(long, hide = true, value_parser = parse_interval)]
-    debug_search_retention_skew: Option<std::time::Duration>,
+    /// How far early a ref log entry may be stamped and still count for
+    /// search row retention and the `content-v1` segment seal (ADR 0102):
+    /// servers stamp entries by their own clocks. Keep it above the real
+    /// clock skew between servers; lower it only for tests. The old name
+    /// `--debug-search-retention-skew` still works.
+    #[arg(
+        long,
+        env = "LEEP_SEARCH_RETENTION_SKEW",
+        default_value = "5m",
+        value_parser = parse_interval,
+        alias = "debug-search-retention-skew"
+    )]
+    search_retention_skew: std::time::Duration,
     /// Derived segments (ADR 0104 to 0106): `build` seals `skiplist`,
     /// `history-tree-v4` (family `changeset-v1`), `generation`,
     /// `last_merge-v1`, `root_tree` and `log-filter-v1` (family
@@ -1467,9 +1476,7 @@ fn start_derived_segments(args: &Args, repo: &Repo) {
         DurationOrOff::For(keep) => Some(keep),
         DurationOrOff::Off => None,
     };
-    if let Some(skew) = args.debug_search_retention_skew {
-        pass.content_skew = skew;
-    }
+    pass.content_skew = args.search_retention_skew;
     // Checked by the flag's parser; an empty list would drop `changeset-v1`.
     pass.retire_families =
         CompactOptions::parse_retire_families(&args.derived_segments_retire_families)
@@ -2703,9 +2710,7 @@ async fn run() -> anyhow::Result<()> {
                 },
                 ..Default::default()
             };
-            if let Some(skew) = args.debug_search_retention_skew {
-                schedule.pass.skew = skew;
-            }
+            schedule.pass.skew = args.search_retention_skew;
             if let Some(first) = args.debug_search_retention_first {
                 schedule.first = first;
                 schedule.jitter = std::time::Duration::ZERO;
@@ -3288,6 +3293,21 @@ mod tests {
             .map(|e| e.to_string_lossy().into_owned())
             .collect();
         assert_eq!(listed, read, "{path} and the flags' variables differ");
+    }
+
+    /// The search retention's skew defaults to the constant the passes
+    /// used before it was a flag, and the old hidden name still sets it.
+    #[test]
+    fn search_retention_skew_parses() {
+        let a = parse_args(["leep-server"]).unwrap();
+        assert_eq!(
+            a.search_retention_skew,
+            leep_derive::search::retention::DEFAULT_SKEW
+        );
+        let a = parse_args(["leep-server", "--search-retention-skew", "1s"]).unwrap();
+        assert_eq!(a.search_retention_skew, Duration::from_secs(1));
+        let a = parse_args(["leep-server", "--debug-search-retention-skew", "0s"]).unwrap();
+        assert_eq!(a.search_retention_skew, Duration::ZERO);
     }
 
     /// A server keeps a warm floor of 4 by default; 0 turns it off. Only

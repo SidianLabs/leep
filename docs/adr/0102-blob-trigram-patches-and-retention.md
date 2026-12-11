@@ -147,8 +147,11 @@ connections and never the land path's. A pass:
    derives up to 4,096 of them a pass.
 2. **Finds the live blobs.** The heads are every ref's head now, and the old
    and new head of every ref log move within the window (newest first, read
-   five minutes past the window's start, so a server whose clock runs up to
-   five minutes behind does not end a head's window early): every head a ref
+   `--search-retention-skew` past the window's start, five minutes by
+   default, so a server whose clock runs up to that far behind does not end
+   a head's window early; the flag, hidden and for tests only before
+   2026-12-11, also sets the `content-v1` seal's edge, ADR 0106, and is to
+   be kept above the real clock skew between servers): every head a ref
    held at any time within it, deleted refs included. Their trees are walked
    iteratively, one batched read per level, each distinct node once, through
    a handle that never fills the shared node cache; heads whose changeset is

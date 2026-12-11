@@ -52,6 +52,12 @@ use crate::Repo;
 /// heads.
 pub const DEFAULT_KEEP: Duration = Duration::from_secs(14 * 24 * 3600);
 
+/// How far early a ref log entry may be stamped and still count, by
+/// default (`--search-retention-skew`): servers stamp entries by their own
+/// clocks, so this must stay above the real skew between them. The window
+/// edge of retention and of the `content-v1` segment seal both use it.
+pub const DEFAULT_SKEW: Duration = Duration::from_secs(300);
+
 /// Ref log entries one read asks for.
 const REF_LOG_PAGE: usize = 256;
 /// Tree nodes one batched read asks for.
@@ -121,7 +127,7 @@ impl Default for RetentionOptions {
             keep: DEFAULT_KEEP,
             batch: 500,
             rest_factor: 3,
-            skew: Duration::from_secs(300),
+            skew: DEFAULT_SKEW,
             backfill_rows: 4096,
         }
     }

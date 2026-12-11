@@ -697,7 +697,9 @@ row an older server wrote (`blob-trigrams-v1`), while any are stored.
 **Retention** (ADR 0102): a pass every `--search-retention-interval` (1 h),
 under a store-wide lease in the index lane, deletes the blob rows of blobs
 that no ref head holds now or held within `--search-retention` (14 days,
-from the ref log's moves): the blobs below those heads are walked into a
+from the ref log's moves, read `--search-retention-skew` (5 min) early for
+servers' clock skew; the `content-v1` seal uses the same edge): the
+blobs below those heads are walked into a
 Bloom filter (a false positive only keeps a row), the kind's keys are
 listed and the others deleted in batches, checking the ref log before and
 after each delete and deriving again at once a deleted row that a head
