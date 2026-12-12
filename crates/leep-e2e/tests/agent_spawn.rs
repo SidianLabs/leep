@@ -276,13 +276,30 @@ fn orchestrator_spawns_twenty_workers_that_land_review_and_are_revoked() {
     }
     let own = worker(first, &["review", "approve", &landed[0]]);
     assert!(!own.status.success(), "self-approval must be refused");
+    assert!(
+        stderr(&own).contains("(review lineage rule: self)"),
+        "{}",
+        stderr(&own)
+    );
     let parent = run(&orch_t, &lead_wc, &["review", "approve", &landed[0]]);
     assert!(
         !parent.status.success(),
         "the parent must not approve its child"
     );
     let why = stderr(&parent);
-    assert!(why.contains("lineage") || why.contains("ancestor"), "{why}");
+    assert!(why.contains("(review lineage rule: ancestor)"), "{why}");
+    let parent = run(
+        &orch_t,
+        &lead_wc,
+        &["--json", "review", "approve", &landed[0]],
+    );
+    let err: Value = serde_json::from_str(&stdout(&parent)).unwrap_or(Value::Null);
+    assert_eq!(
+        err["error"]["server_code"],
+        "review_lineage",
+        "{}",
+        stdout(&parent)
+    );
 
     // Revoke every worker (and the spare): the next request of each fails,
     // from the API and from its working copy alike.

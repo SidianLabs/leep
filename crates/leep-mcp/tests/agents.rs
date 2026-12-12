@@ -81,8 +81,39 @@ fn lead_spawns_a_worker_that_sees_its_lineage_until_revoked() {
     let r = call(&worker, "leep_agent_spawn", json!({ "name": "sub" }));
     assert_eq!(r["isError"], true, "{}", text(&r));
 
+    // An existing target is refused before anything is spawned.
+    let r = call(
+        &lead,
+        "leep_agent_spawn",
+        json!({ "name": "w3", "env_file": env.to_str().unwrap() }),
+    );
+    assert_eq!(r["isError"], true);
+    assert!(text(&r).contains("Nothing was spawned"), "{}", text(&r));
+    // A write that fails after the spawn takes the child back: its token
+    // would exist nowhere.
+    let blocker = dir.path().join("a-file");
+    std::fs::write(&blocker, "x").unwrap();
+    let r = call(
+        &lead,
+        "leep_agent_spawn",
+        json!({ "name": "w4", "token_file": blocker.join("tok").to_str().unwrap() }),
+    );
+    assert_eq!(r["isError"], true);
+    assert!(
+        text(&r).contains("lead/w4 was revoked again"),
+        "{}",
+        text(&r)
+    );
+
     let listed = data(&call(&lead, "leep_agents", json!({})));
-    assert_eq!(listed["agents"].as_array().unwrap().len(), 2, "{listed}");
+    let names: Vec<&str> = listed["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["state"] == "live")
+        .map(|a| a["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["lead/w1", "lead/w2"], "{listed}");
     assert!(!listed.to_string().contains(&token));
 
     let r = data(&call(&lead, "leep_agent_revoke", json!({ "name": "w1" })));

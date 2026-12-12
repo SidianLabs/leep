@@ -336,6 +336,24 @@ fn env_token() -> Option<String> {
     std::env::var("LEEP_TOKEN").ok()
 }
 
+/// Say so when `LEEP_TOKEN` overrides a different token stored in the
+/// working copy (`init --token-file`): a worker sandbox that inherited its
+/// orchestrator's variable would otherwise act as the orchestrator on
+/// every command, unseen (ADR 0112).
+fn token_override_warning(
+    flag: Option<&str>,
+    env: Option<&str>,
+    stored: Option<&str>,
+) -> Option<String> {
+    let env = env.map(str::trim).filter(|t| !t.is_empty())?;
+    let stored = stored.map(str::trim).filter(|t| !t.is_empty())?;
+    (flag.is_none() && env != stored).then(|| {
+        "warning: LEEP_TOKEN overrides the different token stored in this working copy; \
+         unset LEEP_TOKEN to act as the identity it was initialized with"
+            .to_string()
+    })
+}
+
 /// Run `cli`, then show on stderr the overlap notices its answers carried
 /// (ADR 0096), escaped: they name other agents' work. Only the ones this
 /// working copy has not shown, that the command did not list itself, and
@@ -430,11 +448,13 @@ fn run_with(
     | Command::Work(_) = &cli.command
     {
         let mut wc = wc.ok();
-        let token = resolve_token(
-            cli.token.as_deref(),
-            env_token().as_deref(),
-            wc.as_ref().and_then(|w| w.config.token.as_deref()),
-        );
+        let stored = wc.as_ref().and_then(|w| w.config.token.as_deref());
+        if let Some(w) =
+            token_override_warning(cli.token.as_deref(), env_token().as_deref(), stored)
+        {
+            eprintln!("{w}");
+        }
+        let token = resolve_token(cli.token.as_deref(), env_token().as_deref(), stored);
         let client = Client::with_token(&server_for(wc.as_ref())?, token.as_deref())
             .with_session(session::session_key(None, wc.as_ref()).as_deref())
             .with_notice_sink(sink.clone())
@@ -497,6 +517,13 @@ fn run_with(
     }
 
     let wc = wc?;
+    if let Some(w) = token_override_warning(
+        cli.token.as_deref(),
+        env_token().as_deref(),
+        wc.config.token.as_deref(),
+    ) {
+        eprintln!("{w}");
+    }
     let token = resolve_token(
         cli.token.as_deref(),
         env_token().as_deref(),

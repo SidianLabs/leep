@@ -254,9 +254,10 @@ A worker takes the file `agent spawn --token-file` wrote with
 stored in `.leep/config.json` (mode 0600), as an explicit `--token` would
 be, so every later command in that working copy authenticates as the
 worker without `LEEP_TOKEN`, even in a harness that starts a new shell per
-command. `LEEP_TOKEN` and `--token` still win over the stored token: init
-warns when `LEEP_TOKEN` holds a different one, since every later command
-would run as that identity instead. An empty or unreadable file, or
+command. `LEEP_TOKEN` and `--token` still win over the stored token: init,
+and every later command in the working copy, warns on stderr while
+`LEEP_TOKEN` holds a different one, since the command runs as that
+identity instead. An empty or unreadable file, or
 `--token` with `--token-file`, exits 1 before anything is made.
 
 `leep review request --to NAME` prints, for each reviewer, the principal's

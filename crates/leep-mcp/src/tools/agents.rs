@@ -67,6 +67,18 @@ fn write_secret(path: &str, body: &str) -> Result<(), ToolError> {
         .map_err(|e| ToolError(format!("cannot write {path}: {e}")))
 }
 
+/// Refuse a target file before anything is spawned: a token made and then
+/// not written is lost, and the name cannot be used again.
+fn check_target(path: &str) -> Result<(), ToolError> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(ToolError(format!(
+            "{path} exists: the token goes only to a new file; choose a new path. Nothing was \
+             spawned"
+        )));
+    }
+    Ok(())
+}
+
 /// A shell snippet a worker sources at the start of every command, since
 /// many harnesses start a new shell each time.
 fn env_snippet(server: &str, token: &str, name: &str) -> String {
@@ -88,6 +100,16 @@ impl Server {
                 "`name` is the child's own short name (such as `w07`), without `/`; the server \
                  names it `<your name>/<name>`",
             ));
+        }
+        let token_file = a.token_file.filter(|p| !p.is_empty());
+        let env_file = a.env_file.filter(|p| !p.is_empty());
+        if token_file.is_some() && token_file == env_file {
+            return Err(ToolError::new(
+                "`token_file` and `env_file` name the same file; give one, or two paths",
+            ));
+        }
+        for p in token_file.iter().chain(&env_file) {
+            check_target(p)?;
         }
         // Absent refs and paths inherit the parent's; absent checks,
         // review and spawn grant nothing (ADR 0112).
@@ -111,14 +133,37 @@ impl Server {
         let full = spawned.agent.name.clone();
         let expires = spawned.agent.expires;
         let mut made = json!({ "agent": spawned.agent, "lineage": spawned.lineage });
-        let mut written = Vec::new();
-        if let Some(p) = a.token_file.as_deref().filter(|p| !p.is_empty()) {
-            write_secret(p, &format!("{token}\n"))?;
-            written.push(json!({ "path": p, "holds": "token" }));
+        let mut written: Vec<Value> = Vec::new();
+        let mut files: Vec<(&str, String, &str)> = Vec::new();
+        if let Some(p) = &token_file {
+            files.push((p, format!("{token}\n"), "token"));
         }
-        if let Some(p) = a.env_file.as_deref().filter(|p| !p.is_empty()) {
-            write_secret(p, &env_snippet(self.client.server(), &token, &full))?;
-            written.push(json!({ "path": p, "holds": "env" }));
+        if let Some(p) = &env_file {
+            files.push((p, env_snippet(self.client.server(), &token, &full), "env"));
+        }
+        for (p, body, holds) in files {
+            if let Err(e) = write_secret(p, &body) {
+                // The token exists nowhere else now: take back what was
+                // written and the identity, rather than leave a live child
+                // nobody can use or a half-done hand-off.
+                for w in &written {
+                    if let Some(done) = w["path"].as_str() {
+                        let _ = std::fs::remove_file(done);
+                    }
+                }
+                let undo = match self.client.revoke_agent(&full) {
+                    Ok(_) => format!("{full} was revoked again"),
+                    Err(r) => format!(
+                        "{full} could not be revoked ({}): revoke it with leep_agent_revoke",
+                        super::describe(&r)
+                    ),
+                };
+                return Err(ToolError(format!(
+                    "{}; {undo}. Names are never reused: spawn again under a new name",
+                    e.0
+                )));
+            }
+            written.push(json!({ "path": p, "holds": holds }));
         }
         let mut text = format!("Spawned {full}, expires at unix time {expires}.");
         if written.is_empty() {

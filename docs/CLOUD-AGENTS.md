@@ -255,7 +255,8 @@ start a new shell per command lose an `export`, so use one of:
   ~/work` keeps the token in `.leep/config.json`
   (mode 0600), so every command run inside `~/work` is the worker, with no
   variable to lose. `LEEP_TOKEN` still wins over it: if the sandbox
-  inherited the lead's `LEEP_TOKEN`, unset it (init warns when it differs).
+  inherited the lead's `LEEP_TOKEN`, unset it (every command warns while
+  it differs).
 
 Each worker also sets its own `LEEP_AGENT_SESSION`. Its first command
 should be `leep whoami` (or `leep_whoami` through MCP): the name must be
