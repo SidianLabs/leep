@@ -22,10 +22,11 @@ use crate::status::status;
 
 #[derive(Args, Debug, Default, Clone)]
 pub struct CommitArgs {
-    /// Commit message. Optional only when finishing a merge, cherry-pick or
-    /// revert, which supply their own.
-    #[arg(short, long)]
-    pub message: Option<String>,
+    /// Commit message; repeat for more paragraphs (`-m SUBJECT -m BODY`),
+    /// joined with a blank line. Optional only when finishing a merge,
+    /// cherry-pick or revert, which supply their own.
+    #[arg(short, long, value_name = "MESSAGE")]
+    pub message: Vec<String>,
     /// Author (default: $LEEP_AUTHOR, else `leep config author`, else git's
     /// user.name and user.email, else the login name, else the token's name
     /// on the server).
@@ -134,9 +135,7 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
             None => CliError::nothing_to_do("nothing to commit, working copy clean"),
         });
     }
-    let message = args
-        .message
-        .clone()
+    let message = super::paragraphs(&args.message)
         .or_else(|| merge.as_ref().map(|m| m.message.clone()))
         .or_else(|| pick.as_ref().map(|p| p.message.clone()))
         .or_else(|| {

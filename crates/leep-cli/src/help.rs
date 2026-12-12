@@ -28,6 +28,7 @@ Examples:
 pub const COMMIT: &str = "\
 Examples:
   leep commit -m \"parse: accept empty input\"
+  leep commit -m \"cli: x\" -m \"Why it changed.\"   # repeated -m: paragraphs, blank line between
   id=$(leep commit -m wip)              # the full id is printed on stdout
   leep commit -m \"retry on 503\" --agent-model M --agent-session S
   leep commit -m \"cli: x\" --trailer \"Co-Authored-By=Claude <noreply@anthropic.com>\"

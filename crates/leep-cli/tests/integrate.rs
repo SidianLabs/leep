@@ -99,7 +99,7 @@ fn exists(ctx: &Ctx, rel: &str) -> bool {
 
 fn commit_args(msg: &str) -> CommitArgs {
     CommitArgs {
-        message: Some(msg.into()),
+        message: vec![msg.into()],
         author: Some("tester".into()),
         ..Default::default()
     }
@@ -252,7 +252,7 @@ fn merge_takes_a_message_and_prints_json() {
     let mut ctx = env.wc();
     ctx.json = true;
     let mut args = merge_args("feature");
-    args.message = Some("bring in c".into());
+    args.message = vec!["bring in c".into()];
     assert_eq!(merge::run(&mut ctx, &args).unwrap(), 0);
     assert_eq!(
         env.changeset(ctx.wc.state.base.unwrap()).message,

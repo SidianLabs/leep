@@ -11,7 +11,7 @@ use leep_core::api::{
 use leep_core::review::Verdict;
 use leep_core::{outln, ChangesetId};
 
-use super::{print_json, Remote};
+use super::{paragraphs, print_json, Remote};
 use crate::error::{exit, Result};
 use crate::fmt::{plural, short, utc_time};
 
@@ -48,17 +48,17 @@ pub enum ReviewCmd {
 pub struct ApproveArgs {
     /// Changeset id, ref name, or `@` for the working copy base.
     pub rev: String,
-    /// Optional comment.
-    #[arg(short = 'm', long)]
-    pub message: Option<String>,
+    /// Optional comment; repeat for more paragraphs.
+    #[arg(short = 'm', long, value_name = "MESSAGE")]
+    pub message: Vec<String>,
 }
 
 #[derive(Args, Debug)]
 pub struct RejectArgs {
     pub rev: String,
-    /// Why it is rejected.
-    #[arg(short = 'm', long)]
-    pub message: String,
+    /// Why it is rejected; repeat for more paragraphs.
+    #[arg(short = 'm', long, value_name = "MESSAGE", required = true)]
+    pub message: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -88,9 +88,9 @@ pub struct ListArgs {
 
 pub fn run(r: &Remote, cmd: &ReviewCmd) -> Result<i32> {
     match cmd {
-        ReviewCmd::Approve(a) => verdict(r, &a.rev, Verdict::Approve, a.message.clone()),
-        ReviewCmd::Reject(a) => verdict(r, &a.rev, Verdict::Reject, Some(a.message.clone())),
-        ReviewCmd::Withdraw(a) => verdict(r, &a.rev, Verdict::Withdrawn, a.message.clone()),
+        ReviewCmd::Approve(a) => verdict(r, &a.rev, Verdict::Approve, paragraphs(&a.message)),
+        ReviewCmd::Reject(a) => verdict(r, &a.rev, Verdict::Reject, paragraphs(&a.message)),
+        ReviewCmd::Withdraw(a) => verdict(r, &a.rev, Verdict::Withdrawn, paragraphs(&a.message)),
         ReviewCmd::Status(a) => status(r, a),
         ReviewCmd::List(a) => list(r, a),
         ReviewCmd::Request(a) => super::review_request::request(r, a),
