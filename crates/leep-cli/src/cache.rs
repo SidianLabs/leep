@@ -30,15 +30,23 @@ impl Cache {
     }
 
     /// `$LEEP_CACHE_DIR`, else `$XDG_CACHE_HOME/leep/objects`, else
-    /// `~/.cache/leep/objects`.
+    /// `~/.cache/leep/objects`; on Windows, where `HOME` is usually unset,
+    /// `%LOCALAPPDATA%\leep\objects` before `HOME`.
     pub fn from_env() -> Result<Self> {
         let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+        let local_app_data = if cfg!(windows) {
+            var("LOCALAPPDATA")
+        } else {
+            None
+        };
         let dir = if let Some(d) = var("LEEP_CACHE_DIR") {
             PathBuf::from(d)
         } else if let Some(x) = var("XDG_CACHE_HOME") {
-            PathBuf::from(x).join("leep/objects")
+            PathBuf::from(x).join("leep").join("objects")
+        } else if let Some(l) = local_app_data {
+            PathBuf::from(l).join("leep").join("objects")
         } else if let Some(h) = var("HOME") {
-            PathBuf::from(h).join(".cache/leep/objects")
+            PathBuf::from(h).join(".cache").join("leep").join("objects")
         } else {
             return Err(CliError::user(
                 "cannot locate cache directory; set LEEP_CACHE_DIR",

@@ -473,9 +473,11 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
             None
         }
     });
-    let mut failed = false;
+    // Like `gh auth status`: exit 1 when nothing is logged in, or the server
+    // asked about has no token, so scripts can test it.
+    let mut failed = out.is_empty() || (ctx.server.is_some() && token_source.is_none());
     if ctx.json {
-        failed = out.iter().any(|h| h.state != "ok");
+        failed |= out.iter().any(|h| h.state != "ok");
         print_json(&StatusOut {
             store: path.display().to_string(),
             hosts: out,
