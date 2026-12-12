@@ -9,6 +9,7 @@
 //! | PUT  | `/v1/blobs/{hash}` | raw bytes | 204; 400 if `Hash::of_blob(body) != hash` |
 //! | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
 //! | POST | `/v1/blobs/missing` | [`MissingBlobsRequest`] | [`MissingBlobsResponse`]; 400 if over [`MAX_MISSING_BLOBS`] hashes |
+//! | POST | `/v1/blobs/batch` | [`BlobBatchRequest`] | many blobs in one `application/octet-stream` answer, framed as [`crate::blob_batch`] says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap [`MAX_BLOB_BATCH_BYTES`]) unless it is the first; 400 if over [`MAX_BLOB_BATCH`] hashes; advertised as [`FEATURE_BLOB_BATCH`]; a query, so a read token may call it (ADR 0111) |
 //! | POST | `/v1/changesets` | [`Changeset`] | [`CreateChangesetResponse`] (with `notices` for the creator's session, ADR 0096) |
 //! | GET  | `/v1/changesets/{id}` | – | [`ChangesetInfo`] (`id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`; the answer then carries [`RESOLVED_HEADER`]; ADR 0082) |
 //! | GET  | `/v1/refs` | – | [`RefsResponse`] |
@@ -188,7 +189,8 @@
 //! <token>` on every endpoint except `GET /v1/health` and `GET /v1/ready`,
 //! which stay public for load balancers and orchestrator probes. A missing or unknown token is 401 with
 //! `WWW-Authenticate: Bearer`. A `read` token may call every `GET` endpoint and
-//! `POST /v1/blobs/missing` (a query); any other request with it is 403. A
+//! `POST /v1/blobs/missing` and `POST /v1/blobs/batch` (queries); any other
+//! request with it is 403. A
 //! `write` token may call everything. A server without a tokens file accepts
 //! all requests and ignores the header. Both failures use [`ErrorResponse`].
 //! This adds behavior only; no type or path changed (FORMATS.md, rule 4).
@@ -577,6 +579,11 @@ pub const FEATURE_CHANGESET_RESCUE: &str = "changeset-rescue";
 /// never stored.
 pub const FEATURE_LAND_CLEAN_BLOBS: &str = "land-clean-blobs";
 
+/// In [`ReadyResponse::features`]: the server answers `POST
+/// /v1/blobs/batch` (ADR 0111). A client asks only a server that names it,
+/// and fetches blob by blob from any other.
+pub const FEATURE_BLOB_BATCH: &str = "blob-batch";
+
 /// One store that failed its readiness check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadyFailure {
@@ -607,6 +614,26 @@ pub struct MissingBlobsRequest {
 pub struct MissingBlobsResponse {
     /// The subset of requested hashes the server does not have.
     pub missing: Vec<Hash>,
+}
+
+/// Most hashes one `POST /v1/blobs/batch` may ask for (ADR 0111). Each is
+/// a blob read, so the list is bounded like the bytes.
+pub const MAX_BLOB_BATCH: usize = 1024;
+
+/// Most blob bytes one `POST /v1/blobs/batch` answer carries, and its
+/// default: enough that a checkout of small files needs few round trips,
+/// small enough that the server holds little per request. A single blob
+/// larger than this still comes, alone, when it is first in the list.
+pub const MAX_BLOB_BATCH_BYTES: u64 = 8 << 20;
+
+/// Body of `POST /v1/blobs/batch` (ADR 0111).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobBatchRequest {
+    pub hashes: Vec<Hash>,
+    /// The client's own byte budget for the answer; the server takes the
+    /// smaller of this and [`MAX_BLOB_BATCH_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

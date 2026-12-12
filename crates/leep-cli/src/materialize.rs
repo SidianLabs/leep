@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use leep_core::api::FileInfo;
@@ -108,7 +108,26 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
             check_not_in_the_way(&abs, path, &info.content)?;
         }
     }
-    fetch_all(ctx, todo.iter().map(|(_, info)| (info.content, info.size)))?;
+    let mut seen = HashSet::new();
+    let missing: Vec<(Hash, u64)> = todo
+        .iter()
+        .map(|(_, info)| (info.content, info.size))
+        .filter(|(h, _)| seen.insert(*h) && !ctx.cache.has(h))
+        .collect();
+    let downloads = Progress::new(
+        "downloading",
+        missing.len(),
+        std::io::stderr().is_terminal(),
+    );
+    // Many blobs to a request where the server can (ADR 0111); whatever
+    // that leaves out is fetched one by one, in parallel, by `fetch_all`.
+    // Both count towards the one progress line.
+    ctx.cache
+        .prefetch(&ctx.client, missing.iter().map(|(h, _)| *h), &|| {
+            downloads.bump()
+        });
+    fetch_all(ctx, missing, &|| downloads.bump())?;
+    drop(downloads);
     if !stale.is_empty() || !todo.is_empty() {
         ctx.wc.state.materializing = Some(target);
         ctx.wc.save_state()?;
@@ -126,7 +145,7 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
         ctx.wc.state.files.remove(&path);
     }
 
-    let progress = Progress::new(todo.len(), std::io::stderr().is_terminal());
+    let progress = Progress::new("checking out", todo.len(), std::io::stderr().is_terminal());
     for (path, info) in todo {
         let abs = ctx.wc.abs_for_write(path)?;
         let data = ctx.cache.fetch(&ctx.client, &info.content)?;
@@ -157,39 +176,50 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
     Ok(stats)
 }
 
-/// A checkout writing more files than this shows its progress.
+/// A checkout downloading or writing more files than this shows its
+/// progress.
 const PROGRESS_MIN_FILES: usize = 200;
 
-/// One `checking out N/M files` line on stderr, redrawn in place, for a
-/// checkout of more than `PROGRESS_MIN_FILES` files when stderr is a
-/// terminal (as `term` decides for stdout); otherwise silent, so scripts and
-/// `--json` output stay clean. The line is cleared when dropped, on success
-/// or error alike.
+/// One `VERB N/M files` line on stderr (`downloading`, then `checking
+/// out`), redrawn in place, for more than `PROGRESS_MIN_FILES` files when
+/// stderr is a terminal (as `term` decides for stdout); otherwise silent, so
+/// scripts and `--json` output stay clean. The line is cleared when
+/// dropped, on success or error alike.
 struct Progress {
+    verb: &'static str,
     total: usize,
     step: usize,
     on: bool,
+    done: AtomicUsize,
 }
 
 impl Progress {
-    fn new(total: usize, stderr_is_tty: bool) -> Self {
+    fn new(verb: &'static str, total: usize, stderr_is_tty: bool) -> Self {
         Self {
+            verb,
             total,
             step: (total / 100).max(1),
             on: stderr_is_tty && total > PROGRESS_MIN_FILES,
+            done: AtomicUsize::new(0),
         }
     }
 
     /// The redraw for `done` files, at most about a hundred per checkout.
     fn line(&self, done: usize) -> Option<String> {
         (self.on && (done.is_multiple_of(self.step) || done == self.total))
-            .then(|| format!("\r\x1b[Kchecking out {done}/{} files", self.total))
+            .then(|| format!("\r\x1b[K{} {done}/{} files", self.verb, self.total))
     }
 
     fn tick(&self, done: usize) {
         if let Some(l) = self.line(done) {
             eprint!("{l}");
         }
+    }
+
+    /// One more file done, from any thread: the batch prefetch and the
+    /// parallel per-blob downloads both count here.
+    fn bump(&self) {
+        self.tick(self.done.fetch_add(1, Ordering::Relaxed) + 1);
     }
 }
 
@@ -235,16 +265,24 @@ const BLOB_MIN_RATE: u64 = 32 * 1024;
 const MAX_BLOB_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Bring every blob of `blobs` (hash and size) into the cache, verified,
-/// downloading the missing ones up to `LEEP_DOWNLOAD_JOBS` at a time. A
+/// downloading the missing ones up to `LEEP_DOWNLOAD_JOBS` at a time and
+/// calling `downloaded` after each one it stores. A
 /// download that fails transiently is tried again ([`fetch_retrying`]);
 /// any other failure, or the last try's, fails the call, no new download
 /// starts after it, and downloads waiting to try again give up. The error
 /// is the earliest blob's among those that failed on their own, not one
 /// cut short by another's failure.
-fn fetch_all(ctx: &Ctx, blobs: impl IntoIterator<Item = (Hash, u64)>) -> Result<()> {
-    let mut seen = HashSet::new();
-    let unique: Vec<(Hash, u64)> = blobs.into_iter().filter(|(h, _)| seen.insert(*h)).collect();
+fn fetch_all(
+    ctx: &Ctx,
+    blobs: impl IntoIterator<Item = (Hash, u64)>,
+    downloaded: &(dyn Fn() + Sync),
+) -> Result<()> {
     let (cache, client) = (&ctx.cache, &ctx.client);
+    let mut seen = HashSet::new();
+    let unique: Vec<(Hash, u64)> = blobs
+        .into_iter()
+        .filter(|(h, _)| seen.insert(*h) && !cache.has(h))
+        .collect();
     let jobs = jobs_from_env("LEEP_DOWNLOAD_JOBS", DOWNLOAD_JOBS);
     for_each_parallel_stoppable(&unique, jobs, |(h, size), stop| {
         let stopped = || stop.load(Ordering::Relaxed);
@@ -255,6 +293,9 @@ fn fetch_all(ctx: &Ctx, blobs: impl IntoIterator<Item = (Hash, u64)>) -> Result<
             || cache.fetch_within(client, h, timeout).map(drop),
             |d| nap(d, &stopped),
         );
+        if r.is_ok() {
+            downloaded();
+        }
         match r {
             // Another blob failed and set the flag; its error is the one
             // to report, not this blob's last transient one.
@@ -684,9 +725,10 @@ mod tests {
 
     #[test]
     fn progress_shows_only_for_big_checkouts_on_a_terminal() {
-        assert_eq!(Progress::new(868, false).line(868), None, "not a terminal");
-        assert_eq!(Progress::new(200, true).line(200), None, "small checkout");
-        let p = Progress::new(868, true);
+        let new = |total, tty| Progress::new("checking out", total, tty);
+        assert_eq!(new(868, false).line(868), None, "not a terminal");
+        assert_eq!(new(200, true).line(200), None, "small checkout");
+        let p = new(868, true);
         assert_eq!(
             p.line(344).as_deref(),
             Some("\r\x1b[Kchecking out 344/868 files")
@@ -694,6 +736,23 @@ mod tests {
         assert_eq!(p.line(345), None, "throttled between steps");
         assert!(p.line(868).unwrap().ends_with("868/868 files"));
         std::mem::forget(p); // no clear-line escape in test output
+    }
+
+    #[test]
+    fn progress_counts_downloads_from_every_thread() {
+        let p = Progress::new("downloading", 868, false);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| (0..217).for_each(|_| p.bump()));
+            }
+        });
+        assert_eq!(p.done.load(Ordering::Relaxed), 868);
+        let p = Progress::new("downloading", 868, true);
+        assert_eq!(
+            p.line(868).as_deref(),
+            Some("\r\x1b[Kdownloading 868/868 files")
+        );
+        std::mem::forget(p);
     }
 
     #[test]

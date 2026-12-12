@@ -109,6 +109,13 @@ pub struct Data {
     pub notes: Vec<AddNoteRequest>,
     /// The query of every `GET /v1/notes`, in order.
     pub note_queries: Vec<HashMap<String, String>>,
+    /// Advertise `blob-batch` in `GET /v1/ready` and answer `POST
+    /// /v1/blobs/batch` (ADR 0111). Off, the mock is an older server.
+    pub batch: bool,
+    /// Most blobs one batch answer carries, to make the client ask again.
+    pub batch_cap: Option<usize>,
+    /// The hashes of every batch request received.
+    pub batches: Vec<Vec<Hash>>,
 }
 
 pub type Shared = Arc<Mutex<Data>>;
@@ -294,7 +301,9 @@ impl Mock {
             .route("/v1/land", post(land))
             .route("/v1/review-requests", get(list_review_requests))
             .route("/v1/review-requests/{id}", get(get_review_request))
-            .route("/v1/notes", get(list_notes).post(add_note));
+            .route("/v1/notes", get(list_notes).post(add_note))
+            .route("/v1/ready", get(ready))
+            .route("/v1/blobs/batch", post(blob_batch));
         let app = match tokens {
             Some(t) => router.layer(axum::middleware::from_fn_with_state(t, gate)),
             None => router,
@@ -1717,4 +1726,42 @@ async fn list_notes(
         .map(|(i, n)| note_entry(i as u64 + 1, n))
         .collect();
     Json(NotesResponse { notes, next: None })
+}
+
+/// 404 unless `batch` is on, like a server from before `/v1/ready` named
+/// features; with it, ready and naming `blob-batch`.
+async fn ready(State(s): State<Shared>) -> Resp<ReadyResponse> {
+    if !s.lock().unwrap().batch {
+        return Err(err(StatusCode::NOT_FOUND, "no such route"));
+    }
+    Ok(Json(ReadyResponse {
+        status: "ready".into(),
+        failed: vec![],
+        features: vec![FEATURE_BLOB_BATCH.into()],
+    }))
+}
+
+/// `POST /v1/blobs/batch`: corrupt blobs get garbage, `fail_blobs` are
+/// answered (only per-blob GETs fail), at most `batch_cap` blobs.
+async fn blob_batch(
+    State(s): State<Shared>,
+    Json(req): Json<BlobBatchRequest>,
+) -> Result<Vec<u8>, (StatusCode, Json<ErrorResponse>)> {
+    let mut d = s.lock().unwrap();
+    if !d.batch {
+        return Err(err(StatusCode::NOT_FOUND, "no such route"));
+    }
+    d.batches.push(req.hashes.clone());
+    let mut out = leep_core::blob_batch::Encoder::new();
+    for (sent, h) in req.hashes.iter().enumerate() {
+        if d.batch_cap.is_some_and(|c| sent >= c) {
+            break;
+        }
+        match d.blobs.get(h) {
+            None => out.missing(h),
+            Some(_) if d.corrupt.contains(h) => out.blob(h, b"definitely not the right bytes"),
+            Some(b) => out.blob(h, b),
+        }
+    }
+    Ok(out.finish())
 }

@@ -62,6 +62,8 @@ json_types! {
     RebaseResponse,
     LandResponse,
     SearchResponse,
+    // Added later; appended so earlier inputs keep their type.
+    BlobBatchRequest,
 }
 
 /// The first byte picks the type; the rest is the body.
@@ -163,6 +165,7 @@ fn routes() -> Vec<Route> {
     vec![
         route(get, "/v1/health", &[]),
         route(post, "/v1/blobs/missing", &[]),
+        route(post, "/v1/blobs/batch", &[]),
         route(get, "/v1/blobs/{}", &["$blob"]),
         route(put, "/v1/blobs/{}", &["$blob"]),
         route(post, "/v1/changesets", &[]),

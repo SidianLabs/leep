@@ -7,18 +7,29 @@
 //! Only display paths read them; nothing takes a cached changeset as proof
 //! that a server has it.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use leep_core::api::ChangesetInfo;
-use leep_core::{ChangesetId, Hash};
+use leep_core::api::{ChangesetInfo, FEATURE_BLOB_BATCH, MAX_BLOB_BATCH};
+use leep_core::{blob_batch, ChangesetId, Hash};
 
 use crate::client::Client;
 use crate::error::{CliError, Result};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Batch requests [`Cache::prefetch`] keeps in flight. A few, so the
+/// transfer of one answer overlaps the server's reads for the next.
+const BATCH_JOBS: usize = 4;
+
+/// `LEEP_BLOB_BATCH=0` turns batched downloads off, to compare or to work
+/// around a proxy that mangles them.
+fn batch_enabled() -> bool {
+    std::env::var("LEEP_BLOB_BATCH").map_or(true, |v| v.trim() != "0")
+}
 
 #[derive(Clone, Debug)]
 pub struct Cache {
@@ -50,6 +61,11 @@ impl Cache {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Whether `h` has a cache entry, without reading or verifying it.
+    pub fn has(&self, h: &Hash) -> bool {
+        self.path(h).exists()
     }
 
     fn path(&self, h: &Hash) -> PathBuf {
@@ -144,6 +160,90 @@ impl Cache {
             let _ = fs::remove_file(&tmp);
         })?;
         Ok(())
+    }
+
+    /// Bring the blobs of `hashes` that are not cached into the cache with
+    /// `POST /v1/blobs/batch` (ADR 0111), many to a request and
+    /// [`BATCH_JOBS`] requests at a time; returns how many it stored. Best
+    /// effort: on a server without the feature, a failed request, an answer
+    /// that does not decode, or a blob left out or not hashing to its hash,
+    /// those blobs stay uncached for [`Cache::fetch`] to get one by one,
+    /// which reports any error. So nothing is trusted here that `fetch`
+    /// would not verify, and an old server costs one `GET /v1/ready`.
+    /// `stored` is called once per blob it keeps, from any thread.
+    pub fn prefetch(
+        &self,
+        client: &Client,
+        hashes: impl IntoIterator<Item = Hash>,
+        stored: &(dyn Fn() + Sync),
+    ) -> usize {
+        let mut seen = HashSet::new();
+        let todo: Vec<Hash> = hashes
+            .into_iter()
+            .filter(|h| seen.insert(*h) && !self.path(h).exists())
+            .collect();
+        if todo.len() < 2 || !batch_enabled() {
+            return 0;
+        }
+        match client.server_features() {
+            Ok(f) if f.iter().any(|f| f == FEATURE_BLOB_BATCH) => {}
+            _ => return 0,
+        }
+        let per = todo.len().div_ceil(BATCH_JOBS).clamp(1, MAX_BLOB_BATCH);
+        let lists: Vec<&[Hash]> = todo.chunks(per).collect();
+        let kept = AtomicUsize::new(0);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..BATCH_JOBS.min(lists.len()) {
+                s.spawn(|| {
+                    while let Some(list) = lists.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let n = self.fetch_batches(client, list, stored);
+                        kept.fetch_add(n, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        kept.into_inner()
+    }
+
+    /// Ask for `list` in batches until every blob is answered, or an
+    /// answer brings nothing new; returns how many blobs it stored.
+    fn fetch_batches(
+        &self,
+        client: &Client,
+        list: &[Hash],
+        on_stored: &(dyn Fn() + Sync),
+    ) -> usize {
+        let mut stored = 0;
+        let mut left: Vec<Hash> = list.to_vec();
+        while !left.is_empty() {
+            let Ok(bytes) = client.get_blobs(&left, None) else {
+                break;
+            };
+            let Ok(entries) = blob_batch::decode(&bytes) else {
+                break;
+            };
+            let asked: HashSet<Hash> = left.iter().copied().collect();
+            let mut answered = HashSet::new();
+            for e in entries {
+                if !asked.contains(e.hash()) {
+                    continue; // never asked for: not kept
+                }
+                answered.insert(*e.hash());
+                // A bad blob is not kept; `fetch` asks again and says why.
+                if let blob_batch::Entry::Blob(h, data) = e {
+                    if self.put(&h, data).is_ok() {
+                        stored += 1;
+                        on_stored();
+                    }
+                }
+            }
+            if answered.is_empty() {
+                break;
+            }
+            left.retain(|h| !answered.contains(h));
+        }
+        stored
     }
 
     /// Cached bytes, downloading (and verifying) on a miss.

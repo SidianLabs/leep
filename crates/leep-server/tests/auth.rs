@@ -178,6 +178,12 @@ async fn read_token_reads_but_cannot_mutate() {
     assert_eq!(r.status, StatusCode::OK, "blobs/missing is a query");
     let resp: MissingBlobsResponse = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(resp.missing, vec![h]);
+    let q = BlobBatchRequest {
+        hashes: vec![h],
+        max_bytes: None,
+    };
+    let r = call(&app, Method::POST, "/v1/blobs/batch", t, json(&q)).await;
+    assert_eq!(r.status, StatusCode::OK, "blobs/batch is a query");
 
     let cas = CasRefRequest {
         expected: None,
