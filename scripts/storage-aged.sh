@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # The aged storage measurement: Leep's on-disk size at rest, after the
 # search retention lapsed, against Git's for the same history (target: at
-# most 2x). docs/PERFORMANCE.md ("Aged storage") has the procedure and the
-# results; ADR 0109 the design it measures.
+# most 2x), on the design of ADR 0109.
 #
 # The corpus is the land-driven one of ADR 0106, 0107 and 0109: Leep's own
 # history at 89fb9ad, then 2,000 generated one-file edits imported five at
@@ -80,8 +79,13 @@ meta_create() { # NAME [TEMPLATE]
             psql "$PG_ADMIN" -Atqc "CREATE DATABASE $(pg_name "$1")"
         fi
     else
-        rm -f "$WORK/$1.db"
-        [ -z "${2:-}" ] || cp "$WORK/$2.db" "$WORK/$1.db"
+        rm -f "$WORK/$1.db" "$WORK/$1.db-wal" "$WORK/$1.db-shm"
+        if [ -n "${2:-}" ]; then
+            # Fold the write-ahead log in first: a copy of the main file
+            # alone loses the last writes.
+            sql "$2" "PRAGMA wal_checkpoint(TRUNCATE)" >/dev/null
+            cp "$WORK/$2.db" "$WORK/$1.db"
+        fi
     fi
 }
 
@@ -89,7 +93,7 @@ meta_drop() {
     if [ "$BACKEND" = postgres ]; then
         psql "$PG_ADMIN" -Atqc "DROP DATABASE IF EXISTS $(pg_name "$1")"
     else
-        rm -f "$WORK/$1.db"
+        rm -f "$WORK/$1.db" "$WORK/$1.db-wal" "$WORK/$1.db-shm"
     fi
 }
 
@@ -260,6 +264,8 @@ corpus() {
     git -C "$g" config user.name "Dev"
     git -C "$g" config user.email "dev@example.org"
     git -C "$g" config commit.gpgsign false
+    # No automatic gc repacking under the importer's reads.
+    git -C "$g" config gc.auto 0
     # One line of a text file changed: a word of it replaced by another
     # word of the same file. Seeded, with fixed dates, so the commits are
     # the same on every run.
@@ -366,8 +372,15 @@ land() {
     while [ "$i" -le "$EDITS" ]; do
         sha=$(sed -n "${i}p" "$WORK/git/.edits")
         before=$(metric "$warmed")
-        "$LEEP_BIN/leep-git" import --meta "$meta" --blobs "file://$dir/blobs" \
-            --git-dir "$WORK/git" --rev "$sha" --set-ref main >>"$dir/import.log" 2>&1
+        # An import that fails is retried: it resumes where it stopped.
+        local try
+        for try in 1 2 3; do
+            "$LEEP_BIN/leep-git" import --meta "$meta" --blobs "file://$dir/blobs" \
+                --git-dir "$WORK/git" --rev "$sha" --set-ref main >>"$dir/import.log" 2>&1 && break
+            [ "$try" -lt 3 ] || die "leep-git import of $sha failed; see $dir/import.log"
+            log "land: import of $sha failed (try $try); again"
+            sleep 1
+        done
         # Each head warmed before the next moves the ref.
         local n=0
         while [ "$(metric "$warmed")" = "$before" ]; do
