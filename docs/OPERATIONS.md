@@ -2492,10 +2492,11 @@ grow with every blob ever stored. A claim older than `--grace` plus
 dry run), and the rows left are those of blobs uploaded or checked within
 that window. A claim an upload rewrites while the prune runs keeps its new
 time; rows that do not decode are kept and reported by `verify`. On
-Postgres the space comes back after autovacuum. A one-off run with a short
-`--grace` prunes more, but it also condemns every blob those claims named,
-so it gives up nothing the run would not anyway (ADR 0012, "Pruning
-claims").
+Postgres the space comes back after autovacuum. A one-off run with a
+shorter `--grace` than the usual one prunes more, so the next normal run
+may condemn a blob a client was recently told exists; that client gets
+"missing blob" and uploads it again. Nothing a changeset references is
+ever lost (ADR 0012, "Pruning claims").
 
 Signals: a burst of 400 "missing blob" right after a condemn is normal (clients
 retry by re-uploading); 409 on `PUT /v1/blobs/{hash}` means a collect was

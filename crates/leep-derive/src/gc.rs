@@ -1360,10 +1360,13 @@ async fn condemn_leased(
 ///
 /// A claim only keeps `condemn` from picking its blob, and only while it is
 /// at or after `started_at - grace`, so one older than this run's cutoff
-/// already protects nothing here or in any later run on a clock no further
-/// behind than the fence (which must cover clock skew, ADR 0012). A run
-/// with a shorter grace prunes more, but it also condemns every blob those
-/// claims named, so it loses nothing it was not already giving up.
+/// already protects nothing here, nor in a later run whose clock reads no
+/// more than the fence earlier. Claims are outside GC's safety argument
+/// (ADR 0012): one pruned too early, by a run with a shorter grace than
+/// the next or on a clock that steps back further than the fence, can let
+/// a later run condemn a blob a client was told exists. The client then
+/// hears "missing blob" and uploads it again; nothing a changeset
+/// references is ever lost.
 ///
 /// Each delete is conditional on the value read: a claim an upload or a
 /// dedup check rewrites between the listing and the delete carries a newer
@@ -2465,6 +2468,8 @@ mod tests {
         let meta = Arc::new(RefreshingMeta {
             inner,
             refresh: race.clone(),
+            steal: Default::default(),
+            stolen: Default::default(),
         });
         let blobs = Arc::new(MemoryBlobStore::new());
         let r = Repo::new(blobs.clone(), meta);
@@ -2503,11 +2508,99 @@ mod tests {
         assert!(claim_at(&r, &orphan).await.is_none());
     }
 
+    /// A run that loses the gc lease part way through the prune stops before
+    /// its next delete; the claims it did not reach are pruned by the next.
+    #[tokio::test(start_paused = true)]
+    async fn a_prune_that_loses_the_lease_stops_and_the_next_finishes() {
+        use std::sync::atomic::Ordering;
+        let steal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let meta = Arc::new(RefreshingMeta {
+            inner: MemoryMetaStore::new(),
+            refresh: Default::default(),
+            steal: steal.clone(),
+            stolen: Default::default(),
+        });
+        let r = Repo::new(Arc::new(MemoryBlobStore::new()), meta.clone());
+        let t = now();
+        let n = 2 * PRUNE_PAGE;
+        let rows: Vec<DerivedRow> = (0..n)
+            .map(|i| {
+                let key = Hash::of_blob(format!("claim {i}").as_bytes());
+                DerivedRow::new(BLOB_CLAIM, key, time_value(t - 100 * HOUR))
+            })
+            .collect();
+        r.meta().put_derived_many(&rows).await.unwrap();
+        steal.store(true, Ordering::SeqCst);
+        let e = condemn(&r, &opts(24, false), &TestClock::at(t))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, Error::Conflict(_)), "{e}");
+        let left = r.meta().count_derived(BLOB_CLAIM).await.unwrap();
+        assert_eq!(left, (n - PRUNE_PAGE) as u64, "only the first page went");
+
+        steal.store(false, Ordering::SeqCst);
+        meta.stolen.store(false, Ordering::SeqCst);
+        let rep = condemn(&r, &opts(24, false), &TestClock::at(t))
+            .await
+            .unwrap();
+        assert_eq!(rep.claims_pruned, left);
+        assert_eq!(r.meta().count_derived(BLOB_CLAIM).await.unwrap(), 0);
+    }
+
+    /// A run with a short grace prunes the claims of blobs it keeps for
+    /// another reason (here an unknown modification time). A later run with
+    /// a longer grace may then condemn such a blob although a client was
+    /// told it exists within that grace: the client is told "missing blob"
+    /// and uploads it again, which rescues it. Nothing referenced is lost.
+    #[tokio::test]
+    async fn a_short_grace_prune_costs_at_most_a_reupload() {
+        let (r, blobs) = setup();
+        let t = now();
+        let data = Bytes::from_static(b"kept by unknown age\n");
+        let blob = blobs.put(data.clone()).await.unwrap();
+        blobs.set_modified(&blob, None);
+        r.meta()
+            .put_derived(BLOB_CLAIM, &blob, time_value(t - 3 * HOUR))
+            .await
+            .unwrap();
+        let short = condemn(&r, &opts(1, false), &TestClock::at(t))
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                short.kept_unknown_mtime,
+                short.claims_pruned,
+                short.condemned
+            ),
+            (1, 1, 0),
+            "{short:?}"
+        );
+        // The store now reports an old modification time (say a repack).
+        blobs.set_modified(&blob, Some(t - 100 * HOUR));
+        let normal = condemn(&r, &opts(24, false), &TestClock::at(t + 60))
+            .await
+            .unwrap();
+        assert_eq!(
+            (normal.kept_by_claim, normal.condemned),
+            (0, 1),
+            "{normal:?}"
+        );
+        // The client's next check hears "missing" and it uploads again.
+        assert_eq!(r.missing_blobs(&[blob]).await.unwrap(), [blob]);
+        r.put_blob(data).await.unwrap();
+        assert!(!r.blob_condemned_now(&blob).await.unwrap());
+        assert!(r.missing_blobs(&[blob]).await.unwrap().is_empty());
+    }
+
     /// Rewrites the claim of one blob with the current time just before a
     /// conditional delete of claims runs, as a racing request would.
     struct RefreshingMeta {
         inner: MemoryMetaStore,
         refresh: Arc<Mutex<Option<Hash>>>,
+        /// When set, listing a second page of claims makes the gc lease
+        /// lost: renewals then answer that another holder has it.
+        steal: Arc<std::sync::atomic::AtomicBool>,
+        stolen: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -2579,10 +2672,52 @@ mod tests {
             after: Option<Hash>,
             limit: usize,
         ) -> Result<Vec<(Hash, Bytes)>> {
+            use std::sync::atomic::Ordering;
+            if kind == BLOB_CLAIM && after.is_some() && self.steal.load(Ordering::SeqCst) {
+                self.stolen.store(true, Ordering::SeqCst);
+                // Let the renewer find the lease gone.
+                tokio::time::sleep(crate::gc_lease::GC_LEASE_RENEW * 2).await;
+            }
             self.inner.list_derived(kind, after, limit).await
         }
         async fn delete_derived_keys(&self, kinds: &[&str], keys: &[Hash]) -> Result<u64> {
             self.inner.delete_derived_keys(kinds, keys).await
+        }
+        fn supports_leases(&self) -> bool {
+            true
+        }
+        async fn lease(
+            &self,
+            key: &leep_core::LeaseKey,
+            timing: leep_core::LeaseTiming,
+        ) -> Result<Option<leep_core::Lease>> {
+            self.inner.lease(key, timing).await
+        }
+        async fn acquire_lease(
+            &self,
+            claim: &leep_core::LeaseClaim<'_>,
+            timing: leep_core::LeaseTiming,
+        ) -> Result<leep_core::Lease> {
+            self.inner.acquire_lease(claim, timing).await
+        }
+        async fn renew_leases(
+            &self,
+            holder: &str,
+            held: &[(leep_core::LeaseKey, u64)],
+            timing: leep_core::LeaseTiming,
+        ) -> Result<Vec<Option<Duration>>> {
+            if self.stolen.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(vec![None; held.len()]);
+            }
+            self.inner.renew_leases(holder, held, timing).await
+        }
+        async fn release_lease(
+            &self,
+            key: &leep_core::LeaseKey,
+            holder: &str,
+            epoch: u64,
+        ) -> Result<bool> {
+            self.inner.release_lease(key, holder, epoch).await
         }
         async fn delete_derived_values(&self, kind: &str, rows: &[(Hash, Bytes)]) -> Result<u64> {
             let take = self.refresh.lock().unwrap().take();

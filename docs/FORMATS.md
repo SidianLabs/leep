@@ -1713,9 +1713,10 @@ ADR 0012 adds the three GC kinds in the table above (`blob-claim-v1` already
 existed under ADR 0008 with the same encoding). All use the blob hash as the
 key and fixed-width big-endian integers, so rows are readable without postcard.
 A blob is condemned iff `condemned > rescue` (a missing rescue row counts as
-less than any condemnation); rows were never deleted (collect now prunes a
-deleted blob's fence rows and condemn expired claims, ADR 0012 "Pruning" and
-"Pruning claims"), and a new condemnation of
+less than any condemnation). Collect deletes a deleted blob's condemnation,
+rescue, doom and doom-seen rows 30 days after the delete, and condemn deletes
+claims older than its grace plus fence (ADR 0012 "Pruning" and "Pruning
+claims"); a new condemnation of
 the same blob is written strictly later than the previous one. Golden bytes are
 asserted in `leep-derive` (`row_encodings_are_stable`); changing an encoding
 means a new kind name (`-v2`).
