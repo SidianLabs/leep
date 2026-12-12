@@ -53,8 +53,10 @@ use std::time::{Duration, Instant};
 
 use leep_core::{ChangesetId, Error, FileKind, Hash, LeaseKey, Result, TreeEntry};
 
-use super::index::{Counters, BLOB_KIND, RETIRED_BLOB_KIND, TREE_KIND};
-use super::trigram::BlobRow;
+use super::index::{
+    keyframe_cache_key, Counters, BLOB_KIND, KEYFRAME_KIND, RETIRED_BLOB_KIND, TREE_KIND,
+};
+use super::trigram::{BlobRow, TreeRow};
 use crate::gc_lease::{self, GcLease};
 use crate::Repo;
 
@@ -80,6 +82,9 @@ const FORCE_EVERY: Duration = Duration::from_secs(24 * 3600);
 /// Tree nodes the backfill remembers as checked; past it, it forgets them
 /// all and checks again (a full walk of the current heads).
 const VERIFIED_CAP: usize = 1 << 20;
+/// Directory filters one read asks for when the backfill checks that they
+/// resolve: a dense one is 64 KiB.
+const FILTER_READS: usize = 64;
 /// Attempts at deriving a deleted row again before leaving it to the next
 /// pass.
 const RESTORE_TRIES: usize = 3;
@@ -953,7 +958,7 @@ impl Repo {
                     .copied()
                     .collect();
                 if !want.is_empty() {
-                    let have = self.meta().derived_present(TREE_KIND, &want).await?;
+                    let have = self.filters_resolve(&want).await?;
                     lacking.extend(
                         want.into_iter()
                             .zip(have)
@@ -1122,10 +1127,48 @@ impl Repo {
         let roots: Vec<Hash> = roots.collect::<HashSet<_>>().into_iter().collect();
         let mut missing = HashSet::new();
         for chunk in roots.chunks(TREE_BATCH) {
-            let have = self.meta().derived_present(TREE_KIND, chunk).await?;
+            let have = self.filters_resolve(chunk).await?;
             missing.extend(chunk.iter().zip(have).filter(|(_, h)| !h).map(|(r, _)| *r));
         }
         Ok(missing)
+    }
+
+    /// Whether each of `trees` has a filter a search can read: stored (a
+    /// row, or a value in a live segment) and whole, or a patch whose
+    /// keyframe is stored. A patch on a keyframe that is gone counts as
+    /// missing (ADR 0109: keyframes expire), as it does for a search, and
+    /// what this process cached of it is forgotten, so the derivation that
+    /// follows reads the store instead of the cache. Keys are asked first;
+    /// only the filters present are read, a few at a time.
+    async fn filters_resolve(&self, trees: &[Hash]) -> Result<Vec<bool>> {
+        let mut have = self.meta().derived_present(TREE_KIND, trees).await?;
+        let present: Vec<usize> = (0..trees.len()).filter(|&i| have[i]).collect();
+        for chunk in present.chunks(FILTER_READS) {
+            let keys: Vec<Hash> = chunk.iter().map(|&i| trees[i]).collect();
+            let rows = self.meta().get_derived_many(TREE_KIND, &keys).await?;
+            let mut on: Vec<(usize, Hash)> = Vec::new();
+            for (&i, row) in chunk.iter().zip(rows) {
+                match row.as_deref().map(TreeRow::parse) {
+                    Some(Ok(TreeRow::Patch(p))) => on.push((i, p.base)),
+                    Some(_) => {}
+                    // Gone since the keys were asked.
+                    None => have[i] = false,
+                }
+            }
+            if on.is_empty() {
+                continue;
+            }
+            let bases: Vec<Hash> = on.iter().map(|(_, b)| *b).collect();
+            let stored = self.meta().derived_present(KEYFRAME_KIND, &bases).await?;
+            for ((i, base), ok) in on.into_iter().zip(stored) {
+                if !ok {
+                    have[i] = false;
+                    self.search_trees.remove(&trees[i]);
+                    self.search_trees.remove(&keyframe_cache_key(&base));
+                }
+            }
+        }
+        Ok(have)
     }
 
     /// Derive the missing filter of the tree node `tree` as the warmer

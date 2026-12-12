@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
-use leep_core::{Changeset, ChangesetId, FileKind, Hash, MetaStore, Result};
+use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, MetaStore, Result};
 
 use super::codec::{
     self, SealRow, SegmentRef, COL_BLOB_KEYFRAME, COL_BLOB_TRIGRAMS, COL_TREE_KEYFRAME,
@@ -170,8 +170,8 @@ async fn dead_bytes(
             .unwrap()
             .values
             .iter()
-            .filter(|(k, c, _)| dead(k, *c))
-            .map(|(_, _, n)| u64::from(*n))
+            .filter(|v| dead(&v.key, v.col))
+            .map(|v| u64::from(v.bytes))
             .sum();
         out.push((*s, n));
     }
@@ -571,6 +571,223 @@ async fn the_age_rule_rewrites_a_segment_dead_for_long_enough() {
     let p = settle(&r, &o, &mut st, None).await;
     assert_eq!((p.expired, p.dead_bytes), (0, 0), "{p:?}");
     assert_eq!(answers(&r, id).await, want);
+}
+
+/// Commit deleting `paths` on `main` after `prev`, derived.
+async fn delete_files(r: &Repo, prev: ChangesetId, paths: &[String]) -> ChangesetId {
+    let changes = paths
+        .iter()
+        .map(|p| {
+            (
+                leep_core::RepoPath::new(p.as_str()).unwrap(),
+                FileChange::Delete,
+            )
+        })
+        .collect();
+    let id = r
+        .create_changeset(Changeset {
+            parents: vec![prev],
+            author: "t".into(),
+            timestamp: 1,
+            message: "delete".into(),
+            changes,
+            extra: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    r.meta()
+        .cas_ref("main", Some(prev), Some(id))
+        .await
+        .unwrap();
+    r.derive_search(id).await.unwrap();
+    id
+}
+
+/// Each sealed patch of the family names a keyframe a live segment holds.
+async fn patches_resolve(r: &Repo) {
+    let f = fresh(r);
+    let blob_kf = sealed(r, COL_BLOB_KEYFRAME).await;
+    let tree_kf = sealed(r, COL_TREE_KEYFRAME).await;
+    for k in sealed(r, COL_BLOB_TRIGRAMS).await {
+        if let Some(v) = f.meta().get_derived(BLOB_KIND, &k).await.unwrap() {
+            if let Some(b) = StoredBlob::parse(&v).ok().and_then(|s| s.base()) {
+                assert!(blob_kf.contains(&b), "blob {k} patches on a lost keyframe");
+            }
+        }
+    }
+    for k in sealed(r, COL_TREE_TRIGRAMS).await {
+        if let Some(v) = f.meta().get_derived(TREE_KIND, &k).await.unwrap() {
+            if let Ok(TreeRow::Patch(p)) = TreeRow::parse(&v) {
+                assert!(
+                    tree_kf.contains(&p.base),
+                    "tree {k} patches on a lost keyframe"
+                );
+            }
+        }
+    }
+}
+
+/// No segment holds unnamed blob keyframes (all of `kf` but `named`) of
+/// 5% of its bytes or more: the age rule would have rewritten it.
+async fn unnamed_under_floor(r: &Repo, kf: &HashSet<Hash>, named: Hash) {
+    let m = manifest(r).await;
+    for (s, n) in dead_bytes(r, &m, &|k, col| {
+        col == COL_BLOB_KEYFRAME && kf.contains(k) && *k != named
+    })
+    .await
+    {
+        assert!(n * 20 < u64::from(s.data_len), "{n} of {}", s.data_len);
+    }
+}
+
+/// A keyframe stays sealed while a kept patch (in a segment or a row) or a
+/// row of its own names it, and is left out one delay after the last one
+/// went, counted from a pass after it went: not by the rewrite that drops
+/// its patches (ADR 0109). Unnamed keyframes are dead bytes to the age
+/// rule: under 5% of a segment they stay until more of it dies.
+#[tokio::test]
+async fn a_keyframe_is_dropped_a_delay_after_its_last_patch() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let mut st = CompactState::default();
+    let hook = feature_hook(Arc::default());
+    // Small segments: a keyframe is over 5% of the one holding it.
+    let o = CompactOptions {
+        content_max_rows: 6,
+        content_expire_after: Some(Duration::from_millis(300)),
+        content_expire_floor: 1,
+        ..opts(Mode::Retire)
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    let blob_kf = sealed(&r, COL_BLOB_KEYFRAME).await;
+    let tree_kf = sealed(&r, COL_TREE_KEYFRAME).await;
+    assert!(!blob_kf.is_empty() && !tree_kf.is_empty());
+    // Patches of the two edited files' versions, before they go.
+    let all_rows = {
+        let f = fresh(&r);
+        let mut out = Vec::new();
+        for k in sealed(&r, COL_BLOB_TRIGRAMS).await {
+            let v = f.meta().get_derived(BLOB_KIND, &k).await.unwrap().unwrap();
+            if let Ok(StoredBlob::Patch(_)) = StoredBlob::parse(&v) {
+                out.push((k, v));
+            }
+        }
+        out
+    };
+    assert!(!all_rows.is_empty());
+    // The directories of the edited files go: every blob patch, and the
+    // two directories' filters, are dead.
+    let gone: Vec<String> = (0..5)
+        .flat_map(|f| [format!("src/d1/f{f}.rs"), format!("src/d2/f{f}.rs")])
+        .collect();
+    let head = delete_files(&r, *ids.last().unwrap(), &gone).await;
+    let want = answers(&r, head).await;
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        ..o
+    };
+    // Retention deletes the dead rows.
+    let l = live(&r).await;
+    let dead: Vec<Hash> = rows(&r)
+        .await
+        .keys()
+        .filter(|(_, k)| !l.live(k))
+        .map(|(_, k)| *k)
+        .collect();
+    r.row_meta()
+        .delete_derived_keys(&KINDS, &dead)
+        .await
+        .unwrap();
+    let p = settle(&r, &o, &mut st, Some(&hook)).await;
+    assert!(p.merges + p.expired > 0, "{p:?}");
+    // No rewrite drops a keyframe the pass it finds it unnamed.
+    assert_eq!(sealed(&r, COL_BLOB_KEYFRAME).await, blob_kf);
+    assert_eq!(sealed(&r, COL_TREE_KEYFRAME).await, tree_kf);
+    // A delay on, the age rule has left every dead patch out ...
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    assert!(
+        sealed(&r, COL_BLOB_TRIGRAMS)
+            .await
+            .iter()
+            .all(|k| all_rows.iter().all(|(d, _)| d != k)),
+        "the dead patches were left out"
+    );
+    // A dead patch written again as a row names its keyframe.
+    let (kept, kept_row) = all_rows[0].clone();
+    let kept_base = StoredBlob::parse(&kept_row).unwrap().base().unwrap();
+    r.row_meta()
+        .put_derived(BLOB_KIND, &kept, kept_row)
+        .await
+        .unwrap();
+    // ... and another on, the keyframes they named.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    let blob_after = sealed(&r, COL_BLOB_KEYFRAME).await;
+    let tree_after = sealed(&r, COL_TREE_KEYFRAME).await;
+    assert!(blob_after.contains(&kept_base), "a row names it");
+    assert!(blob_after.len() < blob_kf.len(), "unnamed keyframes went");
+    unnamed_under_floor(&r, &blob_after, kept_base).await;
+    // The dead directories' filters are kept, and the keyframes they name.
+    assert_eq!(tree_after, tree_kf);
+    patches_resolve(&r).await;
+    assert_eq!(answers(&r, head).await, want);
+    // Once the row goes, its keyframe is unnamed again, and a delay on is
+    // dead to the expiry rules: no segment keeps unnamed keyframes over the
+    // floor.
+    r.row_meta()
+        .delete_derived_keys(&[BLOB_KIND], &[kept])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    let blob_last = sealed(&r, COL_BLOB_KEYFRAME).await;
+    assert!(blob_last.is_subset(&blob_after));
+    unnamed_under_floor(&r, &blob_last, Hash::of_blob(b"none")).await;
+    // Nothing more to do.
+    let again = settle(&r, &o, &mut st, Some(&hook)).await;
+    assert_eq!(
+        (again.sealed_segments, again.merges, again.expired),
+        (0, 0, 0),
+        "{again:?}"
+    );
+    patches_resolve(&r).await;
+    assert_eq!(answers(&r, head).await, want);
+}
+
+/// In `build`, every keyframe keeps its row, so none is left out however
+/// long its patches are gone: its row would only be sealed again.
+#[tokio::test]
+async fn a_keyframe_with_its_own_row_is_kept() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let mut st = CompactState::default();
+    let o = CompactOptions {
+        content_expire_after: Some(Duration::from_millis(100)),
+        content_expire_floor: 1,
+        ..opts(Mode::Build)
+    };
+    settle(&r, &o, &mut st, None).await;
+    let blob_kf = sealed(&r, COL_BLOB_KEYFRAME).await;
+    let gone: Vec<String> = (0..5)
+        .flat_map(|f| [format!("src/d1/f{f}.rs"), format!("src/d2/f{f}.rs")])
+        .collect();
+    let head = delete_files(&r, *ids.last().unwrap(), &gone).await;
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        ..o
+    };
+    settle(&r, &o, &mut st, None).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let p = settle(&r, &o, &mut st, None).await;
+    assert!(
+        blob_kf.is_subset(&sealed(&r, COL_BLOB_KEYFRAME).await),
+        "{p:?}"
+    );
+    let again = settle(&r, &o, &mut st, None).await;
+    assert_eq!((again.sealed_segments, again.merges), (0, 0), "{again:?}");
+    patches_resolve(&r).await;
+    let _ = answers(&r, head).await;
 }
 
 /// A row rewritten as another patch (here the whole set) of what its

@@ -9,3 +9,8 @@
   retention window within about a day (ADR 0109). New metrics
   `leep_derived_segment_expiries_total{trigger}` and
   `leep_derived_segment_dead_bytes`.
+- **Changed.** Code search keyframes in `content-v1` segments are left out
+  once no stored patch has named them for
+  `--derived-segments-expire-after` (a day by default) and they have no
+  row; retention's directory filter backfill derives a filter again when
+  it is a patch on a keyframe that is gone (ADR 0109).

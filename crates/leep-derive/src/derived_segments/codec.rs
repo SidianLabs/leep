@@ -242,8 +242,10 @@ impl Family {
         (1 << COL_BLOB_KEYFRAME) | (1 << COL_TREE_KEYFRAME)
     }
 
-    /// Bit `c` for every column a merge never leaves out, live or not
-    /// (`content-v1`): the keyframes, and the directory filters. A stored
+    /// Bit `c` for every column a merge keeps whether retention keeps the
+    /// key live or not (`content-v1`): the keyframes, which the compactor
+    /// leaves out only once no stored patch names them (ADR 0109), and the
+    /// directory filters. A stored
     /// directory filter must mean its whole subtree's filters are stored
     /// (`search::index`, `tree_row_unstored`), and filters die from the root
     /// down in no order a merge can follow, so a dead filter left out could

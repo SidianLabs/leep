@@ -452,6 +452,10 @@ struct FamilyState {
     /// rule's floor at every pass since, from when this process first saw
     /// it.
     dead_since: HashMap<Hash, Instant>,
+    /// `content-v1`: keyframes (by column and key) live segments hold that
+    /// no stored patch in a live segment named at any pass since, from
+    /// when this process first saw them so.
+    unnamed_since: HashMap<(u8, Hash), Instant>,
     /// The family's live segments (with their column masks) the carried work
     /// above accounts for: those live at its listing, and those this
     /// process published since. A live segment outside it (another server's pass,
@@ -463,18 +467,39 @@ struct FamilyState {
 /// A `content-v1` segment's values as an expiry judges them.
 #[derive(Debug, Default)]
 pub(crate) struct Profile {
-    /// Each value: its key and column, and about the bytes of the data blob
-    /// it takes.
-    pub(crate) values: Vec<(Hash, u8, u32)>,
+    pub(crate) values: Vec<Valued>,
+}
+
+/// One value of a segment, as a [`Profile`] holds it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Valued {
+    pub(crate) key: Hash,
+    pub(crate) col: u8,
+    /// About the bytes of the data blob it takes.
+    pub(crate) bytes: u32,
+    /// The keyframe it stands on, if it is a patch: its keyframe column and
+    /// key.
+    pub(crate) base: Option<(u8, Hash)>,
 }
 
 impl Profile {
     /// The profile of a segment from its index and data, every value
     /// decoded (so a profile is also a whole read).
     pub(crate) fn of(idx: &codec::SegmentIndex, data: &SegmentData) -> Result<Profile> {
+        let fam = codec::family(idx.family);
         let values = codec::read_all_sized(idx, data)?
             .into_iter()
-            .map(|(k, c, _, n)| (k, c, n))
+            .map(|(key, col, v, bytes)| {
+                let base = fam
+                    .and_then(|f| f.column(col))
+                    .and_then(|c| Some((keyframe_column(col)?, c.equal.base(&v)?)));
+                Valued {
+                    key,
+                    col,
+                    bytes,
+                    base,
+                }
+            })
             .collect();
         Ok(Profile { values })
     }
@@ -484,6 +509,15 @@ impl Profile {
         let idx = codec::decode_index(&enc.index.0, &enc.index.1)?;
         let data = codec::decode_data(&idx, &enc.data.0, enc.data.1.clone())?;
         Profile::of(&idx, &data)
+    }
+}
+
+/// The keyframe column a `content-v1` patch of column `col` stands on.
+fn keyframe_column(col: u8) -> Option<u8> {
+    match col {
+        codec::COL_BLOB_TRIGRAMS => Some(codec::COL_BLOB_KEYFRAME),
+        codec::COL_TREE_TRIGRAMS => Some(codec::COL_TREE_KEYFRAME),
+        _ => None,
     }
 }
 
@@ -772,6 +806,11 @@ pub(crate) struct Pass<'a> {
     /// Keys read at once when sealing or retiring `content-v1` rows, kept
     /// near [`READ_BYTES`] a read.
     read_step: usize,
+    /// `content-v1`: keyframes no stored patch names for long enough: a
+    /// merge leaves them out (ADR 0109).
+    unnamed: HashSet<(u8, Hash)>,
+    /// When this family's part of the pass started, on the state's clock.
+    begun: Instant,
     report: PassReport,
 }
 
@@ -848,6 +887,8 @@ impl<'a> Pass<'a> {
                 Keys::Changesets => opts.batch.max(1),
                 Keys::Content => CONTENT_FIRST_STEP.min(opts.batch.max(1)),
             },
+            unnamed: HashSet::new(),
+            begun: Instant::now(),
             report,
         };
         if !p.report.newer_manifest {
@@ -947,7 +988,11 @@ impl<'a> Pass<'a> {
     }
 
     async fn run_family(&mut self, state: &mut FamilyState) -> Result<()> {
+        self.begun = Instant::now();
         self.check_live(state).await?;
+        if self.fam.keys == Keys::Content {
+            self.keyframe_names(state).await?;
+        }
         let now = Instant::now();
         let live: HashSet<Hash> = self.man.live.iter().map(|s| s.index).collect();
         state.live_since.retain(|h, _| live.contains(h));
@@ -1363,23 +1408,44 @@ impl<'a> Pass<'a> {
     }
 
     /// The columns of `key` a seal may take: every column of a changeset
-    /// family; in `content-v1` the keyframes always (a live patch may stand
-    /// on the keyframe of a version no head holds), and a blob or tree row
-    /// only while retention keeps it live.
+    /// family; in `content-v1` the keyframes always (a merge leaves out
+    /// only those without a row, so a dropped one is not sealed again unless
+    /// a derivation writes it again), and a blob or tree row only while
+    /// retention keeps it live.
     fn keep_mask(&self, key: &Hash) -> u64 {
-        match (self.fam.keys, &self.live) {
-            (Keys::Changesets, _) => u64::MAX,
-            (Keys::Content, Some(l)) if l.live(key) => u64::MAX,
-            (Keys::Content, Some(_)) => self.fam.keyframe_mask(),
-            (Keys::Content, None) => u64::MAX,
+        match self.fam.keys {
+            Keys::Changesets => u64::MAX,
+            Keys::Content => self.row_mask(key) | self.fam.keyframe_mask(),
         }
     }
 
-    /// The columns of `key` a merge keeps: [`Pass::keep_mask`], and in
-    /// `content-v1` every directory filter too, live or not
-    /// ([`Family::merge_kept_mask`]).
+    /// `content-v1`: the row columns (not keyframes) of `key` retention
+    /// keeps: all while it is live or liveness is not known.
+    fn row_mask(&self, key: &Hash) -> u64 {
+        let rows = !self.fam.keyframe_mask();
+        match &self.live {
+            Some(l) if !l.live(key) => 0,
+            _ => rows,
+        }
+    }
+
+    /// The columns of `key` a merge keeps: in `content-v1` the rows
+    /// retention keeps, every directory filter, live or not
+    /// ([`Family::merge_kept_mask`]), and every keyframe but those no
+    /// stored patch has named for long enough ([`Pass::keyframe_names`]).
     fn merge_keep_mask(&self, key: &Hash) -> u64 {
-        self.keep_mask(key) | self.fam.merge_kept_mask()
+        match self.fam.keys {
+            Keys::Changesets => u64::MAX,
+            Keys::Content => {
+                let mut m = self.row_mask(key) | self.fam.merge_kept_mask();
+                for col in [codec::COL_BLOB_KEYFRAME, codec::COL_TREE_KEYFRAME] {
+                    if self.unnamed.contains(&(col, *key)) {
+                        m &= !bit(col);
+                    }
+                }
+                m
+            }
+        }
     }
 
     /// Whether the ref log has not moved since the walk this pass judges
@@ -2297,10 +2363,10 @@ impl<'a> Pass<'a> {
     fn dead_bytes(&self, s: &SegmentRef, p: &Profile, by_liveness: bool) -> u64 {
         p.values
             .iter()
-            .filter(|(k, col, _)| {
-                !s.has(*col) || (by_liveness && self.merge_keep_mask(k) & bit(*col) == 0)
+            .filter(|v| {
+                !s.has(v.col) || (by_liveness && self.merge_keep_mask(&v.key) & bit(v.col) == 0)
             })
-            .map(|(_, _, n)| u64::from(*n))
+            .map(|v| u64::from(v.bytes))
             .sum()
     }
 
@@ -2328,6 +2394,18 @@ impl<'a> Pass<'a> {
             };
             let dead = self.dead_bytes(&s, &p, by_liveness);
             total_dead += dead;
+            // Keyframes whose delay runs (ADR 0109) count toward the age
+            // rule's floor, so its clock runs beside theirs.
+            let pending: u64 = p
+                .values
+                .iter()
+                .filter(|v| {
+                    s.has(v.col)
+                        && state.unnamed_since.contains_key(&(v.col, v.key))
+                        && !self.unnamed.contains(&(v.col, v.key))
+                })
+                .map(|v| u64::from(v.bytes))
+                .sum();
             let len = u64::from(s.data_len);
             if dead > 0 && dead.saturating_mul(3) >= len {
                 out.insert(s.index, Expiry::Dead);
@@ -2337,15 +2415,16 @@ impl<'a> Pass<'a> {
                 continue;
             }
             let floor = (self.opts.content_expire_floor as u64).max(len / 20);
-            if dead == 0 || dead < floor {
+            if dead + pending == 0 || dead + pending < floor {
                 state.dead_since.remove(&s.index);
                 continue;
             }
             let since = *state.dead_since.entry(s.index).or_insert(now);
-            if self
-                .opts
-                .content_expire_after
-                .is_some_and(|after| now.duration_since(since) >= after)
+            if dead >= floor
+                && self
+                    .opts
+                    .content_expire_after
+                    .is_some_and(|after| now.duration_since(since) >= after)
             {
                 out.insert(s.index, Expiry::Aged);
             }
@@ -2354,6 +2433,140 @@ impl<'a> Pass<'a> {
             self.report.dead_bytes = total_dead;
             metrics::gauge!("leep_derived_segment_dead_bytes", "family" => self.fam.name)
                 .set(total_dead as f64);
+        }
+        Ok(out)
+    }
+
+    /// `content-v1`: which keyframes a stored patch names (ADR 0109). A
+    /// keyframe is named by a patch value of a live segment (from the
+    /// segments' profiles) or by a patch row. One that no live segment's
+    /// patch has named at any pass for the keyframe delay
+    /// ([`CompactOptions::content_expire_after`], a day by default), counted
+    /// from an earlier pass, has no row of its own, and no patch row names,
+    /// goes in [`Pass::unnamed`] for merges to leave out. Rows are read
+    /// only when there is such a keyframe. One with a row of its own is
+    /// kept: its row would be sealed again (in `build`, every keyframe has
+    /// one). A keyframe found due but named by a row (its own or a patch's)
+    /// starts its delay again, so rows are read about once a delay. So a
+    /// keyframe is dropped at least a delay after the last pass that saw a
+    /// patch on it, which covers a derivation that read a patch on it and
+    /// writes another (`Chain::On`). While some live segment's values are
+    /// not known, every keyframe counts as named.
+    async fn keyframe_names(&mut self, state: &mut FamilyState) -> Result<()> {
+        self.unnamed.clear();
+        let mut named: HashSet<(u8, Hash)> = HashSet::new();
+        let mut held: HashSet<(u8, Hash)> = HashSet::new();
+        for s in self.man.live.clone() {
+            if self.unreadable.contains(&s.index) {
+                state.unnamed_since.clear();
+                return Ok(());
+            }
+            let Some(p) = self.profile_of(&s, state).await? else {
+                state.unnamed_since.clear();
+                return Ok(());
+            };
+            for v in &p.values {
+                if !s.has(v.col) {
+                    continue;
+                }
+                if let Some(b) = v.base {
+                    named.insert(b);
+                }
+                if self.fam.keyframe_mask() & bit(v.col) != 0 {
+                    held.insert((v.col, v.key));
+                }
+            }
+        }
+        let now = self.begun;
+        let delay = self
+            .opts
+            .content_expire_after
+            .unwrap_or(DEFAULT_EXPIRE_AFTER);
+        state
+            .unnamed_since
+            .retain(|k, _| held.contains(k) && !named.contains(k));
+        let mut due: Vec<(u8, Hash)> = Vec::new();
+        for k in held.iter().filter(|k| !named.contains(k)) {
+            let since = *state.unnamed_since.entry(*k).or_insert(now);
+            if since < now && now.duration_since(since) >= delay {
+                due.push(*k);
+            }
+        }
+        if due.is_empty() {
+            return Ok(());
+        }
+        // Keyframes without a row of their own may still be named by a
+        // patch row.
+        due.sort_unstable();
+        let mut rowless: Vec<(u8, Hash)> = Vec::new();
+        for col in [codec::COL_BLOB_KEYFRAME, codec::COL_TREE_KEYFRAME] {
+            let Some(kind) = codec::column_kind(self.fam.id, col) else {
+                continue;
+            };
+            let keys: Vec<Hash> = due
+                .iter()
+                .filter(|(c, _)| *c == col)
+                .map(|(_, k)| *k)
+                .collect();
+            for chunk in keys.chunks(self.opts.batch.max(1)) {
+                let have = self.repo.row_meta().derived_present(kind, chunk).await?;
+                for (k, h) in chunk.iter().zip(have) {
+                    if h {
+                        // Named again (by its own row): the delay starts
+                        // over, so rows are not read every pass.
+                        state.unnamed_since.insert((col, *k), now);
+                    } else {
+                        rowless.push((col, *k));
+                    }
+                }
+            }
+        }
+        if !rowless.is_empty() {
+            let by_rows = self.named_by_rows().await?;
+            for k in rowless {
+                if by_rows.contains(&k) {
+                    state.unnamed_since.insert(k, now);
+                } else {
+                    self.unnamed.insert(k);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The keyframes the patch rows of the family's kinds stand on, every
+    /// row read (a few keys at a time, as a seal reads them).
+    async fn named_by_rows(&mut self) -> Result<HashSet<(u8, Hash)>> {
+        let mut out = HashSet::new();
+        for c in self.fam.columns {
+            let Some(kf) = keyframe_column(c.id) else {
+                continue;
+            };
+            let mut after = None;
+            loop {
+                let page = self
+                    .repo
+                    .row_meta()
+                    .list_derived_keys(c.kind, after, 10_000)
+                    .await?;
+                let Some(last) = page.last().copied() else {
+                    break;
+                };
+                after = Some(last);
+                let mut at = 0;
+                while at < page.len() {
+                    let part = &page[at..(at + self.read_step).min(page.len())];
+                    at += part.len();
+                    let got = self.repo.row_meta().get_derived_many(c.kind, part).await?;
+                    let read: usize = got.iter().flatten().map(|v| v.len()).sum();
+                    self.adapt_step(read);
+                    for v in got.into_iter().flatten() {
+                        if let Some(b) = c.equal.base(&v) {
+                            out.insert((kf, b));
+                        }
+                    }
+                }
+            }
         }
         Ok(out)
     }

@@ -586,6 +586,15 @@ impl<V, const BUDGET: usize> SizedCache<V, BUDGET> {
             .insert(hash, value, size, self.budget);
     }
 
+    /// Forget `hash`'s entry, if any.
+    pub(crate) fn remove(&self, hash: &Hash) {
+        let mut m = self.inner.lock().unwrap();
+        if let Some((_, size)) = m.new.remove(hash) {
+            m.new_bytes = m.new_bytes.saturating_sub(size);
+        }
+        m.old.remove(hash);
+    }
+
     /// Bytes the entries hold, as counted when they were inserted.
     #[cfg(test)]
     pub(crate) fn held_bytes(&self) -> usize {

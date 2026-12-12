@@ -319,12 +319,13 @@ backfill's own rows, the filter derivations' batches and the blob rows a
 derivation stores on its own, and restores), and a lost lease stops the
 pass instead of counting a failure for every directory below.
 
-Not closed yet: a node counts as having a filter when its key is present
+A node counted as having a filter when its key was present
 (`derived_present`), so a root filter that is a patch on a keyframe since
-deleted counts as stored, and the backfill does not derive it again.
-Nothing deletes filter keyframes today; stage 3, which expires filters
-and keyframes at rest, must close this by checking a patch's keyframe
-before it counts a filter as present. In `--indexing
+deleted counted as stored, and the backfill did not derive it again.
+Closed with keyframe expiry ([ADR 0109](0109-content-segments-expire-at-rest.md)):
+a filter the backfill asks about counts as stored only when it is whole
+or its keyframe is stored too; a patch on a missing keyframe is derived
+again. In `--indexing
 lease` mode the retention lease is not an index lease: the pass may run on
 a server that does not hold the `search` lease, and derives as the warmer
 would. A `repair drop` of search kinds therefore takes the retention lease

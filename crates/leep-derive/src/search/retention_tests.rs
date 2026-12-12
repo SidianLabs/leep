@@ -7,9 +7,10 @@ use bytes::Bytes;
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
 use leep_core::{Changeset, ChangesetId, FileKind, Hash, MetaStore, Result};
 
-use super::index::{BLOB_KIND, RETIRED_BLOB_KIND, TREE_KIND};
+use super::index::{BLOB_KIND, KEYFRAME_KIND, RETIRED_BLOB_KIND, TREE_KIND};
 use super::retention::{RetentionOptions, RetentionState};
 use super::tests::{assert_closed, commit_files, Files};
+use super::trigram::TreeRow;
 use super::SearchQuery;
 use crate::Repo;
 
@@ -880,6 +881,62 @@ async fn a_checked_root_whose_filters_went_is_derived_again() {
         .unwrap();
     assert_eq!(back.filters, 6, "{back:?}");
     assert_eq!(assert_closed(&r, root, "head again").await, 6);
+}
+
+/// A root filter stored as a patch on a keyframe that is gone (keyframes
+/// expire at rest, ADR 0109) counts as missing, even while this process
+/// still caches the keyframe: the backfill derives the root again, and
+/// the quiet check finds nothing missing after.
+#[tokio::test]
+async fn a_root_patched_on_a_gone_keyframe_is_derived_again() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let ids = chain(&r, 3).await;
+    let head = *ids.last().unwrap();
+    let root = r.root_tree(head).await.unwrap();
+    let row = r
+        .meta()
+        .get_derived(TREE_KIND, &root)
+        .await
+        .unwrap()
+        .unwrap();
+    let TreeRow::Patch(p) = TreeRow::parse(&row).unwrap() else {
+        panic!("the head's root filter is not a patch")
+    };
+    // A search caches the root's filter and its keyframe.
+    let found = r.search(head, &SearchQuery::new("edit_2")).await.unwrap();
+    assert_eq!(found.matches.len(), 1);
+    let opts = RetentionOptions {
+        filters: true,
+        ..RetentionOptions::default()
+    };
+    let mut state = RetentionState::default();
+    let first = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert_eq!(first.filters, 0, "{first:?}");
+    r.meta()
+        .delete_derived_keys(&[KEYFRAME_KIND], &[p.base])
+        .await
+        .unwrap();
+    let back = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(!back.skipped, "{back:?}");
+    assert!(back.filters >= 1, "{back:?}");
+    assert_eq!(back.backfill_failed, 0, "{back:?}");
+    assert_closed(&r, root, "root derived again").await;
+    let quiet = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(quiet.skipped, "{quiet:?}");
+    let found = r.search(head, &SearchQuery::new("edit_2")).await.unwrap();
+    assert_eq!(found.matches.len(), 1);
 }
 
 /// Nodes checked before are checked again a day later: a blob row

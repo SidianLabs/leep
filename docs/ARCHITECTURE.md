@@ -240,7 +240,7 @@ way.
 | `derived-segments-v1` | one row per family (`changeset-v1`, ADR 0104; `changeset-v2`, ADR 0105; `content-v1`, ADR 0106): the family's live derived segments in publish order, each an index blob and a data blob in the blob store with a column mask, and retired segments' blobs; replaced only by `cas_derived` under the `derived-segments` lease | the segment view every `Repo` reads the six segmented kinds through; the compactor; blob GC, which unions every family's manifest and never condemns a live segment |
 | `gc-mark-segments-v1` | one row: the ordered list of live GC mark segments (blobs of sorted 32-byte hashes behind the object prefix `leep:gc-mark-segment-v1\0`), whether the `gc-mark-v1` rows still count, and retired segments; every prefix of the list is closed (ADR 0103) | incremental GC marks, which skip covered changesets and stop at marked tree nodes |
 | `blob-trigrams-v2` | per blob hash: sorted trigram set of a UTF-8 text blob up to 1 MiB (delta varints), or a "not indexed" marker, stored whole (the retired `blob-trigrams-v1` encoding, which is read where a blob has no v2 row) or as a patch (codes added and removed) on the set in `blob-trigrams-keyframe-v2` of the keyframe its predecessor (the file at the same path in the directory's predecessor) is on, while `patch² <= 128 × whole`; a probe costs at most two rows. Rows of blobs no ref head has held for `--search-retention` (14 days) are deleted and derived again on demand (ADR 0014, ADR 0102). A row, or a value in a derived segment of family `content-v1` (ADR 0106) | code search |
-| `blob-trigrams-keyframe-v2` | per blob hash: that blob's whole set, the base of patches; written before any patch on it, in its one encoding, so it never changes, and never retired (ADR 0102) | as above |
+| `blob-trigrams-keyframe-v2` | per blob hash: that blob's whole set, the base of patches; written before any patch on it, in its one encoding, so it never changes; never retired as a row (ADR 0102), and left out of derived segments once no stored patch has named it for a day (ADR 0109) | as above |
 | `git-blob-v1` / `git-tree-v1` | per blob hash / tree node hash: the 20-byte sha1 git gives the blob, or the git tree of the node (a subtree with no files left out); pure functions of content (ADR 0090) | git ids of a store's objects, the coming git wire protocol |
 | `git-commit-v1` | per changeset: the 20-byte sha1 of its git commit under the store's commit style, from its root tree's and its parents' git ids. Imported changesets reproduce their original commit; others carry `Leep-Changeset:` under the `trailer` style, the mirror's rule (ADR 0049, 0090). Derived on demand; deleted with its changeset by the sweep | as above |
 | `git-oid-v1` | per `Hash::of_object("git-oid", sha)`: kind byte (1 blob, 2 tree, 3 commit) and the 32-byte Leep hash; written beside each forward row; a lookup checks the forward row, so one whose changeset was swept answers "unknown" (ADR 0090) | finding the Leep object a git id names |
@@ -302,7 +302,9 @@ row retention keeps it live (a head now or within the window; keyframes
 always; superseded directory filters, which retention never deletes, stay
 rows), leaves out at merge the blob rows retention no longer keeps (never
 a directory filter, so a stored filter still means its subtree's are; the
-ref log is read again before each such merge is stored), rewrites a
+ref log is read again before each such merge is stored) and the keyframes
+no stored patch (a sealed value or a row) has named for
+`--derived-segments-expire-after` and that have no row, rewrites a
 segment alone once a third of its bytes are dead, or once its dead bytes
 stayed over 64 KiB and 5% of it for `--derived-segments-expire-after`
 (a day; [ADR 0109](adr/0109-content-segments-expire-at-rest.md)), merges small

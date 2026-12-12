@@ -71,6 +71,44 @@ aged}` (segments rewritten alone) and the gauge
 that knew what is live counted), and `PassReport::expired` /
 `dead_bytes`.
 
+### 2. Keyframes expire one delay after their last patch
+A keyframe (`blob-trigrams-keyframe-v2`, `tree-trigrams-keyframe-v2`) is
+read only through a patch that names it. The compactor keeps one while a
+**stored patch** names it: a patch value of a live segment (read from the
+segments' measured values, section 1, so no extra read) or a patch row of
+the column's kind. A keyframe with a row of its own is kept too: in
+`build` every keyframe keeps its row, which would only be sealed again.
+
+At every pass that knows what is live, the compactor starts a clock in
+memory for each sealed keyframe no live segment's patch names, and stops
+it when one does. A keyframe whose clock started at an earlier pass and
+has run for `--derived-segments-expire-after` (a day, also when the age
+rule is `off`), and that has no row, is checked against every patch row
+(listed and read in steps, only when such a keyframe exists); if none
+names it, merges leave it out and it is a dead value to section 1's
+rules. One found named by a row (its own, or a patch row) starts its
+clock again, so the rows are read about once a day at most. The clocks
+sample: a keyframe is dropped at least a day after the last pass that saw
+a patch on it (in a segment, or as a row when its clock fell due), never
+by the rewrite that left that patch out, and a derivation that
+read a patch on it a moment before (and writes another, `Chain::On`, which
+reuses a keyframe without writing it) has a day to store it. Keyframes
+whose clock runs count toward section 1's floor, so a segment's age clock
+runs beside theirs and the rewrite follows when they fall due; a segment
+whose unnamed keyframes stay under the floor keeps them until more of it
+dies. A segment whose values are not known (unreadable) stops every
+keyframe clock: an expiry is postponed, never brought forward. Keyframes
+are still sealed whenever they are rows (the seal never judges them).
+
+A keyframe can still go while a patch on it is stored: a derivation that
+held a patch's bytes for over a day, a patch written by a server that
+read an old view. Such a patch reads as not stored, as since ADR 0106 for
+a keyframe `repair drop` cleared: a search derives the row again, and a
+compare never counts it equal. Retention's filter backfill (ADR 0102,
+amended 2026-12-11) asked whether a root's filter key was present, which
+counted such a patch as stored; it now counts a filter as stored only when
+it is whole or its keyframe is stored, and derives it again otherwise.
+
 ## Consequences
 - No persisted format changes: no new kind, column, segment, manifest or
   row encoding; a rewritten segment is an ordinary segment. Older binaries
