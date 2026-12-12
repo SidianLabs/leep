@@ -36,7 +36,8 @@ pub(crate) async fn pack(
     let required_checks = config
         .checks
         .as_ref()
-        .map(|p| p.required(target).to_vec())
+        .and_then(|p| p.required_for(target))
+        .map(|r| r.checks.to_vec())
         .unwrap_or_default();
     let ask = ContextAsk {
         principal: crate::sessions::principal(&who),

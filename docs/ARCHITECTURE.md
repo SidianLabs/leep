@@ -1841,8 +1841,10 @@ ref is protected like a review ref, so it cannot be rewound below green.
 Red is derived at read time. `GET /v1/refs/{name}/culprits` walks the ref
 log, a page at a time (`limit`, `before`; at most 1,024 entries read to
 find `bad`'s land), to list the suspects, the lands in the range
-from `good` (default: green) to `bad`. It is never a verdict. Nothing here
-is on the land path.
+from `good` (default: green) to `bad`. It is never a verdict. Policy
+`patterns` (such as `review/*`) give matching refs required checks that
+`checks ref` and `checks status` report as missing, without a green ref or
+protection. Nothing here is on the land path.
 
 **Request path and limits** ([ADR 0020](adr/0020-request-limits.md)). A
 request passes, outermost first, through metrics, tracing, the request timeout,

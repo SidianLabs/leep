@@ -257,6 +257,8 @@ impl Repo {
             green_ref: green_name,
             green,
             required: required.to_vec(),
+            pattern: None,
+            missing: Vec::new(),
             behind,
             red,
         })

@@ -816,6 +816,43 @@ history` and it never moves again. To recover:
 3. Put the ref back in the policy and SIGHUP. The catch-up promotes green
    from the stored results.
 
+### Requiring checks on review refs
+
+Review refs come and go too fast to list one by one, so the checks policy
+takes patterns: a ref name prefix ending in `*`. To have every review ref
+require `test` and `clippy`:
+
+```json
+{ "refs": { "main": { "required": ["test", "clippy"] } },
+  "patterns": { "review/*": { "required": ["test", "clippy"] } } }
+```
+
+Write the file atomically and SIGHUP (the log says `checks policy changed`;
+at startup, `refs matching these patterns report their missing required
+checks`). The checks policy needs `--tokens-file`; give CI one token per
+check name as above. A ref takes its exact `refs` entry if it has one, else
+the longest matching pattern (`review/docs-*` before `review/*`). Known-good
+refs and tags never match.
+
+Patterns **only report**. They keep no `green/<ref>`, protect nothing (a
+review ref can still be moved back and deleted after its squash) and never
+refuse a land, whatever is missing or red. What changes is what agents see:
+
+- `leep checks ref review/x` lists `required: clippy, test`, `missing on
+  the head: clippy (no result yet)` until CI posts for the head, and
+  `review/x is red since ID (CHECK)` (exit 1) once a required check fails.
+- `leep checks status [REV] [--ref REF]` compares the changeset's results
+  with what the target ref (or `--ref`) requires: `required for review/x
+  (by pattern review/*): clippy, test` and `missing: clippy`.
+
+CI posts for review heads as it does for `main`: test the head of the
+review ref after each land and `leep checks post ID CHECK pass|fail`.
+`leep checks pending --ref 'review/*'` lists the review heads that still
+lack a result for the checks the CI token may post. A
+result is keyed by changeset, so the squash that later lands on `main` is
+a new changeset and is tested there again. Nothing makes a land wait for
+checks (ADR 0091); a missing or failing check is information, not a gate.
+
 ### Checking many refs on one small box
 
 An agent acting as CI for a swarm, or one small runner, often has to run
