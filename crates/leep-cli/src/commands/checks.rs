@@ -260,8 +260,22 @@ fn pending(r: &Remote, a: &PendingArgs) -> Result<i32> {
     }
     let by_head = heads_by_ref(r.client.refs()?.refs, &a.refs);
     let mut pending = Vec::new();
+    let mut unread = 0;
     for (head, refs) in &by_head {
-        let done = r.client.checks(head)?.checks;
+        // One unreadable head should not hide the rest of the list.
+        let done = match r.client.checks(head) {
+            Ok(c) => c.checks,
+            Err(e) => {
+                eprintln!(
+                    "leep: could not read the checks of {} ({}): {}",
+                    short(*head),
+                    refs.join(" "),
+                    e.message()
+                );
+                unread += 1;
+                continue;
+            }
+        };
         let missing = missing_checks(&wanted, done.iter().map(|c| c.check.as_str()));
         if !missing.is_empty() {
             pending.push(PendingHead {
@@ -277,13 +291,14 @@ fn pending(r: &Remote, a: &PendingArgs) -> Result<i32> {
         heads: by_head.len(),
         pending,
     };
+    let code = if unread > 0 { 1 } else { 0 };
     if r.json {
-        return print_json(&report).map(|_| 0);
+        return print_json(&report).map(|_| code);
     }
     for line in pending_lines(&report) {
         outln!("{line}");
     }
-    Ok(0)
+    Ok(code)
 }
 
 /// Group the refs matching any pattern (all but `green/*` when there are
