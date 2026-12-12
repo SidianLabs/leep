@@ -7,6 +7,7 @@
 //! `docs/ARCHITECTURE.md`.
 
 pub mod api;
+pub mod blob_batch;
 pub mod build;
 pub mod changeset;
 pub mod check;
