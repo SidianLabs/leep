@@ -448,10 +448,22 @@ pub fn notice_lines(notices: &[leep_core::api::Notice]) -> Vec<String> {
                 line.push_str(
                     ": your duplicate landed this task; check whether your work is still needed",
                 );
+            } else if n.level == "possible_duplicate" {
+                line.push_str(&duplicate_hint(n));
             }
             line
         })
         .collect()
+}
+
+/// Who to settle a possible duplicate with, and how: before two agents
+/// both finish the task, not at review (ADR 0096 amendment).
+fn duplicate_hint(n: &leep_core::api::Notice) -> String {
+    let who = n
+        .principal
+        .as_deref()
+        .map_or_else(|| "its owner".to_string(), |p| format!("{p:?}"));
+    format!(": maybe the same task; agree with {who} who does it before you go on")
 }
 
 /// A `landed` notice for a land by a session with the same task key: the
@@ -632,6 +644,32 @@ mod tests {
         assert!(
             l.ends_with(r#"by task_key "BILL-42": your duplicate landed this task; check whether your work is still needed"#),
             "{l}"
+        );
+    }
+
+    /// A possible duplicate names who to settle it with.
+    #[test]
+    fn a_possible_duplicate_says_who_to_ask() {
+        use leep_core::api::{Notice, NoticeText};
+        let n = Notice {
+            level: "possible_duplicate".into(),
+            session: Some(41),
+            principal: Some("ada".into()),
+            changeset: None,
+            count: None,
+            by: Some("words".into()),
+            similarity: Some(75),
+            via: None,
+            landed_on: None,
+            untrusted: NoticeText {
+                title: "server: return reject reasons".into(),
+                ..Default::default()
+            },
+        };
+        let l = &notice_lines(&[n])[0];
+        assert_eq!(
+            l,
+            r#"notice: [possible_duplicate] session #41 of "ada" "server: return reject reasons" by words 75% alike: maybe the same task; agree with "ada" who does it before you go on"#
         );
     }
 

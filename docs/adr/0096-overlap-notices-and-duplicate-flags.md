@@ -352,3 +352,38 @@ Also in this change: `leep_task_start` asks once more for a context pack
 the server shed (`Leep-Refused`, ADR 0060) when its `Retry-After` is at
 most 2 s, so a task's first call carries its context on a briefly busy
 server; a longer pause, or a second shed, is reported as before.
+
+### Duplicates in other words (2026-12-12)
+Trigram similarity of 60% finds a paraphrase and little else. In wave 4
+two agents wrote one fix (reject reasons) in different files under
+titles that shared the telling words but not the phrasing, and nobody
+noticed until review. A declared session is now also flagged against a
+live one when their **telling words** overlap: title, approach and the
+words of the task key (`BILL-7-reject-reasons` gives `reject`,
+`reason`), lowercased, split on anything not a letter or digit, stemmed
+by stripping one of `ions`, `ion`, `ings`, `ing`, `ed`, `s`, without
+words under three letters, numbers, paths (compared on their own, as
+before) and a fixed list of plain words: function words, the verbs every
+change uses (`fix`, `add`, `update` ...), Leep's areas (`cli`,
+`server` ...) and the nouns of any change (`test`, `module`, `error`
+...). Two intents are flagged when they share at least 3 such words and
+those are at least 50% of the smaller intent's; intents that both name
+paths and share none are still other work. Such a notice says `by:
+words` (a new value of the existing free-form `by`; no field is added)
+with the overlap percent in `similarity`, and
+`leep_duplicate_sessions_flagged_total` gains `by = "words"`. Trigrams are
+tried first, so a paraphrase still says `by: similar`.
+
+The cost is the same 200 sessions already read for trigrams: a word set
+each, no index and no model. It runs only where trigrams did (a
+declaration, `GET /v1/sessions/{id}/overlaps`, the context pack). The
+plain-word list is what keeps the near miss of section 1 ("Fix the flaky
+login test in the auth module" against "... logout test in the billing
+module") apart; tests fix it, last wave's pair, a pair sharing one word
+(`duplicate`) and pairs sharing only area and plain words.
+
+Clients now say what to do about a `possible_duplicate`: the CLI ends
+its line with ": maybe the same task; agree with "<principal>" who does
+it before you go on", in `session start`, `who --overlaps` and every
+other command that prints notices. It stays advisory: nothing is
+blocked, and a false pair costs one line.

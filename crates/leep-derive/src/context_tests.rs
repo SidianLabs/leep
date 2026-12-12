@@ -213,6 +213,12 @@ async fn a_pack_holds_files_owners_history_live_work_and_duplicates() {
     // listed once, as a duplicate, with the path it works on.
     let mut a = a.clone();
     a.req.task_key = None;
+    // Without the key, the same task in other words is still one.
+    let reworded = r.context_pack(&a).await.unwrap();
+    assert!(reworded.in_flight.is_empty(), "{:?}", reworded.in_flight);
+    assert_eq!(reworded.duplicates[0].notice.by.as_deref(), Some("words"));
+    // Other work on the file is live work, not a duplicate.
+    a.req.task = "Log `parse_token` failures in the auth module".into();
     let other = r.context_pack(&a).await.unwrap();
     assert_eq!(other.in_flight.len(), 1, "{:?}", other.in_flight);
     let w = &other.in_flight[0];
