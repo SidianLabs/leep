@@ -1353,10 +1353,16 @@ pub enum EventKind {
     /// land, so a reader hears of a land on its paths even when no session
     /// ended with it.
     RefLanded,
+    /// A delegated identity was spawned (ADR 0112); the principal is the
+    /// parent, the subject `agent:<name>`.
+    AgentSpawned,
+    /// A delegated identity and its descendants were revoked; the
+    /// principal is the revoker.
+    AgentRevoked,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 8] = [
+    pub const ALL: [EventKind; 10] = [
         EventKind::SessionStarted,
         EventKind::SessionPaths,
         EventKind::SessionEnded,
@@ -1365,6 +1371,8 @@ impl EventKind {
         EventKind::NoteSuperseded,
         EventKind::ConflictPredicted,
         EventKind::RefLanded,
+        EventKind::AgentSpawned,
+        EventKind::AgentRevoked,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1377,6 +1385,8 @@ impl EventKind {
             EventKind::NoteSuperseded => "note.superseded",
             EventKind::ConflictPredicted => "conflict.predicted",
             EventKind::RefLanded => "ref.landed",
+            EventKind::AgentSpawned => "agent.spawned",
+            EventKind::AgentRevoked => "agent.revoked",
         }
     }
 
@@ -1651,7 +1661,7 @@ mod tests {
         assert_eq!(
             kinds.join(","),
             "session.started,session.paths,session.ended,note.added,note.endorsed,\
-             note.superseded,conflict.predicted,ref.landed"
+             note.superseded,conflict.predicted,ref.landed,agent.spawned,agent.revoked"
         );
         for k in EventKind::ALL {
             assert_eq!(EventKind::parse(k.as_str()).unwrap(), k);

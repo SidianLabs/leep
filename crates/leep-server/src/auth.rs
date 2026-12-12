@@ -18,6 +18,14 @@
 //! check names the token may post results for (ADR 0091; absent means none),
 //! and `"kind": "human"` or `"agent"` (absent means agent), who holds it:
 //! a note written with a human token is trusted as a person's (ADR 0098).
+//!
+//! Delegated identities (ADR 0112): `"spawn": true` lets a write token
+//! create child identities with `POST /v1/agents`; `"refs": [...]` (ref
+//! patterns, `review/*`) and `"paths": [...]` (path scopes) restrict what
+//! it and its children may land, move and attest. A presented token that is
+//! no tokens-file entry is looked up by digest in the metadata store's
+//! identity table; its grants are those stored at the spawn, narrowed again
+//! by its root's entry as the file says now.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -34,6 +42,8 @@ use leep_core::api::{error_code, ErrorResponse};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tracing::Instrument;
+
+use leep_core::agent::Grants;
 
 use crate::limits::{Quota, TokenLimits};
 use crate::reload::RuntimeConfig;
@@ -130,6 +140,20 @@ pub struct Principal {
     pub checks: Vec<String>,
     /// A person's token or an agent's (ADR 0098).
     pub kind: TokenKind,
+    /// Everything the identity may do (ADR 0112): `role`, `review` and
+    /// `checks` above, plus ref patterns, path scopes and `spawn`.
+    pub grants: Grants,
+    /// When the identity stops working, unix seconds.
+    pub expires: Option<i64>,
+    /// Root (a tokens-file entry) first, the principal last.
+    pub lineage: Vec<String>,
+}
+
+impl Principal {
+    /// Whether the principal came from the identity store, not the file.
+    pub fn delegated(&self) -> bool {
+        self.lineage.len() > 1
+    }
 }
 
 /// The request's [`Principal`], or `None` when authentication is off.
@@ -187,6 +211,17 @@ pub struct TokenEntry {
     /// server must understand this one before a file uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<TokenKind>,
+    /// Whether the token may spawn delegated identities (ADR 0112). Absent
+    /// means no; needs role write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<bool>,
+    /// Ref patterns the token may land on, move and attest (`main`,
+    /// `review/*`; ADR 0112). Absent means every ref.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs: Option<Vec<String>>,
+    /// Paths its changesets may change (ADR 0112). Absent means every path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
 }
 
 /// How far ahead `leep_tokens_expiring_soon` looks.
@@ -209,9 +244,24 @@ struct Known {
     review_for: bool,
     checks: Vec<String>,
     kind: TokenKind,
+    spawn: bool,
+    refs: Vec<String>,
+    paths: Vec<String>,
 }
 
 impl Known {
+    fn grants(&self) -> Grants {
+        Grants {
+            role: self.role.as_str().to_string(),
+            refs: self.refs.clone(),
+            paths: self.paths.clone(),
+            checks: self.checks.clone(),
+            review: self.review,
+            spawn: self.spawn,
+            review_for: self.review_for,
+        }
+    }
+
     fn expired(&self, now: jiff::Timestamp) -> bool {
         self.expires.is_some_and(|e| now >= e)
     }
@@ -252,6 +302,8 @@ pub struct AuthChange {
     pub checks_changed: Vec<String>,
     /// Became a person's token or an agent's (ADR 0098).
     pub kind_changed: Vec<String>,
+    /// Gained or lost `spawn`, ref patterns or path scopes (ADR 0112).
+    pub grants_changed: Vec<String>,
 }
 
 impl AuthChange {
@@ -293,6 +345,9 @@ pub fn generate(name: &str, role: Role) -> Result<(String, TokenEntry), String> 
         review_for: None,
         checks: None,
         kind: None,
+        spawn: None,
+        refs: None,
+        paths: None,
     };
     Ok((token, entry))
 }
@@ -322,6 +377,13 @@ impl Auth {
         for (i, t) in file.tokens.into_iter().enumerate() {
             if t.name.trim().is_empty() {
                 return Err(format!("token #{i}: empty name"));
+            }
+            if t.name.contains('/') {
+                return Err(format!(
+                    "token {:?}: names may not contain '/': it is reserved for delegated \
+                     identities, named <parent>/<name> (ADR 0112)",
+                    t.name
+                ));
             }
             if !names.insert(t.name.clone()) {
                 return Err(format!("duplicate token name {:?}", t.name));
@@ -368,6 +430,43 @@ impl Auth {
                     t.name
                 ));
             }
+            let spawn = t.spawn.unwrap_or(false);
+            if spawn && t.role != Role::Write {
+                return Err(format!(
+                    "token {:?}: spawn needs role write: a spawn is a write",
+                    t.name
+                ));
+            }
+            let mut refs = t.refs.unwrap_or_default();
+            for r in &refs {
+                leep_core::agent::check_ref_pattern(r).map_err(|e| {
+                    format!(
+                        "token {:?}: {}",
+                        t.name,
+                        e.to_string().trim_start_matches("invalid input: ")
+                    )
+                })?;
+            }
+            refs.sort();
+            refs.dedup();
+            let mut paths = Vec::new();
+            for p in t.paths.unwrap_or_default() {
+                let n = leep_core::agent::check_path_scope(&p).map_err(|e| {
+                    format!(
+                        "token {:?}: {}",
+                        t.name,
+                        e.to_string().trim_start_matches("invalid input: ")
+                    )
+                })?;
+                if n.is_empty() {
+                    // The whole tree: no restriction at all.
+                    paths.clear();
+                    break;
+                }
+                paths.push(n);
+            }
+            paths.sort();
+            paths.dedup();
             tokens.push(Known {
                 name: t.name,
                 role: t.role,
@@ -379,6 +478,9 @@ impl Auth {
                 review_for: t.review_for.unwrap_or(false),
                 checks,
                 kind: t.kind.unwrap_or_default(),
+                spawn,
+                refs,
+                paths,
             });
         }
         Ok(Auth { tokens })
@@ -502,6 +604,20 @@ impl Auth {
         if !humans.is_empty() {
             c.set("token-human", humans);
         }
+        let spawners: Vec<&String> = all.iter().filter(|k| k.spawn).map(|k| &k.name).collect();
+        if !spawners.is_empty() {
+            c.set("token-spawn", spawners);
+        }
+        let scoped: Vec<&&Known> = all
+            .iter()
+            .filter(|k| !k.refs.is_empty() || !k.paths.is_empty())
+            .collect();
+        if !scoped.is_empty() {
+            c.section("token-scopes", scoped.len());
+            for k in scoped {
+                c.str(&k.name).set("refs", &k.refs).set("paths", &k.paths);
+            }
+        }
     }
 
     /// What `newer` changes relative to `self`, each list sorted by name.
@@ -536,6 +652,9 @@ impl Auth {
             if o.kind != k.kind {
                 c.kind_changed.push(name.to_string());
             }
+            if o.spawn != k.spawn || o.refs != k.refs || o.paths != k.paths {
+                c.grants_changed.push(name.to_string());
+            }
         }
         c.removed = old
             .keys()
@@ -552,6 +671,7 @@ impl Auth {
             &mut c.review_changed,
             &mut c.checks_changed,
             &mut c.kind_changed,
+            &mut c.grants_changed,
         ] {
             list.sort();
         }
@@ -562,14 +682,45 @@ impl Auth {
     /// exit so timing does not reveal which digest matched.
     fn lookup(&self, token: &str) -> Option<&Known> {
         let presented = *blake3::hash(token.as_bytes()).as_bytes();
-        let mut found = None;
-        for k in &self.tokens {
-            if bool::from(k.digest.ct_eq(&presented)) {
-                found = Some(k);
-            }
-        }
-        found
+        ct_position(self.tokens.iter().map(|k| &k.digest), &presented)
+            .0
+            .map(|i| &self.tokens[i])
     }
+
+    /// The entry named `name`, the root of a delegated lineage.
+    fn by_name(&self, name: &str) -> Option<&Known> {
+        self.tokens.iter().find(|k| k.name == name)
+    }
+
+    /// What the entry `name` may do now and when it expires (unix
+    /// seconds), for the spawn of a child of a tokens-file entry.
+    pub fn grants_of(&self, name: &str) -> Option<(Grants, Option<i64>)> {
+        self.by_name(name)
+            .map(|k| (k.grants(), k.expires.map(|e| e.as_second())))
+    }
+
+    /// Whether `name` is a tokens-file entry: a spawn may not take it.
+    pub fn has_name(&self, name: &str) -> bool {
+        self.by_name(name).is_some()
+    }
+}
+
+/// The index of the digest equal to `presented`, compared with every one
+/// in constant time and without early exit, and how many were compared
+/// (always all of them; the tests hold the lookup to that).
+fn ct_position<'a>(
+    digests: impl Iterator<Item = &'a [u8; 32]>,
+    presented: &[u8; 32],
+) -> (Option<usize>, usize) {
+    let mut found = None;
+    let mut compared = 0;
+    for (i, d) in digests.enumerate() {
+        compared += 1;
+        if bool::from(d.ct_eq(presented)) {
+            found = Some(i);
+        }
+    }
+    (found, compared)
 }
 
 /// Mutating requests need `write`. `POST /v1/blobs/missing`, `POST
@@ -610,7 +761,15 @@ fn bearer(req: &Request) -> Option<&str> {
 /// Axum middleware enforcing [`Auth`]; `GET /v1/health` and `GET /v1/ready` stay public. Uses the
 /// config snapshot the request started with, so a token revoked mid-request
 /// does not change that request's answer, and the next request sees it.
-pub async fn require_token(mut req: Request, next: Next) -> Response {
+///
+/// A token that is no tokens-file entry is looked up by digest in the
+/// identity store (ADR 0112), after the file's scan, so a file token's
+/// answer never waits on the database.
+pub async fn require_token(
+    axum::extract::State(repo): axum::extract::State<Arc<leep_derive::Repo>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     if crate::is_probe(req.method(), req.uri().path()) {
         return next.run(req).await;
     }
@@ -625,54 +784,174 @@ pub async fn require_token(mut req: Request, next: Next) -> Response {
     let Some(auth) = &config.auth else {
         return next.run(req).await;
     };
-    let Some(known) = bearer(&req).and_then(|t| auth.lookup(t)) else {
-        return reject(
+    let unknown = || {
+        reject(
             StatusCode::UNAUTHORIZED,
             error_code::UNAUTHORIZED,
             "authentication required: missing or invalid bearer token",
-        );
+        )
     };
-    if known.expired(jiff::Timestamp::now()) {
-        let at = known.expires.map(|e| e.to_string()).unwrap_or_default();
-        tracing::debug!(token = known.name, expires = %at, "expired token refused");
-        metrics::counter!("leep_token_expired_requests_total", "token" => known.name.clone())
-            .increment(1);
-        return reject(
-            StatusCode::UNAUTHORIZED,
-            error_code::TOKEN_EXPIRED,
-            &format!("authentication required: token expired at {at}; ask for a new one"),
+    let Some(token) = bearer(&req) else {
+        return unknown();
+    };
+    let principal = match auth.lookup(token) {
+        Some(known) => match file_principal(known) {
+            Ok(p) => p,
+            Err(resp) => return *resp,
+        },
+        None => match delegated_principal(&repo, auth, token).await {
+            Ok(Some(p)) => p,
+            Ok(None) => return unknown(),
+            Err(resp) => return *resp,
+        },
+    };
+    if principal.role == Role::Read && needs_write(req.method(), req.uri().path()) {
+        tracing::debug!(
+            token = principal.name,
+            "read token refused on a mutating request"
         );
-    }
-    let Known {
-        name,
-        role,
-        author,
-        review,
-        review_for,
-        checks,
-        kind,
-        ..
-    } = known;
-    let role = *role;
-    if role == Role::Read && needs_write(req.method(), req.uri().path()) {
-        tracing::debug!(token = name, "read token refused on a mutating request");
         return reject(
             StatusCode::FORBIDDEN,
             error_code::FORBIDDEN,
             "token lacks write access",
         );
     }
-    let span = tracing::debug_span!("auth", token = name, role = role.as_str());
-    req.extensions_mut().insert(Principal {
-        name: name.to_string(),
-        role,
-        author: author.clone(),
-        review: *review,
-        review_for: *review_for,
-        checks: checks.clone(),
-        kind: *kind,
-    });
+    let span = tracing::debug_span!(
+        "auth",
+        token = principal.name,
+        role = principal.role.as_str()
+    );
+    req.extensions_mut().insert(principal);
     next.run(req).instrument(span).await
+}
+
+fn expired_token(name: &str, at: &str) -> Response {
+    tracing::debug!(token = name, expires = %at, "expired token refused");
+    metrics::counter!("leep_token_expired_requests_total", "token" => name.to_string())
+        .increment(1);
+    reject(
+        StatusCode::UNAUTHORIZED,
+        error_code::TOKEN_EXPIRED,
+        &format!("authentication required: token expired at {at}; ask for a new one"),
+    )
+}
+
+fn file_principal(known: &Known) -> Result<Principal, Box<Response>> {
+    if known.expired(jiff::Timestamp::now()) {
+        let at = known.expires.map(|e| e.to_string()).unwrap_or_default();
+        return Err(Box::new(expired_token(&known.name, &at)));
+    }
+    Ok(Principal {
+        name: known.name.clone(),
+        role: known.role,
+        author: known.author.clone(),
+        review: known.review,
+        review_for: known.review_for,
+        checks: known.checks.clone(),
+        kind: known.kind,
+        grants: known.grants(),
+        expires: known.expires.map(|e| e.as_second()),
+        lineage: vec![known.name.clone()],
+    })
+}
+
+/// The delegated identity `token` names, if any: `Ok(None)` for no
+/// identity (a 401 like any unknown token), `Err` for one that may not be
+/// used now, with the reason.
+async fn delegated_principal(
+    repo: &leep_derive::Repo,
+    auth: &Auth,
+    token: &str,
+) -> Result<Option<Principal>, Box<Response>> {
+    let Some(store) = repo.meta().identity_store() else {
+        return Ok(None);
+    };
+    let presented = *blake3::hash(token.as_bytes()).as_bytes();
+    let found = match store.identity_by_digest(&presented).await {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(error = %e, "identity lookup failed");
+            return Err(Box::new(reject(
+                StatusCode::SERVICE_UNAVAILABLE,
+                error_code::UNAVAILABLE,
+                "authentication unavailable: the identity store did not answer; retry",
+            )));
+        }
+    };
+    // The index found the row by digest; the compare that decides is
+    // still the constant-time one.
+    let Some((identity, digest)) = found else {
+        return Ok(None);
+    };
+    if !bool::from(digest.ct_eq(&presented)) {
+        return Ok(None);
+    }
+    let now = jiff::Timestamp::now().as_second();
+    let gone = |why: String| -> Box<Response> {
+        tracing::debug!(identity = identity.name, why, "delegated identity refused");
+        metrics::counter!("leep_delegated_identity_refusals_total").increment(1);
+        Box::new(reject(
+            StatusCode::UNAUTHORIZED,
+            error_code::TOKEN_REVOKED,
+            &format!(
+                "authentication required: {why}; ask the identity that spawned it for a new one"
+            ),
+        ))
+    };
+    if let (Some(at), by) = (identity.revoked, identity.revoked_by.as_deref()) {
+        let at = jiff::Timestamp::from_second(at)
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+        return Err(gone(format!(
+            "identity {:?} was revoked by {:?} at {at}",
+            identity.name,
+            by.unwrap_or("?")
+        )));
+    }
+    if now >= identity.expires {
+        let at = jiff::Timestamp::from_second(identity.expires)
+            .map(|t| t.to_string())
+            .unwrap_or_default();
+        return Err(Box::new(expired_token(&identity.name, &at)));
+    }
+    // The root as the file says now: removed, expired or stripped of
+    // `spawn`, its whole lineage stops; narrowed, so do its descendants.
+    let Some(root) = auth.by_name(&identity.root) else {
+        return Err(gone(format!(
+            "identity {:?} descends from {:?}, which is no longer a token",
+            identity.name, identity.root
+        )));
+    };
+    if root.expired(jiff::Timestamp::now()) {
+        return Err(gone(format!(
+            "identity {:?} descends from {:?}, whose token expired",
+            identity.name, identity.root
+        )));
+    }
+    if !root.spawn {
+        return Err(gone(format!(
+            "identity {:?} descends from {:?}, which may no longer spawn",
+            identity.name, identity.root
+        )));
+    }
+    let grants = identity.grants.intersect(&root.grants());
+    let role = if grants.is_write() {
+        Role::Write
+    } else {
+        Role::Read
+    };
+    Ok(Some(Principal {
+        lineage: leep_core::agent::lineage(&identity.name),
+        name: identity.name,
+        role,
+        author: identity.author,
+        review: grants.review,
+        review_for: grants.review_for,
+        checks: grants.checks.clone(),
+        kind: TokenKind::Agent,
+        expires: Some(identity.expires),
+        grants,
+    }))
 }
 
 #[cfg(test)]
@@ -834,6 +1113,60 @@ mod tests {
         // The entry `gen-token` writes says nothing of the kind unless asked.
         let (_, e) = generate("x", Role::Write).unwrap();
         assert!(!serde_json::to_string(&e).unwrap().contains("kind"));
+    }
+
+    /// The file scan compares every digest whichever one matches, so how
+    /// long it takes does not say which entry, or whether any, matched.
+    #[test]
+    fn lookup_compares_every_digest() {
+        let digests: Vec<[u8; 32]> = (0u8..50).map(|i| [i; 32]).collect();
+        for want in [0u8, 25, 49] {
+            let (found, compared) = ct_position(digests.iter(), &[want; 32]);
+            assert_eq!((found, compared), (Some(want as usize), 50));
+        }
+        // One bit off in the last byte matches nothing, after all of them.
+        let mut near = [49u8; 32];
+        near[31] ^= 1;
+        assert_eq!(ct_position(digests.iter(), &near), (None, 50));
+    }
+
+    #[test]
+    fn spawn_refs_and_paths_are_validated() {
+        let parse = |extra: &str, role: &str, name: &str| {
+            Auth::parse(&format!(
+                r#"{{ "tokens": [{{ "name": "{name}", "role": "{role}", "hash": "{}" {extra} }}] }}"#,
+                hash_token("o")
+            ))
+        };
+        let a = parse(
+            r#", "spawn": true, "refs": ["review/*", "main"], "paths": ["./src/", "docs"]"#,
+            "write",
+            "orch",
+        )
+        .unwrap();
+        let (g, exp) = a.grants_of("orch").unwrap();
+        assert!(g.spawn && g.is_write() && exp.is_none());
+        assert_eq!(g.refs, ["main", "review/*"]);
+        assert_eq!(g.paths, ["docs", "src"]);
+        let plain = parse("", "write", "orch").unwrap();
+        assert_eq!(plain.diff(&a).grants_changed, ["orch"]);
+        let print = |a: &Auth| {
+            let mut c = crate::fingerprint::Canon::new();
+            a.fingerprint_into(&mut c);
+            c.finish()
+        };
+        assert_ne!(print(&plain), print(&a));
+        // "." is the whole tree: no restriction.
+        let all = parse(r#", "paths": ["."]"#, "write", "x").unwrap();
+        assert!(all.grants_of("x").unwrap().0.paths.is_empty());
+        let e = parse(r#", "spawn": true"#, "read", "x").err().unwrap();
+        assert!(e.contains("spawn needs role write"), "{e}");
+        let e = parse(r#", "spawn": true"#, "write", "a/b").err().unwrap();
+        assert!(e.contains("'/'"), "{e}");
+        let e = parse(r#", "refs": ["a*b"]"#, "write", "x").err().unwrap();
+        assert!(e.contains("ref pattern"), "{e}");
+        let e = parse(r#", "paths": ["../x"]"#, "write", "x").err().unwrap();
+        assert!(e.contains("path scope"), "{e}");
     }
 
     #[test]

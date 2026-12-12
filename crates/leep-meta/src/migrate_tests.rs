@@ -621,6 +621,8 @@ fn full_schema() -> BTreeSet<String> {
         "notes_open",
         "events",
         "events_epoch",
+        "agent_identities",
+        "agent_identities_parent",
     ]
     .map(String::from)
     .into()
@@ -1021,7 +1023,8 @@ async fn upgrade_from_v4_adds_land_ids() {
                 "review_requests",
                 "sessions",
                 "notes",
-                "events"
+                "events",
+                "agent_identities"
             ],
             "{kind}"
         );
@@ -1083,7 +1086,8 @@ async fn upgrade_from_v6_adds_stored_at() {
                 "review_requests",
                 "sessions",
                 "notes",
-                "events"
+                "events",
+                "agent_identities"
             ],
             "{kind}"
         );
@@ -1165,7 +1169,13 @@ async fn upgrade_from_v7_adds_review_requests() {
         assert_eq!(plan.from, 7, "{kind}");
         assert_eq!(
             plan.pending.iter().map(|m| m.name).collect::<Vec<_>>(),
-            ["review_requests", "sessions", "notes", "events"],
+            [
+                "review_requests",
+                "sessions",
+                "notes",
+                "events",
+                "agent_identities"
+            ],
             "{kind}"
         );
         db.migrate(db.compiled(), false).await.unwrap();
@@ -1253,7 +1263,7 @@ async fn upgrade_from_v8_adds_sessions() {
         assert_eq!(plan.from, 8, "{kind}");
         assert_eq!(
             plan.pending.iter().map(|m| m.name).collect::<Vec<_>>(),
-            ["sessions", "notes", "events"],
+            ["sessions", "notes", "events", "agent_identities"],
             "{kind}"
         );
         db.migrate(db.compiled(), false).await.unwrap();
@@ -1344,7 +1354,7 @@ async fn upgrade_from_v9_adds_notes() {
         assert_eq!(plan.from, 9, "{kind}");
         assert_eq!(
             plan.pending.iter().map(|m| m.name).collect::<Vec<_>>(),
-            ["notes", "events"],
+            ["notes", "events", "agent_identities"],
             "{kind}"
         );
         db.migrate(db.compiled(), false).await.unwrap();
@@ -1475,7 +1485,7 @@ async fn upgrade_from_v10_adds_events() {
         assert_eq!(plan.from, 10, "{kind}");
         assert_eq!(
             plan.pending.iter().map(|m| m.name).collect::<Vec<_>>(),
-            ["events"],
+            ["events", "agent_identities"],
             "{kind}"
         );
         db.migrate(db.compiled(), false).await.unwrap();

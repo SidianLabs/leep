@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use leep_core::{Error, MetaStore, Result};
 
+mod agents;
 pub mod auto_compact;
 mod codec;
 pub mod compact;
