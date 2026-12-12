@@ -543,13 +543,20 @@ pub(crate) async fn settle(
     let mut total = PassReport::default();
     for _ in 0..20 {
         let p = pass(r, opts, state, f).await;
-        let idle = p.sealed_segments == 0 && p.merges == 0 && p.retired_rows == 0 && p.dropped == 0;
+        let idle = p.sealed_segments == 0
+            && p.merges == 0
+            && p.retired_rows == 0
+            && p.dropped == 0
+            && p.filter_rows_expired == 0
+            && p.filter_values_expired == 0;
         total.sealed_segments += p.sealed_segments;
         total.sealed_keys += p.sealed_keys;
         total.merges += p.merges;
         total.retired_rows += p.retired_rows;
         total.mismatched += p.mismatched;
         total.expired += p.expired;
+        total.filter_rows_expired += p.filter_rows_expired;
+        total.filter_values_expired += p.filter_values_expired;
         total.dead_bytes = p.dead_bytes;
         total.live_segments = p.live_segments;
         if idle {

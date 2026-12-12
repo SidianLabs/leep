@@ -245,12 +245,13 @@ impl Family {
     /// Bit `c` for every column a merge keeps whether retention keeps the
     /// key live or not (`content-v1`): the keyframes, which the compactor
     /// leaves out only once no stored patch names them (ADR 0109), and the
-    /// directory filters. A stored
-    /// directory filter must mean its whole subtree's filters are stored
-    /// (`search::index`, `tree_row_unstored`), and filters die from the root
-    /// down in no order a merge can follow, so a dead filter left out could
-    /// leave a stored ancestor (a row, or a value in a segment not
-    /// rewritten) over a subtree with no filter.
+    /// directory filters. A stored directory filter must mean its whole
+    /// subtree's filters are stored (`search::index`, `tree_row_unstored`),
+    /// and filters die from the root down in no order a merge can follow,
+    /// so a dead filter left out could leave a stored ancestor (a row, or a
+    /// value in a segment not rewritten) over a subtree with no filter. An
+    /// expiry round removes them root first instead (ADR 0109,
+    /// `search::filter_expiry`).
     pub fn merge_kept_mask(&self) -> u64 {
         if self.keys != Keys::Content {
             return 0;

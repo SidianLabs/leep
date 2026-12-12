@@ -68,6 +68,13 @@ fn describe() {
             )
             .increment(0);
         }
+        for place in ["row", "segment"] {
+            metrics::counter!(
+                "leep_derived_segment_filters_expired_total",
+                "family" => family, "place" => place
+            )
+            .increment(0);
+        }
         for what in ["manifest", "index", "segment", "missing"] {
             metrics::counter!(
                 "leep_derived_segment_errors_total",
@@ -110,6 +117,8 @@ fn record(r: &Option<PassReport>, took: Duration) {
                 merges = f.merges,
                 expired = f.expired,
                 dead_bytes = f.dead_bytes,
+                filter_rows_expired = f.filter_rows_expired,
+                filter_values_expired = f.filter_values_expired,
                 retired_rows = f.retired_rows,
                 mismatched = f.mismatched,
                 dropped = f.dropped,

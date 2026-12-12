@@ -2723,6 +2723,18 @@ async fn run() -> anyhow::Result<()> {
                 pass: leep_derive::search::retention::RetentionOptions {
                     keep,
                     filters: warms_search(&args),
+                    // Where no derived segment pass expires directory
+                    // filters at rest, retention deletes their rows (ADR
+                    // 0109).
+                    expire_filters: match (
+                        args.derived_segments,
+                        args.derived_segments_expire_after,
+                    ) {
+                        (leep_derive::derived_segments::Mode::Off, DurationOrOff::For(d)) => {
+                            Some(d)
+                        }
+                        _ => None,
+                    },
                     ..Default::default()
                 },
                 ..Default::default()

@@ -683,19 +683,28 @@ async fn a_keyframe_is_dropped_a_delay_after_its_last_patch() {
     let head = delete_files(&r, *ids.last().unwrap(), &gone).await;
     let want = answers(&r, head).await;
     let o = CompactOptions {
+        mode: Mode::Build,
         content_now: Some(now() + 10),
         ..o
     };
-    // Retention deletes the dead rows.
+    // Retention deletes the dead blob rows.
     let l = live(&r).await;
     let dead: Vec<Hash> = rows(&r)
         .await
         .keys()
-        .filter(|(_, k)| !l.live(k))
+        .filter(|(kind, k)| *kind == BLOB_KIND && !l.live(k))
         .map(|(_, k)| *k)
         .collect();
     r.row_meta()
-        .delete_derived_keys(&KINDS, &dead)
+        .delete_derived_keys(&[BLOB_KIND], &dead)
+        .await
+        .unwrap();
+    // A dead patch written again as a row names its keyframe; from here
+    // on in `build`, so no pass retires it against a segment value.
+    let (kept, kept_row) = all_rows[0].clone();
+    let kept_base = StoredBlob::parse(&kept_row).unwrap().base().unwrap();
+    r.row_meta()
+        .put_derived(BLOB_KIND, &kept, kept_row)
         .await
         .unwrap();
     let p = settle(&r, &o, &mut st, Some(&hook)).await;
@@ -713,13 +722,6 @@ async fn a_keyframe_is_dropped_a_delay_after_its_last_patch() {
             .all(|k| all_rows.iter().all(|(d, _)| d != k)),
         "the dead patches were left out"
     );
-    // A dead patch written again as a row names its keyframe.
-    let (kept, kept_row) = all_rows[0].clone();
-    let kept_base = StoredBlob::parse(&kept_row).unwrap().base().unwrap();
-    r.row_meta()
-        .put_derived(BLOB_KIND, &kept, kept_row)
-        .await
-        .unwrap();
     // ... and another on, the keyframes they named.
     tokio::time::sleep(Duration::from_millis(350)).await;
     settle(&r, &o, &mut st, Some(&hook)).await;
@@ -728,8 +730,9 @@ async fn a_keyframe_is_dropped_a_delay_after_its_last_patch() {
     assert!(blob_after.contains(&kept_base), "a row names it");
     assert!(blob_after.len() < blob_kf.len(), "unnamed keyframes went");
     unnamed_under_floor(&r, &blob_after, kept_base).await;
-    // The dead directories' filters are kept, and the keyframes they name.
-    assert_eq!(tree_after, tree_kf);
+    // The dead directories' filters go root first, and the keyframes they
+    // named after them.
+    assert!(tree_after.is_subset(&tree_kf));
     patches_resolve(&r).await;
     assert_eq!(answers(&r, head).await, want);
     // Once the row goes, its keyframe is unnamed again, and a delay on is
@@ -788,6 +791,278 @@ async fn a_keyframe_with_its_own_row_is_kept() {
     assert_eq!((again.sealed_segments, again.merges), (0, 0), "{again:?}");
     patches_resolve(&r).await;
     let _ = answers(&r, head).await;
+}
+
+/// Every directory filter stored, as a row or a live segment's value.
+async fn stored_filters(r: &Repo) -> HashSet<Hash> {
+    let mut out: HashSet<Hash> = r
+        .row_meta()
+        .list_derived_keys(TREE_KIND, None, usize::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    out.extend(sealed(r, COL_TREE_TRIGRAMS).await);
+    out
+}
+
+/// A stored filter means its subtree's filters are stored: checked for
+/// every stored filter whose tree node is stored.
+async fn closure_holds(r: &Repo) {
+    let stored = stored_filters(r).await;
+    let keys: Vec<Hash> = stored.iter().copied().collect();
+    let nodes = r.read_trees_stored(&keys).await.unwrap();
+    for (tree, node) in nodes {
+        for e in node.entries.values() {
+            if let leep_core::TreeEntry::Dir { tree: d } = e {
+                assert!(stored.contains(d), "{tree}'s filter over a missing {d}");
+            }
+        }
+    }
+}
+
+/// Every directory of `id`'s tree.
+async fn dirs_of(r: &Repo, id: ChangesetId) -> Vec<Hash> {
+    let mut out = vec![r.root_tree(id).await.unwrap()];
+    let mut at = 0;
+    while at < out.len() {
+        let node = r.read_tree(out[at]).await.unwrap();
+        for e in node.entries.values() {
+            if let leep_core::TreeEntry::Dir { tree } = e {
+                out.push(*tree);
+            }
+        }
+        at += 1;
+    }
+    out
+}
+
+/// A pause hook checking the closure at the expiry's two points.
+fn closure_hook(r: &Repo, seen: Arc<Mutex<Vec<&'static str>>>) -> PauseHook {
+    let r = r.clone();
+    PauseHook(Arc::new(move |at| {
+        let r = r.clone();
+        let seen = seen.clone();
+        Box::pin(async move {
+            if at.starts_with("content-v1:expire") {
+                closure_holds(&r).await;
+                seen.lock().unwrap().push(at);
+            }
+        })
+    }))
+}
+
+/// Directory filters no head in the window holds go, rows and segment
+/// values alike, a round at most once per `content_expire_after`, and a
+/// stored filter still means its subtree's are, at every step (ADR 0109).
+/// Searches of the head answer as before, and of an old revision derive
+/// what they need again.
+#[tokio::test]
+async fn dead_directory_filters_go_root_first() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hook = feature_hook(Arc::default());
+    let o = CompactOptions {
+        content_expire_after: Some(Duration::from_millis(300)),
+        pause: Some(closure_hook(&r, seen.clone())),
+        ..opts(Mode::Retire)
+    };
+    let mut st = CompactState::default();
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    // The head's filters sealed; then more lands: the sealed ones of the
+    // edited directories die in segments, the lands' own as rows.
+    let mut prev = *ids.last().unwrap();
+    let mut files = Files::new();
+    for i in 0..3 {
+        files.insert(
+            format!("src/d{}/f{i}.rs", i + 1),
+            file(format!("fn round_{i}() {{ fresh_{i} }}\n").repeat(5)),
+        );
+        let id = commit_files(&r, &[prev], &files).await;
+        r.meta()
+            .cas_ref("main", Some(prev), Some(id))
+            .await
+            .unwrap();
+        r.derive_search(id).await.unwrap();
+        prev = id;
+        files.clear();
+    }
+    let head = prev;
+    let want = answers(&r, head).await;
+    let old = answers(&r, ids[4]).await;
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        ..o
+    };
+    let l = live(&r).await;
+    let dead: HashSet<Hash> = stored_filters(&r)
+        .await
+        .into_iter()
+        .filter(|k| !l.live(k))
+        .collect();
+    let rows_dead = rows(&r)
+        .await
+        .keys()
+        .filter(|(kind, k)| *kind == TREE_KIND && dead.contains(k))
+        .count();
+    let sealed_dead = sealed(&r, COL_TREE_TRIGRAMS)
+        .await
+        .iter()
+        .filter(|k| dead.contains(k))
+        .count();
+    assert!(
+        rows_dead > 0 && sealed_dead > 0,
+        "{rows_dead} {sealed_dead}"
+    );
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    closure_holds(&r).await;
+    let mut rows_gone = 0;
+    let mut values_gone = 0;
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let p = settle(&r, &o, &mut st, Some(&hook)).await;
+        rows_gone += p.filter_rows_expired;
+        values_gone += p.filter_values_expired;
+        closure_holds(&r).await;
+    }
+    assert!(
+        rows_gone > 0 && values_gone > 0,
+        "{rows_gone} {values_gone}"
+    );
+    let left = stored_filters(&r).await;
+    assert!(
+        left.iter().all(|k| l.live(k)),
+        "every dead filter went: {} left",
+        left.iter().filter(|k| !l.live(k)).count()
+    );
+    for d in dirs_of(&r, head).await {
+        assert!(left.contains(&d), "the head's {d} stays");
+    }
+    assert!(seen.lock().unwrap().contains(&"content-v1:expire-stored"));
+    assert!(seen
+        .lock()
+        .unwrap()
+        .contains(&"content-v1:expire-rows-deleted"));
+    // Nothing more to remove: a later round finds nothing.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let p = settle(&r, &o, &mut st, Some(&hook)).await;
+    assert_eq!((p.filter_rows_expired, p.filter_values_expired), (0, 0));
+    assert_eq!(answers(&r, head).await, want);
+    assert_eq!(answers(&r, ids[4]).await, old);
+    closure_holds(&r).await;
+}
+
+/// A ref that moves back to an old revision after the row deletes and
+/// before the swap: the swap is not made, the segments keep their filters,
+/// and retention's backfill derives every filter of the revision the ref
+/// now names that the row deletes took (ADR 0109).
+#[tokio::test]
+async fn no_filter_is_swapped_out_when_the_ref_moves_before_the_swap() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let hook = feature_hook(Arc::default());
+    let mut st = CompactState::default();
+    let o = CompactOptions {
+        content_expire_after: Some(Duration::from_millis(200)),
+        ..opts(Mode::Retire)
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    // The sealed head dies when two lands follow it, and the first of
+    // them when the second does.
+    let sealed_head = *ids.last().unwrap();
+    let mut prev = sealed_head;
+    let mut lands = Vec::new();
+    for i in 0..2 {
+        let files = Files::from([(
+            format!("src/d0/f{i}.rs"),
+            file(format!("fn moved_{i}() {{}}\n").repeat(4)),
+        )]);
+        let id = commit_files(&r, &[prev], &files).await;
+        r.meta()
+            .cas_ref("main", Some(prev), Some(id))
+            .await
+            .unwrap();
+        r.derive_search(id).await.unwrap();
+        lands.push(id);
+        prev = id;
+    }
+    let head = prev;
+    // The first land's filters are rows, dead once the second lands.
+    let back = lands[0];
+    let back_dirs = dirs_of(&r, back).await;
+    assert!(rows(&r).await.contains_key(&(TREE_KIND, back_dirs[0])));
+    let before = sealed(&r, COL_TREE_TRIGRAMS).await;
+    // At the swap's last pause the ref goes back to the sealed head.
+    let moved = Arc::new(Mutex::new(false));
+    let pause = {
+        let r = r.clone();
+        let moved = moved.clone();
+        PauseHook(Arc::new(move |at| {
+            let r = r.clone();
+            let moved = moved.clone();
+            Box::pin(async move {
+                if at == "content-v1:expire-stored" && !*moved.lock().unwrap() {
+                    r.meta()
+                        .cas_ref("main", Some(head), Some(back))
+                        .await
+                        .unwrap();
+                    *moved.lock().unwrap() = true;
+                }
+            })
+        }))
+    };
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        pause: Some(pause),
+        ..o
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let p = pass(&r, &o, &mut st, Some(&hook)).await;
+    assert!(*moved.lock().unwrap(), "the swap was reached: {p:?}");
+    assert!(p.filter_rows_expired > 0, "{p:?}");
+    let gone = stored_filters(&r).await;
+    assert!(
+        back_dirs.iter().any(|d| !gone.contains(d)),
+        "the row deletes took filters of the revision the ref now names"
+    );
+    assert_eq!(p.filter_values_expired, 0, "{p:?}");
+    assert!(
+        before.is_subset(&sealed(&r, COL_TREE_TRIGRAMS).await),
+        "the segments keep every filter"
+    );
+    // Filters the sealed head needs may be gone as rows: retention's
+    // backfill derives them again.
+    let ropts = RetentionOptions {
+        keep: Duration::ZERO,
+        skew: Duration::ZERO,
+        rest_factor: 0,
+        filters: true,
+        ..RetentionOptions::default()
+    };
+    let mut rs = RetentionState::default();
+    r.retire_search_rows(&ropts, now() + 10, &mut rs, || Ok(()))
+        .await
+        .unwrap();
+    let now_stored = stored_filters(&r).await;
+    for d in &back_dirs {
+        assert!(now_stored.contains(d), "{d} of the head is stored");
+    }
+    closure_holds(&r).await;
+    // The next round, on a walk of the new head, keeps them.
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        pause: None,
+        ..o
+    };
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    let kept = stored_filters(&r).await;
+    for d in &back_dirs {
+        assert!(kept.contains(d), "{d} of the head stays");
+    }
+    closure_holds(&r).await;
 }
 
 /// A row rewritten as another patch (here the whole set) of what its

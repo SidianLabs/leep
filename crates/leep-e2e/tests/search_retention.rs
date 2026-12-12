@@ -184,3 +184,114 @@ fn servers_retire_rows_no_head_holds_and_keep_the_heads() {
     assert_ok(&out, "leep-server verify --full");
     drop(pg);
 }
+
+/// Directory filters expire at rest (ADR 0109): an indexer under
+/// `--indexing lease` and a query server under `--indexing off` (bounded
+/// scans, which store nothing) share a store whose derived segment passes
+/// retire rows and remove the filters of revisions no head in the window
+/// holds, root first. After that, both still answer searches of an old
+/// revision and of the head, and the store verifies.
+#[test]
+fn old_revisions_search_right_after_filters_expire() {
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path();
+    let pg = PgDb::create("leep_e2e");
+    let stores = match &pg {
+        Some(db) => Stores::with_meta(&work.join("data"), db.url.clone()),
+        None => Stores::sqlite(&work.join("data")),
+    };
+    assert_ok(&server_cmd(&stores, &["migrate"]), "leep-server migrate");
+    let segments: &[&str] = &[
+        "--derived-segments",
+        "retire",
+        "--derived-segments-retire-families",
+        "all",
+        "--debug-derived-segments-small",
+        "--debug-derived-segments-first",
+        "0s",
+        "--derived-segments-interval",
+        "1s",
+        "--derived-segments-expire-after",
+        "1s",
+    ];
+    let mut servers = Vec::new();
+    for indexing in ["lease", "off"] {
+        let port = free_port();
+        let url = format!("http://127.0.0.1:{port}");
+        let metrics_port = free_port();
+        let listen = format!("127.0.0.1:{metrics_port}");
+        let mut flags = FLAGS.to_vec();
+        flags.extend(segments);
+        flags.extend(["--metrics-listen", &listen, "--indexing", indexing]);
+        if indexing == "lease" {
+            flags.extend(["--advertise-url", &url]);
+        }
+        let s = Server::start_with(port, &stores, work, &flags);
+        servers.push((s, listen.parse::<SocketAddr>().unwrap()));
+    }
+    let (indexer, query) = (servers[0].0.addr, servers[1].0.addr);
+    let log = || servers[0].0.log_text() + &servers[1].0.log_text();
+    let mut bodies = [String::new(), String::new()];
+    let mut tip = None;
+    let mut ids = Vec::new();
+    for i in 0..6 {
+        let (path, body) = if i % 2 == 0 {
+            ("src/a/lib.rs", &mut bodies[0])
+        } else {
+            ("src/b/lib.rs", &mut bodies[1])
+        };
+        body.push_str(&format!("fn version_{i}() {{ marker_{i}_alpha }}\n"));
+        let id = land(indexer, tip, path, body);
+        ids.push(id);
+        tip = Some(id);
+        wait_for(
+            "the head warmed",
+            30,
+            || {
+                search(indexer, "main", &format!("marker_{i}_alpha"))
+                    .stats
+                    .blob_rows_derived
+                    == 0
+            },
+            log,
+        );
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let expired = |m: SocketAddr| metric(m, "leep_derived_segment_filters_expired_total", &[]);
+    wait_for(
+        "a derived segment pass removed dead directory filters",
+        90,
+        || expired(servers[0].1) + expired(servers[1].1) >= 2.0,
+        log,
+    );
+    for addr in [indexer, query] {
+        for (rev, q) in [
+            (ids[0].to_string(), "marker_0_alpha"),
+            (ids[3].to_string(), "marker_1_alpha"),
+            ("main".to_string(), "marker_4_alpha"),
+            ("main".to_string(), "marker_5_alpha"),
+        ] {
+            let found = search(addr, &rev, q);
+            assert_eq!(found.matches.len(), 1, "{rev} {q}: {found:?}\n{}", log());
+        }
+        let none = search(addr, &ids[0].to_string(), "marker_1_alpha");
+        assert!(none.matches.is_empty(), "{none:?}");
+    }
+    for (s, m) in &servers {
+        assert_eq!(
+            metric(
+                *m,
+                "leep_derived_segment_passes_total",
+                &["outcome=\"error\""]
+            ),
+            0.0,
+            "{}",
+            s.log_text()
+        );
+    }
+    drop(servers);
+    let out = server_cmd(&stores, &["verify", "--full"]);
+    assert_ok(&out, "leep-server verify --full");
+    drop(pg);
+}

@@ -1654,11 +1654,70 @@ fn segment_coverage(stores: &Stores, ids: &[ChangesetId]) -> (usize, u64) {
     })
 }
 
+/// Every directory of `id`'s tree, sorted.
+fn tree_keys(stores: &Stores, id: ChangesetId) -> Vec<Hash> {
+    let repo = open_repo(stores);
+    common_block_on(async {
+        let mut out = Vec::new();
+        let mut stack = vec![repo.root_tree(id).await.unwrap()];
+        while let Some(t) = stack.pop() {
+            out.push(t);
+            for e in repo.read_tree(t).await.unwrap().entries.values() {
+                if let leep_core::TreeEntry::Dir { tree } = *e {
+                    stack.push(tree);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    })
+}
+
+/// The directory filters stored, as rows or live `content-v1` values,
+/// after checking that each one's subdirectories' filters are stored too.
+fn filters_closed(stores: &Stores) -> std::collections::HashSet<Hash> {
+    use leep_derive::derived_segments::{self as ds, COL_TREE_TRIGRAMS};
+    let repo = open_repo(stores);
+    common_block_on(async {
+        repo.segments().refresh(&**repo.row_meta()).await.unwrap();
+        let mut stored: std::collections::HashSet<Hash> = repo
+            .row_meta()
+            .list_derived_keys("tree-trigrams-v2", None, 1 << 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        stored.extend(
+            repo.segments()
+                .family(ds::FAMILY_CONTENT)
+                .keys_with(COL_TREE_TRIGRAMS),
+        );
+        for t in &stored {
+            let Ok(node) = repo.read_tree(*t).await else {
+                continue;
+            };
+            for e in node.entries.values() {
+                if let leep_core::TreeEntry::Dir { tree } = *e {
+                    assert!(
+                        stored.contains(&tree),
+                        "the filter of {t} is stored and that of its subdirectory {tree} is not"
+                    );
+                }
+            }
+        }
+        stored
+    })
+}
+
 /// A server SIGKILLed at `point` of a derived segments pass in `mode` (a
 /// point of family `changeset-v2` after `changeset-v2:`): the store
 /// verifies, every value reads as before, and the next server finishes the
 /// work. For `merge-stored` the store is first sealed into many small
-/// segments in-process, so the server's pass merges them.
+/// segments in-process, so the server's pass merges them; for the expiry
+/// points, with the parent's dead filters too, so the server removes them
+/// root first, and a stored filter still means its subtree's are at the
+/// kill and after.
 fn run_segments_kill(backend: &str, meta_url: Option<String>, mode: &str, point: &str) {
     use leep_derive::derived_segments::{compact_pass, CompactOptions, CompactState, Mode};
     let _g = serial();
@@ -1684,29 +1743,45 @@ fn run_segments_kill(backend: &str, meta_url: Option<String>, mode: &str, point:
     // parent's: whole rows, patches and keyframes of both kinds.
     common_block_on(repo.derive_search(made[made.len() - 2])).unwrap();
     common_block_on(repo.derive_search(*made.last().unwrap())).unwrap();
-    if point.ends_with("merge-stored") {
+    // Directory filter expiry (ADR 0109): the parent's filters, never a
+    // head's, are sealed in-process with every row counted live, so the
+    // server finds them dead in segments and as rows.
+    let expiry = point.contains(":expire-");
+    if point.ends_with("merge-stored") || expiry {
         let opts = CompactOptions {
             seal_rows: 1,
             idle_rows: 1,
             max_rows: 8,
             content_max_rows: 8,
+            content_keep: if expiry {
+                None
+            } else {
+                CompactOptions::small(Mode::Build).content_keep
+            },
             ..CompactOptions::small(Mode::Build)
         };
-        common_block_on(compact_pass(
-            &repo,
-            &opts,
-            &mut CompactState::default(),
-            None,
-        ))
-        .unwrap()
-        .expect("lease");
+        let mut st = CompactState::default();
+        for _ in 0..if expiry { 8 } else { 1 } {
+            common_block_on(compact_pass(&repo, &opts, &mut st, None))
+                .unwrap()
+                .expect("lease");
+        }
     }
     drop(repo);
     let want = segment_values(&stores, &made);
     assert!(want[..2 * made.len()].iter().all(Option::is_some));
     let (_, rows_before) = segment_coverage(&stores, &made);
+    let head_dirs = tree_keys(&stores, *made.last().unwrap());
+    let dead_dirs: Vec<Hash> = tree_keys(&stores, made[made.len() - 2])
+        .into_iter()
+        .filter(|t| head_dirs.binary_search(t).is_err())
+        .collect();
+    if expiry {
+        let stored = filters_closed(&stores);
+        assert!(dead_dirs.iter().all(|d| stored.contains(d)));
+    }
     let tag = format!("{backend}, derived segments {mode} killed at {point}");
-    let common_args = [
+    let mut common_args = vec![
         "--derived-segments",
         mode,
         "--debug-derived-segments-small",
@@ -1717,7 +1792,10 @@ fn run_segments_kill(backend: &str, meta_url: Option<String>, mode: &str, point:
         "--derived-segments-retire-families",
         "all",
     ];
-    let mut args = common_args.to_vec();
+    if expiry {
+        common_args.extend(["--derived-segments-expire-after", "1s"]);
+    }
+    let mut args = common_args.clone();
     args.extend(["--debug-derived-segments-pause-at", point]);
     let mut server = Server::start_with(free_port(), &stores, root, &args);
     let line = format!("leep-derived-segments: paused at {point}");
@@ -1738,6 +1816,13 @@ fn run_segments_kill(backend: &str, meta_url: Option<String>, mode: &str, point:
         segment_values(&stores, &made),
         want,
         "[{tag}] after the kill"
+    );
+    // A stored filter still means its subtree's are, and the head keeps
+    // every filter.
+    let stored = filters_closed(&stores);
+    assert!(
+        head_dirs.iter().all(|d| stored.contains(d)),
+        "[{tag}] a filter of the head is gone"
     );
     if mode == "retire" {
         use sqlx::Connection;
@@ -1782,7 +1867,11 @@ fn run_segments_kill(backend: &str, meta_url: Option<String>, mode: &str, point:
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let (held, rows) = segment_coverage(&stores, &made);
-        let done = held == made.len() && (mode != "retire" || rows == 0);
+        let expired = !expiry || {
+            let stored = filters_closed(&stores);
+            dead_dirs.iter().all(|d| !stored.contains(d))
+        };
+        let done = held == made.len() && (mode != "retire" || rows == 0) && expired;
         if done {
             break;
         }
@@ -1808,8 +1897,9 @@ fn run_segments_kill(backend: &str, meta_url: Option<String>, mode: &str, point:
 
 /// Kill points of every family: before and after a seal's manifest swap,
 /// before a merge's swap, between recording the store feature and the
-/// first delete, and after a retirement's delete.
-const SEGMENT_KILLS: [(&str, &str); 15] = [
+/// first delete, and after a retirement's delete; and of directory filter
+/// expiry, after its row deletes and before its swap (ADR 0109).
+const SEGMENT_KILLS: [(&str, &str); 17] = [
     ("build", "seal-stored"),
     ("build", "seal-swapped"),
     ("build", "merge-stored"),
@@ -1825,6 +1915,8 @@ const SEGMENT_KILLS: [(&str, &str); 15] = [
     ("build", "content-v1:merge-stored"),
     ("retire", "content-v1:feature-recorded"),
     ("retire", "content-v1:retire-deleted"),
+    ("retire", "content-v1:expire-rows-deleted"),
+    ("retire", "content-v1:expire-stored"),
 ];
 
 #[test]

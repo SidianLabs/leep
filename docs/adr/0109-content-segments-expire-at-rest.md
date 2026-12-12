@@ -4,7 +4,9 @@ Date: 2026-12-12
 
 Amends [0106](0106-search-rows-as-derived-segments.md) (section 3, which
 values a `content-v1` merge leaves out and when a segment is rewritten
-alone). Storage PR 8, stages 2 to 4.
+alone, and that merges keep every directory filter) and the 2026-12-11
+amendment of [0102](0102-blob-trigram-patches-and-retention.md) (what
+retention's backfill asks about). Storage PR 8, stages 2 to 4.
 
 ## Context
 The storage target is at most twice Git at rest, in `retire` naming every
@@ -109,6 +111,77 @@ amended 2026-12-11) asked whether a root's filter key was present, which
 counted such a patch as stored; it now counts a filter as stored only when
 it is whole or its keyframe is stored, and derives it again otherwise.
 
+### 3. Directory filters go root first
+Merges keep every directory filter (ADR 0106 section 3) because a stored
+filter must mean its whole subtree's filters are stored: the warmer's
+derivation stops at one, and the bounded queries' admission
+(`search_start_stored`) and `stale-ok` trust one. A reader that finds a
+child missing under a stored parent still answers right (a search derives
+the child's filter on demand), but under `--indexing lease` a bounded scan
+that cannot see the subtree answers 503 `indexing` on every retry, so the
+rule is kept, not merely hoped for.
+
+Every directory above a dead one is dead (a live tree's subtree is live),
+so dead filters can go parents first. Once per
+`--derived-segments-expire-after` (and never with `off`), on a walk of the
+live set that is still current, a `content-v1` pass:
+
+1. lists the dead filters: the `tree-trigrams-v2` rows retention no
+   longer keeps, and the dead keys of every live segment's column 3 (a
+   segment whose index is not loaded skips the round; one that cannot be
+   read or holds a column this binary does not know pins its keys);
+2. reads their tree nodes (without filling the node cache) for the parent
+   edges among them; a node not stored (collected, or a lazy tree only its
+   changeset's root derives) has no known children, so it can outlive a
+   child removed before it (see Consequences);
+3. decides, parents before children, when each goes: a filter held by a
+   row only goes with the row deletes when every parent does; one held by
+   a segment (and maybe a row) goes with the swap when no parent is kept
+   and every segment holding it can be rewritten; any other is kept, with
+   everything below it, for a later round (its parents are gone by then);
+4. reads the ref log again, then deletes the rows, by depth below the dead
+   roots, parents first, asking the lease before each batch: every prefix
+   of them is closed upwards, so a crash anywhere leaves the rule
+   standing. Rows go only in mode `retire` past the family's store
+   feature, as `retire` deletes them; otherwise a filter with a row is
+   kept, and only its segment values (copies) go with the swap;
+5. writes every segment holding a filter the swap removes again without
+   it (one at a time, all its other values kept), stores the blobs, reads
+   the ref log again, and replaces them all with one manifest swap. The
+   ref log is read before every delete batch and every store; a move ends
+   the round, and the next one waits a whole interval.
+
+Deleting every dead row first and then every dead segment value is not
+safe: a row-held child of a segment-held parent would go before its
+parent. The rule above keeps such a child for the next round instead of
+deleting it after the swap, since other processes see a segment value go
+only when they refresh their view, and a row at once.
+
+A ref that moves after the last read of the ref log (a revert to an old
+revision), and a derivation racing the removals (a search of an old
+revision, or the warmer of a head that just moved, storing a parent over a
+child removed a moment later) can still leave a stored filter over missing
+children, or a current head without filters. Retention's backfill is the
+net for current heads (amends ADR 0102's amendment of 2026-12-11): once
+this process removed filters, the next backfill forgets what it checked
+and asks about every current node, the roots read whole (a patch on a
+keyframe that is gone counts as missing, section 2) and the others by key
+only, and derives a missing one with its subtree. Removals on another
+server are found by the daily full check. Old revisions are repaired by
+the next round, which removes the parent that was stored over them.
+
+With `--derived-segments off` no pass does this; search retention deletes
+the dead filters' rows the same way (`RetentionOptions::expire_filters`,
+rows only, a segment written earlier pins its filters), re-reading the
+refs before each batch so a head that appeared keeps its subtree. Removals
+by both at once (servers with mixed settings) stay safe: each removes a
+filter only after its own parents went.
+
+Metrics: `leep_derived_segment_filters_expired_total{family, place = row |
+segment}`, `leep_search_retention_rows_total{kind = "tree-trigrams-v2",
+outcome = "expired"}`, and `PassReport::filter_rows_expired` /
+`filter_values_expired`.
+
 ## Consequences
 - No persisted format changes: no new kind, column, segment, manifest or
   row encoding; a rewritten segment is an ordinary segment. Older binaries
@@ -117,3 +190,14 @@ it is whole or its keyframe is stored, and derives it again otherwise.
   between servers) expires it up to `expire-after` later.
 - Rewritten segments free their bytes only when `gc` runs (there is no
   server-run blob GC yet).
+- Partial work is not carried between passes: a filter round runs whole
+  (its row deletes are bounded by the dead filters, its swap by the
+  segments holding them, one in memory at a time) and, cut short by a
+  moved ref or an error, runs again at the next pass.
+- A dead filter whose tree node is not stored is removed when its parents
+  allow, but its children are not known, so one kept for a later round can
+  stand over a child removed this round. Only a search of a revision whose
+  tree is derived, not stored (a changeset never landed) can reach it, and
+  pays a derivation, never a wrong answer; a land stores the tree before a
+  ref names it, and the new head's nodes are all unchecked, so retention's
+  backfill asks about every one of them and derives what is missing.

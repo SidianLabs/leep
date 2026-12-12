@@ -299,12 +299,16 @@ tree node and numbered by a depth-first walk of the heads' trees (a
 directory, its files, its subdirectories), in blocks of 512 KiB and data
 blobs of at most 1 MiB. It seals a blob or directory row only while search
 row retention keeps it live (a head now or within the window; keyframes
-always; superseded directory filters, which retention never deletes, stay
-rows), leaves out at merge the blob rows retention no longer keeps (never
-a directory filter, so a stored filter still means its subtree's are; the
-ref log is read again before each such merge is stored) and the keyframes
-no stored patch (a sealed value or a row) has named for
-`--derived-segments-expire-after` and that have no row, rewrites a
+always; superseded directory filters stay rows), leaves out at merge the
+blob rows retention no longer keeps (never a directory filter; the ref log
+is read again before each such merge is stored) and the keyframes no
+stored patch (a sealed value or a row) has named for
+`--derived-segments-expire-after` and that have no row, removes the
+directory filters retention no longer keeps root first once per
+`--derived-segments-expire-after` (their tree nodes' parent edges order
+row deletes, parents first, then one manifest swap drops the values, so a
+stored filter still means its subtree's are at every step; with
+`--derived-segments off` retention deletes the rows the same way), rewrites a
 segment alone once a third of its bytes are dead, or once its dead bytes
 stayed over 64 KiB and 5% of it for `--derived-segments-expire-after`
 (a day; [ADR 0109](adr/0109-content-segments-expire-at-rest.md)), merges small
@@ -724,7 +728,9 @@ lease. A row or filter it cannot derive is counted
 (`outcome="failed"`) and warned about once a pass, and never stops the
 deletes. Searches of older revisions derive the missing rows on
 their first probe and store them. Keyframes and directory filters are not
-retired. `repair drop --kind blob-trigrams-v1` copies v1 rows without a v2
+retired by these passes (the derived segment pass expires them, ADR 0109;
+with `--derived-segments off` retention deletes dead filters' rows root
+first). `repair drop --kind blob-trigrams-v1` copies v1 rows without a v2
 row into `blob-trigrams-v2` before deleting them.
 `leep-server derive-search <rev>` warms any other revision ahead of time. Clients are `leep search` and the `leep_search` MCP tool.
 

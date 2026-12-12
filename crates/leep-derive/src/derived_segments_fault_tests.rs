@@ -10,7 +10,10 @@
 //! is gone unless a live segment holds it, none goes before
 //! `derived-segments-3` is recorded, and every value (row or segment)
 //! stands for the set or filter recomputed from the content, or reads as
-//! not stored (a patch without its keyframe).
+//! not stored (a patch without its keyframe). Odd seeds run expiry at rest
+//! (ADR 0109) at every pass, with only the current heads live: there no
+//! head's patch loses its keyframe. For every seed, a stored directory
+//! filter means its whole subtree's filters are stored.
 
 use super::*;
 use crate::changeset_sweep::{self, SweepOptions};
@@ -80,8 +83,10 @@ async fn check_content(
                 "seed {seed} step {step}: a {k} row was deleted before {} was recorded",
                 ds::FEATURE_3
             );
-            let must =
-                kind == BLOB_KEYFRAME_KIND || kind == KEYFRAME_KIND || heads_content.contains(&key);
+            // Keyframes expire once no stored patch names them (checked
+            // below, for the head's patches).
+            let keyframe = kind == BLOB_KEYFRAME_KIND || kind == KEYFRAME_KIND;
+            let must = (keyframe && !expires(seed)) || heads_content.contains(&key);
             assert!(
                 !must || view.holds(&key, col),
                 "seed {seed} step {step}: the {k} row of {key} is gone and no live segment \
@@ -89,6 +94,29 @@ async fn check_content(
             );
         }
         seen.extend(now.into_iter().map(|key| (kind, key)));
+    }
+    // A stored directory filter means its whole subtree's are stored
+    // (ADR 0109 removes dead ones root first): for every stored filter
+    // whose tree node is stored.
+    let mut filters: std::collections::HashSet<Hash> = w
+        .meta
+        .list_derived_keys(TREE_KIND, None, usize::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    filters.extend(view.keys_with(codec::COL_TREE_TRIGRAMS));
+    let keys: Vec<Hash> = filters.iter().copied().collect();
+    for (tree, node) in clean.read_trees_stored(&keys).await.unwrap() {
+        for e in node.entries.values() {
+            if let leep_core::TreeEntry::Dir { tree: d } = e {
+                assert!(
+                    filters.contains(d),
+                    "seed {seed} step {step}: the filter of {tree} is stored and that of its \
+                     subdirectory {d} is not"
+                );
+            }
+        }
     }
     // Every value of the head's blobs and trees, as a reader sees it,
     // stands for what the content says.
@@ -104,6 +132,11 @@ async fn check_content(
                 .ok()
                 .and_then(|b| b.base());
             if base.is_some_and(|b| !kfs.contains_key(&b)) {
+                assert!(
+                    !expires(seed),
+                    "seed {seed} step {step}: the blob row of {key} names a keyframe expired \
+                     under it"
+                );
                 continue; // a patch without its keyframe: not stored
             }
             assert!(
@@ -124,6 +157,11 @@ async fn check_content(
                     .unwrap()
                     .is_none()
                 {
+                    assert!(
+                        !expires(seed),
+                        "seed {seed} step {step}: the tree row of {key} names a keyframe \
+                         expired under it"
+                    );
                     continue;
                 }
             }
@@ -152,15 +190,33 @@ fn sweep_opts() -> SweepOptions {
 }
 
 /// Compactor limits small enough for a few dozen changesets to seal in
-/// several segments, merge and retire.
-fn compact_opts(rng: &mut Rng, mode: Mode) -> CompactOptions {
-    CompactOptions {
+/// several segments, merge and retire. With `expire`, only the current
+/// heads are live and expiry runs at every pass (ADR 0109): dead values,
+/// keyframes and directory filters go.
+fn compact_opts(rng: &mut Rng, mode: Mode, expire: bool) -> CompactOptions {
+    let o = CompactOptions {
         seal_rows: 2 + rng.below(4),
         idle_rows: 1,
         max_rows: 12 + rng.below(30),
         batch: 1 + rng.below(6),
         ..CompactOptions::small(mode)
+    };
+    if !expire {
+        return o;
     }
+    CompactOptions {
+        content_keep: Some(Duration::ZERO),
+        content_skew: Duration::ZERO,
+        content_now: Some(leep_core::store::unix_now() + 1000),
+        content_expire_after: Some(Duration::ZERO),
+        content_expire_floor: 1,
+        ..o
+    }
+}
+
+/// Whether `seed` runs with expiry at rest.
+fn expires(seed: u64) -> bool {
+    seed % 2 == 1
 }
 
 /// Store features as a store records them: a pass reads back what it (or
@@ -391,7 +447,7 @@ async fn segments_under_faults(seed: u64) {
         } else {
             Mode::Build
         };
-        let opts = compact_opts(&mut rng, mode);
+        let opts = compact_opts(&mut rng, mode, expires(seed));
         let kill_after = if rng.below(3) == 0 {
             rng.below(80)
         } else {
@@ -454,17 +510,35 @@ async fn segments_under_faults(seed: u64) {
         }
     }
     let mut st = CompactState::default();
-    let opts = CompactOptions::small(if !seed.is_multiple_of(3) {
+    let small = CompactOptions::small(if !seed.is_multiple_of(3) {
         Mode::Retire
     } else {
         Mode::Build
     });
+    let opts = if expires(seed) {
+        CompactOptions {
+            content_keep: Some(Duration::ZERO),
+            content_skew: Duration::ZERO,
+            content_now: Some(leep_core::store::unix_now() + 1000),
+            content_expire_after: Some(Duration::ZERO),
+            ..small
+        }
+    } else {
+        small
+    };
     for _ in 0..20 {
         let p = compact_pass(&clean, &opts, &mut st, Some(&feature))
             .await
             .unwrap()
             .expect("lease");
-        if p.sealed_segments + p.merges + p.retired_rows + p.dropped == 0 {
+        if p.sealed_segments
+            + p.merges
+            + p.retired_rows
+            + p.dropped
+            + p.filter_rows_expired
+            + p.filter_values_expired
+            == 0
+        {
             break;
         }
     }

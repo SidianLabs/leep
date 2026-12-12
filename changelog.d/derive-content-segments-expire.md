@@ -14,3 +14,12 @@
   `--derived-segments-expire-after` (a day by default) and they have no
   row; retention's directory filter backfill derives a filter again when
   it is a patch on a keyframe that is gone (ADR 0109).
+- **Changed.** Directory filters no head in the search retention window
+  holds are removed at rest, root first, once per
+  `--derived-segments-expire-after`: their rows (mode `retire`) and their
+  values in `content-v1` segments (one manifest swap), so a stored filter
+  still means its subtree's are at every step; with `--derived-segments
+  off`, search retention deletes their rows the same way. Retention's
+  backfill checks every node of the current heads again after such a
+  removal. New metric `leep_derived_segment_filters_expired_total{place}`
+  and retention outcome `expired` (ADR 0109).

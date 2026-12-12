@@ -11,6 +11,7 @@
 //! keyed by content hash, so a revision shares rows with its parent for every
 //! subtree and blob it did not touch.
 
+pub(crate) mod filter_expiry;
 pub(crate) mod index;
 #[doc(hidden)]
 pub mod plan;

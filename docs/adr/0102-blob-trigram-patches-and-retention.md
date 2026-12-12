@@ -1,5 +1,5 @@
 # 0102. Blob trigram rows as patches on keyframes, and their retention
-Status: Accepted; amended by [0106](0106-search-rows-as-derived-segments.md)
+Status: Accepted; amended by [0106](0106-search-rows-as-derived-segments.md) and [0109](0109-content-segments-expire-at-rest.md)
 (a row sealed into a derived segment while live outlives its window until
 the segment is rewritten)
 Date: 2026-11-14
@@ -330,3 +330,16 @@ lease` mode the retention lease is not an index lease: the pass may run on
 a server that does not hold the `search` lease, and derives as the warmer
 would. A `repair drop` of search kinds therefore takes the retention lease
 as well (ADR 0058, amendment of 2026-12-11).
+
+### Every node is asked after an expiry at rest (2026-12-12)
+Directory filters are removed at rest, root first ([ADR
+0109](0109-content-segments-expire-at-rest.md)). A derivation racing that
+can store a parent over a child removed a moment later, which a check of
+roots only does not notice. Once this process removed filters (and daily,
+as before) the backfill forgets the nodes it remembered as checked and
+asks about every current node: the roots read (a patch whose keyframe is
+gone counts as missing), the others by key only, in the batches the walk
+already reads. A missing one is derived with its subtree. With
+`--derived-segments off` the pass itself deletes the rows of directory
+filters no head in the window holds, root first, once per
+`--derived-segments-expire-after`.
