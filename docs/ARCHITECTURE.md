@@ -697,7 +697,9 @@ row an older server wrote (`blob-trigrams-v1`), while any are stored.
 **Retention** (ADR 0102): a pass every `--search-retention-interval` (1 h),
 under a store-wide lease in the index lane, deletes the blob rows of blobs
 that no ref head holds now or held within `--search-retention` (14 days,
-from the ref log's moves): the blobs below those heads are walked into a
+from the ref log's moves, read `--search-retention-skew` (5 min) early for
+servers' clock skew; the `content-v1` seal uses the same edge): the
+blobs below those heads are walked into a
 Bloom filter (a false positive only keeps a row), the kind's keys are
 listed and the others deleted in batches, checking the ref log before and
 after each delete and deriving again at once a deleted row that a head
@@ -1381,7 +1383,15 @@ day old (by their files and records, so restarts keep the clock;
 tombstoned bytes count too), an incremental repack merges exactly those
 packs (`fold_only`: none written since the walk), giving each listed
 whole frame the walk's base (`write_order_redelta`) and copying every
-delta frame; the chain cap holds where chains join. The largest pack's own
+delta frame; the chain cap holds where chains join. Where the walk would
+stop at a root tree that is in no store (a lazy create's: a fast-forwarded
+stack's members, a head moved by a plain ref update), it goes through
+that changeset's derived nodes, kept by the walk (a hard cap of 256 MiB)
+and listed only if stored since; a node based on an unstored one takes
+its base, and a tree it cannot read or derive ends the walk there (or,
+a parent's, is lost as a base) with a warning. A walk cut short is flagged (`PackOrder::truncated`): its
+figures are not remembered for the pack and stand only for a back-off
+(as a failed walk's). The largest pack's own
 history is walked once per pack and process, which finds frames older
 merges left whole next to their bases, so upgraded stores need no manual
 `repack --full`. A delta run also compresses again the whole frames of the

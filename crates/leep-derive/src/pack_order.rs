@@ -6,20 +6,39 @@
 //! incremental repack walks only the changesets whose objects are loose.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use bytes::Bytes;
 use leep_core::intern::{HashIds, PackHints, NO_ID};
-use leep_core::{ChangesetId, Hash, Result, TreeEntry, TreeNode};
+use leep_core::{ChangesetId, Error, Hash, Result, TreeEntry, TreeNode};
 
 use crate::derived::{decode_hash, DerivedKind, RootTree};
+use crate::tree_ops::TreeView;
 use crate::Repo;
 
 const PAGE: usize = 1000;
+
+/// A cap on the derived nodes one [`pack_order_where`] walk keeps, counted
+/// like the node caches (three times their encoding); a hard one, checked
+/// before a tree's nodes are added. Without it they would scale only with
+/// the walked range (the nodes the derivations of the lazy trees it passes
+/// through build, each distinct node once, never all of history), but that
+/// range is unbounded for a full repack and up to `walk_limit` changesets
+/// otherwise. Past the cap the walk stops at every unstored tree it meets
+/// after, deriving none of them, as it did before it went through them,
+/// and says so in [`PackOrder::truncated`]; the repack still packs what it
+/// misses, whole.
+pub const MAX_WALK_UNSTORED_BYTES: usize = 256 << 20;
 
 #[derive(Debug, Default)]
 pub struct PackOrder {
     /// Objects in write order, each with the object to delta it against.
     pub objects: PackHints,
     pub changesets: u64,
+    /// The walk stopped early at a tree it could not go through (one it
+    /// could not read or derive, or past [`MAX_WALK_UNSTORED_BYTES`]), so
+    /// it lists less than it should: not a figure to remember.
+    pub truncated: bool,
 }
 
 /// Every stored changeset (not only those on refs), parents before children,
@@ -164,9 +183,12 @@ pub async fn pack_order(repo: &Repo) -> Result<PackOrder> {
                 .await?;
         }
     }
+    walk.warn_stops();
+    let truncated = walk.truncated;
     Ok(PackOrder {
         objects: walk.into_hints(),
         changesets: cs.order.len() as u64,
+        truncated,
     })
 }
 
@@ -193,17 +215,53 @@ pub async fn pack_order_loose(
 /// so a store whose loose objects are never packed does not walk all of its
 /// history every time. An object the walk does not reach is still packed by
 /// the repack, whole.
+///
+/// Where it would stop, it first checks whether the root tree is stored at
+/// all: a lazy create's (ADR 0069) is not, so a fast-forwarded stack's
+/// members below its tip and heads set by a plain ref update (mirror
+/// imports, a working copy's unlanded commit) would stop the walk, and the
+/// history below them would never be judged. Through such a tree it walks
+/// the nodes a derivation from the nearest stored tree builds, kept by the
+/// walk itself (the bounded caches evict them on a busy server, up to
+/// [`MAX_WALK_UNSTORED_BYTES`]). Those nodes are listed only if `wanted`
+/// accepts them (stored since), and a node based on one that is not takes
+/// that node's own base, so a stack tip is compressed against the stored
+/// tree below the stack. A root it cannot read (whether it is stored) or
+/// derive ends the walk at that changeset, with one warning per walk and
+/// [`PackOrder::truncated`]: the walk only orders the repack, which must
+/// not fail on it (a corrupt node would fail every repack), and a caller
+/// that remembers figures does not remember a truncated walk's.
+///
+/// Cost, per walk: one read per root where the walk would stop, and one
+/// derivation per lazy head (a stack's members below it come with its
+/// chain), which reads the stored directories on the paths the chain
+/// changed, at most [`crate::lazy_tree::MAX_LAZY_CHAIN`] changesets down.
 pub async fn pack_order_where(
     repo: &Repo,
     wanted: &(dyn Fn(&Hash) -> bool + Sync),
     walk_through: &(dyn Fn(&Hash) -> bool + Sync),
     limit: usize,
 ) -> Result<PackOrder> {
+    walk_where(repo, wanted, walk_through, limit, MAX_WALK_UNSTORED_BYTES).await
+}
+
+/// [`pack_order_where`], keeping at most `cap` bytes of derived nodes.
+async fn walk_where(
+    repo: &Repo,
+    wanted: &(dyn Fn(&Hash) -> bool + Sync),
+    walk_through: &(dyn Fn(&Hash) -> bool + Sync),
+    limit: usize,
+    cap: usize,
+) -> Result<PackOrder> {
     let empty = TreeNode::empty_hash();
     let mut seen: HashSet<ChangesetId> = HashSet::new();
     let mut stack: Vec<ChangesetId> = repo.meta().list_refs().await?.into_values().collect();
     let mut found: Vec<(u64, ChangesetId, Option<ChangesetId>)> = Vec::new();
     let mut roots: HashMap<ChangesetId, Hash> = HashMap::new();
+    let mut walk = Walk {
+        cap,
+        ..Walk::default()
+    };
     while let Some(id) = stack.pop() {
         if found.len() >= limit {
             break;
@@ -212,7 +270,11 @@ pub async fn pack_order_where(
             continue;
         }
         let root = repo.root_tree(id).await?;
-        if root != empty && !wanted(&root) && !walk_through(&root) {
+        if root != empty
+            && !wanted(&root)
+            && !walk_through(&root)
+            && !walk.keep_unstored(repo, id, root).await
+        {
             continue;
         }
         roots.insert(id, root);
@@ -221,7 +283,6 @@ pub async fn pack_order_where(
         stack.extend(parents);
     }
     found.sort();
-    let mut walk = Walk::default();
     for &(_, id, first_parent) in &found {
         let parent_root = match first_parent {
             Some(p) => match roots.get(&p) {
@@ -233,9 +294,12 @@ pub async fn pack_order_where(
         walk.changeset(repo, roots[&id], parent_root, wanted, walk_through)
             .await?;
     }
+    walk.warn_stops();
+    let truncated = walk.truncated;
     Ok(PackOrder {
         objects: walk.into_hints(),
         changesets: found.len() as u64,
+        truncated,
     })
 }
 
@@ -250,6 +314,24 @@ struct Walk {
     /// Last object listed at each path: the base when the first parent has
     /// nothing there (a file deleted and re-added, or added on a side branch).
     last_at: HashMap<String, u32>,
+    /// Derived nodes of the unstored trees walked through, kept here and not
+    /// only in the bounded caches, which evict them under many lazy heads.
+    unstored: HashMap<Hash, Arc<TreeNode>>,
+    /// Bytes `unstored` holds, counted as [`MAX_WALK_UNSTORED_BYTES`] is,
+    /// and the most it may.
+    unstored_bytes: usize,
+    cap: usize,
+    /// `unstored` reached `cap`: no tree is derived any more.
+    capped: bool,
+    /// The walk stopped at a tree it could not go through.
+    truncated: bool,
+    /// Trees that could not be read or derived, and the first (where, and
+    /// its error): one warning a walk, not one per tree.
+    stops: u64,
+    first_stop: Option<(String, String)>,
+    /// Per unstored node walked, its own base: a node based on it takes
+    /// that instead, as no pack holds it.
+    unstored_base: HashMap<u32, u32>,
 }
 
 impl Walk {
@@ -270,6 +352,84 @@ impl Walk {
         let was = self.is_seen(id);
         self.seen[id as usize / 64] |= 1 << (id % 64);
         !was
+    }
+
+    /// Whether the walk should go through `id`, whose root tree `root`
+    /// neither callback accepts: only if that tree is not stored, keeping
+    /// the nodes its derivation builds. One store read when it is stored.
+    /// Never an error: a tree it cannot read or derive ends the walk there.
+    async fn keep_unstored(&mut self, repo: &Repo, id: ChangesetId, root: Hash) -> bool {
+        // A stack member below a lazy head came with the head's chain.
+        if self.unstored.contains_key(&root) {
+            return true;
+        }
+        // Past the cap nothing more is kept, so nothing more is derived.
+        if self.capped {
+            return false;
+        }
+        match repo.tree_stored(root).await {
+            Ok(true) => return false,
+            Ok(false) => {}
+            Err(e) => return self.stop(|| format!("changeset {id}"), e),
+        }
+        let chain = match repo.derive_from_stored(id).await {
+            Ok(c) => c,
+            Err(e) => return self.stop(|| format!("changeset {id}"), e),
+        };
+        let added: usize = chain
+            .iter()
+            .filter(|(h, _)| !self.unstored.contains_key(*h))
+            .map(|(_, n)| 3 * n.encode().len())
+            .sum();
+        if self.unstored_bytes + added > self.cap {
+            tracing::warn!(
+                bytes = self.unstored_bytes,
+                cap = self.cap,
+                "the repack walk holds as many derived tree nodes as it may; it stops at \
+                 unstored trees from here"
+            );
+            self.capped = true;
+            self.truncated = true;
+            return false;
+        }
+        self.unstored_bytes += added;
+        self.unstored.extend(chain);
+        true
+    }
+
+    /// The walk could not read or derive a tree (`at` says where): it
+    /// lists less than it should.
+    fn stop(&mut self, at: impl FnOnce() -> String, e: Error) -> bool {
+        self.truncated = true;
+        self.stops += 1;
+        self.first_stop.get_or_insert_with(|| (at(), e.to_string()));
+        false
+    }
+
+    /// One warning for every tree the walk could not read or derive.
+    fn warn_stops(&self) {
+        if let Some((at, e)) = &self.first_stop {
+            tracing::warn!(
+                trees = self.stops,
+                first = %at,
+                error = %e,
+                "the repack walk could not read or derive some trees: it stopped at their \
+                 changesets, or lost them as bases; the repack packs what the walk missed whole"
+            );
+        }
+    }
+
+    /// The node `tree` as a view: from the walk's derived nodes, else read.
+    async fn view(&self, repo: &Repo, tree: Hash) -> Result<Arc<TreeView>> {
+        match self.unstored.get(&tree) {
+            Some(n) => Ok(Arc::new(TreeView::parse(Bytes::from(n.encode()))?)),
+            None => repo.read_tree_view(tree).await,
+        }
+    }
+
+    /// `base`, or the base of the unstored node it names.
+    fn stored_base(&self, base: u32) -> u32 {
+        self.unstored_base.get(&base).copied().unwrap_or(base)
     }
 
     fn into_hints(self) -> PackHints {
@@ -304,6 +464,10 @@ impl Walk {
                 o if o != NO_ID && o != tree_id => o,
                 _ => self.last_at.get(&path).copied().unwrap_or(NO_ID),
             };
+            let base = match self.stored_base(base) {
+                b if b == tree_id => NO_ID,
+                b => b,
+            };
             let tree = *self.ids.hash(tree_id);
             self.last_at.insert(path.clone(), tree_id);
             if tree == empty {
@@ -311,19 +475,38 @@ impl Walk {
                 continue;
             }
             let want = wanted(&tree);
-            if !want && !descend(&tree) {
+            let unstored = self.unstored.contains_key(&tree);
+            if !want && !unstored && !descend(&tree) {
                 continue;
             }
+            // A derived node `wanted` accepts was stored since (by a
+            // materialized tip that shares it, say): listed as any other.
             if want {
                 self.objects.push((tree_id, base));
+            } else if unstored {
+                self.unstored_base.insert(tree_id, base);
             }
             // Shared: the parent's node read here is usually the node the
             // parent's own walk just read.
-            let node = repo.read_tree_view(tree).await?;
+            let node = self.view(repo, tree).await?;
             let old_node = match old_id {
                 NO_ID => None,
                 o if *self.ids.hash(o) == empty => None,
-                o => Some(repo.read_tree_view(*self.ids.hash(o)).await?),
+                // A parent outside the walk with an unstored tree that no
+                // longer derives only loses its nodes as bases; so does one
+                // that cannot be read (a corrupt node at the boundary, say),
+                // which fails no repack but makes the walk an under-count.
+                o => {
+                    let old = *self.ids.hash(o);
+                    match self.view(repo, old).await {
+                        Ok(v) => Some(v),
+                        Err(Error::NotFound(_)) => None,
+                        Err(e) => {
+                            self.stop(|| format!("tree {old}, a parent's"), e);
+                            None
+                        }
+                    }
+                }
             };
             for item in node.entries() {
                 let (name, entry) = item?;
@@ -377,7 +560,7 @@ mod tests {
 
     use bytes::Bytes;
     use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
-    use leep_core::{Changeset, FileChange, FileKind, RepoPath};
+    use leep_core::{BlobMeta, BlobStore, Changeset, FileChange, FileKind, RepoPath};
 
     use super::*;
 
@@ -508,5 +691,374 @@ mod tests {
             .collect();
         let listed: HashSet<Hash> = order.objects.iter().map(|(h, _)| h).collect();
         assert_eq!(listed, loose);
+    }
+
+    fn lazy_repo() -> Repo {
+        Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        )
+        .with_lazy_create_trees(true)
+    }
+
+    /// A client's create on `parent`: on a lazy repository its tree is not
+    /// stored (ADR 0069).
+    async fn create(r: &Repo, parent: ChangesetId, files: &[(&str, &str)]) -> ChangesetId {
+        let mut changes = BTreeMap::new();
+        for (p, t) in files {
+            let content = r.put_blob(Bytes::from(t.to_string())).await.unwrap();
+            changes.insert(
+                RepoPath::new(*p).unwrap(),
+                FileChange::Modify {
+                    content,
+                    kind: FileKind::Regular,
+                    size: t.len() as u64,
+                },
+            );
+        }
+        r.create_changeset(Changeset {
+            parents: vec![parent],
+            author: "t".into(),
+            timestamp: 1,
+            message: format!("{files:?}"),
+            changes,
+            extra: BTreeMap::new(),
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn stored(r: &Repo) -> HashSet<Hash> {
+        let mut out = HashSet::new();
+        let mut after = None;
+        loop {
+            let page = r.blobs().list_page(after, 1000).await.unwrap();
+            let Some(last) = page.last() else {
+                return out;
+            };
+            after = Some(last.hash);
+            out.extend(page.iter().map(|b| b.hash));
+        }
+    }
+
+    async fn set_ref(r: &Repo, name: &str, to: ChangesetId) {
+        let old = r.meta().get_ref(name).await.unwrap();
+        assert!(r.meta().cas_ref(name, old, Some(to)).await.unwrap());
+    }
+
+    /// A fast-forwarded stack has its tip's tree stored and its members'
+    /// not: the walk goes on through the members down to the stored tree
+    /// below, and the tip's nodes are based on that tree's, as no pack
+    /// holds the members' nodes.
+    #[tokio::test]
+    async fn the_walk_goes_through_unstored_trees() {
+        let r = lazy_repo();
+        let base = commit(
+            &r,
+            &[],
+            &[("src/a.rs", "v0"), ("src/deep/b.rs", "b0"), ("README", "r")],
+        )
+        .await;
+        let packed = stored(&r).await;
+        let mut tip = base;
+        let mut members = Vec::new();
+        for i in 1..=5 {
+            let v = format!("v{i}");
+            let b = format!("b{i}");
+            let mut files = vec![("src/a.rs", v.as_str())];
+            if i % 2 == 0 {
+                files.push(("src/deep/b.rs", b.as_str()));
+            }
+            tip = create(&r, tip, &files).await;
+            members.push(tip);
+        }
+        for m in &members {
+            let root = r.root_tree(*m).await.unwrap();
+            assert!(!r.blobs().contains(&root).await.unwrap(), "lazy");
+        }
+        assert!(r.materialize_tree(tip).await.unwrap());
+        set_ref(&r, "main", tip).await;
+        let loose: HashSet<Hash> = stored(&r).await.difference(&packed).copied().collect();
+        let is_loose = |h: &Hash| loose.contains(h);
+        let order = pack_order_where(&r, &is_loose, &is_loose, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(order.changesets, 5, "the stack, not only its tip");
+        assert!(!order.truncated);
+        let base_of: HashMap<Hash, Option<Hash>> = order.objects.iter().collect();
+        let h = |t: &str| Hash::of_blob(t.as_bytes());
+        for i in 1..=5 {
+            assert_eq!(
+                base_of[&h(&format!("v{i}"))],
+                Some(h(&format!("v{}", i - 1)))
+            );
+        }
+        assert_eq!(base_of[&h("b4")], Some(h("b2")));
+        // The tip's nodes: based on the stored tree below the stack.
+        let dir = |root: Hash, name: &'static str| {
+            let r = r.clone();
+            async move {
+                match r.read_tree(root).await.unwrap().entries[name] {
+                    TreeEntry::Dir { tree } => tree,
+                    _ => unreachable!(),
+                }
+            }
+        };
+        let (rb, rt) = (
+            r.root_tree(base).await.unwrap(),
+            r.root_tree(tip).await.unwrap(),
+        );
+        assert_eq!(base_of[&rt], Some(rb));
+        assert_eq!(base_of[&dir(rt, "src").await], Some(dir(rb, "src").await));
+        // The tip shares its src/deep node with the member below, which this
+        // process derived before the tip stored it: listed all the same.
+        let deep = dir(dir(rt, "src").await, "deep").await;
+        assert!(loose.contains(&deep));
+        assert!(base_of.contains_key(&deep), "a node stored since is listed");
+        // Only stored objects are listed, each before what is based on it.
+        let pos: HashMap<Hash, usize> = order
+            .objects
+            .iter()
+            .enumerate()
+            .map(|(i, (h, _))| (h, i))
+            .collect();
+        for (o, b) in order.objects.iter() {
+            assert!(loose.contains(&o), "{o}");
+            if let Some(b) = b {
+                assert!(packed.contains(&b) || pos[&b] < pos[&o]);
+            }
+        }
+    }
+
+    /// Thousands of lazy heads on a handle whose caches hold nothing: the
+    /// walk keeps the nodes it derived itself, so it reads every head.
+    #[tokio::test]
+    async fn derived_nodes_outlive_small_caches() {
+        let r = lazy_repo().with_cache_budget(1);
+        let base = commit(&r, &[], &[("d/x", "x"), ("README", "r")]).await;
+        let mut contents = HashSet::new();
+        for i in 0..3000 {
+            let body = format!("c{i}");
+            let path = format!("d/f{i}");
+            let head = create(&r, base, &[(path.as_str(), body.as_str())]).await;
+            set_ref(&r, &format!("h{i}"), head).await;
+            contents.insert(Hash::of_blob(body.as_bytes()));
+        }
+        let wanted = |h: &Hash| contents.contains(h);
+        let order = pack_order_where(&r, &wanted, &wanted, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(order.changesets, 3000);
+        let listed: HashSet<Hash> = order.objects.iter().map(|(h, _)| h).collect();
+        assert_eq!(listed, contents);
+    }
+
+    /// A tree that is not stored and does not derive (a damaged history)
+    /// ends the walk at its changeset instead of failing the repack, and
+    /// says the walk was cut short; a lazy head beside it is still walked
+    /// through.
+    #[tokio::test]
+    async fn a_tree_that_does_not_derive_ends_the_walk_there() {
+        let r = lazy_repo();
+        let base = commit(&r, &[], &[("a", "1"), ("d/b", "1")]).await;
+        let packed = stored(&r).await;
+        let m1 = create(&r, base, &[("a", "2")]).await;
+        let m2 = create(&r, m1, &[("d/b", "2")]).await;
+        let bad = r
+            .meta()
+            .put_changeset(&Changeset {
+                parents: vec![base],
+                author: "t".into(),
+                timestamp: 1,
+                message: "bad".into(),
+                changes: BTreeMap::new(),
+                extra: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        let bogus = Hash::of_blob(b"no such tree");
+        r.meta()
+            .put_derived(RootTree::NAME, &bad.0, Bytes::copy_from_slice(&bogus.0))
+            .await
+            .unwrap();
+        set_ref(&r, "main", m2).await;
+        set_ref(&r, "bad", bad).await;
+        let loose: HashSet<Hash> = stored(&r).await.difference(&packed).copied().collect();
+        let is_loose = |h: &Hash| loose.contains(h);
+        let order = pack_order_where(&r, &is_loose, &is_loose, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(order.changesets, 2, "the lazy stack, not the bad head");
+        assert!(order.truncated);
+        let base_of: HashMap<Hash, Option<Hash>> = order.objects.iter().collect();
+        let h = |t: &str| Hash::of_blob(t.as_bytes());
+        assert_eq!(base_of[&h("2")], Some(h("1")));
+    }
+
+    /// A store that fails reads of one object, as a transient error would.
+    struct FailOn {
+        inner: MemoryBlobStore,
+        fail: Hash,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for FailOn {
+        async fn put_with_hash(&self, hash: Hash, data: Bytes) -> Result<()> {
+            self.inner.put_with_hash(hash, data).await
+        }
+        async fn get(&self, hash: &Hash) -> Result<Option<Bytes>> {
+            if *hash == self.fail {
+                return Err(Error::Storage("transient".into()));
+            }
+            self.inner.get(hash).await
+        }
+        async fn get_exact(&self, hash: &Hash) -> Result<Option<Bytes>> {
+            self.get(hash).await
+        }
+        async fn list_page(&self, after: Option<Hash>, limit: usize) -> Result<Vec<BlobMeta>> {
+            self.inner.list_page(after, limit).await
+        }
+        async fn delete(&self, hash: &Hash) -> Result<()> {
+            self.inner.delete(hash).await
+        }
+    }
+
+    /// A handle on a copy of `r`'s objects whose reads of `fail` fail, and
+    /// that knows nothing of unstored trees, so it asks the store.
+    async fn failing_copy(r: &Repo, fail: Hash) -> Repo {
+        let blobs = FailOn {
+            inner: MemoryBlobStore::new(),
+            fail,
+        };
+        let mut after = None;
+        loop {
+            let page = r.blobs().list_page(after, 1000).await.unwrap();
+            let Some(last) = page.last() else { break };
+            after = Some(last.hash);
+            for b in page {
+                let data = r.blobs().get(&b.hash).await.unwrap().unwrap();
+                blobs.put_with_hash(b.hash, data).await.unwrap();
+            }
+        }
+        Repo::new(Arc::new(blobs), r.meta().clone())
+    }
+
+    /// An error reading whether a root is stored (a corrupt node, or a
+    /// transient failure) ends the walk at that changeset instead of
+    /// failing it: a corrupt root would otherwise fail every repack. The
+    /// walk says it was cut short, so no caller remembers its figures.
+    #[tokio::test]
+    async fn a_failed_read_of_a_root_ends_the_walk_there() {
+        let r = lazy_repo();
+        let base = commit(&r, &[], &[("a", "1")]).await;
+        let tip = create(&r, base, &[("a", "2")]).await;
+        set_ref(&r, "main", tip).await;
+        let cold = failing_copy(&r, r.root_tree(tip).await.unwrap()).await;
+        let none = |_: &Hash| false;
+        let order = pack_order_where(&cold, &none, &none, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!((order.changesets, order.truncated), (0, true));
+        assert!(order.objects.is_empty());
+    }
+
+    /// The same for the root of a changeset at the boundary, whose child is
+    /// walked: it is only lost as a base, and the walk says it was cut
+    /// short (the gain it finds is an under-count).
+    #[tokio::test]
+    async fn a_failed_read_of_a_parent_root_loses_it_as_a_base() {
+        let r = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        );
+        let base = commit(&r, &[], &[("a", "1"), ("d/b", "1")]).await;
+        let packed = stored(&r).await;
+        let tip = commit(&r, &[base], &[("a", "2")]).await;
+        set_ref(&r, "main", tip).await;
+        let loose: HashSet<Hash> = stored(&r).await.difference(&packed).copied().collect();
+        let is_loose = |h: &Hash| loose.contains(h);
+        let cold = failing_copy(&r, r.root_tree(base).await.unwrap()).await;
+        let order = pack_order_where(&cold, &is_loose, &is_loose, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!((order.changesets, order.truncated), (1, true));
+        let base_of: HashMap<Hash, Option<Hash>> = order.objects.iter().collect();
+        assert_eq!(base_of[&Hash::of_blob(b"2")], None, "its base is lost");
+        assert_eq!(base_of.len(), loose.len());
+    }
+
+    /// The cap on derived nodes is hard: a tree whose nodes would pass it is
+    /// not walked through, and the walk says it was cut short.
+    #[tokio::test]
+    async fn the_derived_nodes_stay_under_the_cap() {
+        let r = lazy_repo();
+        let base = commit(&r, &[], &[("a", "1"), ("d/b", "1")]).await;
+        let packed = stored(&r).await;
+        let m1 = create(&r, base, &[("a", "2")]).await;
+        let m2 = create(&r, m1, &[("d/b", "2")]).await;
+        set_ref(&r, "main", m2).await;
+        let other = create(&r, base, &[("d/c", "3")]).await;
+        set_ref(&r, "other", other).await;
+        let loose: HashSet<Hash> = stored(&r).await.difference(&packed).copied().collect();
+        let is_loose = |h: &Hash| loose.contains(h);
+        let all = walk_where(&r, &is_loose, &is_loose, usize::MAX, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!((all.changesets, all.truncated), (3, false));
+        // Past the cap no head is derived: only the first head's chain
+        // (`other`, walked first, one changeset) was, to learn its size.
+        let derived = r.lazy_tree_derivations();
+        let none = walk_where(&r, &is_loose, &is_loose, usize::MAX, 0)
+            .await
+            .unwrap();
+        assert_eq!((none.changesets, none.truncated), (0, true));
+        assert_eq!(r.lazy_tree_derivations() - derived, 1);
+        // Room for the first head's chain only (`other`, walked first, needs
+        // its root and d/ nodes): the stack is left out.
+        let root = r
+            .read_tree(r.root_tree(other).await.unwrap())
+            .await
+            .unwrap();
+        let TreeEntry::Dir { tree: d } = &root.entries["d"] else {
+            unreachable!()
+        };
+        let first = 3 * (root.encode().len() + r.read_tree(*d).await.unwrap().encode().len());
+        let capped = walk_where(&r, &is_loose, &is_loose, usize::MAX, first)
+            .await
+            .unwrap();
+        assert_eq!((capped.changesets, capped.truncated), (1, true));
+        // A byte less, and not even that chain fits: the cap is checked
+        // before a chain is added, not after.
+        let under = walk_where(&r, &is_loose, &is_loose, usize::MAX, first - 1)
+            .await
+            .unwrap();
+        assert_eq!((under.changesets, under.truncated), (0, true));
+    }
+
+    /// The walk keeps the nodes it derives itself and leaves the shared
+    /// lazy-node cache alone: a walk through many heads would otherwise push
+    /// out the nodes readers use. A reader still derives them on demand.
+    #[tokio::test]
+    async fn the_walk_leaves_the_shared_caches_alone() {
+        let r = lazy_repo();
+        let base = commit(&r, &[], &[("a", "1"), ("d/b", "1")]).await;
+        let packed = stored(&r).await;
+        let m1 = create(&r, base, &[("a", "2")]).await;
+        let m2 = create(&r, m1, &[("d/b", "2")]).await;
+        set_ref(&r, "main", m2).await;
+        let loose: HashSet<Hash> = stored(&r).await.difference(&packed).copied().collect();
+        let is_loose = |h: &Hash| loose.contains(h);
+        // A cold handle: it knows nothing of the stack.
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone()).with_lazy_create_trees(true);
+        let order = pack_order_where(&cold, &is_loose, &is_loose, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!((order.changesets, order.truncated), (2, false));
+        assert_eq!(cold.lazy_tree_derivations(), 2);
+        for m in [m1, m2] {
+            let root = cold.root_tree(m).await.unwrap();
+            assert!(cold.derived_node(&root).is_none(), "{m} cached");
+            cold.read_tree(root).await.unwrap();
+        }
     }
 }

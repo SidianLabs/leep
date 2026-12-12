@@ -3812,9 +3812,16 @@ Bloom filter over the window's blobs (10 bits a row of the kind, so about
 2.5 bytes a row; a false positive, about 1%, only keeps a row) and the set
 of tree nodes walked (exact, about 60 bytes a node, since skipping a node
 would miss its blobs); its tree reads never fill the shared node cache.
-Ref log entries are stamped by each server's clock: the window is read five
-minutes past its start, so a server whose clock runs up to five minutes
-behind does not make a head leave the window early.
+Ref log entries are stamped by each server's clock: the window is read
+`--search-retention-skew` (five minutes) past its start, so a server whose
+clock runs up to that far behind does not make a head leave the window
+early.
+
+| Flag | Variable | Default | Meaning |
+|---|---|---|---|
+| `--search-retention D\|off` | `LEEP_SEARCH_RETENTION` | `14d` | Delete the rows of blobs no ref head has held for this long; `off` keeps every row. |
+| `--search-retention-interval D` | `LEEP_SEARCH_RETENTION_INTERVAL` | `1h` | How often a pass runs (the first 10 to 15 minutes after start). |
+| `--search-retention-skew D` | `LEEP_SEARCH_RETENTION_SKEW` | `5m` | How far early a ref log entry may be stamped and still count, for the passes and for the `content-v1` segment seal (ADR 0106). Keep it above the real clock skew between servers, or a head can leave the window early; lower it only for tests. `--debug-search-retention-skew` is an old name for it. |
 
 What it never deletes: a row of a blob any head held within the window,
 keyframes (`blob-trigrams-keyframe-v2`, which live patches may stand on),

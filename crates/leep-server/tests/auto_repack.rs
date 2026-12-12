@@ -569,6 +569,56 @@ async fn the_walk_stops_at_the_largest_pack() {
     assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "walk").await;
 }
 
+/// Heads whose trees are not stored (lazy creates, ADR 0069, moved by a
+/// plain ref update as a git mirror import or a working copy's unlanded
+/// commit is) do not stop the consolidation's walk: it goes down their
+/// derived trees to the history the delta runs packed, and compresses the
+/// versions each run stored whole against their bases in older packs.
+#[tokio::test]
+async fn the_walk_goes_through_trees_not_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = fs_store(dir.path());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let repo = Repo::new(Arc::new(store.clone()), meta.clone());
+    import(&repo, &meta, 30).await;
+    let mut bg = task(&store, &meta, opts(no_consolidation()));
+    ran(bg.tick().await.unwrap().auto);
+    bg.finish_all().await.unwrap();
+    let lazy = Repo::new(Arc::new(store.clone()), meta.clone()).with_lazy_create_trees(true);
+    for round in 0..4 {
+        for v in 0..2 {
+            land_one(&lazy, &meta, 30 + 2 * round + v).await;
+        }
+        ran(bg.tick().await.unwrap().auto);
+        bg.finish_all().await.unwrap();
+    }
+    let head = meta.get_ref("main").await.unwrap().unwrap();
+    let root = repo.root_tree(head).await.unwrap();
+    assert!(
+        !store.contains(&root).await.unwrap(),
+        "the head's tree is lazy"
+    );
+    let before = whole_frames(&store);
+
+    let mut bg = task(&store, &meta, opts(consolidating(u64::MAX)));
+    let tick = bg.tick().await.unwrap();
+    assert_eq!(tick.auto, AutoOutcome::Nothing);
+    let (r, gain, walked) = consolidated(tick.consolidate);
+    assert!(
+        walked >= 8 && gain > 0,
+        "{r:?} walked {walked}, gain {gain}"
+    );
+    bg.finish_all().await.unwrap();
+    assert!(whole_frames(&store) < before, "{r:?}");
+    assert_main_readable(
+        Arc::new(FsBlobStore::new(dir.path())),
+        &meta,
+        "consolidated",
+    )
+    .await;
+    check_blob_store_contract(&FsBlobStore::new(dir.path())).await;
+}
+
 /// A consolidation may pass the cap on bytes waiting for cleanup when no
 /// other cleanup waits (a store that is mostly one pack could never
 /// consolidate otherwise), and is held while a large one does; delta runs
@@ -963,6 +1013,59 @@ async fn a_failed_consolidation_backs_off_then_runs() {
     consolidated(bg.tick().await.unwrap().consolidate);
     bg.finish_all().await.unwrap();
     assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "retried").await;
+}
+
+/// A consolidation walk cut short (here at a head whose tree neither is
+/// stored nor derives, as damage leaves it) still orders a consolidation,
+/// but the pack it writes is not taken as fully judged, and its figure
+/// stands only for a back-off (a minute, doubling per walk cut short in a
+/// row) instead of being walked again at every check.
+#[tokio::test(start_paused = true)]
+async fn a_walk_cut_short_is_neither_remembered_nor_repeated_at_once() {
+    use leep_derive::derived::{DerivedKind, RootTree};
+    let dir = tempfile::tempdir().unwrap();
+    let (store, meta, _) = heads_world(dir.path(), 2).await;
+    let main = meta.get_ref("main").await.unwrap().unwrap();
+    let bad = meta
+        .put_changeset(&Changeset {
+            parents: vec![main],
+            author: "agent".into(),
+            timestamp: 1,
+            message: "bad".into(),
+            changes: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        })
+        .await
+        .unwrap();
+    let bogus = Hash::of_blob(b"no such tree");
+    meta.put_derived(RootTree::NAME, &bad.0, Bytes::copy_from_slice(&bogus.0))
+        .await
+        .unwrap();
+    assert!(meta.cas_ref("bad", None, Some(bad)).await.unwrap());
+
+    let mut bg = task(&store, &meta, opts(consolidating(u64::MAX)));
+    // The walk still lists `main`'s history: the consolidation runs.
+    let tick = bg.tick().await.unwrap();
+    assert_eq!(tick.auto, AutoOutcome::Nothing);
+    consolidated(tick.consolidate);
+    bg.finish_all().await.unwrap();
+    // The pack it wrote is walked again, not remembered as saving nothing.
+    let walks = |o: ConsolidateOutcome| match o {
+        ConsolidateOutcome::Below { walked, .. } => walked,
+        other => panic!("expected a judgement, got {other:?}"),
+    };
+    assert!(walks(bg.tick().await.unwrap().consolidate) > 0);
+    // That walk, the second cut short in a row, has its figure stand for
+    // two minutes; the next for four.
+    tokio::time::advance(Duration::from_secs(119)).await;
+    assert_eq!(walks(bg.tick().await.unwrap().consolidate), 0);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(walks(bg.tick().await.unwrap().consolidate) > 0);
+    tokio::time::advance(Duration::from_secs(239)).await;
+    assert_eq!(walks(bg.tick().await.unwrap().consolidate), 0);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(walks(bg.tick().await.unwrap().consolidate) > 0);
+    assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "cut short").await;
 }
 
 /// After each delta run the consolidation judges the packs again, but walks

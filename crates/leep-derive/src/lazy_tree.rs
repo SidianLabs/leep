@@ -128,6 +128,20 @@ impl LazyTrees {
         depth: u32,
         nodes: &[(Hash, Bytes, Arc<TreeNode>)],
     ) {
+        self.remember_origins(id, depth, nodes);
+        for (h, bytes, node) in nodes {
+            self.nodes.insert_sized(*h, node.clone(), 3 * bytes.len());
+        }
+    }
+
+    /// [`LazyTrees::remember`] without keeping the nodes: a reader that
+    /// asks for one derives it again, and none is asked of the store.
+    pub(crate) fn remember_origins(
+        &self,
+        id: ChangesetId,
+        depth: u32,
+        nodes: &[(Hash, Bytes, Arc<TreeNode>)],
+    ) {
         {
             let mut o = self.node_origins.lock().unwrap();
             for (h, _, _) in nodes {
@@ -135,9 +149,6 @@ impl LazyTrees {
             }
         }
         self.depths.lock().unwrap().insert(id, depth);
-        for (h, bytes, node) in nodes {
-            self.nodes.insert_sized(*h, node.clone(), 3 * bytes.len());
-        }
     }
 }
 
@@ -255,7 +266,7 @@ impl Repo {
             // An ancestor's that the chain started from, cached when the
             // derivation began and evicted since: derive from stored trees,
             // which builds it.
-            let derived = Box::pin(self.derive_tree_with(id, false)).await?;
+            let derived = Box::pin(self.derive_tree_with(id, false, true)).await?;
             if let Some(n) = derived.chain.get(&tree) {
                 out.insert(tree, n.clone());
             }
@@ -307,15 +318,23 @@ impl Repo {
     /// chain, checking each tree built against its `root_tree` row. Walks
     /// the chain iteratively, at most [`MAX_LAZY_CHAIN`] changesets.
     pub(crate) async fn derive_tree(&self, id: ChangesetId) -> Result<DerivedTree> {
-        match self.derive_tree_with(id, true).await {
+        match self.derive_tree_with(id, true, true).await {
             // A node derived earlier, which the chain started from, left the
             // cache: derive the whole chain from stored trees instead.
-            Err(Error::NotFound(_)) => self.derive_tree_with(id, false).await,
+            Err(Error::NotFound(_)) => self.derive_tree_with(id, false, true).await,
             r => r,
         }
     }
 
-    async fn derive_tree_with(&self, id: ChangesetId, cached: bool) -> Result<DerivedTree> {
+    /// [`Repo::derive_tree`]: starting from nodes derived earlier if
+    /// `cached`, and keeping the nodes it builds in the shared caches if
+    /// `share`.
+    async fn derive_tree_with(
+        &self,
+        id: ChangesetId,
+        cached: bool,
+        share: bool,
+    ) -> Result<DerivedTree> {
         let empty = TreeNode::empty_hash();
         // Newest first: the changesets whose trees must be built.
         let mut chain: Vec<(ChangesetId, Changeset, Hash)> = Vec::new();
@@ -372,7 +391,11 @@ impl Repo {
                 )));
             }
             depth += 1;
-            self.lazy.remember(cid, depth, &built.nodes);
+            if share {
+                self.lazy.remember(cid, depth, &built.nodes);
+            } else {
+                self.lazy.remember_origins(cid, depth, &built.nodes);
+            }
             self.lazy
                 .derivations
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -385,7 +408,7 @@ impl Repo {
         }
         metrics::histogram!("leep_lazy_tree_derive_seconds")
             .record(started.elapsed().as_secs_f64());
-        if let Some(m) = &self.node_memo {
+        if let Some(m) = self.node_memo.as_ref().filter(|_| share) {
             m.insert_derived(&local);
         }
         Ok(DerivedTree {
@@ -486,6 +509,28 @@ impl Repo {
     ) -> Result<Vec<(Hash, Bytes, Arc<TreeNode>)>> {
         let root = self.root_tree(id).await?;
         self.unstored_closure(vec![root], &HashMap::new()).await
+    }
+
+    /// Whether the tree with root `root` is stored: one read, none for the
+    /// empty tree or a tree this process knows it left unstored.
+    pub(crate) async fn tree_stored(&self, root: Hash) -> Result<bool> {
+        Ok(root == TreeNode::empty_hash()
+            || (!self.lazy.known_unstored(&root)
+                && self.read_tree_stored_opt(root).await?.is_some()))
+    }
+
+    /// Every node a derivation of `id`'s tree from the nearest stored tree
+    /// on its first-parent chain builds: every node of `id`'s tree the
+    /// store lacks, and those of the chain's other trees. The caches are
+    /// neither read nor filled: a chain started from a cached node would
+    /// leave that node's tree out, and a repack walk through many lazy
+    /// heads, which keeps the nodes itself, would push out the nodes
+    /// readers use.
+    pub(crate) async fn derive_from_stored(
+        &self,
+        id: ChangesetId,
+    ) -> Result<HashMap<Hash, Arc<TreeNode>>> {
+        Ok(self.derive_tree_with(id, false, false).await?.chain)
     }
 
     /// The nodes of the unstored tree `base` that `built` (built on it)

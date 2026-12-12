@@ -159,6 +159,49 @@ async fn rows_no_head_holds_are_deleted_after_the_window() {
     assert_eq!(again.stats.blob_rows_derived, 0, "and stored");
 }
 
+/// The skew reaches back past the window's edge: with a window of a
+/// second, the default (5 minutes) still counts heads superseded just now
+/// and deletes nothing, while a skew of a second (what a test sets with
+/// `--search-retention-skew`) retires their rows.
+#[tokio::test]
+async fn a_small_skew_retires_rows_of_heads_superseded_just_now() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let ids = chain(&r, 3).await;
+    let head = *ids.last().unwrap();
+    let before = blob_rows(&r).await;
+    let at = now() + 3;
+    let opts = RetentionOptions {
+        keep: std::time::Duration::from_secs(1),
+        ..at_once()
+    };
+    let default = RetentionOptions {
+        skew: super::retention::DEFAULT_SKEW,
+        ..opts.clone()
+    };
+    assert_eq!(default.skew, RetentionOptions::default().skew);
+    let kept = r
+        .retire_search_rows(&default, at, &mut RetentionState::default(), &ok)
+        .await
+        .unwrap();
+    assert_eq!(kept.deleted, 0);
+    assert_eq!(blob_rows(&r).await, before);
+
+    let small = RetentionOptions {
+        skew: std::time::Duration::from_secs(1),
+        ..opts
+    };
+    let report = r
+        .retire_search_rows(&small, at, &mut RetentionState::default(), &ok)
+        .await
+        .unwrap();
+    assert_eq!(report.deleted, 3, "the superseded versions of one file");
+    assert_eq!(blob_rows(&r).await, blobs_of(&r, head).await);
+    assert_closed(&r, r.root_tree(head).await.unwrap(), "head").await;
+}
+
 /// Heads current at any time within the window keep their rows: those the
 /// ref log names as a move's old head, and those of deleted refs.
 #[tokio::test]

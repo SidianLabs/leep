@@ -215,8 +215,10 @@ fn repack_beside_a_server_changes_no_answer() {
     verify_clean(&stores, "after the first repack");
 
     // New work lands loose beside the pack. The default (incremental)
-    // repack walks only the new changeset and packs only its objects into a
-    // second pack, leaving the first alone.
+    // repack walks only the new changesets (the landed one, and the working
+    // copy's commit it was landed from, whose tree is not stored and which
+    // the walk goes through) and packs only their objects into a second
+    // pack, leaving the first alone.
     write(&wc, "src/lib.rs", &format!("{BODY}// after the repack\n"));
     client.ok(&wc, &["commit", "-m", "after repack"]);
     client.ok(&wc, &["land"]);
@@ -226,7 +228,7 @@ fn repack_beside_a_server_changes_no_answer() {
     let first_pack = pack_files(&stores);
     let r2 = repack(&stores, &[]);
     assert_eq!(r2["mode"], "incremental", "{r2}");
-    assert_eq!(r2["changesets"], 1, "{r2}");
+    assert_eq!(r2["changesets"], 2, "{r2}");
     assert_eq!(r2["objects"].as_u64().unwrap(), new_loose, "{r2}");
     assert_eq!(
         (r2["packs_merged"].as_u64(), r2["packs_after"].as_u64()),

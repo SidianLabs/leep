@@ -555,8 +555,15 @@ struct AutoState {
     /// whole frames would save. Later walks stop at that pack's history.
     inside: HashMap<String, u64>,
     /// What the last walk found: no walk again until the whole bytes of
-    /// the delta packs have grown enough since.
+    /// the delta packs have grown enough since, or, for a walk cut short,
+    /// until its back-off ends.
     judged: Option<Judged>,
+    /// Walks cut short in a row (`PackOrder::truncated`): the figure of
+    /// one stands for a while, doubling per walk in a row as after a
+    /// failure, so a walk that stops early every time (a tree that does
+    /// not derive) is not repeated, over up to `walk_limit` changesets, at
+    /// every check.
+    truncated_walks: u32,
     /// When this process first saw the gain reach the age rule's floor.
     gain_since: Option<Instant>,
     /// Delta packs left out (over `max_bytes`, or past the budget of one
@@ -581,6 +588,36 @@ struct Judged {
     whole_outside: u64,
     /// What the frames whole outside the largest pack would save.
     outside: u64,
+    /// A walk cut short, so an under-count: the largest pack's own figure
+    /// when it walked that pack's history (never remembered per pack), and
+    /// when the figure stops standing.
+    truncated: Option<(Option<u64>, Instant)>,
+}
+
+/// The wait after `n` failed (or truncated) consolidation walks in a row
+/// before the next: a minute or the check interval, doubling, up to the
+/// last.
+fn back_off(check_interval: Duration, n: u32) -> Duration {
+    let first = RETRY_FIRST.max(check_interval);
+    first
+        .saturating_mul(1 << n.min(16))
+        .min(RETRY_MOST.max(first))
+}
+
+/// Since when the gain has reached the age rule's floor, after a check
+/// that found it `reached` or not. A figure from a walk cut short only
+/// under-counts: below the floor it does not restart the clock.
+fn gain_seen(
+    since: Option<Instant>,
+    reached: bool,
+    under_counted: bool,
+    now: Instant,
+) -> Option<Instant> {
+    match (reached, under_counted) {
+        (true, _) => Some(since.unwrap_or(now)),
+        (false, true) => since,
+        (false, false) => None,
+    }
 }
 
 /// The first wait after a failed consolidation (or the check interval, if
@@ -1266,10 +1303,7 @@ impl BackgroundRepack {
             Err(e) => {
                 metrics::counter!("leep_repack_consolidate_runs_total", "outcome" => "error")
                     .increment(1);
-                let first = RETRY_FIRST.max(auto.check_interval);
-                let wait = first
-                    .saturating_mul(1 << self.auto.failures.min(16))
-                    .min(RETRY_MOST.max(first));
+                let wait = back_off(auto.check_interval, self.auto.failures);
                 self.auto.failures = self.auto.failures.saturating_add(1);
                 self.auto.retry_at = Some(Instant::now() + wait);
                 tracing::warn!(
@@ -1398,15 +1432,23 @@ impl BackgroundRepack {
         // (in packs it did not judge) stay under an eighth of the ratio
         // floor: walking after every delta run would make the walks
         // quadratic in the bytes written between consolidations.
-        let cached = match (&self.auto.judged, known_inside) {
-            (Some(j), Some(_)) if j.largest == largest_id => {
+        // A walk cut short stands only until its back-off ends.
+        let now = Instant::now();
+        let judged = self.auto.judged.as_ref().filter(|j| {
+            j.largest == largest_id && j.truncated.is_none_or(|(_, until)| now < until)
+        });
+        let judged_inside = judged.and_then(|j| j.truncated).and_then(|(i, _)| i);
+        let cached = match judged {
+            Some(j) if known_inside.or(judged_inside).is_some() => {
                 // By bytes, not pack ids: a delta run that folds judged packs
                 // into a new one moves their frames, it does not add any.
                 let new = w_rest.abs_diff(j.whole_outside);
-                (new.saturating_mul(8) < ratio_floor).then_some(j.outside)
+                (new.saturating_mul(8) < ratio_floor).then_some(j)
             }
             _ => None,
         };
+        let mut under_counted = cached.is_some_and(|j| j.truncated.is_some());
+        let cached = cached.map(|j| j.outside);
         let mut walked = None;
         let mut walked_cs = 0u64;
         tracing::debug!(
@@ -1435,13 +1477,32 @@ impl BackgroundRepack {
                     &whole_packs,
                 )
                 .await?;
-                if deep {
-                    self.auto.inside.insert(largest_id.clone(), w.inside);
-                }
+                // A walk that stopped early under-counts: its figure is
+                // not remembered for the pack, and stands only for a
+                // back-off, so the walk is neither trusted nor repeated at
+                // every check.
+                let truncated = if w.order.truncated {
+                    let wait = back_off(auto.check_interval, self.auto.truncated_walks);
+                    self.auto.truncated_walks = self.auto.truncated_walks.saturating_add(1);
+                    tracing::info!(
+                        truncated_walks = self.auto.truncated_walks,
+                        walk_again_in_s = wait.as_secs(),
+                        "the consolidation's walk was cut short; its figure stands until then"
+                    );
+                    under_counted = true;
+                    Some((deep.then_some(w.inside), now + wait))
+                } else {
+                    self.auto.truncated_walks = 0;
+                    if deep {
+                        self.auto.inside.insert(largest_id.clone(), w.inside);
+                    }
+                    None
+                };
                 self.auto.judged = Some(Judged {
                     largest: largest_id.clone(),
                     whole_outside: w_rest,
                     outside: w.outside,
+                    truncated,
                 });
                 walked_cs += w.order.changesets;
                 let g = w.outside;
@@ -1449,14 +1510,13 @@ impl BackgroundRepack {
                 g
             }
         };
-        let inside = self.auto.inside.get(&largest_id).copied().unwrap_or(0);
+        let inside = match &walked {
+            Some((w, true)) => w.inside,
+            _ => known_inside.or(judged_inside).unwrap_or(0),
+        };
         let gain = dead + inside + outside;
-        let now = Instant::now();
-        if gain >= age_floor {
-            self.auto.gain_since.get_or_insert(now);
-        } else {
-            self.auto.gain_since = None;
-        }
+        self.auto.gain_since =
+            gain_seen(self.auto.gain_since, gain >= age_floor, under_counted, now);
         let aged = match (c.age, self.auto.gain_since) {
             (Some(a), Some(since)) => {
                 // This process has seen the gain that long, or the packs
@@ -1523,7 +1583,9 @@ impl BackgroundRepack {
                     auto.level,
                     &all,
                     &largest_id,
-                    inside > 0,
+                    // Its history too if it holds a gain, or if only a walk
+                    // cut short judged it.
+                    inside > 0 || known_inside.is_none(),
                     loose,
                     &whole_packs,
                 )
@@ -1560,9 +1622,14 @@ impl BackgroundRepack {
         };
         let took = started.elapsed();
         let report = pending.report().clone();
-        if let Some(id) = &report.pack_id {
-            // Every frame it holds whole was listed by a walk or judged.
-            self.auto.inside.insert(id.clone(), 0);
+        match &report.pack_id {
+            // Every frame it holds whole was listed by the walk, unless the
+            // walk that ordered it (the judging one or the one just before
+            // the run) was cut short: then its history is walked again.
+            Some(id) if !order.truncated => {
+                self.auto.inside.insert(id.clone(), 0);
+            }
+            _ => {}
         }
         self.auto.judged = None;
         self.auto.gain_since = None;
@@ -1866,6 +1933,29 @@ mod tests {
             ratio <= 6.0,
             "{ratio:.2} objects rewritten per object written"
         );
+    }
+
+    /// The age rule's clock: a gain under the floor restarts it, unless the
+    /// figure came from a walk cut short, which only under-counts.
+    #[test]
+    fn an_under_counted_gain_keeps_the_age_rule_clock() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(300);
+        assert_eq!(gain_seen(None, true, false, t0), Some(t0));
+        assert_eq!(gain_seen(Some(t0), true, true, t1), Some(t0));
+        assert_eq!(gain_seen(Some(t0), false, true, t1), Some(t0));
+        assert_eq!(gain_seen(None, false, true, t1), None);
+        assert_eq!(gain_seen(Some(t0), false, false, t1), None);
+    }
+
+    #[test]
+    fn back_off_doubles_up_to_the_last() {
+        let zero = Duration::ZERO;
+        assert_eq!(back_off(zero, 0), RETRY_FIRST);
+        assert_eq!(back_off(zero, 1), 2 * RETRY_FIRST);
+        assert_eq!(back_off(zero, 40), RETRY_MOST);
+        let hour = Duration::from_secs(3600);
+        assert_eq!(back_off(hour, 0), hour);
     }
 
     #[test]
