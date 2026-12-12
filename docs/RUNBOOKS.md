@@ -1589,7 +1589,8 @@ image digests and the log lines around each instance's start.
 hours. **Ticket.** Expected during a rollout; a problem when it lasts. `version` is
 the server crate's version, which only the maintainer bumps and stays below 0.1.0:
 **two different builds can report the same version**, so equal values do not prove
-equal builds. Compare image digests too.
+equal builds. Its `source` label tells builds apart when they were labelled with
+`LEEP_BUILD_SOURCE` (`unknown` otherwise); compare image digests too.
 
 **Impact.** Mixed behaviour across a fleet: a fix present on some servers only,
 different limits or messages per request depending on the balancer's choice. The

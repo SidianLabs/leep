@@ -291,7 +291,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_config_info` | gauge | `fingerprint` | 1 for the fingerprint of the config in force, 0 for the ones this process ran before, so `leep_config_info == 1` has exactly one series per server. The fingerprint is 16 hex characters of a BLAKE3 over the parsed config (tokens with their authors and limits, trusted keys, review policy, `--require-signatures` and review refs, and the server-wide limit defaults), so it is the same on every server that runs the same config, across restarts, and does not change when a file is only reformatted or reordered. It holds no secret: tokens are already digests, keys are public, and the hash is truncated. It is also logged at startup and on every reload. |
 | `leep_ready_checks_total` | counter | `store` = `meta`, `blobs`; `result` = `ok`, `error`, `timeout` | Checks made by `GET /v1/ready`, one per store per check. A check's answer is reused for 1 s, so calls within that second add nothing; all six series exist from startup. |
 | `leep_config_last_reload_timestamp_seconds` | gauge | none | Unix time of the last successful load, including startup. |
-| `leep_build_info` | gauge | `version` | Always 1; carries the server version. |
+| `leep_build_info` | gauge | `version`, `source` | Always 1; carries the server version and the build's `LEEP_BUILD_SOURCE` label (`unknown` when the build set none), so two builds of one version can be told apart. |
 | `leep_schema_version` | gauge | none | Newest metadata schema migration applied (ADR 0023), read when the server opened the store. Servers sharing a database report the same value once all are upgraded. |
 
 Seconds histograms use buckets from 1 ms to 10 s; `leep_land_attempts` uses

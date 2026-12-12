@@ -26,7 +26,7 @@ mod sweep_cli;
 mod upgrade_cli;
 
 #[derive(Parser)]
-#[command(version, about = "Leep HTTP server")]
+#[command(version = leep_core::build_version!(), about = "Leep HTTP server")]
 struct Args {
     /// Address to listen on.
     #[arg(long, env = "LEEP_LISTEN", default_value = "127.0.0.1:7070")]

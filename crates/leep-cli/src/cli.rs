@@ -25,7 +25,7 @@ const DEFAULT_SERVER: &str = "http://127.0.0.1:8080";
 #[derive(Parser, Debug)]
 #[command(
     name = "leep",
-    version,
+    version = leep_core::build_version!(),
     about = "Client for the Leep version control server",
     after_help = help::EXIT_CODES
 )]

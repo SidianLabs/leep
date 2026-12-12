@@ -6,6 +6,12 @@ FROM rust:1.97-bookworm AS builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+# Optional labels for `--version` and `leep_build_info{source}`, such as
+# `--build-arg LEEP_BUILD_SOURCE=$(leep --json log -n 1 | jq -r '.entries[0].id')`
+# `--build-arg LEEP_BUILD_DATE=$(date -u +%F)`. Unset, the binaries print the
+# bare version. The image has no git or VCS metadata to read them from.
+ARG LEEP_BUILD_SOURCE=
+ARG LEEP_BUILD_DATE=
 # Cache mounts keep the registry and build artifacts between builds without
 # baking them into layers.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

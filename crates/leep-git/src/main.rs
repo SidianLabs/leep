@@ -12,7 +12,11 @@ use leep_git::mirror::{self, CommitStyle, RefSpec};
 use leep_git::{ExportOptions, ImportOptions};
 
 #[derive(Parser)]
-#[command(name = "leep-git", about = "Move history between git and Leep")]
+#[command(
+    name = "leep-git",
+    version = leep_core::build_version!(),
+    about = "Move history between git and Leep"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

@@ -176,9 +176,16 @@ pub fn trace_layer() -> TraceLayer<
         })
 }
 
-/// Set `leep_build_info{version}` to 1.
+/// Set `leep_build_info{version,source}` to 1. `source` is the build's
+/// `LEEP_BUILD_SOURCE` label, or `unknown`, so a hot-patched server shows up
+/// even when its version did not move.
 pub fn record_build_info() {
-    metrics::gauge!("leep_build_info", "version" => env!("CARGO_PKG_VERSION")).set(1.0);
+    metrics::gauge!(
+        "leep_build_info",
+        "version" => env!("CARGO_PKG_VERSION"),
+        "source" => leep_core::build_source!()
+    )
+    .set(1.0);
 }
 
 /// App for the separate metrics listener: `GET /metrics` serves whatever
