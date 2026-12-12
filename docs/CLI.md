@@ -630,7 +630,7 @@ line, in addition to the usual text on stderr:
 | `code` | Exit | Meaning |
 |---|---|---|
 | `user` | 1 | Bad input or a refused operation. |
-| `auth` | 1 | Missing, unknown or read-only token (401, 403). |
+| `auth` | 1 | Missing, unknown or read-only token (401, 403; also a 404 without a Leep error body to a request sent with no token, which is how a proxy hides a server from anonymous clients). |
 | `ambiguous` | 1 | A short changeset id matches several changesets; `candidates` lists them. |
 | `usage` | 2 | The command line does not parse. |
 | `unreachable` | 3 | No connection to the server. |

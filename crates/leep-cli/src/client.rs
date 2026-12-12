@@ -1753,6 +1753,29 @@ fn classify_auth(status: StatusCode, resp: Response, has_token: bool) -> CliErro
     e.with_server_code(code)
 }
 
+/// A 404 without leep-server's JSON error body came from something in front
+/// of it (or from no Leep server at all), so it says nothing about the
+/// revision or path asked for. Proxies that hide a server from anonymous
+/// clients answer exactly this way, so without a token it is an auth error;
+/// calling it "not found" sent agents hunting for a ref that exists.
+fn foreign_not_found(has_token: bool) -> CliError {
+    if !has_token {
+        return CliError::new(
+            ErrorKind::Auth,
+            "authentication required: no token was sent and the server answered 404 \
+             without a Leep error; set LEEP_TOKEN (or pass --token)",
+        )
+        .with_hint(
+            "a proxy in front of a server that needs a token hides it from requests \
+             without one; if a token is set, check the server URL",
+        );
+    }
+    CliError::not_found("server returned 404 Not Found without a Leep error").with_hint(
+        "check the server URL, including any path prefix (it comes from --server, \
+         LEEP_SERVER or .leep/config.json); a server too old for this command answers so too",
+    )
+}
+
 fn classify(resp: Response, has_token: bool) -> CliError {
     let status = resp.status();
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
@@ -1790,6 +1813,9 @@ fn classify(resp: Response, has_token: bool) -> CliError {
         }
     }
     let mut parsed = serde_json::from_str::<ErrorResponse>(&body).ok();
+    if status == StatusCode::NOT_FOUND && parsed.is_none() {
+        return foreign_not_found(has_token);
+    }
     let code = parsed.as_ref().and_then(|e| e.code.clone());
     let land = parsed.as_mut().and_then(|e| e.land.take());
     if let Some(info) = parsed.as_ref().and_then(|e| e.indexing.clone()) {
@@ -2337,6 +2363,32 @@ mod tests {
         let (url, _) = stub(&[EXPIRED.replace("token expired", "token unknown").leak()]);
         let e = Client::with_token(&url, Some("t")).refs().unwrap_err();
         assert!(e.to_string().contains("rejected the token"), "{e}");
+    }
+
+    /// An edge proxy answers anonymous requests with an empty 404; that is
+    /// a missing token, not a missing revision.
+    #[test]
+    fn a_bare_404_without_a_token_is_an_auth_error() {
+        const BARE: &str =
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let (url, _) = stub(&[BARE]);
+        let e = Client::with_token(&url, None).refs().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Auth);
+        assert!(e.to_string().contains("set LEEP_TOKEN"), "{e}");
+        // With a token it stays "not found", but points at the URL.
+        let (url, _) = stub(&[BARE]);
+        let e = Client::with_token(&url, Some("t")).refs().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
+        assert!(e.hint().unwrap().contains("server URL"), "{e:?}");
+        // leep-server's own 404 is untouched, token or not.
+        const OWN: &str = "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
+            content-length: 48\r\nconnection: close\r\n\r\n\
+            {\"error\":\"ref x not found\",\"code\":\"not_found\"}  ";
+        let (url, _) = stub(&[OWN]);
+        let e = Client::with_token(&url, None).refs().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
+        assert!(e.to_string().contains("ref x not found"), "{e}");
+        assert!(e.hint().is_none(), "{e:?}");
     }
 
     #[test]
