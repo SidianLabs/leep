@@ -239,7 +239,7 @@ each:
 
 ```
 notice: [same_file] session #12 of "bo" "auth: parse tokens" at "src/auth/token.rs" (your "src/auth/token.rs")
-notice: [possible_duplicate] session #9 of "ada" "Split the auth module" by task_key "L-12"
+notice: [possible_duplicate] session #9 of "ada" "Split the auth module" by task_key "L-12": maybe the same task; agree with "ada" who does it before you go on
 notice: [landed] 3f2a9c1d0b7e landed "auth: faster parser" at "src/auth/token.rs" (your "src/auth")
 ```
 
@@ -249,8 +249,9 @@ lies in a directory the other scoped, such as a session scoped to all of
 directory you claimed holding it), `claimed` (another session claimed it,
 or a directory holding it),
 `possible_duplicate` (same task key, told to both sessions on their next
-answer, or a declared title and approach much like yours; also `N%
-alike`) and `landed` (a change touching your paths
+answer, a declared title and approach much like yours, `by similar`,
+or one sharing most of its telling words, `by words`; also `N% alike`
+and who to agree with before you go on) and `landed` (a change touching your paths
 landed on your target ref since your base: sync before you land; `by
 task_key` when a session with your task key landed it, with a hint to
 check whether your work is still needed). A
@@ -449,6 +450,13 @@ changeset, from the server's message; `@` when it names none) and this.
 `--ref mian` fails with exit 4 instead of making a branch. The one exception
 is the first land onto `main` of an empty repository. When a land creates a
 ref, `leep` prints `created ref NAME` on stderr.
+
+A land of a commit that records an agent session (`LEEP_AGENT_SESSION`,
+or the key `leep session start` made) ends that session as `landed`:
+others stop seeing its scope and claims. `leep land` then prints `Session
+KEY ends with this land if this was its newest commit ...`. To keep working, run `leep session start`
+again; flags you leave out keep their values, and the landed commit
+becomes the session's base ([ADR 0095](adr/0095-coordination-state.md)).
 
 ## The base against the target ref
 

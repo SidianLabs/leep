@@ -122,7 +122,9 @@ session_beats(session_id BIGINT PRIMARY KEY, at BIGINT NOT NULL)   -- UNLOGGED o
   inferred one. Touched paths accumulate. An update of an ended session
   revives it, with no head, landed copy or touched paths (an inferred one
   also loses its title): the next run of a long-lived agent under the same
-  key.
+  key. A declared update instead keeps its touched paths, task key and
+  target ref, and takes the landed copy as its base (amendment of
+  2026-12-12).
 - **States.** `active`, `landed`, `abandoned` and `expired` are stored;
   `idle` is shown for an active session not heard from for 10 minutes, and
   one past 24 hours shows as `expired` until the sweep stores it. Ending is
@@ -344,3 +346,22 @@ ignores it. The changeset, its hash and the create's answer are
 unchanged. A session with no target ref at all (an older client) is taken
 to land on the server's default ref (`--default-ref`, default `main`)
 when its `landed` notices are computed (ADR 0096 amendment).
+
+### A declared revival keeps the session (2026-12-12)
+A land ended the lander's session silently, and declaring it again (the
+documented way to keep working) revived it without its task key, target
+ref, base and touched paths, while `leep_session_start` also sent an empty
+scope and claims and the target `main` whenever the agent left them out.
+Agents that landed an intermediate commit on their review ref lost their
+claims without noticing. Now a *declared* update of an ended session
+keeps every field it does not give, and takes the landed copy as its new
+base; what it gives replaces, as for an active session. An *inferred*
+revival (a commit after the land, nothing declared) is unchanged: it
+forgets the head, touched paths, task key and target ref, as above.
+`leep_session_start` sends only the fields the agent gave (a new session
+without a ref still gets `main`, in a second declaration), and `leep land`
+prints `Session KEY ends with this land if this was its newest commit`
+when the landed commit carries an agent session: the land's answer does
+not say whether the server ended it. No stored
+or wire format changes: the rule lives in `apply_update`, which every
+backend calls.
