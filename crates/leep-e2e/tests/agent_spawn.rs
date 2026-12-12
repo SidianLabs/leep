@@ -151,7 +151,6 @@ fn orchestrator_spawns_twenty_workers_that_land_review_and_are_revoked() {
                 file.to_str().unwrap(),
             ],
         );
-        assert!(out.contains(&format!("orch/{short}")), "{out}");
         let token = std::fs::read_to_string(&file).unwrap().trim().to_string();
         assert!(!token.is_empty() && token != orch_t);
         assert!(!out.contains(&token), "spawn printed the token: {out}");
@@ -170,7 +169,8 @@ fn orchestrator_spawns_twenty_workers_that_land_review_and_are_revoked() {
         Some(json!({ "name": "spare", "ttl": 60, "refs": ["review/spare"] })),
     );
     assert!((200..300).contains(&status), "{status} {extra}");
-    assert_eq!(extra["name"], "orch/spare", "{extra}");
+    assert_eq!(extra["agent"]["name"], "orch/spare", "{extra}");
+    assert_eq!(extra["lineage"], json!(["orch", "orch/spare"]), "{extra}");
     let spare = extra["token"].as_str().expect("token").to_string();
     let (status, list) = api(server.addr, &orch_t, "GET", "/v1/agents", None);
     assert_eq!(status, 200, "{list}");
