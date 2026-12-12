@@ -576,7 +576,7 @@ async fn the_age_rule_rewrites_a_segment_dead_for_long_enough() {
 /// Passes further apart than `failing_gap` (another server held the
 /// lease, or none ran) start the age clocks again: a segment the age rule
 /// would rewrite by now is not, and the reset is counted.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_gap_between_passes_starts_the_age_clock_again() {
     let r = repo();
     let ids = chain(&r, 0).await;
@@ -1358,10 +1358,12 @@ async fn rounds_a_moving_ref_ends_early_are_tried_again_soon() {
     tokio::time::sleep(after).await;
     let started = tokio::time::Instant::now();
     let mut aborted = 0;
+    let mut slow = 0;
     let mut values = 0;
     for _ in 0..12 {
         let p = settle(&r, &o, &mut st, Some(&hook)).await;
         aborted += p.filter_rounds_aborted;
+        slow += p.filter_rounds_slow;
         values += p.filter_values_expired;
         closure_holds(&r).await;
         if values > 0 {
@@ -1369,7 +1371,7 @@ async fn rounds_a_moving_ref_ends_early_are_tried_again_soon() {
         }
         tokio::time::sleep(Duration::from_secs(3601)).await;
     }
-    assert_eq!(aborted, 3);
+    assert_eq!((aborted, slow), (3, 0), "three ended by a moved ref");
     assert!(values > 0, "a round completed");
     assert!(
         started.elapsed() < after,
@@ -1602,8 +1604,12 @@ async fn a_round_slower_than_its_bound_swaps_nothing() {
     let p = pass(&r, &o, &mut st, Some(&hook)).await;
     assert!(*slowed.lock().unwrap());
     assert_eq!(
-        (p.filter_rounds_aborted, p.filter_values_expired),
-        (1, 0),
+        (
+            p.filter_rounds_aborted,
+            p.filter_rounds_slow,
+            p.filter_values_expired
+        ),
+        (1, 1, 0),
         "{p:?}"
     );
     assert_eq!(manifest(&r).await, before, "no swap");
@@ -1623,16 +1629,26 @@ async fn a_round_slower_than_its_bound_swaps_nothing() {
 }
 
 /// `--derived-segments-expire-after off`: no keyframe is left out, however
-/// long no patch names it.
+/// long no patch names it; with it on, in the same setup, some go.
 #[tokio::test(start_paused = true)]
 async fn with_expiry_off_no_keyframe_goes() {
+    let (blob, tree) = keyframes_kept(None).await;
+    assert!(blob && tree);
+    let (blob, tree) = keyframes_kept(Some(Duration::from_secs(2 * 3600))).await;
+    assert!(!(blob && tree), "with expiry on a keyframe goes");
+}
+
+/// Whether every blob and every tree keyframe sealed at first is still
+/// sealed after files are deleted and half a day of passes, with
+/// `expire_after`.
+async fn keyframes_kept(expire_after: Option<Duration>) -> (bool, bool) {
     let r = repo();
     let ids = chain(&r, 9).await;
     let mut st = CompactState::default();
     let hook = feature_hook(Arc::default());
     let o = CompactOptions {
         content_max_rows: 6,
-        content_expire_after: None,
+        content_expire_after: expire_after,
         content_expire_floor: 1,
         ..opts(Mode::Retire)
     };
@@ -1644,22 +1660,275 @@ async fn with_expiry_off_no_keyframe_goes() {
         .flat_map(|f| [format!("src/d1/f{f}.rs"), format!("src/d2/f{f}.rs")])
         .collect();
     delete_files(&r, *ids.last().unwrap(), &gone).await;
+    // Retention deletes the dead blob rows.
+    let l = live(&r).await;
+    let dead: Vec<Hash> = rows(&r)
+        .await
+        .keys()
+        .filter(|(kind, k)| *kind == BLOB_KIND && !l.live(k))
+        .map(|(_, k)| *k)
+        .collect();
+    r.row_meta()
+        .delete_derived_keys(&[BLOB_KIND], &dead)
+        .await
+        .unwrap();
+    // From here on in `build`, as the keyframe expiry test runs.
     let o = CompactOptions {
+        mode: Mode::Build,
         content_now: Some(now() + 10),
         ..o
     };
-    for _ in 0..3 {
+    // Passes every half hour (closer than `failing_gap`, so no clock
+    // starts again) for half a day.
+    for _ in 0..24 {
         settle(&r, &o, &mut st, Some(&hook)).await;
-        tokio::time::sleep(Duration::from_secs(3 * 86_400)).await;
+        tokio::time::sleep(Duration::from_secs(1800)).await;
     }
     let p = settle(&r, &o, &mut st, Some(&hook)).await;
+    if expire_after.is_none() {
+        assert_eq!(
+            (p.filter_rows_expired, p.filter_values_expired),
+            (0, 0),
+            "{p:?}"
+        );
+    }
+    (
+        blob_kf.is_subset(&sealed(&r, COL_BLOB_KEYFRAME).await),
+        tree_kf.is_subset(&sealed(&r, COL_TREE_KEYFRAME).await),
+    )
+}
+
+/// A round that runs past its bound between two stores stores nothing
+/// more: it ends at the next store's check, before the swap.
+#[tokio::test(start_paused = true)]
+async fn a_round_past_its_bound_between_stores_stores_no_more() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let hook = feature_hook(Arc::default());
+    let mut st = CompactState::default();
+    let o = CompactOptions {
+        content_expire_after: Some(Duration::from_secs(3600)),
+        content_max_rows: 6,
+        content_expire_floor: 1,
+        content_filter_round_max: Duration::from_secs(60),
+        ..opts(Mode::Retire)
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    land_three(&r, *ids.last().unwrap(), "between").await;
+    // (stores seen, whether the round reached its last check)
+    let seen = Arc::new(Mutex::new((0usize, false)));
+    let pause = {
+        let seen = seen.clone();
+        PauseHook(Arc::new(move |at| {
+            let seen = seen.clone();
+            Box::pin(async move {
+                if at == "content-v1:expire-segment-stored" {
+                    let first = {
+                        let mut g = seen.lock().unwrap();
+                        g.0 += 1;
+                        g.0 == 1
+                    };
+                    if first {
+                        tokio::time::sleep(Duration::from_secs(61)).await;
+                    }
+                } else if at == "content-v1:expire-stored" {
+                    seen.lock().unwrap().1 = true;
+                }
+            })
+        }))
+    };
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        pause: Some(pause),
+        ..o
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    tokio::time::sleep(Duration::from_secs(3601)).await;
+    let before = manifest(&r).await;
+    let p = pass(&r, &o, &mut st, Some(&hook)).await;
+    assert_eq!(*seen.lock().unwrap(), (1, false), "one store, then the end");
     assert_eq!(
-        (p.filter_rows_expired, p.filter_values_expired),
-        (0, 0),
+        (
+            p.filter_rounds_aborted,
+            p.filter_rounds_slow,
+            p.filter_values_expired
+        ),
+        (1, 1, 0),
         "{p:?}"
     );
-    assert!(blob_kf.is_subset(&sealed(&r, COL_BLOB_KEYFRAME).await));
-    assert!(tree_kf.is_subset(&sealed(&r, COL_TREE_KEYFRAME).await));
+    assert_eq!(manifest(&r).await, before, "no swap");
+    closure_holds(&r).await;
+}
+
+/// Rounds that keep running past their bound back off: each waits at
+/// least twice as long as the one before (it stores its segments again at
+/// each try), and a round that completes starts the waits again from one
+/// to four hours.
+#[tokio::test(start_paused = true)]
+async fn rounds_past_their_bound_back_off_until_one_completes() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let hook = feature_hook(Arc::default());
+    let mut st = CompactState::default();
+    let after = Duration::from_secs(100 * 3600);
+    let hour = Duration::from_secs(3600);
+    let o = CompactOptions {
+        content_expire_after: Some(after),
+        content_expire_floor: 1,
+        content_filter_round_max: Duration::from_secs(60),
+        ..opts(Mode::Retire)
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    let head = land_three(&r, *ids.last().unwrap(), "backoff").await;
+    // Whether rounds run slow, and when each slow one reached its swap.
+    let slow = Arc::new(Mutex::new((true, Vec::<tokio::time::Instant>::new())));
+    let pause = {
+        let slow = slow.clone();
+        PauseHook(Arc::new(move |at| {
+            let slow = slow.clone();
+            Box::pin(async move {
+                if at != "content-v1:expire-stored" || !slow.lock().unwrap().0 {
+                    return;
+                }
+                slow.lock().unwrap().1.push(tokio::time::Instant::now());
+                tokio::time::sleep(Duration::from_secs(61)).await;
+            })
+        }))
+    };
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        pause: Some(pause),
+        ..o
+    };
+    let step = Duration::from_secs(1800);
+    tokio::time::sleep(after).await;
+    let slows = slow_tries(&r, &o, &mut st, &hook, &slow, 4).await;
+    assert_eq!(slows, 4);
+    let at = slow.lock().unwrap().1.clone();
+    for k in 1..4 {
+        let gap = at[k] - at[k - 1];
+        let least = hour * (1 << (k - 1));
+        assert!(
+            gap + Duration::from_secs(120) >= least,
+            "try {k} after {gap:?}, under {least:?}"
+        );
+        assert!(
+            gap <= least * 4 + step + Duration::from_secs(120),
+            "try {k} after {gap:?}"
+        );
+    }
+    // Fast again: the next try completes.
+    slow.lock().unwrap().0 = false;
+    let mut values = 0;
+    for _ in 0..100 {
+        let p = pass(&r, &o, &mut st, Some(&hook)).await;
+        values += p.filter_values_expired;
+        if values > 0 {
+            break;
+        }
+        tokio::time::sleep(step).await;
+    }
+    assert!(values > 0, "a round completed");
+    closure_holds(&r).await;
+    // More dead filters, slow rounds again: the first wait is back to one to
+    // four hours.
+    land_three(&r, head, "again").await;
+    *slow.lock().unwrap() = (true, Vec::new());
+    tokio::time::sleep(after).await;
+    let slows = slow_tries(&r, &o, &mut st, &hook, &slow, 2).await;
+    assert_eq!(slows, 2);
+    let at = slow.lock().unwrap().1.clone();
+    let gap = at[1] - at[0];
+    assert!(
+        gap + Duration::from_secs(120) >= hour && gap <= hour * 4 + step + Duration::from_secs(120),
+        "{gap:?}"
+    );
+}
+
+/// Passes every half hour until `n` slow tries in all (none completing):
+/// how many slow rounds the passes counted.
+async fn slow_tries(
+    r: &Repo,
+    o: &CompactOptions,
+    st: &mut CompactState,
+    hook: &Features,
+    slow: &Mutex<(bool, Vec<tokio::time::Instant>)>,
+    n: usize,
+) -> u64 {
+    let mut slows = 0;
+    for _ in 0..400 {
+        if slow.lock().unwrap().1.len() >= n {
+            break;
+        }
+        let p = pass(r, o, st, Some(hook)).await;
+        assert_eq!(p.filter_values_expired, 0, "{p:?}");
+        slows += p.filter_rounds_slow;
+        tokio::time::sleep(Duration::from_secs(1800)).await;
+    }
+    assert_eq!(slow.lock().unwrap().1.len(), n);
+    slows
+}
+
+/// A segment overdue under its floor that a round chose stays overdue
+/// when that round ends early: the next try rewrites it, not one seven
+/// rounds later.
+#[tokio::test(start_paused = true)]
+async fn an_overdue_segment_stays_overdue_when_its_round_ends_early() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let hook = feature_hook(Arc::default());
+    let o = CompactOptions {
+        content_expire_after: Some(Duration::from_secs(3600)),
+        content_filter_round_max: Duration::from_secs(60),
+        ..opts(Mode::Retire)
+    };
+    let mut st = CompactState::default();
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    land_three(&r, *ids.last().unwrap(), "overdue").await;
+    // Armed, the next round runs past its bound after its stores. (A
+    // moved ref would do as well, but its land's seal and merge can
+    // replace the segment.)
+    let arm = Arc::new(Mutex::new((false, 0usize)));
+    let pause = {
+        let arm = arm.clone();
+        PauseHook(Arc::new(move |at| {
+            let arm = arm.clone();
+            Box::pin(async move {
+                let (armed, n) = *arm.lock().unwrap();
+                if at != "content-v1:expire-stored" || !armed {
+                    return;
+                }
+                *arm.lock().unwrap() = (false, n + 1);
+                tokio::time::sleep(Duration::from_secs(61)).await;
+            })
+        }))
+    };
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        pause: Some(pause),
+        ..o
+    };
+    for round in 0..compactor::FLOOR_PIN_ROUNDS {
+        tokio::time::sleep(Duration::from_secs(3601)).await;
+        let p = settle(&r, &o, &mut st, Some(&hook)).await;
+        assert_eq!(p.filter_values_expired, 0, "round {round}: {p:?}");
+    }
+    // Overdue now; its round ends early.
+    arm.lock().unwrap().0 = true;
+    tokio::time::sleep(Duration::from_secs(3601)).await;
+    let p = settle(&r, &o, &mut st, Some(&hook)).await;
+    assert_eq!(arm.lock().unwrap().1, 1, "{p:?}");
+    assert_eq!(
+        (p.filter_rounds_slow, p.filter_values_expired),
+        (1, 0),
+        "{p:?}"
+    );
+    // The next try (within the hour: the expiry age caps the wait)
+    // rewrites it.
+    tokio::time::sleep(Duration::from_secs(3601)).await;
+    let p = settle(&r, &o, &mut st, Some(&hook)).await;
+    assert!(p.filter_values_expired > 0, "{p:?}");
+    closure_holds(&r).await;
 }
 
 /// A directory filter row that is a patch on a keyframe no longer stored:
@@ -1714,6 +1983,7 @@ async fn verify_and_repair_judge_patches_on_gone_keyframes_by_the_window() {
     }
     assert!(on_base.contains(&(root, false)), "{on_base:?}");
     let in_window = on_base.iter().filter(|(_, l)| *l).count() as u64;
+    assert!(in_window > 0, "{on_base:?}");
     let full = crate::integrity::VerifyOptions {
         full: true,
         derived: vec![TREE_KIND, KEYFRAME_KIND],

@@ -32,6 +32,8 @@
 - **Changed.** `leep-server verify` and `repair` count a directory filter
   row that is a patch on a keyframe no longer stored (`stale_patches`): a
   mismatch to repair when its tree is in the search window, else left
-  alone, as searches read it (no filter).
-- **Changed.** `leep-server gc` warns when `--grace` is under an hour, the
-  longest a derived segment pass holds a stored blob before naming it.
+  alone, as searches read it (no filter). The window is retention's
+  default of 14 days, not the server's `--search-retention`.
+- **Changed.** `leep-server gc` warns when `--grace` is under two hours,
+  twice the longest a derived segment pass holds a stored blob before
+  naming it.

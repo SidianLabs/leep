@@ -145,6 +145,7 @@ fn record(r: &Option<PassReport>, took: Duration) {
                 filter_rows_expired = f.filter_rows_expired,
                 filter_values_expired = f.filter_values_expired,
                 filter_rounds_aborted = f.filter_rounds_aborted,
+                filter_rounds_slow = f.filter_rounds_slow,
                 filter_late_moves = f.filter_late_moves,
                 retired_rows = f.retired_rows,
                 mismatched = f.mismatched,

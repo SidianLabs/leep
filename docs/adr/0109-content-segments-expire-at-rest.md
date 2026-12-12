@@ -158,10 +158,18 @@ live set that is still current, a `content-v1` pass:
    below them, wait), and one the final plan would rewrite for nothing is
    dropped. A segment left under its floor whose dead filters have dead
    filters below them (rows, or values the group rule did not reach)
-   counts rounds in a row (in memory); at 7 (`FLOOR_PIN_ROUNDS`, a week by
-   default) it is worth rewriting for anything it gives back, so no dead
-   subtree is pinned for good; a segment under its floor holding nothing
-   with dead filters below is never rewritten for them;
+   counts completed rounds in a row; at 7 (`FLOOR_PIN_ROUNDS`) it is worth
+   rewriting for anything it gives back, so no dead subtree is pinned for
+   good. Completed rounds are at least `expire-after` apart, so that is at
+   least seven ages (about a week by default), and costs each such segment
+   at most one rewrite in that time. The counts change only when a round
+   completes: a round ended early adds nothing, and an overdue segment it
+   chose stays overdue for the next try. They live in memory: a restart,
+   or a merge or another server's rewrite replacing the segment (a new
+   index), starts them again, so a server restarted more often than seven
+   ages never reaches the override, and such a subtree waits until the
+   segment is merged or meets its floor. A segment under its floor holding
+   nothing with dead filters below is never rewritten for them;
 2. reads their tree nodes (without filling the node cache) for the parent
    edges among them; a node not stored (collected, or a lazy tree only its
    changeset's root derives) has no known children, so it can outlive a
@@ -190,13 +198,26 @@ live set that is still current, a `content-v1` pass:
    past its grace) every few minutes on a busy store; a day would stall
    expiry on one. A round whose first store is older than
    `content_filter_round_max` (1 hour) at a store or at the swap is
-   abandoned, so the swap never names a blob stored longer ago: `gc`
-   collects a blob its condemn found unreferenced and older than `--grace`
-   once the fence passes, re-reading the manifests once when it starts
-   collecting, not before each delete, so `--grace` (24h by default) must
-   stay above the hour; `gc` warns under it. A round found due on a live
-   set walked before the last ref move waits for a pass with a current
-   walk (counted, `stale_walk`).
+   abandoned (`slow`), so the swap never names a blob stored longer ago.
+   The first group is taken whatever its size, and a round too big for
+   the bound stores the same segments again at each try; so each `slow`
+   round in a row doubles the wait (two to eight hours after the second,
+   and so on) up to `expire-after`, and a completed round resets it,
+   bounding those orphans to about a round's bytes per age (a warning is
+   logged from the third). The first group is not capped: it is closed
+   upwards, so a part of it would give back nothing, and a cap would stall
+   the subtree for good. `gc` collects a blob its condemn found
+   unreferenced and older than `--grace` once the fence passes; it reads
+   the manifests once when condemn starts (`gc_view`, live segments are
+   never condemned) and once more when collect starts, after the fence
+   and the mark, not before each delete (a condemned blob a manifest names
+   by then is rescued). So a blob stored at `t` and named by a swap before
+   `t + 1h` is safe when `--grace` plus the fence exceed that hour: the
+   fence is the margin for the swap's write and clock skew, but can be
+   zero (`--unsafe-no-fence`), so `gc` warns when `--grace` is under two
+   hours (24h by default). A round found due on a live set walked before
+   the last ref move waits for a pass with a current walk (counted,
+   `stale_walk`, apart from the aborted rounds).
 6. reads the ref log once more after the swap (or after the last row
    delete when there is no swap). A move found at any check after the
    round removed something (rows or values) is counted
@@ -252,7 +273,8 @@ segment}`, `leep_derived_segment_filter_rounds_aborted_total{family,
 reason = stale_walk | ref_moved | slow}`, `leep_derived_segment_filter_late_ref_moves_total{family}`,
 `leep_search_retention_rows_total{kind = "tree-trigrams-v2",
 outcome = "expired"}`, and `PassReport::filter_rows_expired` /
-`filter_values_expired` / `filter_rounds_aborted` / `filter_late_moves`.
+`filter_values_expired` / `filter_rounds_aborted` (of them
+`filter_rounds_slow`) / `filter_stale_walks` / `filter_late_moves`.
 
 ## Consequences
 - No persisted format changes: no new kind, column, segment, manifest or
@@ -272,7 +294,16 @@ outcome = "expired"}`, and `PassReport::filter_rows_expired` /
   14 days, walked once when the first such row is met): in it, the row is
   wrong (`verify` counts it mismatched, `repair` rewrites it whole);
   outside it, it is what keyframe expiry leaves behind and is left alone.
-  Both count them (`stale_patches`).
+  Both count them (`stale_patches`). The window is retention's default,
+  not a server's `--search-retention`: on a store run with a longer one a
+  patch on a gone keyframe between 14 days and that retention is left
+  alone (a search of such a tree reads no filter, which is slower, not
+  wrong); with a shorter one, `repair` rewrites rows retention would
+  delete anyway.
+- Known follow-up: in `build` mode (no row deletes) a group still takes
+  every segment holding a swap filter's dead ancestors, including ones
+  whose copies would wait on a row that stays anyway, so a round may
+  rewrite more than it needs to. It costs bytes, not correctness.
 - Memory: a segment's measured values (section 1) take about 75 bytes per
   value (key, column, bytes, keyframe), kept per live `content-v1` segment
   for the process's life: about 1.2 MB for a full 16,384-key segment, so

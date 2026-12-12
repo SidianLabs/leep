@@ -180,7 +180,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_derived_segment_expiries_total` | counter | `family`; `trigger` = `dead`, `aged` | `content-v1` segments rewritten alone without their dead values (ADR 0109): `dead` when they took a third of its bytes, `aged` when they stayed over 64 KiB and 5% of it for `--derived-segments-expire-after`. |
 | `leep_derived_segment_dead_bytes` | gauge | `family` | About the bytes of `content-v1` data blobs dead values took at the last pass that knew what is live: what expiries will reclaim. |
 | `leep_derived_segment_filters_expired_total` | counter | `family`; `place` = `row`, `segment` | Directory filters no head in the search retention window holds, removed root first by a `content-v1` pass (ADR 0109): rows deleted (mode `retire`, past the family's store feature), and values left out of segments by one manifest swap (only segments whose dead filters take 64 KiB and 5% of them, at most 16 MiB of segments a round). A round runs at most once per `--derived-segments-expire-after`. |
-| `leep_derived_segment_filter_rounds_aborted_total` | counter | `family`; `reason` = `stale_walk`, `ref_moved`, `slow` | Directory filter expiry rounds that did not reach their swap (ADR 0109). `stale_walk`: a pass found the round due but its live set walked before the last ref move, and left it to a pass with a current walk (one count per such pass). `ref_moved`: a ref moved during the round; tried again in 15 to 60 minutes when it had stored nothing, else in 1 to 4 hours (its blobs are orphans for `gc`). `slow`: over an hour from its first store to its swap. Steadily rising counts with `leep_derived_segment_filters_expired_total{place="segment"}` flat mean lands come faster than a round completes. |
+| `leep_derived_segment_filter_rounds_aborted_total` | counter | `family`; `reason` = `stale_walk`, `ref_moved`, `slow` | Directory filter expiry rounds that did not reach their swap (ADR 0109). `stale_walk`: a pass found the round due but its live set walked before the last ref move, and left it to a pass with a current walk (one count per such pass). `ref_moved`: a ref moved during the round; tried again in 15 to 60 minutes when it had stored nothing, else in 1 to 4 hours (its blobs are orphans for `gc`). `slow`: over an hour from its first store to its swap; each such round in a row doubles the next wait, up to `--derived-segments-expire-after`, and from the third a warning is logged (the round's segments take longer than the hour to store: a slow object store). Steadily rising counts with `leep_derived_segment_filters_expired_total{place="segment"}` flat mean lands come faster than a round completes. |
 | `leep_derived_segment_filter_late_ref_moves_total` | counter | `family` | Filter expiry rounds that found a ref had moved after they had removed filters (rows or segment values), at whichever check found it (ADR 0109): a head that appeared meanwhile may lack filters until search retention's backfill derives them again (its next pass on this server; on another, within a day). On a busy store it rises with `ref_moved` aborts; each one costs a derivation, never a wrong answer. |
 | `leep_derived_segment_age_clock_resets_total` | counter | `family` | Passes that started the `content-v1` age and keyframe clocks again because this server's previous pass of the family ended more than about two pass intervals before (another server held the lease, or no pass ran): expiries by age come later. |
 | `leep_changeset_dictionary` | gauge | none | The id of the newest changeset dictionary (0: none yet). |
@@ -2476,7 +2476,7 @@ Choosing durations:
 |---|---|---|
 | `--fence` (gc) | the servers' `--request-timeout` plus clock skew between hosts plus a margin | 10m |
 | `--request-timeout` (server, `LEEP_REQUEST_TIMEOUT`) | the longest legitimate request, for example a large blob upload on a slow link | 5m |
-| `--grace` (gc) | the time a client takes from upload to commit, and the request timeout; and 1h, the longest a derived segment filter round holds a stored blob before its manifest names it (ADR 0109): `gc` warns under it, safe then only while no server runs derived segment passes | 24h |
+| `--grace` (gc) | the time a client takes from upload to commit, and the request timeout; and 1h, the longest a derived segment filter round holds a stored blob before its manifest names it (ADR 0109), with a margin: `gc` warns under 2h, safe then only while no server runs derived segment passes | 24h |
 
 If you raise `--request-timeout`, raise `--fence` with it. `--request-timeout
 0` removes the bound the fence relies on; GC is then not safe beside servers.
@@ -3145,6 +3145,16 @@ key, changeset, path or ref that locates it, and `result: clean` or the number
 found. `notes` explain what sampling did, and mention blame rows that differ
 from a recomputation but agree with the file (blame diffs run under a time
 limit, so two answers can both be right).
+
+`stale_patches` (`tree-trigrams-v2`) counts directory filter rows that are
+patches on a keyframe no longer stored, what keyframe expiry (ADR 0109)
+leaves behind. `verify` reports one as `mismatched`, and `repair rederive`
+rewrites it whole, only when its tree is in the search window; others are
+left alone (a search of their tree reads no filter: slower, not wrong). The
+window is retention's default, 14 days, not the servers'
+`--search-retention`: with a longer retention, such rows of trees between 14
+days and it are left alone; with a shorter one, `repair` may rewrite rows
+retention deletes later anyway.
 
 In sample mode a derived mismatch at a changeset may come from a damaged row
 at one of its parents that was not sampled; `--full` finds the row that is

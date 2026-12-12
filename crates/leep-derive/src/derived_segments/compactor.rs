@@ -369,10 +369,11 @@ pub const FILTER_ROUND_MAX: Duration = Duration::from_secs(3600);
 /// times it.
 pub const FILTER_RETRY_MAX: Duration = Duration::from_secs(3600);
 
-/// Rounds in a row a segment may stay under its floor while its dead
-/// filters hold back dead filters below them, before a round rewrites it
-/// regardless: about a week at the default age, so each such segment costs
-/// at most a rewrite a week.
+/// Completed rounds in a row a segment may stay under its floor while its
+/// dead filters hold back dead filters below them, before a round rewrites
+/// it regardless. Completed rounds are at least an expiry age apart, so
+/// this is at least seven ages (about a week at the default): each such
+/// segment costs at most a rewrite in that time.
 pub const FLOOR_PIN_ROUNDS: u32 = 7;
 
 /// Passes in a row a live segment must fail to read in before it is dropped
@@ -499,10 +500,16 @@ struct FamilyState {
     /// first ran the family or ended a round, or sooner after a round a
     /// moving ref ended before it stored anything.
     filters_due: Option<Instant>,
-    /// `content-v1`: live segments a filter round left under their floor
-    /// over dead filters with dead filters below them, with how many rounds
-    /// in a row; at [`FLOOR_PIN_ROUNDS`] one is rewritten regardless.
+    /// `content-v1`: live segments filter rounds left under their floor
+    /// over dead filters with dead filters below them, with how many
+    /// completed rounds in a row (an ended round counts nothing, and keeps
+    /// what it chose); at [`FLOOR_PIN_ROUNDS`] one is rewritten regardless.
+    /// In memory only: a restart starts the counts again.
     under_floor: HashMap<Hash, u32>,
+    /// `content-v1`: filter rounds in a row that ran past their bound
+    /// ([`CompactOptions::content_filter_round_max`]); each doubles the
+    /// wait before the next try, up to the expiry age, until one completes.
+    slow_rounds: u32,
     /// The family's live segments (with their column masks) the carried work
     /// above accounts for: those live at its listing, and those this
     /// process published since. A live segment outside it (another server's pass,
@@ -664,6 +671,11 @@ pub struct PassReport {
     /// Filter expiry rounds abandoned: a ref moved (or the round ran past
     /// [`CompactOptions::content_filter_round_max`]) before the swap.
     pub filter_rounds_aborted: u64,
+    /// Of those, rounds that ran past their bound.
+    pub filter_rounds_slow: u64,
+    /// Passes whose due filter round waited, the live set walked before
+    /// the last ref move: not a round begun, so not counted as aborted.
+    pub filter_stale_walks: u64,
     /// Rounds that found a ref had moved after their last check, once
     /// their removals were done: retention's backfill derives again what
     /// the new head lacks.
@@ -709,6 +721,8 @@ impl PassReport {
         self.filter_rows_expired += r.filter_rows_expired;
         self.filter_values_expired += r.filter_values_expired;
         self.filter_rounds_aborted += r.filter_rounds_aborted;
+        self.filter_rounds_slow += r.filter_rounds_slow;
+        self.filter_stale_walks += r.filter_stale_walks;
         self.filter_late_moves += r.filter_late_moves;
         self.age_clocks_reset += r.age_clocks_reset;
         self.mismatched += r.mismatched;
@@ -820,6 +834,7 @@ fn point(fam: &Family, at: &'static str) -> &'static str {
         (codec::FAMILY_CONTENT, "retire-deleted") => "content-v1:retire-deleted",
         (codec::FAMILY_CONTENT, "feature-recorded") => "content-v1:feature-recorded",
         (codec::FAMILY_CONTENT, "expire-rows-deleted") => "content-v1:expire-rows-deleted",
+        (codec::FAMILY_CONTENT, "expire-segment-stored") => "content-v1:expire-segment-stored",
         (codec::FAMILY_CONTENT, "expire-stored") => "content-v1:expire-stored",
         (codec::FAMILY_CONTENT, "expire-checked") => "content-v1:expire-checked",
         _ => at,
@@ -2416,7 +2431,8 @@ impl<'a> Pass<'a> {
     /// and one manifest swap replaces them all. The walk is checked before
     /// each delete batch and each store: one no longer current ends the
     /// round, tried again a short jittered while later (longer once it
-    /// stored blobs, [`Pass::filter_retry`]); so is a round whose first
+    /// stored blobs, and longer again after rounds past their bound,
+    /// [`Pass::filter_retry_stored`]); so is a round whose first
     /// store is older than [`CompactOptions::content_filter_round_max`] at
     /// a store or the swap, or that fails after a store. A move found
     /// after the round removed anything is counted as late; retention's
@@ -2537,7 +2553,9 @@ impl<'a> Pass<'a> {
         drop(kids);
         drop(held);
         // Segments held under their floor over filters with dead filters
-        // below them count rounds, and go once overdue.
+        // below them count completed rounds, and go once overdue: the
+        // counts change only once this round completes, so one that ends
+        // early keeps an overdue segment it chose overdue.
         let mut under = HashMap::new();
         for (s, blocks) in cand_segs.iter().zip(&choice.blocking_under_floor) {
             if *blocks {
@@ -2545,7 +2563,6 @@ impl<'a> Pass<'a> {
                 under.insert(s.index, n.saturating_add(1));
             }
         }
-        state.under_floor = under;
         let targets: HashSet<Hash> = cand_segs
             .iter()
             .zip(&choice.chosen)
@@ -2555,6 +2572,8 @@ impl<'a> Pass<'a> {
         drop(cands);
         let plan = choice.plan;
         if plan.is_empty() {
+            state.under_floor = under;
+            state.slow_rounds = 0;
             state.filters_due = Some(self.begun + after);
             return Ok(());
         }
@@ -2564,10 +2583,16 @@ impl<'a> Pass<'a> {
             .await;
         if first_store.is_some() && !matches!(r, Ok(true)) {
             // Its blobs are orphans: not stored again at every pass.
-            state.filters_due = Some(self.begun + self.filter_retry(true));
+            state.filters_due = Some(self.begun + self.filter_retry_stored(state.slow_rounds));
         }
         match r {
-            Ok(true) => state.filters_due = Some(self.begun + after),
+            Ok(true) => {
+                // The chosen segments are replaced; their counts went with
+                // them.
+                state.under_floor = under;
+                state.slow_rounds = 0;
+                state.filters_due = Some(self.begun + after);
+            }
             Ok(false) => {}
             Err(e) => return Err(e),
         }
@@ -2622,7 +2647,7 @@ impl<'a> Pass<'a> {
                 return Ok(false);
             }
             if first_store.is_some_and(|t| t.elapsed() > self.opts.content_filter_round_max) {
-                self.count_filter_abort("slow", None);
+                self.count_slow(state);
                 return Ok(false);
             }
             let l = self.segs[&s.index].clone();
@@ -2679,6 +2704,7 @@ impl<'a> Pass<'a> {
                 first_store.get_or_insert_with(Instant::now);
                 self.store(&enc).await?;
                 replaced.push((*s, Some(enc.seg), profile));
+                self.pause("expire-segment-stored").await;
             } else {
                 replaced.push((*s, None, None));
             }
@@ -2692,7 +2718,7 @@ impl<'a> Pass<'a> {
             return Ok(false);
         }
         if first_store.is_some_and(|t| t.elapsed() > self.opts.content_filter_round_max) {
-            self.count_filter_abort("slow", None);
+            self.count_slow(state);
             return Ok(false);
         }
         self.pause("expire-checked").await;
@@ -2799,6 +2825,37 @@ impl<'a> Pass<'a> {
         lo + Duration::from_millis(extra)
     }
 
+    /// When the next filter round is tried after one that stored blobs
+    /// ended early: [`Pass::filter_retry`], doubled for each of the `slow`
+    /// rounds in a row before it, up to the expiry age. A round too big
+    /// for its bound stores the same segments again at each try; backing
+    /// off bounds those orphans to about one round's bytes per age.
+    fn filter_retry_stored(&self, slow: u32) -> Duration {
+        let after = self
+            .opts
+            .content_expire_after
+            .unwrap_or(DEFAULT_EXPIRE_AFTER);
+        let base = self.filter_retry(true);
+        let factor = 1u32 << slow.saturating_sub(1).min(16);
+        base.saturating_mul(factor).min(after)
+    }
+
+    /// Count a filter round that ran past its bound.
+    fn count_slow(&mut self, state: &mut FamilyState) {
+        state.slow_rounds = state.slow_rounds.saturating_add(1);
+        self.report.filter_rounds_slow += 1;
+        if state.slow_rounds >= 3 {
+            tracing::warn!(
+                family = self.fam.name,
+                rounds = state.slow_rounds,
+                bytes = self.opts.content_filter_round_bytes,
+                "directory filter expiry rounds keep running past their bound: each stores \
+                 blobs gc collects later; the next tries back off up to the expiry age"
+            );
+        }
+        self.count_filter_abort("slow", None);
+    }
+
     /// Count a filter round that ended (or, `stale_walk`, waited) before
     /// its swap; with `state`, set its next try to a short retry.
     fn count_filter_abort(&mut self, reason: &'static str, state: Option<&mut FamilyState>) {
@@ -2807,7 +2864,11 @@ impl<'a> Pass<'a> {
             st.filters_due = Some(self.begun + wait);
             wait
         });
-        self.report.filter_rounds_aborted += 1;
+        if reason == "stale_walk" {
+            self.report.filter_stale_walks += 1;
+        } else {
+            self.report.filter_rounds_aborted += 1;
+        }
         metrics::counter!(
             "leep_derived_segment_filter_rounds_aborted_total",
             "family" => self.fam.name, "reason" => reason
