@@ -378,6 +378,28 @@ parent (a root changeset against the empty tree), the same as
 per parent, the signers and the changed paths; `leep show -p REV` adds the
 patch, and with `--json` puts it in a `patch` field beside the changeset.
 
+To see the shape of a large change before reading it, `leep diff --stat`
+(with no revision, `REV` or `FROM TO`) prints git's `--stat` instead of
+the patch: one line per file with its changed-line count and a `+`/`-`
+graph scaled to 80 columns, `Bin OLD -> NEW bytes` for a binary file,
+`dir/{old => new}/file` for a detected rename, and the total,
+` N files changed, A insertions(+), R deletions(-)`. Long names are cut
+from the left with `...`. Counts come from the same line diff as the
+patch, so they match it; they can differ from git's own on the same files,
+as the two diff algorithms differ. `--json --stat` prints
+`{files: [{path, added, removed, from?, bytes?}], files_changed,
+insertions, deletions}`, `added` and `removed` null for a binary file.
+
+Paths after `--` limit the diff to those files or directories, as in
+`leep diff REV -- crates/leep-cli docs/CLI.md`; `--path PATH` (repeatable)
+does the same. They are relative to the current directory, `..` included,
+and `.` is the whole tree; they are plain paths, not globs. Renames are
+paired only among the paths shown, so a file moved in from outside them
+shows as added (git does the same). One path also narrows the server's
+walk to it. `leep review show ID` takes the same `--path` and `-- PATH...`,
+as repository paths: it then lists, counts and (with `--diff`) prints only
+those, and says how many of the changed paths it shows.
+
 `leep review status REV` prints one line per changed path, saying what
 satisfied it (`approved by rhea (any reviewer)`, `approved by alice (owner)`,
 `needs no review (auto:docs_only)`) or what it still needs

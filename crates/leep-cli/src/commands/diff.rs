@@ -7,12 +7,21 @@ use clap::Args;
 use leep_core::api::{DiffResponse, FileInfo, RenameEntry};
 use leep_core::rename::RenameOptions;
 use leep_core::{ChangesetId, FileKind};
+use serde::Serialize;
 
+use super::restore::{repo_spec, within};
 use super::{print_json, Ctx, Remote};
 use crate::error::{CliError, Result};
-use crate::fmt::{file_diff, rename_line, renamed_diff};
+use crate::fmt::{
+    file_diff, file_stat, rename_line, renamed_diff, stat_text, stat_totals, FileStat,
+};
+use crate::state::normalize_prefix;
 use crate::status::{read_content, status, working_renames, Change};
 use crate::term;
+
+/// git's `--stat` width off a terminal; kept fixed so the output does not
+/// depend on where it is printed.
+pub const STAT_WIDTH: usize = 80;
 
 #[derive(Args, Debug, Default)]
 pub struct DiffArgs {
@@ -34,6 +43,17 @@ pub struct DiffArgs {
         value_parser = clap::value_parser!(u8).range(0..=100),
     )]
     pub find_renames: Option<u8>,
+    /// Print a per-file summary of lines added and removed, as `git diff
+    /// --stat` does, instead of the patch.
+    #[arg(long)]
+    pub stat: bool,
+    /// Only this file or directory (relative to the current directory);
+    /// repeat for more. Same as paths after `--`.
+    #[arg(long = "path", value_name = "PATH")]
+    pub path: Vec<String>,
+    /// Only these files or directories: `leep diff REV -- PATH...`.
+    #[arg(last = true, value_name = "PATH")]
+    pub paths: Vec<String>,
 }
 
 impl DiffArgs {
@@ -46,11 +66,90 @@ impl DiffArgs {
     }
 }
 
+/// What `leep diff` shows: the patch or its stat, of the paths under the
+/// filter.
+#[derive(Clone, Debug, Default)]
+pub struct View {
+    pub threshold: Option<u8>,
+    pub stat: bool,
+    pub filter: PathFilter,
+}
+
+/// Repository paths a diff is limited to; empty is the whole tree. A spec
+/// is a file or a directory, never a glob.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathFilter(pub Vec<String>);
+
+impl PathFilter {
+    /// Specs as the user gave them, relative to the current directory as
+    /// `leep restore` takes them. `.` (or the root) means everything.
+    pub fn from_args(ctx: &Ctx, raw: &[String]) -> Result<Self> {
+        Self::collect(raw.iter().map(|p| repo_spec(ctx, p)))
+    }
+
+    /// Specs that are already repository paths (no working copy to be
+    /// relative to).
+    pub fn from_repo_paths(raw: &[String]) -> Result<Self> {
+        Self::collect(raw.iter().map(|p| normalize_prefix(p)))
+    }
+
+    fn collect(specs: impl Iterator<Item = Result<String>>) -> Result<Self> {
+        let mut specs: Vec<String> = specs.collect::<Result<_>>()?;
+        if specs.iter().any(String::is_empty) {
+            specs.clear();
+        }
+        specs.sort();
+        specs.dedup();
+        Ok(Self(specs))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn matches(&self, path: &str) -> bool {
+        self.0.is_empty() || self.0.iter().any(|s| within(path, s))
+    }
+
+    /// The prefix the server can narrow the diff to: the one spec, else
+    /// nothing (the filter is applied here).
+    fn server_prefix(&self) -> Option<&str> {
+        match self.0.as_slice() {
+            [one] => Some(one.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Keep the entries under the filter, and the renames with both ends
+    /// under it: as with git, renames are looked for among the paths shown.
+    pub fn apply(&self, mut resp: DiffResponse) -> DiffResponse {
+        if self.is_empty() {
+            return resp;
+        }
+        resp.entries.retain(|e| self.matches(e.path.as_str()));
+        resp.renames
+            .retain(|r| self.matches(r.from.as_str()) && self.matches(r.to.as_str()));
+        resp
+    }
+}
+
+impl View {
+    pub fn new(ctx: &Ctx, args: &DiffArgs) -> Result<Self> {
+        let raw: Vec<String> = args.path.iter().chain(&args.paths).cloned().collect();
+        Ok(Self {
+            threshold: args.threshold(),
+            stat: args.stat,
+            filter: PathFilter::from_args(ctx, &raw)?,
+        })
+    }
+}
+
 pub fn run(ctx: &Ctx, args: &DiffArgs) -> Result<i32> {
+    let view = View::new(ctx, args)?;
     match args.revs.as_slice() {
-        [] => working_copy(ctx, args.threshold()),
-        [rev] => changeset(&ctx.remote(), rev, args.threshold()),
-        [from, to] => revisions(&ctx.remote(), from, to, args.threshold()),
+        [] => working_copy(ctx, &view),
+        [rev] => changeset(&ctx.remote(), rev, &view),
+        [from, to] => revisions(&ctx.remote(), from, to, &view),
         _ => Err(CliError::user(
             "diff takes no arguments, one revision, or FROM TO",
         )),
@@ -63,20 +162,103 @@ fn side(c: &Content) -> Option<(&[u8], FileKind)> {
     c.as_ref().map(|(d, k)| (d.as_slice(), *k))
 }
 
-fn working_copy(ctx: &Ctx, threshold: Option<u8>) -> Result<i32> {
-    let (text, renames) = working_diff(ctx, threshold)?;
-    if ctx.json {
-        print_json(&serde_json::json!({ "diff": text, "renames": renames }))?;
-    } else {
-        term::page(&term::diff(&text), false)?;
+/// One file of a diff with both contents: the unit both the patch and the
+/// stat are made from, so they always agree.
+pub struct Item {
+    pub path: String,
+    /// The old path and similarity of a detected rename.
+    pub from: Option<(String, u8)>,
+    old: Content,
+    new: Content,
+}
+
+impl Item {
+    /// The patch block: a rename starts with its `renamed:` line.
+    pub fn text(&self) -> String {
+        match &self.from {
+            Some((from, similarity)) => format!(
+                "{}\n{}",
+                rename_line(from, &self.path, *similarity),
+                renamed_diff(from, &self.path, side(&self.old), side(&self.new))
+            ),
+            None => file_diff(&self.path, side(&self.old), side(&self.new)),
+        }
     }
+
+    pub fn stat(&self) -> FileStat {
+        file_stat(
+            &self.path,
+            self.from.as_ref().map(|(f, _)| f.as_str()),
+            side(&self.old),
+            side(&self.new),
+        )
+    }
+}
+
+/// `--json --stat`: each file, then git's totals.
+#[derive(Serialize)]
+pub struct StatOut<'a> {
+    pub files: &'a [FileStat],
+    pub files_changed: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+}
+
+impl<'a> StatOut<'a> {
+    pub fn new(files: &'a [FileStat]) -> Self {
+        let (files_changed, insertions, deletions) = stat_totals(files);
+        Self {
+            files,
+            files_changed,
+            insertions,
+            deletions,
+        }
+    }
+}
+
+/// Print `items` as `view` asks: the patch, or with `--stat` git's stat
+/// (as JSON when `json`). The caller prints the patch's own `--json`.
+fn print_items(json: bool, items: &[Item], view: &View) -> Result<i32> {
+    if view.stat {
+        let stats: Vec<FileStat> = items.iter().map(Item::stat).collect();
+        if json {
+            print_json(&StatOut::new(&stats))?;
+        } else if !stats.is_empty() {
+            term::page(&stat_text(&stats, STAT_WIDTH), false)?;
+        }
+        return Ok(0);
+    }
+    let text: String = items.iter().map(Item::text).collect();
+    term::page(&term::diff(&text), false)?;
     Ok(0)
+}
+
+fn working_copy(ctx: &Ctx, view: &View) -> Result<i32> {
+    let (items, renames) = working_items(ctx, view.threshold, &view.filter)?;
+    if ctx.json && !view.stat {
+        let text: String = items.iter().map(Item::text).collect();
+        print_json(&serde_json::json!({ "diff": text, "renames": renames }))?;
+        return Ok(0);
+    }
+    print_items(ctx.json, &items, view)
 }
 
 /// Diff text of the working copy against its base, and the renames it
 /// folded in (`None` threshold: renames off).
 pub fn working_diff(ctx: &Ctx, threshold: Option<u8>) -> Result<(String, Vec<RenameEntry>)> {
-    let st = status(&ctx.wc)?;
+    let (items, renames) = working_items(ctx, threshold, &PathFilter::default())?;
+    Ok((items.iter().map(Item::text).collect(), renames))
+}
+
+/// The working copy's changes under `filter` as [`Item`]s. Renames are
+/// paired among the filtered paths only.
+fn working_items(
+    ctx: &Ctx,
+    threshold: Option<u8>,
+    filter: &PathFilter,
+) -> Result<(Vec<Item>, Vec<RenameEntry>)> {
+    let mut st = status(&ctx.wc)?;
+    st.entries.retain(|e| filter.matches(&e.path));
     let found = match threshold {
         Some(threshold) => working_renames(
             &ctx.wc,
@@ -97,7 +279,7 @@ pub fn working_diff(ctx: &Ctx, threshold: Option<u8>) -> Result<(String, Vec<Ren
             None => Ok(None),
         }
     };
-    let mut text = String::new();
+    let mut items = Vec::new();
     for e in &st.entries {
         if moved_from.contains(&e.path.as_str()) && e.change == Change::Deleted {
             continue;
@@ -109,31 +291,34 @@ pub fn working_diff(ctx: &Ctx, threshold: Option<u8>) -> Result<(String, Vec<Ren
             }
             _ => None,
         };
-        match moved_to.get(e.path.as_str()) {
-            Some(r) if e.change == Change::Added => {
-                text.push_str(&rename_line(r.from.as_str(), &e.path, r.similarity));
-                text.push('\n');
-                text.push_str(&renamed_diff(
-                    r.from.as_str(),
-                    &e.path,
-                    side(&old_of(r.from.as_str())?),
-                    side(&new),
-                ));
-            }
-            _ => text.push_str(&file_diff(&e.path, side(&old_of(&e.path)?), side(&new))),
-        }
+        items.push(match moved_to.get(e.path.as_str()) {
+            Some(r) if e.change == Change::Added => Item {
+                path: e.path.clone(),
+                from: Some((r.from.to_string(), r.similarity)),
+                old: old_of(r.from.as_str())?,
+                new,
+            },
+            _ => Item {
+                path: e.path.clone(),
+                from: None,
+                old: old_of(&e.path)?,
+                new,
+            },
+        });
     }
-    Ok((text, found.renames))
+    Ok((items, found.renames))
 }
 
-fn revisions(r: &Remote, from: &str, to: &str, threshold: Option<u8>) -> Result<i32> {
-    let resp = revisions_diff(r, from, to, threshold)?;
-    print_diff(r, &resp)
+fn revisions(r: &Remote, from: &str, to: &str, view: &View) -> Result<i32> {
+    let from = r.resolve(from)?;
+    let to = r.resolve(to)?;
+    let resp = view_diff(r, Some(&from), &to, view)?;
+    print_diff(r, &resp, view)
 }
 
 /// `leep diff REV`: what REV itself changed, as `leep diff REV^ REV` would
 /// show it; a root changeset is diffed against the empty tree.
-fn changeset(r: &Remote, rev: &str, threshold: Option<u8>) -> Result<i32> {
+fn changeset(r: &Remote, rev: &str, view: &View) -> Result<i32> {
     let id = r.resolve(rev)?;
     let parent = r
         .cache
@@ -142,8 +327,8 @@ fn changeset(r: &Remote, rev: &str, threshold: Option<u8>) -> Result<i32> {
         .parents
         .first()
         .copied();
-    let resp = parent_diff(r, parent.as_ref(), &id, threshold)?;
-    print_diff(r, &resp)
+    let resp = view_diff(r, parent.as_ref(), &id, view)?;
+    print_diff(r, &resp, view)
 }
 
 /// The diff from `parent` (`None`: the empty tree) to `id`.
@@ -159,13 +344,28 @@ pub fn parent_diff(
     }
 }
 
-fn print_diff(r: &Remote, resp: &DiffResponse) -> Result<i32> {
-    if r.json {
+/// [`parent_diff`] under `view`'s filter: one spec narrows the server's
+/// walk to it, several are applied to the whole diff here.
+pub fn view_diff(
+    r: &Remote,
+    parent: Option<&ChangesetId>,
+    id: &ChangesetId,
+    view: &View,
+) -> Result<DiffResponse> {
+    let prefix = view.filter.server_prefix();
+    let resp = match view.threshold {
+        Some(t) => r.client.diff_renames(parent, id, prefix, Some(t))?,
+        None => r.client.diff(parent, id, prefix)?,
+    };
+    Ok(view.filter.apply(resp))
+}
+
+fn print_diff(r: &Remote, resp: &DiffResponse, view: &View) -> Result<i32> {
+    if r.json && !view.stat {
         print_json(resp)?;
         return Ok(0);
     }
-    term::page(&term::diff(&diff_text(r, resp)?), false)?;
-    Ok(0)
+    print_items(r.json, &diff_items(r, resp)?, view)
 }
 
 /// Ask the server for `FROM TO`; `None` threshold asks without renames.
@@ -182,21 +382,26 @@ pub fn revisions_diff(
 
 /// The unified diff of every entry, fetching blobs through the cache.
 pub fn diff_text(r: &Remote, resp: &DiffResponse) -> Result<String> {
+    Ok(diff_items(r, resp)?.iter().map(Item::text).collect())
+}
+
+/// Every entry's [`Item`], fetching blobs through the cache.
+pub fn diff_items(r: &Remote, resp: &DiffResponse) -> Result<Vec<Item>> {
     let fetch = |f: &Option<FileInfo>| -> Result<Content> {
         match f {
             Some(f) => Ok(Some((r.cache.fetch(r.client, &f.content)?, f.kind))),
             None => Ok(None),
         }
     };
-    Ok(render(resp, fetch)?.concat())
+    items(resp, fetch)
 }
 
-/// One text block per diff entry. A rename replaces its delete and add: the
-/// block sits at the new path and starts with its `renamed:` line.
-fn render(
+/// One item per diff entry. A rename replaces its delete and add: the item
+/// sits at the new path and names the old one.
+fn items(
     resp: &DiffResponse,
     mut fetch: impl FnMut(&Option<FileInfo>) -> Result<Content>,
-) -> Result<Vec<String>> {
+) -> Result<Vec<Item>> {
     let moved_to: HashMap<&str, _> = resp.renames.iter().map(|r| (r.to.as_str(), r)).collect();
     let old_by_path: HashMap<&str, &Option<FileInfo>> = resp
         .renames
@@ -214,19 +419,31 @@ fn render(
             continue;
         }
         let new = fetch(&e.new)?;
-        match (moved_to.get(path), old_by_path.get(path)) {
-            (Some(r), Some(old)) if e.old.is_none() => {
-                let old = fetch(old)?;
-                out.push(format!(
-                    "{}\n{}",
-                    rename_line(r.from.as_str(), path, r.similarity),
-                    renamed_diff(r.from.as_str(), path, side(&old), side(&new))
-                ));
-            }
-            _ => out.push(file_diff(path, side(&fetch(&e.old)?), side(&new))),
-        }
+        out.push(match (moved_to.get(path), old_by_path.get(path)) {
+            (Some(r), Some(old)) if e.old.is_none() => Item {
+                path: path.to_string(),
+                from: Some((r.from.to_string(), r.similarity)),
+                old: fetch(old)?,
+                new,
+            },
+            _ => Item {
+                path: path.to_string(),
+                from: None,
+                old: fetch(&e.old)?,
+                new,
+            },
+        });
     }
     Ok(out)
+}
+
+/// One text block per diff entry, as [`diff_text`] joins them.
+#[cfg(test)]
+fn render(
+    resp: &DiffResponse,
+    fetch: impl FnMut(&Option<FileInfo>) -> Result<Content>,
+) -> Result<Vec<String>> {
+    Ok(items(resp, fetch)?.iter().map(Item::text).collect())
 }
 
 #[cfg(test)]
@@ -305,5 +522,119 @@ mod tests {
         let blocks = render(&resp, fetch_from(&["1\n"])).unwrap();
         assert!(blocks[0].contains("+++ /dev/null") && blocks[0].contains("-1"));
         assert!(blocks[1].contains("--- /dev/null") && blocks[1].contains("+1"));
+    }
+
+    fn renamed_response() -> DiffResponse {
+        DiffResponse {
+            entries: vec![
+                entry(Some(info("docs/a.md", "x\ny\n", FileKind::Regular)), None),
+                entry(
+                    None,
+                    Some(info("docs/b.md", "x\ny\nz\n", FileKind::Regular)),
+                ),
+                entry(Some(info("old/c", "1\n", FileKind::Regular)), None),
+                entry(None, Some(info("src/c", "1\n", FileKind::Regular))),
+                entry(None, Some(info("src/e", "e\n", FileKind::Regular))),
+            ],
+            renames: vec![
+                RenameEntry {
+                    from: RepoPath::new("docs/a.md").unwrap(),
+                    to: RepoPath::new("docs/b.md").unwrap(),
+                    similarity: 80,
+                    exact: false,
+                },
+                RenameEntry {
+                    from: RepoPath::new("old/c").unwrap(),
+                    to: RepoPath::new("src/c").unwrap(),
+                    similarity: 100,
+                    exact: true,
+                },
+            ],
+            renames_truncated: false,
+            next: None,
+        }
+    }
+
+    const BODIES: [&str; 4] = ["x\ny\n", "x\ny\nz\n", "1\n", "e\n"];
+
+    #[test]
+    fn stat_and_patch_come_from_the_same_items() {
+        let items = items(&renamed_response(), fetch_from(&BODIES)).unwrap();
+        let stats: Vec<FileStat> = items.iter().map(Item::stat).collect();
+        let shown: Vec<(&str, Option<&str>, Option<usize>)> = stats
+            .iter()
+            .map(|s| (s.path.as_str(), s.from.as_deref(), s.added))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("docs/b.md", Some("docs/a.md"), Some(1)),
+                ("src/c", Some("old/c"), Some(0)),
+                ("src/e", None, Some(1)),
+            ]
+        );
+        let text = stat_text(&stats, STAT_WIDTH);
+        assert!(text.contains(" docs/{a.md => b.md} | 1 +\n"), "{text}");
+        assert!(text.contains(" {old => src}/c      | 0\n"), "{text}");
+        assert!(
+            text.ends_with(" 3 files changed, 2 insertions(+)\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_filter_keeps_renames_only_with_both_ends_inside() {
+        let filter = PathFilter::from_repo_paths(&["src".into(), "./docs/".into()]).unwrap();
+        assert_eq!(filter.0, ["docs", "src"]);
+        assert!(filter.matches("src/c") && !filter.matches("srcx/c") && !filter.matches("old/c"));
+        let resp = filter.apply(renamed_response());
+        let paths: Vec<&str> = resp.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["docs/a.md", "docs/b.md", "src/c", "src/e"]);
+        assert_eq!(resp.renames.len(), 1);
+        // old/c is outside, so src/c shows as an added file.
+        let blocks = render(&resp, fetch_from(&BODIES)).unwrap();
+        assert!(blocks[0].starts_with("renamed: docs/a.md -> docs/b.md (80%)\n"));
+        assert!(
+            blocks[1].contains("--- /dev/null\n+++ b/src/c\n"),
+            "{}",
+            blocks[1]
+        );
+    }
+
+    #[test]
+    fn the_root_or_no_paths_means_everything() {
+        for raw in [
+            vec![],
+            vec![".".to_string()],
+            vec!["src".into(), "/".into()],
+        ] {
+            let filter = PathFilter::from_repo_paths(&raw).unwrap();
+            assert!(
+                filter.is_empty() && filter.server_prefix().is_none(),
+                "{raw:?}"
+            );
+            assert_eq!(filter.apply(renamed_response()), renamed_response());
+        }
+        let one = PathFilter::from_repo_paths(&["src/".into()]).unwrap();
+        assert_eq!(one.server_prefix(), Some("src"));
+        assert!(PathFilter::from_repo_paths(&["../x".into()]).is_err());
+    }
+
+    #[test]
+    fn stat_and_path_parse_with_revisions() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            diff: DiffArgs,
+        }
+        let c = Cli::parse_from(["leep", "--stat", "a", "b", "--path", "x", "--", "y", "z"]);
+        assert!(c.diff.stat);
+        assert_eq!(c.diff.revs, ["a", "b"]);
+        assert_eq!(c.diff.path, ["x"]);
+        assert_eq!(c.diff.paths, ["y", "z"]);
+        let c = Cli::parse_from(["leep", "HEAD", "--", "--stat"]);
+        assert!(!c.diff.stat, "after -- everything is a path");
+        assert_eq!(c.diff.paths, ["--stat"]);
     }
 }
