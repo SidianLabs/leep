@@ -723,6 +723,7 @@ async fn whoami(auth::MaybePrincipal(who): auth::MaybePrincipal) -> Json<WhoAmIR
             name: Some(p.name),
             author: p.author,
             kind: Some(p.kind.as_str().to_string()),
+            checks: p.checks,
         },
         None => WhoAmIResponse::default(),
     })

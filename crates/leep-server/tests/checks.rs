@@ -286,6 +286,22 @@ async fn only_allow_listed_tokens_post_and_never_on_their_own_changes() {
     assert_eq!(listed.checks[0].url, "https://ci.example/test");
 }
 
+/// `leep checks pending` learns which checks to look for from whoami.
+#[tokio::test]
+async fn whoami_lists_the_checks_a_token_may_post() {
+    let api = Api::new(true);
+    let w: WhoAmIResponse = api
+        .call(Method::GET, "/v1/whoami", Some("ci-test"), vec![])
+        .await
+        .ok();
+    assert_eq!(w.checks, ["test"]);
+    let w: WhoAmIResponse = api
+        .call(Method::GET, "/v1/whoami", Some("alice"), vec![])
+        .await
+        .ok();
+    assert!(w.checks.is_empty());
+}
+
 #[tokio::test]
 async fn without_a_tokens_file_checks_are_a_400() {
     let api = Api::new(false);

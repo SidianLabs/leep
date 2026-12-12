@@ -4,7 +4,7 @@
 //! | Method | Path | Request | Response |
 //! |---|---|---|---|
 //! | GET  | `/v1/health` | – | `"ok"` (liveness: the process is up and serving HTTP; checks nothing else) |
-//! | GET  | `/v1/whoami` | – | [`WhoAmIResponse`] (the calling token's name, role and optional `author`; null when authentication is off) |
+//! | GET  | `/v1/whoami` | – | [`WhoAmIResponse`] (the calling token's name, role, optional `author`, and the checks it may post; null when authentication is off) |
 //! | GET  | `/v1/ready` | – | [`ReadyResponse`] (readiness: 200 `{"status":"ready","features":[...]}` when the metadata and blob stores each answered a cheap read within the server's ready timeout, else 503 with `failed` naming the stores; `features` lists optional behaviours such as `land-id`, ADR 0057) |
 //! | PUT  | `/v1/blobs/{hash}` | raw bytes | 204; 400 if `Hash::of_blob(body) != hash` |
 //! | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
@@ -542,6 +542,11 @@ pub struct WhoAmIResponse {
     /// absent when authentication is off or the server is older (ADR 0098).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// Check names the token may post results for (ADR 0091), sorted;
+    /// empty for a token that posts none, and from older servers. Lets a
+    /// CI client ask `leep checks pending` what is left to run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
 }
 
 /// Body of `GET /v1/ready`. `status` is `ready` (HTTP 200) or `not ready`
@@ -2676,6 +2681,7 @@ mod tests {
             role: Some("write".into()),
             author: None,
             kind: None,
+            checks: vec![],
         })
         .unwrap();
         assert_eq!(v, serde_json::json!({ "name": "ci", "role": "write" }));
@@ -2684,10 +2690,12 @@ mod tests {
             role: Some("write".into()),
             author: Some("Bo <bo@example.com>".into()),
             kind: Some("human".into()),
+            checks: vec!["clippy".into(), "test".into()],
         })
         .unwrap();
         assert_eq!(v["author"], "Bo <bo@example.com>");
         assert_eq!(v["kind"], "human");
+        assert_eq!(v["checks"], serde_json::json!(["clippy", "test"]));
         let open: WhoAmIResponse =
             serde_json::from_value(serde_json::json!({ "name": null, "role": null })).unwrap();
         assert_eq!(open, WhoAmIResponse::default());

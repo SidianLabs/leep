@@ -38,6 +38,7 @@ fn start(with_endpoints: bool) -> (String, Shared) {
                 role: Some("write".into()),
                 author: None,
                 kind: None,
+                checks: vec![],
             })
         }),
     );

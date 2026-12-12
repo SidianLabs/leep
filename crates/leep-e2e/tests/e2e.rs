@@ -2945,6 +2945,30 @@ fn a_fake_ci_loop_promotes_green_and_narrows_suspects_to_a_planted_break() {
     assert!(stderr(&out).contains("promotion"), "{}", stderr(&out));
     let out = alice.run(root, &["checks", "post", &bad, "test", "pass"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // What CI should run next: the head has its (failing) result, so
+    // nothing; a new land is pending until CI posts for it.
+    let p = ci.json(root, &["checks", "pending", "--ref", "main"]);
+    assert_eq!(p["checks"], serde_json::json!(["test"]), "{p}");
+    assert_eq!(p["pending"], serde_json::json!([]), "{p}");
+    write(&wc, "docs/later.md", "later\n");
+    alice.ok(&wc, &["commit", "-m", "later"]);
+    alice.ok(&wc, &["land"]);
+    let text = ci.ok(root, &["checks", "pending"]);
+    assert!(
+        text.contains(&head()[..12]) && text.contains("main"),
+        "{text}"
+    );
+    run_ci(&head());
+    assert!(ci
+        .ok(root, &["checks", "pending"])
+        .starts_with("Nothing pending"));
+    // alice may post no checks: she has to name them.
+    let out = alice.run(root, &["checks", "pending"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--check"), "{}", stderr(&out));
+    let p = alice.json(root, &["checks", "pending", "--check", "test"]);
+    assert_eq!(p["pending"], serde_json::json!([]), "{p}");
 }
 
 /// Two agents' sessions (ADR 0095) through the real binaries: one declared
