@@ -226,6 +226,8 @@ pub struct Repo {
     /// The ref work lands on when it names none (`--default-ref`): a
     /// session without a target ref hears of lands there (ADR 0096).
     pub(crate) default_ref: Arc<str>,
+    /// Seconds an idle session may stay quiet before it is stale (0: never).
+    pub(crate) session_stale_after: i64,
 }
 
 /// Whether a derivation may go on writing rows: the index lease it derives
@@ -742,6 +744,7 @@ impl Repo {
             notices: Arc::default(),
             notices_on: true,
             default_ref: Arc::from(crate::notices::DEFAULT_TARGET_REF),
+            session_stale_after: leep_core::coord::STALE_AFTER_SECS,
         }
     }
 

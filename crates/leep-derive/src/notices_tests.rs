@@ -588,6 +588,119 @@ impl CoordStore for Slow {
     }
 }
 
+/// A store whose sessions of `.1` were last heard from `.2` seconds before
+/// they really were: an agent that went quiet long ago.
+struct Aged(MemoryCoordStore, &'static str, i64);
+
+impl Aged {
+    fn age(&self, mut s: Session) -> Session {
+        if s.principal == self.1 {
+            s.last_seen -= self.2;
+        }
+        s
+    }
+}
+
+#[async_trait]
+impl CoordStore for Aged {
+    async fn upsert_session(&self, u: &SessionUpdate) -> Result<(Session, bool)> {
+        self.0.upsert_session(u).await
+    }
+    async fn get_session(&self, id: u64) -> Result<Option<Session>> {
+        Ok(self.0.get_session(id).await?.map(|s| self.age(s)))
+    }
+    async fn list_sessions(&self, f: &SessionFilter) -> Result<Vec<Session>> {
+        let v = self.0.list_sessions(f).await?;
+        Ok(v.into_iter().map(|s| self.age(s)).collect())
+    }
+    async fn end_session(&self, id: u64, e: &SessionEnd) -> Result<bool> {
+        self.0.end_session(id, e).await
+    }
+    async fn beat_sessions(&self, b: &[Beat]) -> Result<u64> {
+        self.0.beat_sessions(b).await
+    }
+    async fn sweep_sessions(&self, now: i64, limit: usize) -> Result<SweepReport> {
+        self.0.sweep_sessions(now, limit).await
+    }
+    async fn count_sessions(&self, s: SessionState, cap: usize) -> Result<u64> {
+        self.0.count_sessions(s, cap).await
+    }
+    async fn near_paths(&self, q: &NearQuery) -> Result<Vec<NearRow>> {
+        let mut rows = self.0.near_paths(q).await?;
+        for r in &mut rows {
+            r.session = self.age(r.session.clone());
+        }
+        Ok(rows)
+    }
+    async fn add_note(&self, n: &leep_core::coord::NewNote) -> Result<leep_core::coord::Note> {
+        self.0.add_note(n).await
+    }
+    async fn get_note(&self, id: u64) -> Result<Option<leep_core::coord::Note>> {
+        self.0.get_note(id).await
+    }
+    async fn list_notes(
+        &self,
+        f: &leep_core::coord::NoteFilter,
+    ) -> Result<Vec<leep_core::coord::Note>> {
+        self.0.list_notes(f).await
+    }
+    async fn notes_at(&self, a: &[String], cap: usize) -> Result<Vec<leep_core::coord::Note>> {
+        self.0.notes_at(a, cap).await
+    }
+    async fn change_note(
+        &self,
+        id: u64,
+        c: &leep_core::coord::NoteChange,
+        at: i64,
+    ) -> Result<bool> {
+        self.0.change_note(id, c, at).await
+    }
+    async fn revoke_notes(&self, p: &str, at: i64) -> Result<u64> {
+        self.0.revoke_notes(p, at).await
+    }
+    async fn sweep_notes(&self, now: i64, limit: usize) -> Result<leep_core::coord::NoteSweep> {
+        self.0.sweep_notes(now, limit).await
+    }
+    async fn unreport_notes(&self, id: Option<u64>, r: Option<&str>) -> Result<u64> {
+        self.0.unreport_notes(id, r).await
+    }
+}
+
+/// A claim of a session quiet past the stale time warns nobody, and the
+/// session is listed as stale; one merely idle still warns. `0` turns
+/// staleness off.
+#[tokio::test]
+async fn a_stale_sessions_claims_raise_no_notice() {
+    let quiet_for = 3 * 60 * 60;
+    for (stale_after, warned) in [(2 * 60 * 60, false), (4 * 60 * 60, true), (0, true)] {
+        let r = repo()
+            .with_coord(Some(Arc::new(Aged(
+                MemoryCoordStore::new(),
+                "ada",
+                quiet_for,
+            ))))
+            .with_session_stale_after(stale_after);
+        let mut a = declare("a-1", "own the token code");
+        a.claims = Some(vec!["src/auth".into()]);
+        r.declare_session("ada", a).await.unwrap();
+        let mut b = declare("b-1", "parse tokens");
+        b.scope = Some(vec!["src/auth/token.rs".into()]);
+        let resp = r.declare_session("bo", b).await.unwrap();
+        let want: &[&str] = if warned { &["claimed"] } else { &[] };
+        assert_eq!(levels(&resp.notices), want, "stale after {stale_after}");
+        let o = r.session_overlaps(resp.session.id).await.unwrap();
+        assert_eq!(levels(&o.overlaps), want, "stale after {stale_after}");
+        // Listed, as stale, among the live sessions.
+        let listed = r
+            .sessions(&crate::sessions::SessionQuery::default())
+            .await
+            .unwrap()
+            .sessions;
+        let e = listed.iter().find(|e| e.principal == "ada").unwrap();
+        assert_eq!((e.state.as_str(), e.stale), ("idle", !warned));
+    }
+}
+
 /// A slow store costs an answer its notices, never more than the bound.
 /// On a paused clock: the bound is measured, not raced against the host.
 #[tokio::test(start_paused = true)]

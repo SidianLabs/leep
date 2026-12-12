@@ -1603,7 +1603,12 @@ tables of migration 9 and the refs. `--notices off` (`LEEP_NOTICES=off`)
 leaves them out of every answer and changes nothing else;
 `GET /v1/sessions/{id}/overlaps` still answers. `--default-ref`
 (`LEEP_DEFAULT_REF`, default `main`) is the ref a session that never named
-its target is taken to land on, for its `landed` notices. To see whether they help,
+its target is taken to land on, for its `landed` notices.
+`--session-stale-after` (`LEEP_SESSION_STALE_AFTER`, default `2h`, `off`)
+is how long an idle session may stay quiet before it is stale: it then
+raises no path notices, claims included, and `leep who` lists it apart,
+though it lives until it expires (24h). Agents that died or moved on
+otherwise warn everyone near their claims for a day. To see whether they help,
 compare land conflicts per 1,000 lands,
 `1000 * rate(leep_land_total{outcome="conflicts"}) / rate(leep_land_total)`,
 over comparable periods with `--notices on` and `off`, beside the share of

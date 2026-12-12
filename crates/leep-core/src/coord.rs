@@ -54,6 +54,10 @@ pub const TOO_MANY_SESSIONS_MARKER: &str = "active sessions, the most one princi
 pub const IDLE_AFTER_SECS: i64 = 10 * 60;
 /// A session not heard from for this long is ended as `expired`.
 pub const EXPIRE_AFTER_SECS: i64 = 24 * 60 * 60;
+/// Default for how long an idle session may stay quiet before it is
+/// stale: listed as such and raising no path notices (claims included),
+/// though it lives until [`EXPIRE_AFTER_SECS`] (`--session-stale-after`).
+pub const STALE_AFTER_SECS: i64 = 2 * 60 * 60;
 /// Paths of an ended session are deleted this long after it ended.
 pub const PATHS_RETENTION_SECS: i64 = 24 * 60 * 60;
 /// An ended session is deleted this long after it ended. The durable
@@ -221,6 +225,15 @@ impl Session {
     /// The state to show at `now`: an active session not heard from for
     /// [`IDLE_AFTER_SECS`] is idle, and one past [`EXPIRE_AFTER_SECS`] is
     /// expired even before the sweep ends it.
+    /// Whether the session is idle and was last heard from at least
+    /// `stale_after` seconds before `now` (never when `stale_after` is 0 or
+    /// less): its claims no longer warn anyone.
+    pub fn is_stale_at(&self, now: i64, stale_after: i64) -> bool {
+        stale_after > 0
+            && self.state_at(now) == SessionState::Idle
+            && now - self.last_seen >= stale_after
+    }
+
     pub fn state_at(&self, now: i64) -> SessionState {
         match self.state {
             SessionState::Active if now - self.last_seen >= EXPIRE_AFTER_SECS => {

@@ -18,6 +18,10 @@
 //!
 //! `identical_only_globs` (ADR 0092) name paths whose verdicts carry only to
 //! identical changes, never to a rebase or union (ADR 0089).
+//!
+//! `"lineage": { "siblings": true }` (ADR 0113) also refuses a verdict from
+//! an identity whose parent spawned the changeset's creator; the creator
+//! itself, its ancestors and its descendants are always refused.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -47,6 +51,15 @@ struct PolicyFile {
     docs_globs: Vec<String>,
     #[serde(default)]
     identical_only_globs: Vec<String>,
+    #[serde(default)]
+    lineage: LineageFile,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct LineageFile {
+    #[serde(default)]
+    siblings: bool,
 }
 
 /// Most candidates with reviews one judgement compares (ADR 0085).
@@ -67,6 +80,8 @@ pub struct ReviewPolicy {
     pub auto_approve: Vec<String>,
     pub docs_globs: Vec<String>,
     pub identical_only_globs: Vec<String>,
+    /// Whether siblings of a changeset's creator are refused too.
+    pub lineage_siblings: bool,
 }
 
 impl ReviewPolicy {
@@ -98,6 +113,7 @@ impl ReviewPolicy {
             auto_approve: file.auto_approve,
             docs_globs: file.docs_globs,
             identical_only_globs: file.identical_only_globs,
+            lineage_siblings: file.lineage.siblings,
         })
     }
 
@@ -113,12 +129,28 @@ impl ReviewPolicy {
 pub struct ReviewService {
     rules: ReviewRules,
     reviewers: Vec<String>,
+    lineage_siblings: bool,
 }
 
 impl ReviewService {
     /// `reviewers` are the principals whose reviews count (see `Auth::reviewers`).
     pub fn new(reviewers: Vec<String>, rules: ReviewRules) -> Self {
-        ReviewService { rules, reviewers }
+        ReviewService {
+            rules,
+            reviewers,
+            lineage_siblings: false,
+        }
+    }
+
+    /// Also refuse verdicts from siblings of a changeset's creator.
+    pub fn with_lineage_siblings(mut self, on: bool) -> Self {
+        self.lineage_siblings = on;
+        self
+    }
+
+    /// Whether siblings of a changeset's creator are refused too.
+    pub fn lineage_siblings(&self) -> bool {
+        self.lineage_siblings
     }
 
     /// The policy's auto rules, for closing review requests by content.

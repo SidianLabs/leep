@@ -78,9 +78,28 @@ pub(crate) async fn create(
     }
     repo.get_changeset(req.changeset).await?;
     leep_core::refname::validate(&req.target_ref)?;
+    // Up front, as a verdict would be refused (ADR 0113): asking the
+    // author's own lineage gets a request nobody may answer.
+    let author = repo
+        .created_by_through_rebases(req.changeset)
+        .await?
+        .map(|c| c.principal);
+    let siblings = crate::review_lineage::siblings(&config);
+    if let Some(author) = &author {
+        for name in &req.reviewers {
+            if let Some(why) = crate::review_lineage::refusal_text(name, author, siblings) {
+                return Ok(crate::review_lineage::forbidden(&why));
+            }
+        }
+    }
     let mut reviewers = req.reviewers.clone();
     if reviewers.is_empty() {
         reviewers = default_reviewers(&repo, &config, &req, &who.name, &may_review).await?;
+        // An owner of the author's lineage could never answer.
+        if let Some(author) = &author {
+            reviewers
+                .retain(|r| crate::review_lineage::refusal_text(r, author, siblings).is_none());
+        }
     }
     let rules = config.review.as_ref().map(|s| s.rules());
     let asked = repo

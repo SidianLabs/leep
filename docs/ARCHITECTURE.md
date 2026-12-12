@@ -1841,6 +1841,13 @@ entries say `closed_reason`. `unanswered=true` leaves out what the
 reviewer answered, and `wait=SECS` holds an empty listing until a request
 arrives (woken by this process's opens and closes, rechecked every 5 s),
 admitted by the events waiter class.
+No identity approves or rejects a changeset created by itself, its
+ancestor or its descendant identity, nor is asked to review one
+([ADR 0113](adr/0113-review-lineage-and-stale-sessions.md)): lineage is
+read from delegated names (`<parent>/<name>`, ADR 0112) and the creator from
+`created-by-v1`; the review policy's `lineage.siblings` adds siblings.
+Refusals are 403 `review_lineage` and name the rule. An idle session quiet
+past `--session-stale-after` (2 h) is stale and raises no path notices.
 
 **Check results and known-good refs** ([ADR 0091](adr/0091-known-good-refs-and-check-attestations.md)).
 CI posts results to `POST /v1/changesets/{id}/checks` through a token whose

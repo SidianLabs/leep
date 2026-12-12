@@ -55,6 +55,12 @@ pub struct InboxArgs {
     /// Show at most this many (default 50).
     #[arg(short = 'n', long, value_name = "N")]
     pub limit: Option<usize>,
+    /// Only requests made within this long (`90m`, `24h`, `7d`; 0: any
+    /// age). Default with --mine: 24h, so old asks you forgot do not bury
+    /// today's; --all lifts it. Without --mine: any age, since what waits
+    /// for you waits however old it is.
+    #[arg(long, value_name = "AGE", value_parser = crate::cli::parse_secs)]
+    pub since: Option<u64>,
     /// Block until something is listed, up to SECS (default 3600; 0 means
     /// no limit): exit 0 with the list, or 7 (nothing yet) when the time
     /// runs out. The server holds each ask until a request arrives, so this
@@ -135,31 +141,61 @@ pub fn requested_lines(e: &ReviewRequestEntry, existing: bool, waiting: bool) ->
     out
 }
 
+/// How far back `review inbox --mine` looks unless told otherwise.
+pub const MINE_SINCE_SECS: u64 = 24 * 60 * 60;
+
+/// The `--since` window in seconds, if any: given, else [`MINE_SINCE_SECS`]
+/// for `--mine` without `--all`; 0 means none.
+pub fn since_window(args: &InboxArgs) -> Option<u64> {
+    let window = match args.since {
+        Some(s) => s,
+        None if args.mine && !args.all => MINE_SINCE_SECS,
+        None => 0,
+    };
+    (window > 0).then_some(window)
+}
+
+/// `30m`, `24h`, `7d`: a window as said back to the user.
+fn window_text(secs: u64) -> String {
+    match secs {
+        s if s % 86_400 == 0 => format!("{}d", s / 86_400),
+        s if s % 3_600 == 0 => format!("{}h", s / 3_600),
+        s if s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
 pub fn inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
     let me = r
         .client
         .whoami()?
         .name
         .ok_or_else(|| CliError::user("review requests need a token: set LEEP_TOKEN"))?;
+    let window = since_window(args);
+    let cutoff = window.map(|w| now_secs().saturating_sub(w as i64));
     let (resp, hidden, code) = match args.wait {
         None => {
-            let (resp, hidden) = inbox_page(r, args, &me)?;
+            let (resp, hidden) = inbox_page(r, args, &me, cutoff)?;
             (resp, hidden, exit::OK)
         }
-        Some(secs) => wait_for_inbox(r, args, &me, &Backoff::waiting(secs))?,
+        Some(secs) => wait_for_inbox(r, args, &me, cutoff, &Backoff::waiting(secs))?,
     };
+    let (hidden, older) = hidden;
     if r.json {
         print_json(&resp)?;
         return Ok(code);
     }
     if resp.requests.is_empty() {
+        let within = window.map_or(String::new(), |w| {
+            format!(" from the last {}", window_text(w))
+        });
         outln!(
             "{}",
             match (args.mine, args.all) {
-                (true, false) => "You have no open review requests.",
-                (true, true) => "You have made no review requests.",
-                (false, false) => "No review requests are waiting for you.",
-                (false, true) => "No review requests name you.",
+                (true, false) => format!("You have no open review requests{within}."),
+                (true, true) => format!("You have made no review requests{within}."),
+                (false, false) => format!("No review requests{within} are waiting for you."),
+                (false, true) => format!("No review requests{within} name you."),
             }
         );
     }
@@ -184,23 +220,54 @@ pub fn inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
             plural(hidden, "request")
         );
     }
+    if older {
+        let w = window.map_or(String::new(), window_text);
+        outln!("(requests older than {w} not shown; `--since 7d`, or --all, shows them)");
+    }
     if resp.next.is_some() {
         outln!("(more requests follow; run again with -n larger)");
     }
     Ok(code)
 }
 
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 /// One page of the inbox, without the requests `me` already answered
-/// (unless `--mine` or `--all`), and how many those were.
-fn inbox_page(r: &Remote, args: &InboxArgs, me: &str) -> Result<(ReviewRequestsResponse, usize)> {
-    waiting_requests(
+/// (unless `--mine` or `--all`) or made before `cutoff`: how many answered
+/// ones were left out, and whether older ones were.
+fn inbox_page(
+    r: &Remote,
+    args: &InboxArgs,
+    me: &str,
+    cutoff: Option<i64>,
+) -> Result<(ReviewRequestsResponse, (usize, bool))> {
+    let (resp, hidden, older) = recent_requests(
         r.client,
         me,
         args.mine,
         args.all,
         args.limit.unwrap_or(DEFAULT_INBOX),
+        cutoff,
     )
-    .map_err(unsupported)
+    .map_err(unsupported)?;
+    Ok((resp, (hidden, older)))
+}
+
+/// [`waiting_requests`] without those made before `cutoff` (unix seconds),
+/// and whether any such were met.
+pub fn recent_requests(
+    client: &crate::client::Client,
+    me: &str,
+    mine: bool,
+    all: bool,
+    limit: usize,
+    cutoff: Option<i64>,
+) -> Result<(ReviewRequestsResponse, usize, bool)> {
+    listed_requests(client, me, mine, all, limit, None, cutoff)
 }
 
 /// Requests listed per inbox when no limit is given.
@@ -221,13 +288,16 @@ pub fn waiting_requests(
     all: bool,
     limit: usize,
 ) -> Result<(ReviewRequestsResponse, usize)> {
-    listed_requests(client, me, mine, all, limit, None)
+    let (resp, hidden, _) = listed_requests(client, me, mine, all, limit, None, None)?;
+    Ok((resp, hidden))
 }
 
 /// [`waiting_requests`], asking the server to hold the first page up to
 /// `wait` until it lists something and, for the inbox, to leave out what
 /// `me` answered (`unanswered`). A server from before that answers at once
-/// with every open request, and this filters them as before.
+/// with every open request, and this filters them as before. Requests made
+/// before `cutoff` (unix seconds) are left out; listings are newest first,
+/// so the first one ends the listing, and the third value says one was met.
 fn listed_requests(
     client: &crate::client::Client,
     me: &str,
@@ -235,7 +305,8 @@ fn listed_requests(
     all: bool,
     limit: usize,
     wait: Option<Duration>,
-) -> Result<(ReviewRequestsResponse, usize)> {
+    cutoff: Option<i64>,
+) -> Result<(ReviewRequestsResponse, usize, bool)> {
     let limit = limit.max(1);
     let mut base = vec![(if mine { "requester" } else { "reviewer" }, me.to_string())];
     if !all {
@@ -264,6 +335,10 @@ fn listed_requests(
         // Only the first page waits.
         query_wait_done(&mut base);
         for e in page.requests {
+            if cutoff.is_some_and(|c| e.request.created < c) {
+                out.next = None;
+                return Ok((out, hidden, true));
+            }
             // What waits for you is what you have not answered yet. A
             // withdrawn verdict is no answer, so the request comes back.
             if filter && answered_by(&e, me) {
@@ -273,7 +348,7 @@ fn listed_requests(
             } else {
                 // A whole page was not needed: more may follow from here.
                 out.next = out.requests.last().map(|e| e.request.id);
-                return Ok((out, hidden));
+                return Ok((out, hidden, false));
             }
         }
         out.next = page.next;
@@ -285,7 +360,7 @@ fn listed_requests(
             None => break,
         }
     }
-    Ok((out, hidden))
+    Ok((out, hidden, false))
 }
 
 fn query_wait_done(q: &mut Vec<(&str, String)>) {
@@ -305,8 +380,9 @@ fn wait_for_inbox(
     r: &Remote,
     args: &InboxArgs,
     me: &str,
+    cutoff: Option<i64>,
     b: &Backoff,
-) -> Result<(ReviewRequestsResponse, usize, i32)> {
+) -> Result<(ReviewRequestsResponse, (usize, bool), i32)> {
     let start = Instant::now();
     let mut delay = b.first;
     let mut said = false;
@@ -314,15 +390,17 @@ fn wait_for_inbox(
         let left = b.limit.map(|l| l.saturating_sub(start.elapsed()));
         let ask = left.map_or(LONG_POLL, |l| l.min(LONG_POLL));
         let asked = Instant::now();
-        let (resp, hidden) = listed_requests(
+        let (resp, hidden, older) = listed_requests(
             r.client,
             me,
             args.mine,
             args.all,
             args.limit.unwrap_or(DEFAULT_INBOX),
             Some(ask),
+            cutoff,
         )
         .map_err(unsupported)?;
+        let hidden = (hidden, older);
         if !resp.requests.is_empty() {
             return Ok((resp, hidden, exit::OK));
         }
@@ -522,6 +600,36 @@ mod tests {
     use leep_core::{ChangesetId, Hash};
 
     use super::*;
+
+    fn args(mine: bool, all: bool, since: Option<u64>) -> InboxArgs {
+        InboxArgs {
+            mine,
+            all,
+            limit: None,
+            since,
+            wait: None,
+        }
+    }
+
+    /// `--mine` looks back a day unless told otherwise; `--all` and the
+    /// inbox of what waits for you look back for ever; `--since 0` too.
+    #[test]
+    fn the_since_window() {
+        assert_eq!(
+            since_window(&args(true, false, None)),
+            Some(MINE_SINCE_SECS)
+        );
+        assert_eq!(since_window(&args(true, true, None)), None);
+        assert_eq!(since_window(&args(false, false, None)), None);
+        assert_eq!(since_window(&args(false, false, Some(3600))), Some(3600));
+        assert_eq!(since_window(&args(true, false, Some(0))), None);
+        assert_eq!(since_window(&args(true, true, Some(60))), Some(60));
+        assert_eq!(window_text(86_400), "1d");
+        assert_eq!(window_text(7_200), "2h");
+        assert_eq!(window_text(90 * 60), "90m");
+        assert_eq!(window_text(61), "61s");
+        assert_eq!(crate::cli::parse_secs("7d"), Ok(7 * 86_400));
+    }
 
     #[test]
     fn entries_show_requester_creator_reviewers_and_note() {

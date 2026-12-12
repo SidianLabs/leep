@@ -111,7 +111,11 @@ async fn create(
         requester: "ada".into(),
         reviewers,
         message: req.message,
-        created: 1_760_000_000,
+        // Now, as a server stamps it: `inbox --mine` lists the last day.
+        created: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64,
         state: ReviewRequestState::Open,
         closed: None,
         landed_as: None,
@@ -225,6 +229,7 @@ fn inbox(mine: bool, all: bool) -> InboxArgs {
         mine,
         all,
         limit: None,
+        since: None,
         wait: None,
     }
 }
@@ -304,6 +309,37 @@ fn request_inbox_and_cancel() {
     );
     let e = review_request::cancel(&r, &CancelArgs { id: 77 }).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
+}
+
+/// `--mine` lists open requests of the last day: an older one, and every
+/// one after it in the newest-first listing, is left out and said to be.
+#[test]
+fn mine_lists_recent_requests() {
+    let (url, data) = start(true);
+    let env = Env::new(&url);
+    let r = env.remote(false);
+    let full = id(1).to_string();
+    review_request::request(&r, &ask("@", &[], None)).unwrap();
+    review_request::request(&r, &ask(&full, &["bo"], None)).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    // The newer request was made just now, the first long ago.
+    data.lock().unwrap().requests[0].created = 1_760_000_000;
+    let day = Some(now - 86_400);
+    let (resp, _, older) =
+        review_request::recent_requests(&env.client, "ada", true, false, 50, day).unwrap();
+    let ids: Vec<u64> = resp.requests.iter().map(|e| e.request.id).collect();
+    assert_eq!(ids, [2]);
+    assert!(older);
+    assert_eq!(resp.next, None);
+    let (resp, _, older) =
+        review_request::recent_requests(&env.client, "ada", true, false, 50, None).unwrap();
+    assert_eq!(resp.requests.len(), 2);
+    assert!(!older);
+    // The command itself, with its default window.
+    assert_eq!(review_request::inbox(&r, &inbox(true, false)).unwrap(), 0);
 }
 
 /// A server from before ADR 0086 has no such endpoint: the CLI says so
