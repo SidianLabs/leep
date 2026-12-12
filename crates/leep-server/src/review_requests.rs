@@ -14,8 +14,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use leep_core::api::{
-    error_code, CreateReviewRequest, CreateReviewRequestResponse, LandResponse, ReviewRequestEntry,
-    ReviewRequestsResponse,
+    error_code, CreateReviewRequest, CreateReviewRequestResponse, LandResponse, RequestVerdict,
+    ReviewOutcome, ReviewRequestEntry, ReviewRequestsResponse,
 };
 use leep_core::review::Verdict;
 use leep_core::review_request::{
@@ -166,11 +166,25 @@ async fn entries(
             match r.verdict {
                 Verdict::Approve => e.approved_by.push(r.reviewer.clone()),
                 Verdict::Reject => e.rejected_by.push(r.reviewer.clone()),
-                Verdict::Withdrawn => {}
+                Verdict::Withdrawn => continue,
             }
+            e.verdicts.push(RequestVerdict {
+                reviewer: r.reviewer.clone(),
+                verdict: r.verdict,
+                comment: r.comment.clone(),
+                timestamp: r.timestamp,
+            });
         }
         e.approved_by.sort();
         e.rejected_by.sort();
+        e.verdicts.sort_by(|a, b| a.reviewer.cmp(&b.reviewer));
+        // Derived, not stored: a verdict does not close the request, which
+        // stays open until it lands or is withdrawn (ADR 0109).
+        e.outcome = Some(ReviewOutcome::of(
+            &e.request.reviewers,
+            &e.approved_by,
+            &e.rejected_by,
+        ));
     }
     Ok(out)
 }

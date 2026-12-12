@@ -930,6 +930,15 @@ omitted when empty:
 
 Nothing persisted changed.
 
+Later (ADR 0109), optional, `#[serde(default)]` and omitted when absent:
+`ReviewRequestEntry` gains `outcome` (`pending`, `approved` or `rejected`,
+derived on every listing from `reviewers`, `approved_by` and `rejected_by`;
+a client decodes a value it does not know as `unknown`) and `verdicts`
+(`[{reviewer, verdict, comment?, timestamp}]`, the non-withdrawn verdicts
+behind `approved_by` and `rejected_by`, sorted by reviewer). A verdict does
+not change `state`: a request stays `open` until it lands or is withdrawn.
+Nothing persisted changed.
+
 Later still (ADR 0092), optional and `#[serde(default)]`: `PathReview`
 gains `carry`, the path's effective carry rule on the asked ref,
 `identical` (a strict ref, a policy glob or an `OWNERS` `carry identical`

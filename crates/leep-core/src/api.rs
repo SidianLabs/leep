@@ -220,7 +220,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::check::Outcome;
 use crate::review::{Review, Verdict};
-pub use crate::review_request::{CreatedBy, ReviewRequest, ReviewRequestState};
+pub use crate::review_request::{CreatedBy, ReviewOutcome, ReviewRequest, ReviewRequestState};
 pub use crate::store::{LandId, RefLogEntry};
 use crate::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath, TreeEntry};
 
@@ -1085,6 +1085,43 @@ pub struct ReviewRequestEntry {
     pub paths: Vec<RepoPath>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub changed: usize,
+    /// What the reviewers have said, from `reviewers`, `approved_by` and
+    /// `rejected_by` ([`ReviewOutcome::of`], ADR 0109). Set by servers that
+    /// read verdicts; `state` stays `open` until a land or a withdrawal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ReviewOutcome>,
+    /// The verdicts behind `approved_by` and `rejected_by`, with their
+    /// comments (a reject's reason), by reviewer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verdicts: Vec<RequestVerdict>,
+}
+
+impl ReviewRequestEntry {
+    /// `outcome` as sent, or, from a server that sends none, derived from
+    /// the same fields it would be.
+    pub fn outcome(&self) -> ReviewOutcome {
+        self.outcome.unwrap_or_else(|| {
+            ReviewOutcome::of(
+                &self.request.reviewers,
+                &self.approved_by,
+                &self.rejected_by,
+            )
+        })
+    }
+}
+
+/// One reviewer's current verdict on a requested changeset, in a
+/// [`ReviewRequestEntry`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestVerdict {
+    pub reviewer: String,
+    /// `approve` or `reject`; withdrawn verdicts are not listed.
+    pub verdict: Verdict,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    /// Unix seconds when the server stored it.
+    #[serde(default)]
+    pub timestamp: i64,
 }
 
 /// Most paths a [`ReviewRequestEntry`] lists.
@@ -3010,7 +3047,25 @@ mod tests {
             rejected_by: vec!["bo".into()],
             ..entry
         };
+        assert!(v.get("outcome").is_none() && v.get("verdicts").is_none());
+        // An older server sends no outcome: it is derived the same way.
+        assert_eq!(with.outcome(), ReviewOutcome::Rejected);
+        let with = ReviewRequestEntry {
+            outcome: Some(ReviewOutcome::Rejected),
+            verdicts: vec![RequestVerdict {
+                reviewer: "bo".into(),
+                verdict: Verdict::Reject,
+                comment: "why".into(),
+                timestamp: 5,
+            }],
+            ..with
+        };
         let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["outcome"], "rejected");
+        assert_eq!(
+            v["verdicts"][0],
+            serde_json::json!({"reviewer": "bo", "verdict": "reject", "comment": "why", "timestamp": 5})
+        );
         assert_eq!(v["created_by"]["principal"], "ada");
         assert_eq!(v["approved_by"][0], "rhea");
         assert_eq!(

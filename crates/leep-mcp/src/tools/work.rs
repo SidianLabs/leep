@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use leep_core::api::{
     ContextPack, ContextRequest, ContextText, ContextWork, CreateReviewRequest,
-    DeclareSessionRequest, ReviewRequestEntry,
+    DeclareSessionRequest, ReviewOutcome, ReviewRequestEntry, ReviewRequestState,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -419,6 +419,13 @@ fn request_line(e: &ReviewRequestEntry) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    // A verdict leaves the request open (ADR 0109); say what it was.
+    let state = match (q.state, e.outcome()) {
+        (ReviewRequestState::Open, o @ (ReviewOutcome::Approved | ReviewOutcome::Rejected)) => {
+            format!("open, {}", o.as_str())
+        }
+        (s, _) => s.as_str().to_string(),
+    };
     let mut line = format!(
         "#{} changeset {} onto {} from {} to {} [{}]",
         q.id,
@@ -426,7 +433,7 @@ fn request_line(e: &ReviewRequestEntry) -> String {
         name(&q.target_ref),
         word(&q.requester),
         reviewers,
-        q.state.as_str()
+        state
     );
     if e.changed > 0 {
         line.push_str(&format!(", {} changed path(s)", e.changed));

@@ -607,6 +607,8 @@ impl Repo {
                     rejected_by: Vec::new(),
                     paths,
                     changed,
+                    outcome: None,
+                    verdicts: Vec::new(),
                 }
             })
             .collect())
