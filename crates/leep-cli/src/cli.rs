@@ -17,7 +17,8 @@ use crate::commands::{
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
-use crate::state::{resolve_token, WorkCopy};
+use crate::notices::{self, Memory, NoticeFocus};
+use crate::state::{self, resolve_token, WorkCopy};
 use crate::term;
 
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8080";
@@ -328,18 +329,44 @@ fn env_token() -> Option<String> {
 }
 
 /// Run `cli`, then show on stderr the overlap notices its answers carried
-/// (ADR 0096), escaped: they name other agents' work.
+/// (ADR 0096), escaped: they name other agents' work. Only the ones this
+/// working copy has not shown, that the command did not list itself, and
+/// that are about the paths it is about ([`notices`]).
 pub fn run(cli: Cli) -> Result<i32> {
     let sink: Arc<Mutex<Vec<Notice>>> = Arc::default();
-    let out = run_with(cli, &sink);
+    let focus: Arc<Mutex<NoticeFocus>> = Arc::default();
+    if let Command::Who(session::WhoArgs {
+        path: Some(p),
+        overlaps: false,
+        ..
+    }) = &cli.command
+    {
+        focus.lock().unwrap().about([p.clone()]);
+    }
+    let out = run_with(cli, &sink, &focus);
     let notices = std::mem::take(&mut *sink.lock().unwrap());
-    for line in session::notice_lines(&notices) {
+    let focus = std::mem::take(&mut *focus.lock().unwrap());
+    let dir = std::env::current_dir()
+        .ok()
+        .and_then(|d| WorkCopy::discover(&d).ok())
+        .map(|w| w.root.join(state::DIR));
+    let mut memory = dir.as_deref().map(Memory::load).unwrap_or_default();
+    let changes = !notices.is_empty() || !focus.listed.is_empty() || memory.holds();
+    let shown = memory.select(notices, &focus, notices::now());
+    if let Some(dir) = dir.filter(|_| changes) {
+        memory.save(&dir);
+    }
+    for line in session::notice_lines(&shown) {
         eprintln!("{line}");
     }
     out
 }
 
-fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
+fn run_with(
+    cli: Cli,
+    sink: &Arc<Mutex<Vec<Notice>>>,
+    focus: &Arc<Mutex<NoticeFocus>>,
+) -> Result<i32> {
     if let Command::Keygen(args) = &cli.command {
         return keygen::run(args);
     }
@@ -380,7 +407,8 @@ fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
         );
         let client = Client::with_token(&server_for(wc.as_ref())?, token.as_deref())
             .with_session(session::session_key(None, wc.as_ref()).as_deref())
-            .with_notice_sink(sink.clone());
+            .with_notice_sink(sink.clone())
+            .with_notice_focus(focus.clone());
         let target_ref = wc
             .as_ref()
             .map_or_else(|| "main".to_string(), |w| w.config.target_ref.clone());
@@ -424,7 +452,8 @@ fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
         let token = resolve_token(cli.token.as_deref(), env_token().as_deref(), None);
         let client = Client::with_token(&server_for(None)?, token.as_deref())
             .with_session(session::session_key(None, None).as_deref())
-            .with_notice_sink(sink.clone());
+            .with_notice_sink(sink.clone())
+            .with_notice_focus(focus.clone());
         let remote = Remote {
             client: &client,
             cache: &cache,
@@ -447,7 +476,8 @@ fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
     let client = Client::with_token(&server_for(Some(&wc))?, token.as_deref())
         .with_session(session::session_key(None, Some(&wc)).as_deref())
         .with_target_ref(Some(&wc.config.target_ref))
-        .with_notice_sink(sink.clone());
+        .with_notice_sink(sink.clone())
+        .with_notice_focus(focus.clone());
     let mut ctx = Ctx {
         wc,
         client,

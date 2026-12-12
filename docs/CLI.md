@@ -260,6 +260,16 @@ escaped. `LEEP_NOTICE_LEVEL=near|in_scope|same_file|claimed|possible_duplicate|l
 sets the lowest level shown (default `same_file`). Notices never change
 what a command does or its exit code.
 
+In a working copy each notice is printed once: `.leep/notices.json`
+remembers what was shown, so the same overlap (the same level, other
+session or landed changeset, and other path) is not printed again by a
+later command, a new session or another server for a day after it was last
+met; a higher level is printed. `who --overlaps` and `context` mark the
+rows they list as shown, and print no notice repeating one. A command
+about paths prints only notices about them (`who PATH`; `commit`, its
+changed files); the others are held for an hour and printed by the next
+command they are about. `leep who --overlaps` always lists everything.
+
 ### Context
 
 `leep context` shows what the server already knows that bears on a task

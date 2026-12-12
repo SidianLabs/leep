@@ -19,6 +19,7 @@ pub mod help;
 pub mod identity;
 pub mod markers;
 pub mod materialize;
+pub mod notices;
 pub mod overlay;
 pub mod sign;
 pub mod snapshot;

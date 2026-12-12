@@ -3344,6 +3344,26 @@ fn run_two_agents_notices(stores: &Stores, root: &Path) {
     assert!(ada
         .ok(&a, &["who", "--overlaps"])
         .contains("[possible_duplicate]"));
+    // A restarted agent (a new session key) is told of b again by the
+    // server, which says a notice once per session; the working copy has
+    // shown it, so the CLI does not (ADR 0096, "The CLI says each notice
+    // once").
+    let restarted = run(
+        &a,
+        &[
+            "session",
+            "start",
+            "--session",
+            "ada-restarted",
+            "-t",
+            "Parse tokens",
+            "--task",
+            "L-7",
+            "--scope",
+            "src/auth/token.rs",
+        ],
+    );
+    assert!(!restarted.contains("notice:"), "{restarted}");
 
     // b lands; a's next command names the landed changeset.
     run(&b, &["land"]);
