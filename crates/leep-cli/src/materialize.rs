@@ -5,12 +5,13 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use leep_core::api::FileInfo;
 use leep_core::{ChangesetId, FileKind, Hash};
 
 use crate::commands::Ctx;
-use crate::error::{CliError, Result};
+use crate::error::{CliError, ErrorKind, Result};
 use crate::snapshot::{for_each_parallel, jobs_from_env};
 use crate::state::FileState;
 use crate::status::{self, scan_file, Change};
@@ -155,15 +156,88 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
 /// of many files waits on round trips, not bandwidth.
 const DOWNLOAD_JOBS: usize = 16;
 
+/// Tries per blob before a transient failure fails the checkout. One lost
+/// connection among thousands of downloads should not throw away the rest.
+const DOWNLOAD_ATTEMPTS: u32 = 4;
+/// Pause before the first retry of a blob; it doubles for each later one.
+const DOWNLOAD_BACKOFF: Duration = Duration::from_millis(250);
+/// Longest pause between tries, whatever `Retry-After` asks for.
+const MAX_DOWNLOAD_BACKOFF: Duration = Duration::from_secs(10);
+
 /// Bring every blob of `hashes` into the cache, verified, downloading the
-/// missing ones up to `LEEP_DOWNLOAD_JOBS` at a time. Any failed download
-/// fails the call (the earliest, in order), and no new one starts after it.
+/// missing ones up to `LEEP_DOWNLOAD_JOBS` at a time. A download that fails
+/// transiently is tried again ([`fetch_retrying`]); any other failure, or
+/// the last try's, fails the call (the earliest, in order), and no new
+/// download starts after it.
 fn fetch_all(ctx: &Ctx, hashes: impl IntoIterator<Item = Hash>) -> Result<()> {
     let mut seen = HashSet::new();
     let unique: Vec<Hash> = hashes.into_iter().filter(|h| seen.insert(*h)).collect();
     let (cache, client) = (&ctx.cache, &ctx.client);
     let jobs = jobs_from_env("LEEP_DOWNLOAD_JOBS", DOWNLOAD_JOBS);
-    for_each_parallel(&unique, jobs, |h| cache.fetch(client, h).map(drop))
+    for_each_parallel(&unique, jobs, |h| {
+        fetch_retrying(h, || cache.fetch(client, h).map(drop), std::thread::sleep)
+    })
+}
+
+/// Run `fetch` for blob `h` up to [`DOWNLOAD_ATTEMPTS`] times while it
+/// fails [`transient`]ly, sleeping [`backoff`] between tries. A blob is
+/// content-addressed and only read, so asking again cannot do anything
+/// twice; nothing is written to the working copy until every blob is in.
+fn fetch_retrying(
+    h: &Hash,
+    mut fetch: impl FnMut() -> Result<()>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<()> {
+    let mut attempt = 1;
+    loop {
+        match fetch() {
+            Err(e) if attempt < DOWNLOAD_ATTEMPTS && transient(&e) => {
+                let wait = backoff(attempt, e.retry_after_ms());
+                eprintln!(
+                    "download of blob {} failed ({}); trying again in {:.1}s ({} of {})",
+                    &h.to_hex()[..12],
+                    e.message(),
+                    wait.as_secs_f64(),
+                    attempt + 1,
+                    DOWNLOAD_ATTEMPTS
+                );
+                sleep(wait);
+                attempt += 1;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// A failure another try may not repeat: no answer, a timeout, a 5xx or a
+/// 429. Never a 4xx (a missing blob or a refused token stays so) and never
+/// bad content, which [`CliError::retryable`] marks as final.
+fn transient(e: &CliError) -> bool {
+    e.is_retryable()
+        && matches!(
+            e.kind(),
+            ErrorKind::Unreachable
+                | ErrorKind::Timeout
+                | ErrorKind::Server
+                | ErrorKind::RateLimited
+        )
+}
+
+/// The pause before try `attempt + 1`: the server's `Retry-After` if it
+/// gave one, else [`DOWNLOAD_BACKOFF`] doubled per try, plus up to half
+/// again at random so parallel downloads that failed together do not all
+/// come back together. Capped at [`MAX_DOWNLOAD_BACKOFF`].
+fn backoff(attempt: u32, retry_after_ms: Option<u64>) -> Duration {
+    let base = match retry_after_ms {
+        Some(ms) => Duration::from_millis(ms),
+        None => DOWNLOAD_BACKOFF.saturating_mul(1 << (attempt - 1).min(16)),
+    };
+    let mut b = [0u8; 4];
+    let r = match getrandom::fill(&mut b) {
+        Ok(()) => f64::from(u32::from_le_bytes(b)) / f64::from(u32::MAX),
+        Err(_) => 0.5,
+    };
+    base.mul_f64(1.0 + r / 2.0).min(MAX_DOWNLOAD_BACKOFF)
 }
 
 pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Result<()> {
@@ -256,6 +330,82 @@ fn set_exec(_: &Path, _: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run [`fetch_retrying`] over `answers`, one per try; returns the
+    /// result, the tries made and the pauses taken.
+    fn retried(answers: Vec<Result<()>>) -> (Result<()>, usize, Vec<Duration>) {
+        let mut answers = answers.into_iter();
+        let mut tries = 0;
+        let mut pauses = Vec::new();
+        let r = fetch_retrying(
+            &Hash::of_blob(b"x"),
+            || {
+                tries += 1;
+                answers.next().expect("no more tries than answers")
+            },
+            |d| pauses.push(d),
+        );
+        (r, tries, pauses)
+    }
+
+    fn err(kind: ErrorKind) -> Result<()> {
+        Err(CliError::new(kind, "boom"))
+    }
+
+    #[test]
+    fn a_transient_failure_is_tried_again() {
+        for kind in [
+            ErrorKind::Unreachable,
+            ErrorKind::Timeout,
+            ErrorKind::Server,
+            ErrorKind::RateLimited,
+        ] {
+            let (r, tries, pauses) = retried(vec![err(kind), Ok(())]);
+            assert!(r.is_ok(), "{kind:?}");
+            assert_eq!((tries, pauses.len()), (2, 1), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_lasting_failure_gives_up_after_the_last_try() {
+        let answers = (0..DOWNLOAD_ATTEMPTS).map(|_| err(ErrorKind::Unreachable));
+        let (r, tries, pauses) = retried(answers.collect());
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::Unreachable);
+        assert_eq!(tries, DOWNLOAD_ATTEMPTS as usize);
+        assert_eq!(pauses.len(), DOWNLOAD_ATTEMPTS as usize - 1);
+        assert!(pauses.windows(2).all(|w| w[0] < w[1]), "{pauses:?}");
+    }
+
+    #[test]
+    fn a_client_error_or_bad_content_is_not_tried_again() {
+        for kind in [
+            ErrorKind::NotFound,
+            ErrorKind::Auth,
+            ErrorKind::User,
+            ErrorKind::Conflict,
+        ] {
+            let (r, tries, _) = retried(vec![err(kind)]);
+            assert_eq!(r.unwrap_err().kind(), kind);
+            assert_eq!(tries, 1, "{kind:?}");
+        }
+        let bad = Err(CliError::server("blob content does not match").retryable(false));
+        let (r, tries, _) = retried(vec![bad]);
+        assert!(r.is_err());
+        assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn backoff_doubles_takes_retry_after_and_is_capped() {
+        for attempt in 1..=3 {
+            let base = DOWNLOAD_BACKOFF * (1 << (attempt - 1));
+            let w = backoff(attempt, None);
+            assert!(w >= base && w <= base.mul_f64(1.5), "{attempt}: {w:?}");
+        }
+        let w = backoff(1, Some(2000));
+        assert!(w >= Duration::from_secs(2) && w <= Duration::from_secs(3));
+        assert_eq!(backoff(1, Some(60_000)), MAX_DOWNLOAD_BACKOFF);
+        assert_eq!(backoff(40, None), MAX_DOWNLOAD_BACKOFF);
+    }
 
     #[test]
     fn write_file_replaces_atomically_and_leaves_no_temp() {
