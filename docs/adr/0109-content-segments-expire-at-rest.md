@@ -315,3 +315,15 @@ outcome = "expired"}`, and `PassReport::filter_rows_expired` /
   pays a derivation, never a wrong answer; a land stores the tree before a
   ref names it, and the new head's nodes are all unchecked, so retention's
   backfill asks about every one of them and derives what is missing.
+
+## Amendments
+
+### Measured at rest (2026-12-12)
+The land-driven corpus, rebuilt by `scripts/storage-aged.sh` (seeded
+edits, a reconstruction; Git 6.247 MB after `repack -adf`, not 6.354),
+aged in both orders, then `gc` and `VACUUM FULL`, with no `repack --full`:
+1.922 to 1.944 times Git on Postgres over five runs, 1.862 to 1.869 on
+SQLite (PERFORMANCE.md, "Aged storage at rest (ADR 0109)"). This replaces
+ADR 0107's estimate of about 1.9 times; the target, at most twice Git, holds.
+The `perf` job now fails a change that takes either order above it. Blob
+GC is still run by hand (`gc`); the store measured is after one.

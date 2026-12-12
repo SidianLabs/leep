@@ -117,6 +117,9 @@ The table goes to the job summary.
 To run it locally against a branch's merge base, see the header of
 `scripts/perf-ratio.sh`; give the same binaries twice for an A/A run.
 
+The same job then measures the storage at rest against Git, both orders,
+and fails above twice Git ("Aged storage at rest (ADR 0109)" below).
+
 **A/A on the dev box.** Two A/A runs of one release build (this change),
 2026-11-03, Postgres 16 on the same 4-vCPU box with other agents building
 beside it (load average 5 and 11 at the start). Every check passed in both;
@@ -4671,6 +4674,117 @@ warm path is served from the block cache (`--derive-cache-bytes`
 unchanged). On an object store each data blob read is a request (50 to 150
 ms): ranged reads are the follow-up before large object-store deployments
 retire this family.
+
+### Aged storage at rest (ADR 0109)
+
+The storage target, at most twice Git, measured where it is meant: the
+land-driven corpus after the search retention has lapsed, in `retire` for
+every family, after `gc` and `VACUUM FULL`, with no `repack --full`.
+`scripts/storage-aged.sh` builds and measures it, and CI runs it on every
+pull request (below).
+
+**Corpus.** Leep's own history to 89fb9ad (231 commits), then 2,000
+generated one-file edits: a seeded generator (seed `0x5EED0109`) picks a
+text file under 200 KB, replaces one word of a random line with another
+word of the same file, and commits at fixed dates (1,700,000,000 + 600 s
+per edit), so every run makes the same commits. The edits are a
+reconstruction of the land-driven corpus of ADR 0106 and 0107, not its
+commits: Git's `objects/` after `repack -adf` and `prune-packed` is
+6.247 MB here against the 6.354 MB those ADRs measured (after `git gc`).
+Against 6.354 MB the totals below would be 1.89 to 1.90 times.
+
+**Procedure.** Import 89fb9ad, then import every fifth edit (`leep-git
+import --rev`, 400 heads) beside a release server with derived segments
+off and the warmer on, waiting for each head to be warmed before the next;
+then until nothing changes for 30 s with no loose history object, no
+retired pack and no plain changeset row. From that store, one of two
+orders, each phase a server run until it settles the same way:
+
+- **A**, retention lapses before the first seal: a server with derived
+  segments off and a 1 s retention window retires the search rows no head
+  keeps (and the dead directory filters), then a server in `retire`
+  (`--derived-segments-retire-families all`) seals what is left.
+- **B**, retention lapses after it: a server in `retire` seals every row
+  while every head is inside the 14-day window, then one with a 1 s window
+  expires the segments' dead values (ADR 0109).
+
+Then, server stopped: `gc --grace 0 --fence 0s --unsafe-no-fence`, `VACUUM
+FULL` (`VACUUM` on SQLite), and the database above an empty migrated one
+plus the blob store. The hidden flags only remove waits
+(`--debug-derived-segments-quick`, `--derived-segments-expire-after 1s`,
+`--search-retention 1s`, the background intervals of "Consolidating delta
+repack" above); every size threshold is the default. Postgres 16, release
+builds of 28c11dc, Git 2.43.0, a shared 4-core host, 2026-12-12:
+
+| Run | Order A | Order B |
+|---|---|---|
+| Postgres 1 | 12.101 MB, 1.937x | 12.037 MB, 1.927x |
+| Postgres 2 | 12.054 MB, 1.930x | 12.015 MB, 1.923x |
+| Postgres 3 | 12.046 MB, 1.928x | 12.015 MB, 1.923x |
+| Postgres 4, as CI runs it | 12.046 MB, 1.928x | 12.007 MB, 1.922x |
+| Postgres 5, as CI runs it | 12.141 MB, 1.944x | 12.085 MB, 1.935x |
+| SQLite | 11.675 MB, 1.869x | 11.632 MB, 1.862x |
+
+Each run landed the store again. Runs differ by up to 0.022x, almost all
+of it in the history packs (5.82 to 5.90 MB with their indexes: the
+automatic delta repack's timing against the imports); the bar is 0.35 MB
+above the largest. Runs 4 and 5 are against their own Git measure
+(6,246,523 bytes, then 6,246,432 from the single-threaded repack).
+`verify --full` was clean after every run. Order B, Postgres run 1, by
+part:
+
+| Part | Bytes |
+|---|---|
+| History packs (`.pack`, `.idx`) | 5,125,190 + 714,500 |
+| `content-v1` segments (4; data, index) | 2,708,040 + 54,657 |
+| `changeset-v1` segments | 192,889 + 76,458 |
+| `changeset-v2` segments | 81,431 + 76,999 |
+| GC mark segment (18,444 marks) | 590,241 |
+| Pack tombstones and records | 260 |
+| **Blob store** | **9,620,665** |
+| Database above an empty one (changesets 1.31 MB, `derived` 0.84 MB, of which the importer's two maps 0.44 MB of heap; ref log 0.16 MB) | 2,416,640 |
+| **All (x 6,247,103)** | **12,037,305 (1.927x)** |
+
+Order A ends with 3 `content-v1` segments of 2,763,263 + 54,599 bytes
+and the same other parts. The expiry ran in both orders: in B, 2 aged
+and 3 dead segment rewrites, 4,334 directory filters expired, and `gc`
+deleted 36 retired segment blobs; in A, retention expired 4,335 directory
+filter rows and deleted 1,995 blob rows before anything was sealed (no
+segment had anything to expire).
+
+The history packs alone are 0.93 times Git, at the consolidation's floor;
+the content segments of the live head are 0.44 times. A store fed by HTTP
+lands has no importer maps.
+
+**In CI.** The `perf` job runs `scripts/storage-aged.sh A B` on Postgres
+after the ratio bench, with Git's size computed in the job (`git -c
+pack.threads=1 repack -adf`, single-threaded so the same commits give the
+same bytes: 6,246,432 with Git 2.43.0; a threaded repack varied by up to
+7 KB between runs). The step fails when either order is above 2.000x
+Git, when `verify --full` is not clean, when B shows no aged or dead
+segment expiry, no expired directory filter or no deleted segment blob,
+when A shows no expired filter row or no deleted blob row, or when a
+landed head was not seen warmed within 30 s. A checkout without
+89fb9ad's full history, or no Postgres URL, fails it too. The per-part
+table goes to the job summary. The script took 372 to 378 s on the
+4-core host (corpus 44 s, land and settle 2.6 min, each order about 90 s with `gc`
+and `verify --full`); the `perf` job took 9.7 to 15.4 minutes on its last
+nine runs before it, so with the step and its two extra build targets it
+should stay under 25 minutes, more than twice inside the 60-minute
+limit.
+
+To rerun it (a clone with the full history, release binaries with the
+example built):
+
+```sh
+cargo build --release -p leep-server -p leep-git
+cargo build --release -p leep-server --example storage_breakdown
+CORPUS_GIT=. WORK=/tmp/aged PG_ADMIN=postgres://... CLEANUP=1 \
+  scripts/storage-aged.sh A B
+```
+
+`BACKEND=sqlite` measures SQLite; `RUN=2` lands a second store for a
+variance run beside the first. The script's header lists the rest.
 
 ## Changeset compression
 

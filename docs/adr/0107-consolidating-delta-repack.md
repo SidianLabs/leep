@@ -370,3 +370,13 @@ already compresses every head. Lands never wait for any of it.
   second stage of storage PR 7, decided in
   [ADR 0108](0108-segment-blobs-stay-loose.md); and an incremental repack
   for object stores.
+
+## Amendments
+
+### Measured once retention lapses (2026-12-12)
+The "about 1.9 times (an estimate)" above is measured: 1.922 to 1.944
+times Git on Postgres, on a rebuilt land-driven corpus (Git 6.247 MB) in
+both orders of retention and sealing, with the history packs at 0.93
+times Git as this ADR leaves them (ADR 0109's amendment; PERFORMANCE.md,
+"Aged storage at rest (ADR 0109)"). "At rest" means after retention has
+lapsed, `gc` and `VACUUM FULL`, with no `repack --full`.
