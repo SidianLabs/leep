@@ -93,6 +93,75 @@ impl ReviewRequestState {
     }
 }
 
+/// How long a review request stays open by default before a listing
+/// closes it as expired: three days, by the server's clock. Agents work in
+/// hours; a request nobody answered in days is stale, and an open one keeps
+/// sitting in every inbox it names and counts toward its requester's
+/// [`MAX_OPEN_REQUESTS`]. A server sets its own with
+/// `--review-request-expiry` (`off` keeps requests open until they land).
+pub const DEFAULT_REQUEST_EXPIRY_SECS: i64 = 3 * 24 * 3600;
+
+/// Why a request is no longer open, as `ReviewRequestEntry::closed_reason`
+/// says. Derived from the stored state and `landed_as`, so it needs no
+/// column of its own (see [`close_reason`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseReason {
+    /// Its change reached the target ref.
+    Landed,
+    /// The requester took it back.
+    Withdrawn,
+    /// A newer request of the same requester for the same ref, whose
+    /// changeset has this one's on its first-parent chain, replaced it.
+    Superseded,
+    /// It was open longer than the server's expiry.
+    Expired,
+    /// A reason from a newer server.
+    #[serde(other)]
+    Unknown,
+}
+
+impl CloseReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CloseReason::Landed => "landed",
+            CloseReason::Withdrawn => "withdrawn",
+            CloseReason::Superseded => "superseded",
+            CloseReason::Expired => "expired",
+            CloseReason::Unknown => "unknown",
+        }
+    }
+}
+
+/// Why `r` is closed, and the changeset that superseded it. A superseded or
+/// expired request is stored as `withdrawn`, so servers and clients from
+/// before these reasons read it as a plain withdrawal; its `landed_as`
+/// column, which a requester's withdrawal never sets, tells them apart: the
+/// superseding changeset, or the request's own changeset for an expiry.
+pub fn close_reason(r: &ReviewRequest) -> (Option<CloseReason>, Option<ChangesetId>) {
+    match (r.state, r.landed_as) {
+        (ReviewRequestState::Open, _) => (None, None),
+        (ReviewRequestState::Landed, _) => (Some(CloseReason::Landed), None),
+        (ReviewRequestState::Withdrawn, None) => (Some(CloseReason::Withdrawn), None),
+        (ReviewRequestState::Withdrawn, Some(c)) if c == r.changeset => {
+            (Some(CloseReason::Expired), None)
+        }
+        (ReviewRequestState::Withdrawn, Some(c)) => (Some(CloseReason::Superseded), Some(c)),
+    }
+}
+
+/// What a store's close of an expired request writes as `landed_as` (see
+/// [`close_reason`]).
+pub fn expired_marker(r: &ReviewRequest) -> Option<ChangesetId> {
+    Some(r.changeset)
+}
+
+/// Whether open request `r`, created at `r.created`, has expired at `now`
+/// under `expiry` seconds (`None`: never).
+pub fn is_expired(r: &ReviewRequest, expiry: Option<i64>, now: i64) -> bool {
+    r.state == ReviewRequestState::Open && expiry.is_some_and(|e| now - r.created >= e)
+}
+
 /// One review request. JSON on the wire (`/v1/review-requests`) and SQL
 /// columns at rest; never hashed or encoded with postcard, so it may grow
 /// optional fields.
@@ -249,6 +318,52 @@ mod tests {
         assert_eq!(hex::encode(&bytes), "0361646180c49fd50c");
         assert_eq!(CreatedBy::decode(&bytes).unwrap(), c);
         assert!(CreatedBy::decode(&[0xff]).is_err());
+    }
+
+    /// A superseded or expired request is a withdrawal to older readers;
+    /// `landed_as` tells the reasons apart.
+    #[test]
+    fn close_reasons_come_from_state_and_landed_as() {
+        let mut r = req(1, "ada", &[]);
+        assert_eq!(close_reason(&r), (None, None));
+        r.state = ReviewRequestState::Withdrawn;
+        assert_eq!(close_reason(&r), (Some(CloseReason::Withdrawn), None));
+        r.landed_as = expired_marker(&r);
+        assert_eq!(close_reason(&r), (Some(CloseReason::Expired), None));
+        let newer = ChangesetId(Hash::of_blob(b"newer"));
+        r.landed_as = Some(newer);
+        assert_eq!(
+            close_reason(&r),
+            (Some(CloseReason::Superseded), Some(newer))
+        );
+        r.state = ReviewRequestState::Landed;
+        assert_eq!(close_reason(&r), (Some(CloseReason::Landed), None));
+        let names: Vec<_> = [
+            CloseReason::Landed,
+            CloseReason::Withdrawn,
+            CloseReason::Superseded,
+            CloseReason::Expired,
+        ]
+        .iter()
+        .map(|c| serde_json::to_value(c).unwrap())
+        .collect();
+        assert_eq!(
+            names,
+            ["landed", "withdrawn", "superseded", "expired"].map(serde_json::Value::from)
+        );
+        let later: CloseReason = serde_json::from_value(serde_json::json!("archived")).unwrap();
+        assert_eq!(later, CloseReason::Unknown);
+    }
+
+    #[test]
+    fn requests_expire_after_the_expiry_only_while_open() {
+        let mut r = req(1, "ada", &[]);
+        r.created = 100;
+        assert!(!is_expired(&r, None, i64::MAX));
+        assert!(!is_expired(&r, Some(50), 149));
+        assert!(is_expired(&r, Some(50), 150));
+        r.state = ReviewRequestState::Landed;
+        assert!(!is_expired(&r, Some(50), 150));
     }
 
     #[test]

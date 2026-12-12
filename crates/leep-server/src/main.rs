@@ -630,6 +630,13 @@ struct Args {
     /// 410 and resyncs from state.
     #[arg(long, env = "LEEP_EVENTS_RETENTION", default_value = "24h", value_parser = parse_grace)]
     events_retention: std::time::Duration,
+    /// How long a review request stays open before it is closed as
+    /// expired (shown as withdrawn, reason expired) and leaves every inbox:
+    /// requests nobody answers otherwise wait forever and count toward their
+    /// requester's open limit. `off` keeps them open until they land or are
+    /// withdrawn.
+    #[arg(long, env = "LEEP_REVIEW_REQUEST_EXPIRY", default_value = "3d", value_parser = parse_duration_or_off)]
+    review_request_expiry: DurationOrOff,
     /// The ref work lands on when it names none: a session that never said
     /// its target ref (an inferred session from an older client) hears of
     /// lands here (ADR 0096).
@@ -2505,7 +2512,11 @@ async fn run() -> anyhow::Result<()> {
     check_events_retention(args.events_retention).map_err(anyhow::Error::msg)?;
     repo = repo
         .with_notices(args.notices == Switch::On)
-        .with_events_retention(args.events_retention.as_secs() as i64);
+        .with_events_retention(args.events_retention.as_secs() as i64)
+        .with_review_request_expiry(match args.review_request_expiry {
+            DurationOrOff::Off => None,
+            DurationOrOff::For(d) => Some(d.as_secs().max(1) as i64),
+        });
     leep_core::refname::validate(&args.default_ref)
         .map_err(|e| anyhow::anyhow!("--default-ref: {e}"))?;
     repo = repo.with_default_ref(&args.default_ref);

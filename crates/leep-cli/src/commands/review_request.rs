@@ -2,11 +2,12 @@
 //! ask for a review through the server and see what waits for you
 //! (ADR 0086).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::Args;
 use leep_core::api::{
-    CreateReviewRequest, ReviewRequestEntry, ReviewRequestState, ReviewRequestsResponse,
+    CloseReason, CreateReviewRequest, ReviewRequestEntry, ReviewRequestState,
+    ReviewRequestsResponse,
 };
 use leep_core::outln;
 
@@ -46,16 +47,17 @@ pub struct InboxArgs {
     /// Requests you made, instead of the ones waiting for you.
     #[arg(long)]
     pub mine: bool,
-    /// Include closed requests (landed or withdrawn) and, without --mine,
-    /// the ones you already approved or rejected.
+    /// Include closed requests (landed, withdrawn, superseded or expired)
+    /// and, without --mine, the ones already answered.
     #[arg(long)]
     pub all: bool,
     /// Show at most this many (default 50).
     #[arg(short = 'n', long, value_name = "N")]
     pub limit: Option<usize>,
-    /// Wait until something is listed, up to SECS (default 3600; 0 means
+    /// Block until something is listed, up to SECS (default 3600; 0 means
     /// no limit): exit 0 with the list, or 7 (nothing yet) when the time
-    /// runs out. `--wait SECS` works too.
+    /// runs out. The server holds each ask until a request arrives, so this
+    /// does not poll. `--wait SECS` works too.
     #[arg(
         long,
         value_name = "SECS",
@@ -208,6 +210,21 @@ pub fn waiting_requests(
     all: bool,
     limit: usize,
 ) -> Result<(ReviewRequestsResponse, usize)> {
+    listed_requests(client, me, mine, all, limit, None)
+}
+
+/// [`waiting_requests`], asking the server to hold the first page up to
+/// `wait` until it lists something and, for the inbox, to leave out what
+/// `me` answered (`unanswered`). A server from before that answers at once
+/// with every open request, and this filters them as before.
+fn listed_requests(
+    client: &crate::client::Client,
+    me: &str,
+    mine: bool,
+    all: bool,
+    limit: usize,
+    wait: Option<Duration>,
+) -> Result<(ReviewRequestsResponse, usize)> {
     let limit = limit.max(1);
     let mut base = vec![(if mine { "requester" } else { "reviewer" }, me.to_string())];
     if !all {
@@ -215,6 +232,12 @@ pub fn waiting_requests(
     }
     base.push(("limit", limit.to_string()));
     let filter = !mine && !all;
+    if let Some(w) = wait {
+        base.push(("wait", (w.as_secs_f64().ceil() as u64).max(1).to_string()));
+        if filter {
+            base.push(("unanswered", "true".into()));
+        }
+    }
     let mut out = ReviewRequestsResponse {
         requests: Vec::new(),
         next: None,
@@ -227,6 +250,8 @@ pub fn waiting_requests(
             query.push(("before", b.to_string()));
         }
         let page = client.review_requests(&query)?;
+        // Only the first page waits.
+        query_wait_done(&mut base);
         for e in page.requests {
             // What waits for you is what you have not answered yet. A
             // withdrawn verdict is no answer, so the request comes back.
@@ -252,9 +277,19 @@ pub fn waiting_requests(
     Ok((out, hidden))
 }
 
+fn query_wait_done(q: &mut Vec<(&str, String)>) {
+    q.retain(|(k, _)| *k != "wait");
+}
+
+/// Longest one waiting listing asks the server to hold; servers cap it at
+/// their long-poll bound (30 s by default) anyway.
+const LONG_POLL: Duration = Duration::from_secs(30);
+
 /// `--wait`: ask until a page lists something (exit 0) or the limit passes
-/// (exit 7, nothing yet, with the last, empty, page), backing off as `review status
-/// --wait` does.
+/// (exit 7, nothing yet, with the last, empty, page). Each ask waits on the
+/// server until a request arrives (long-poll); a server that answers at
+/// once (one from before `wait`) is asked again with the backoff of
+/// `review status --wait`.
 fn wait_for_inbox(
     r: &Remote,
     args: &InboxArgs,
@@ -265,10 +300,22 @@ fn wait_for_inbox(
     let mut delay = b.first;
     let mut said = false;
     loop {
-        let (resp, hidden) = inbox_page(r, args, me)?;
+        let left = b.limit.map(|l| l.saturating_sub(start.elapsed()));
+        let ask = left.map_or(LONG_POLL, |l| l.min(LONG_POLL));
+        let asked = Instant::now();
+        let (resp, hidden) = listed_requests(
+            r.client,
+            me,
+            args.mine,
+            args.all,
+            args.limit.unwrap_or(DEFAULT_INBOX),
+            Some(ask),
+        )
+        .map_err(unsupported)?;
         if !resp.requests.is_empty() {
             return Ok((resp, hidden, exit::OK));
         }
+        let held = asked.elapsed() >= ask / 2;
         let left = b.limit.map(|l| l.saturating_sub(start.elapsed()));
         if left == Some(std::time::Duration::ZERO) {
             eprintln!(
@@ -287,14 +334,25 @@ fn wait_for_inbox(
                 }
             );
         }
+        if held {
+            delay = b.first;
+            continue;
+        }
         std::thread::sleep(left.map_or(delay, |l| l.min(delay)));
         delay = (delay * 2).min(b.max);
     }
 }
 
-/// Whether `me` has approved or rejected the request's changeset.
+/// Whether `me` needs to do nothing more about the request: it approved or
+/// rejected the changeset, or the request was open to any reviewer and
+/// someone did. The server's `unanswered` filter is the same rule.
 pub fn answered_by(e: &ReviewRequestEntry, me: &str) -> bool {
-    e.approved_by.iter().chain(&e.rejected_by).any(|n| n == me)
+    let mut by = e.approved_by.iter().chain(&e.rejected_by);
+    if e.request.reviewers.is_empty() {
+        by.next().is_some()
+    } else {
+        by.any(|n| n == me)
+    }
 }
 
 pub fn cancel(r: &Remote, args: &CancelArgs) -> Result<i32> {
@@ -352,10 +410,15 @@ fn unsupported(e: CliError) -> CliError {
 /// "you" among those who answered.
 pub fn entry_lines(e: &ReviewRequestEntry, me: Option<&str>) -> Vec<String> {
     let q = &e.request;
+    // A superseded or expired request is stored as withdrawn; say which.
+    let state = match e.closed_reason {
+        Some(c @ (CloseReason::Superseded | CloseReason::Expired)) => c.as_str(),
+        _ => q.state.as_str(),
+    };
     let mut head = format!(
         "#{} {} {} -> {} by {}",
         q.id,
-        q.state.as_str(),
+        state,
         short(q.changeset),
         q.target_ref,
         q.requester
@@ -373,6 +436,9 @@ pub fn entry_lines(e: &ReviewRequestEntry, me: Option<&str>) -> Vec<String> {
     head.push_str(&format!(", for {whom} ({})", utc_time(q.created)));
     if let Some(at) = q.landed_as.filter(|l| *l != q.changeset) {
         head.push_str(&format!(", landed as {}", short(at)));
+    }
+    if let Some(by) = e.superseded_by {
+        head.push_str(&format!(", superseded by {}", short(by)));
     }
     let names = |list: &[String]| {
         list.iter()
@@ -430,6 +496,8 @@ mod tests {
             rejected_by: Default::default(),
             paths: vec![],
             changed: 0,
+            closed_reason: None,
+            superseded_by: None,
         };
         let lines = entry_lines(&e, Some("bo"));
         assert_eq!(
@@ -483,6 +551,8 @@ mod tests {
             rejected_by: vec!["bo".into()],
             paths: vec![],
             changed: 0,
+            closed_reason: None,
+            superseded_by: None,
         };
         let base = format!(
             "#3 open {} -> main by ada, for rhea ({})",
@@ -501,6 +571,60 @@ mod tests {
         );
         assert!(answered_by(&e, "rhea") && answered_by(&e, "bo"));
         assert!(!answered_by(&e, "ada"));
+        // Open to anyone: one answer answers it for everyone.
+        let mut anyone = e.clone();
+        anyone.request.reviewers.clear();
+        assert!(answered_by(&anyone, "ada"));
+        anyone.approved_by.clear();
+        anyone.rejected_by.clear();
+        assert!(!answered_by(&anyone, "ada"));
+    }
+
+    /// A superseded or expired request, stored as withdrawn, says which,
+    /// and what replaced it.
+    #[test]
+    fn closed_entries_say_why() {
+        let c = ChangesetId(Hash::of_blob(b"c"));
+        let newer = ChangesetId(Hash::of_blob(b"newer"));
+        let mut e = ReviewRequestEntry {
+            request: ReviewRequest {
+                id: 4,
+                changeset: c,
+                target_ref: "main".into(),
+                requester: "ada".into(),
+                reviewers: vec!["rhea".into()],
+                message: String::new(),
+                created: 0,
+                state: ReviewRequestState::Withdrawn,
+                closed: Some(5),
+                landed_as: None,
+            },
+            created_by: None,
+            title: None,
+            approved_by: vec![],
+            rejected_by: vec![],
+            paths: vec![],
+            changed: 0,
+            closed_reason: Some(CloseReason::Superseded),
+            superseded_by: Some(newer),
+        };
+        assert_eq!(
+            entry_lines(&e, None)[0],
+            format!(
+                "#4 superseded {} -> main by ada, for rhea ({}), superseded by {}",
+                short(c),
+                utc_time(0),
+                short(newer)
+            )
+        );
+        e.closed_reason = Some(CloseReason::Expired);
+        e.superseded_by = None;
+        assert!(entry_lines(&e, None)[0].starts_with("#4 expired "));
+        // From an older server, or a plain withdrawal.
+        e.closed_reason = None;
+        assert!(entry_lines(&e, None)[0].starts_with("#4 withdrawn "));
+        e.closed_reason = Some(CloseReason::Unknown);
+        assert!(entry_lines(&e, None)[0].starts_with("#4 withdrawn "));
     }
 
     #[test]
@@ -525,6 +649,8 @@ mod tests {
             rejected_by: vec![],
             paths: vec![],
             changed: 0,
+            closed_reason: None,
+            superseded_by: None,
         };
         let s = short(c);
         assert_eq!(
@@ -576,6 +702,8 @@ mod tests {
             rejected_by: vec![],
             paths: vec![p("a.rs"), p("b.rs")],
             changed: 5,
+            closed_reason: None,
+            superseded_by: None,
         };
         assert_eq!(
             entry_lines(&e, None)[1..],

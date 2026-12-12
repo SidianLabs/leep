@@ -547,6 +547,13 @@ impl Repo {
             .store(d.as_millis() as u64, Ordering::Relaxed);
     }
 
+    /// The longest a long-poll through this handle waits (see
+    /// [`Repo::set_events_max_wait`]); waiting review request listings use
+    /// it too.
+    pub fn events_max_wait(&self) -> Duration {
+        Duration::from_millis(self.events.max_wait_ms.load(Ordering::Relaxed))
+    }
+
     /// The bounds, remembering the epoch.
     async fn read_bounds(&self, coord: &dyn CoordStore) -> Result<leep_core::coord::EventBounds> {
         let b = coord.events_bounds().await?;

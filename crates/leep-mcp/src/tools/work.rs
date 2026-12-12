@@ -426,7 +426,14 @@ fn request_line(e: &ReviewRequestEntry) -> String {
         name(&q.target_ref),
         word(&q.requester),
         reviewers,
-        q.state.as_str()
+        // Stored as withdrawn; say which.
+        match e.closed_reason {
+            Some(
+                c
+                @ (leep_core::api::CloseReason::Superseded | leep_core::api::CloseReason::Expired),
+            ) => c.as_str(),
+            _ => q.state.as_str(),
+        }
     );
     if e.changed > 0 {
         line.push_str(&format!(", {} changed path(s)", e.changed));

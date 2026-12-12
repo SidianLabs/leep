@@ -9,7 +9,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -38,6 +38,14 @@ const MAX_LIMIT: usize = 500;
 /// How long closing a land's requests may take before it is left to the
 /// next listing.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The route.
+const PATH: &str = "/v1/review-requests";
+
+/// How often a waiting listing lists again even when this process opened
+/// no request: requests opened through another server, verdicts withdrawn
+/// (which bring a request back) and expiries wake nothing here.
+const WAIT_RECHECK: Duration = Duration::from_secs(5);
 
 pub(crate) async fn create(
     State(repo): S,
@@ -186,13 +194,93 @@ pub(crate) struct ListQuery {
     open: Option<bool>,
     before: Option<u64>,
     limit: Option<usize>,
+    /// With `reviewer`: leave out requests that reviewer already answered
+    /// (approved or rejected), and requests open to any reviewer that
+    /// someone answered.
+    #[serde(default)]
+    unanswered: bool,
+    /// Seconds to wait, at most the events long-poll bound, for the page to
+    /// list something; answered at once when it already does.
+    wait: Option<f64>,
 }
 
+impl ListQuery {
+    fn wait(&self) -> ApiResult<Duration> {
+        match self.wait {
+            None => Ok(Duration::ZERO),
+            Some(w) if w.is_finite() && w >= 0.0 => Ok(Duration::from_secs_f64(w.min(3600.0))),
+            Some(w) => Err(Error::Invalid(format!("bad wait {w}: expected seconds")).into()),
+        }
+    }
+}
+
+/// Whether `req` is a `GET /v1/review-requests` that waits (`wait` above
+/// 0): it is admitted by the events waiter class instead of its token's
+/// concurrency permit, as a waiting event read is.
+pub fn is_waiter(req: &Request) -> bool {
+    if req.method() != axum::http::Method::GET || req.uri().path() != PATH {
+        return false;
+    }
+    Query::<ListQuery>::try_from_uri(req.uri())
+        .ok()
+        .and_then(|Query(q)| q.wait().ok())
+        .is_some_and(|w| !w.is_zero())
+}
+
+/// Whether `reviewer` needs to do nothing more about `e`: it gave its own
+/// verdict, or the request was open to anyone and someone gave one.
+pub fn answered(e: &ReviewRequestEntry, reviewer: &str) -> bool {
+    let mut by = e.approved_by.iter().chain(&e.rejected_by);
+    if e.request.reviewers.is_empty() {
+        by.next().is_some()
+    } else {
+        by.any(|n| n == reviewer)
+    }
+}
+
+/// `GET /v1/review-requests`. With `wait`, a page that lists nothing is
+/// asked again whenever this process opens or closes a request (and every
+/// [`WAIT_RECHECK`]) until it lists something or the wait is over: `leep
+/// review inbox --wait` blocks here instead of polling.
 pub(crate) async fn list(
     State(repo): S,
     Extension(config): Cfg,
+    auth::MaybePrincipal(who): auth::MaybePrincipal,
     Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<ReviewRequestsResponse>> {
+    let wait = q.wait()?;
+    if wait.is_zero() {
+        return Ok(Json(list_once(&repo, &config, &q).await?));
+    }
+    let _waiter = repo
+        .event_waiter(&crate::sessions::principal(&who))
+        .map_err(crate::events::refused)?;
+    let deadline = tokio::time::Instant::now() + wait.min(repo.events_max_wait());
+    let mut changed = repo.review_requests_changed();
+    loop {
+        changed.borrow_and_update();
+        let page = list_once(&repo, &config, &q).await?;
+        let now = tokio::time::Instant::now();
+        if !page.requests.is_empty() || now >= deadline {
+            return Ok(Json(page));
+        }
+        let until = deadline.min(now + WAIT_RECHECK);
+        tokio::select! {
+            r = changed.changed() => {
+                if r.is_err() {
+                    tokio::time::sleep_until(until).await;
+                }
+            }
+            _ = tokio::time::sleep_until(until) => {}
+        }
+    }
+}
+
+async fn list_once(
+    repo: &Repo,
+    config: &crate::reload::RuntimeConfig,
+    q: &ListQuery,
+) -> ApiResult<ReviewRequestsResponse> {
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT);
     if limit == 0 {
         return Err(Error::Invalid("limit must be at least 1".into()).into());
@@ -215,20 +303,24 @@ pub(crate) async fn list(
         }
     };
     let filter = ReviewRequestFilter {
-        reviewer: nonempty(q.reviewer, "reviewer")?,
-        requester: nonempty(q.requester, "requester")?,
+        reviewer: nonempty(q.reviewer.clone(), "reviewer")?,
+        requester: nonempty(q.requester.clone(), "requester")?,
         changeset: q.changeset.as_deref().map(crate::cid).transpose()?,
-        target_ref: nonempty(q.target_ref, "ref")?,
+        target_ref: nonempty(q.target_ref.clone(), "ref")?,
         states,
         before: q.before,
         limit: limit.min(MAX_LIMIT),
     };
+    if q.unanswered && filter.reviewer.is_none() {
+        return Err(Error::Invalid("unanswered needs reviewer".into()).into());
+    }
     let rules = config.review.as_ref().map(|s| s.rules());
     let (reqs, next) = repo.review_requests(&filter, rules).await?;
-    Ok(Json(ReviewRequestsResponse {
-        requests: entries(&repo, &config, reqs).await?,
-        next,
-    }))
+    let mut requests = entries(repo, config, reqs).await?;
+    if let (true, Some(me)) = (q.unanswered, filter.reviewer.as_deref()) {
+        requests.retain(|e| !answered(e, me));
+    }
+    Ok(ReviewRequestsResponse { requests, next })
 }
 
 pub(crate) async fn get_one(
@@ -310,4 +402,28 @@ pub(crate) fn after_land(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn get(uri: &str) -> Request {
+        Request::builder()
+            .method(axum::http::Method::GET)
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+
+    #[test]
+    fn only_a_waiting_listing_is_a_waiter() {
+        assert!(is_waiter(&get("/v1/review-requests?reviewer=a&wait=5")));
+        assert!(is_waiter(&get("/v1/review-requests?wait=0.5")));
+        assert!(!is_waiter(&get("/v1/review-requests?reviewer=a")));
+        assert!(!is_waiter(&get("/v1/review-requests?wait=0")));
+        assert!(!is_waiter(&get("/v1/review-requests?wait=-1")));
+        assert!(!is_waiter(&get("/v1/review-requests?wait=x")));
+        assert!(!is_waiter(&get("/v1/review-requests/3?wait=5")));
+    }
 }
