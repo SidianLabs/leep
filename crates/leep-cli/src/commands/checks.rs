@@ -449,4 +449,13 @@ mod tests {
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(!lines[1].chars().any(char::is_control), "{lines:?}");
     }
+
+    #[test]
+    fn accents_and_emoji_print_as_written() {
+        let s = "cafe\u{301} a\u{200d}b \u{1f600} \u{2066}x";
+        assert_eq!(
+            crate::fmt::one_line(s),
+            "cafe\u{301} a\u{200d}b \u{1f600} \\u{2066}x"
+        );
+    }
 }

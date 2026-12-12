@@ -8,19 +8,30 @@ pub fn short(id: impl std::fmt::Display) -> String {
 }
 
 /// Text someone else wrote (a CI summary, a changeset title), made safe to
-/// print on one line: control, bidirectional and other invisible characters
-/// are shown escaped (`\n`, `\u{1b}`), so the text cannot start a line of
-/// its own or drive the terminal. Plain text, quotes included, is unchanged.
+/// print on one line: control characters and the bidirectional and line
+/// separator controls are shown escaped (`\n`, `\u{1b}`, `\u{202e}`), so
+/// the text cannot start a line of its own, reorder what follows or drive
+/// the terminal. Everything else prints as written, accents and emoji
+/// included. A backslash is kept too, so a literal `\n` typed in the text
+/// reads the same as an escaped newline: harmless, as neither breaks the line.
 pub fn one_line(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if matches!(c, '\'' | '"' | '\\') {
-            out.push(c);
+        if c.is_control() || is_bidi_or_separator(c) {
+            out.extend(c.escape_default());
         } else {
-            out.extend(c.escape_debug());
+            out.push(c);
         }
     }
     out
+}
+
+fn is_bidi_or_separator(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    )
 }
 
 /// `1 file`, `2 files`.
