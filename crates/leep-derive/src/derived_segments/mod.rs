@@ -43,7 +43,7 @@ pub use codec::{
 };
 pub use compactor::{
     compact_pass, CompactOptions, CompactState, FeatureHook, FeatureProbe, Features, Mode,
-    PassReport, PauseHook,
+    PassReport, PauseHook, FILTER_ROUND_MAX,
 };
 pub use view::{ManifestRead, SegmentView, Segments};
 

@@ -365,8 +365,15 @@ pub const FILTER_ROUND_MAX: Duration = Duration::from_secs(3600);
 
 /// The most a filter expiry round ended by a moving ref waits before the
 /// next try, when it stored nothing (a quarter to all of it, jittered, and
-/// never more than the expiry age).
+/// never more than the expiry age); one that stored blobs waits one to four
+/// times it.
 pub const FILTER_RETRY_MAX: Duration = Duration::from_secs(3600);
+
+/// Rounds in a row a segment may stay under its floor while its dead
+/// filters hold back dead filters below them, before a round rewrites it
+/// regardless: about a week at the default age, so each such segment costs
+/// at most a rewrite a week.
+pub const FLOOR_PIN_ROUNDS: u32 = 7;
 
 /// Passes in a row a live segment must fail to read in before it is dropped
 /// (and [`CompactOptions::drop_failing_after`] must have passed).
@@ -492,6 +499,10 @@ struct FamilyState {
     /// first ran the family or ended a round, or sooner after a round a
     /// moving ref ended before it stored anything.
     filters_due: Option<Instant>,
+    /// `content-v1`: live segments a filter round left under their floor
+    /// over dead filters with dead filters below them, with how many rounds
+    /// in a row; at [`FLOOR_PIN_ROUNDS`] one is rewritten regardless.
+    under_floor: HashMap<Hash, u32>,
     /// The family's live segments (with their column masks) the carried work
     /// above accounts for: those live at its listing, and those this
     /// process published since. A live segment outside it (another server's pass,
@@ -556,11 +567,6 @@ fn keyframe_column(col: u8) -> Option<u8> {
         _ => None,
     }
 }
-
-/// A live segment holding dead directory filters, as a filter expiry round
-/// judges it: its dead filters with their bytes, sorted, and whether its
-/// dead filters take the floor (and it can be rewritten at all).
-type Holder = (SegmentRef, Vec<(Hash, u64)>, bool);
 
 /// Why an expiry rewrites a segment alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -662,6 +668,9 @@ pub struct PassReport {
     /// their removals were done: retention's backfill derives again what
     /// the new head lacks.
     pub filter_late_moves: u64,
+    /// Whether the pass started the age and keyframe clocks again after a
+    /// gap since this process's last pass of the family.
+    pub age_clocks_reset: u64,
     /// Rows found unequal to their segment's value, kept.
     pub mismatched: u64,
     /// Row values that do not decode, never sealed.
@@ -701,6 +710,7 @@ impl PassReport {
         self.filter_values_expired += r.filter_values_expired;
         self.filter_rounds_aborted += r.filter_rounds_aborted;
         self.filter_late_moves += r.filter_late_moves;
+        self.age_clocks_reset += r.age_clocks_reset;
         self.mismatched += r.mismatched;
         self.bad_values += r.bad_values;
         self.live_segments += r.live_segments;
@@ -1051,12 +1061,27 @@ impl<'a> Pass<'a> {
         // The age rules' clocks count passes of this process seeing the
         // same thing throughout: after a gap of over about two intervals
         // (another server held the lease, or no pass ran) they start again.
-        if !state
-            .last_pass_end
-            .is_some_and(|end| self.begun.duration_since(end) <= self.opts.failing_gap)
-        {
-            state.dead_since.clear();
-            state.unnamed_since.clear();
+        if let Some(end) = state.last_pass_end {
+            let gap = self.begun.duration_since(end);
+            if gap > self.opts.failing_gap
+                && !(state.dead_since.is_empty() && state.unnamed_since.is_empty())
+            {
+                tracing::info!(
+                    family = self.fam.name,
+                    gap = ?gap,
+                    segments = state.dead_since.len(),
+                    keyframes = state.unnamed_since.len(),
+                    "derived segment age clocks start again after a gap between passes"
+                );
+                metrics::counter!(
+                    "leep_derived_segment_age_clock_resets_total",
+                    "family" => self.fam.name
+                )
+                .increment(1);
+                self.report.age_clocks_reset += 1;
+                state.dead_since.clear();
+                state.unnamed_since.clear();
+            }
         }
         self.check_live(state).await?;
         if self.fam.keys == Keys::Content {
@@ -2377,25 +2402,25 @@ impl<'a> Pass<'a> {
     /// `content-v1`: remove the dead directory filters, root first (ADR
     /// 0109, [`crate::search::filter_expiry`]): a round at most once per
     /// [`CompactOptions::content_expire_after`] (`None`: never), on a
-    /// current walk. The filters retention no longer keeps, as rows and as
-    /// values of live segments, and their tree nodes' parent edges, give
-    /// the plan. Only segments whose dead filters take at least the
-    /// expiry floor (and 5%) of their data blob are rewritten, the most
-    /// reclaimed first, up to [`CompactOptions::content_filter_round_bytes`];
-    /// the others are pinned, so what they hold and its subtree stay. The
-    /// plan's row deletes run first, parents first, each step asking the
-    /// lease (the rows of filters the swap removes go too: their segments
-    /// hold them until the swap, while after it a row would stand over
-    /// children the swap took); then every segment to rewrite is written
-    /// again without the swap's filters, the blobs stored, the walk
-    /// checked current again, and one manifest swap replaces them all. The walk is
-    /// checked before each delete batch and each store: one no longer
-    /// current ends the round, and the next is tried a short jittered while
-    /// later if nothing was stored, else a whole interval later; so is a
-    /// round whose first store is older than
-    /// [`CompactOptions::content_filter_round_max`] at a store or the swap.
-    /// Retention's backfill derives again what a ref moving meanwhile still
-    /// needs; a move only seen after the removals is counted and logged.
+    /// current walk (a due round waits for one, counted as `stale_walk`).
+    /// The filters retention no longer keeps, as values of live segments
+    /// and as rows, and their tree nodes' parent edges, give the plan; the
+    /// segments to rewrite are chosen by [`filter_expiry::choose`] (what
+    /// each gives back against its floor, groups closed upwards, up to
+    /// [`CompactOptions::content_filter_round_bytes`]). The plan's row
+    /// deletes run first, parents first, each step asking the lease (the
+    /// rows of filters the swap removes go too: their segments hold them
+    /// until the swap, while after it a row would stand over children the
+    /// swap took); then every chosen segment is written again without the
+    /// swap's filters, the blobs stored, the walk checked current again,
+    /// and one manifest swap replaces them all. The walk is checked before
+    /// each delete batch and each store: one no longer current ends the
+    /// round, tried again a short jittered while later (longer once it
+    /// stored blobs, [`Pass::filter_retry`]); so is a round whose first
+    /// store is older than [`CompactOptions::content_filter_round_max`] at
+    /// a store or the swap, or that fails after a store. A move found
+    /// after the round removed anything is counted as late; retention's
+    /// backfill derives again what a head that appeared meanwhile needs.
     async fn expire_filters(&mut self, state: &mut FamilyState) -> Result<()> {
         let Some(after) = self.opts.content_expire_after else {
             return Ok(());
@@ -2405,18 +2430,20 @@ impl<'a> Pass<'a> {
             return Ok(());
         }
         let live = self.content_live(state).await?;
-        if live.all || !self.live_current {
+        if live.all {
+            return Ok(());
+        }
+        if !self.live_current {
+            // Due, but the live set was walked before the last ref move:
+            // the next pass with a current walk runs it.
+            self.count_filter_abort("stale_walk", None);
             return Ok(());
         }
         // The segments first: one whose index is not loaded may hold any
         // filter, and then no row is listed.
-        let floor_of = |s: &SegmentRef| {
-            (self.opts.content_expire_floor as u64).max(u64::from(s.data_len) / 20)
-        };
         let mut held: HashMap<Hash, Held> = HashMap::new();
-        // Segments holding dead filters: their dead filters with bytes,
-        // and whether they can be rewritten this round.
-        let mut holders: Vec<Holder> = Vec::new();
+        let mut cands: Vec<filter_expiry::Cand> = Vec::new();
+        let mut cand_segs: Vec<SegmentRef> = Vec::new();
         for s in self.man.live.clone() {
             if !s.has(codec::COL_TREE_TRIGRAMS) {
                 continue;
@@ -2425,13 +2452,13 @@ impl<'a> Pass<'a> {
                 tracing::info!(segment = %s.index, "filter expiry waits: a segment index is not loaded");
                 return Ok(());
             };
-            let mut pinned = self.unreadable.contains(&s.index) || l.idx.has_unknown_columns();
-            let profile = if pinned {
-                None
-            } else {
+            let mut eligible = !self.unreadable.contains(&s.index) && !l.idx.has_unknown_columns();
+            let profile = if eligible {
                 self.profile_of(&s, state).await?
+            } else {
+                None
             };
-            pinned |= profile.is_none();
+            eligible &= profile.is_some();
             let mut dead: Vec<(Hash, u64)> = match &profile {
                 Some(p) => p
                     .values
@@ -2453,33 +2480,18 @@ impl<'a> Pass<'a> {
             for (k, _) in &dead {
                 held.entry(*k).or_default().seg = true;
             }
-            let worth = !pinned && dead.iter().map(|(_, b)| b).sum::<u64>() >= floor_of(&s);
-            holders.push((s, dead, worth));
-        }
-        // The most reclaimed first, within the round's bytes.
-        holders.sort_by_key(|(_, dead, _)| {
-            std::cmp::Reverse(dead.iter().map(|(_, b)| b).sum::<u64>())
-        });
-        let mut budget = self.opts.content_filter_round_bytes as u64;
-        let mut chosen: HashSet<Hash> = HashSet::new();
-        for (s, _, worth) in &holders {
             let len = u64::from(s.data_len);
-            if *worth && (chosen.is_empty() || len <= budget) {
-                chosen.insert(s.index);
-                budget = budget.saturating_sub(len);
-            }
-        }
-        let pin = |held: &mut HashMap<Hash, Held>, dead: &[(Hash, u64)]| {
-            for (k, _) in dead {
-                if let Some(h) = held.get_mut(k) {
-                    h.pinned = true;
-                }
-            }
-        };
-        for (s, dead, _) in &holders {
-            if !chosen.contains(&s.index) {
-                pin(&mut held, dead);
-            }
+            cands.push(filter_expiry::Cand {
+                len,
+                floor: (self.opts.content_expire_floor as u64).max(len / 20),
+                dead,
+                eligible,
+                overdue: state
+                    .under_floor
+                    .get(&s.index)
+                    .is_some_and(|n| *n >= FLOOR_PIN_ROUNDS),
+            });
+            cand_segs.push(s);
         }
         let mut after_key = None;
         loop {
@@ -2497,6 +2509,7 @@ impl<'a> Pass<'a> {
             }
         }
         if held.is_empty() {
+            state.under_floor.clear();
             state.filters_due = Some(self.begun + after);
             return Ok(());
         }
@@ -2514,77 +2527,108 @@ impl<'a> Pass<'a> {
         let rows = self.opts.mode == Mode::Retire
             && (state.feature_recorded
                 || feature_recorded(self.features, self.fam.feature).await?);
-        // A segment the plan would rewrite for less than its floor (parents
-        // kept, or pinned elsewhere) is pinned too, until none is: pinning
-        // only keeps more, so this ends.
-        let plan = loop {
-            let plan = filter_expiry::plan(&held, &kids, rows);
-            let mut repinned = false;
-            for (s, dead, _) in &holders {
-                if !chosen.contains(&s.index) {
-                    continue;
-                }
-                let gone: u64 = dead
-                    .iter()
-                    .filter(|(k, _)| plan.swap.contains(k))
-                    .map(|(_, b)| b)
-                    .sum();
-                if gone < floor_of(s) {
-                    chosen.remove(&s.index);
-                    pin(&mut held, dead);
-                    repinned = true;
-                }
-            }
-            if !repinned {
-                break plan;
-            }
-        };
+        let choice = filter_expiry::choose(
+            &cands,
+            &held,
+            &kids,
+            rows,
+            self.opts.content_filter_round_bytes as u64,
+        );
         drop(kids);
         drop(held);
-        drop(holders);
+        // Segments held under their floor over filters with dead filters
+        // below them count rounds, and go once overdue.
+        let mut under = HashMap::new();
+        for (s, blocks) in cand_segs.iter().zip(&choice.blocking_under_floor) {
+            if *blocks {
+                let n = state.under_floor.get(&s.index).copied().unwrap_or(0);
+                under.insert(s.index, n.saturating_add(1));
+            }
+        }
+        state.under_floor = under;
+        let targets: HashSet<Hash> = cand_segs
+            .iter()
+            .zip(&choice.chosen)
+            .filter(|(_, c)| **c)
+            .map(|(s, _)| s.index)
+            .collect();
+        drop(cands);
+        let plan = choice.plan;
         if plan.is_empty() {
             state.filters_due = Some(self.begun + after);
             return Ok(());
         }
-        let deleted = match self.delete_filter_rows(&plan.rows).await? {
-            Some(n) => n,
-            None => return self.filter_round_aborted(state, "ref_moved", false),
-        };
+        let mut first_store: Option<Instant> = None;
+        let r = self
+            .filter_round(state, &plan, &targets, &mut first_store)
+            .await;
+        if first_store.is_some() && !matches!(r, Ok(true)) {
+            // Its blobs are orphans: not stored again at every pass.
+            state.filters_due = Some(self.begun + self.filter_retry(true));
+        }
+        match r {
+            Ok(true) => state.filters_due = Some(self.begun + after),
+            Ok(false) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// A planned filter round's removals: `Ok(true)` when done, `Ok(false)`
+    /// when it ended early (its next try set, unless it stored blobs: then
+    /// the caller sets it), `first_store` set once a blob is stored.
+    async fn filter_round(
+        &mut self,
+        state: &mut FamilyState,
+        plan: &filter_expiry::Plan,
+        targets: &HashSet<Hash>,
+        first_store: &mut Option<Instant>,
+    ) -> Result<bool> {
+        let (deleted, current) = self.delete_filter_rows(&plan.rows).await?;
+        let removed = deleted > 0;
+        if !current {
+            if removed {
+                self.late_move();
+            }
+            self.count_filter_abort("ref_moved", Some(state));
+            return Ok(false);
+        }
         self.pause("expire-rows-deleted").await;
         if plan.swap.is_empty() {
-            self.late_move_check(deleted > 0).await?;
-            state.filters_due = Some(self.begun + after);
-            return Ok(());
+            if removed && !self.walk_still_current().await? {
+                self.late_move();
+            }
+            return Ok(true);
         }
-        // Every segment holding a filter the swap removes, written again
-        // without it, one at a time.
-        let targets: Vec<SegmentRef> = self
+        // Every chosen segment, written again without the swap's filters,
+        // one at a time.
+        let segs: Vec<SegmentRef> = self
             .man
             .live
             .iter()
-            .filter(|s| chosen.contains(&s.index))
+            .filter(|s| targets.contains(&s.index))
             .copied()
             .collect();
         let mut replaced: Vec<(SegmentRef, Option<SegmentRef>, Option<Profile>)> = Vec::new();
-        let mut removed = 0u64;
-        let mut first_store: Option<Instant> = None;
-        for s in &targets {
+        let mut values_removed = 0u64;
+        for s in &segs {
             // Checked before each store too, so a moved ref stores nothing
             // more for a swap that will not happen.
             if !self.walk_still_current().await? {
-                if deleted > 0 && first_store.is_none() {
-                    // The last row batch may have gone after the move.
-                    self.late_move_check(true).await?;
+                if removed {
+                    self.late_move();
                 }
-                return self.filter_round_aborted(state, "ref_moved", first_store.is_some());
+                self.count_filter_abort("ref_moved", first_store.is_none().then_some(&mut *state));
+                return Ok(false);
             }
             if first_store.is_some_and(|t| t.elapsed() > self.opts.content_filter_round_max) {
-                return self.filter_round_aborted(state, "slow", true);
+                self.count_filter_abort("slow", None);
+                return Ok(false);
             }
             let l = self.segs[&s.index].clone();
             let Some(data) = self.data_of(&l).await? else {
                 self.mark_unreadable(s.index, state);
-                return Ok(());
+                return Ok(false);
             };
             let mut values: HashMap<(Hash, u8), Bytes> = HashMap::new();
             for (key, col, v) in codec::read_all(&l.idx, &data)? {
@@ -2592,7 +2636,7 @@ impl<'a> Pass<'a> {
                     continue;
                 }
                 if col == codec::COL_TREE_TRIGRAMS && plan.swap.contains(&key) {
-                    removed += 1;
+                    values_removed += 1;
                     continue;
                 }
                 values.insert((key, col), v);
@@ -2641,10 +2685,15 @@ impl<'a> Pass<'a> {
         }
         self.pause("expire-stored").await;
         if !self.walk_still_current().await? {
-            return self.filter_round_aborted(state, "ref_moved", first_store.is_some());
+            if removed {
+                self.late_move();
+            }
+            self.count_filter_abort("ref_moved", first_store.is_none().then_some(&mut *state));
+            return Ok(false);
         }
         if first_store.is_some_and(|t| t.elapsed() > self.opts.content_filter_round_max) {
-            return self.filter_round_aborted(state, "slow", true);
+            self.count_filter_abort("slow", None);
+            return Ok(false);
         }
         self.pause("expire-checked").await;
         let mut next = Vec::with_capacity(self.man.live.len());
@@ -2663,6 +2712,7 @@ impl<'a> Pass<'a> {
             state.known.remove(&old.index);
             state.dead_since.remove(&old.index);
             state.profiles.remove(&old.index);
+            state.under_floor.remove(&old.index);
             if let Some(new) = new {
                 state.known.insert(new.index, new.columns);
                 state.live_since.insert(new.index, now);
@@ -2676,21 +2726,22 @@ impl<'a> Pass<'a> {
             self.repo.search_trees.remove(k);
         }
         self.repo.filter_expiries.fetch_add(1, Ordering::Relaxed);
-        self.report.filter_values_expired += removed;
+        self.report.filter_values_expired += values_removed;
         metrics::counter!(
             "leep_derived_segment_filters_expired_total",
             "family" => self.fam.name, "place" => "segment"
         )
-        .increment(removed);
-        self.late_move_check(true).await?;
-        state.filters_due = Some(self.begun + after);
-        Ok(())
+        .increment(values_removed);
+        if !self.walk_still_current().await? {
+            self.late_move();
+        }
+        Ok(true)
     }
 
     /// Delete the filter rows `levels`, parents first, checking the walk
-    /// current and the lease before each batch: `None` when the walk is no
-    /// longer current (what went before stays gone), else how many went.
-    async fn delete_filter_rows(&mut self, levels: &[Vec<Hash>]) -> Result<Option<u64>> {
+    /// current and the lease before each batch: how many went, and whether
+    /// the walk stayed current throughout (what went before stays gone).
+    async fn delete_filter_rows(&mut self, levels: &[Vec<Hash>]) -> Result<(u64, bool)> {
         let mut deleted = 0;
         let mut current = true;
         'levels: for level in levels {
@@ -2719,61 +2770,68 @@ impl<'a> Pass<'a> {
             )
             .increment(deleted);
         }
-        Ok(current.then_some(deleted))
+        Ok((deleted, current))
     }
 
-    /// End a filter expiry round before its swap: the next is tried a
-    /// short jittered while later when it stored nothing (a quarter to all
-    /// of [`FILTER_RETRY_MAX`], at most the expiry age), else a whole
-    /// interval later, so a busy store's rounds neither stall for a day
-    /// nor store blobs for nothing again and again.
-    fn filter_round_aborted(
-        &mut self,
-        state: &mut FamilyState,
-        reason: &'static str,
-        stored: bool,
-    ) -> Result<()> {
+    /// When the next filter round is tried after one ended early: a
+    /// jittered quarter to all of [`FILTER_RETRY_MAX`] when it stored
+    /// nothing; once it stored blobs (orphans until `gc`), one to four
+    /// times that, so a busy store's rounds neither stall for a day nor
+    /// store a round's bytes again every few minutes. Never more than the
+    /// expiry age.
+    fn filter_retry(&self, stored: bool) -> Duration {
         let after = self
             .opts
             .content_expire_after
             .unwrap_or(DEFAULT_EXPIRE_AFTER);
-        let wait = if stored {
-            after
+        let (lo, hi) = if stored {
+            (FILTER_RETRY_MAX, FILTER_RETRY_MAX * 4)
         } else {
-            let most = after.min(FILTER_RETRY_MAX);
-            let quarter = most / 4;
-            let spread = (most - quarter).as_millis() as u64;
-            let extra = if spread == 0 {
-                0
-            } else {
-                codec::nonce() % (spread + 1)
-            };
-            quarter + Duration::from_millis(extra)
+            (FILTER_RETRY_MAX / 4, FILTER_RETRY_MAX)
         };
-        state.filters_due = Some(self.begun + wait);
+        let (lo, hi) = (lo.min(after), hi.min(after));
+        let spread = (hi - lo).as_millis() as u64;
+        let extra = if spread == 0 {
+            0
+        } else {
+            codec::nonce() % (spread + 1)
+        };
+        lo + Duration::from_millis(extra)
+    }
+
+    /// Count a filter round that ended (or, `stale_walk`, waited) before
+    /// its swap; with `state`, set its next try to a short retry.
+    fn count_filter_abort(&mut self, reason: &'static str, state: Option<&mut FamilyState>) {
+        let retry = state.map(|st| {
+            let wait = self.filter_retry(false);
+            st.filters_due = Some(self.begun + wait);
+            wait
+        });
         self.report.filter_rounds_aborted += 1;
         metrics::counter!(
             "leep_derived_segment_filter_rounds_aborted_total",
             "family" => self.fam.name, "reason" => reason
         )
         .increment(1);
-        tracing::info!(
-            family = self.fam.name,
-            reason,
-            stored,
-            retry_in = ?wait,
-            "directory filter expiry round abandoned before its swap"
-        );
-        Ok(())
+        if reason == "stale_walk" {
+            // Every pass until a walk is current again: not worth a line.
+            tracing::debug!(
+                family = self.fam.name,
+                "directory filter expiry waits for a current walk"
+            );
+        } else {
+            tracing::info!(
+                family = self.fam.name,
+                reason,
+                retry_in = ?retry,
+                "directory filter expiry round ended before its swap"
+            );
+        }
     }
 
-    /// After a round's removals (`removed`), whether a ref moved since its
-    /// last check: then a head may lack a filter it removed until
-    /// retention's backfill derives it again, so it is counted and logged.
-    async fn late_move_check(&mut self, removed: bool) -> Result<()> {
-        if !removed || self.walk_still_current().await? {
-            return Ok(());
-        }
+    /// A ref moved after the round removed filters: a head that appeared
+    /// meanwhile may lack some until retention's backfill derives them.
+    fn late_move(&mut self) {
         self.report.filter_late_moves += 1;
         metrics::counter!(
             "leep_derived_segment_filter_late_ref_moves_total",
@@ -2782,10 +2840,9 @@ impl<'a> Pass<'a> {
         .increment(1);
         tracing::warn!(
             family = self.fam.name,
-            "a ref moved during a directory filter expiry round after its last check: \
+            "a ref moved during a directory filter expiry round after it removed filters: \
              retention's backfill derives again what the new head lacks"
         );
-        Ok(())
     }
 
     /// `content-v1`: the run to merge, if any. First a run of two or more

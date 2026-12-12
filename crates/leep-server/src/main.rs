@@ -800,7 +800,10 @@ enum Cmd {
         dry_run: bool,
         /// Do not condemn unreferenced blobs written or claimed within this
         /// long (0, 30m, 24h, 7d). Must exceed the time clients take from
-        /// upload to commit.
+        /// upload to commit, and the hour a derived segment pass may hold a
+        /// stored blob before its manifest names it (ADR 0109): under an
+        /// hour `gc` warns, as it is then safe only while no server runs a
+        /// derived segment pass.
         #[arg(long, global = true, default_value = "24h", value_parser = parse_grace)]
         grace: std::time::Duration,
         /// Delete only what was condemned at least this long ago. Must exceed
@@ -2361,6 +2364,15 @@ async fn run() -> anyhow::Result<()> {
                         );
                     }
                 }
+            }
+            if grace < leep_derive::derived_segments::FILTER_ROUND_MAX {
+                tracing::warn!(
+                    grace = ?grace,
+                    "--grace is under the hour a derived segment pass may hold a stored blob \
+                     before its manifest names it (ADR 0109): a blob such a pass is about to \
+                     name can be condemned and collected; safe only while no server runs a \
+                     derived segment pass"
+                );
             }
             let backup_fence = match (full, backup_fence, backups) {
                 (_, Some(f), _) => Some(f),

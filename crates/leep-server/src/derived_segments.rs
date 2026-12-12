@@ -75,7 +75,7 @@ fn describe() {
             )
             .increment(0);
         }
-        for reason in ["ref_moved", "slow"] {
+        for reason in ["stale_walk", "ref_moved", "slow"] {
             metrics::counter!(
                 "leep_derived_segment_filter_rounds_aborted_total",
                 "family" => family, "reason" => reason
@@ -84,6 +84,11 @@ fn describe() {
         }
         metrics::counter!(
             "leep_derived_segment_filter_late_ref_moves_total",
+            "family" => family
+        )
+        .increment(0);
+        metrics::counter!(
+            "leep_derived_segment_age_clock_resets_total",
             "family" => family
         )
         .increment(0);

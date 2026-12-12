@@ -128,6 +128,10 @@ pub struct KindStats {
     /// Rows whose subject is gone or could not be checked (a collected blob,
     /// a changeset with an unreadable parent).
     pub skipped: u64,
+    /// Directory filter rows that are patches on a keyframe no longer
+    /// stored (ADR 0109): counted in `mismatched` too when the tree is in
+    /// the search window, else left alone (readers take them as no filter).
+    pub stale_patches: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -314,6 +318,7 @@ pub async fn verify(
         tips: HashSet::new(),
         sample_cut: u64::MAX,
         in_ref_phase: true,
+        live: super::LazyLive::default(),
         current_ref: None,
         visited_trees: HashSet::new(),
         visited_blobs: HashSet::new(),
@@ -371,6 +376,8 @@ struct Verifier<'a> {
     tips: HashSet<ChangesetId>,
     sample_cut: u64,
     in_ref_phase: bool,
+    /// The search window, for filter patches on a keyframe no longer stored.
+    live: super::LazyLive,
     current_ref: Option<String>,
     visited_trees: HashSet<Hash>,
     visited_blobs: HashSet<Hash>,
@@ -1017,11 +1024,15 @@ impl Verifier<'_> {
                 } else {
                     match self.repo.same_filter_unless_gone(&value, &expected).await? {
                         Some(same) => same,
-                        // A patch on an expired keyframe: readers take it
-                        // as no filter, and derive one again.
+                        // A patch on a keyframe no longer stored: readers
+                        // take it as no filter. Wrong where a search may
+                        // still want it; else what keyframe expiry left.
                         None => {
-                            self.kstats(kind).skipped += 1;
-                            continue;
+                            self.kstats(kind).stale_patches += 1;
+                            if !self.live.live(self.repo, &key).await? {
+                                continue;
+                            }
+                            false
                         }
                     }
                 };

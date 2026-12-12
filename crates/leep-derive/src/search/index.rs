@@ -1615,6 +1615,7 @@ impl Repo {
     /// Whether the stored filter row `row` stands for the same filter as
     /// `expected`, a whole row: a patch is applied to its keyframe, read
     /// from the store. A row that cannot be read that way does not match.
+    #[cfg(test)]
     pub(crate) async fn same_filter(&self, row: &[u8], expected: &[u8]) -> Result<bool> {
         Ok(self.same_filter_unless_gone(row, expected).await? == Some(true))
     }

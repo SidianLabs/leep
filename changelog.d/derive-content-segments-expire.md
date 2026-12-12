@@ -25,9 +25,13 @@
   off`, search retention deletes their rows the same way. Retention's
   backfill checks every node of the current heads again after such a
   removal. New metrics `leep_derived_segment_filters_expired_total{place}`,
-  `leep_derived_segment_filter_rounds_aborted_total{reason}` and
-  `leep_derived_segment_filter_late_ref_moves_total`, and retention outcome
+  `leep_derived_segment_filter_rounds_aborted_total{reason}`,
+  `leep_derived_segment_filter_late_ref_moves_total` and
+  `leep_derived_segment_age_clock_resets_total`, and retention outcome
   `expired` (ADR 0109).
-- **Changed.** `leep-server verify` skips a directory filter row that is a
-  patch on a keyframe no longer stored, as searches read it (no filter),
-  instead of reporting a mismatch.
+- **Changed.** `leep-server verify` and `repair` count a directory filter
+  row that is a patch on a keyframe no longer stored (`stale_patches`): a
+  mismatch to repair when its tree is in the search window, else left
+  alone, as searches read it (no filter).
+- **Changed.** `leep-server gc` warns when `--grace` is under an hour, the
+  longest a derived segment pass holds a stored blob before naming it.

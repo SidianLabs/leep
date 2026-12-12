@@ -25,3 +25,34 @@ pub use upgrade::{
     RetiredKind, UpgradeOptions, UpgradePlan, UpgradeReport,
 };
 pub use verify::{verify, KindStats, SignatureCheck, Stats, VerifyOptions, VerifyReport};
+
+/// The search window's live set (retention's default window and skew, at
+/// the clock), walked once when first asked: whether a directory filter
+/// row that is a patch on a keyframe no longer stored is one a search may
+/// still want (then it is wrong, and repaired) or one keyframe expiry left
+/// behind (ADR 0109: readers take it as no filter; it is skipped).
+#[derive(Default)]
+pub(crate) struct LazyLive(Option<crate::search::retention::ContentLive>);
+
+impl LazyLive {
+    pub(crate) async fn live(
+        &mut self,
+        repo: &crate::Repo,
+        key: &leep_core::Hash,
+    ) -> leep_core::Result<bool> {
+        if self.0.is_none() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            self.0 = Some(
+                repo.content_live(
+                    Some(crate::search::retention::DEFAULT_KEEP),
+                    crate::search::retention::DEFAULT_SKEW,
+                    now,
+                )
+                .await?,
+            );
+        }
+        Ok(self.0.as_ref().is_some_and(|l| l.live(key)))
+    }
+}

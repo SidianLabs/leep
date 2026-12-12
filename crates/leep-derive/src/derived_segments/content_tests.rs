@@ -573,6 +573,81 @@ async fn the_age_rule_rewrites_a_segment_dead_for_long_enough() {
     assert_eq!(answers(&r, id).await, want);
 }
 
+/// Passes further apart than `failing_gap` (another server held the
+/// lease, or none ran) start the age clocks again: a segment the age rule
+/// would rewrite by now is not, and the reset is counted.
+#[tokio::test]
+async fn a_gap_between_passes_starts_the_age_clock_again() {
+    let r = repo();
+    let ids = chain(&r, 0).await;
+    let mut st = CompactState::default();
+    // The base's 26 keys fill more than half a segment, so no merge takes
+    // it: only an expiry rewrites it.
+    let o = CompactOptions {
+        content_max_rows: 32,
+        content_expire_after: None,
+        content_expire_floor: 1,
+        ..opts(Mode::Build)
+    };
+    settle(&r, &o, &mut st, None).await;
+    let before = manifest(&r).await;
+    // Four of the twenty files change: their whole rows go dead, a small
+    // share of the segment.
+    let mut files = Files::new();
+    for path in [
+        "src/d0/f0.rs",
+        "src/d1/f2.rs",
+        "src/d2/f3.rs",
+        "src/d3/f4.rs",
+    ] {
+        files.insert(path.to_string(), file("fn changed() {}\n".repeat(3)));
+    }
+    let id = commit_files(&r, &[ids[0]], &files).await;
+    r.meta()
+        .cas_ref("main", Some(ids[0]), Some(id))
+        .await
+        .unwrap();
+    r.derive_search(id).await.unwrap();
+    let want = answers(&r, id).await;
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        ..o
+    };
+    let l = live(&r).await;
+    let shares = dead_bytes(&r, &before, &|k, col| {
+        col == COL_BLOB_TRIGRAMS && !l.live(k)
+    })
+    .await;
+    let (old, dead) = shares
+        .iter()
+        .copied()
+        .max_by_key(|(_, d)| *d)
+        .expect("a segment");
+    let len = u64::from(old.data_len);
+    assert!(
+        dead * 20 >= len && dead * 3 < len,
+        "the setup needs 5% to a third dead: {dead} of {len}"
+    );
+    // Off: the third rule alone, which this segment does not meet.
+    let p = settle(&r, &o, &mut st, None).await;
+    assert_eq!(p.expired, 0, "{p:?}");
+    assert!(p.dead_bytes >= dead, "{p:?}");
+    assert!(manifest(&r).await.live.contains(&old));
+    let gappy = CompactOptions {
+        content_expire_after: Some(Duration::from_millis(300)),
+        failing_gap: Duration::from_millis(100),
+        ..o
+    };
+    let p = pass(&r, &gappy, &mut st, None).await;
+    assert_eq!(p.expired, 0, "{p:?}");
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    // Without the gap rule this pass would rewrite it: the clock started a
+    // pass ago, an age before.
+    let p = pass(&r, &gappy, &mut st, None).await;
+    assert_eq!((p.expired, p.age_clocks_reset), (0, 1), "{p:?}");
+    let _ = want;
+}
+
 /// Commit deleting `paths` on `main` after `prev`, derived.
 async fn delete_files(r: &Repo, prev: ChangesetId, paths: &[String]) -> ChangesetId {
     let changes = paths
@@ -1086,6 +1161,11 @@ async fn land_three(r: &Repo, mut prev: ChangesetId, tag: &str) -> ChangesetId {
     prev
 }
 
+/// Whether every directory of `id` has a stored filter in `stored`.
+async fn back_dirs_stored(r: &Repo, id: ChangesetId, stored: &HashSet<Hash>) -> bool {
+    dirs_of(r, id).await.iter().all(|d| stored.contains(d))
+}
+
 /// Dead filters stored now: (as rows, as segment values).
 async fn dead_filters(r: &Repo) -> (HashSet<Hash>, HashSet<Hash>) {
     let l = live(r).await;
@@ -1107,9 +1187,12 @@ async fn dead_filters(r: &Repo) -> (HashSet<Hash>, HashSet<Hash>) {
 
 /// A segment is rewritten for its dead filters only when they take the
 /// expiry floor: under it nothing is swapped out, and filters below the
-/// ones it keeps stay too. With the floor met but a round's bytes for one
-/// segment, the segments go a round at a time, and every dead filter goes
-/// in the end, the rule holding throughout.
+/// ones it keeps stay too, until it has held back dead filters below its
+/// own for `FLOOR_PIN_ROUNDS` rounds in a row; then it goes. With the floor
+/// met but a round's bytes for one segment, every round gives something
+/// back, a segment (with those holding its filters' dead parents) at a
+/// time, and every dead filter goes in the end, the rule holding
+/// throughout.
 #[tokio::test(start_paused = true)]
 async fn filter_rounds_keep_to_the_floor_and_the_round_bytes() {
     let r = repo();
@@ -1130,21 +1213,26 @@ async fn filter_rounds_keep_to_the_floor_and_the_round_bytes() {
         content_now: Some(now() + 10),
         ..o
     };
-    let mut values = 0;
-    for _ in 0..3 {
+    for round in 0..compactor::FLOOR_PIN_ROUNDS {
         tokio::time::sleep(Duration::from_secs(3601)).await;
-        values += settle(&r, &o, &mut st, Some(&hook))
-            .await
-            .filter_values_expired;
+        let p = settle(&r, &o, &mut st, Some(&hook)).await;
+        assert_eq!(
+            p.filter_values_expired, 0,
+            "round {round}: a few hundred dead bytes are under the floor"
+        );
         closure_holds(&r).await;
     }
-    assert_eq!(values, 0, "a few hundred dead bytes are under the floor");
     assert_eq!(
         dead_filters(&r).await.1,
         sealed_dead,
         "every segment kept them"
     );
-    // The floor met, one segment a round.
+    // Overdue: the segments holding back dead filters below go.
+    tokio::time::sleep(Duration::from_secs(3601)).await;
+    let p = settle(&r, &o, &mut st, Some(&hook)).await;
+    assert!(p.filter_values_expired > 0, "{p:?}");
+    closure_holds(&r).await;
+    // The floor met, a round's bytes for one segment.
     let o = CompactOptions {
         content_expire_floor: 1,
         content_filter_round_bytes: 1,
@@ -1159,8 +1247,18 @@ async fn filter_rounds_keep_to_the_floor_and_the_round_bytes() {
             dead_filters(&r).await
         );
         tokio::time::sleep(Duration::from_secs(3601)).await;
+        let before: HashSet<Hash> = manifest(&r).await.live.iter().map(|s| s.index).collect();
         let p = settle(&r, &o, &mut st, Some(&hook)).await;
-        assert!(p.filter_values_expired > 0 || p.filter_rows_expired > 0 || rounds > 1);
+        let after: HashSet<Hash> = manifest(&r).await.live.iter().map(|s| s.index).collect();
+        assert!(
+            p.filter_values_expired + p.filter_rows_expired > 0,
+            "round {rounds} gave nothing back: {p:?}"
+        );
+        assert!(
+            before.difference(&after).count() <= 1,
+            "round {rounds} rewrote {} segments",
+            before.difference(&after).count()
+        );
         closure_holds(&r).await;
     }
     for d in dirs_of(&r, head).await {
@@ -1307,12 +1405,26 @@ async fn a_ref_move_after_the_last_check_is_counted_and_repaired() {
     let head = land_three(&r, back, "late").await;
     let back_dirs = dirs_of(&r, back).await;
     let moved = Arc::new(Mutex::new(false));
+    let ropts = RetentionOptions {
+        keep: Duration::ZERO,
+        skew: Duration::ZERO,
+        rest_factor: 0,
+        filters: true,
+        ..RetentionOptions::default()
+    };
+    // Retention's state across passes: its pass right after the move finds
+    // every filter of the head stored, and checks them all.
+    let rs = Arc::new(tokio::sync::Mutex::new(RetentionState::default()));
     let pause = {
         let r = r.clone();
         let moved = moved.clone();
+        let rs = rs.clone();
+        let ropts = ropts.clone();
         PauseHook(Arc::new(move |at| {
             let r = r.clone();
             let moved = moved.clone();
+            let rs = rs.clone();
+            let ropts = ropts.clone();
             Box::pin(async move {
                 if at == "content-v1:expire-checked" && !*moved.lock().unwrap() {
                     r.meta()
@@ -1320,6 +1432,12 @@ async fn a_ref_move_after_the_last_check_is_counted_and_repaired() {
                         .await
                         .unwrap();
                     *moved.lock().unwrap() = true;
+                    let mut rs = rs.lock().await;
+                    r.retire_search_rows(&ropts, now() + 10, &mut rs, || Ok(()))
+                        .await
+                        .unwrap();
+                    let stored = stored_filters(&r).await;
+                    assert!(back_dirs_stored(&r, back, &stored).await);
                 }
             })
         }))
@@ -1335,21 +1453,20 @@ async fn a_ref_move_after_the_last_check_is_counted_and_repaired() {
     assert!(*moved.lock().unwrap(), "{p:?}");
     assert!(p.filter_values_expired > 0, "{p:?}");
     assert_eq!(p.filter_late_moves, 1, "{p:?}");
-    let ropts = RetentionOptions {
-        keep: Duration::ZERO,
-        skew: Duration::ZERO,
-        rest_factor: 0,
-        filters: true,
-        ..RetentionOptions::default()
-    };
-    r.retire_search_rows(
-        &ropts,
-        now() + 10,
-        &mut RetentionState::default(),
-        || Ok(()),
-    )
-    .await
-    .unwrap();
+    let missing = stored_filters(&r).await;
+    assert!(
+        back_dirs.iter().any(|d| !missing.contains(d)),
+        "the swap took filters of the revision the ref now names"
+    );
+    // No ref moved since retention's last pass: the expiry alone wakes the
+    // next, which checks every node of the head again.
+    let mut rs = rs.lock().await;
+    let rep = r
+        .retire_search_rows(&ropts, now() + 10, &mut rs, || Ok(()))
+        .await
+        .unwrap();
+    assert!(!rep.skipped, "{rep:?}");
+    assert!(rep.filters > 0, "{rep:?}");
     let stored = stored_filters(&r).await;
     for d in &back_dirs {
         assert!(stored.contains(d), "{d} of the head is stored again");
@@ -1442,6 +1559,202 @@ async fn a_round_that_loses_its_lease_swaps_nothing() {
         closure_holds(&r).await;
     }
     assert!(values > 0);
+}
+
+/// A round whose first store is older than `content_filter_round_max` at
+/// its swap is abandoned: no swap, and its next try comes an hour on (it
+/// stored blobs), not at the next pass; that one completes.
+#[tokio::test(start_paused = true)]
+async fn a_round_slower_than_its_bound_swaps_nothing() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let hook = feature_hook(Arc::default());
+    let mut st = CompactState::default();
+    let o = CompactOptions {
+        content_expire_after: Some(Duration::from_secs(3600)),
+        content_expire_floor: 1,
+        content_filter_round_max: Duration::from_secs(60),
+        ..opts(Mode::Retire)
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    land_three(&r, *ids.last().unwrap(), "slow").await;
+    let slowed = Arc::new(Mutex::new(false));
+    let pause = {
+        let slowed = slowed.clone();
+        PauseHook(Arc::new(move |at| {
+            let slowed = slowed.clone();
+            Box::pin(async move {
+                if at == "content-v1:expire-stored" && !*slowed.lock().unwrap() {
+                    *slowed.lock().unwrap() = true;
+                    tokio::time::sleep(Duration::from_secs(61)).await;
+                }
+            })
+        }))
+    };
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        pause: Some(pause),
+        ..o
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    tokio::time::sleep(Duration::from_secs(3601)).await;
+    let before = manifest(&r).await;
+    let p = pass(&r, &o, &mut st, Some(&hook)).await;
+    assert!(*slowed.lock().unwrap());
+    assert_eq!(
+        (p.filter_rounds_aborted, p.filter_values_expired),
+        (1, 0),
+        "{p:?}"
+    );
+    assert_eq!(manifest(&r).await, before, "no swap");
+    closure_holds(&r).await;
+    // Not tried again at once: it stored blobs.
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    let p = pass(&r, &o, &mut st, Some(&hook)).await;
+    assert_eq!(
+        (p.filter_rounds_aborted, p.filter_values_expired),
+        (0, 0),
+        "{p:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(3601)).await;
+    let p = settle(&r, &o, &mut st, Some(&hook)).await;
+    assert!(p.filter_values_expired > 0, "{p:?}");
+    closure_holds(&r).await;
+}
+
+/// `--derived-segments-expire-after off`: no keyframe is left out, however
+/// long no patch names it.
+#[tokio::test(start_paused = true)]
+async fn with_expiry_off_no_keyframe_goes() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let mut st = CompactState::default();
+    let hook = feature_hook(Arc::default());
+    let o = CompactOptions {
+        content_max_rows: 6,
+        content_expire_after: None,
+        content_expire_floor: 1,
+        ..opts(Mode::Retire)
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    let blob_kf = sealed(&r, COL_BLOB_KEYFRAME).await;
+    let tree_kf = sealed(&r, COL_TREE_KEYFRAME).await;
+    assert!(!blob_kf.is_empty() && !tree_kf.is_empty());
+    let gone: Vec<String> = (0..5)
+        .flat_map(|f| [format!("src/d1/f{f}.rs"), format!("src/d2/f{f}.rs")])
+        .collect();
+    delete_files(&r, *ids.last().unwrap(), &gone).await;
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        ..o
+    };
+    for _ in 0..3 {
+        settle(&r, &o, &mut st, Some(&hook)).await;
+        tokio::time::sleep(Duration::from_secs(3 * 86_400)).await;
+    }
+    let p = settle(&r, &o, &mut st, Some(&hook)).await;
+    assert_eq!(
+        (p.filter_rows_expired, p.filter_values_expired),
+        (0, 0),
+        "{p:?}"
+    );
+    assert!(blob_kf.is_subset(&sealed(&r, COL_BLOB_KEYFRAME).await));
+    assert!(tree_kf.is_subset(&sealed(&r, COL_TREE_KEYFRAME).await));
+}
+
+/// A directory filter row that is a patch on a keyframe no longer stored:
+/// `verify` counts it, and reports it wrong only when its tree is in the
+/// search window; `repair` rewrites exactly those, and leaves the others
+/// (what keyframe expiry leaves behind) alone.
+#[tokio::test]
+async fn verify_and_repair_judge_patches_on_gone_keyframes_by_the_window() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let head = *ids.last().unwrap();
+    // A revision no ref ever named: outside the window.
+    let files = Files::from([(
+        "src/d0/unlanded.rs".to_string(),
+        file("fn unlanded() {}\n".repeat(4)),
+    )]);
+    let off = commit_files(&r, &[head], &files).await;
+    r.derive_search(off).await.unwrap();
+    let root = r.root_tree(off).await.unwrap();
+    let row = r
+        .meta()
+        .get_derived(TREE_KIND, &root)
+        .await
+        .unwrap()
+        .unwrap();
+    let Ok(TreeRow::Patch(p)) = TreeRow::parse(&row) else {
+        panic!("the unlanded root's filter is a patch")
+    };
+    let base = p.base;
+    r.row_meta()
+        .delete_derived_keys(&[KEYFRAME_KIND], &[base])
+        .await
+        .unwrap();
+    // Every filter row on that keyframe, in the window or not.
+    let window = r
+        .content_live(
+            Some(crate::search::retention::DEFAULT_KEEP),
+            crate::search::retention::DEFAULT_SKEW,
+            now(),
+        )
+        .await
+        .unwrap();
+    let mut on_base = Vec::new();
+    for ((kind, k), v) in rows(&r).await {
+        if kind == TREE_KIND {
+            if let Ok(TreeRow::Patch(p)) = TreeRow::parse(&v) {
+                if p.base == base {
+                    on_base.push((k, window.live(&k)));
+                }
+            }
+        }
+    }
+    assert!(on_base.contains(&(root, false)), "{on_base:?}");
+    let in_window = on_base.iter().filter(|(_, l)| *l).count() as u64;
+    let full = crate::integrity::VerifyOptions {
+        full: true,
+        derived: vec![TREE_KIND, KEYFRAME_KIND],
+        ..crate::integrity::VerifyOptions::default()
+    };
+    let v = crate::integrity::verify(&r, &full, &crate::integrity::Quiet)
+        .await
+        .unwrap();
+    let t = &v.derived[TREE_KIND];
+    assert_eq!(t.stale_patches, on_base.len() as u64, "{t:?}");
+    assert_eq!(t.mismatched, in_window, "{t:?}");
+    let fixed = crate::integrity::rederive(
+        &r,
+        &crate::integrity::RederiveOptions {
+            kinds: vec![TREE_KIND],
+            scope: crate::integrity::Scope::Refs(vec!["main".into()]),
+            dry_run: false,
+            max_problems: 1000,
+            jobs: 1,
+            missing_only: false,
+        },
+        &crate::integrity::Quiet,
+    )
+    .await
+    .unwrap();
+    let k = &fixed.kind_reports[TREE_KIND];
+    assert_eq!(k.stale_patches, on_base.len() as u64, "{k:?}");
+    assert_eq!(k.overwritten, in_window, "{k:?}");
+    // The one outside the window is as it was.
+    assert_eq!(
+        r.meta()
+            .get_derived(TREE_KIND, &root)
+            .await
+            .unwrap()
+            .unwrap(),
+        row
+    );
+    let v = crate::integrity::verify(&r, &full, &crate::integrity::Quiet)
+        .await
+        .unwrap();
+    assert_eq!(v.derived[TREE_KIND].mismatched, 0, "{:?}", v.derived);
 }
 
 /// A row rewritten as another patch (here the whole set) of what its
