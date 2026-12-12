@@ -1,3 +1,0 @@
-line1
-AAA+BBB
-line3
