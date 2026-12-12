@@ -2012,7 +2012,9 @@ a second kind of mutable state beside refs, behind its own trait,
   `LandAnswer`, the same object with `notices` beside it. `GET
   /v1/notices` answers only the notices, `GET /v1/sessions/{id}/overlaps`
   everything overlapping a session. The CLI prints them on stderr,
-  escaped; MCP appends them, fenced, to every tool result and adds
+  escaped, each once per working copy (`.leep/notices.json`), never beside
+  the rows a command lists, and only those about the command's paths
+  (ADR 0096 amendment); MCP appends them, fenced, to every tool result and adds
   `leep_overlaps`. `--notices off` leaves them out of answers. Before
   landing, `leep_commit_and_land` and `leep_resolve_and_land` read the
   notices their create got and stop, unlanded, on one not shown before

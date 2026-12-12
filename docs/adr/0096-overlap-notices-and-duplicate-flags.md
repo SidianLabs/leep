@@ -279,6 +279,37 @@ needed", the MCP tools say the same outside the fence and keep the task
 key in the fenced row. A context pack tags its `landed` items the same way
 and keeps them as lands (`landed:` ids), never folded into the duplicate.
 
+### The CLI says each notice once (2026-12-12)
+(Placed here, not last, so it does not touch the lines other amendments
+append.) In the wave 4 agent trials every command reprinted the same 5-8
+notices: the server says a notice once per session and server for 30
+minutes, but an agent starts a new session after every land, its commands
+reach several servers, and an overlap that lasts is said again every 30
+minutes. `leep who --overlaps` printed each overlap twice (its row on
+stdout, the same notice on stderr), and `leep who PATH` printed notices
+about the caller's other paths. The CLI now chooses what it prints
+(`leep-cli` `notices.rs`); nothing on the server or the wire changes:
+- **Once per working copy.** `.leep/notices.json` keeps the key of each
+  notice shown: level, other session or landed changeset, `by`, `via`,
+  `landed_on`, the other side's path and task key; for a crowd, my path.
+  Not the path of mine the server paired it with (a create probes its own
+  files first, so that changes between answers), the count or the title.
+  A shown key is kept for a day after it was last met, so an overlap that
+  lasts is said once; a higher level is a new key and is said. At most
+  1,024 keys, oldest dropped. Outside a working copy nothing is kept.
+- **Never beside its row.** Overlaps a command lists itself (`who
+  --overlaps`, a context pack's notices) are marked shown and not printed
+  as notices.
+- **About the command's paths.** `who PATH` (the path) and `commit` (the
+  files its creates change) print only notices whose other path (for a
+  crowd, my path) equals, holds or lies below one of them, not the path of
+  mine it was paired with, often a scope directory holding everything; a
+  notice naming no path (a duplicate) is about every command. The rest are held, at most 64 for an
+  hour, and printed by the next command they are about, so a notice the
+  server marked said is not lost.
+A lost or unreadable file only prints notices again. The MCP server is
+unchanged: each tool result is its own answer and keeps its notices.
+
 ### The MCP land waits for what it should read first (2026-11-10)
 `leep_commit_and_land` created and landed in one call, so an MCP agent
 heard of overlaps on its commit only after it had landed (dee heard eli

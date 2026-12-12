@@ -33,6 +33,7 @@ use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 
 use crate::error::{CliError, ErrorKind, Result};
+use crate::notices::NoticeFocus;
 
 /// Tries per GET before a 429, or a 503 with `Leep-Refused`, is reported.
 const MAX_ATTEMPTS: u32 = 4;
@@ -76,6 +77,9 @@ pub struct Client {
     /// Overlap notices answers carried (ADR 0096), gathered until the
     /// command or tool call shows them; shared by clones.
     notices: Arc<Mutex<Vec<Notice>>>,
+    /// What the command's notices are about, for the CLI to choose which
+    /// to show; shared by clones.
+    focus: Arc<Mutex<NoticeFocus>>,
     /// Sent as `Leep-Notices` when set: the lowest level wanted, or `off`.
     notice_level: Option<String>,
     /// Sent as `Leep-Target-Ref` on changeset creates: the working copy's
@@ -419,6 +423,7 @@ impl Client {
             refusal_retries: true,
             session: Arc::default(),
             notices: Arc::default(),
+            focus: Arc::default(),
             notice_level: std::env::var(NOTICE_LEVEL_ENV)
                 .ok()
                 .map(|v| v.trim().to_string())
@@ -570,7 +575,26 @@ impl Client {
     /// Forget the gathered notices `shown` says were already shown (in a
     /// context pack printed with them), so none is said twice.
     pub fn forget_notices(&self, shown: impl Fn(&Notice) -> bool) {
-        self.notices.lock().unwrap().retain(|n| !shown(n));
+        let gone: Vec<Notice> = {
+            let mut all = self.notices.lock().unwrap();
+            let (gone, kept) = std::mem::take(&mut *all).into_iter().partition(&shown);
+            *all = kept;
+            gone
+        };
+        self.focus.lock().unwrap().listed.extend(gone);
+    }
+
+    /// Share `focus`, filled in as the command runs: the files a create
+    /// changes and the overlaps a command lists (ADR 0096, "The CLI says
+    /// each notice once").
+    pub fn with_notice_focus(mut self, focus: Arc<Mutex<NoticeFocus>>) -> Self {
+        self.focus = focus;
+        self
+    }
+
+    /// Narrow the notices the command shows to `paths`.
+    pub fn notices_about(&self, paths: impl IntoIterator<Item = String>) {
+        self.focus.lock().unwrap().about(paths);
     }
 
     /// Gather notices into `sink`, shared with other clients of one command.
@@ -762,6 +786,7 @@ impl Client {
             req = req.header(TARGET_REF_HEADER, t);
         }
         let r: CreateChangesetResponse = self.json(req)?;
+        self.notices_about(cs.changes.keys().map(|p| p.as_str().to_string()));
         self.gather(r.notices);
         Ok(r.id)
     }
@@ -970,10 +995,14 @@ impl Client {
 
     /// `GET /v1/sessions/{id}/overlaps`.
     pub fn session_overlaps(&self, id: u64) -> Result<OverlapsResponse> {
-        self.json(
+        let r: OverlapsResponse = self.json(
             self.http
                 .get(self.url(&format!("/v1/sessions/{id}/overlaps"))),
-        )
+        )?;
+        // Listed in full by the caller: no notice repeats one of them.
+        let mut focus = self.focus.lock().unwrap();
+        focus.listed.extend(r.overlaps.iter().cloned());
+        Ok(r)
     }
 
     /// `GET /v1/sessions/{id}`.
