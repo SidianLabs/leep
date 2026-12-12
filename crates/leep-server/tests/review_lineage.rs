@@ -20,26 +20,21 @@ use leep_server::auth::{hash_token, Auth};
 use leep_server::review::{ReviewPolicy, ReviewService};
 use tower::ServiceExt;
 
-/// An orchestrator, two workers it spawned, a worker's own child, and a
-/// stranger. File tokens named like delegated identities: the rule reads
-/// lineage from the name.
-const NAMES: [&str; 6] = [
-    "orch",
-    "orch/w1",
-    "orch/w2",
-    "orch/w1/sub",
-    "other",
-    "orchid",
-];
+/// File tokens: an orchestrator that may spawn, a stranger, and a name that
+/// only shares a prefix with the orchestrator's.
+const FILE_NAMES: [&str; 3] = ["orch", "other", "orchid"];
 
-fn token(name: &str) -> String {
-    format!("tok-{}", name.replace('/', "-"))
+fn file_token(name: &str) -> String {
+    format!("tok-{name}")
 }
 
 fn auth() -> Auth {
-    let tokens: Vec<_> = NAMES
+    let tokens: Vec<_> = FILE_NAMES
         .iter()
-        .map(|n| serde_json::json!({ "name": n, "role": "write", "hash": hash_token(&token(n)) }))
+        .map(|n| {
+            serde_json::json!({ "name": n, "role": "write", "hash": hash_token(&file_token(n)),
+                                "spawn": *n == "orch" })
+        })
         .collect();
     Auth::parse(&serde_json::json!({ "tokens": tokens }).to_string()).unwrap()
 }
@@ -47,6 +42,10 @@ fn auth() -> Auth {
 struct Api {
     app: Router,
     repo: Repo,
+    /// Every principal's bearer token: the file tokens, and the delegated
+    /// identities (ADR 0112) spawned in `new`: `orch/w1`, `orch/w2` and
+    /// `orch/w1/sub`. Lineage is read from these names.
+    tokens: BTreeMap<String, String>,
 }
 
 struct Reply {
@@ -70,11 +69,33 @@ impl Api {
         let policy = ReviewPolicy::parse(policy).unwrap();
         let svc = Arc::new(
             ReviewService::new(auth().reviewers(), policy.rules)
-                .with_lineage_siblings(policy.lineage_siblings),
+                .with_lineage_siblings(policy.lineage_siblings)
+                .with_delegated_roots(auth().review_roots()),
         );
         let app =
             leep_server::router_with_review(repo.clone(), 1 << 20, Some(auth()), None, Some(svc));
-        let api = Api { app, repo };
+        let tokens = FILE_NAMES
+            .iter()
+            .map(|n| (n.to_string(), file_token(n)))
+            .collect();
+        let mut api = Api { app, repo, tokens };
+        // Two workers spawned by the orchestrator, and a worker's own child.
+        for (parent, name, spawn) in [
+            ("orch", "w1", true),
+            ("orch", "w2", false),
+            ("orch/w1", "sub", false),
+        ] {
+            let body = serde_json::json!({ "name": name, "review": true, "spawn": spawn });
+            let r = api.post("/v1/agents", parent, &body).await;
+            assert_eq!(
+                r.status,
+                StatusCode::CREATED,
+                "{}",
+                String::from_utf8_lossy(&r.body)
+            );
+            let child: SpawnAgentResponse = serde_json::from_slice(&r.body).unwrap();
+            api.tokens.insert(format!("{parent}/{name}"), child.token);
+        }
         let base = api.commit(&[], None, "a", "0\n").await;
         assert!(api
             .repo
@@ -123,7 +144,10 @@ impl Api {
             .method(Method::POST)
             .uri(uri)
             .header("content-type", "application/json")
-            .header(header::AUTHORIZATION, format!("Bearer {}", token(who)))
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", self.tokens[who]),
+            )
             .body(Body::from(serde_json::to_vec(body).unwrap()))
             .unwrap();
         let resp = self.app.clone().oneshot(req).await.unwrap();

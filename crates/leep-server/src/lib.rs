@@ -5,6 +5,7 @@
 // reader of stdout has gone instead of panicking like `println!`.
 #![warn(clippy::print_stdout)]
 
+mod agents;
 pub mod auth;
 pub mod auto_compact;
 pub mod background_repack;
@@ -312,6 +313,8 @@ pub fn router_with_read_classes(
         .route("/v1/health", get(health))
         .route("/v1/ready", get(ready).with_state(ready_state))
         .route("/v1/whoami", get(whoami))
+        .route("/v1/agents", get(agents::list).post(agents::spawn))
+        .route("/v1/agents/{*name}", axum::routing::delete(agents::revoke))
         .route("/v1/blobs/missing", post(missing_blobs))
         .route("/v1/blobs/batch", post(blob_batch))
         .route("/v1/blobs/{hash}", get(get_blob).put(put_blob))
@@ -394,7 +397,10 @@ pub fn router_with_read_classes(
     // and before any body is read.
     let router = router.layer(middleware::from_fn(guard::check));
     // Next in, so a rejected request never has its body read.
-    let router = router.layer(middleware::from_fn(auth::require_token));
+    let router = router.layer(middleware::from_fn_with_state(
+        repo.clone(),
+        auth::require_token,
+    ));
     // Outside both: the request keeps this config snapshot to its end.
     let router = router.layer(middleware::from_fn_with_state(config, reload::snapshot));
     let router = router
@@ -741,6 +747,9 @@ async fn whoami(auth::MaybePrincipal(who): auth::MaybePrincipal) -> Json<WhoAmIR
             author: p.author,
             kind: Some(p.kind.as_str().to_string()),
             checks: p.checks,
+            lineage: p.lineage,
+            grants: Some(p.grants),
+            expires: p.expires,
         },
         None => WhoAmIResponse::default(),
     })
@@ -1377,6 +1386,10 @@ async fn post_ref(
     Path(name): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
+    let target = name.strip_suffix(REBASE_ONTO_SUFFIX).unwrap_or(&name);
+    if let Some(refused) = agents::ref_scope(who.0.as_ref(), target, "move") {
+        return Ok(refused);
+    }
     match name.strip_suffix(REBASE_ONTO_SUFFIX) {
         Some(name) => {
             rebase_onto(
@@ -1452,6 +1465,11 @@ async fn cas_ref(
     body: Bytes,
 ) -> ApiResult<Response> {
     let req: CasRefRequest = parse_json(&body)?;
+    if let Some(new) = req.new {
+        if let Some(refused) = agents::path_scope(&repo, who.as_ref(), new).await? {
+            return Ok(refused);
+        }
+    }
     let ctx = ref_context(who.as_ref(), &req)?;
     // One policy snapshot for the whole move: protection, forward-only, checks.
     let repo = repo.with_land_policy_replaced(config.land_policy.clone());
@@ -1910,6 +1928,13 @@ async fn land(
     body: Bytes,
 ) -> ApiResult<Response> {
     let req: LandRequest = parse_json(&body)?;
+    // Scopes (ADR 0112) before any work, on whichever server takes it.
+    if let Some(refused) = agents::ref_scope(who.as_ref(), &req.target_ref, "land on") {
+        return Ok(refused);
+    }
+    if let Some(refused) = agents::path_scope(&repo, who.as_ref(), req.changeset).await? {
+        return Ok(refused);
+    }
     // The policy the request arrived under, even if the body took a while or
     // a reload happened since; `land` keeps it across its retries.
     let repo = repo.with_land_policy_replaced(config.land_policy.clone());

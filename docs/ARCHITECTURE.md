@@ -1717,6 +1717,20 @@ front of the server; bearer tokens are otherwise visible on the wire.
 The CLI reads the token from `--token`, `LEEP_TOKEN`, or `.leep/config.json`.
 The CLI retries a rate-limited `GET` (429) a few times, honoring `Retry-After`.
 
+**Delegated identities** ([ADR 0112](adr/0112-delegated-agent-identities.md)).
+A token with `"spawn": true` creates child identities, `<parent>/<name>`,
+with `POST /v1/agents`; the child's token is returned once and only its
+digest is stored, in the metadata store's `agent_identities` table
+(`leep_core::agent::IdentityStore`, migration 0012), so no reload is
+needed. The middleware tries the tokens file first, then the table by
+digest; a child's grants (role, ref patterns, path scopes, checks, review,
+spawn, expiry) are never wider than its parent's, are narrowed again by its
+root entry on every request, and end with a revocation of it or any
+ancestor (`DELETE /v1/agents/{name}`, one statement over the name's key
+range). Ref patterns are enforced at land, ref CAS and checks post; path
+scopes at land and ref CAS, over the changesets the caller's lineage
+created. Spawns and revokes are `agent.*` events.
+
 **Signed changesets** ([ADR 0010](adr/0010-signed-changesets.md)). A changeset's
 id covers its whole encoding, so a signature cannot live inside it. Ed25519
 signatures over `b"leep-changeset-signature-v1\0" ‖ id` are stored as

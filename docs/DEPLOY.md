@@ -318,6 +318,51 @@ Clients pass the token with `LEEP_TOKEN`, `leep --token` or
 re-read on SIGHUP, so tokens can be rotated and revoked without a restart
 ([Reloading config](#reloading-config)).
 
+### Delegated agent identities
+
+An orchestrator that starts many agents should not share its token with
+them. Give it `"spawn": true` instead (role `write`; ADR 0112), and,
+usually, a scope:
+
+```json
+{ "name": "orch", "role": "write", "hash": "blake3:...", "spawn": true,
+  "expires": "2027-01-31T00:00:00Z",
+  "refs": ["review/*"], "paths": ["crates", "docs"] }
+```
+
+It then makes one identity per worker with `POST /v1/agents`
+(`{"name": "w17", "ttl": 7200, "paths": ["crates/leep-cli"]}`), which
+returns the token of `orch/w17` once. Workers authenticate with it like any
+token; nothing is written to the tokens file and nothing is reloaded. A
+child never gets more than its parent: same or narrower role, ref patterns
+(`refs`, exact names or a prefix ending in `*`) and path scopes (`paths`),
+only checks the parent may post, review or spawn only if the parent may,
+and an expiry no later than the parent's (default one hour). A request for
+more is refused with the rule it broke. `GET /v1/agents` lists an
+identity's descendants and `DELETE /v1/agents/{name}` revokes one and all
+of its own; `GET /v1/whoami` shows `lineage`, `grants` and `expires`.
+
+What operators should know:
+
+- The identities live in the metadata store (migration 0012), so every
+  server sharing the database sees a spawn or a revoke on its next request.
+- Removing the root entry from the tokens file, letting it expire, or
+  taking away its `spawn` ends every identity below it on the next request
+  (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.
+- `refs` and `paths` on any entry, delegated or not, are enforced at land,
+  ref moves and checks posts (403 `out_of_scope`). A path scope applies to
+  changesets the identity or its descendants created, not to history it
+  merely carries.
+- A child with `"review": true` (only if its parent may review) is a
+  reviewer while it lives, provided its root entry may write, review and
+  spawn. Tokens-file names may not contain `/`.
+- Spawns and revokes are `agent.spawned` and `agent.revoked` events; the
+  rows are kept, revoked or expired, as the record, so a name is never
+  reused.
+- Delegated identities are not in snapshots: a restore ends them all.
+- Upgrade every server before a tokens file uses `spawn`, `refs` or
+  `paths`: older servers refuse fields they do not know.
+
 **Without a tokens file** the server serves only requests that look local:
 their host (the `Host` header, or the HTTP/2 authority) must be `localhost`
 or an IP address, and they must carry no `Origin` header; anything else is

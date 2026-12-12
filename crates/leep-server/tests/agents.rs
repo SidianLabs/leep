@@ -1,0 +1,819 @@
+//! Delegated agent identities (ADR 0112) through the HTTP API: spawn,
+//! list, revoke, expiry, the auth lookup and scope enforcement.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{header, Method, Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use leep_core::api::*;
+use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
+use leep_derive::Repo;
+use leep_server::auth::{hash_token, Auth};
+use tower::ServiceExt;
+
+const ORCH: &str = "orchestrator-token-for-tests";
+const PLAIN: &str = "plain-write-token-for-tests";
+const SCOPED: &str = "scoped-orchestrator-token";
+
+fn auth() -> Auth {
+    Auth::parse(
+        &serde_json::json!({ "tokens": [
+            { "name": "orch", "role": "write", "hash": hash_token(ORCH), "spawn": true,
+              "checks": ["test"], "author": "Orch <o@example.com>" },
+            { "name": "plain", "role": "write", "hash": hash_token(PLAIN) },
+            { "name": "lead", "role": "write", "hash": hash_token(SCOPED), "spawn": true,
+              "refs": ["review/lead-*"], "paths": ["src"], "review": false },
+        ]})
+        .to_string(),
+    )
+    .unwrap()
+}
+
+fn app() -> Router {
+    app_and_repo().0
+}
+
+/// The router and a handle on its repository, which shares its events.
+fn app_and_repo() -> (Router, Repo) {
+    let repo = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    (
+        leep_server::router_with_auth(repo.clone(), 1 << 20, Some(auth())),
+        repo,
+    )
+}
+
+struct Reply {
+    status: StatusCode,
+    body: serde_json::Value,
+}
+
+impl Reply {
+    fn code(&self) -> &str {
+        self.body["code"].as_str().unwrap_or_default()
+    }
+    fn msg(&self) -> &str {
+        self.body["error"].as_str().unwrap_or_default()
+    }
+    fn of<T: serde::de::DeserializeOwned>(&self) -> T {
+        serde_json::from_value(self.body.clone()).unwrap()
+    }
+}
+
+async fn call(app: &Router, method: Method, uri: &str, token: &str, body: Vec<u8>) -> Reply {
+    let ty = if method == Method::PUT {
+        "application/octet-stream"
+    } else {
+        "application/json"
+    };
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", ty)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(body))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    Reply {
+        status,
+        body: serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    }
+}
+
+async fn spawn(app: &Router, token: &str, req: serde_json::Value) -> Reply {
+    call(
+        app,
+        Method::POST,
+        "/v1/agents",
+        token,
+        serde_json::to_vec(&req).unwrap(),
+    )
+    .await
+}
+
+/// Spawn `name` under the token's identity and answer the child's token.
+async fn child(app: &Router, token: &str, req: serde_json::Value) -> String {
+    let r = spawn(app, token, req).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    r.of::<SpawnAgentResponse>().token
+}
+
+async fn whoami(app: &Router, token: &str) -> Reply {
+    call(app, Method::GET, "/v1/whoami", token, vec![]).await
+}
+
+/// Store a changeset changing `path` on `parents`, created by `token`.
+async fn commit(app: &Router, token: &str, parents: Vec<ChangesetId>, path: &str) -> ChangesetId {
+    let data = path.as_bytes().to_vec();
+    let h = Hash::of_blob(&data);
+    let r = call(app, Method::PUT, &format!("/v1/blobs/{h}"), token, data).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+    let cs = Changeset {
+        parents,
+        author: "t".into(),
+        timestamp: 1,
+        message: path.into(),
+        changes: [(
+            RepoPath::new(path).unwrap(),
+            FileChange::Modify {
+                content: h,
+                kind: FileKind::Regular,
+                size: path.len() as u64,
+            },
+        )]
+        .into(),
+        extra: Default::default(),
+    };
+    let r = call(
+        app,
+        Method::POST,
+        "/v1/changesets",
+        token,
+        serde_json::to_vec(&cs).unwrap(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r.of::<CreateChangesetResponse>().id
+}
+
+async fn land(app: &Router, token: &str, id: ChangesetId, target: &str) -> Reply {
+    call(
+        app,
+        Method::POST,
+        "/v1/land",
+        token,
+        serde_json::to_vec(&LandRequest {
+            changeset: id,
+            target_ref: target.into(),
+            create: Some(true),
+            land_id: None,
+        })
+        .unwrap(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn spawn_authenticates_the_child_and_whoami_shows_its_lineage() {
+    let app = app();
+    let r = spawn(&app, ORCH, serde_json::json!({ "name": "w1", "ttl": 600 })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let s: SpawnAgentResponse = r.of();
+    assert_eq!(s.agent.name, "orch/w1");
+    assert_eq!(s.agent.parent, "orch");
+    assert_eq!(s.agent.state, "live");
+    assert_eq!(s.lineage, ["orch", "orch/w1"]);
+    assert_eq!(s.token.len(), 64);
+    // Least by default: write inherited, no checks, no review, no spawn.
+    assert!(s.agent.grants.is_write());
+    assert!(s.agent.grants.checks.is_empty() && !s.agent.grants.review && !s.agent.grants.spawn);
+    assert_eq!(s.agent.expires - s.agent.created, 600);
+
+    let w: WhoAmIResponse = whoami(&app, &s.token).await.of();
+    assert_eq!(w.name.as_deref(), Some("orch/w1"));
+    assert_eq!(w.role.as_deref(), Some("write"));
+    assert_eq!(w.kind.as_deref(), Some("agent"));
+    assert_eq!(w.lineage, ["orch", "orch/w1"]);
+    assert_eq!(w.expires, Some(s.agent.expires));
+    // The author is the parent's, for the CLI to stamp on commits.
+    assert_eq!(w.author.as_deref(), Some("Orch <o@example.com>"));
+    let root: WhoAmIResponse = whoami(&app, ORCH).await.of();
+    assert_eq!(root.lineage, ["orch"]);
+    assert!(root.grants.unwrap().spawn);
+
+    // The child works: it may write, and what it creates is its own.
+    let id = commit(&app, &s.token, vec![], "a.txt").await;
+    let r = land(&app, &s.token, id, "review/w1").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Names are never reused, and segments are checked.
+    let r = spawn(&app, ORCH, serde_json::json!({ "name": "w1" })).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    assert!(r.msg().contains("agent name already used"), "{}", r.msg());
+    for bad in ["W1", "a/b", "", "-x"] {
+        let r = spawn(&app, ORCH, serde_json::json!({ "name": bad })).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad:?}: {}", r.body);
+    }
+    // A token without the grant may not spawn, nor may a child it gave none.
+    for t in [PLAIN, s.token.as_str()] {
+        let r = spawn(&app, t, serde_json::json!({ "name": "x" })).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+        assert!(r.msg().contains("\"spawn\" grant"), "{}", r.msg());
+    }
+    // A GitHub login rides along for the mirror; review_for is a grant.
+    let r = spawn(
+        &app,
+        ORCH,
+        serde_json::json!({ "name": "gh", "github": "octo-cat" }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let l: ListAgentsResponse = call(&app, Method::GET, "/v1/agents", ORCH, vec![])
+        .await
+        .of();
+    assert_eq!(
+        l.agents
+            .iter()
+            .find(|a| a.name == "orch/gh")
+            .unwrap()
+            .github
+            .as_deref(),
+        Some("octo-cat")
+    );
+    let r = spawn(
+        &app,
+        ORCH,
+        serde_json::json!({ "name": "gh2", "github": "-bad-" }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let r = spawn(
+        &app,
+        ORCH,
+        serde_json::json!({ "name": "rf", "review_for": true }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert!(r.msg().contains("(review_for)"), "{}", r.msg());
+    // An unknown token is still a plain 401.
+    let r = whoami(&app, &"0".repeat(64)).await;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::UNAUTHORIZED, "unauthorized")
+    );
+}
+
+/// A child asking for anything its parent lacks is refused with the rule;
+/// so is a grandchild asking for what its parent was not given.
+#[tokio::test]
+async fn a_child_may_not_widen_its_grants() {
+    let app = app();
+    let cases = [
+        (
+            serde_json::json!({ "name": "c1", "checks": ["clippy"] }),
+            "checks",
+        ),
+        (
+            serde_json::json!({ "name": "c2", "review": true, "ttl": 60 }),
+            "review",
+        ),
+        (
+            serde_json::json!({ "name": "c3", "refs": ["main"] }),
+            "refs",
+        ),
+        (
+            serde_json::json!({ "name": "c4", "paths": ["docs"] }),
+            "paths",
+        ),
+        (serde_json::json!({ "name": "c5", "paths": ["."] }), "paths"),
+        (
+            serde_json::json!({ "name": "c6", "refs": ["review/*"] }),
+            "refs",
+        ),
+    ];
+    // `lead` is scoped to review/lead-* and src, and may not review.
+    for (req, rule) in &cases {
+        let r = spawn(&app, SCOPED, req.clone()).await;
+        assert_eq!(
+            r.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{rule}: {}",
+            r.body
+        );
+        assert!(
+            r.msg().contains("spawn would widen grants") && r.msg().contains(&format!("({rule})")),
+            "{rule}: {}",
+            r.msg()
+        );
+    }
+    // Narrower is fine, and the grandchild is held to the child.
+    let mid = child(
+        &app,
+        SCOPED,
+        serde_json::json!({ "name": "mid", "role": "write", "spawn": true,
+                            "refs": ["review/lead-x*"], "paths": ["src/a"] }),
+    )
+    .await;
+    let r = spawn(
+        &app,
+        &mid,
+        serde_json::json!({ "name": "g", "paths": ["src"] }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert!(r.msg().contains("(paths)"), "{}", r.msg());
+    let r = spawn(
+        &app,
+        &mid,
+        serde_json::json!({ "name": "g", "spawn": true, "role": "read" }),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::BAD_REQUEST,
+        "spawn needs write: {}",
+        r.body
+    );
+    let ro = child(
+        &app,
+        &mid,
+        serde_json::json!({ "name": "ro", "role": "read" }),
+    )
+    .await;
+    let w: WhoAmIResponse = whoami(&app, &ro).await.of();
+    assert_eq!(w.lineage, ["lead", "lead/mid", "lead/mid/ro"]);
+    let g = w.grants.unwrap();
+    assert_eq!(
+        (g.role.as_str(), g.refs.as_slice()),
+        ("read", &["review/lead-x*".to_string()][..])
+    );
+    assert_eq!(g.paths, ["src/a"]);
+    // A read identity is refused writes like a read token.
+    let r = call(&app, Method::POST, "/v1/land", &ro, b"{}".to_vec()).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+}
+
+#[tokio::test]
+async fn an_expired_parent_takes_its_children_with_it() {
+    let app = app();
+    let parent = child(
+        &app,
+        ORCH,
+        serde_json::json!({ "name": "short", "ttl": 2, "spawn": true }),
+    )
+    .await;
+    // Asking to outlive the parent is refused; the default stops with it.
+    let r = spawn(
+        &app,
+        &parent,
+        serde_json::json!({ "name": "long", "ttl": 3600 }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.body);
+    assert!(r.msg().contains("(expiry)"), "{}", r.msg());
+    let r = spawn(&app, &parent, serde_json::json!({ "name": "kid" })).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let kid: SpawnAgentResponse = r.of();
+    let p: WhoAmIResponse = whoami(&app, &parent).await.of();
+    assert_eq!(Some(kid.agent.expires), p.expires);
+    assert_eq!(whoami(&app, &kid.token).await.status, StatusCode::OK);
+
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    for t in [&parent, &kid.token] {
+        let r = whoami(&app, t).await;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::UNAUTHORIZED, "token_expired"),
+            "{}",
+            r.body
+        );
+    }
+    let l: ListAgentsResponse = call(&app, Method::GET, "/v1/agents", ORCH, vec![])
+        .await
+        .of();
+    let states: Vec<(&str, &str)> = l
+        .agents
+        .iter()
+        .map(|a| (a.name.as_str(), a.state.as_str()))
+        .collect();
+    assert_eq!(
+        states,
+        [("orch/short", "expired"), ("orch/short/kid", "expired")]
+    );
+}
+
+#[tokio::test]
+async fn a_grandparent_revokes_a_grandchild_and_its_descendants() {
+    let (app, repo) = app_and_repo();
+    let tail = call(&app, Method::GET, "/v1/events", ORCH, vec![])
+        .await
+        .body["next"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let a = child(
+        &app,
+        ORCH,
+        serde_json::json!({ "name": "a", "spawn": true }),
+    )
+    .await;
+    let b = child(&app, &a, serde_json::json!({ "name": "b", "spawn": true })).await;
+    let c = child(&app, &b, serde_json::json!({ "name": "c" })).await;
+    let sib = child(&app, &a, serde_json::json!({ "name": "bb" })).await;
+    let l: ListAgentsResponse = call(&app, Method::GET, "/v1/agents", &a, vec![]).await.of();
+    let names: Vec<&str> = l.agents.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["orch/a/b", "orch/a/b/c", "orch/a/bb"]);
+    // Pages.
+    let l: ListAgentsResponse = call(&app, Method::GET, "/v1/agents?limit=2", ORCH, vec![])
+        .await
+        .of();
+    assert_eq!(l.agents.len(), 2);
+    let l2: ListAgentsResponse = call(
+        &app,
+        Method::GET,
+        &format!("/v1/agents?limit=2&after={}", l.next.unwrap()),
+        ORCH,
+        vec![],
+    )
+    .await
+    .of();
+    assert_eq!(
+        l2.agents
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect::<Vec<_>>(),
+        ["orch/a/b/c", "orch/a/bb"]
+    );
+
+    // Nobody revokes outside their own lineage, and it reads as absent.
+    for (t, name) in [
+        (PLAIN, "orch/a/b"),
+        (&b as &str, "orch/a/bb"),
+        (&c, "orch/a/b"),
+    ] {
+        let r = call(
+            &app,
+            Method::DELETE,
+            &format!("/v1/agents/{name}"),
+            t,
+            vec![],
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{t}: {}", r.body);
+    }
+    // The grandparent revokes its grandchild by its full name.
+    let r = call(&app, Method::DELETE, "/v1/agents/orch/a/b", ORCH, vec![]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let rv: RevokeAgentResponse = r.of();
+    assert_eq!(rv.revoked, ["orch/a/b", "orch/a/b/c"]);
+    for t in [&b, &c] {
+        let r = whoami(&app, t).await;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::UNAUTHORIZED, "token_revoked"),
+            "{}",
+            r.body
+        );
+        assert!(r.msg().contains("revoked by \"orch\""), "{}", r.msg());
+    }
+    // The rest of the lineage is untouched; a second revoke changes nothing.
+    assert_eq!(whoami(&app, &a).await.status, StatusCode::OK);
+    assert_eq!(whoami(&app, &sib).await.status, StatusCode::OK);
+    let r = call(&app, Method::DELETE, "/v1/agents/a/b", ORCH, vec![]).await;
+    assert!(r.of::<RevokeAgentResponse>().revoked.is_empty());
+    // Relative to the caller.
+    let r = call(&app, Method::DELETE, "/v1/agents/bb", &a, vec![]).await;
+    assert_eq!(r.of::<RevokeAgentResponse>().revoked, ["orch/a/bb"]);
+    // A revoked name stays taken.
+    let r = spawn(&app, &a, serde_json::json!({ "name": "b" })).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
+    // Both are in the event log with the revoker as the actor.
+    repo.flush_events().await.unwrap();
+    let r = call(
+        &app,
+        Method::GET,
+        &format!("/v1/events?after={tail}&kinds=agent.revoked,agent.spawned"),
+        ORCH,
+        vec![],
+    )
+    .await;
+    let seen: Vec<(String, String, String)> = r.body["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            let s = |k: &str| e[k].as_str().unwrap_or_default().to_string();
+            (s("kind"), s("principal"), s("subject"))
+        })
+        .collect();
+    let want = |k: &str, p: &str, s: &str| (k.to_string(), p.to_string(), s.to_string());
+    assert!(
+        seen.contains(&want("agent.spawned", "orch/a", "agent:orch/a/b")),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&want("agent.revoked", "orch", "agent:orch/a/b")),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&want("agent.revoked", "orch/a", "agent:orch/a/bb")),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
+async fn scopes_are_enforced_at_land_ref_cas_and_checks() {
+    let app = app();
+    let w = child(
+        &app,
+        SCOPED,
+        serde_json::json!({ "name": "w", "refs": ["review/lead-w*"], "paths": ["src/w"] }),
+    )
+    .await;
+    // Base history by someone else, outside the scope: not the worker's to
+    // answer for.
+    let base = commit(&app, PLAIN, vec![], "docs/readme").await;
+    assert_eq!(land(&app, PLAIN, base, "main").await.status, StatusCode::OK);
+
+    let ok = commit(&app, &w, vec![base], "src/w/lib.rs").await;
+    let r = land(&app, &w, ok, "main").await;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::FORBIDDEN, "out_of_scope"),
+        "{}",
+        r.body
+    );
+    assert!(
+        r.msg().contains("ref scope") && r.msg().contains("\"main\""),
+        "{}",
+        r.msg()
+    );
+    let r = land(&app, &w, ok, "review/lead-w1").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // A path outside the scope, even under a commit that is inside it.
+    let bad = commit(&app, &w, vec![ok], "src/other.rs").await;
+    let top = commit(&app, &w, vec![bad], "src/w/more.rs").await;
+    let r = land(&app, &w, top, "review/lead-w1").await;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::FORBIDDEN, "out_of_scope"),
+        "{}",
+        r.body
+    );
+    assert!(
+        r.msg().contains("\"src/other.rs\"") && r.msg().contains("path scope"),
+        "{}",
+        r.msg()
+    );
+    // The parent's scope covers it, so the parent may land its child's work.
+    let r = land(&app, SCOPED, top, "review/lead-w1").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Ref CAS: the ref scope, and the path scope of what the new value brings.
+    let cas = |expected: Option<ChangesetId>, new: Option<ChangesetId>| {
+        serde_json::to_vec(&CasRefRequest {
+            expected,
+            new,
+            operation: None,
+            message: None,
+        })
+        .unwrap()
+    };
+    let r = call(
+        &app,
+        Method::POST,
+        "/v1/refs/main",
+        &w,
+        cas(Some(base), Some(ok)),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::FORBIDDEN, "out_of_scope"),
+        "{}",
+        r.body
+    );
+    let r = call(
+        &app,
+        Method::POST,
+        "/v1/refs/review/lead-w2",
+        &w,
+        cas(None, Some(top)),
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::FORBIDDEN, "out_of_scope"),
+        "{}",
+        r.body
+    );
+    let r = call(
+        &app,
+        Method::POST,
+        "/v1/refs/review/lead-w2",
+        &w,
+        cas(None, Some(ok)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // Someone else's history only: nothing the worker wrote, so allowed.
+    let r = call(
+        &app,
+        Method::POST,
+        "/v1/refs/review/lead-w3",
+        &w,
+        cas(None, Some(base)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Checks: a ref-scoped poster attests only what its refs hold.
+    let ci = child(
+        &app,
+        ORCH,
+        serde_json::json!({ "name": "ci", "checks": ["test"], "refs": ["review/*"] }),
+    )
+    .await;
+    let post = serde_json::json!({ "check": "test", "outcome": "pass" })
+        .to_string()
+        .into_bytes();
+    let r = call(
+        &app,
+        Method::POST,
+        &format!("/v1/changesets/{base}/checks"),
+        &ci,
+        post.clone(),
+    )
+    .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "held by review/lead-w3: {}",
+        r.body
+    );
+    let other = commit(&app, PLAIN, vec![base], "x").await;
+    assert_eq!(
+        land(&app, PLAIN, other, "main").await.status,
+        StatusCode::OK
+    );
+    let r = call(
+        &app,
+        Method::POST,
+        &format!("/v1/changesets/{other}/checks"),
+        &ci,
+        post,
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::FORBIDDEN, "out_of_scope"),
+        "{}",
+        r.body
+    );
+}
+
+/// A merge the scoped worker makes may bring in others' paths unchanged;
+/// only what it writes itself is held to its scope.
+#[tokio::test]
+async fn a_merge_is_held_only_to_what_it_writes() {
+    let app = app();
+    let w = child(
+        &app,
+        SCOPED,
+        serde_json::json!({ "name": "m", "paths": ["src"] }),
+    )
+    .await;
+    let base = commit(&app, PLAIN, vec![], "docs/a").await;
+    let theirs = commit(&app, PLAIN, vec![base], "docs/b").await;
+    let mine = commit(&app, &w, vec![base], "src/x").await;
+    // The merge, relative to its first parent, adds docs/b as theirs has it.
+    let h = Hash::of_blob(b"docs/b");
+    let merge = |content: Hash| Changeset {
+        parents: vec![mine, theirs],
+        author: "t".into(),
+        timestamp: 2,
+        message: "merge".into(),
+        changes: [(
+            RepoPath::new("docs/b").unwrap(),
+            FileChange::Modify {
+                content,
+                kind: FileKind::Regular,
+                size: 6,
+            },
+        )]
+        .into(),
+        extra: Default::default(),
+    };
+    let r = call(
+        &app,
+        Method::POST,
+        "/v1/changesets",
+        &w,
+        serde_json::to_vec(&merge(h)).unwrap(),
+    )
+    .await;
+    let m = r.of::<CreateChangesetResponse>().id;
+    let r = land(&app, &w, m, "review/lead-m").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // Writing its own content there instead is out of scope.
+    let other = Hash::of_blob(b"mine!!");
+    let r = call(
+        &app,
+        Method::PUT,
+        &format!("/v1/blobs/{other}"),
+        &w,
+        b"mine!!".to_vec(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = call(
+        &app,
+        Method::POST,
+        "/v1/changesets",
+        &w,
+        serde_json::to_vec(&merge(other)).unwrap(),
+    )
+    .await;
+    let m2 = r.of::<CreateChangesetResponse>().id;
+    let r = land(&app, &w, m2, "review/lead-m2").await;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::FORBIDDEN, "out_of_scope"),
+        "{}",
+        r.body
+    );
+}
+
+/// A delegated identity with the `review` grant reviews like a tokens-file
+/// reviewer: its verdict is listed and it may be asked; once revoked, its
+/// verdict stops counting on the next read.
+#[tokio::test]
+async fn delegated_reviewers_count_until_revoked() {
+    let app = app();
+    let reviewer = child(
+        &app,
+        ORCH,
+        serde_json::json!({ "name": "rev", "review": true }),
+    )
+    .await;
+    let mute = child(&app, ORCH, serde_json::json!({ "name": "mute" })).await;
+    let base = commit(&app, PLAIN, vec![], "base").await;
+    assert_eq!(land(&app, PLAIN, base, "main").await.status, StatusCode::OK);
+    let id = commit(&app, PLAIN, vec![base], "f").await;
+    let approve = serde_json::to_vec(&AddReviewRequest {
+        verdict: leep_core::review::Verdict::Approve,
+        comment: "ok".into(),
+        reviewer: None,
+        source: None,
+    })
+    .unwrap();
+    let uri = format!("/v1/changesets/{id}/reviews");
+    let r = call(&app, Method::POST, &uri, &mute, approve.clone()).await;
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "no review grant: {}",
+        r.body
+    );
+    let r = call(&app, Method::POST, &uri, &reviewer, approve).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let listed = |r: Reply| -> Vec<String> {
+        r.of::<ReviewsResponse>()
+            .reviews
+            .into_iter()
+            .map(|e| e.review.reviewer)
+            .collect()
+    };
+    assert_eq!(
+        listed(call(&app, Method::GET, &uri, PLAIN, vec![]).await),
+        ["orch/rev"]
+    );
+    // It may be asked for a review; one without the grant may not.
+    let ask = |who: &str| {
+        serde_json::to_vec(&CreateReviewRequest {
+            changeset: id,
+            target_ref: "main".into(),
+            reviewers: vec![who.into()],
+            message: String::new(),
+        })
+        .unwrap()
+    };
+    let r = call(
+        &app,
+        Method::POST,
+        "/v1/review-requests",
+        PLAIN,
+        ask("orch/rev"),
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.body);
+    let r = call(
+        &app,
+        Method::POST,
+        "/v1/review-requests",
+        PLAIN,
+        ask("orch/mute"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let l = call(&app, Method::GET, "/v1/review-requests", PLAIN, vec![]).await;
+    assert!(
+        l.body
+            .to_string()
+            .contains("\"approved_by\":[\"orch/rev\"]"),
+        "{}",
+        l.body
+    );
+    // Revoked: the verdict no longer counts.
+    let r = call(&app, Method::DELETE, "/v1/agents/rev", ORCH, vec![]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(listed(call(&app, Method::GET, &uri, PLAIN, vec![]).await).is_empty());
+}
