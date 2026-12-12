@@ -51,12 +51,61 @@ jobs:
       # Every alert in docs/OPERATIONS.md has a runbook in docs/RUNBOOKS.md and the other way round.
       - run: ./scripts/check-runbooks.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      - run: cargo test --workspace --exclude leep-e2e
+      # The e2e tests drive the built binaries. The crash target runs in the
+      # `crash` job; every other leep-e2e test target runs here.
+      - run: cargo build --workspace
+      - name: End-to-end tests, all but crash
+        run: |
+          targets=$(cargo metadata --no-deps --format-version 1 | jq -r '
+            .packages[] | select(.name == "leep-e2e") | .targets[]
+            | select(.kind[0] == "test" and .name != "crash") | "--test=\(.name)"')
+          test -n "$targets"
+          cargo test -p leep-e2e $targets
       - name: Disk usage after the tests
         if: always()
         run: df -h . && du -sh target
       # Compile only, so the benches do not rot.
       - run: cargo bench --no-run -p leep-derive
+
+  # The SIGKILL crash tests run one at a time behind `serial()` and took most
+  # of `test`'s 90 minutes, so they run here, split across two runners. The
+  # second shard skips exactly what the first selects, so every test runs in
+  # exactly one.
+  crash:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: segment
+            args: segment
+          - name: other
+            args: --skip segment
+    name: crash (${{ matrix.name }})
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: leep
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      # Without it the Postgres variants return early and pass without running.
+      LEEP_TEST_POSTGRES_URL: postgres://postgres:leep@localhost:5432/postgres
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: crash
+          save-if: ${{ matrix.name == 'segment' }}
+      - run: cargo build --workspace
+      - run: cargo test -p leep-e2e --test crash -- ${{ matrix.args }}
 
   # The ratio bench (ADR 0081; docs/PERFORMANCE.md, "Ratio bench in CI"):
   # the merge base's server and this change's, built on one runner and run

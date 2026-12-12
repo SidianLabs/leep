@@ -242,13 +242,16 @@ impl Family {
         (1 << COL_BLOB_KEYFRAME) | (1 << COL_TREE_KEYFRAME)
     }
 
-    /// Bit `c` for every column a merge never leaves out, live or not
-    /// (`content-v1`): the keyframes, and the directory filters. A stored
-    /// directory filter must mean its whole subtree's filters are stored
-    /// (`search::index`, `tree_row_unstored`), and filters die from the root
-    /// down in no order a merge can follow, so a dead filter left out could
-    /// leave a stored ancestor (a row, or a value in a segment not
-    /// rewritten) over a subtree with no filter.
+    /// Bit `c` for every column a merge keeps whether retention keeps the
+    /// key live or not (`content-v1`): the keyframes, which the compactor
+    /// leaves out only once no stored patch names them (ADR 0109), and the
+    /// directory filters. A stored directory filter must mean its whole
+    /// subtree's filters are stored (`search::index`, `tree_row_unstored`),
+    /// and filters die from the root down in no order a merge can follow,
+    /// so a dead filter left out could leave a stored ancestor (a row, or a
+    /// value in a segment not rewritten) over a subtree with no filter. An
+    /// expiry round removes them root first instead (ADR 0109,
+    /// `search::filter_expiry`).
     pub fn merge_kept_mask(&self) -> u64 {
         if self.keys != Keys::Content {
             return 0;
@@ -1517,6 +1520,20 @@ pub fn row_value(
 /// parsed: a later column may frame its blocks otherwise; the index checked
 /// that they lie inside the data blob, past its header.
 pub fn read_all(idx: &SegmentIndex, data: &SegmentData) -> Result<Vec<(Hash, u8, Bytes)>> {
+    Ok(read_all_sized(idx, data)?
+        .into_iter()
+        .map(|(k, c, v, _)| (k, c, v))
+        .collect())
+}
+
+/// [`read_all`], each value with about the bytes of the data blob it takes:
+/// its encoding's share of its block's compressed bytes (the block's
+/// compression ratio applied to its raw bytes). The index alone cannot say
+/// it: blocks mix values of very different sizes.
+pub fn read_all_sized(
+    idx: &SegmentIndex,
+    data: &SegmentData,
+) -> Result<Vec<(Hash, u8, Bytes, u32)>> {
     let mut out = Vec::with_capacity(idx.len() * idx.columns.len());
     for (ci, c) in idx.columns.iter().enumerate() {
         if !known_column(idx.family, c.id) {
@@ -1532,7 +1549,14 @@ pub fn read_all(idx: &SegmentIndex, data: &SegmentData) -> Result<Vec<(Hash, u8,
                 }
                 let row = block.row(rank).ok_or_else(|| bad("block short"))?;
                 rank += 1;
-                out.push((idx.key_of(o), c.id, row_value(idx, data, c.id, o, row)?));
+                let b = c.blocks[bi];
+                let size = (row.len() as u64 + 1) * u64::from(b.len) / u64::from(b.raw.max(1));
+                out.push((
+                    idx.key_of(o),
+                    c.id,
+                    row_value(idx, data, c.id, o, row)?,
+                    size.min(u64::from(u32::MAX)) as u32,
+                ));
             }
         }
     }

@@ -194,6 +194,10 @@ pub struct Repo {
     /// read of blobs without a `blob-trigrams-v2` row (ADR 0102), shared by
     /// clones.
     pub(crate) retired_blob_rows: Arc<crate::search::index::RetiredBlobRows>,
+    /// Directory filters this process removed at rest (ADR 0109), counted
+    /// for search retention: a change makes its backfill check every
+    /// current node again.
+    pub(crate) filter_expiries: Arc<std::sync::atomic::AtomicU64>,
     /// Whether tree nodes this handle reads go into the shared node cache:
     /// off for walks over many revisions (search row retention, ADR 0102)
     /// that would evict what queries use.
@@ -586,6 +590,15 @@ impl<V, const BUDGET: usize> SizedCache<V, BUDGET> {
             .insert(hash, value, size, self.budget);
     }
 
+    /// Forget `hash`'s entry, if any.
+    pub(crate) fn remove(&self, hash: &Hash) {
+        let mut m = self.inner.lock().unwrap();
+        if let Some((_, size)) = m.new.remove(hash) {
+            m.new_bytes = m.new_bytes.saturating_sub(size);
+        }
+        m.old.remove(hash);
+    }
+
     /// Bytes the entries hold, as counted when they were inserted.
     #[cfg(test)]
     pub(crate) fn held_bytes(&self) -> usize {
@@ -728,6 +741,7 @@ impl Repo {
             search_pool: None,
             search_flights: Arc::default(),
             retired_blob_rows: Arc::default(),
+            filter_expiries: Arc::default(),
             cache_nodes: true,
             blame_flights: Arc::default(),
             blame_checkpoint_every: crate::blame::CHECKPOINT_EVERY,

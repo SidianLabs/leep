@@ -7,9 +7,10 @@ use bytes::Bytes;
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
 use leep_core::{Changeset, ChangesetId, FileKind, Hash, MetaStore, Result};
 
-use super::index::{BLOB_KIND, RETIRED_BLOB_KIND, TREE_KIND};
+use super::index::{BLOB_KIND, KEYFRAME_KIND, RETIRED_BLOB_KIND, TREE_KIND};
 use super::retention::{RetentionOptions, RetentionState};
 use super::tests::{assert_closed, commit_files, Files};
+use super::trigram::TreeRow;
 use super::SearchQuery;
 use crate::Repo;
 
@@ -882,6 +883,62 @@ async fn a_checked_root_whose_filters_went_is_derived_again() {
     assert_eq!(assert_closed(&r, root, "head again").await, 6);
 }
 
+/// A root filter stored as a patch on a keyframe that is gone (keyframes
+/// expire at rest, ADR 0109) counts as missing, even while this process
+/// still caches the keyframe: the backfill derives the root again, and
+/// the quiet check finds nothing missing after.
+#[tokio::test]
+async fn a_root_patched_on_a_gone_keyframe_is_derived_again() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let ids = chain(&r, 3).await;
+    let head = *ids.last().unwrap();
+    let root = r.root_tree(head).await.unwrap();
+    let row = r
+        .meta()
+        .get_derived(TREE_KIND, &root)
+        .await
+        .unwrap()
+        .unwrap();
+    let TreeRow::Patch(p) = TreeRow::parse(&row).unwrap() else {
+        panic!("the head's root filter is not a patch")
+    };
+    // A search caches the root's filter and its keyframe.
+    let found = r.search(head, &SearchQuery::new("edit_2")).await.unwrap();
+    assert_eq!(found.matches.len(), 1);
+    let opts = RetentionOptions {
+        filters: true,
+        ..RetentionOptions::default()
+    };
+    let mut state = RetentionState::default();
+    let first = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert_eq!(first.filters, 0, "{first:?}");
+    r.meta()
+        .delete_derived_keys(&[KEYFRAME_KIND], &[p.base])
+        .await
+        .unwrap();
+    let back = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(!back.skipped, "{back:?}");
+    assert!(back.filters >= 1, "{back:?}");
+    assert_eq!(back.backfill_failed, 0, "{back:?}");
+    assert_closed(&r, root, "root derived again").await;
+    let quiet = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(quiet.skipped, "{quiet:?}");
+    let found = r.search(head, &SearchQuery::new("edit_2")).await.unwrap();
+    assert_eq!(found.matches.len(), 1);
+}
+
 /// Nodes checked before are checked again a day later: a blob row
 /// removed under a stored filter since is found and derived.
 #[tokio::test]
@@ -1738,4 +1795,115 @@ pub(crate) async fn retention_fault_sweep(seed: u64) -> u64 {
     }
     assert_closed(&reader, reader.root_tree(now_head).await.unwrap(), "sweep").await;
     failures
+}
+
+/// A filter missing below a stored one (a derivation that stored a parent
+/// over a child an expiry at rest removed a moment later, ADR 0109): a
+/// pass after an expiry checks every node again and derives it.
+#[tokio::test]
+async fn a_filter_missing_below_a_stored_one_is_derived_after_an_expiry() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let ids = chain(&r, 3).await;
+    let head = *ids.last().unwrap();
+    let root = r.root_tree(head).await.unwrap();
+    let node = r.read_tree(root).await.unwrap();
+    let Some(leep_core::TreeEntry::Dir { tree: src }) = node.entries.values().next().cloned()
+    else {
+        panic!("no subdirectory")
+    };
+    let opts = RetentionOptions {
+        filters: true,
+        ..RetentionOptions::default()
+    };
+    let mut state = RetentionState::default();
+    r.retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    r.meta()
+        .delete_derived_keys(&[TREE_KIND], &[src])
+        .await
+        .unwrap();
+    // Roots are all stored: nothing to see.
+    let quiet = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(quiet.skipped, "{quiet:?}");
+    r.filter_expiries
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let back = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(!back.skipped, "{back:?}");
+    assert!(back.filters >= 1, "{back:?}");
+    assert_closed(&r, root, "child derived again").await;
+}
+
+/// With no derived segment pass (`--derived-segments off`), retention
+/// deletes the rows of directory filters no head in the window holds,
+/// root first, keeps the heads', and old revisions still search right
+/// (ADR 0109).
+#[tokio::test]
+async fn retention_expires_dead_filter_rows_where_segments_are_off() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let ids = chain(&r, 6).await;
+    let head = *ids.last().unwrap();
+    let old = r
+        .search(ids[2], &SearchQuery::new("edit_1"))
+        .await
+        .unwrap()
+        .matches
+        .len();
+    let before: HashSet<Hash> = r
+        .meta()
+        .list_derived_keys(TREE_KIND, None, usize::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    let opts = RetentionOptions {
+        filters: true,
+        expire_filters: Some(std::time::Duration::ZERO),
+        ..at_once()
+    };
+    let mut state = RetentionState::default();
+    let report = r
+        .retire_search_rows(&opts, now() + 10, &mut state, ok)
+        .await
+        .unwrap();
+    assert!(report.filters_expired > 0, "{report:?}");
+    let after: HashSet<Hash> = r
+        .meta()
+        .list_derived_keys(TREE_KIND, None, usize::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        before.len() - after.len(),
+        report.filters_expired as usize,
+        "{report:?}"
+    );
+    let root = r.root_tree(head).await.unwrap();
+    let n = assert_closed(&r, root, "the head's filters").await;
+    assert_eq!(n, after.len(), "only the head's filters stay");
+    for id in &ids[..ids.len() - 1] {
+        let old_root = r.root_tree(*id).await.unwrap();
+        assert!(!after.contains(&old_root));
+    }
+    let again = r
+        .search(ids[2], &SearchQuery::new("edit_1"))
+        .await
+        .unwrap()
+        .matches
+        .len();
+    assert_eq!(again, old);
+    assert_closed(&r, r.root_tree(ids[2]).await.unwrap(), "derived again").await;
 }

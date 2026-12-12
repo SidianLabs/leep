@@ -73,6 +73,11 @@ pub struct RederiveKindReport {
     pub failed: u64,
     /// Rows whose subject is gone (a collected blob or tree node).
     pub skipped: u64,
+    /// Directory filter rows that are patches on a keyframe no longer
+    /// stored (ADR 0109): rewritten whole (`overwritten`) when the tree is
+    /// in the search window, else left alone, as `verify` does.
+    #[serde(default)]
+    pub stale_patches: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -120,6 +125,8 @@ struct Rederive<'a> {
     ticker: Ticker,
     visited: u64,
     unreadable: u64,
+    /// The search window, for filter patches on a keyframe no longer stored.
+    live: super::LazyLive,
 }
 
 /// Recompute derived rows and write the ones that are missing or wrong.
@@ -184,6 +191,7 @@ async fn rederive_leased(
         ticker: Ticker::new(Duration::from_secs(5)),
         visited: 0,
         unreadable: 0,
+        live: super::LazyLive::default(),
     };
     let mut notes = Vec::new();
     let verb = if opts.dry_run {
@@ -396,7 +404,19 @@ impl Rederive<'_> {
                 let same = if kind == TREE_KEYFRAMES {
                     same_keyframe(&value, &expected)
                 } else {
-                    self.real.same_filter(&value, &expected).await?
+                    match self.real.same_filter_unless_gone(&value, &expected).await? {
+                        Some(same) => same,
+                        // As `verify`: wrong only where a search may still
+                        // want it.
+                        None => {
+                            self.report(kind).stale_patches += 1;
+                            if !self.live.live(self.real, &key).await? {
+                                self.report(kind).skipped += 1;
+                                continue;
+                            }
+                            false
+                        }
+                    }
                 };
                 if same {
                     self.report(kind).matched += 1;

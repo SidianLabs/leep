@@ -35,6 +35,16 @@
 //!   that cannot be read) is counted and warned about once a pass, leaves
 //!   the backfill unfinished for the next pass, and never stops the
 //!   deletes.
+//! - **A filter missing below a stored one** (a derivation that stored a
+//!   parent over a child an expiry at rest removed a moment later, ADR
+//!   0109): once this process removed filters, the next backfill checks
+//!   every node again, asking the non-roots for keys only, and derives a
+//!   missing one with its subtree. Another server's removals are found by
+//!   the daily full check.
+//! - **Directory filters no head in the window holds** are deleted here,
+//!   root first, only under `--derived-segments off`
+//!   ([`RetentionOptions::expire_filters`]); otherwise the derived segment
+//!   pass removes them (ADR 0109).
 //! - **Keyframes** (`blob-trigrams-keyframe-v2`) are never deleted here: a
 //!   live patch may stand on the keyframe of a blob no head holds.
 //!
@@ -53,8 +63,11 @@ use std::time::{Duration, Instant};
 
 use leep_core::{ChangesetId, Error, FileKind, Hash, LeaseKey, Result, TreeEntry};
 
-use super::index::{Counters, BLOB_KIND, RETIRED_BLOB_KIND, TREE_KIND};
-use super::trigram::BlobRow;
+use super::filter_expiry::{self, Held};
+use super::index::{
+    keyframe_cache_key, Counters, BLOB_KIND, KEYFRAME_KIND, RETIRED_BLOB_KIND, TREE_KIND,
+};
+use super::trigram::{BlobRow, TreeRow};
 use crate::gc_lease::{self, GcLease};
 use crate::Repo;
 
@@ -80,6 +93,9 @@ const FORCE_EVERY: Duration = Duration::from_secs(24 * 3600);
 /// Tree nodes the backfill remembers as checked; past it, it forgets them
 /// all and checks again (a full walk of the current heads).
 const VERIFIED_CAP: usize = 1 << 20;
+/// Directory filters one read asks for when the backfill checks that they
+/// resolve: a dense one is 64 KiB.
+const FILTER_READS: usize = 64;
 /// Attempts at deriving a deleted row again before leaving it to the next
 /// pass.
 const RESTORE_TRIES: usize = 3;
@@ -227,6 +243,11 @@ pub struct RetentionOptions {
     /// server's `--warm-search` with warming on): elsewhere heads are
     /// expected to lack them, and a pass would build every head's.
     pub filters: bool,
+    /// Delete the rows of directory filters no head in the window holds,
+    /// root first, at most once per this long (ADR 0109): set where no
+    /// derived segment pass does it (`--derived-segments off`). `None`:
+    /// they stay.
+    pub expire_filters: Option<Duration>,
 }
 
 impl Default for RetentionOptions {
@@ -238,6 +259,7 @@ impl Default for RetentionOptions {
             skew: DEFAULT_SKEW,
             backfill_rows: 4096,
             filters: false,
+            expire_filters: None,
         }
     }
 }
@@ -261,6 +283,10 @@ pub struct RetentionState {
     verified_since: Option<Instant>,
     /// Whether the last backfill checked every current head to the end.
     backfilled: bool,
+    /// [`Repo::filter_expiries`] when `verified` was last cleared for it.
+    expiries_seen: u64,
+    /// When filter rows were last expired, or the first pass ran.
+    filters_at: Option<Instant>,
 }
 
 impl RetentionState {
@@ -270,6 +296,7 @@ impl RetentionState {
     pub(crate) fn as_if_a_day_passed(&mut self) {
         self.last_full = None;
         self.verified_since = None;
+        self.filters_at = None;
     }
 
     /// Whether the last backfill finished, so a quiet next pass may skip.
@@ -304,6 +331,9 @@ pub struct RetentionReport {
     /// Rows and filters the backfill could not derive (a blob that cannot
     /// be read): left to the next pass, which tries them again.
     pub backfill_failed: u64,
+    /// Rows of directory filters no head in the window holds, deleted root
+    /// first ([`RetentionOptions::expire_filters`]).
+    pub filters_expired: u64,
 }
 
 /// What one backfill derived, and what it could not.
@@ -591,9 +621,14 @@ impl Repo {
         let mut quiet = seq == state.last_seq
             && state.last_deleted == 0
             && state.backfilled
-            && state.last_full.is_some_and(|t| t.elapsed() < FORCE_EVERY);
+            && state.last_full.is_some_and(|t| t.elapsed() < FORCE_EVERY)
+            && !(opts.filters
+                && self.filter_expiries.load(Ordering::Relaxed) != state.expiries_seen);
         // Filters removed with no ref moving (a `repair drop`, an expiry)
-        // still wake a pass: one keys-only read of the current roots.
+        // still wake a pass: the current roots' filter keys are asked, then
+        // the filters present are read (64 at a time) to ask for the
+        // keyframes their patches stand on. One root per distinct ref head,
+        // a few KB each: small next to a backfill.
         if quiet && opts.filters {
             let refs = self.meta().list_refs().await?;
             quiet = walker.missing_root_filters(&refs).await?.is_empty();
@@ -675,14 +710,103 @@ impl Repo {
                 }
             }
         }
+        if let Some(every) = opts.expire_filters {
+            let at = *state.filters_at.get_or_insert_with(Instant::now);
+            if at.elapsed() >= every {
+                report.filters_expired = walker.expire_filter_rows(&mut live, opts, &check).await?;
+                state.filters_at = Some(Instant::now());
+            }
+        }
         state.last_seq = seq;
-        state.last_deleted = report.deleted;
+        state.last_deleted = report.deleted + report.filters_expired;
         state.last_full = Some(Instant::now());
         report.heads = live.heads.len();
         report.trees = live.trees.len();
         report.live_blobs = live.added;
         metrics::gauge!("leep_search_retention_live_blobs").set(live.added as f64);
         Ok(report)
+    }
+
+    /// Delete the rows of the directory filters no head in the window
+    /// holds, root first (ADR 0109, [`super::filter_expiry`]), where no
+    /// derived segment pass does: their tree nodes' parent edges order the
+    /// deletes, parents first, so a stored filter still means its whole
+    /// subtree is stored after each one. A filter a segment holds (one
+    /// written before segments were turned off) is kept, with its subtree.
+    /// Heads that appeared join the live set before each delete; one that
+    /// appears after has what it lacks derived by the backfill, which a
+    /// removal makes check every node again.
+    async fn expire_filter_rows(
+        &self,
+        live: &mut Live,
+        opts: &RetentionOptions,
+        check: &Check,
+    ) -> Result<u64> {
+        let batch = opts.batch.max(1);
+        let mut held: HashMap<Hash, Held> = HashMap::new();
+        let mut after = None;
+        loop {
+            let keys = self
+                .row_meta()
+                .list_derived_keys(TREE_KIND, after, 10_000)
+                .await?;
+            let Some(&last) = keys.last() else {
+                break;
+            };
+            after = Some(last);
+            for k in keys.into_iter().filter(|k| !live.trees.contains(k)) {
+                held.entry(k).or_default().row = true;
+            }
+        }
+        self.segments().refresh(&**self.row_meta()).await?;
+        for k in self
+            .segments()
+            .family(crate::derived_segments::codec::FAMILY_CONTENT)
+            .keys_with(crate::derived_segments::codec::COL_TREE_TRIGRAMS)
+        {
+            if !live.trees.contains(&k) {
+                let h = held.entry(k).or_default();
+                h.seg = true;
+                h.pinned = true;
+            }
+        }
+        if held.is_empty() {
+            return Ok(0);
+        }
+        let dead: HashSet<Hash> = held.keys().copied().collect();
+        let kids = filter_expiry::children(self, &dead).await?;
+        drop(dead);
+        let plan = filter_expiry::plan(&held, &kids, true);
+        let mut deleted = 0;
+        for level in &plan.rows {
+            for chunk in level.chunks(batch) {
+                // Heads that appeared since the walk join the live set
+                // before anything is deleted: their subtrees are live.
+                self.add_moved_refs(live).await?;
+                let doomed: Vec<Hash> = chunk
+                    .iter()
+                    .filter(|k| !live.trees.contains(*k))
+                    .copied()
+                    .collect();
+                if doomed.is_empty() {
+                    continue;
+                }
+                check()?;
+                deleted += self
+                    .meta()
+                    .delete_derived_keys(&[TREE_KIND], &doomed)
+                    .await?;
+                for k in &doomed {
+                    self.search_trees.remove(k);
+                }
+            }
+        }
+        if deleted > 0 {
+            self.filter_expiries.fetch_add(1, Ordering::Relaxed);
+            metrics::counter!("leep_search_retention_rows_total", "kind" => TREE_KIND, "outcome" => "expired")
+                .increment(deleted);
+        }
+        Ok(deleted)
     }
 
     /// The newest ref log entry's `seq`, `None` for an empty log.
@@ -877,7 +1001,14 @@ impl Repo {
         let stale = state
             .verified_since
             .is_none_or(|t| t.elapsed() >= FORCE_EVERY);
-        if state.verified.len() > VERIFIED_CAP || stale {
+        // Filters removed at rest since (ADR 0109): every node is checked
+        // again, as a concurrent derivation may have stored a parent over
+        // one. Counted in this process only; another server's removals are
+        // found within FORCE_EVERY.
+        let expiries = self.filter_expiries.load(Ordering::Relaxed);
+        let expired = opts.filters && expiries != state.expiries_seen;
+        state.expiries_seen = expiries;
+        if state.verified.len() > VERIFIED_CAP || stale || expired {
             state.verified.clear();
             state.verified_since = Some(Instant::now());
         }
@@ -888,9 +1019,9 @@ impl Repo {
             .into_iter()
             .collect();
         let pairs = self.heads_and_roots(&heads).await?;
-        // Every current root's filter, asked every pass in one keys-only
-        // read: a root remembered as checked whose filter is gone since is
-        // checked again.
+        // Every current root's filter, asked every pass (keys, then the
+        // patches' keyframes): a root remembered as checked whose filter is
+        // gone since, or stands on a keyframe that is, is checked again.
         let missing_roots = if opts.filters {
             self.roots_without_filters(pairs.iter().map(|(_, r)| *r))
                 .await?
@@ -910,10 +1041,12 @@ impl Repo {
                 level.push(root);
             }
         }
-        // Nodes whose filter is asked about: the roots (answered above),
-        // then the children of a node whose derivation failed. A stored
-        // filter means its whole subtree is stored, so no other node can
-        // lack one.
+        // Nodes whose filter is read to see that it resolves: the roots
+        // (answered above), then the children of a node whose derivation
+        // failed. A stored filter means its whole subtree is stored, but a
+        // derivation racing an expiry at rest (ADR 0109) can store a parent
+        // over a child removed a moment later, so every other node walked
+        // is asked too, for keys only.
         let mut ask: HashSet<Hash> = HashSet::new();
         // Filter derivations write through a guard that asks the lease and
         // the budget before each flush.
@@ -953,13 +1086,33 @@ impl Repo {
                     .copied()
                     .collect();
                 if !want.is_empty() {
-                    let have = self.meta().derived_present(TREE_KIND, &want).await?;
+                    let have = self.filters_resolve(&want).await?;
                     lacking.extend(
                         want.into_iter()
                             .zip(have)
                             .filter(|(_, h)| !h)
                             .map(|(t, _)| t),
                     );
+                }
+                if opts.filters {
+                    let keys: Vec<Hash> = chunk
+                        .iter()
+                        .filter(|t| {
+                            !ask.contains(t)
+                                && !missing_roots.contains(t)
+                                && !head_of.contains_key(t)
+                        })
+                        .copied()
+                        .collect();
+                    if !keys.is_empty() {
+                        let have = self.meta().derived_present(TREE_KIND, &keys).await?;
+                        lacking.extend(
+                            keys.into_iter()
+                                .zip(have)
+                                .filter(|(_, h)| !h)
+                                .map(|(t, _)| t),
+                        );
+                    }
                 }
                 for tree in lacking {
                     check()?;
@@ -1097,8 +1250,8 @@ impl Repo {
         })
     }
 
-    /// The current heads' roots whose directory filter is not stored, asked
-    /// for keys only.
+    /// The current heads' roots whose directory filter does not resolve
+    /// ([`Repo::filters_resolve`]).
     async fn missing_root_filters(
         &self,
         refs: &BTreeMap<String, ChangesetId>,
@@ -1122,10 +1275,48 @@ impl Repo {
         let roots: Vec<Hash> = roots.collect::<HashSet<_>>().into_iter().collect();
         let mut missing = HashSet::new();
         for chunk in roots.chunks(TREE_BATCH) {
-            let have = self.meta().derived_present(TREE_KIND, chunk).await?;
+            let have = self.filters_resolve(chunk).await?;
             missing.extend(chunk.iter().zip(have).filter(|(_, h)| !h).map(|(r, _)| *r));
         }
         Ok(missing)
+    }
+
+    /// Whether each of `trees` has a filter a search can read: stored (a
+    /// row, or a value in a live segment) and whole, or a patch whose
+    /// keyframe is stored. A patch on a keyframe that is gone counts as
+    /// missing (ADR 0109: keyframes expire), as it does for a search, and
+    /// what this process cached of it is forgotten, so the derivation that
+    /// follows reads the store instead of the cache. Keys are asked first;
+    /// only the filters present are read, a few at a time.
+    async fn filters_resolve(&self, trees: &[Hash]) -> Result<Vec<bool>> {
+        let mut have = self.meta().derived_present(TREE_KIND, trees).await?;
+        let present: Vec<usize> = (0..trees.len()).filter(|&i| have[i]).collect();
+        for chunk in present.chunks(FILTER_READS) {
+            let keys: Vec<Hash> = chunk.iter().map(|&i| trees[i]).collect();
+            let rows = self.meta().get_derived_many(TREE_KIND, &keys).await?;
+            let mut on: Vec<(usize, Hash)> = Vec::new();
+            for (&i, row) in chunk.iter().zip(rows) {
+                match row.as_deref().map(TreeRow::parse) {
+                    Some(Ok(TreeRow::Patch(p))) => on.push((i, p.base)),
+                    Some(_) => {}
+                    // Gone since the keys were asked.
+                    None => have[i] = false,
+                }
+            }
+            if on.is_empty() {
+                continue;
+            }
+            let bases: Vec<Hash> = on.iter().map(|(_, b)| *b).collect();
+            let stored = self.meta().derived_present(KEYFRAME_KIND, &bases).await?;
+            for ((i, base), ok) in on.into_iter().zip(stored) {
+                if !ok {
+                    have[i] = false;
+                    self.search_trees.remove(&trees[i]);
+                    self.search_trees.remove(&keyframe_cache_key(&base));
+                }
+            }
+        }
+        Ok(have)
     }
 
     /// Derive the missing filter of the tree node `tree` as the warmer
