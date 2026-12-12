@@ -220,7 +220,9 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::check::Outcome;
 use crate::review::{Review, Verdict};
-pub use crate::review_request::{CreatedBy, ReviewOutcome, ReviewRequest, ReviewRequestState};
+pub use crate::review_request::{
+    CloseReason, CreatedBy, ReviewOutcome, ReviewRequest, ReviewRequestState,
+};
 pub use crate::store::{LandId, RefLogEntry};
 use crate::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath, TreeEntry};
 
@@ -1094,6 +1096,16 @@ pub struct ReviewRequestEntry {
     /// comments (a reject's reason), by reviewer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verdicts: Vec<RequestVerdict>,
+    /// Why a closed request closed: `landed`, `withdrawn`, `superseded` or
+    /// `expired`. A superseded or expired request's `state` is `withdrawn`,
+    /// which is all an older client sees. Absent while open, and from older
+    /// servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_reason: Option<CloseReason>,
+    /// For a superseded request, the changeset of the request that replaced
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<ChangesetId>,
 }
 
 impl ReviewRequestEntry {
@@ -3045,6 +3057,7 @@ mod tests {
         assert_eq!(v["requester"], "ada");
         assert!(v.get("request").is_none() && v.get("created_by").is_none());
         assert!(v.get("approved_by").is_none() && v.get("rejected_by").is_none());
+        assert!(v.get("closed_reason").is_none() && v.get("superseded_by").is_none());
         let with = ReviewRequestEntry {
             created_by: Some(CreatedBy {
                 principal: "ada".into(),
@@ -3053,6 +3066,8 @@ mod tests {
             title: Some("t".into()),
             approved_by: vec!["rhea".into()],
             rejected_by: vec!["bo".into()],
+            closed_reason: Some(CloseReason::Superseded),
+            superseded_by: Some(id),
             ..entry
         };
         assert!(v.get("outcome").is_none() && v.get("verdicts").is_none());
@@ -3074,6 +3089,7 @@ mod tests {
             v["verdicts"][0],
             serde_json::json!({"reviewer": "bo", "verdict": "reject", "comment": "why", "timestamp": 5})
         );
+        assert_eq!(v["closed_reason"], "superseded");
         assert_eq!(v["created_by"]["principal"], "ada");
         assert_eq!(v["approved_by"][0], "rhea");
         assert_eq!(

@@ -682,23 +682,25 @@ async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response
     // permit there; counting it again here would cap a shared token's lands
     // at one server's permits for every server that forwards them.
     let from_peer = req.extensions().get::<crate::coord::FromPeer>().is_some();
-    // A waiting event read (ADR 0099) is admitted by its own class, which
-    // caps waiters per server and per principal: holding a permit for its
-    // whole wait would starve the token's other requests.
-    let guard = if from_peer || crate::events::is_waiter(&req) {
-        None
-    } else {
-        let Some(guard) = InFlight::enter(&slot) else {
-            slot.limited("concurrency");
-            return refuse(
-                StatusCode::TOO_MANY_REQUESTS,
-                leep_core::api::error_code::RATE_LIMITED,
-                "too many concurrent requests; retry after 1s",
-                Some(1),
-            );
+    // A waiting event read (ADR 0099) or inbox listing is admitted by the
+    // events waiter class, which caps waiters per server and per principal:
+    // holding a permit for its whole wait would starve the token's other
+    // requests.
+    let guard =
+        if from_peer || crate::events::is_waiter(&req) || crate::review_requests::is_waiter(&req) {
+            None
+        } else {
+            let Some(guard) = InFlight::enter(&slot) else {
+                slot.limited("concurrency");
+                return refuse(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    leep_core::api::error_code::RATE_LIMITED,
+                    "too many concurrent requests; retry after 1s",
+                    Some(1),
+                );
+            };
+            Some(guard)
         };
-        Some(guard)
-    };
     // The check above sees only a declared length; this catches chunked bodies.
     let req = match max_body {
         Some(max) => req.map(|b| Body::new(Limited::new(b, max))),

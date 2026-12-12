@@ -214,6 +214,9 @@ pub struct Repo {
     /// Events held until the next flush, and their readers (ADR 0099),
     /// shared by clones.
     pub(crate) events: Arc<crate::events::Events>,
+    /// Review request expiry and the wake-up of inbox waiters, shared by
+    /// clones.
+    pub(crate) review_hub: Arc<crate::review_requests::RequestHub>,
     /// Notices already said and recent overlap answers (ADR 0096), shared
     /// by clones.
     pub(crate) notices: Arc<crate::notices::NoticeState>,
@@ -735,6 +738,7 @@ impl Repo {
             coord,
             beats: Arc::default(),
             events: Arc::default(),
+            review_hub: Arc::default(),
             notices: Arc::default(),
             notices_on: true,
             default_ref: Arc::from(crate::notices::DEFAULT_TARGET_REF),

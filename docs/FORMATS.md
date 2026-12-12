@@ -596,7 +596,8 @@ review_requests(id BIGSERIAL PRIMARY KEY,                      -- migration 0008
                 message TEXT NOT NULL DEFAULT '',
                 created BIGINT NOT NULL,                        -- unix seconds, the server's clock
                 state TEXT NOT NULL DEFAULT 'open',             -- 'open', 'landed' or 'withdrawn'
-                closed BIGINT, landed_as BYTEA)                 -- set when it stops being open
+                closed BIGINT, landed_as BYTEA)                 -- set when it stops being open; on a withdrawn row:
+                                                                -- superseding changeset, or own changeset = expired (ADR 0110)
 review_requests_open: INDEX ON review_requests(state, target_ref, id)
 review_requests_requester: INDEX ON review_requests(requester, id)
 review_requests_changeset: INDEX ON review_requests(changeset)
@@ -956,6 +957,28 @@ made the path identical-only (`strict land ref`, `policy glob GLOB` or the
 `OWNERS` file with the `carry identical` line). The CLI shows both; a
 client that does not know them shows `owners` and `carry` alone. Nothing
 persisted changed.
+
+Later (ADR 0110), no column or state text changed:
+
+- A request closed as **superseded** (its requester asked again about a
+  descendant of its changeset, on the same ref, made after it) or
+  **expired** (open past the server's `--review-request-expiry`, default
+  3 days) is stored as `state = 'withdrawn'` with `landed_as` set, which a
+  requester's withdrawal never sets: the superseding changeset, or the
+  request's own changeset for an expiry. Older servers and clients read
+  both as withdrawals.
+- `ReviewRequestEntry` gains `closed_reason` (`landed`, `withdrawn`,
+  `superseded`, `expired`; a client decodes values it does not know as
+  `unknown`) and `superseded_by` (a changeset id), both optional,
+  `#[serde(default)]` and omitted when absent; `landed_as` is omitted for
+  withdrawn rows.
+- `GET /v1/review-requests` takes `unanswered=true` (needs `reviewer`:
+  leaves out requests that reviewer approved or rejected, and requests open
+  to anyone that someone answered) and `wait=SECS` (holds a listing that
+  lists nothing until it lists something or the wait, capped by the events
+  long-poll bound, is over; a waiting listing takes an events waiter place
+  and may be refused like a waiting event read). Older servers ignore both
+  and answer at once.
 
 ## Check results and known-good refs (new derived kind and API, ADR 0091)
 

@@ -14,7 +14,7 @@
 use std::time::Duration;
 
 use leep_core::api::{
-    ContextPack, ContextRequest, ContextText, ContextWork, CreateReviewRequest,
+    CloseReason, ContextPack, ContextRequest, ContextText, ContextWork, CreateReviewRequest,
     DeclareSessionRequest, ReviewOutcome, ReviewRequestEntry, ReviewRequestState,
 };
 use serde::Deserialize;
@@ -424,7 +424,11 @@ fn request_line(e: &ReviewRequestEntry) -> String {
         (ReviewRequestState::Open, o @ (ReviewOutcome::Approved | ReviewOutcome::Rejected)) => {
             format!("open, {}", o.as_str())
         }
-        (s, _) => s.as_str().to_string(),
+        // Stored as withdrawn; say which (ADR 0110).
+        (_, _) => match e.closed_reason {
+            Some(c @ (CloseReason::Superseded | CloseReason::Expired)) => c.as_str().to_string(),
+            _ => q.state.as_str().to_string(),
+        },
     };
     let mut line = format!(
         "#{} changeset {} onto {} from {} to {} [{}]",

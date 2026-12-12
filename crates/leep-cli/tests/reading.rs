@@ -692,6 +692,8 @@ fn review_show_puts_request_status_and_stat_together() {
             changed: 0,
             outcome: None,
             verdicts: Vec::new(),
+            closed_reason: None,
+            superseded_by: None,
         });
     }
     let _ = root;
@@ -884,6 +886,8 @@ fn verdicts_take_a_request_number_and_its_ref() {
             changed: 0,
             outcome: None,
             verdicts: vec![],
+            closed_reason: None,
+            superseded_by: None,
         });
 
     let out = leep.ok(wc.path(), &["review", "reject", "7", "-m", "needs a test"]);

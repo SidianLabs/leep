@@ -1811,6 +1811,17 @@ in the store write that inserts the changeset
 (`put_changeset_with_derived_if_new`), and `GET /v1/changesets/{id}` answers it as `created_by`, so
 reviewers see which token made a change even when every agent uses the
 same author. `leep review request|inbox|cancel` are the clients.
+Requests also leave the inbox without landing
+([ADR 0110](adr/0110-review-request-expiry-and-supersede.md)): a new
+request closes its requester's open ones for the same ref whose changeset
+is on the new one's first-parent chain and that predate the new
+changeset's creation (superseded); a listing or read closes one open past
+`--review-request-expiry` (3 days; expired). Both are stored as
+withdrawals with `landed_as` naming why, so no column changed, and
+entries say `closed_reason`. `unanswered=true` leaves out what the
+reviewer answered, and `wait=SECS` holds an empty listing until a request
+arrives (woken by this process's opens and closes, rechecked every 5 s),
+admitted by the events waiter class.
 
 **Check results and known-good refs** ([ADR 0091](adr/0091-known-good-refs-and-check-attestations.md)).
 CI posts results to `POST /v1/changesets/{id}/checks` through a token whose
