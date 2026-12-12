@@ -211,12 +211,15 @@ fn landed_session(ctx: &Ctx, base: ChangesetId) -> Option<String> {
         .cloned()
 }
 
-/// Said after a land that ends the lander's session, which would
-/// otherwise end silently: its claims stop warning anyone.
+/// Said after a land that may end the lander's session, which would
+/// otherwise end silently: its claims stop warning anyone. The server
+/// ends it only when the landed commit is the session's newest, and the
+/// land's answer does not say, so this hedges.
 fn session_ended_line(key: &str) -> String {
     format!(
-        "This land ends session {key}: others no longer see its scope or claims. \
-         Still working? Run `leep session start` again; what you leave out is kept"
+        "Session {key} ends with this land if this was its newest commit: others no \
+         longer see its scope or claims. Still working? Run `leep session start` again; \
+         what you leave out is kept"
     )
 }
 
@@ -781,7 +784,7 @@ mod tests {
     #[test]
     fn a_land_that_ends_the_session_says_how_to_go_on() {
         let l = session_ended_line("chrome-1-17");
-        assert!(l.contains("ends session chrome-1-17"), "{l}");
+        assert!(l.contains("Session chrome-1-17 ends with this land"), "{l}");
         assert!(l.contains("`leep session start` again"), "{l}");
     }
 

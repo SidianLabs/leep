@@ -425,8 +425,8 @@ ref, `leep` prints `created ref NAME` on stderr.
 
 A land of a commit that records an agent session (`LEEP_AGENT_SESSION`,
 or the key `leep session start` made) ends that session as `landed`:
-others stop seeing its scope and claims. `leep land` then prints `This
-land ends session KEY ...`. To keep working, run `leep session start`
+others stop seeing its scope and claims. `leep land` then prints `Session
+KEY ends with this land if this was its newest commit ...`. To keep working, run `leep session start`
 again; flags you leave out keep their values, and the landed commit
 becomes the session's base ([ADR 0095](adr/0095-coordination-state.md)).
 

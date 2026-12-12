@@ -6,5 +6,5 @@
   still revives it fresh.
 - **Fixed.** `leep_session_start` no longer clears scope and claims, or
   resets the target ref to `main`, when they are left out.
-- **Changed.** `leep land` prints `This land ends session KEY` when the
-  landed commit carries an agent session, with how to keep working.
+- **Changed.** `leep land` says the session may end with the land when
+  the landed commit carries an agent session, and how to keep working.

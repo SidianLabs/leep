@@ -122,7 +122,9 @@ session_beats(session_id BIGINT PRIMARY KEY, at BIGINT NOT NULL)   -- UNLOGGED o
   inferred one. Touched paths accumulate. An update of an ended session
   revives it, with no head, landed copy or touched paths (an inferred one
   also loses its title): the next run of a long-lived agent under the same
-  key. A declared update keeps them instead (amendment of 2026-12-12).
+  key. A declared update instead keeps its touched paths, task key and
+  target ref, and takes the landed copy as its base (amendment of
+  2026-12-12).
 - **States.** `active`, `landed`, `abandoned` and `expired` are stored;
   `idle` is shown for an active session not heard from for 10 minutes, and
   one past 24 hours shows as `expired` until the sweep stores it. Ending is
@@ -357,7 +359,9 @@ base; what it gives replaces, as for an active session. An *inferred*
 revival (a commit after the land, nothing declared) is unchanged: it
 forgets the head, touched paths, task key and target ref, as above.
 `leep_session_start` sends only the fields the agent gave (a new session
-without a ref still gets `main`), and `leep land` prints `This land ends
-session KEY` when the landed commit carries an agent session. No stored
+without a ref still gets `main`, in a second declaration), and `leep land`
+prints `Session KEY ends with this land if this was its newest commit`
+when the landed commit carries an agent session: the land's answer does
+not say whether the server ended it. No stored
 or wire format changes: the rule lives in `apply_update`, which every
 backend calls.
