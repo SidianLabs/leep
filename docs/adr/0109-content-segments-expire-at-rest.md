@@ -50,14 +50,21 @@ the walk that judged them is current):
 - **by age** when they take at least 64 KiB and 5% of it and have done so
   at every pass that knew what is live for `--derived-segments-expire-after`
   (`LEEP_DERIVED_SEGMENTS_EXPIRE_AFTER`, default `1d`; `off` leaves the
-  first rule only).
+  first rule only, and no keyframe or directory filter expires: sections 2
+  and 3 are off too).
 
 The age is counted in memory (`FamilyState`), from the first pass of this
 process that saw the segment over the floor; a pass that finds it under the
 floor stops the clock, and a pass without a current walk (the ref log moved
 since the live set was walked) neither starts nor stops it. A restarted
-server, or a lease that moved to another server, starts the clocks again:
-an expiry comes later, never sooner. The live set is walked again hourly
+server starts the clocks again, and so does a process whose last pass of
+the family ended over about two pass intervals before this one
+(`failing_gap`, as for failing segments: the lease was with another
+server, or no pass ran), so a clock only ever spans passes of one process
+that saw the same thing throughout: an expiry comes later, never sooner.
+A server restarted daily therefore never expires by age with the default
+age; a rolling upgrade gets a whole age before the new binary removes
+anything by it. The live set is walked again hourly
 when no ref moves (ADR 0106), so heads leaving the window on a quiet store
 are noticed without a land.
 
@@ -84,8 +91,8 @@ the column's kind. A keyframe with a row of its own is kept too: in
 At every pass that knows what is live, the compactor starts a clock in
 memory for each sealed keyframe no live segment's patch names, and stops
 it when one does. A keyframe whose clock started at an earlier pass and
-has run for `--derived-segments-expire-after` (a day, also when the age
-rule is `off`), and that has no row, is checked against every patch row
+has run for `--derived-segments-expire-after` (a day; with `off` no
+keyframe expires and the clocks are dropped), and that has no row, is checked against every patch row
 (listed and read in steps, only when such a keyframe exists); if none
 names it, merges leave it out and it is a dead value to section 1's
 rules. One found named by a row (its own, or a patch row) starts its
@@ -99,7 +106,13 @@ whose clock runs count toward section 1's floor, so a segment's age clock
 runs beside theirs and the rewrite follows when they fall due; a segment
 whose unnamed keyframes stay under the floor keeps them until more of it
 dies. A segment whose values are not known (unreadable) stops every
-keyframe clock: an expiry is postponed, never brought forward. Keyframes
+keyframe clock: an expiry is postponed, never brought forward. The clocks
+restart as section 1's do (a restart, a gap between this process's
+passes). The age is not clamped to a minimum: liveness comes from the
+search window (14 days and the skew), so the age only paces, and a
+keyframe dropped under a derivation still patching on it costs that
+derivation again, never a wrong answer; a server warns when it is set
+under 5 minutes. Keyframes
 are still sealed whenever they are rows (the seal never judges them).
 
 A keyframe can still go while a patch on it is stored: a derivation that
@@ -126,10 +139,18 @@ so dead filters can go parents first. Once per
 `--derived-segments-expire-after` (and never with `off`), on a walk of the
 live set that is still current, a `content-v1` pass:
 
-1. lists the dead filters: the `tree-trigrams-v2` rows retention no
-   longer keeps, and the dead keys of every live segment's column 3 (a
-   segment whose index is not loaded skips the round; one that cannot be
-   read or holds a column this binary does not know pins its keys);
+1. lists the dead filters: the dead keys of every live segment's column
+   3 first (a segment whose index is not loaded postpones the round to
+   the next pass, before any row is listed; one that cannot be read or
+   holds a column this binary does not know pins its keys), then the
+   `tree-trigrams-v2` rows retention no longer keeps. A segment is
+   rewritten only for dead filters taking at least section 1's floor
+   (64 KiB and 5% of its data blob), the most reclaimed first, up to
+   `content_filter_round_bytes` (16 MiB) of segments a round; every other
+   segment pins its dead filters (so they, and everything below them,
+   wait). Once the plan is made (step 3), a segment it would rewrite for
+   less than its floor (parents kept, a filter pinned elsewhere) is pinned
+   too and the plan made again, until none is;
 2. reads their tree nodes (without filling the node cache) for the parent
    edges among them; a node not stored (collected, or a lazy tree only its
    changeset's root derives) has no known children, so it can outlive a
@@ -149,13 +170,34 @@ live set that is still current, a `content-v1` pass:
    it (one at a time, all its other values kept), stores the blobs, reads
    the ref log again, and replaces them all with one manifest swap. The
    ref log is read before every delete batch and every store; a move ends
-   the round, and the next one waits a whole interval.
+   the round. A round ended before it stored anything is tried again a
+   jittered quarter to whole of `min(expire-after, 1h)` later, so lands
+   that keep coming delay rounds by an hour, not a day; one that stored
+   blobs waits a whole interval (its blobs are orphans for `gc`). A round
+   whose first store is older than `content_filter_round_max` (1 hour) at
+   a store or at the swap is abandoned the same way, so the swap never
+   names a blob older than that: `gc`'s grace (`--grace`, 24h by default)
+   must stay above it, or a blob could be collected before the manifest
+   names it.
+6. reads the ref log once more after the swap (or after the last row
+   delete when there is no swap): a ref that moved after the last check
+   is counted (`leep_derived_segment_filter_late_ref_moves_total`) and
+   logged; retention's backfill repairs it (below).
 
 Deleting every dead row first and then every dead segment value is not
 safe: a row-held child of a segment-held parent would go before its
 parent. The rule above keeps such a child for the next round instead of
 deleting it after the swap, since other processes see a segment value go
-only when they refresh their view, and a row at once.
+only when they refresh their view, and a row at once. The rows of filters
+the swap removes go before the swap, not after it: until the swap their
+segment values hold them, while a row left after it would stand over
+children the swap took (one held by a segment only), and a crash between
+the swap and the deletes would leave it so.
+
+Cost: a segment is rewritten only for dead filters of at least 64 KiB and
+5% of it, so each rewrite reclaims at least that much, a round rewrites at
+most 16 MiB of segments, and rounds come at most once per `expire-after`
+(a day) plus the short retries above, which store nothing.
 
 A ref that moves after the last read of the ref log (a revert to an old
 revision), and a derivation racing the removals (a search of an old
@@ -167,20 +209,29 @@ this process removed filters, the next backfill forgets what it checked
 and asks about every current node, the roots read whole (a patch on a
 keyframe that is gone counts as missing, section 2) and the others by key
 only, and derives a missing one with its subtree. Removals on another
-server are found by the daily full check. Old revisions are repaired by
-the next round, which removes the parent that was stored over them.
+server are found by the daily full check (`FORCE_EVERY`). Old revisions
+are repaired by the next round, which removes the parent that was stored
+over them. While a binary older than this one holds the retention lease
+(a rolling upgrade), its backfill asks about the current roots only, so a
+current head missing a filter below its root is derived again only by a
+search of it, or once a new binary holds the lease.
 
 With `--derived-segments off` no pass does this; search retention deletes
 the dead filters' rows the same way (`RetentionOptions::expire_filters`,
 rows only, a segment written earlier pins its filters), re-reading the
-refs before each batch so a head that appeared keeps its subtree. Removals
-by both at once (servers with mixed settings) stay safe: each removes a
-filter only after its own parents went.
+refs before each batch so a head that appeared keeps its subtree. Two
+moves between two batches (A to B to C) show only C: B, landed after the
+walk and moved away before the next read, can lose filters as it can
+lose blob rows on the same path; only a search of B reaches them, and
+derives them. Removals by both at once (servers with mixed settings)
+stay safe: each removes a filter only after its own parents went.
 
 Metrics: `leep_derived_segment_filters_expired_total{family, place = row |
-segment}`, `leep_search_retention_rows_total{kind = "tree-trigrams-v2",
+segment}`, `leep_derived_segment_filter_rounds_aborted_total{family,
+reason = ref_moved | slow}`, `leep_derived_segment_filter_late_ref_moves_total{family}`,
+`leep_search_retention_rows_total{kind = "tree-trigrams-v2",
 outcome = "expired"}`, and `PassReport::filter_rows_expired` /
-`filter_values_expired`.
+`filter_values_expired` / `filter_rounds_aborted` / `filter_late_moves`.
 
 ## Consequences
 - No persisted format changes: no new kind, column, segment, manifest or
@@ -192,8 +243,13 @@ outcome = "expired"}`, and `PassReport::filter_rows_expired` /
   server-run blob GC yet).
 - Partial work is not carried between passes: a filter round runs whole
   (its row deletes are bounded by the dead filters, its swap by the
-  segments holding them, one in memory at a time) and, cut short by a
-  moved ref or an error, runs again at the next pass.
+  round's bytes, one segment in memory at a time) and, cut short by a
+  moved ref, runs again within the hour (later if it had stored blobs);
+  after an error, at the next pass.
+- Memory: a segment's measured values (section 1) take about 75 bytes per
+  value (key, column, bytes, keyframe), kept per live `content-v1` segment
+  for the process's life: about 1.2 MB for a full 16,384-key segment, so
+  tens of MB on a store of a few hundred segments.
 - A dead filter whose tree node is not stored is removed when its parents
   allow, but its children are not known, so one kept for a later round can
   stand over a child removed this round. Only a search of a revision whose

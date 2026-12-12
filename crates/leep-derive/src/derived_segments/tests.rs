@@ -557,6 +557,8 @@ pub(crate) async fn settle(
         total.expired += p.expired;
         total.filter_rows_expired += p.filter_rows_expired;
         total.filter_values_expired += p.filter_values_expired;
+        total.filter_rounds_aborted += p.filter_rounds_aborted;
+        total.filter_late_moves += p.filter_late_moves;
         total.dead_bytes = p.dead_bytes;
         total.live_segments = p.live_segments;
         if idle {

@@ -214,6 +214,8 @@ fn old_revisions_search_right_after_filters_expire() {
         "1s",
         "--derived-segments-expire-after",
         "1s",
+        "--debug-derived-segments-expire-floor",
+        "1",
     ];
     let mut servers = Vec::new();
     for indexing in ["lease", "off"] {

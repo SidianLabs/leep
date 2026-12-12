@@ -75,6 +75,18 @@ fn describe() {
             )
             .increment(0);
         }
+        for reason in ["ref_moved", "slow"] {
+            metrics::counter!(
+                "leep_derived_segment_filter_rounds_aborted_total",
+                "family" => family, "reason" => reason
+            )
+            .increment(0);
+        }
+        metrics::counter!(
+            "leep_derived_segment_filter_late_ref_moves_total",
+            "family" => family
+        )
+        .increment(0);
         for what in ["manifest", "index", "segment", "missing"] {
             metrics::counter!(
                 "leep_derived_segment_errors_total",
@@ -109,7 +121,15 @@ fn record(r: &Option<PassReport>, took: Duration) {
         metrics::gauge!("leep_derived_segment_bytes", "family" => family).set(f.live_bytes as f64);
         metrics::gauge!("leep_derived_segment_unsealed_rows", "family" => family)
             .set(f.unsealed_rows as f64);
-        if f.sealed_segments > 0 || f.merges > 0 || f.retired_rows > 0 || f.dropped > 0 {
+        if f.sealed_segments > 0
+            || f.merges > 0
+            || f.retired_rows > 0
+            || f.dropped > 0
+            || f.expired > 0
+            || f.filter_rows_expired > 0
+            || f.filter_values_expired > 0
+            || f.filter_rounds_aborted > 0
+        {
             tracing::info!(
                 family,
                 sealed_segments = f.sealed_segments,
@@ -119,6 +139,8 @@ fn record(r: &Option<PassReport>, took: Duration) {
                 dead_bytes = f.dead_bytes,
                 filter_rows_expired = f.filter_rows_expired,
                 filter_values_expired = f.filter_values_expired,
+                filter_rounds_aborted = f.filter_rounds_aborted,
+                filter_late_moves = f.filter_late_moves,
                 retired_rows = f.retired_rows,
                 mismatched = f.mismatched,
                 dropped = f.dropped,

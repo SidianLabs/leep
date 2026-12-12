@@ -306,9 +306,12 @@ stored patch (a sealed value or a row) has named for
 `--derived-segments-expire-after` and that have no row, removes the
 directory filters retention no longer keeps root first once per
 `--derived-segments-expire-after` (their tree nodes' parent edges order
-row deletes, parents first, then one manifest swap drops the values, so a
-stored filter still means its subtree's are at every step; with
-`--derived-segments off` retention deletes the rows the same way), rewrites a
+row deletes, parents first, then one manifest swap drops the values of
+segments whose dead filters take 64 KiB and 5% of them, at most 16 MiB of
+segments a round, so a stored filter still means its subtree's are at
+every step; a round a moving ref ends before it stores is tried again
+within the hour; with `--derived-segments off` retention deletes the rows
+the same way; `off` expires no filter or keyframe), rewrites a
 segment alone once a third of its bytes are dead, or once its dead bytes
 stayed over 64 KiB and 5% of it for `--derived-segments-expire-after`
 (a day; [ADR 0109](adr/0109-content-segments-expire-at-rest.md)), merges small

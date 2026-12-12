@@ -1616,18 +1616,32 @@ impl Repo {
     /// `expected`, a whole row: a patch is applied to its keyframe, read
     /// from the store. A row that cannot be read that way does not match.
     pub(crate) async fn same_filter(&self, row: &[u8], expected: &[u8]) -> Result<bool> {
+        Ok(self.same_filter_unless_gone(row, expected).await? == Some(true))
+    }
+
+    /// [`Repo::same_filter`], but `None` for a patch whose keyframe is not
+    /// stored: a reader takes that row as no filter at all (keyframes
+    /// expire, ADR 0109), so it is not a mismatch.
+    pub(crate) async fn same_filter_unless_gone(
+        &self,
+        row: &[u8],
+        expected: &[u8],
+    ) -> Result<Option<bool>> {
         let keyframe = match TreeRow::parse(row) {
-            Ok(TreeRow::Patch(p)) => self.meta().get_derived(KEYFRAME_KIND, &p.base).await?,
+            Ok(TreeRow::Patch(p)) => match self.meta().get_derived(KEYFRAME_KIND, &p.base).await? {
+                Some(k) => Some(k),
+                None => return Ok(None),
+            },
             Ok(_) => None,
-            Err(_) => return Ok(false),
+            Err(_) => return Ok(Some(false)),
         };
         let (Ok(got), Ok(want)) = (
             Bloom::of_row(row, keyframe.as_deref()),
             Bloom::of_row(expected, None),
         ) else {
-            return Ok(false);
+            return Ok(Some(false));
         };
-        Ok(got == want)
+        Ok(Some(got == want))
     }
 }
 

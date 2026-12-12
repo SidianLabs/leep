@@ -4,8 +4,8 @@
   `repair drop` cleared) once they take a third of its bytes, weighed in
   bytes of its data blob rather than counted, or once they have taken at
   least 64 KiB and 5% of it for `--derived-segments-expire-after`
-  (`LEEP_DERIVED_SEGMENTS_EXPIRE_AFTER`, default `1d`, `off` for the third
-  rule alone), so a store at rest gives back what lapsed from the search
+  (`LEEP_DERIVED_SEGMENTS_EXPIRE_AFTER`, default `1d`; `off` keeps the
+  third rule alone, and expires no keyframe or directory filter), so a store at rest gives back what lapsed from the search
   retention window within about a day (ADR 0109). New metrics
   `leep_derived_segment_expiries_total{trigger}` and
   `leep_derived_segment_dead_bytes`.
@@ -17,9 +17,17 @@
 - **Changed.** Directory filters no head in the search retention window
   holds are removed at rest, root first, once per
   `--derived-segments-expire-after`: their rows (mode `retire`) and their
-  values in `content-v1` segments (one manifest swap), so a stored filter
-  still means its subtree's are at every step; with `--derived-segments
+  values in `content-v1` segments (one manifest swap, only of segments whose
+  dead filters take 64 KiB and 5% of them, at most 16 MiB a round), so a
+  stored filter still means its subtree's are at every step; a round a
+  moving ref ends before it stores anything is tried again within the
+  hour; with `--derived-segments
   off`, search retention deletes their rows the same way. Retention's
   backfill checks every node of the current heads again after such a
-  removal. New metric `leep_derived_segment_filters_expired_total{place}`
-  and retention outcome `expired` (ADR 0109).
+  removal. New metrics `leep_derived_segment_filters_expired_total{place}`,
+  `leep_derived_segment_filter_rounds_aborted_total{reason}` and
+  `leep_derived_segment_filter_late_ref_moves_total`, and retention outcome
+  `expired` (ADR 0109).
+- **Changed.** `leep-server verify` skips a directory filter row that is a
+  patch on a keyframe no longer stored, as searches read it (no filter),
+  instead of reporting a mismatch.

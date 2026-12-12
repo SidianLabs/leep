@@ -1012,12 +1012,20 @@ impl Verifier<'_> {
                     Err(e) => return Err(e),
                 };
                 self.shadow_blobs.clear();
-                self.kstats(kind).checked += 1;
                 let same = if kind == TREE_KEYFRAMES {
                     same_keyframe(&value, &expected)
                 } else {
-                    self.repo.same_filter(&value, &expected).await?
+                    match self.repo.same_filter_unless_gone(&value, &expected).await? {
+                        Some(same) => same,
+                        // A patch on an expired keyframe: readers take it
+                        // as no filter, and derive one again.
+                        None => {
+                            self.kstats(kind).skipped += 1;
+                            continue;
+                        }
+                    }
                 };
+                self.kstats(kind).checked += 1;
                 if !same {
                     self.row_mismatch(kind, &key, &value, &expected);
                     self.shadow_meta.set(kind, &key, expected);

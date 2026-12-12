@@ -865,6 +865,7 @@ async fn dead_directory_filters_go_root_first() {
     let hook = feature_hook(Arc::default());
     let o = CompactOptions {
         content_expire_after: Some(Duration::from_millis(300)),
+        content_expire_floor: 1,
         pause: Some(closure_hook(&r, seen.clone())),
         ..opts(Mode::Retire)
     };
@@ -965,6 +966,7 @@ async fn no_filter_is_swapped_out_when_the_ref_moves_before_the_swap() {
     let mut st = CompactState::default();
     let o = CompactOptions {
         content_expire_after: Some(Duration::from_millis(200)),
+        content_expire_floor: 1,
         ..opts(Mode::Retire)
     };
     settle(&r, &o, &mut st, Some(&hook)).await;
@@ -1063,6 +1065,383 @@ async fn no_filter_is_swapped_out_when_the_ref_moves_before_the_swap() {
         assert!(kept.contains(d), "{d} of the head stays");
     }
     closure_holds(&r).await;
+}
+
+/// Three lands on `main` after `prev`, each derived: the sealed filters of
+/// the directories they edit die in segments, their own as rows.
+async fn land_three(r: &Repo, mut prev: ChangesetId, tag: &str) -> ChangesetId {
+    for i in 0..3 {
+        let files = Files::from([(
+            format!("src/d{}/{tag}{i}.rs", i + 1),
+            file(format!("fn {tag}_{i}() {{ fresh_{i} }}\n").repeat(5)),
+        )]);
+        let id = commit_files(r, &[prev], &files).await;
+        r.meta()
+            .cas_ref("main", Some(prev), Some(id))
+            .await
+            .unwrap();
+        r.derive_search(id).await.unwrap();
+        prev = id;
+    }
+    prev
+}
+
+/// Dead filters stored now: (as rows, as segment values).
+async fn dead_filters(r: &Repo) -> (HashSet<Hash>, HashSet<Hash>) {
+    let l = live(r).await;
+    let rows: HashSet<Hash> = r
+        .row_meta()
+        .list_derived_keys(TREE_KIND, None, usize::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|k| !l.live(k))
+        .collect();
+    let sealed: HashSet<Hash> = sealed(r, COL_TREE_TRIGRAMS)
+        .await
+        .into_iter()
+        .filter(|k| !l.live(k))
+        .collect();
+    (rows, sealed)
+}
+
+/// A segment is rewritten for its dead filters only when they take the
+/// expiry floor: under it nothing is swapped out, and filters below the
+/// ones it keeps stay too. With the floor met but a round's bytes for one
+/// segment, the segments go a round at a time, and every dead filter goes
+/// in the end, the rule holding throughout.
+#[tokio::test(start_paused = true)]
+async fn filter_rounds_keep_to_the_floor_and_the_round_bytes() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let hook = feature_hook(Arc::default());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let o = CompactOptions {
+        content_expire_after: Some(Duration::from_secs(3600)),
+        pause: Some(closure_hook(&r, seen.clone())),
+        ..opts(Mode::Retire)
+    };
+    let mut st = CompactState::default();
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    let head = land_three(&r, *ids.last().unwrap(), "floor").await;
+    let (_, sealed_dead) = dead_filters(&r).await;
+    assert!(!sealed_dead.is_empty());
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        ..o
+    };
+    let mut values = 0;
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(3601)).await;
+        values += settle(&r, &o, &mut st, Some(&hook))
+            .await
+            .filter_values_expired;
+        closure_holds(&r).await;
+    }
+    assert_eq!(values, 0, "a few hundred dead bytes are under the floor");
+    assert_eq!(
+        dead_filters(&r).await.1,
+        sealed_dead,
+        "every segment kept them"
+    );
+    // The floor met, one segment a round.
+    let o = CompactOptions {
+        content_expire_floor: 1,
+        content_filter_round_bytes: 1,
+        ..o
+    };
+    let mut rounds = 0;
+    while dead_filters(&r).await != Default::default() {
+        rounds += 1;
+        assert!(
+            rounds < 30,
+            "dead filters left: {:?}",
+            dead_filters(&r).await
+        );
+        tokio::time::sleep(Duration::from_secs(3601)).await;
+        let p = settle(&r, &o, &mut st, Some(&hook)).await;
+        assert!(p.filter_values_expired > 0 || p.filter_rows_expired > 0 || rounds > 1);
+        closure_holds(&r).await;
+    }
+    for d in dirs_of(&r, head).await {
+        assert!(
+            stored_filters(&r).await.contains(&d),
+            "the head's {d} stays"
+        );
+    }
+}
+
+/// In `build` no row is deleted: a dead filter with a row stays, and so
+/// does everything below it, while the segment copies of rows go.
+#[tokio::test(start_paused = true)]
+async fn in_build_filter_rows_stay_and_their_segment_copies_go() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let o = CompactOptions {
+        content_expire_after: Some(Duration::from_secs(3600)),
+        content_expire_floor: 1,
+        ..opts(Mode::Build)
+    };
+    let mut st = CompactState::default();
+    settle(&r, &o, &mut st, None).await;
+    land_three(&r, *ids.last().unwrap(), "build").await;
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        ..o
+    };
+    let (rows_dead, _) = dead_filters(&r).await;
+    assert!(!rows_dead.is_empty());
+    let mut values = 0;
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(3601)).await;
+        let p = settle(&r, &o, &mut st, None).await;
+        assert_eq!(p.filter_rows_expired, 0, "{p:?}");
+        values += p.filter_values_expired;
+        closure_holds(&r).await;
+    }
+    let (rows_left, _) = dead_filters(&r).await;
+    assert_eq!(rows_left, rows_dead, "every row stays");
+    assert!(values > 0, "segment copies of rows went");
+}
+
+/// Lands that keep moving `main` during the rounds end each before it
+/// stores anything; the next is tried well within the hour, not a whole
+/// expiry age later, and once the lands stop a round completes.
+#[tokio::test(start_paused = true)]
+async fn rounds_a_moving_ref_ends_early_are_tried_again_soon() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let hook = feature_hook(Arc::default());
+    let after = Duration::from_secs(10 * 3600);
+    let o = CompactOptions {
+        content_expire_after: Some(after),
+        content_expire_floor: 1,
+        ..opts(Mode::Retire)
+    };
+    let mut st = CompactState::default();
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    let head = land_three(&r, *ids.last().unwrap(), "busy").await;
+    // At each of the first three rounds, after its row deletes, another
+    // land.
+    let lands = Arc::new(Mutex::new((head, 0usize)));
+    let pause = {
+        let r = r.clone();
+        let lands = lands.clone();
+        PauseHook(Arc::new(move |at| {
+            let r = r.clone();
+            let lands = lands.clone();
+            Box::pin(async move {
+                if at != "content-v1:expire-rows-deleted" {
+                    return;
+                }
+                let (prev, n) = *lands.lock().unwrap();
+                if n >= 3 {
+                    return;
+                }
+                let files = Files::from([(
+                    format!("src/d0/busy{n}.rs"),
+                    file(format!("fn busy_{n}() {{}}\n").repeat(4)),
+                )]);
+                let id = commit_files(&r, &[prev], &files).await;
+                r.meta()
+                    .cas_ref("main", Some(prev), Some(id))
+                    .await
+                    .unwrap();
+                r.derive_search(id).await.unwrap();
+                *lands.lock().unwrap() = (id, n + 1);
+            })
+        }))
+    };
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        pause: Some(pause),
+        ..o
+    };
+    tokio::time::sleep(after).await;
+    let started = tokio::time::Instant::now();
+    let mut aborted = 0;
+    let mut values = 0;
+    for _ in 0..12 {
+        let p = settle(&r, &o, &mut st, Some(&hook)).await;
+        aborted += p.filter_rounds_aborted;
+        values += p.filter_values_expired;
+        closure_holds(&r).await;
+        if values > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(3601)).await;
+    }
+    assert_eq!(aborted, 3);
+    assert!(values > 0, "a round completed");
+    assert!(
+        started.elapsed() < after,
+        "{:?}: retried within the hour, not an expiry age later",
+        started.elapsed()
+    );
+    let (head, _) = *lands.lock().unwrap();
+    for d in dirs_of(&r, head).await {
+        assert!(
+            stored_filters(&r).await.contains(&d),
+            "the head's {d} stays"
+        );
+    }
+}
+
+/// A ref that moves back to an old revision after a round's last check,
+/// just before its swap: the swap is made, the move is counted, and
+/// retention's backfill derives again every filter the revision the ref
+/// now names lacks.
+#[tokio::test(start_paused = true)]
+async fn a_ref_move_after_the_last_check_is_counted_and_repaired() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let hook = feature_hook(Arc::default());
+    let mut st = CompactState::default();
+    let o = CompactOptions {
+        content_expire_after: Some(Duration::from_secs(3600)),
+        content_expire_floor: 1,
+        ..opts(Mode::Retire)
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    let back = *ids.last().unwrap();
+    let head = land_three(&r, back, "late").await;
+    let back_dirs = dirs_of(&r, back).await;
+    let moved = Arc::new(Mutex::new(false));
+    let pause = {
+        let r = r.clone();
+        let moved = moved.clone();
+        PauseHook(Arc::new(move |at| {
+            let r = r.clone();
+            let moved = moved.clone();
+            Box::pin(async move {
+                if at == "content-v1:expire-checked" && !*moved.lock().unwrap() {
+                    r.meta()
+                        .cas_ref("main", Some(head), Some(back))
+                        .await
+                        .unwrap();
+                    *moved.lock().unwrap() = true;
+                }
+            })
+        }))
+    };
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        pause: Some(pause),
+        ..o
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    tokio::time::sleep(Duration::from_secs(3601)).await;
+    let p = pass(&r, &o, &mut st, Some(&hook)).await;
+    assert!(*moved.lock().unwrap(), "{p:?}");
+    assert!(p.filter_values_expired > 0, "{p:?}");
+    assert_eq!(p.filter_late_moves, 1, "{p:?}");
+    let ropts = RetentionOptions {
+        keep: Duration::ZERO,
+        skew: Duration::ZERO,
+        rest_factor: 0,
+        filters: true,
+        ..RetentionOptions::default()
+    };
+    r.retire_search_rows(
+        &ropts,
+        now() + 10,
+        &mut RetentionState::default(),
+        || Ok(()),
+    )
+    .await
+    .unwrap();
+    let stored = stored_filters(&r).await;
+    for d in &back_dirs {
+        assert!(stored.contains(d), "{d} of the head is stored again");
+    }
+    closure_holds(&r).await;
+}
+
+/// A pass that loses its lease in a round, between its stores and its
+/// swap, swaps nothing: the segments and the rule stand, and a later
+/// pass's round completes.
+#[tokio::test(start_paused = true)]
+async fn a_round_that_loses_its_lease_swaps_nothing() {
+    let r = repo();
+    let ids = chain(&r, 9).await;
+    let hook = feature_hook(Arc::default());
+    let mut st = CompactState::default();
+    let o = CompactOptions {
+        content_expire_after: Some(Duration::from_secs(3600)),
+        content_expire_floor: 1,
+        ..opts(Mode::Retire)
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    land_three(&r, *ids.last().unwrap(), "lease").await;
+    let lost = Arc::new(Mutex::new(false));
+    let other = Arc::new(tokio::sync::Mutex::new(None));
+    let pause = {
+        let r = r.clone();
+        let lost = lost.clone();
+        let other = other.clone();
+        PauseHook(Arc::new(move |at| {
+            let r = r.clone();
+            let lost = lost.clone();
+            let other = other.clone();
+            Box::pin(async move {
+                if at != "content-v1:expire-stored" || *lost.lock().unwrap() {
+                    return;
+                }
+                // Another server takes the lease: the renewal fails.
+                let l = r
+                    .row_meta()
+                    .lease(&lease_key(), crate::gc_lease::timing())
+                    .await
+                    .unwrap()
+                    .expect("held");
+                assert!(r
+                    .row_meta()
+                    .release_lease(&l.key, &l.holder, l.epoch)
+                    .await
+                    .unwrap());
+                *other.lock().await = Some(
+                    crate::gc_lease::GcLease::acquire_key(r.row_meta(), lease_key(), "other")
+                        .await
+                        .unwrap(),
+                );
+                tokio::time::sleep(crate::gc_lease::GC_LEASE_RENEW * 2).await;
+                *lost.lock().unwrap() = true;
+            })
+        }))
+    };
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        pause: Some(pause),
+        ..o
+    };
+    settle(&r, &o, &mut st, Some(&hook)).await;
+    tokio::time::sleep(Duration::from_secs(3601)).await;
+    let before = manifest(&r).await;
+    let sealed_before = sealed(&r, COL_TREE_TRIGRAMS).await;
+    let got = compact_pass(&r, &o, &mut st, Some(&hook)).await;
+    assert!(*lost.lock().unwrap());
+    assert!(
+        got.is_err()
+            || got
+                .as_ref()
+                .is_ok_and(|p| p.as_ref().is_some_and(|p| p.filter_values_expired == 0)),
+        "{got:?}"
+    );
+    assert_eq!(manifest(&r).await, before, "no swap");
+    assert_eq!(sealed(&r, COL_TREE_TRIGRAMS).await, sealed_before);
+    closure_holds(&r).await;
+    // The lease is free again: a later round completes.
+    let held = other.lock().await.take().flatten();
+    crate::gc_lease::release(held, Ok(())).await.unwrap();
+    let mut values = 0;
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_secs(3601)).await;
+        values += settle(&r, &o, &mut st, Some(&hook))
+            .await
+            .filter_values_expired;
+        closure_holds(&r).await;
+    }
+    assert!(values > 0);
 }
 
 /// A row rewritten as another patch (here the whole set) of what its

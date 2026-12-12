@@ -625,7 +625,10 @@ impl Repo {
             && !(opts.filters
                 && self.filter_expiries.load(Ordering::Relaxed) != state.expiries_seen);
         // Filters removed with no ref moving (a `repair drop`, an expiry)
-        // still wake a pass: one keys-only read of the current roots.
+        // still wake a pass: the current roots' filter keys are asked, then
+        // the filters present are read (64 at a time) to ask for the
+        // keyframes their patches stand on. One root per distinct ref head,
+        // a few KB each: small next to a backfill.
         if quiet && opts.filters {
             let refs = self.meta().list_refs().await?;
             quiet = walker.missing_root_filters(&refs).await?.is_empty();
@@ -1016,9 +1019,9 @@ impl Repo {
             .into_iter()
             .collect();
         let pairs = self.heads_and_roots(&heads).await?;
-        // Every current root's filter, asked every pass in one keys-only
-        // read: a root remembered as checked whose filter is gone since is
-        // checked again.
+        // Every current root's filter, asked every pass (keys, then the
+        // patches' keyframes): a root remembered as checked whose filter is
+        // gone since, or stands on a keyframe that is, is checked again.
         let missing_roots = if opts.filters {
             self.roots_without_filters(pairs.iter().map(|(_, r)| *r))
                 .await?
@@ -1247,8 +1250,8 @@ impl Repo {
         })
     }
 
-    /// The current heads' roots whose directory filter is not stored, asked
-    /// for keys only.
+    /// The current heads' roots whose directory filter does not resolve
+    /// ([`Repo::filters_resolve`]).
     async fn missing_root_filters(
         &self,
         refs: &BTreeMap<String, ChangesetId>,

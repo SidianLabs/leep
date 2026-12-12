@@ -1793,7 +1793,12 @@ fn run_segments_kill(backend: &str, meta_url: Option<String>, mode: &str, point:
         "all",
     ];
     if expiry {
-        common_args.extend(["--derived-segments-expire-after", "1s"]);
+        common_args.extend([
+            "--derived-segments-expire-after",
+            "1s",
+            "--debug-derived-segments-expire-floor",
+            "1",
+        ]);
     }
     let mut args = common_args.clone();
     args.extend(["--debug-derived-segments-pause-at", point]);
