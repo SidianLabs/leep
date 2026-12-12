@@ -630,6 +630,10 @@ pub struct CondemnReport {
     pub kept_derived_unknown: u64,
     /// Families whose derived segment manifest does not decode.
     pub damaged_derived_manifests: Vec<&'static str>,
+    /// Expired [`BLOB_CLAIM`] rows deleted: claims older than the grace
+    /// window plus the fence, which no condemn honours any more. Zero in a
+    /// dry run.
+    pub claims_pruned: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1343,7 +1347,67 @@ async fn condemn_leased(
         .record
         .prune_retired(repo, lease, |h| retired_stored.contains(h))
         .await?;
+    if !opts.dry_run {
+        let before = cutoff.saturating_sub(secs(opts.fence));
+        report.claims_pruned = prune_claims(repo, lease, before).await?;
+    }
     Ok(report)
+}
+
+/// Delete the [`BLOB_CLAIM`] rows written before `before`: this condemn's
+/// cutoff less the fence. Every upload and every "present" answer writes a
+/// claim, so without this they grow with every blob ever stored.
+///
+/// A claim only keeps `condemn` from picking its blob, and only while it is
+/// at or after `started_at - grace`, so one older than this run's cutoff
+/// already protects nothing here or in any later run on a clock no further
+/// behind than the fence (which must cover clock skew, ADR 0012). A run
+/// with a shorter grace prunes more, but it also condemns every blob those
+/// claims named, so it loses nothing it was not already giving up.
+///
+/// Each delete is conditional on the value read: a claim an upload or a
+/// dedup check rewrites between the listing and the delete carries a newer
+/// time and stays (one statement on the SQL stores). A rewrite to the same
+/// bytes would come from a server clock more than a grace behind, whose
+/// claim was already expired. Rows that do not decode are left for
+/// `verify` to report; `condemn` treats them as protecting. Condemn holds
+/// the `gc` lease, so no other run prunes or condemns meanwhile, and a
+/// crash part way leaves only claims a later run prunes.
+async fn prune_claims(
+    repo: &Repo,
+    lease: &Option<crate::gc_lease::GcLease>,
+    before: i64,
+) -> Result<u64> {
+    let mut pruned = 0;
+    let mut after = None;
+    loop {
+        let page = repo
+            .meta()
+            .list_derived(BLOB_CLAIM, after, PRUNE_PAGE)
+            .await?;
+        let Some((last, _)) = page.last() else {
+            break;
+        };
+        after = Some(*last);
+        let short = page.len() < PRUNE_PAGE;
+        let expired: Vec<(Hash, Bytes)> = page
+            .into_iter()
+            .filter(|(_, v)| {
+                <[u8; 8]>::try_from(v.as_ref()).is_ok_and(|b| i64::from_be_bytes(b) < before)
+            })
+            .collect();
+        if !expired.is_empty() {
+            crate::gc_lease::check(lease)?;
+            pruned += repo
+                .meta()
+                .delete_derived_values(BLOB_CLAIM, &expired)
+                .await?;
+        }
+        if short {
+            break;
+        }
+    }
+    Ok(pruned)
 }
 
 /// Phase two: delete blobs whose condemnation is at least `fence` older than
@@ -1672,7 +1736,7 @@ async fn prune_fence_rows(
     Ok(pruned)
 }
 
-/// Doom rows read per page while pruning.
+/// Doom and claim rows read per page while pruning.
 const PRUNE_PAGE: usize = 500;
 
 /// Parse `0`, `90s`, `30m`, `24h` or `7d`. A bare number is seconds.
@@ -2277,6 +2341,235 @@ mod tests {
         let r = gc_at(&repo, 24, false, now() + 48 * HOUR).await;
         assert_eq!((r.collect.deleted, r.condemn.kept_by_claim), (1, 0));
         assert!(!blobs.contains(&stale).await.unwrap());
+    }
+
+    async fn claim_at(r: &Repo, h: &Hash) -> Option<i64> {
+        r.meta()
+            .get_derived(BLOB_CLAIM, h)
+            .await
+            .unwrap()
+            .map(|v| decode_time(BLOB_CLAIM, &v).unwrap())
+    }
+
+    /// Claims older than the grace window plus the fence are deleted by a
+    /// condemn; younger ones, ones inside the margin and ones that do not
+    /// decode stay, and a dry run deletes none. Pruning changes no decision:
+    /// the blob whose claim went was condemned anyway.
+    #[tokio::test]
+    async fn condemn_prunes_expired_claims_and_keeps_fresh_ones() {
+        let (r, blobs, expired_orphan, _) = orphan_setup("expired claim\n").await;
+        let t = now();
+        let cutoff = t - 24 * HOUR;
+        let fresh = blobs
+            .put(Bytes::from_static(b"fresh claim\n"))
+            .await
+            .unwrap();
+        blobs.set_modified(&fresh, Some(t - 100 * HOUR));
+        // Claimed by a dedup check just now: an old orphan a client may be
+        // about to reference.
+        r.missing_blobs(&[fresh]).await.unwrap();
+        let row = |k: u8, v: Bytes| DerivedRow::new(BLOB_CLAIM, Hash([k; 32]), v);
+        r.meta()
+            .put_derived_many(&[
+                // Expired for this condemn, but inside the fence margin.
+                row(1, time_value(cutoff - 1)),
+                row(2, time_value(cutoff - FENCE)),
+                // Expired past the margin.
+                row(3, time_value(cutoff - FENCE - 1)),
+                row(4, time_value(0)),
+                DerivedRow::new(BLOB_CLAIM, expired_orphan, time_value(t - 100 * HOUR)),
+                // Undecodable: condemn treats it as protecting, so it stays.
+                row(5, Bytes::from_static(&[1, 2, 3])),
+            ])
+            .await
+            .unwrap();
+        let count = || async { r.meta().count_derived(BLOB_CLAIM).await.unwrap() };
+        assert_eq!(count().await, 7);
+
+        let dry = condemn(&r, &opts(24, true), &TestClock::at(t))
+            .await
+            .unwrap();
+        assert_eq!((dry.claims_pruned, dry.kept_by_claim), (0, 1));
+        assert_eq!(count().await, 7);
+
+        let rep = condemn(&r, &opts(24, false), &TestClock::at(t))
+            .await
+            .unwrap();
+        assert_eq!(
+            (rep.claims_pruned, rep.kept_by_claim, rep.condemned),
+            (3, 1, 1),
+            "{rep:?}"
+        );
+        assert_eq!(count().await, 4);
+        for k in [1, 2] {
+            assert!(claim_at(&r, &Hash([k; 32])).await.is_some(), "{k}");
+        }
+        for k in [3, 4] {
+            assert!(claim_at(&r, &Hash([k; 32])).await.is_none(), "{k}");
+        }
+        assert!(claim_at(&r, &fresh).await.is_some());
+        assert!(claim_at(&r, &expired_orphan).await.is_none());
+        assert!(r
+            .meta()
+            .get_derived(BLOB_CLAIM, &Hash([5; 32]))
+            .await
+            .unwrap()
+            .is_some());
+        assert!(r.blob_condemned_now(&expired_orphan).await.unwrap());
+        assert!(!r.blob_condemned_now(&fresh).await.unwrap());
+
+        // The collect a fence later deletes the orphan and keeps the claimed
+        // blob; a run a day later prunes the claims it has since outlived.
+        let col = collect(&r, &opts(24, false), &TestClock::at(t + FENCE))
+            .await
+            .unwrap();
+        assert_eq!(col.deleted, 1, "{col:?}");
+        assert!(blobs.contains(&fresh).await.unwrap());
+        let later = condemn(&r, &opts(24, false), &TestClock::at(t + 25 * HOUR))
+            .await
+            .unwrap();
+        assert_eq!(later.claims_pruned, 3, "{later:?}");
+        assert_eq!(count().await, 1, "only the undecodable row is left");
+    }
+
+    /// An upload or dedup check that rewrites a claim between the prune's
+    /// listing and its delete keeps it: the delete is conditional on the
+    /// value listed, and the claim then protects its blob as before.
+    #[tokio::test]
+    async fn a_claim_refreshed_while_pruning_is_kept() {
+        let inner = MemoryMetaStore::new();
+        let race = Arc::new(Mutex::new(None::<Hash>));
+        let meta = Arc::new(RefreshingMeta {
+            inner,
+            refresh: race.clone(),
+        });
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let r = Repo::new(blobs.clone(), meta);
+        commit(&r, &[], &[("a.txt", Some("a\n"))]).await;
+        let orphan = blobs.put(Bytes::from_static(b"reused\n")).await.unwrap();
+        age_all(&blobs).await;
+        let t = now() + 1000;
+        r.meta()
+            .put_derived(BLOB_CLAIM, &orphan, time_value(t - 100 * HOUR))
+            .await
+            .unwrap();
+        *race.lock().unwrap() = Some(orphan);
+
+        let rep = condemn(&r, &opts(24, false), &TestClock::at(t))
+            .await
+            .unwrap();
+        // This run found the claim expired and condemned the blob; the
+        // racing dedup check found it condemned and so did not claim it.
+        // Here the race is forced past that check, as a claim written by a
+        // check that read the fence before the condemnation would be.
+        assert_eq!(rep.claims_pruned, 0, "{rep:?}");
+        assert!(race.lock().unwrap().is_none(), "the hook ran");
+        let at = claim_at(&r, &orphan).await.unwrap();
+        assert!(at > t - HOUR, "the refreshed claim stays: {at}");
+
+        // The refreshed claim keeps protecting its blob at the next condemn,
+        // and is pruned once it has expired in turn.
+        let rep = condemn(&r, &opts(24, false), &TestClock::at(t + HOUR))
+            .await
+            .unwrap();
+        assert_eq!((rep.kept_by_claim, rep.claims_pruned), (1, 0), "{rep:?}");
+        let rep = condemn(&r, &opts(24, false), &TestClock::at(t + 30 * HOUR))
+            .await
+            .unwrap();
+        assert_eq!(rep.claims_pruned, 1, "{rep:?}");
+        assert!(claim_at(&r, &orphan).await.is_none());
+    }
+
+    /// Rewrites the claim of one blob with the current time just before a
+    /// conditional delete of claims runs, as a racing request would.
+    struct RefreshingMeta {
+        inner: MemoryMetaStore,
+        refresh: Arc<Mutex<Option<Hash>>>,
+    }
+
+    #[async_trait]
+    impl MetaStore for RefreshingMeta {
+        async fn put_changeset(&self, cs: &Changeset) -> Result<ChangesetId> {
+            self.inner.put_changeset(cs).await
+        }
+        async fn get_changeset(&self, id: &ChangesetId) -> Result<Option<Changeset>> {
+            self.inner.get_changeset(id).await
+        }
+        async fn list_changesets(
+            &self,
+            after: Option<ChangesetId>,
+            limit: usize,
+        ) -> Result<Vec<ChangesetId>> {
+            self.inner.list_changesets(after, limit).await
+        }
+        async fn get_ref(&self, name: &str) -> Result<Option<ChangesetId>> {
+            self.inner.get_ref(name).await
+        }
+        async fn cas_ref_logged(
+            &self,
+            name: &str,
+            expected: Option<ChangesetId>,
+            new: Option<ChangesetId>,
+            ctx: &leep_core::RefUpdateContext,
+        ) -> Result<bool> {
+            self.inner.cas_ref_logged(name, expected, new, ctx).await
+        }
+        async fn find_lands(
+            &self,
+            name: &str,
+            ids: &[leep_core::LandId],
+        ) -> Result<Vec<Option<leep_core::LandRecord>>> {
+            self.inner.find_lands(name, ids).await
+        }
+        async fn ref_log(
+            &self,
+            name: Option<&str>,
+            before_seq: Option<u64>,
+            limit: usize,
+        ) -> Result<Vec<leep_core::RefLogEntry>> {
+            self.inner.ref_log(name, before_seq, limit).await
+        }
+        async fn list_refs(&self) -> Result<BTreeMap<String, ChangesetId>> {
+            self.inner.list_refs().await
+        }
+        async fn get_derived(&self, kind: &str, key: &Hash) -> Result<Option<Bytes>> {
+            self.inner.get_derived(kind, key).await
+        }
+        async fn put_derived(&self, kind: &str, key: &Hash, value: Bytes) -> Result<()> {
+            self.inner.put_derived(kind, key, value).await
+        }
+        async fn put_derived_many(&self, rows: &[DerivedRow]) -> Result<()> {
+            self.inner.put_derived_many(rows).await
+        }
+        async fn cas_derived(
+            &self,
+            kind: &str,
+            key: &Hash,
+            expected: Option<&[u8]>,
+            new: Bytes,
+        ) -> Result<bool> {
+            self.inner.cas_derived(kind, key, expected, new).await
+        }
+        async fn list_derived(
+            &self,
+            kind: &str,
+            after: Option<Hash>,
+            limit: usize,
+        ) -> Result<Vec<(Hash, Bytes)>> {
+            self.inner.list_derived(kind, after, limit).await
+        }
+        async fn delete_derived_keys(&self, kinds: &[&str], keys: &[Hash]) -> Result<u64> {
+            self.inner.delete_derived_keys(kinds, keys).await
+        }
+        async fn delete_derived_values(&self, kind: &str, rows: &[(Hash, Bytes)]) -> Result<u64> {
+            let take = self.refresh.lock().unwrap().take();
+            if let (BLOB_CLAIM, Some(h)) = (kind, take) {
+                self.inner
+                    .put_derived(BLOB_CLAIM, &h, time_value(unix_now() + 1000))
+                    .await?;
+            }
+            self.inner.delete_derived_values(kind, rows).await
+        }
     }
 
     async fn commit_existing(r: &Repo, content: Hash, size: u64) {
