@@ -1362,10 +1362,17 @@ pub struct AddNoteRequest {
     /// `finding`, `gotcha`, `decision` or `howto`.
     pub kind: String,
     pub anchor: NoteAnchor,
-    /// For a path anchor, the revision it is resolved at; default the
-    /// caller's session's target ref, else the server's default ref.
+    /// For a path anchor, the revision it is resolved at, and the only one
+    /// tried. Absent: the first of `at_candidates`, the caller's session's
+    /// target ref and the server's default ref that holds the path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    /// Revisions tried first, in order, when `at` is absent: a CLI sends its
+    /// working copy's target ref and base, so a note written after a land
+    /// (which ends the session) still anchors on the author's own ref. One
+    /// that names nothing is skipped. At most 4.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at_candidates: Vec<String>,
     /// Lines `[start, end]` of a file anchor, from 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lines: Option<[u32; 2]>,

@@ -649,6 +649,73 @@ async fn session_and_anchor_resolution() {
     );
 }
 
+/// Commit `files` over `parent` and move `to` there (created if absent).
+async fn commit_on(
+    repo: &Repo,
+    parent: ChangesetId,
+    files: &[(&str, &str)],
+    to: &str,
+) -> ChangesetId {
+    let mut changes = BTreeMap::new();
+    for (p, body) in files {
+        changes.insert(
+            RepoPath::new(*p).unwrap(),
+            FileChange::Modify {
+                content: repo.put_blob(Bytes::from(body.to_string())).await.unwrap(),
+                kind: FileKind::Regular,
+                size: body.len() as u64,
+            },
+        );
+    }
+    let cs = Changeset {
+        parents: vec![parent],
+        author: "alice".into(),
+        timestamp: 1_700_000_002,
+        message: "side".into(),
+        changes,
+        extra: Default::default(),
+    };
+    let id = repo.create_changeset(cs).await.unwrap();
+    let old = repo.meta().get_ref(to).await.unwrap();
+    assert!(repo.meta().cas_ref(to, old, Some(id)).await.unwrap());
+    id
+}
+
+/// `at_candidates` (sent by a CLI in a working copy) anchors a note on the
+/// author's ref with no session, as after a land: a file only there is
+/// accepted, the note goes stale against the author's later change there,
+/// and a path that is nowhere is 400 naming the revisions tried.
+#[tokio::test]
+async fn at_candidates_anchor_on_the_authors_ref() {
+    let api = Api::new(true).await;
+    let side = commit_on(&api.repo, api.main, &[("src/new.rs", "1\n")], "review/x").await;
+    let mut req = note("src/new.rs", "only on review/x");
+    req["at_candidates"] = json!(["review/x", api.main.to_string()]);
+    let n: NoteEntry = api.add("alice", req.clone()).await.ok();
+    assert_eq!(n.at, Some(side));
+    let fresh = api.list("?path=src/new.rs&ref=review/x").await;
+    assert_eq!(fresh.notes[0].stale, Some(false));
+    commit_on(&api.repo, side, &[("src/new.rs", "2\n")], "review/x").await;
+    let after = api.list("?path=src/new.rs&ref=review/x").await;
+    assert_eq!(
+        after.notes[0].stale,
+        Some(true),
+        "stale against the author's change"
+    );
+    // Without candidates it is not on main: refused as before.
+    let r = api.add("alice", note("src/new.rs", "x")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // Nowhere at all: 400, the revisions tried named.
+    req["anchor"]["value"] = json!("src/gone.rs");
+    let r = api.add("alice", req).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let t = r.text();
+    assert!(
+        t.contains("any revision tried") && t.contains(&api.main.to_string()),
+        "{t}"
+    );
+}
+
 /// Without a tokens file every note is `anonymous`'s and an agent's;
 /// without a coordination store the routes answer 404.
 #[tokio::test]

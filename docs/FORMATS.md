@@ -1247,6 +1247,21 @@ and `endorsed_at` existed since 0010 and are now written. Added:
   budget goes to ref health, in-flight, duplicates, notes, files, history,
   owners. `cut` and `omitted` may name `notes`.
 
+## Notes: anchor candidates (additive API field, no persisted change)
+
+- `AddNoteRequest` gains `at_candidates?: [rev]` (`#[serde(default)]`,
+  omitted when empty, at most 4, 400 beyond). With no `at`, a path note is
+  anchored at the first of `at_candidates`, the caller's session's target
+  ref and the default ref that resolves and holds the path; a candidate
+  that names nothing is skipped. An explicit `at` is still the only
+  revision tried. `leep note add` without `--at` sends its working copy's
+  target ref, then its base, so a note written after a land (which ends
+  the session) is anchored on the author's ref, not the default ref.
+- A path held by none of them is 400 (`invalid`), its message naming each
+  revision tried and why (`your working copy`, `your session's target
+  ref`, `the default ref`), never the path. A server older than this
+  change ignores the field and keeps its old default.
+
 ## Events (new table, store trait, API, ADR 0099)
 
 No changeset, tree or hash changed. Events are coordination state, never
