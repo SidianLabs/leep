@@ -5,14 +5,16 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use leep_core::api::FileInfo;
 use leep_core::{ChangesetId, FileKind, Hash};
 
+use crate::client::jittered;
 use crate::commands::Ctx;
 use crate::error::{CliError, ErrorKind, Result};
-use crate::snapshot::{for_each_parallel, jobs_from_env};
+use crate::snapshot::{for_each_parallel_stoppable, jobs_from_env};
 use crate::state::FileState;
 use crate::status::{self, scan_file, Change};
 
@@ -105,7 +107,7 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
             check_not_in_the_way(&abs, path, &info.content)?;
         }
     }
-    fetch_all(ctx, todo.iter().map(|(_, info)| info.content))?;
+    fetch_all(ctx, todo.iter().map(|(_, info)| (info.content, info.size)))?;
     if !stale.is_empty() || !todo.is_empty() {
         ctx.wc.state.materializing = Some(target);
         ctx.wc.save_state()?;
@@ -161,83 +163,149 @@ const DOWNLOAD_JOBS: usize = 16;
 const DOWNLOAD_ATTEMPTS: u32 = 4;
 /// Pause before the first retry of a blob; it doubles for each later one.
 const DOWNLOAD_BACKOFF: Duration = Duration::from_millis(250);
-/// Longest pause between tries, whatever `Retry-After` asks for.
+/// Longest pause between tries before jitter. A server that asks for a
+/// longer one (`Retry-After`) wants the caller gone for a while, so the
+/// download fails with that advice instead of coming back early.
 const MAX_DOWNLOAD_BACKOFF: Duration = Duration::from_secs(10);
+/// How often a pause between tries checks whether the checkout has
+/// already failed.
+const NAP_SLICE: Duration = Duration::from_millis(50);
 
-/// Bring every blob of `hashes` into the cache, verified, downloading the
-/// missing ones up to `LEEP_DOWNLOAD_JOBS` at a time. A download that fails
-/// transiently is tried again ([`fetch_retrying`]); any other failure, or
-/// the last try's, fails the call (the earliest, in order), and no new
-/// download starts after it.
-fn fetch_all(ctx: &Ctx, hashes: impl IntoIterator<Item = Hash>) -> Result<()> {
+/// One try of a blob download may take [`BLOB_TIMEOUT_BASE`] plus its size
+/// at [`BLOB_MIN_RATE`] bytes a second before it counts as stalled, and
+/// never more than the client's own 300 s. Without it a hung GET took the
+/// full 300 s per try, so four tries could hold a checkout for 20 minutes.
+const BLOB_TIMEOUT_BASE: Duration = Duration::from_secs(30);
+const BLOB_MIN_RATE: u64 = 256 * 1024;
+const MAX_BLOB_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Bring every blob of `blobs` (hash and size) into the cache, verified,
+/// downloading the missing ones up to `LEEP_DOWNLOAD_JOBS` at a time. A
+/// download that fails transiently is tried again ([`fetch_retrying`]);
+/// any other failure, or the last try's, fails the call, no new download
+/// starts after it, and downloads waiting to try again give up. The error
+/// is the earliest blob's among those that failed on their own, not one
+/// cut short by another's failure.
+fn fetch_all(ctx: &Ctx, blobs: impl IntoIterator<Item = (Hash, u64)>) -> Result<()> {
     let mut seen = HashSet::new();
-    let unique: Vec<Hash> = hashes.into_iter().filter(|h| seen.insert(*h)).collect();
+    let unique: Vec<(Hash, u64)> = blobs.into_iter().filter(|(h, _)| seen.insert(*h)).collect();
     let (cache, client) = (&ctx.cache, &ctx.client);
     let jobs = jobs_from_env("LEEP_DOWNLOAD_JOBS", DOWNLOAD_JOBS);
-    for_each_parallel(&unique, jobs, |h| {
-        fetch_retrying(h, || cache.fetch(client, h).map(drop), std::thread::sleep)
+    for_each_parallel_stoppable(&unique, jobs, |(h, size), stop| {
+        let stopped = || stop.load(Ordering::Relaxed);
+        let timeout = blob_timeout(*size);
+        let r = fetch_retrying(
+            h,
+            &stopped,
+            || cache.fetch_within(client, h, timeout).map(drop),
+            |d| nap(d, &stopped),
+        );
+        match r {
+            // Another blob failed and set the flag; its error is the one
+            // to report, not this blob's last transient one.
+            Err(_) if stopped() => Ok(()),
+            r => r,
+        }
     })
 }
 
+/// The time one try of downloading a blob of `size` bytes may take.
+fn blob_timeout(size: u64) -> Duration {
+    BLOB_TIMEOUT_BASE
+        .saturating_add(Duration::from_secs(size / BLOB_MIN_RATE))
+        .min(MAX_BLOB_TIMEOUT)
+}
+
 /// Run `fetch` for blob `h` up to [`DOWNLOAD_ATTEMPTS`] times while it
-/// fails [`transient`]ly, sleeping [`backoff`] between tries. A blob is
+/// fails [`transient`]ly, sleeping [`backoff`] between tries, and no more
+/// once `stopped` (the checkout has failed anyway). A blob is
 /// content-addressed and only read, so asking again cannot do anything
 /// twice; nothing is written to the working copy until every blob is in.
 fn fetch_retrying(
     h: &Hash,
+    stopped: &impl Fn() -> bool,
     mut fetch: impl FnMut() -> Result<()>,
     mut sleep: impl FnMut(Duration),
 ) -> Result<()> {
     let mut attempt = 1;
     loop {
-        match fetch() {
-            Err(e) if attempt < DOWNLOAD_ATTEMPTS && transient(&e) => {
-                let wait = backoff(attempt, e.retry_after_ms());
-                eprintln!(
-                    "download of blob {} failed ({}); trying again in {:.1}s ({} of {})",
-                    &h.to_hex()[..12],
-                    e.message(),
-                    wait.as_secs_f64(),
-                    attempt + 1,
-                    DOWNLOAD_ATTEMPTS
-                );
-                sleep(wait);
-                attempt += 1;
-            }
-            r => return r,
+        let e = match fetch() {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        let wait = match retry_wait(&e, attempt) {
+            Some(w) if !stopped() => w,
+            _ => return Err(e),
+        };
+        eprintln!(
+            "download of blob {} failed ({}); trying again in {:.1}s ({} of {})",
+            &h.to_hex()[..12],
+            e.message(),
+            wait.as_secs_f64(),
+            attempt + 1,
+            DOWNLOAD_ATTEMPTS
+        );
+        sleep(wait);
+        if stopped() {
+            return Err(e);
         }
+        attempt += 1;
     }
 }
 
-/// A failure another try may not repeat: no answer, a timeout, a 5xx or a
-/// 429. Never a 4xx (a missing blob or a refused token stays so) and never
-/// bad content, which [`CliError::retryable`] marks as final.
+/// The pause before try `attempt + 1` after `e`, or `None` if `e` is not
+/// worth another try: the tries are spent, it is not [`transient`], or the
+/// server asked for a pause longer than [`MAX_DOWNLOAD_BACKOFF`].
+fn retry_wait(e: &CliError, attempt: u32) -> Option<Duration> {
+    if attempt >= DOWNLOAD_ATTEMPTS || !transient(e) {
+        return None;
+    }
+    backoff(attempt, e.retry_after_ms())
+}
+
+/// A failure another try may not repeat: no answer, a timeout (including
+/// a stalled download, [`blob_timeout`]) or a 5xx. Never a 4xx (a missing
+/// blob or a refused token stays so), never bad content, which
+/// [`CliError::retryable`] marks as final, and never a 429 or a 503 with
+/// `Leep-Refused`: `Client::send` has already retried those after the
+/// server's `Retry-After`, and trying them again here would multiply the
+/// tries against a server that is shedding load, by every download at once.
 fn transient(e: &CliError) -> bool {
     e.is_retryable()
+        && e.refused().is_none()
         && matches!(
             e.kind(),
-            ErrorKind::Unreachable
-                | ErrorKind::Timeout
-                | ErrorKind::Server
-                | ErrorKind::RateLimited
+            ErrorKind::Unreachable | ErrorKind::Timeout | ErrorKind::Server
         )
 }
 
-/// The pause before try `attempt + 1`: the server's `Retry-After` if it
-/// gave one, else [`DOWNLOAD_BACKOFF`] doubled per try, plus up to half
-/// again at random so parallel downloads that failed together do not all
-/// come back together. Capped at [`MAX_DOWNLOAD_BACKOFF`].
-fn backoff(attempt: u32, retry_after_ms: Option<u64>) -> Duration {
-    let base = match retry_after_ms {
-        Some(ms) => Duration::from_millis(ms),
-        None => DOWNLOAD_BACKOFF.saturating_mul(1 << (attempt - 1).min(16)),
-    };
-    let mut b = [0u8; 4];
-    let r = match getrandom::fill(&mut b) {
-        Ok(()) => f64::from(u32::from_le_bytes(b)) / f64::from(u32::MAX),
-        Err(_) => 0.5,
-    };
-    base.mul_f64(1.0 + r / 2.0).min(MAX_DOWNLOAD_BACKOFF)
+/// The pause before try `attempt + 1`: [`DOWNLOAD_BACKOFF`] doubled per
+/// try and capped at [`MAX_DOWNLOAD_BACKOFF`], or the server's
+/// `Retry-After` if that is longer, plus up to half again at random so
+/// parallel downloads that failed together do not all come back together.
+/// Never shorter than the server asked; `None` when it asked for more than
+/// [`MAX_DOWNLOAD_BACKOFF`].
+fn backoff(attempt: u32, retry_after_ms: Option<u64>) -> Option<Duration> {
+    let doubled = DOWNLOAD_BACKOFF
+        .saturating_mul(1 << (attempt - 1).min(16))
+        .min(MAX_DOWNLOAD_BACKOFF);
+    match retry_after_ms.map(Duration::from_millis) {
+        Some(asked) if asked > MAX_DOWNLOAD_BACKOFF => None,
+        Some(asked) => Some(jittered(asked.max(doubled))),
+        None => Some(jittered(doubled)),
+    }
+}
+
+/// Sleep for `d`, waking early once `stopped`.
+fn nap(d: Duration, stopped: &impl Fn() -> bool) {
+    let until = Instant::now() + d;
+    while !stopped() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(NAP_SLICE));
+    }
 }
 
 pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Result<()> {
@@ -339,6 +407,7 @@ mod tests {
         let mut pauses = Vec::new();
         let r = fetch_retrying(
             &Hash::of_blob(b"x"),
+            &|| false,
             || {
                 tries += 1;
                 answers.next().expect("no more tries than answers")
@@ -358,7 +427,6 @@ mod tests {
             ErrorKind::Unreachable,
             ErrorKind::Timeout,
             ErrorKind::Server,
-            ErrorKind::RateLimited,
         ] {
             let (r, tries, pauses) = retried(vec![err(kind), Ok(())]);
             assert!(r.is_ok(), "{kind:?}");
@@ -394,17 +462,119 @@ mod tests {
         assert_eq!(tries, 1);
     }
 
+    /// `Client::send` retries a 429 and a refused 503 itself; trying again
+    /// here too would multiply the tries against a shedding server.
     #[test]
-    fn backoff_doubles_takes_retry_after_and_is_capped() {
+    fn a_rate_limit_or_a_refusal_is_retried_in_the_client_only() {
+        let limited = CliError::new(ErrorKind::RateLimited, "slow down").with_retry_after_ms(1000);
+        let refused = CliError::server("busy")
+            .with_refused(Some("read-class".into()))
+            .with_retry_after_ms(1000);
+        for e in [limited, refused] {
+            let (r, tries, _) = retried(vec![Err(e)]);
+            assert!(r.is_err());
+            assert_eq!(tries, 1);
+        }
+    }
+
+    #[test]
+    fn a_stated_retry_after_is_waited_and_a_long_one_is_reported() {
+        let e = CliError::server("bad gateway").with_retry_after_ms(3000);
+        let (r, tries, pauses) = retried(vec![Err(e), Ok(())]);
+        assert!(r.is_ok());
+        assert_eq!(tries, 2);
+        assert!(pauses[0] >= Duration::from_secs(3), "{pauses:?}");
+        let e = CliError::server("go away").with_retry_after_ms(60_000);
+        let (r, tries, pauses) = retried(vec![Err(e)]);
+        assert_eq!(r.unwrap_err().retry_after_ms(), Some(60_000));
+        assert_eq!((tries, pauses.len()), (1, 0));
+    }
+
+    #[test]
+    fn no_retry_once_the_checkout_has_failed() {
+        // Stopped before the first retry: the error comes back at once.
+        let mut tries = 0;
+        let r = fetch_retrying(
+            &Hash::of_blob(b"x"),
+            &|| true,
+            || {
+                tries += 1;
+                err(ErrorKind::Unreachable)
+            },
+            |_| panic!("no pause once stopped"),
+        );
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::Unreachable);
+        assert_eq!(tries, 1);
+
+        // Stopped during the pause: no further try.
+        let stop = std::cell::Cell::new(false);
+        let mut tries = 0;
+        let r = fetch_retrying(
+            &Hash::of_blob(b"x"),
+            &|| stop.get(),
+            || {
+                tries += 1;
+                err(ErrorKind::Timeout)
+            },
+            |_| stop.set(true),
+        );
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::Timeout);
+        assert_eq!(tries, 1);
+    }
+
+    #[test]
+    fn a_pause_wakes_early_once_stopped() {
+        let start = Instant::now();
+        nap(Duration::from_secs(30), &|| {
+            start.elapsed() > Duration::from_millis(100)
+        });
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+        let start = Instant::now();
+        nap(Duration::from_millis(120), &|| false);
+        assert!(start.elapsed() >= Duration::from_millis(120));
+    }
+
+    #[test]
+    fn backoff_doubles_with_jitter_and_respects_retry_after() {
         for attempt in 1..=3 {
             let base = DOWNLOAD_BACKOFF * (1 << (attempt - 1));
-            let w = backoff(attempt, None);
+            let w = backoff(attempt, None).unwrap();
             assert!(w >= base && w <= base.mul_f64(1.5), "{attempt}: {w:?}");
         }
-        let w = backoff(1, Some(2000));
-        assert!(w >= Duration::from_secs(2) && w <= Duration::from_secs(3));
-        assert_eq!(backoff(1, Some(60_000)), MAX_DOWNLOAD_BACKOFF);
-        assert_eq!(backoff(40, None), MAX_DOWNLOAD_BACKOFF);
+        // Never sooner than asked, jittered above it.
+        let w = backoff(1, Some(2000)).unwrap();
+        assert!(
+            w >= Duration::from_secs(2) && w <= Duration::from_secs(3),
+            "{w:?}"
+        );
+        // A short Retry-After does not undercut the doubling.
+        let w = backoff(3, Some(10)).unwrap();
+        assert!(w >= DOWNLOAD_BACKOFF * 4, "{w:?}");
+        // Longer than the cap: the server wants us gone; do not come back.
+        assert_eq!(backoff(1, Some(60_000)), None);
+        let w = backoff(40, None).unwrap();
+        assert!(w >= MAX_DOWNLOAD_BACKOFF && w <= MAX_DOWNLOAD_BACKOFF.mul_f64(1.5));
+        // Downloads that failed together spread out.
+        let waits: HashSet<Duration> = (0..50).map(|_| backoff(1, None).unwrap()).collect();
+        assert!(waits.len() > 1, "the pauses vary");
+    }
+
+    #[test]
+    fn a_blob_download_try_is_bounded_by_its_size() {
+        assert_eq!(blob_timeout(0), BLOB_TIMEOUT_BASE);
+        assert_eq!(blob_timeout(1024), BLOB_TIMEOUT_BASE);
+        assert_eq!(
+            blob_timeout(10 * BLOB_MIN_RATE),
+            BLOB_TIMEOUT_BASE + Duration::from_secs(10)
+        );
+        assert_eq!(blob_timeout(u64::MAX), MAX_BLOB_TIMEOUT);
+        // The worst a small blob can now cost before the checkout fails.
+        let worst = blob_timeout(4096) * DOWNLOAD_ATTEMPTS;
+        assert!(worst <= Duration::from_secs(150), "{worst:?}");
     }
 
     #[test]
