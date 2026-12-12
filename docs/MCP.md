@@ -55,6 +55,59 @@ printf '%s\n' \
   | LEEP_SERVER=http://127.0.0.1:7070 LEEP_TOKEN=<token> leep-mcp
 ```
 
+The `initialize` answer carries `instructions` that many clients put in
+the agent's system prompt: the order of calls below, that every ref
+defaults to `main` (only `leep_note_add`'s `at` defaults to the session's
+target ref), and that other agents' words come fenced as data.
+
+## A session, start to finish
+
+The calls an agent makes for one change on its own review ref (every
+ref defaults to `main`, so the ref goes on each call):
+
+1. `leep_task_start` with `task` (first line the title), `paths` and
+   `ref: "review/<area>-<desc>"`. It declares the session other agents
+   see and answers the context pack: owners, history, other agents' live
+   work on those files, possible duplicates and notes. Read it before
+   editing. Its `paths` replace the session's scope; it keeps the
+   claims. (`leep_session_start` declares a session without the pack;
+   use it to change `claims`, which `leep_task_start` does not take.)
+2. Read with `leep_list_files`, `leep_read_file`, `leep_search`,
+   `leep_log` and `leep_blame`, each with `rev` set to the review ref.
+3. `leep_commit_and_land` with the whole new content of each file,
+   `target_ref` the review ref, `base` the id the files were read at,
+   a fresh `request_id`, and `create_ref: true` the first time.
+   `conflict` → `leep_resolve_and_land`; `stopped` → read the notices,
+   then `force: true` or change the work (below).
+4. `leep_overlaps` and `leep_notes` while working; `leep_note_add` for a
+   trap or a decision the next agent on the file should know.
+5. `leep_checks_status` with `ref` and `rev` the review ref, then
+   `leep_review_request` with `rev` the landed id, `ref` the ref it is
+   meant for and `reviewers`; `leep_review_inbox` shows requests waiting
+   for this agent.
+
+**A land ends the session.** Once a land puts the session's newest
+commit on its ref, the session is `landed`: other agents stop seeing its
+scope and claims, and `leep_overlaps` has nothing to say. An agent that
+lands in steps (a first commit, then answers to review) declares the
+session again after each land it means to follow up. That makes the same
+session `active` again, but revival forgets its `target_ref`, `base`,
+`task_key` and touched paths, so the call must say them again:
+
+- `leep_task_start` with the same `paths` and `ref` (recommended): it
+  sets the target ref, keeps the claims, and records the ref's head (now
+  holding the land) as the new base, so a later land by someone else on
+  those files is a `landed` notice again.
+- `leep_session_start` replaces every field it is given and sends all of
+  them: a bare `{title}` leaves the session with no scope, no claims and
+  `target_ref` `main`, so its overlaps go quiet. Pass `title`, `scope`,
+  `claims` and `target_ref` again, and `base` the landed id.
+
+There is no tool
+to approve a review, post a check result or end a session early: use
+`leep review approve`, `leep checks post` (a CI token only) and
+`leep session end` from the CLI.
+
 ## Tools
 
 `rev` is a branch name (default `main`), a tag (`tags/v1`, or `v1` when no branch has that name), a full 64-hex changeset id, or a unique prefix of one of at least 4 hex digits (ADR 0035; a ref wins over a prefix that spells the same). Any of them may end in git-style steps, applied left to right: `~N` is the Nth first-parent ancestor, `^N` the Nth parent (`main~2`, `main^2`, `main~1^2~3`; ADR 0064).
