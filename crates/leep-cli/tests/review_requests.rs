@@ -79,6 +79,8 @@ fn entry(r: &ReviewRequest) -> ReviewRequestEntry {
         changed: 0,
         outcome: None,
         verdicts: Vec::new(),
+        closed_reason: None,
+        superseded_by: None,
     }
 }
 
@@ -440,4 +442,40 @@ fn inbox_wait_returns_once_something_waits_or_times_out() {
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("#1 open"));
     let out = leep(&url, &["review", "inbox", "--wait", "30s"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+/// `inbox --wait` asks the server to hold the listing until a request
+/// arrives (`wait`, at most 30 s an ask) and to leave out what the caller
+/// answered (`unanswered`); a plain inbox asks for neither. This mock, like
+/// an older server, ignores both, and the CLI filters as before.
+#[test]
+fn inbox_wait_long_polls_the_server() {
+    let (url, data) = start(true);
+    let env = Env::new(&url);
+    review_request::request(&env.remote(false), &ask(&id(3).to_string(), &["ada"], None)).unwrap();
+    let out = leep(&url, &["review", "inbox", "--wait=600"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let has = |q: &[(String, String)], k: &str, v: &str| q.iter().any(|(a, b)| a == k && b == v);
+    let q = data.lock().unwrap().queries.last().cloned().unwrap();
+    assert!(
+        has(&q, "wait", "30") && has(&q, "unanswered", "true"),
+        "{q:?}"
+    );
+    assert!(has(&q, "reviewer", "ada"), "{q:?}");
+    let out = leep(&url, &["review", "inbox", "--wait=5"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let q = data.lock().unwrap().queries.last().cloned().unwrap();
+    assert!(has(&q, "wait", "5"), "{q:?}");
+    let _ = leep(&url, &["review", "inbox", "--mine", "--wait=5"]);
+    let q = data.lock().unwrap().queries.last().cloned().unwrap();
+    assert!(
+        has(&q, "wait", "5") && !q.iter().any(|(k, _)| k == "unanswered"),
+        "{q:?}"
+    );
+    let _ = leep(&url, &["review", "inbox"]);
+    let q = data.lock().unwrap().queries.last().cloned().unwrap();
+    assert!(
+        !q.iter().any(|(k, _)| k == "wait" || k == "unanswered"),
+        "{q:?}"
+    );
 }

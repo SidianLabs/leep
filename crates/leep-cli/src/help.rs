@@ -23,7 +23,9 @@ Examples:
   leep diff                             # uncommitted changes
   leep diff 2a954d8ef7c7                # what one changeset changed (against its first parent)
   leep diff main feature                # two revisions, computed on the server
-  leep diff 2a954d8e 30f9056d --no-renames";
+  leep diff 2a954d8e 30f9056d --no-renames
+  leep diff --stat main feature         # per-file line counts, as git diff --stat
+  leep diff 2a954d8e -- src docs/x.md   # only these paths (relative to here)";
 
 pub const COMMIT: &str = "\
 Examples:
@@ -131,7 +133,8 @@ Examples:
   leep review status @ --wait 600       # until approved (0), rejected (1) or time is up (7)
   leep review inbox                     # requests waiting for you (--mine: the ones you made)
   leep review inbox --wait 30m          # until one comes (0), or nothing yet (7)
-  leep review show 4                    # request #4: message, files, status, stat (--diff)";
+  leep review show 4                    # request #4: message, files, status, stat (--diff)
+  leep review approve '#4'              # approve request #4's changeset, judged on its ref";
 pub const CHECKS: &str = "\
 Examples:
   leep checks post @ test pass --url https://ci.example/run/1   # CI, with a checks token

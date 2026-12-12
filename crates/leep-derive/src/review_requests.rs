@@ -10,13 +10,15 @@
 //! (a raw ref update, an import) put on the ref.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use bytes::Bytes;
 use leep_core::api::{ReviewRequestEntry, REQUEST_ENTRY_PATHS};
 use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::review_request::{
-    check_request, CreatedBy, NewReviewRequest, ReviewRequest, ReviewRequestFilter,
-    ReviewRequestState, CREATED_BY_KIND, MAX_OPEN_REQUESTS, TOO_MANY_REQUESTS_MARKER,
+    check_request, close_reason, expired_marker, is_expired, CreatedBy, NewReviewRequest,
+    ReviewRequest, ReviewRequestFilter, ReviewRequestState, CREATED_BY_KIND,
+    DEFAULT_REQUEST_EXPIRY_SECS, MAX_OPEN_REQUESTS, TOO_MANY_REQUESTS_MARKER,
 };
 use leep_core::store::unix_now;
 use leep_core::{refname, Changeset, ChangesetId, DerivedRow, Error, RepoPath, Result};
@@ -59,6 +61,30 @@ struct Hinted {
     candidates: Vec<ChangesetId>,
 }
 
+/// Server-wide review request state shared by a repository's handles: the
+/// expiry, and a counter bumped whenever this process opens or closes a
+/// request, which `inbox --wait` readers watch instead of polling.
+pub struct RequestHub {
+    /// Seconds a request stays open; 0 or less never expires one.
+    expiry: AtomicI64,
+    changed: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for RequestHub {
+    fn default() -> Self {
+        RequestHub {
+            expiry: AtomicI64::new(DEFAULT_REQUEST_EXPIRY_SECS),
+            changed: tokio::sync::watch::channel(0).0,
+        }
+    }
+}
+
+impl RequestHub {
+    fn bump(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+    }
+}
+
 fn unsupported() -> Error {
     Error::Invalid(
         "this server's metadata store does not keep review requests (run `leep-server migrate`)"
@@ -67,6 +93,27 @@ fn unsupported() -> Error {
 }
 
 impl Repo {
+    /// Close open review requests older than `secs` (`None`: never) as
+    /// expired when they are next read. Shared by every clone.
+    pub fn with_review_request_expiry(self, secs: Option<i64>) -> Self {
+        self.review_hub
+            .expiry
+            .store(secs.unwrap_or(0).max(0), Ordering::Relaxed);
+        self
+    }
+
+    /// See [`Repo::with_review_request_expiry`].
+    pub fn review_request_expiry(&self) -> Option<i64> {
+        Some(self.review_hub.expiry.load(Ordering::Relaxed)).filter(|s| *s > 0)
+    }
+
+    /// Changes whenever this process opens or closes a review request: what
+    /// a waiting inbox listing waits on before it lists again. Requests
+    /// opened through another server are seen by the waiter's own rechecks.
+    pub fn review_requests_changed(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.review_hub.changed.subscribe()
+    }
+
     /// [`Repo::create_changeset`], recording `principal` as the creator in a
     /// `created-by-v1` row written only by the store write that inserts the
     /// changeset, atomically with it: posting the bytes of a changeset that
@@ -162,8 +209,108 @@ impl Repo {
         if let Some(r) = same.into_iter().find(|r| r.reviewers == req.reviewers) {
             return Ok((r, true));
         }
+        self.supersede_review_requests(&req).await?;
         self.check_open_requests(&req.requester, rules).await?;
-        Ok((self.meta().put_review_request(&req).await?, false))
+        let made = self.meta().put_review_request(&req).await?;
+        self.review_hub.bump();
+        Ok((made, false))
+    }
+
+    /// Close the requester's open requests for `req`'s ref whose changeset
+    /// is on the first-parent chain of `req.changeset` and that were opened
+    /// before `req.changeset` was created, as superseded by it: the
+    /// requester worked on after asking and asks again, so the older request
+    /// asks about a state nobody should review any more. Stored as a
+    /// withdrawal naming the newer changeset (see
+    /// [`leep_core::review_request::close_reason`]).
+    ///
+    /// The creation time (the `created-by-v1` row, through server rebases)
+    /// keeps a stack asked about entry by entry open: its changesets all
+    /// existed before the first request. A changeset with no creator row
+    /// (made without authentication) supersedes nothing. Requests about
+    /// other work, other refs or other requesters stay open, as does one
+    /// for the same changeset, and one that names a reviewer the new request
+    /// does not ask (it still needs that reviewer). Returns how many it
+    /// closed.
+    async fn supersede_review_requests(&self, req: &NewReviewRequest) -> Result<u64> {
+        let Some(made) = self
+            .created_by_through_rebases(req.changeset)
+            .await
+            .ok()
+            .flatten()
+        else {
+            return Ok(0);
+        };
+        let older = self
+            .meta()
+            .list_review_requests(&ReviewRequestFilter {
+                requester: Some(req.requester.clone()),
+                target_ref: Some(req.target_ref.clone()),
+                states: vec![ReviewRequestState::Open],
+                limit: MAX_OPEN_REQUESTS,
+                ..Default::default()
+            })
+            .await?;
+        let mut closed = 0;
+        let now = unix_now();
+        for r in older {
+            // The newer request must ask everyone the older one asked:
+            // otherwise a reviewer whose approval the work still needs
+            // loses the only request telling them.
+            let covered =
+                req.reviewers.is_empty() || r.reviewers.iter().all(|x| req.reviewers.contains(x));
+            if r.changeset == req.changeset
+                || !covered
+                || r.created >= made.timestamp
+                || !self
+                    .on_first_parent_of(r.changeset, req.changeset)
+                    .await
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            if self
+                .meta()
+                .close_review_request(
+                    r.id,
+                    ReviewRequestState::Withdrawn,
+                    Some(req.changeset),
+                    now,
+                )
+                .await?
+            {
+                metrics::counter!("leep_review_requests_closed_total", "state" => "superseded")
+                    .increment(1);
+                closed += 1;
+            }
+        }
+        if closed > 0 {
+            self.review_hub.bump();
+        }
+        Ok(closed)
+    }
+
+    /// Close `r` as expired if it is open past the expiry; `r` is updated to
+    /// what the store holds when another closer won.
+    async fn expire_if_due(&self, r: &mut ReviewRequest, now: i64) -> Result<()> {
+        if !is_expired(r, self.review_request_expiry(), now) {
+            return Ok(());
+        }
+        if self
+            .meta()
+            .close_review_request(r.id, ReviewRequestState::Withdrawn, expired_marker(r), now)
+            .await?
+        {
+            metrics::counter!("leep_review_requests_closed_total", "state" => "expired")
+                .increment(1);
+            self.review_hub.bump();
+            r.state = ReviewRequestState::Withdrawn;
+            r.closed = Some(now);
+            r.landed_as = expired_marker(r);
+        } else if let Some(fresh) = self.meta().get_review_request(r.id).await? {
+            *r = fresh;
+        }
+        Ok(())
     }
 
     /// Refuse a requester at [`MAX_OPEN_REQUESTS`] open requests. At the
@@ -286,12 +433,17 @@ impl Repo {
             {
                 metrics::counter!("leep_review_requests_closed_total", "state" => "landed")
                     .increment(1);
+                self.review_hub.bump();
                 r.state = ReviewRequestState::Landed;
                 r.closed = Some(now);
                 r.landed_as = landed_as;
             } else if let Some(fresh) = self.meta().get_review_request(r.id).await? {
                 *r = fresh;
             }
+        }
+        // What did not land and waited past the expiry closes as expired.
+        for r in reqs.iter_mut() {
+            self.expire_if_due(r, now).await?;
         }
         if !filter.states.is_empty() {
             reqs.retain(|r| filter.states.contains(&r.state));
@@ -336,14 +488,18 @@ impl Repo {
         out
     }
 
+    /// Request `id`, closed as expired first if it waited past the expiry.
     pub async fn review_request(&self, id: u64) -> Result<ReviewRequest> {
         if !self.meta().supports_review_requests() {
             return Err(unsupported());
         }
-        self.meta()
+        let mut r = self
+            .meta()
             .get_review_request(id)
             .await?
-            .ok_or_else(|| Error::NotFound(format!("review request {id}")))
+            .ok_or_else(|| Error::NotFound(format!("review request {id}")))?;
+        self.expire_if_due(&mut r, unix_now()).await?;
+        Ok(r)
     }
 
     /// Withdraw request `id` if it is open; answer it as it is now either
@@ -358,6 +514,7 @@ impl Repo {
         {
             metrics::counter!("leep_review_requests_closed_total", "state" => "withdrawn")
                 .increment(1);
+            self.review_hub.bump();
         }
         self.review_request(id).await
     }
@@ -485,6 +642,7 @@ impl Repo {
         if closed > 0 {
             metrics::counter!("leep_review_requests_closed_total", "state" => "landed")
                 .increment(closed);
+            self.review_hub.bump();
         }
         Ok(closed)
     }
@@ -596,9 +754,15 @@ impl Repo {
         }
         Ok(reqs
             .into_iter()
-            .map(|request| {
+            .map(|mut request| {
                 let (created_by, title, paths, changed) =
                     about.get(&request.changeset).cloned().unwrap_or_default();
+                let (closed_reason, superseded_by) = close_reason(&request);
+                // `landed_as` of a withdrawn row only tells the reasons
+                // apart; on the wire it would read as a land.
+                if request.state != ReviewRequestState::Landed {
+                    request.landed_as = None;
+                }
                 ReviewRequestEntry {
                     request,
                     created_by,
@@ -609,6 +773,8 @@ impl Repo {
                     changed,
                     outcome: None,
                     verdicts: Vec::new(),
+                    closed_reason,
+                    superseded_by,
                 }
             })
             .collect())
@@ -665,7 +831,7 @@ mod tests {
             requester: by.into(),
             reviewers: to.iter().map(|s| s.to_string()).collect(),
             message: String::new(),
-            created: 1,
+            created: unix_now(),
         }
     }
 
@@ -1366,6 +1532,133 @@ mod tests {
             r.withdraw_review_request(9999).await,
             Err(Error::NotFound(_))
         ));
+    }
+
+    /// Asking again about a descendant on the same ref closes the older
+    /// request as superseded, stored as a withdrawal naming the newer
+    /// changeset; other refs, other requesters and unrelated work stay open.
+    #[tokio::test]
+    async fn a_newer_request_on_the_work_supersedes_the_older() {
+        let r = repo();
+        let base = commit(&r, None, 1).await;
+        r.meta().cas_ref("main", None, Some(base)).await.unwrap();
+        r.meta().cas_ref("other", None, Some(base)).await.unwrap();
+        let c1 = commit(&r, Some(base), 2).await;
+        let side = commit(&r, Some(base), 4).await;
+        // Asked a minute before ada made c2 on top of c1.
+        let early = |mut q: NewReviewRequest| {
+            q.created = unix_now() - 60;
+            q
+        };
+        let (old, _) = r
+            .request_review(early(ask(c1, "ada", &["rhea"])), None)
+            .await
+            .unwrap();
+        let c2 = {
+            let id = commit(&r, Some(c1), 3).await;
+            let mut cs = r.get_changeset(id).await.unwrap();
+            cs.message.push_str(" by ada");
+            r.create_changeset_by(cs, Some("ada")).await.unwrap()
+        };
+        let (unrelated, _) = r
+            .request_review(early(ask(side, "ada", &["rhea"])), None)
+            .await
+            .unwrap();
+        let (bos, _) = r
+            .request_review(early(ask(c1, "bo", &["rhea"])), None)
+            .await
+            .unwrap();
+        // Asks dan, whom the newer request does not ask: kept.
+        let (dans, _) = r
+            .request_review(early(ask(c1, "ada", &["dan"])), None)
+            .await
+            .unwrap();
+        // Asked after c2 was made: a stack entry, not replaced by c2.
+        let (stack, _) = r
+            .request_review(ask(c1, "ada", &["cy"]), None)
+            .await
+            .unwrap();
+        let mut elsewhere = early(ask(c1, "ada", &["rhea"]));
+        elsewhere.target_ref = "other".into();
+        let (elsewhere, _) = r.request_review(elsewhere, None).await.unwrap();
+        let mut rx = r.review_requests_changed();
+        rx.borrow_and_update();
+        let (new, existing) = r
+            .request_review(ask(c2, "ada", &["rhea"]), None)
+            .await
+            .unwrap();
+        assert!(!existing);
+        assert!(rx.has_changed().unwrap(), "waiters are woken");
+        let old = r.review_request(old.id).await.unwrap();
+        assert_eq!(old.state, ReviewRequestState::Withdrawn);
+        assert_eq!(old.landed_as, Some(c2));
+        for q in [&unrelated, &bos, &dans, &stack, &elsewhere, &new] {
+            assert_eq!(state(&r, q).await.0, ReviewRequestState::Open, "{q:?}");
+        }
+        let e = r.review_request_entries(vec![old]).await.unwrap().remove(0);
+        assert_eq!(
+            e.closed_reason,
+            Some(leep_core::api::CloseReason::Superseded)
+        );
+        assert_eq!(e.superseded_by, Some(c2));
+        assert_eq!(e.request.landed_as, None, "not a land on the wire");
+        let open: Vec<u64> = r
+            .review_requests(&open_for("rhea"), None)
+            .await
+            .unwrap()
+            .0
+            .iter()
+            .map(|q| q.id)
+            .collect();
+        assert_eq!(open, [new.id, elsewhere.id, bos.id, unrelated.id]);
+        // c2 has no creator row in a store without one: supersedes nothing.
+        let c3 = commit(&r, Some(c2), 5).await;
+        r.request_review(ask(c3, "ada", &["rhea"]), None)
+            .await
+            .unwrap();
+        assert_eq!(state(&r, &new).await.0, ReviewRequestState::Open);
+    }
+
+    /// An open request past the expiry is closed as expired when listed or
+    /// read, and leaves the inbox; a landed one is left alone, and `None`
+    /// never expires.
+    #[tokio::test]
+    async fn requests_past_the_expiry_close_as_expired() {
+        let r = repo().with_review_request_expiry(Some(60));
+        let base = commit(&r, None, 1).await;
+        r.meta().cas_ref("main", None, Some(base)).await.unwrap();
+        let c = commit(&r, Some(base), 2).await;
+        let d = commit(&r, Some(base), 3).await;
+        let mut stale = ask(c, "ada", &["rhea"]);
+        stale.created = unix_now() - 61;
+        let (stale, _) = r.request_review(stale, None).await.unwrap();
+        let (fresh, _) = r
+            .request_review(ask(d, "ada", &["rhea"]), None)
+            .await
+            .unwrap();
+        let listed = r.review_requests(&open_for("rhea"), None).await.unwrap().0;
+        assert_eq!(listed, std::slice::from_ref(&fresh));
+        let q = r.review_request(stale.id).await.unwrap();
+        assert_eq!(
+            (q.state, q.landed_as),
+            (ReviewRequestState::Withdrawn, Some(c))
+        );
+        let e = r.review_request_entries(vec![q]).await.unwrap().remove(0);
+        assert_eq!(e.closed_reason, Some(leep_core::api::CloseReason::Expired));
+        assert_eq!((e.superseded_by, e.request.landed_as), (None, None));
+
+        // Read directly: closed on the read too.
+        let mut old = ask(d, "bo", &["rhea"]);
+        old.created = unix_now() - 3600;
+        let (old, _) = r.request_review(old, None).await.unwrap();
+        assert_eq!(state(&r, &old).await.0, ReviewRequestState::Withdrawn);
+
+        let never = repo().with_review_request_expiry(None);
+        assert_eq!(never.review_request_expiry(), None);
+        assert_eq!(
+            repo().review_request_expiry(),
+            Some(leep_core::review_request::DEFAULT_REQUEST_EXPIRY_SECS)
+        );
     }
 
     /// One requester's open requests are capped; withdrawing one, or one

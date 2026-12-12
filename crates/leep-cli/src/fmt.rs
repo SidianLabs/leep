@@ -1,6 +1,7 @@
 //! Human-readable rendering helpers: dates, short ids and file diffs.
 
 use leep_core::FileKind;
+use serde::Serialize;
 use similar::TextDiff;
 
 pub fn short(id: impl std::fmt::Display) -> String {
@@ -103,16 +104,9 @@ pub fn renamed_diff(from: &str, to: &str, old: Side, new: Side) -> String {
     if old_bytes == new_bytes && old.is_some() && new.is_some() {
         return out;
     }
-    let text = |d: &[u8]| -> Option<String> {
-        if d.contains(&0) {
-            None
-        } else {
-            String::from_utf8(d.to_vec()).ok()
-        }
-    };
-    match (text(old_bytes), text(new_bytes)) {
+    match (as_text(old_bytes), as_text(new_bytes)) {
         (Some(o), Some(n)) => {
-            let diff = TextDiff::from_lines(&o, &n);
+            let diff = TextDiff::from_lines(o, n);
             out.push_str(
                 &diff
                     .unified_diff()
@@ -123,6 +117,246 @@ pub fn renamed_diff(from: &str, to: &str, old: Side, new: Side) -> String {
         }
         _ => out.push_str(&format!("Binary files {a} and {b} differ\n")),
     }
+    out
+}
+
+/// Content a line diff can show: UTF-8 without NUL bytes.
+fn as_text(d: &[u8]) -> Option<&str> {
+    if d.contains(&0) {
+        None
+    } else {
+        std::str::from_utf8(d).ok()
+    }
+}
+
+/// Lines added and removed in one file, as its unified diff shows them;
+/// `None` counts for a binary file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FileStat {
+    pub path: String,
+    pub added: Option<usize>,
+    pub removed: Option<usize>,
+    /// The old path of a detected rename.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Old and new size of a binary file, in bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<(u64, u64)>,
+}
+
+/// The [`FileStat`] of the diff [`renamed_diff`] would print, counted from
+/// the same line diff without rendering it.
+pub fn file_stat(path: &str, from: Option<&str>, old: Side, new: Side) -> FileStat {
+    let old_bytes = old.map_or(&[][..], |(d, _)| d);
+    let new_bytes = new.map_or(&[][..], |(d, _)| d);
+    let mut s = FileStat {
+        path: path.to_string(),
+        from: from.map(str::to_string),
+        ..FileStat::default()
+    };
+    if old_bytes == new_bytes && old.is_some() && new.is_some() {
+        (s.added, s.removed) = (Some(0), Some(0));
+        return s;
+    }
+    match (as_text(old_bytes), as_text(new_bytes)) {
+        (Some(o), Some(n)) => {
+            let (mut added, mut removed) = (0, 0);
+            for op in TextDiff::from_lines(o, n).ops() {
+                match *op {
+                    similar::DiffOp::Equal { .. } => {}
+                    similar::DiffOp::Delete { old_len, .. } => removed += old_len,
+                    similar::DiffOp::Insert { new_len, .. } => added += new_len,
+                    similar::DiffOp::Replace {
+                        old_len, new_len, ..
+                    } => {
+                        removed += old_len;
+                        added += new_len;
+                    }
+                }
+            }
+            (s.added, s.removed) = (Some(added), Some(removed));
+        }
+        _ => s.bytes = Some((old_bytes.len() as u64, new_bytes.len() as u64)),
+    }
+    s
+}
+
+/// Files changed, lines inserted and lines deleted over `stats`; binary
+/// files count as changed files only.
+pub fn stat_totals(stats: &[FileStat]) -> (usize, usize, usize) {
+    stats.iter().fold((0, 0, 0), |(f, a, r), s| {
+        (f + 1, a + s.added.unwrap_or(0), r + s.removed.unwrap_or(0))
+    })
+}
+
+/// git's summary line: ` 2 files changed, 3 insertions(+), 1 deletion(-)`.
+/// A side with nothing is left out unless both are.
+pub fn stat_summary(stats: &[FileStat]) -> String {
+    let (files, added, removed) = stat_totals(stats);
+    let mut out = format!(" {} changed", plural(files, "file"));
+    if added > 0 || removed == 0 {
+        out.push_str(&format!(
+            ", {added} insertion{}(+)",
+            if added == 1 { "" } else { "s" }
+        ));
+    }
+    if removed > 0 || added == 0 {
+        out.push_str(&format!(
+            ", {removed} deletion{}(-)",
+            if removed == 1 { "" } else { "s" }
+        ));
+    }
+    out
+}
+
+/// How a rename is named in a stat, as git does: the common leading
+/// directories and trailing path outside braces, `a/{b => c}/d`.
+pub fn rename_name(from: &str, to: &str) -> String {
+    let (a, b) = (from.as_bytes(), to.as_bytes());
+    let mut pfx = 0;
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        if x != y {
+            break;
+        }
+        if *x == b'/' {
+            pfx = i + 1;
+        }
+    }
+    // Walk back from the ends (the ends themselves match), stopping at the
+    // prefix's slash so a suffix may share it.
+    let at = |s: &[u8], i: usize| s.get(i).copied().unwrap_or(0);
+    let lo = pfx.saturating_sub(1);
+    let (mut i, mut j, mut sfx) = (a.len(), b.len(), 0);
+    while i >= lo && j >= lo && at(a, i) == at(b, j) {
+        if at(a, i) == b'/' {
+            sfx = a.len() - i;
+        }
+        if i == 0 || j == 0 {
+            break;
+        }
+        i -= 1;
+        j -= 1;
+    }
+    if pfx + sfx == 0 {
+        return format!("{from} => {to}");
+    }
+    let a_end = a.len().saturating_sub(sfx).max(pfx);
+    let b_end = b.len().saturating_sub(sfx).max(pfx);
+    format!(
+        "{}{{{} => {}}}{}",
+        &from[..pfx],
+        &from[pfx..a_end],
+        &to[pfx..b_end],
+        &from[from.len() - sfx..]
+    )
+}
+
+/// `n * (width - 1) / max + 1`, git's scale for one graph bar.
+fn scale(n: usize, width: usize, max: usize) -> usize {
+    if n == 0 {
+        0
+    } else {
+        1 + n * (width.saturating_sub(1)) / max.max(1)
+    }
+}
+
+/// `leep diff --stat`: git's `--stat` layout within `width` columns (git
+/// uses 80 off a terminal). Names are padded to one column and cut from
+/// the left with `...` when too long; the `+`/`-` graph is scaled down so
+/// the largest change fits.
+pub fn stat_text(stats: &[FileStat], width: usize) -> String {
+    let names: Vec<String> = stats
+        .iter()
+        .map(|s| match &s.from {
+            Some(f) if f != &s.path => rename_name(f, &s.path),
+            _ => s.path.clone(),
+        })
+        .collect();
+    let mut max_change = 0;
+    let mut bin_width = 0;
+    let mut number_width = 0;
+    for s in stats {
+        match (s.added, s.removed, s.bytes) {
+            (Some(a), Some(r), _) => max_change = max_change.max(a + r),
+            (_, _, bytes) => {
+                let (o, n) = bytes.unwrap_or((0, 0));
+                bin_width = bin_width.max(14 + o.to_string().len() + n.to_string().len());
+                number_width = 3;
+            }
+        }
+    }
+    let max_len = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    number_width = number_width.max(max_change.to_string().len());
+    let width = width.max(16 + 6 + number_width) as isize;
+    let nw = number_width as isize;
+    let mut graph_width = if max_change + 4 > bin_width {
+        max_change
+    } else {
+        bin_width - 4
+    } as isize;
+    let mut name_width = max_len as isize;
+    if name_width + nw + 6 + graph_width > width {
+        if graph_width > width * 3 / 8 - nw - 6 {
+            graph_width = (width * 3 / 8 - nw - 6).max(6);
+        }
+        if name_width > width - nw - 6 - graph_width {
+            name_width = width - nw - 6 - graph_width;
+        } else {
+            graph_width = width - nw - 6 - name_width;
+        }
+    }
+    let (graph_width, name_width) = (graph_width.max(0) as usize, name_width.max(0) as usize);
+    let mut out = String::new();
+    for (s, name) in stats.iter().zip(&names) {
+        let len = name.chars().count();
+        let (prefix, shown) = if len > name_width {
+            let keep = name_width.saturating_sub(3);
+            let tail: String = name.chars().skip(len - keep).collect();
+            let tail = match tail.find('/') {
+                Some(i) => tail[i..].to_string(),
+                None => tail,
+            };
+            ("...", tail)
+        } else {
+            ("", name.clone())
+        };
+        let pad = name_width.saturating_sub(prefix.len() + shown.chars().count());
+        out.push_str(&format!(" {prefix}{shown}{:pad$} |", ""));
+        match (s.added, s.removed) {
+            (Some(added), Some(removed)) => {
+                let (mut add, mut del) = (added, removed);
+                if graph_width <= max_change {
+                    let mut total = scale(add + del, graph_width, max_change);
+                    if total < 2 && add > 0 && del > 0 {
+                        total = 2;
+                    }
+                    if add < del {
+                        add = scale(add, graph_width, max_change);
+                        del = total - add;
+                    } else {
+                        del = scale(del, graph_width, max_change);
+                        add = total - del;
+                    }
+                }
+                let n = added + removed;
+                out.push_str(&format!(
+                    " {n:>number_width$}{}{}{}",
+                    if n > 0 { " " } else { "" },
+                    "+".repeat(add),
+                    "-".repeat(del)
+                ));
+            }
+            _ => {
+                out.push_str(&format!(" {:>number_width$}", "Bin"));
+                if let Some((o, n)) = s.bytes.filter(|b| *b != (0, 0)) {
+                    out.push_str(&format!(" {o} -> {n} bytes"));
+                }
+            }
+        }
+        out.push('\n');
+    }
+    out.push_str(&stat_summary(stats));
+    out.push('\n');
     out
 }
 
@@ -171,5 +405,102 @@ mod tests {
             Some((b"one\n", FileKind::Executable)),
         );
         assert_eq!(m, "mode change bin/run: regular -> executable\n");
+    }
+
+    fn st(path: &str, from: Option<&str>, lines: Option<(usize, usize)>) -> FileStat {
+        FileStat {
+            path: path.into(),
+            from: from.map(Into::into),
+            added: lines.map(|l| l.0),
+            removed: lines.map(|l| l.1),
+            bytes: None,
+        }
+    }
+
+    #[test]
+    fn stat_matches_git_byte_for_byte() {
+        // `git diff --stat -M` of the same change, git 2.x, off a terminal.
+        let long = "very/long/directory/name/that/keeps/going/and/going/forever/file.txt";
+        let stats = vec![
+            st("big.txt", None, Some((200, 99))),
+            FileStat {
+                bytes: Some((2, 4)),
+                ..st("bin.dat", None, None)
+            },
+            st("d/y/x", Some("d/x"), Some((0, 0))),
+            st("run", None, Some((0, 0))),
+            st("src/y.rs", Some("src/x.rs"), Some((1, 0))),
+            st(long, None, Some((1, 0))),
+        ];
+        let want = concat!(
+            " big.txt                                            | 299 ++++++++++++++-------\n",
+            " bin.dat                                            | Bin 2 -> 4 bytes\n",
+            " d/{ => y}/x                                        |   0\n",
+            " run                                                |   0\n",
+            " src/{x.rs => y.rs}                                 |   1 +\n",
+            " .../that/keeps/going/and/going/forever/file.txt    |   1 +\n",
+            " 6 files changed, 202 insertions(+), 99 deletions(-)\n",
+        );
+        assert_eq!(stat_text(&stats, 80), want);
+    }
+
+    #[test]
+    fn small_changes_are_not_scaled() {
+        let stats = vec![st("a", None, Some((3, 1))), st("bb", None, Some((0, 2)))];
+        assert_eq!(
+            stat_text(&stats, 80),
+            " a  | 4 +++-\n bb | 2 --\n 2 files changed, 3 insertions(+), 3 deletions(-)\n"
+        );
+    }
+
+    #[test]
+    fn summary_leaves_out_an_empty_side_unless_both_are() {
+        assert_eq!(
+            stat_summary(&[st("a", None, Some((1, 0)))]),
+            " 1 file changed, 1 insertion(+)"
+        );
+        assert_eq!(
+            stat_summary(&[st("a", None, Some((0, 2)))]),
+            " 1 file changed, 2 deletions(-)"
+        );
+        assert_eq!(
+            stat_summary(&[st("a", None, Some((0, 0)))]),
+            " 1 file changed, 0 insertions(+), 0 deletions(-)"
+        );
+    }
+
+    #[test]
+    fn renames_brace_what_differs() {
+        assert_eq!(rename_name("a.txt", "b.txt"), "a.txt => b.txt");
+        assert_eq!(rename_name("a/b/c.txt", "a/d/c.txt"), "a/{b => d}/c.txt");
+        assert_eq!(rename_name("src/x.rs", "src/y.rs"), "src/{x.rs => y.rs}");
+        assert_eq!(rename_name("d/x", "d/y/x"), "d/{ => y}/x");
+        assert_eq!(rename_name("d/y/x", "d/x"), "d/{y => }/x");
+        assert_eq!(rename_name("x/f", "y/f"), "{x => y}/f");
+    }
+
+    #[test]
+    fn file_stat_counts_what_the_patch_shows() {
+        let old = Some((&b"a\nb\nc\n"[..], FileKind::Regular));
+        let new = Some((&b"a\nB\nc\nd\n"[..], FileKind::Regular));
+        let s = file_stat("f", None, old, new);
+        let patch = file_diff("f", old, new);
+        let count = |c: char| {
+            patch
+                .lines()
+                .filter(|l| l.starts_with(c) && !l.starts_with("+++") && !l.starts_with("---"))
+                .count()
+        };
+        assert_eq!((s.added, s.removed), (Some(count('+')), Some(count('-'))));
+        assert_eq!((s.added, s.removed), (Some(2), Some(1)));
+        let bin = file_stat("b", None, None, Some((&[0, 1, 2][..], FileKind::Regular)));
+        assert_eq!((bin.added, bin.bytes), (None, Some((0, 3))));
+        let same = file_stat(
+            "m",
+            None,
+            old,
+            Some((&b"a\nb\nc\n"[..], FileKind::Executable)),
+        );
+        assert_eq!((same.added, same.removed), (Some(0), Some(0)));
     }
 }

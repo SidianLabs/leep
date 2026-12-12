@@ -191,6 +191,12 @@ fn a_verdict_says_where_it_leaves_the_changeset() {
         rejected.contains("not yet approved for main:\n  REJECTED a.txt  rejected by mock"),
         "{rejected}"
     );
+    let status = leep.run(wc.path(), &["review", "status", &id]);
+    assert!(
+        text(&status.stdout).contains("\n  rejected by mock: \"no\"\n"),
+        "{}",
+        text(&status.stdout)
+    );
     let approved = leep.ok(wc.path(), &["review", "approve", &id]);
     assert!(
         approved.ends_with("as mock\nnow approved for main\n"),
@@ -686,6 +692,8 @@ fn review_show_puts_request_status_and_stat_together() {
             changed: 0,
             outcome: None,
             verdicts: Vec::new(),
+            closed_reason: None,
+            superseded_by: None,
         });
     }
     let _ = root;
@@ -836,5 +844,86 @@ fn review_show_checkout_leaves_the_reviewers_working_copy_alone() {
     assert_eq!(
         v["checkout"]["test"],
         serde_json::json!(["cargo test --workspace"])
+    );
+}
+
+/// `review approve` and `reject` take a request number as `review show`
+/// does, judge against the request's ref (or `--ref`), and a rejection's
+/// reason shows in `review status` and `review show`.
+#[test]
+fn verdicts_take_a_request_number_and_its_ref() {
+    use leep_core::api::{ReviewRequest, ReviewRequestEntry, ReviewRequestState};
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "one\n", FileKind::Regular)], &[]);
+    let wc = init(&leep, &mock);
+    std::fs::write(wc.path().join("a.txt"), "two\n").unwrap();
+    leep.ok(wc.path(), &["commit", "-m", "cli: change a"]);
+    let id = head_of(&leep, wc.path());
+    let short = &id.to_string()[..12];
+    mock.data
+        .lock()
+        .unwrap()
+        .review_requests
+        .push(ReviewRequestEntry {
+            request: ReviewRequest {
+                id: 7,
+                changeset: id,
+                target_ref: "release".into(),
+                requester: "ada".into(),
+                reviewers: vec!["mock".into()],
+                message: String::new(),
+                created: 0,
+                state: ReviewRequestState::Open,
+                closed: None,
+                landed_as: None,
+            },
+            created_by: None,
+            title: None,
+            approved_by: vec![],
+            rejected_by: vec![],
+            paths: vec![],
+            changed: 0,
+            outcome: None,
+            verdicts: vec![],
+            closed_reason: None,
+            superseded_by: None,
+        });
+
+    let out = leep.ok(wc.path(), &["review", "reject", "7", "-m", "needs a test"]);
+    assert!(
+        out.starts_with(&format!("Rejected {short} as mock\n")),
+        "{out}"
+    );
+    assert!(out.contains("not yet approved for release:\n"), "{out}");
+    let status = leep.run(wc.path(), &["review", "status", short]);
+    assert_eq!(status.status.code(), Some(1));
+    let status = text(&status.stdout);
+    assert!(
+        status
+            .contains("  REJECTED a.txt  rejected by mock\n  rejected by mock: \"needs a test\"\n"),
+        "{status}"
+    );
+    let show = leep.ok(wc.path(), &["review", "show", "#7"]);
+    assert!(
+        show.contains("rejected by mock\n  rejected by mock: \"needs a test\"\n"),
+        "{show}"
+    );
+
+    let out = leep.ok(wc.path(), &["review", "approve", "#7"]);
+    assert!(out.ends_with("now approved for release\n"), "{out}");
+    let status = leep.ok(wc.path(), &["review", "status", short]);
+    assert!(!status.contains("needs a test"), "{status}");
+    let out = leep.ok(wc.path(), &["review", "approve", "#7", "--ref", "next"]);
+    assert!(out.ends_with("now approved for next\n"), "{out}");
+    // A changeset id still means the working copy's ref.
+    let out = leep.ok(wc.path(), &["review", "approve", short]);
+    assert!(out.ends_with("now approved for main\n"), "{out}");
+    // `#N` that names no request is not found, not a revision.
+    assert_eq!(
+        leep.run(wc.path(), &["review", "approve", "#9"])
+            .status
+            .code(),
+        Some(4)
     );
 }
