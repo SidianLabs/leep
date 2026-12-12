@@ -1987,9 +1987,16 @@ fn run_everyday_workflow(stores: &Stores, work: &Path) {
         .unwrap()
         .to_string();
     write(&b, "f.txt", "f two\n");
-    client.ok(&b, &["amend", "-m", "better words"]);
+    let out = client.run(&b, &["amend", "-m", "better words"]);
+    assert!(out.status.success(), "{}", stderr(&out));
     let st = client.json(&b, &["status"]);
     assert_ne!(st["base"], before.as_str());
+    // Piped, stdout is the new id alone and the summary is on stderr.
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        st["base"].as_str().unwrap()
+    );
+    assert!(stderr(&out).starts_with("amended "), "{}", stderr(&out));
     assert_eq!(st["ahead"], 1);
     assert!(client
         .ok(&b, &["status"])

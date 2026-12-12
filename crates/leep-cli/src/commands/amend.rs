@@ -2,13 +2,14 @@
 //! changeset, as long as it has not landed.
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use clap::Args;
 use leep_core::outln;
-use leep_core::{Changeset, FileChange};
+use leep_core::{Changeset, ChangesetId, FileChange};
 
-use super::commit::agent_extra;
+use super::commit::{agent_extra, commit_lines};
 use super::{print_json, Ctx};
 use crate::error::{CliError, Result};
 use crate::fmt::{plural, short};
@@ -130,13 +131,13 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
         }))?;
         return Ok(0);
     }
-    outln!("{id}");
-    eprintln!(
-        "amended {} -> {} ({})",
-        short(base),
-        short(id),
-        plural(cs.changes.len(), "file")
-    );
+    let (out, err) = amend_lines(base, id, cs.changes.len(), std::io::stdout().is_terminal());
+    for line in out {
+        outln!("{line}");
+    }
+    for line in err {
+        eprintln!("{line}");
+    }
     if let Some(s) = signed_by {
         eprintln!("signed as {} (key {})", s.name, s.key_id);
     } else if had_signatures {
@@ -147,6 +148,24 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
         );
     }
     Ok(0)
+}
+
+/// What `leep amend` prints to stdout and to stderr: the same split as
+/// `commit`, so a terminal shows one line and `id=$(leep amend ...)` still
+/// gets the bare id from a pipe.
+fn amend_lines(
+    base: ChangesetId,
+    id: ChangesetId,
+    files: usize,
+    tty: bool,
+) -> (Vec<String>, Vec<String>) {
+    let summary = format!(
+        "amended {} -> {} ({})",
+        short(base),
+        short(id),
+        plural(files, "file")
+    );
+    commit_lines(id, summary, tty)
 }
 
 /// The base's changes plus the uncommitted ones, relative to the base's first
@@ -188,4 +207,27 @@ fn combine(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use leep_core::Hash;
+
+    use super::*;
+
+    #[test]
+    fn a_terminal_gets_one_line_and_a_pipe_gets_the_bare_id() {
+        let base = ChangesetId(Hash::of_blob(b"base"));
+        let id = ChangesetId(Hash::of_blob(b"amended"));
+        let summary = format!("amended {} -> {} (1 file)", short(base), short(id));
+        // No stray 64-hex line before the summary on a terminal.
+        assert_eq!(
+            amend_lines(base, id, 1, true),
+            (vec![summary.clone()], vec![])
+        );
+        assert_eq!(
+            amend_lines(base, id, 1, false),
+            (vec![id.to_string()], vec![summary])
+        );
+    }
 }

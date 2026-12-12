@@ -688,3 +688,5 @@ print their normal JSON result and exit 5 rather than an error.
   not a terminal, so `id=$(leep commit -m ...)` works, with
   `committed ID (N files)` on stderr; on a terminal it prints that one line
   only.
+- `leep amend` does the same, with `amended OLD -> NEW (N files)` as the
+  summary line.
