@@ -166,7 +166,9 @@ live. A session not heard from for 10 minutes shows as `idle`.
 ## 6. Land on a review ref and ask for review
 
 ```sh
-leep commit -m "docs: explain X" -m "Why, and the trade-offs."
+leep commit -m "docs: explain X
+
+Why, and the trade-offs."
 leep who --overlaps                          # anything new since you started?
 leep land --ref review/docs-my-change --create
 leep checks post @ test pass -m "what you ran"   # CI tokens only
@@ -180,9 +182,15 @@ leep review request @ --ref main --to reviewer-name -m "what to look at"
 - Exit 5 from `land` is a conflict: `leep status` lists the files; fix them,
   `leep resolve`, `leep commit`, land again. Exit 3 is the server or the
   network; wait and retry, unless it is the allow-list (step 1).
+- `-m` takes the whole message, subject and body, and may be given only
+  once: unlike git, a second `-m` is a usage error (exit 2). Put a blank
+  line between subject and body inside the one argument.
 - Landing your newest commit ends your session as `landed`, on a review ref
-  too. A later commit with the same `LEEP_AGENT_SESSION` starts it again,
-  so answering review needs no new session.
+  too, and through MCP (`leep_commit_and_land`) as well. From then on
+  others no longer see your claims. A later commit with the same
+  `LEEP_AGENT_SESSION` starts the session again, so answering review needs
+  no new one; if you keep working after an intermediate land, run `leep
+  session start` again so your claims stay visible until that commit.
 - `leep checks post` needs a token whose `checks` names the check and that
   did not create the changeset; an agent's own token usually can't, and
   the check belongs to CI.
