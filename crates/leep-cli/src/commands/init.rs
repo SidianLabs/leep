@@ -20,7 +20,8 @@ pub struct InitArgs {
     /// Target ref that `land` and `sync` use.
     #[arg(long = "ref", default_value = "main")]
     pub target_ref: String,
-    /// Sparse-checkout prefix (repeatable); default is the whole repository.
+    /// Check out only this path (repeatable), e.g. `--prefix docs`; default is
+    /// the whole repository. Faster on slow links, since init downloads every file.
     #[arg(long = "prefix")]
     pub prefixes: Vec<String>,
     /// Directory to initialize (default: current directory).
