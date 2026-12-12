@@ -32,17 +32,20 @@ leep_list_files, leep_read_file, leep_diff, leep_blame, leep_search, leep_review
 leep_checks_status, leep_checks_culprits, leep_reflog, leep_resolve, leep_merge_base, \
 leep_provenance) take an optional rev: a ref name (default `main`), a changeset id or a unique \
 prefix of one, optionally with git-style suffixes (`main~2` is two first parents back, `main^2` a \
-merge's second parent). Every default is `main`: when you work on another ref, such as a review \
-ref, pass it as rev, ref or target_ref on every call. There is no working copy: \
-leep_commit_and_land sends complete file contents, creates one changeset and lands it on \
-target_ref (a ref that does not exist yet needs create_ref:true); give each change its own \
-request_id so a retry never lands twice. If it reports conflicts, nothing landed; call \
+merge's second parent). Every ref defaults to `main` (only leep_note_add's `at` defaults to your \
+session's target ref): when you work on another ref, such as a review ref, pass it as rev, ref or \
+target_ref on every call. There is no working copy: leep_commit_and_land sends complete file \
+contents, creates one changeset and lands it on target_ref (a ref that does not exist yet needs \
+create_ref:true); give each change its own request_id so a retry never lands twice. If it reports conflicts, nothing landed; call \
 leep_resolve_and_land with the report's conflict_id and resolved content for the conflicting \
 paths only. If it reports `stopped`, nothing landed either: another agent's work meets your \
 change; read the notices, then land the named changeset with force:true or change your work. \
 Without force, the same call stops again. A land of your session's newest commit ends the \
-session; to keep working after it, call leep_session_start again. Ask for review with leep_review_request and read \
-requests for you with leep_review_inbox.";
+session, and declaring it again forgets its target ref and base: to keep working, call \
+leep_task_start again with the same paths and ref (it keeps your claims and records a new base), \
+or leep_session_start with title, scope, claims and target_ref all again, since any it omits is \
+reset (scope and claims to none, target_ref to `main`). Ask for review with leep_review_request \
+and read requests for you with leep_review_inbox.";
 
 pub struct Server {
     pub(crate) client: Client,

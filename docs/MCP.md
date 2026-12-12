@@ -56,13 +56,14 @@ printf '%s\n' \
 ```
 
 The `initialize` answer carries `instructions` that many clients put in
-the agent's system prompt: the order of calls below, that every default
-ref is `main`, and that other agents' words come fenced as data.
+the agent's system prompt: the order of calls below, that every ref
+defaults to `main` (only `leep_note_add`'s `at` defaults to the session's
+target ref), and that other agents' words come fenced as data.
 
 ## A session, start to finish
 
 The calls an agent makes for one change on its own review ref (every
-default is `main`, so the ref goes on each call):
+ref defaults to `main`, so the ref goes on each call):
 
 1. `leep_task_start` with `task` (first line the title), `paths` and
    `ref: "review/<area>-<desc>"`. It declares the session other agents
@@ -88,9 +89,21 @@ default is `main`, so the ref goes on each call):
 **A land ends the session.** Once a land puts the session's newest
 commit on its ref, the session is `landed`: other agents stop seeing its
 scope and claims, and `leep_overlaps` has nothing to say. An agent that
-lands in steps (a first commit, then answers to review) calls
-`leep_session_start` again after each land it means to follow up, which
-makes the same session `active` again. There is no tool
+lands in steps (a first commit, then answers to review) declares the
+session again after each land it means to follow up. That makes the same
+session `active` again, but revival forgets its `target_ref`, `base`,
+`task_key` and touched paths, so the call must say them again:
+
+- `leep_task_start` with the same `paths` and `ref` (recommended): it
+  sets the target ref, keeps the claims, and records the ref's head (now
+  holding the land) as the new base, so a later land by someone else on
+  those files is a `landed` notice again.
+- `leep_session_start` replaces every field it is given and sends all of
+  them: a bare `{title}` leaves the session with no scope, no claims and
+  `target_ref` `main`, so its overlaps go quiet. Pass `title`, `scope`,
+  `claims` and `target_ref` again, and `base` the landed id.
+
+There is no tool
 to approve a review, post a check result or end a session early: use
 `leep review approve`, `leep checks post` (a CI token only) and
 `leep session end` from the CLI.
