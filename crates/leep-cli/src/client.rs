@@ -28,7 +28,9 @@ use std::time::Duration;
 use leep_core::api::*;
 use leep_core::{Changeset, ChangesetId, FileKind, Hash};
 use reqwest::blocking::{Client as Http, RequestBuilder, Response};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER,
+};
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 
@@ -81,11 +83,51 @@ pub struct Client {
     /// Sent as `Leep-Target-Ref` on changeset creates: the working copy's
     /// target ref.
     target_ref: Option<String>,
+    /// Why [`EXTRA_HEADERS_ENV`] could not be used, if it could not: every
+    /// request then fails with it as a user error instead of being sent
+    /// without the headers the server's gateway needs.
+    bad_extra_headers: Option<Arc<str>>,
 }
 
 /// The environment variable a client sends as `Leep-Notices` (ADR 0096):
 /// the lowest notice level wanted (`near`, `same_file`, ...) or `off`.
 pub const NOTICE_LEVEL_ENV: &str = "LEEP_NOTICE_LEVEL";
+
+/// The environment variable holding extra headers sent on every request,
+/// one `Name: value` per line: for a server behind a gateway such as
+/// Cloudflare Access, which wants a service token in headers of its own.
+pub const EXTRA_HEADERS_ENV: &str = "LEEP_EXTRA_HEADERS";
+
+/// Parse [`EXTRA_HEADERS_ENV`]: one `Name: value` per line, blank lines
+/// skipped, a name given twice sent twice. Values are marked sensitive, and
+/// errors name the line, never its text, so no value reaches a log.
+pub fn parse_extra_headers(text: &str) -> Result<HeaderMap> {
+    let mut out = HeaderMap::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |why: &str| {
+            CliError::user(format!(
+                "{EXTRA_HEADERS_ENV} line {}: {why}; expected `Name: value`",
+                i + 1
+            ))
+        };
+        let (name, value) = line.split_once(':').ok_or_else(|| bad("no `:`"))?;
+        let name = HeaderName::from_bytes(name.trim().as_bytes())
+            .map_err(|_| bad("not a valid header name"))?;
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(bad("empty value"));
+        }
+        let mut value =
+            HeaderValue::from_str(value).map_err(|_| bad("not a valid header value"))?;
+        value.set_sensitive(true);
+        out.append(name, value);
+    }
+    Ok(out)
+}
 
 /// How long asking for notices alone may take: they are advisory, so a
 /// slow server costs them, not the command.
@@ -397,19 +439,38 @@ impl Client {
 
     /// Send `Authorization: Bearer <token>` on every request. The header is
     /// marked sensitive so it is redacted from debug output.
+    ///
+    /// Also sends the headers [`EXTRA_HEADERS_ENV`] names; if it cannot be
+    /// parsed, every request fails with a user error saying which line.
     pub fn with_token(server: &str, token: Option<&str>) -> Self {
+        Self::with_headers(
+            server,
+            token,
+            std::env::var(EXTRA_HEADERS_ENV).ok().as_deref(),
+        )
+    }
+
+    /// [`Client::with_token`] with `extra` in place of [`EXTRA_HEADERS_ENV`].
+    fn with_headers(server: &str, token: Option<&str>, extra: Option<&str>) -> Self {
         let mut builder = Http::builder()
             .timeout(Duration::from_secs(300))
             .pool_idle_timeout(POOL_IDLE_TIMEOUT);
+        let (mut h, bad_extra_headers) = match extra.map(parse_extra_headers) {
+            None => (HeaderMap::new(), None),
+            Some(Ok(h)) => (h, None),
+            Some(Err(e)) => (HeaderMap::new(), Some(Arc::from(e.to_string()))),
+        };
         if let Some(t) = token {
             if let Ok(mut v) = HeaderValue::from_str(&format!("Bearer {t}")) {
                 v.set_sensitive(true);
-                let mut h = HeaderMap::new();
                 h.insert(AUTHORIZATION, v);
-                builder = builder.default_headers(h);
             }
         }
+        if !h.is_empty() {
+            builder = builder.default_headers(h);
+        }
         Client {
+            bad_extra_headers,
             base: server.trim_end_matches('/').to_string(),
             http: builder.build().expect("http client builds"),
             has_token: token.is_some(),
@@ -583,7 +644,16 @@ impl Client {
         format!("{}{}", self.base, path)
     }
 
+    /// A user error if [`EXTRA_HEADERS_ENV`] was malformed.
+    fn usable(&self) -> Result<()> {
+        match &self.bad_extra_headers {
+            Some(why) => Err(CliError::user(why.to_string())),
+            None => Ok(()),
+        }
+    }
+
     fn send(&self, req: RequestBuilder) -> Result<Response> {
+        self.usable()?;
         let (http, built) = self.named(req).build_split();
         let built = built.map_err(|e| CliError::user(format!("bad request: {e}")))?;
         // `POST /v1/context` is a query (ADR 0097): sent again on a shed
@@ -692,6 +762,7 @@ impl Client {
     /// `/v1/ready`). A server that cannot be asked is an error, so a client
     /// never mistakes an outage for an old server.
     pub fn server_features(&self) -> Result<Vec<String>> {
+        self.usable()?;
         let resp = self
             .named(self.http.get(self.url("/v1/ready")))
             .send()
@@ -948,6 +1019,7 @@ impl Client {
     /// `paths`, `kinds`), waiting up to `wait` on the server. A 410 is an
     /// answer, not an error: the cursor expired and the caller resyncs.
     pub fn events(&self, query: &[(&str, String)], wait: Duration) -> Result<EventsRead> {
+        self.usable()?;
         let mut query = query.to_vec();
         if !wait.is_zero() {
             query.push(("wait", wait_param(wait)));
@@ -1072,6 +1144,7 @@ impl Client {
 
     /// Compare-and-swap a ref. A lost race (409) is `ok: false`, not an error.
     pub fn cas_ref(&self, name: &str, req: &CasRefRequest) -> Result<CasRefResponse> {
+        self.usable()?;
         let resp = self
             .named(
                 self.http
@@ -2091,6 +2164,71 @@ mod tests {
             })
             .is_err());
         assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn extra_headers_parse_and_reject_without_quoting() {
+        let h = parse_extra_headers(
+            "CF-Access-Client-Id: id.access\r\n\n  CF-Access-Client-Secret :s3cr:et\nX-A: 1\nX-A: 2\n",
+        )
+        .unwrap();
+        assert_eq!(h["cf-access-client-id"], "id.access");
+        assert_eq!(h["cf-access-client-secret"], "s3cr:et");
+        assert!(h["cf-access-client-secret"].is_sensitive());
+        assert_eq!(h.get_all("x-a").iter().count(), 2);
+        assert!(parse_extra_headers("").unwrap().is_empty());
+        for (text, line) in [
+            ("X-Ok: 1\nsecretvalue", 2),
+            ("Bad Name: secretvalue", 1),
+            ("X-Empty:  ", 1),
+            ("X-Ctl: secret\u{7f}value", 1),
+        ] {
+            let e = parse_extra_headers(text).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::User);
+            let msg = e.to_string();
+            assert!(
+                msg.contains(&format!("LEEP_EXTRA_HEADERS line {line}")),
+                "{msg}"
+            );
+            assert!(!msg.contains("secret"), "{msg}");
+        }
+    }
+
+    /// Extra headers go out on every request beside the token; malformed
+    /// ones fail every request as a user error, sending nothing.
+    #[test]
+    fn extra_headers_are_sent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let _ = conn.write_all(
+                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+            let _ = tx.send(String::from_utf8_lossy(&got).to_lowercase());
+        });
+        let c = Client::with_headers(&url, Some("t"), Some("CF-Access-Client-Id: abc\nX-Two: 2"));
+        let _ = c.refs();
+        let req = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(req.contains("\r\ncf-access-client-id: abc\r\n"), "{req}");
+        assert!(req.contains("\r\nx-two: 2\r\n"), "{req}");
+        assert!(req.contains("\r\nauthorization: bearer t\r\n"), "{req}");
+
+        let e = Client::with_headers(&url, None, Some("nonsense"))
+            .refs()
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::User);
+        assert!(e.to_string().contains("LEEP_EXTRA_HEADERS line 1"), "{e}");
     }
 
     #[test]
