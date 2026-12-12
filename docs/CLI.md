@@ -166,7 +166,7 @@ names, as in `OWNERS` files.
 | `leep review inbox` | Open requests that name you, or that any reviewer may take and someone else made, newest first: `#N STATE ID -> REF by REQUESTER (created by CREATOR), for REVIEWERS (TIME)` (`for any reviewer, no owner pending` when no pending path had an owner to ask), then the changeset's title, its files (`files: a.rs, b.rs (+3)`, from servers with ADR 0089) and the note. The header ends with who answered (`, approved by you, rhea`, `, rejected by bo`: verdicts on the changeset itself; carried ones are judged by `review status`). An open request's STATE word is its outcome once reviewers answered: `approved` (every reviewer asked approves, or anyone does for a request open to any reviewer, and nobody rejects), `rejected` (someone rejects; each reason follows as `rejected by bo: REASON`), else `open`; `landed`, `withdrawn`, `superseded` and `expired` always win. A verdict does not close a request (ADR 0109): `--json` keeps `"state": "open"` with `"outcome"` and `"verdicts"` beside it. Requests you already approved or rejected are left out, with a count of them at the end (also left out of `--json`); withdrawing your verdict brings one back. A request open to any reviewer leaves everyone's inbox once anyone answered it. Requests leave the inbox without landing too (ADR 0110): asking again about newer work on the same ref closes your older request as `superseded` (`, superseded by ID`), and one nobody answered within the server's `--review-request-expiry` (3 days by default) closes as `expired`; `--all` shows them with that word, older clients as `withdrawn`. `--mine` lists the requests you made, `--all` adds closed ones and the ones you answered, `-n N` caps the list (50, counted before your answered ones are left out). `--wait[=SECS]` blocks until something is listed (exit 0) or SECS pass (exit 7, nothing yet; default 3600, 0 for no limit): the server holds each ask until a request for you arrives, so it does not poll; against an older server it asks again with `review status --wait`'s backoff. |
 | `leep review cancel N` | Withdraw request `N`, which you made. |
 | `leep review show ID [--diff]` | One page for a reviewer: `ID` is a request (`#N`, or `N` when such a request exists) or a changeset. Prints the changeset's author (`(created by NAME)` when the server recorded the token), date and message; every request for it, as the inbox shows them; then each changed path with its review state, diff stat (`+A -R`, or `binary`), what it still needs or what satisfied it, the `OWNERS` files naming its owners (`(from src/OWNERS, OWNERS)`), where a verdict carried from, and `identical-only (SOURCE)` where only an identical change carries one (ADR 0092); then the origins as `review status` shows them and a total (`N files changed, A insertions(+), R deletions(-)`). `--diff` appends the whole diff; `--ref` judges against another ref (default: the request's ref, else the target ref). `--json` prints `{changeset, requests, status, stat: [{path, added, removed}], diff?, checkout?}`, `added` and `removed` null for a binary file. |
-| `leep review show ID --checkout DIR` | The same page, after checking the changeset out into `DIR` to build and test it: `DIR` must be new or empty and outside any working copy (exit 1 otherwise; a refused or failed checkout removes what it made). It becomes a working copy of its own, with the same checkout code and blob cache as `leep init`, based on the changeset and with the judged ref as its target ref, so `leep status` there shows what a test run changed. Your working copy, its base and every ref stay as they were. Prints `Checked out ID into DIR (N files); your working copy and its ref are unchanged.`, then `cd DIR` and a test command for each build file at the root (`cargo test --workspace` for `Cargo.toml`, `npm test`, `go test ./...`, `python -m pytest`, `make test`). A token stored in your `.leep/config.json` is not copied; pass `--token` or `LEEP_TOKEN` there. `--json` adds `checkout: {dir, base, target_ref, written, test}`. An option of `review show` rather than its own command because a reviewer reads the change and tests it in one step, from the same request number. |
+| `leep review show ID --checkout DIR` | The same page, after checking the changeset out into `DIR` to build and test it: `DIR` must be new or empty and outside any working copy (exit 1 otherwise; a refused or failed checkout removes what it made). It becomes a working copy of its own, with the same checkout code and blob cache as `leep init`, based on the changeset and with the judged ref as its target ref, so `leep status` there shows what a test run changed. Your working copy, its base and every ref stay as they were. `--path` and `-- PATH...` narrow the page and the diff, never the checkout: `DIR` gets the whole tree, so the tests see the whole change. Prints `Checked out ID into DIR (N files); your working copy and its ref are unchanged.`, then `cd DIR` and a test command for each build file at the root (`cargo test --workspace` for `Cargo.toml`, `npm test`, `go test ./...`, `python -m pytest`, `make test`). A token stored in your `.leep/config.json` is not copied; pass `--token` or `LEEP_TOKEN` there. `--json` adds `checkout: {dir, base, target_ref, written, test}`. An option of `review show` rather than its own command because a reviewer reads the change and tests it in one step, from the same request number. |
 
 `--wait` on `review status`, `request` and `inbox` takes its value as
 `--wait=SECS` or `--wait SECS`; SECS is seconds or a number with `s`, `m`
@@ -404,6 +404,28 @@ parent (a root changeset against the empty tree), the same as
 `leep diff REV^ REV`. `leep show REV` prints the header with a `Parent:` line
 per parent, the signers and the changed paths; `leep show -p REV` adds the
 patch, and with `--json` puts it in a `patch` field beside the changeset.
+
+To see the shape of a large change before reading it, `leep diff --stat`
+(with no revision, `REV` or `FROM TO`) prints git's `--stat` instead of
+the patch: one line per file with its changed-line count and a `+`/`-`
+graph scaled to 80 columns, `Bin OLD -> NEW bytes` for a binary file,
+`dir/{old => new}/file` for a detected rename, and the total,
+` N files changed, A insertions(+), R deletions(-)`. Long names are cut
+from the left with `...`. Counts come from the same line diff as the
+patch, so they match it; they can differ from git's own on the same files,
+as the two diff algorithms differ. `--json --stat` prints
+`{files: [{path, added, removed, from?, bytes?}], files_changed,
+insertions, deletions}`, `added` and `removed` null for a binary file.
+
+Paths after `--` limit the diff to those files or directories, as in
+`leep diff REV -- crates/leep-cli docs/CLI.md`; `--path PATH` (repeatable)
+does the same. They are relative to the current directory, `..` included,
+and `.` is the whole tree; they are plain paths, not globs. Renames are
+paired only among the paths shown, so a file moved in from outside them
+shows as added (git does the same). One path also narrows the server's
+walk to it. `leep review show ID` takes the same `--path` and `-- PATH...`,
+as repository paths: it then lists, counts and (with `--diff`) prints only
+those, and says how many of the changed paths it shows.
 
 `leep review status REV` prints one line per changed path, saying what
 satisfied it (`approved by rhea (any reviewer)`, `approved by alice (owner)`,

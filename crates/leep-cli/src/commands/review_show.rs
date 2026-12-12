@@ -9,17 +9,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
-use leep_core::api::{
-    ChangesetInfo, DiffResponse, PathReview, ReviewRequestEntry, ReviewStatusResponse,
-};
+use leep_core::api::{ChangesetInfo, PathReview, ReviewRequestEntry, ReviewStatusResponse};
 use leep_core::ChangesetId;
 use serde::Serialize;
 
+use super::diff::{diff_items, Item, PathFilter};
 use super::review::{path_state, status_lines_with};
 use super::review_request::entry_lines;
 use super::{print_json, Ctx, Remote};
 use crate::error::{CliError, ErrorKind, Result};
-use crate::fmt::{plural, short, utc_time};
+use crate::fmt::{plural, short, utc_time, FileStat};
 use crate::state::{Config, WorkCopy};
 
 #[derive(Args, Debug)]
@@ -39,6 +38,13 @@ pub struct ShowArgs {
     /// working copy and its ref are left alone.
     #[arg(long, value_name = "DIR")]
     pub checkout: Option<PathBuf>,
+    /// Only this file or directory (a repository path); repeat for more.
+    /// Limits the paths, the stat and `--diff`.
+    #[arg(long = "path", value_name = "PATH")]
+    pub path: Vec<String>,
+    /// Only these paths: `leep review show N --diff -- PATH...`.
+    #[arg(last = true, value_name = "PATH")]
+    pub paths: Vec<String>,
 }
 
 /// Where `--checkout` put the change.
@@ -50,14 +56,6 @@ pub struct Scratch {
     pub written: usize,
     /// Test commands guessed from the files at the root.
     pub test: Vec<String>,
-}
-
-/// Lines added and removed in one file; `None` for a binary file.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct FileStat {
-    pub path: String,
-    pub added: Option<usize>,
-    pub removed: Option<usize>,
 }
 
 /// `--json`: the parts, each as its own command prints it.
@@ -140,17 +138,21 @@ pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
         .clone()
         .or_else(|| requests.first().map(|e| e.request.target_ref.clone()))
         .unwrap_or_else(|| r.target_ref.to_string());
+    let raw: Vec<String> = args.path.iter().chain(&args.paths).cloned().collect();
+    let filter = PathFilter::from_repo_paths(&raw)?;
     let info = r.client.get_changeset(&id)?;
-    let st = r.client.review_status(&id, &target)?;
+    let mut st = r.client.review_status(&id, &target)?;
+    // A rejection's reasons are about the whole change, not the paths shown.
     let reasons = super::review::reasons_if_rejected(r, &st);
+    let all_paths = st.paths.len();
+    st.paths.retain(|p| filter.matches(p.path.as_str()));
     let parent = info.changeset.parents.first().copied();
-    let resp = r.client.diff(parent.as_ref(), &id, None)?;
-    let stat = file_stats(r, &resp)?;
-    let diff = if args.diff {
-        Some(super::diff::diff_text(r, &resp)?)
-    } else {
-        None
-    };
+    let resp = filter.apply(r.client.diff(parent.as_ref(), &id, None)?);
+    let items = diff_items(r, &resp)?;
+    let stat: Vec<FileStat> = items.iter().map(Item::stat).collect();
+    let diff = args
+        .diff
+        .then(|| items.iter().map(Item::text).collect::<String>());
     let scratch = match &args.checkout {
         Some(dir) => Some(checkout_into(r, id, &target, dir)?),
         None => None,
@@ -166,7 +168,16 @@ pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
         })?;
         return Ok(0);
     }
-    let mut out = show_lines(&info, &requests, &st, &reasons, &stat).join("\n");
+    let mut lines = show_lines(&info, &requests, &st, &reasons, &stat);
+    if !filter.is_empty() {
+        lines.push(format!(
+            "(showing {} of {} changed paths: {})",
+            st.paths.len(),
+            all_paths,
+            filter.0.join(" ")
+        ));
+    }
+    let mut out = lines.join("\n");
     out.push('\n');
     if let Some(s) = &scratch {
         out.push('\n');
@@ -315,49 +326,6 @@ pub fn scratch_lines(s: &Scratch) -> Vec<String> {
     out
 }
 
-/// Count each entry's lines with the same diff `leep diff` prints.
-fn file_stats(r: &Remote, resp: &DiffResponse) -> Result<Vec<FileStat>> {
-    let mut out = Vec::with_capacity(resp.entries.len());
-    for e in &resp.entries {
-        let fetch = |f: &Option<leep_core::api::FileInfo>| -> Result<Option<(Vec<u8>, _)>> {
-            match f {
-                Some(f) => Ok(Some((r.cache.fetch(r.client, &f.content)?, f.kind))),
-                None => Ok(None),
-            }
-        };
-        let (old, new) = (fetch(&e.old)?, fetch(&e.new)?);
-        let text = crate::fmt::file_diff(e.path.as_str(), side(&old), side(&new));
-        out.push(count(e.path.as_str(), &text));
-    }
-    Ok(out)
-}
-
-fn side(c: &Option<(Vec<u8>, leep_core::FileKind)>) -> Option<(&[u8], leep_core::FileKind)> {
-    c.as_ref().map(|(d, k)| (d.as_slice(), *k))
-}
-
-/// `+` and `-` lines of one file's unified diff; a diff without hunks
-/// that is not empty names a binary file.
-pub fn count(path: &str, text: &str) -> FileStat {
-    let (mut added, mut removed, mut hunks) = (0, 0, false);
-    for line in text.lines() {
-        if line.starts_with("@@") {
-            hunks = true;
-        } else if line.starts_with("+++ ") || line.starts_with("--- ") {
-        } else if line.starts_with('+') {
-            added += 1;
-        } else if line.starts_with('-') {
-            removed += 1;
-        }
-    }
-    let binary = !hunks && text.lines().any(|l| l.starts_with("Binary"));
-    FileStat {
-        path: path.to_string(),
-        added: (!binary).then_some(added),
-        removed: (!binary).then_some(removed),
-    }
-}
-
 /// What a path's status adds in `review show`: where the owners come from
 /// is in [`path_state`]; here whether only an identical change carries a
 /// verdict to it, and why.
@@ -466,13 +434,13 @@ mod tests {
     }
 
     #[test]
-    fn counts_lines_and_binaries() {
-        let text = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-a\n+b\n+c\n d\n";
-        let s = count("x", text);
-        assert_eq!((s.added, s.removed), (Some(2), Some(1)));
-        let s = count("x", "Binary files a/x and b/x differ\n");
+    fn binary_files_have_no_line_counts() {
+        use leep_core::FileKind::Regular;
+        let s = crate::fmt::file_stat("x", None, Some((&[0, 1], Regular)), Some((&[0], Regular)));
         assert_eq!((s.added, s.removed), (None, None));
         assert_eq!(stat_word(&s), "binary");
+        let s = crate::fmt::file_stat("x", None, None, Some((b"a\nb\n", Regular)));
+        assert_eq!(stat_word(&s), "+2 -0");
     }
 
     #[test]

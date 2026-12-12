@@ -72,11 +72,27 @@ pub fn repo_spec(ctx: &Ctx, raw: &str) -> Result<String> {
         Err(_) if cwd_rel.is_empty() => raw.to_string(),
         Err(_) => format!("{cwd_rel}/{raw}"),
     };
-    let parts: Vec<&str> = joined
-        .split('/')
-        .filter(|c| !c.is_empty() && *c != ".")
-        .collect();
-    normalize_prefix(&parts.join("/"))
+    normalize_prefix(
+        &join_parts(&joined)
+            .ok_or_else(|| CliError::user(format!("{raw} is outside the working copy")))?,
+    )
+}
+
+/// `joined` without empty, `.` and `..` components, a `..` taking off the
+/// one before it (`src/../docs` is `docs`); `None` if one climbs above the
+/// root.
+fn join_parts(joined: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in joined.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            c => parts.push(c),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 fn check_scope(ctx: &Ctx, spec: &str) -> Result<()> {
@@ -320,5 +336,15 @@ mod tests {
         assert!(within("a/b.txt", "a/b.txt"));
         assert!(!within("ab/c.txt", "a"));
         assert!(!within("a", "a/b"));
+    }
+
+    #[test]
+    fn dot_dot_climbs_but_never_above_the_root() {
+        assert_eq!(
+            join_parts("crates/cli/../core/./x").as_deref(),
+            Some("crates/core/x")
+        );
+        assert_eq!(join_parts("a/..").as_deref(), Some(""));
+        assert_eq!(join_parts("a/../../etc"), None);
     }
 }

@@ -23,7 +23,9 @@ Examples:
   leep diff                             # uncommitted changes
   leep diff 2a954d8ef7c7                # what one changeset changed (against its first parent)
   leep diff main feature                # two revisions, computed on the server
-  leep diff 2a954d8e 30f9056d --no-renames";
+  leep diff 2a954d8e 30f9056d --no-renames
+  leep diff --stat main feature         # per-file line counts, as git diff --stat
+  leep diff 2a954d8e -- src docs/x.md   # only these paths (relative to here)";
 
 pub const COMMIT: &str = "\
 Examples:
