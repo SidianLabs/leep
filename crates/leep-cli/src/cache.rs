@@ -10,6 +10,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use leep_core::api::ChangesetInfo;
 use leep_core::{ChangesetId, Hash};
@@ -151,6 +152,17 @@ impl Cache {
             return Ok(d);
         }
         let data = client.get_blob(h)?;
+        self.put(h, &data)?;
+        Ok(data)
+    }
+
+    /// [`fetch`](Self::fetch), giving a download up to `timeout`
+    /// ([`Client::get_blob_within`]).
+    pub fn fetch_within(&self, client: &Client, h: &Hash, timeout: Duration) -> Result<Vec<u8>> {
+        if let Some(d) = self.get(h) {
+            return Ok(d);
+        }
+        let data = client.get_blob_within(h, timeout)?;
         self.put(h, &data)?;
         Ok(data)
     }

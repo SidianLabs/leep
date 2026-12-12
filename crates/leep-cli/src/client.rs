@@ -9,11 +9,14 @@
 //! A 429 from the server's request limits (ADR 0020) is retried for GET
 //! requests only, honoring `Retry-After`; anything else fails at once, since a
 //! blind retry of a write could repeat it. So is a 503 that carries
-//! `Leep-Refused` (an expensive read refused before any work, ADR 0060),
-//! with up to 50% random jitter added to each wait so refused clients do not
-//! return together. The one write sent again after such a 503 is a land
-//! ([`Client::land_resending`]): the header says it was not admitted, so
-//! even a land without a land id may be resent.
+//! `Leep-Refused` (an expensive read refused before any work, ADR 0060).
+//! Both waits get up to 50% random jitter so clients refused together, such
+//! as the parallel downloads of one checkout, do not return together. A
+//! stated `Retry-After` stays on the error (`retry_after_ms`) when it is
+//! reported, so a caller that retries does not come back sooner. The one
+//! write sent again after such a 503 is a land ([`Client::land_resending`]):
+//! the header says it was not admitted, so even a land without a land id
+//! may be resent.
 //!
 //! Index-backed queries (log, last-change, blame, search) send
 //! `Leep-Indexing: retry` (ADR 0058): a server whose index lags answers 503
@@ -678,9 +681,12 @@ impl Client {
                 return Ok(resp);
             }
             if status == StatusCode::TOO_MANY_REQUESTS && idempotent && attempt < MAX_ATTEMPTS {
-                if let (Some(next), Some(wait)) =
-                    (spare, retry_after(&resp).filter(|w| *w <= MAX_RETRY_WAIT))
-                {
+                if let (Some(next), Some(wait)) = (
+                    spare,
+                    retry_after(&resp)
+                        .filter(|w| *w <= MAX_RETRY_WAIT)
+                        .map(|w| jittered(w).min(MAX_RETRY_WAIT)),
+                ) {
                     std::thread::sleep(wait);
                     attempt += 1;
                     current = next;
@@ -791,10 +797,30 @@ impl Client {
     }
 
     pub fn get_blob(&self, hash: &Hash) -> Result<Vec<u8>> {
-        let resp = self.send(self.http.get(self.url(&format!("/v1/blobs/{hash}"))))?;
-        resp.bytes()
-            .map(|b| b.to_vec())
-            .map_err(|e| CliError::server(format!("download of blob {hash} failed: {e}")))
+        self.download_blob(hash, None)
+    }
+
+    /// [`get_blob`](Self::get_blob) that gives up after `timeout`, body
+    /// included, instead of the client's 300 s: a checkout that retries a
+    /// stalled download should find out it stalled in seconds.
+    pub fn get_blob_within(&self, hash: &Hash, timeout: Duration) -> Result<Vec<u8>> {
+        self.download_blob(hash, Some(timeout))
+    }
+
+    fn download_blob(&self, hash: &Hash, timeout: Option<Duration>) -> Result<Vec<u8>> {
+        let mut req = self.http.get(self.url(&format!("/v1/blobs/{hash}")));
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let resp = self.send(req)?;
+        resp.bytes().map(|b| b.to_vec()).map_err(|e| {
+            let kind = if e.is_timeout() {
+                ErrorKind::Timeout
+            } else {
+                ErrorKind::Server
+            };
+            CliError::new(kind, format!("download of blob {hash} failed: {e}"))
+        })
     }
 
     /// Asks in requests of [`MISSING_BLOBS_CHUNK`] hashes, well under the
@@ -1653,7 +1679,7 @@ fn retry_after(resp: &Response) -> Option<Duration> {
 
 /// `wait` plus up to half of it again, at random, so clients refused at the
 /// same moment do not all come back at the same moment.
-fn jittered(wait: Duration) -> Duration {
+pub(crate) fn jittered(wait: Duration) -> Duration {
     let mut b = [0u8; 4];
     let r = match getrandom::fill(&mut b) {
         Ok(()) => f64::from(u32::from_le_bytes(b)) / f64::from(u32::MAX),
@@ -1742,6 +1768,13 @@ fn classify(resp: Response, has_token: bool) -> CliError {
         .as_ref()
         .and_then(|_| retry_after(&resp))
         .map(|w| w.as_millis() as u64);
+    // A pause the server stated on a 429, kept so a caller that tries
+    // again waits at least that long.
+    let stated_wait = (status == StatusCode::TOO_MANY_REQUESTS
+        && resp.headers().contains_key(RETRY_AFTER))
+    .then(|| retry_after(&resp))
+    .flatten()
+    .map(|w| w.as_millis() as u64);
     let body = resp.text().unwrap_or_default();
     if status == StatusCode::BAD_REQUEST {
         if let Ok(amb) = serde_json::from_str::<AmbiguousPrefixResponse>(&body) {
@@ -1791,7 +1824,13 @@ fn classify(resp: Response, has_token: bool) -> CliError {
                 "{msg}; the request may or may not have taken effect, so run the command again"
             ),
         ),
-        StatusCode::TOO_MANY_REQUESTS => CliError::new(ErrorKind::RateLimited, msg),
+        StatusCode::TOO_MANY_REQUESTS => {
+            let e = CliError::new(ErrorKind::RateLimited, msg);
+            match stated_wait {
+                Some(ms) => e.with_retry_after_ms(ms),
+                None => e,
+            }
+        }
         // A server cap, not a passing condition: the same request fails again.
         StatusCode::PAYLOAD_TOO_LARGE => CliError::user(msg).with_hint(
             "the server caps request bodies (--max-blob-bytes for a file's contents, \
@@ -2110,6 +2149,59 @@ mod tests {
         let e = Client::new(&url).refs().unwrap_err();
         assert!(e.to_string().contains("retry after 60s"), "{e}");
         assert_eq!(seen.load(Ordering::SeqCst), 1);
+        // Kept, so a caller that tries again waits at least that long.
+        assert_eq!(e.retry_after_ms(), Some(60_000));
+        assert_eq!(e.to_json()["error"]["retry_after_ms"], 60_000);
+    }
+
+    #[test]
+    fn a_limited_get_waits_the_retry_after_plus_some_jitter() {
+        const LIMITED_1S: &str = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\n\
+            content-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+        let (url, seen) = stub(&[LIMITED_1S, OK]);
+        let started = std::time::Instant::now();
+        Client::new(&url).refs().unwrap();
+        let took = started.elapsed();
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        assert!(took >= Duration::from_secs(1), "{took:?}");
+        assert!(took < Duration::from_millis(1500 + 500), "{took:?}");
+    }
+
+    /// A server that reads each request, sends `head` (maybe nothing) and
+    /// then holds the connection open without another byte.
+    fn stalling_stub(head: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(head.as_bytes());
+                held.push(conn);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_stalled_blob_download_times_out_within_its_own_limit() {
+        let h = Hash::of_blob(b"x");
+        for head in [
+            "", // no answer at all
+            "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
+             content-length: 100\r\n\r\npartial",
+        ] {
+            let url = stalling_stub(head);
+            let started = std::time::Instant::now();
+            let e = Client::new(&url)
+                .get_blob_within(&h, Duration::from_millis(300))
+                .unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Timeout, "{head:?}: {e}");
+            assert!(e.is_retryable());
+            assert!(started.elapsed() < Duration::from_secs(5), "{head:?}");
+        }
     }
 
     #[test]

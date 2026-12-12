@@ -27,6 +27,11 @@ pub struct Data {
     pub corrupt: HashSet<Hash>,
     /// Blobs the server answers 500 for, like a failing backend.
     pub fail_blobs: HashSet<Hash>,
+    /// Blobs the server answers 500 for this many more times before it
+    /// answers their bytes, like a transient fault.
+    pub flaky_blobs: HashMap<Hash, usize>,
+    /// The hash of every blob download asked for, in order.
+    pub blob_gets: Vec<Hash>,
     /// Hold every blob download this long before answering, like a slow
     /// link, so tests can see how many the client keeps in flight.
     pub blob_delay: Option<std::time::Duration>,
@@ -428,6 +433,11 @@ async fn get_blob(
     }
     let mut d = s.lock().unwrap();
     d.blob_gets_in_flight -= 1;
+    d.blob_gets.push(h);
+    if let Some(n) = d.flaky_blobs.get_mut(&h).filter(|n| **n > 0) {
+        *n -= 1;
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "blob store hiccup"));
+    }
     if d.corrupt.contains(&h) {
         return Ok(b"definitely not the right bytes".to_vec());
     }

@@ -1637,6 +1637,17 @@ fn a_checkout_whose_third_blob_fails_moves_nothing() {
         force: false,
     };
     assert!(checkout(&mut ctx, &args).is_err());
+    // A 500 is tried again (four tries in all) before the checkout fails.
+    let c2 = Hash::of_blob(b"c2\n");
+    let tries = mock
+        .data
+        .lock()
+        .unwrap()
+        .blob_gets
+        .iter()
+        .filter(|h| **h == c2)
+        .count();
+    assert_eq!(tries, 4);
 
     // Nothing moved: the disk, the state and the base all still say `from`.
     let reopened = WorkCopy::open(wc_dir.path()).unwrap();
@@ -1674,6 +1685,92 @@ fn a_checkout_whose_third_blob_fails_moves_nothing() {
         (Hash::of_blob(b"mine\n"), FileKind::Regular),
     );
     assert_eq!(tree_of(&mock, ctx.wc.state.base.unwrap()), want);
+}
+
+#[test]
+fn a_checkout_retries_a_blob_that_fails_once() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (from, to) = five_file_move(&mock);
+    mock.data.lock().unwrap().refs.insert("main".into(), from);
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+
+    let c2 = Hash::of_blob(b"c2\n");
+    mock.data.lock().unwrap().flaky_blobs.insert(c2, 1);
+    let args = CheckoutArgs {
+        rev: to.to_string(),
+        prefixes: vec![],
+        add_prefixes: vec![],
+        force: false,
+    };
+    checkout(&mut ctx, &args).unwrap();
+
+    assert_eq!(ctx.wc.state.base, Some(to));
+    assert_eq!(read(&ctx, "c.txt"), "c2\n");
+    assert!(!ctx.wc.abs("old.txt").exists());
+    assert!(status(&ctx.wc).unwrap().is_clean());
+    let d = mock.data.lock().unwrap();
+    assert_eq!(d.blob_gets.iter().filter(|h| **h == c2).count(), 2);
+}
+
+#[test]
+fn a_checkout_does_not_retry_a_missing_blob() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (from, to) = five_file_move(&mock);
+    mock.data.lock().unwrap().refs.insert("main".into(), from);
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+
+    // A 404 stays a 404: asked once, and the checkout fails moving nothing.
+    let c2 = Hash::of_blob(b"c2\n");
+    mock.data.lock().unwrap().blobs.remove(&c2);
+    let args = CheckoutArgs {
+        rev: to.to_string(),
+        prefixes: vec![],
+        add_prefixes: vec![],
+        force: false,
+    };
+    let err = checkout(&mut ctx, &args).err().unwrap();
+    assert_eq!(err.kind(), leep_cli::error::ErrorKind::NotFound);
+    assert_eq!(ctx.wc.state.base, Some(from));
+    assert_eq!(read(&ctx, "a.txt"), "a1\n");
+    assert!(status(&ctx.wc).unwrap().is_clean());
+    let d = mock.data.lock().unwrap();
+    assert_eq!(d.blob_gets.iter().filter(|h| **h == c2).count(), 1);
+}
+
+#[test]
+fn a_failed_checkout_stops_retrying_other_blobs() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (from, to) = five_file_move(&mock);
+    mock.data.lock().unwrap().refs.insert("main".into(), from);
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+
+    // b2 fails with a 500 every time (worth retrying); d2, later in the
+    // order, is gone for good. Once d2 fails, b2 stops retrying, and the
+    // checkout reports d2's 404, not b2's last transient error.
+    let (b2, d2) = (Hash::of_blob(b"b2\n"), Hash::of_blob(b"d2\n"));
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.fail_blobs.insert(b2);
+        d.blobs.remove(&d2);
+    }
+    let args = CheckoutArgs {
+        rev: to.to_string(),
+        prefixes: vec![],
+        add_prefixes: vec![],
+        force: false,
+    };
+    let started = std::time::Instant::now();
+    let err = checkout(&mut ctx, &args).err().unwrap();
+    assert_eq!(err.kind(), leep_cli::error::ErrorKind::NotFound, "{err}");
+    // Four tries of b2 would pause 0.25 + 0.5 + 1 s at least.
+    assert!(started.elapsed() < std::time::Duration::from_millis(1500));
+    let d = mock.data.lock().unwrap();
+    let b2_tries = d.blob_gets.iter().filter(|h| **h == b2).count();
+    assert!(b2_tries < 4, "b2 tried {b2_tries} times");
+    assert_eq!(ctx.wc.state.base, Some(from));
 }
 
 #[test]
