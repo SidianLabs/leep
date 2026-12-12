@@ -93,9 +93,14 @@ while IFS= read -r ref; do
   [ -n "$ref" ] && [ "$ref" != "$mine" ] || continue
   i=$((i + 1))
   (
+    # jq writes the tabs and takes the ref as data: no sed, whose `\t` in a
+    # replacement is GNU-only, and no ref name spliced into a program.
     if out="$(cd "$root" && leep --json diff "$base" "$ref" 2>/dev/null |
-      jq -r '.entries[] | select(.old == null and .new != null) | .new.path')"; then
-      printf '%s\n' "$out" | sed -nE "s|^docs/adr/(([0-9]{4})-[^/]*\\.md)\$|\\2\t\\1\t$ref|p" >"$work/$i.ok"
+      jq -r --arg ref "$ref" '.entries[]
+        | select(.old == null and .new != null) | .new.path
+        | select(test("^docs/adr/[0-9]{4}-[^/]*\\.md$")) | ltrimstr("docs/adr/")
+        | [.[0:4], ., $ref] | @tsv')"; then
+      printf '%s\n' "$out" | { grep . || true; } >"$work/$i.ok"
     else
       echo "warning: could not diff $base $ref; skipped" >&2
     fi
@@ -105,11 +110,12 @@ done <<<"$refs"
 wait
 checked="$(find "$work" -name '*.ok' | wc -l | tr -d ' ')"
 # number<TAB>file name<TAB>ref, for every ADR another ref adds.
-theirs="$(find "$work" -name '*.ok' -exec cat {} + 2>/dev/null || true)"
+# Sorted, so the output does not depend on which diff finished first.
+theirs="$(find "$work" -name '*.ok' -exec cat {} + 2>/dev/null | LC_ALL=C sort -t "$(printf '\t')" -k3,3 -k1,2 || true)"
 
 while IFS=$'\t' read -r n name ref; do
   [ -n "$n" ] || continue
-  if grep -qx "$n"$'\t'"$name" "$local_adrs"; then
+  if grep -qxF "$n"$'\t'"$name" "$local_adrs"; then
     continue # the same ADR: this tree has that ref's change, or the other way round
   fi
   if clash="$(awk -F'\t' -v n="$n" '$1 == n { print $2; exit }' "$local_adrs")" && [ -n "$clash" ]; then
@@ -117,7 +123,7 @@ while IFS=$'\t' read -r n name ref; do
   fi
 done <<<"$theirs"
 
-dups="$(printf '%s' "$theirs" | awk -F'\t' 'NF == 3 { k = $1 "\t" $2; if (!(k in seen)) { seen[k] = 1; c[$1]++; r[$1] = r[$1] " " $3 ":" $2 } } END { for (n in c) if (c[n] > 1) print n "\t" r[n] }')"
+dups="$(printf '%s' "$theirs" | awk -F'\t' 'NF == 3 { k = $1 "\t" $2; if (!(k in seen)) { seen[k] = 1; c[$1]++; r[$1] = r[$1] " " $3 ":" $2 } } END { for (n in c) if (c[n] > 1) print n "\t" r[n] }' | LC_ALL=C sort)"
 while IFS=$'\t' read -r n which; do
   [ -n "$n" ] || continue
   echo "warning: ADR $n is added by more than one other ref:$which" >&2

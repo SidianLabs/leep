@@ -181,6 +181,104 @@ mod script {
         }
     }
 
+    /// A stand-in `leep` for `--refs`: the working copy targets
+    /// `review/mine`; `review/a&b` adds 0002 under another name (unless
+    /// `FAKE_NO_CLASH` is set, which hides that ref); `review/c` and
+    /// `review/d` both add 0005, and `review/d` also adds this tree's own
+    /// 0002; `review/e` cannot be diffed; `review/mine`'s own 0001 is skipped.
+    const FAKE_LEEP: &str = r#"#!/usr/bin/env bash
+add() { printf '{"path":"%s","old":null,"new":{"path":"%s"}}' "$1" "$1"; }
+case "$*" in
+  "--json status") echo '{"target_ref":"review/mine"}' ;;
+  "--json refs")
+    if [ -n "${FAKE_NO_CLASH:-}" ]; then ab=""; else ab='"review/a&b":"x",'; fi
+    echo "{\"refs\":{\"main\":\"x\",$ab\"review/mine\":\"x\",\"review/c\":\"x\",\"review/d\":\"x\",\"review/e\":\"x\",\"tags/v1\":\"x\"}}" ;;
+  "--json diff main review/a&b") echo "{\"entries\":[$(add docs/adr/0002-other.md)]}" ;;
+  "--json diff main review/c")
+    echo "{\"entries\":[$(add docs/adr/0005-c.md),$(add src/x.rs),{\"path\":\"docs/adr/0001-first.md\",\"old\":{},\"new\":{\"path\":\"docs/adr/0001-first.md\"}}]}" ;;
+  "--json diff main review/d") echo "{\"entries\":[$(add docs/adr/0005-d.md),$(add docs/adr/0002-second.md)]}" ;;
+  "--json diff main review/mine") echo "{\"entries\":[$(add docs/adr/0001-zzz.md)]}" ;;
+  "--json diff main review/e") echo "leep: server: unavailable" >&2; exit 3 ;;
+  *) echo "fake leep: unexpected: $*" >&2; exit 9 ;;
+esac
+"#;
+
+    fn run_refs(t: &Path, no_clash: bool) -> Option<Output> {
+        if Command::new("jq").arg("--version").output().is_err() {
+            eprintln!("skipped: --refs needs jq");
+            return None;
+        }
+        let bin = t.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let leep = bin.join("leep");
+        fs::write(&leep, FAKE_LEEP).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&leep, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let mut c = Command::new("bash");
+        c.arg(t.join("scripts/check-adr-numbers.sh"))
+            .args(["--refs", "main"])
+            .env("PATH", path);
+        if no_clash {
+            c.env("FAKE_NO_CLASH", "1");
+        }
+        Some(c.output().unwrap())
+    }
+
+    #[test]
+    fn refs_mode_fails_on_another_refs_adr_with_this_trees_number() {
+        let t = scratch();
+        let Some(o) = run_refs(t.path(), false) else {
+            return;
+        };
+        let (out, err) = (
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr),
+        );
+        assert_eq!(o.status.code(), Some(1), "{out}{err}");
+        assert!(
+            err.contains(
+                "error: ADR 0002: this tree has docs/adr/0002-second.md, and review/a&b adds \
+                 docs/adr/0002-other.md; whichever lands on main second must renumber"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "warning: ADR 0005 is added by more than one other ref: \
+                 review/c:0005-c.md review/d:0005-d.md"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.contains("warning: could not diff main review/e; skipped"),
+            "{err}"
+        );
+        // The working copy's own ref, modified ADRs and ADRs this tree already
+        // has are not clashes.
+        assert!(
+            !err.contains("review/mine") && !err.contains("0001"),
+            "{err}"
+        );
+        assert_eq!(err.matches("error:").count(), 1, "{err}");
+        assert_eq!(out, "next free ADR number: 0006\n");
+    }
+
+    #[test]
+    fn refs_mode_passes_and_names_the_next_free_number() {
+        let t = scratch();
+        let Some(o) = run_refs(t.path(), true) else {
+            return;
+        };
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(
+            out,
+            "ok: 2 ADRs, numbers unique, none clashing with the ADRs 2 review ref(s) add over main\n\
+             next free ADR number: 0006\n"
+        );
+    }
+
     /// The repository's own ADRs pass the script too.
     #[test]
     fn the_script_accepts_the_repositorys_adrs() {
