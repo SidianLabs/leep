@@ -1250,6 +1250,10 @@ becomes `github.unit-tests`.
 - The GitHub token needs `checks: read` and `statuses: read`.
 - Only differences are posted, and nothing is remembered: a re-run on
   GitHub replaces the Leep result at the next poll.
+- GitHub names that map to the same Leep name (`Lint` and `lint`) count as
+  one check: it fails if any of them failed and passes only when all of
+  them passed. The mirror logs the collision once; rename one on GitHub
+  if they are really different checks.
 
 ### Land branches
 

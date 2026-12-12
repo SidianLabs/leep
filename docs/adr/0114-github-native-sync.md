@@ -41,7 +41,9 @@ difference, so a crash anywhere is mended by the next poll).
   Leep, it is closed with a comment saying whether the work landed, right
   after the mirror deletes the branch.
 - A pull request closed at the branch's current commit (by a person, or by
-  the mirror on landing) is not opened again until the ref moves.
+  the mirror on landing) is not opened again until the ref moves. Only the
+  mirror's own (marked) closed pull requests count: if a person opened and
+  closed one by hand, the mirror opens its own.
 - The GitHub token needs `pull_requests: write`. The mirror never merges.
 
 ### Checks (`--github-checks`)
@@ -60,6 +62,12 @@ difference, so a crash anywhere is mended by the next poll).
   the GitHub name lowercased with every character Leep's check names do
   not allow turned into `-`. Only results that differ from Leep's newest
   (outcome or URL) are posted.
+- Distinct GitHub names can map to one Leep name (`Lint` and `lint`, or
+  long names cut to the same 64 bytes). They are grouped before posting:
+  the Leep check fails if any of them failed, passes only when all passed,
+  and waits while any is unfinished, so its result cannot flip between
+  polls and let a land through on whichever passed last. The collision is
+  logged once.
 - The mirror's Leep token needs a `checks` grant naming each check (ADR
   0091, and ADR 0112 for a delegated token: a child's grant is never wider
   than its parent's). A refusal is counted

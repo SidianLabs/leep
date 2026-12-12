@@ -353,21 +353,15 @@ impl Mirror<'_> {
         }
         let current = self.leep.checks(l)?;
         let name = self.refs[i].spec.leep.clone();
-        for c in found {
-            let outcome = match c.state {
-                GhCheckState::Pending => continue,
-                GhCheckState::Pass => Outcome::Pass,
-                GhCheckState::Fail => Outcome::Fail,
-            };
-            let check = leep_check_name(&cfg.check_prefix, &c.name);
-            if check::check_name(&check).is_err() {
-                continue;
+        let (folded, collisions) = fold_checks(&cfg.check_prefix, &found);
+        for line in collisions {
+            if self.login_warnings.insert(line.clone()) {
+                log(format!("{name}: {line}"));
             }
-            let url = if c.url.len() <= check::MAX_URL_BYTES {
-                c.url.clone()
-            } else {
-                String::new()
-            };
+        }
+        for f in folded {
+            let (check, url, summary) = (f.check, f.url, f.summary);
+            let Some(outcome) = f.outcome else { continue };
             if current
                 .iter()
                 .any(|e| e.check == check && e.outcome == outcome && e.url == url)
@@ -381,10 +375,6 @@ impl Mirror<'_> {
             {
                 continue;
             }
-            let summary = cut(
-                format!("GitHub {}: {}", c.name, c.summary).trim_end_matches([' ', ':']),
-                check::MAX_SUMMARY_BYTES,
-            );
             let req = PostCheckRequest {
                 check: check.clone(),
                 outcome,
@@ -401,7 +391,7 @@ impl Mirror<'_> {
                     }
                     log(format!(
                         "{name}: posted GitHub {} as Leep check {check}: {} on {l}",
-                        c.name,
+                        f.members.join(", "),
                         outcome.as_str()
                     ));
                 }
@@ -412,7 +402,7 @@ impl Mirror<'_> {
                     log(format!(
                         "{name}: the server refused Leep check {check} (from GitHub {}): {why}; \
                          give the mirror token a checks grant that names it",
-                        c.name
+                        f.members.join(", ")
                     ));
                 }
             }
@@ -421,9 +411,125 @@ impl Mirror<'_> {
     }
 }
 
+/// The Leep check one or more GitHub checks fold into.
+#[derive(Debug, PartialEq, Eq)]
+struct Folded {
+    check: String,
+    /// `None` while any member has not finished and none failed: nothing
+    /// to post yet.
+    outcome: Option<Outcome>,
+    url: String,
+    summary: String,
+    /// The GitHub names, sorted.
+    members: Vec<String>,
+}
+
+/// Group GitHub checks by the Leep check name they map to. Distinct
+/// GitHub names can fold into one (`Lint` and `lint`, or two long names
+/// alike in their first 64 bytes); posting each would flip Leep's newest
+/// result every poll and let a land through on whichever passed last. So
+/// a group fails if any member failed, passes only if every member passed,
+/// and otherwise waits. Names Leep cannot hold are dropped. Returns the
+/// groups and a line per collision.
+fn fold_checks(prefix: &str, found: &[super::github::GhCheck]) -> (Vec<Folded>, Vec<String>) {
+    let mut groups: std::collections::BTreeMap<String, Vec<&super::github::GhCheck>> =
+        Default::default();
+    for c in found {
+        let check = leep_check_name(prefix, &c.name);
+        if check::check_name(&check).is_ok() {
+            groups.entry(check).or_default().push(c);
+        }
+    }
+    let mut out = Vec::new();
+    let mut collisions = Vec::new();
+    for (check, mut members) in groups {
+        members.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: Vec<String> = members.iter().map(|c| c.name.clone()).collect();
+        if members.len() > 1 {
+            collisions.push(format!(
+                "GitHub checks {} all map to Leep check {check}; it passes only when all of \
+                 them pass",
+                names.join(", ")
+            ));
+        }
+        let failed: Vec<_> = members
+            .iter()
+            .filter(|c| c.state == GhCheckState::Fail)
+            .collect();
+        let (outcome, shown) = if let Some(first) = failed.first() {
+            (Some(Outcome::Fail), **first)
+        } else if members.iter().all(|c| c.state == GhCheckState::Pass) {
+            (Some(Outcome::Pass), members[0])
+        } else {
+            (None, members[0])
+        };
+        let url = if shown.url.len() <= check::MAX_URL_BYTES {
+            shown.url.clone()
+        } else {
+            String::new()
+        };
+        let mut summary = format!("GitHub {}: {}", shown.name, shown.summary)
+            .trim_end_matches([' ', ':'])
+            .to_string();
+        if members.len() > 1 {
+            summary = format!("{summary} (of {})", names.join(", "));
+        }
+        out.push(Folded {
+            check,
+            outcome,
+            url,
+            summary: cut(&summary, check::MAX_SUMMARY_BYTES),
+            members: names,
+        });
+    }
+    (out, collisions)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::github::GhCheck;
     use super::*;
+
+    #[test]
+    fn colliding_github_checks_fold_into_one_leep_check() {
+        let c = |name: &str, state| GhCheck {
+            name: name.into(),
+            state,
+            url: format!("u/{name}"),
+            summary: "s".into(),
+        };
+        let found = [
+            c("Lint", GhCheckState::Pass),
+            c("lint", GhCheckState::Fail),
+            c("build (ubuntu, 1.97)", GhCheckState::Pass),
+            c("build (ubuntu 1.97)", GhCheckState::Pending),
+            c("test", GhCheckState::Pass),
+            c("Docs", GhCheckState::Pass),
+            c("docs", GhCheckState::Pass),
+        ];
+        let (folded, collisions) = fold_checks("github.", &found);
+        let by = |n: &str| folded.iter().find(|f| f.check == n).unwrap();
+        assert_eq!(
+            by("github.lint").outcome,
+            Some(Outcome::Fail),
+            "any failure fails"
+        );
+        assert_eq!(by("github.lint").url, "u/lint", "the failing one is shown");
+        assert_eq!(
+            by("github.build-ubuntu-1.97").outcome,
+            None,
+            "a pending member holds it"
+        );
+        assert_eq!(by("github.docs").outcome, Some(Outcome::Pass));
+        assert_eq!(by("github.docs").members, ["Docs", "docs"]);
+        assert_eq!(by("github.test").outcome, Some(Outcome::Pass));
+        assert_eq!(folded.len(), 4);
+        assert_eq!(collisions.len(), 3);
+        // Order does not matter: the same answer whichever is listed first.
+        let mut rev = found.clone();
+        rev.reverse();
+        assert_eq!(fold_checks("github.", &rev).0, folded);
+    }
 
     #[test]
     fn bodies_are_cut_on_a_character_boundary() {
