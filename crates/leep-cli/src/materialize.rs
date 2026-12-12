@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::IsTerminal;
 use std::path::Path;
 
 use leep_core::api::FileInfo;
@@ -122,6 +123,7 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
         ctx.wc.state.files.remove(&path);
     }
 
+    let progress = Progress::new(todo.len(), std::io::stderr().is_terminal());
     for (path, info) in todo {
         let abs = ctx.wc.abs_for_write(path)?;
         let data = ctx.cache.fetch(&ctx.client, &info.content)?;
@@ -138,7 +140,9 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
             },
         );
         stats.written += 1;
+        progress.tick(stats.written);
     }
+    drop(progress);
 
     ctx.wc.state.conflicts.clear();
     ctx.wc.state.unresolved.clear();
@@ -148,6 +152,50 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
     ctx.wc.state.materializing = None;
     ctx.wc.state.base = Some(target);
     Ok(stats)
+}
+
+/// A checkout writing more files than this shows its progress.
+const PROGRESS_MIN_FILES: usize = 200;
+
+/// One `checking out N/M files` line on stderr, redrawn in place, for a
+/// checkout of more than `PROGRESS_MIN_FILES` files when stderr is a
+/// terminal (as `term` decides for stdout); otherwise silent, so scripts and
+/// `--json` output stay clean. The line is cleared when dropped, on success
+/// or error alike.
+struct Progress {
+    total: usize,
+    step: usize,
+    on: bool,
+}
+
+impl Progress {
+    fn new(total: usize, stderr_is_tty: bool) -> Self {
+        Self {
+            total,
+            step: (total / 100).max(1),
+            on: stderr_is_tty && total > PROGRESS_MIN_FILES,
+        }
+    }
+
+    /// The redraw for `done` files, at most about a hundred per checkout.
+    fn line(&self, done: usize) -> Option<String> {
+        (self.on && (done.is_multiple_of(self.step) || done == self.total))
+            .then(|| format!("\r\x1b[Kchecking out {done}/{} files", self.total))
+    }
+
+    fn tick(&self, done: usize) {
+        if let Some(l) = self.line(done) {
+            eprint!("{l}");
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if self.on {
+            eprint!("\r\x1b[K");
+        }
+    }
 }
 
 /// Blob downloads in flight at once, unless `LEEP_DOWNLOAD_JOBS` says
@@ -300,6 +348,20 @@ mod tests {
         assert!(write_file(&f, b"x", FileKind::Regular).is_err());
         assert!(f.is_dir());
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1, "temp removed");
+    }
+
+    #[test]
+    fn progress_shows_only_for_big_checkouts_on_a_terminal() {
+        assert_eq!(Progress::new(868, false).line(868), None, "not a terminal");
+        assert_eq!(Progress::new(200, true).line(200), None, "small checkout");
+        let p = Progress::new(868, true);
+        assert_eq!(
+            p.line(344).as_deref(),
+            Some("\r\x1b[Kchecking out 344/868 files")
+        );
+        assert_eq!(p.line(345), None, "throttled between steps");
+        assert!(p.line(868).unwrap().ends_with("868/868 files"));
+        std::mem::forget(p); // no clear-line escape in test output
     }
 
     #[test]
