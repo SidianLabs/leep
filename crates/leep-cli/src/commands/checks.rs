@@ -2,7 +2,9 @@
 //! `green/<ref>` stands, and list the suspects for a failure (ADR 0091).
 
 use clap::{Args, Subcommand, ValueEnum};
-use leep_core::api::{CulpritsResponse, Outcome, PostCheckRequest, RefChecksResponse};
+use leep_core::api::{
+    ChecksResponse, CulpritsResponse, Outcome, PostCheckRequest, RefChecksResponse,
+};
 use leep_core::outln;
 
 use super::{print_json, Remote};
@@ -135,6 +137,18 @@ fn status(r: &Remote, a: &StatusArgs) -> Result<i32> {
     if resp.checks.is_empty() {
         outln!("{}: no check results", short(id));
     }
+    for line in result_lines(&resp) {
+        outln!("{line}");
+    }
+    for name in &resp.green_on {
+        outln!("known good on {name} (green/{name} holds it)");
+    }
+    Ok(0)
+}
+
+/// One line per result, then its summary indented under it.
+fn result_lines(resp: &ChecksResponse) -> Vec<String> {
+    let mut out = Vec::new();
     for c in &resp.checks {
         let mut line = format!(
             "{:<5} {:<20} by {}  {}",
@@ -146,15 +160,12 @@ fn status(r: &Remote, a: &StatusArgs) -> Result<i32> {
         if !c.url.is_empty() {
             line.push_str(&format!("  {}", c.url));
         }
-        outln!("{line}");
+        out.push(line);
         if !c.summary.is_empty() {
-            outln!("      {}", c.summary);
+            out.push(format!("      {}", c.summary));
         }
     }
-    for name in &resp.green_on {
-        outln!("known good on {name} (green/{name} holds it)");
-    }
-    Ok(0)
+    out
 }
 
 fn for_ref(r: &Remote, a: &RefArgs) -> Result<i32> {
@@ -167,8 +178,23 @@ fn for_ref(r: &Remote, a: &RefArgs) -> Result<i32> {
         for line in ref_lines(&s) {
             outln!("{line}");
         }
+        // A ref without a policy (a review ref CI runs on) has no green and
+        // is never red: the head's own results are the whole answer.
+        let head = r.client.checks(&s.head)?;
+        for line in head_lines(&head) {
+            outln!("{line}");
+        }
     }
     Ok(if red { 1 } else { 0 })
+}
+
+fn head_lines(head: &ChecksResponse) -> Vec<String> {
+    if head.checks.is_empty() {
+        return vec!["head: no check results".to_string()];
+    }
+    let mut out = vec!["head:".to_string()];
+    out.extend(result_lines(head).into_iter().map(|l| format!("  {l}")));
+    out
 }
 
 fn ref_lines(s: &RefChecksResponse) -> Vec<String> {
@@ -284,7 +310,7 @@ fn culprit_lines(c: &CulpritsResponse) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use leep_core::api::{RedState, Suspect};
+    use leep_core::api::{CheckEntry, RedState, Suspect};
     use leep_core::{ChangesetId, Hash, RepoPath};
 
     fn id(n: u8) -> ChangesetId {
@@ -313,6 +339,32 @@ mod tests {
         let text = ref_lines(&s).join("\n");
         assert!(text.contains("red since"), "{text}");
         assert!(text.contains("leep checks culprits main"), "{text}");
+    }
+
+    #[test]
+    fn head_lines_show_results_or_say_there_are_none() {
+        let none = ChecksResponse {
+            checks: vec![],
+            green_on: vec![],
+        };
+        assert_eq!(head_lines(&none), vec!["head: no check results"]);
+        let one = ChecksResponse {
+            checks: vec![CheckEntry {
+                check: "test".into(),
+                outcome: Outcome::Fail,
+                by: "ci-1".into(),
+                url: String::new(),
+                summary: "2 failed".into(),
+                timestamp: 0,
+            }],
+            green_on: vec![],
+        };
+        let text = head_lines(&one).join("\n");
+        assert!(text.starts_with("head:\n  fail  test"), "{text}");
+        assert!(
+            text.contains("by ci-1") && text.contains("2 failed"),
+            "{text}"
+        );
     }
 
     #[test]

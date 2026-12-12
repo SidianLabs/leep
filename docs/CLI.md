@@ -320,7 +320,7 @@ changeset the token created; reading needs any token.
 |---|---|
 | `leep checks post REV CHECK pass\|fail [--url URL] [-m SUMMARY]` | Record a result for `REV` (resolved to an id first: post for the changeset you tested). Prints `Recorded CHECK OUTCOME on ID`, and `green/REF moved to ID` for each known-good ref it promoted. A rerun replaces the earlier result. |
 | `leep checks status [REV]` | The results on `REV` (default `@`): `OUTCOME CHECK by TOKEN TIME URL`, then `known good on REF` for each green ref that holds it. |
-| `leep checks ref [REF]` | Where `REF` (default: the target ref) stands: its head, `green/REF` and how many changesets it is behind, the required checks, and `REF is red since ID (CHECK)` when the head fails. Exit 1 when red. |
+| `leep checks ref [REF]` | Where `REF` (default: the target ref) stands: its head, `green/REF` and how many changesets it is behind, the required checks, `REF is red since ID (CHECK)` when the head fails a required check, then the head's own results (`head:` and one `OUTCOME CHECK by TOKEN TIME URL` line each, or `head: no check results`), so a ref without a policy, such as a review ref CI runs on, shows its verdict too. Exit 1 when red; a failed result on a ref without required checks is shown, never red. |
 | `leep checks culprits [REF] [--bad REV] [--good REV] [-n N] [--before SEQ]` | The suspects for a failure: the lands in the range above `--good` (default `green/REF`) up to the one that brought `--bad` (default the head), newest first, with ref log `seq`, id, who created it (or landed it), title, agent model and the paths changed. `-n` caps the page (100, at most 500); a full page ends with `(more: add --before SEQ)`. |
 
 A suspect is a land in the range, never a verdict: a land whose test fails
