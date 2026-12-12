@@ -19,9 +19,19 @@ cargo bench -p leep-derive                   # criterion; LEEP_BENCH_LARGE=1 add
 ```
 Windows runs the unit and integration tests; Linux and macOS also run the e2e, soak and crash tests.
 CI runs fmt check, `scripts/check-version.sh` (versions stay below 0.1.0),
-clippy with `-D warnings`, and tests against Postgres 16 (the tests include
-the changelog fragment check, `scripts/changelog-assemble.sh --check`).
-A change isn't done until all of them pass locally.
+`scripts/check-runbooks.sh`, `scripts/check-adr-numbers.sh` (no two ADRs
+share a number), clippy with `-D warnings`, and tests against Postgres 16
+(the tests include the changelog fragment check,
+`scripts/changelog-assemble.sh --check`, and the ADR number check).
+A change isn't done until all of them pass locally. A change that adds an
+ADR also runs `scripts/check-adr-numbers.sh --refs leep-main` before each
+land: ADR files differ by title, so two review refs that both take "the
+next number" never conflict on a path, and only this catches it. It prints
+the next free number.
+Running the checks for many refs on one small machine (an agent acting as
+CI): follow `docs/OPERATIONS.md`, "Checking many refs on one small box"
+(no incremental builds, no debug info, one checkout and target dir, the
+quick `leep-e2e` suites).
 
 End-to-end tests drive the real binaries and need them built first:
 `cargo build --workspace && cargo test -p leep-e2e`

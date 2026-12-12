@@ -816,6 +816,65 @@ history` and it never moves again. To recover:
 3. Put the ref back in the policy and SIGHUP. The catch-up promotes green
    from the stored results.
 
+### Checking many refs on one small box
+
+An agent acting as CI for a swarm, or one small runner, often has to run
+the checks for a dozen review refs on a machine with a few cores and a
+limited disk. The disk fills first: with cargo's defaults, 15 refs used
+about 58 GB in 40 minutes and the builds died with `No space left on device
+(os error 28)` or `rustc-LLVM ERROR: IO failure on output stream`. This
+recipe keeps one build directory small and reuses it for every ref:
+
+```sh
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+export CARGO_TARGET_DIR="$HOME/leep-ci-target"   # one target dir, outside the checkout
+mkdir -p ~/ci && cd ~/ci && leep init --ref leep-main .   # one checkout, reused
+
+scripts/check-adr-numbers.sh --refs leep-main    # once: it reads every review ref
+for ref in review/a review/b; do
+  leep switch "$ref" || continue                 # the ref's tip; rebuilds only what changed
+  head=$(leep --json status | jq -r .base)       # post results for this id, not the name
+  cargo fmt --all -- --check &&
+    scripts/check-version.sh && scripts/check-runbooks.sh && scripts/check-adr-numbers.sh &&
+    cargo clippy --workspace --all-targets -- -D warnings &&
+    cargo build --workspace &&
+    cargo test --workspace --exclude leep-e2e &&
+    cargo test -p leep-e2e --test e2e --test events --test admission --test ready \
+      --test reload --test verify --test mirror
+  echo "$ref $head exit=$?"
+done
+```
+
+- **`CARGO_INCREMENTAL=0`.** Incremental caches only pay off when the same
+  crate is rebuilt in small steps; CI builds each version once, and the
+  caches are most of the growth. If one was on, `rm -rf
+  "$CARGO_TARGET_DIR"/debug/incremental` between refs.
+- **`CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`.** The test
+  binaries with debug info are most of `target/`. GitHub CI keeps
+  `line-tables-only` for file:line in backtraces; on a small box, rerun a
+  single failing test with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`
+  when you need them.
+- **One checkout, one target dir.** Cargo's package id includes the
+  checkout's path, so N checkouts sharing a target dir still build every
+  workspace crate N times. `leep switch` in one checkout keeps the path,
+  and cargo rebuilds only the crates whose files the ref changed.
+- **The quick e2e set.** `cargo test --workspace` includes `leep-e2e`, so
+  exclude it and name the quick suites: `e2e`, `events`, `admission`,
+  `ready`, `reload`, `verify` and `mirror` take about 70 seconds together
+  once built. The SIGKILL crash test (`--test crash`, "Crash and fault
+  tests" below) runs its rounds several times over, and takes 20 minutes or
+  more on a small shared box: run it only for refs that touch `land`, GC, a
+  store backend or the ref log, one at a time. The other `leep-e2e` suites
+  (backup, repack, compaction, indexing, migration, soak smoke) belong to
+  the change that touches their area.
+- **A full disk is not a failed test.** Treat `os error 28` and the LLVM
+  IO failure as an infrastructure error: free space and rerun, and post
+  nothing for that changeset rather than `fail`.
+- **Post for the id.** `leep checks post "$head" test pass|fail` with the
+  id you checked out, never the ref name, which may have moved meanwhile
+  (see "Setting up CI" above). Only a token whose `checks` names the check
+  may post; agent tokens normally cannot.
+
 ## Git mirror
 
 `leep-git mirror run` keeps a git remote (GitHub, GitLab, any server git
@@ -1225,6 +1284,9 @@ need git credentials: they land in Leep and the mirror pushes.
    changelog entry in `changelog.d/<area>-<desc>.md`, not in
    `CHANGELOG.md` (ADR 0088): two review refs then never conflict over it.
    At a release the maintainer runs `scripts/changelog-assemble.sh`.
+   A change that adds an ADR runs `scripts/check-adr-numbers.sh --refs
+   leep-main` before each land: another review ref may have taken the same
+   number under another file name, which no land conflict shows.
 3. Open the pull request from that branch into `main`
    (`gh pr create --head review/<area>-<desc> --base main`). The body uses
    the sections of the `commit-and-pr` skill. CI runs on it.

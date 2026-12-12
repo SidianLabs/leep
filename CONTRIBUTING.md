@@ -9,8 +9,14 @@
    If you add or rename an alert in
    [deploy/prometheus/leep-alerts.yml](deploy/prometheus/leep-alerts.yml),
    give it a `## <AlertName>` runbook in [docs/RUNBOOKS.md](docs/RUNBOOKS.md) and
-   run `scripts/check-runbooks.sh`, which CI runs too. If you change
+   run `scripts/check-runbooks.sh`, which CI runs too. If you add an ADR,
+   run `scripts/check-adr-numbers.sh --refs leep-main`: it fails when
+   another review ref adds an ADR with the same number, and prints the next
+   free one (CI and `cargo test` run it without `--refs`, on the tree
+   alone). If you change
    dependencies, also run `cargo deny check` (see "Supply-chain checks").
+   Running these checks for many refs on one small machine: see
+   [docs/OPERATIONS.md](docs/OPERATIONS.md#checking-many-refs-on-one-small-box).
    Windows runs the unit and integration tests; Linux and macOS also run the e2e, soak and crash tests.
 4. Keep PRs to one logical change. Follow the commit, branch and PR
    conventions in [`.claude/skills/commit-and-pr/SKILL.md`](.claude/skills/commit-and-pr/SKILL.md).
