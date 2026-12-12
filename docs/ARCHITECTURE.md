@@ -2036,7 +2036,9 @@ a second kind of mutable state beside refs, behind its own trait,
   task_key` when a session with the same task key landed it),
   `possible_duplicate` (same task key, looked for on every answer, or a
   declared title and approach at least 60% alike by trigrams, or sharing
-  at least 3 telling words that are half of the smaller set (`by words`),
+  at least 3 telling words that are half of the smaller set (`by words`;
+  not when each names its own part of the tree, a word matching a
+  directory or file of its own paths, that the other never mentions),
   compared on declarations), `claimed`, `same_file`, `in_scope` (one path
   only in a directory the other scoped) and `near` (one
   `CoordStore::near_paths` call: exact probes plus capped range scans on

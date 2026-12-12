@@ -444,6 +444,55 @@ async fn duplicates_in_other_words_name_who_to_ask() {
     assert!(resp.notices.is_empty(), "{:?}", resp.notices);
 }
 
+/// Two tasks that share how (retry, backoff) but each name their own
+/// directory are not paired by words, either way round; one more in the
+/// same directory still is. The pair from the coordination demo.
+#[tokio::test]
+async fn words_on_their_own_parts_of_the_tree_do_not_pair() {
+    let r = repo();
+    let scoped = |key: &str, title: &str, task: &str, path: &str| {
+        let mut d = declare(key, title);
+        d.task_key = Some(task.into());
+        d.scope = Some(vec![path.into()]);
+        d
+    };
+    let lu = scoped(
+        "lu-1",
+        "Retry failed notification sends with backoff",
+        "NOT-6",
+        "src/notify/mod.rs",
+    );
+    let resp = r.declare_session("lu", lu).await.unwrap();
+    assert!(resp.notices.is_empty(), "{:?}", resp.notices);
+    let pia = scoped(
+        "pia-1",
+        "Retry failed jobs with backoff",
+        "JOB-7",
+        "src/jobs/mod.rs",
+    );
+    let resp = r.declare_session("pia", pia).await.unwrap();
+    assert!(resp.notices.is_empty(), "{:?}", resp.notices);
+    let id = mine_id(&r, "lu").await;
+    let o = r.session_overlaps(id).await.unwrap().overlaps;
+    assert!(o.is_empty(), "{o:?}");
+
+    let mo = scoped(
+        "mo-1",
+        "Back off and retry when a job failed",
+        "JOB-8",
+        "src/jobs/runner.rs",
+    );
+    let resp = r.declare_session("mo", mo).await.unwrap();
+    assert_eq!(
+        levels(&resp.notices),
+        ["possible_duplicate"],
+        "{:?}",
+        resp.notices
+    );
+    assert_eq!(resp.notices[0].by.as_deref(), Some("words"));
+    assert_eq!(resp.notices[0].principal.as_deref(), Some("pia"));
+}
+
 #[tokio::test]
 async fn off_and_ended_sessions_say_nothing() {
     let r = repo().with_notices(false);

@@ -453,6 +453,45 @@ login test in the auth module" against "... logout test in the billing
 module") apart; tests fix it, last wave's pair, a pair sharing one word
 (`duplicate`) and pairs sharing only area and plain words.
 
+### Subjects keep areas apart (2026-12-12)
+Wording alone paired tasks that share how but not what. In the
+coordination demo "Retry failed jobs with backoff" (`JOB-7`, scoped to
+`src/jobs/mod.rs`) and "Retry failed notification sends with backoff"
+(`NOT-6`, `src/notify/mod.rs`) share `retry`, `fail` and `backoff`, three
+of the first's four telling words, and whichever of the two started
+second while the other was live heard `possible_duplicate` (3 runs in 8).
+Weighting words by how rare they are among live sessions does not help:
+a word two sessions share is in at least two of them, and `retry` and
+`backoff` were in exactly two, like the words of any true pair. A higher
+threshold or more shared words would also drop true pairs of the same
+shape ("return reject reasons in the land response" and "print the
+reject reasons a land gets"). What tells the near miss apart is that
+each task names its own part of the tree.
+
+So an intent now has **subjects**: the parts of its session's own paths
+(scope, claims and touched; each directory name and the file stem,
+reduced like telling words, without entry names `mod`, `lib`, `main`,
+`index`, `init`) that its words name. A word names a part when one
+starts the other (`job`, `jobs`; `exp`, `export`) or they share their
+first five letters (`notification`, `notify`). The words of a title's
+leading area tag (`api:`, `fix(web):`) are where, not what, and never
+make a subject, so two halves of one fix in two areas still pair. Two
+intents are not flagged by words when **each has subjects and mentions
+none of the other's**; when one names the other's part ("Retry failed
+notification jobs" against "Retry failed jobs"), or either names no part
+of its paths, the rule of the previous section stands. It is the
+named-paths rule of section 1 carried over to the session's own paths.
+
+It costs nothing more for most pairs: the 200 recent sessions are still
+listed without paths, and the other session is read whole
+(`CoordStore::get_session`) only for a pair the words already flag, and
+only when the asking session has subjects. Trigrams are untouched: two
+near-identical titles stay `by: similar` whatever their paths. A context
+pack's stand-in session has no paths of its own, so a pack's duplicates
+by words are as before. The limit is the one of any word rule: a task
+whose words name no part of its paths ("email" in `src/mail`) has no
+subject and still pairs on shared words alone.
+
 Clients now say what to do about a `possible_duplicate`: the CLI ends
 its line with ": maybe the same task; agree with "<principal>" who does
 it before you go on", in `session start`, `who --overlaps` and every
