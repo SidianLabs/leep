@@ -268,6 +268,9 @@ alert on its age fires. A run with `--no-check` is ok (it sealed and nothing
 was found wrong) and advances last-success; `leep_backup_last_run_checked 0`
 records that the check was skipped, so a scheduled `--no-check` job does not
 alert every night, and a deployment that requires the check can alert on it.
+`leep_backup_last_checked_success_timestamp_seconds` moves only when the
+check ran and passed, tracking the newest snapshot `restore` accepts by
+default.
 
 ## Alternatives considered
 - **`VACUUM INTO` and `pg_dump` wrapped by a script.** Two formats, two tools

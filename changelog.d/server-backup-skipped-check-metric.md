@@ -7,3 +7,7 @@
 - **Added.** `leep_backup_last_run_checked` (1 when the closure check ran, 0
   for `--no-check`). To require the check, add
   `or leep_backup_last_run_checked == 0` to LeepBackupCheckFailed.
+- **Added.** `leep_backup_last_checked_success_timestamp_seconds`, the last
+  backup whose check ran and passed: the newest snapshot `restore` accepts
+  without `--accept-failed-check`. If all your backups use `--no-check`,
+  point LeepBackupStale at it.

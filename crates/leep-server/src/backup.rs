@@ -1039,18 +1039,16 @@ pub async fn restore(opts: RestoreOptions, progress: Arc<dyn Progress>) -> Resul
 /// textfile directory. A run is ok when it sealed and its check, if it ran,
 /// found nothing: `--no-check` is a choice, not a failure, so it is reported
 /// by `leep_backup_last_run_checked` instead (a nightly `--no-check` job would
-/// otherwise alert every night). The last-success timestamp is carried over
-/// from the previous file when the check found problems, so an alert on its
-/// age fires.
+/// otherwise alert every night). Two success times are kept, each carried
+/// over from the previous file when this run does not advance it, so an alert
+/// on its age fires: the last ok run, and the last run whose check ran and
+/// passed (the newest snapshot `restore` accepts without
+/// `--accept-failed-check`).
 pub fn write_textfile_metrics(path: &Path, o: &BackupOutcome) -> Result<()> {
     let m = &o.manifest;
     let checked = m.check.mode != "skipped";
     let run_ok = !checked || o.ok();
     let old = std::fs::read_to_string(path).unwrap_or_default();
-    let carried = old
-        .lines()
-        .find(|l| l.starts_with("leep_backup_last_success_timestamp_seconds "))
-        .map(str::to_string);
     let mut out = String::new();
     let mut gauge = |name: &str, help: &str, v: String| {
         out.push_str(&format!(
@@ -1102,21 +1100,32 @@ pub fn write_textfile_metrics(path: &Path, o: &BackupOutcome) -> Result<()> {
         "Bytes of blobs the last backup copied.",
         m.blobs.bytes_copied.to_string(),
     );
-    let last = if run_ok {
-        Some(format!(
-            "leep_backup_last_success_timestamp_seconds {}",
-            m.created_at
-        ))
-    } else {
-        carried
-    };
-    if let Some(line) = last {
-        out.push_str(
-            "# HELP leep_backup_last_success_timestamp_seconds Unix time of the last backup that sealed with no check problems (checked or not).\n\
-             # TYPE leep_backup_last_success_timestamp_seconds gauge\n",
-        );
-        out.push_str(&line);
-        out.push('\n');
+    // (name, help, whether this run advances it)
+    let stamps = [
+        (
+            "leep_backup_last_success_timestamp_seconds",
+            "Unix time of the last backup that sealed with no check problems, checked or not (--no-check).",
+            run_ok,
+        ),
+        (
+            "leep_backup_last_checked_success_timestamp_seconds",
+            "Unix time of the last backup whose closure check ran and passed (restore accepts it by default).",
+            checked && o.ok(),
+        ),
+    ];
+    for (name, help, advance) in stamps {
+        let value = if advance {
+            Some(m.created_at.to_string())
+        } else {
+            old.lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+                .map(str::to_string)
+        };
+        if let Some(v) = value {
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}\n"
+            ));
+        }
     }
     write_atomically(path, out.as_bytes())
 }

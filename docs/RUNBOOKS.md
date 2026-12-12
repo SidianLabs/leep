@@ -1963,8 +1963,12 @@ around the conflict: that only moves the conflict to a divergence.
 a page when the stores have had trouble lately or the gap passes three intervals.
 The metric is written by `leep-server backup --metrics-file` and served by
 node_exporter's textfile collector. It moves only when a backup is sealed *and*
-its check passes or was skipped (`--no-check`, shown by
-`leep_backup_last_run_checked 0`); a run that exits 2 (nothing sealed) writes nothing, so staleness is
+its check passes or was skipped: unchecked (`--no-check`) runs count, shown by
+`leep_backup_last_run_checked 0`. `restore` refuses an unchecked snapshot
+unless given `--accept-failed-check`, so if every backup skips the check this
+alert does not track a recovery point restore accepts by default; alert on
+`leep_backup_last_checked_success_timestamp_seconds` instead (it moves only
+when the check ran and passed). A run that exits 2 (nothing sealed) writes nothing, so staleness is
 how that failure shows. `absent()` also catches a backup that never succeeded, or a
 textfile collector that is not reading the file.
 

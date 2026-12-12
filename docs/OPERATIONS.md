@@ -3508,6 +3508,14 @@ is what proves them; if every backup must be checked, alert on
 `leep_backup_last_run_checked == 0` too (the comment on LeepBackupCheckFailed
 shows how).
 
+The gap to know about: a deployment whose backups all use `--no-check` gets
+neither LeepBackupStale nor LeepBackupCheckFailed, yet `restore` refuses every
+one of those snapshots (`was skipped`) without `--accept-failed-check`.
+`leep_backup_last_checked_success_timestamp_seconds` moves only when the check
+ran and passed, so it is the age of the newest snapshot restore accepts by
+default; point LeepBackupStale at it if that is the recovery point you
+promise, or check a snapshot now and then without `--no-check`.
+
 ## Crash and fault tests
 
 Two suites check what happens when stores fail and processes die (ADR 0021).

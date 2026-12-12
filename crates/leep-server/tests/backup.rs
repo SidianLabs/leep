@@ -367,6 +367,7 @@ async fn metrics_tell_a_skipped_check_from_a_failed_one() {
     let run_ok = "leep_backup_last_run_ok";
     let checked = "leep_backup_last_run_checked";
     let success = "leep_backup_last_success_timestamp_seconds";
+    let checked_success = "leep_backup_last_checked_success_timestamp_seconds";
 
     let mut o = opts(&site, &root.path().join("b1"));
     o.name = Some("checked".into());
@@ -378,6 +379,8 @@ async fn metrics_tell_a_skipped_check_from_a_failed_one() {
         metric(&prom, success),
         Some(clean.manifest.created_at.to_string())
     );
+    let checked_at = Some(clean.manifest.created_at.to_string());
+    assert_eq!(metric(&prom, checked_success), checked_at);
 
     let mut o = opts(&site, &root.path().join("b1"));
     o.name = Some("unchecked".into());
@@ -396,6 +399,9 @@ async fn metrics_tell_a_skipped_check_from_a_failed_one() {
         metric(&prom, success),
         Some(skipped.manifest.created_at.to_string())
     );
+    // Restore refuses an unchecked snapshot by default, so it does not move
+    // the checked-success time; it is carried over instead.
+    assert_eq!(metric(&prom, checked_success), checked_at);
     let before = metric(&prom, success);
 
     // A fresh destination, so the lost blob was never copied and the check fails.
@@ -423,6 +429,7 @@ async fn metrics_tell_a_skipped_check_from_a_failed_one() {
         before,
         "last success is carried over"
     );
+    assert_eq!(metric(&prom, checked_success), checked_at);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
