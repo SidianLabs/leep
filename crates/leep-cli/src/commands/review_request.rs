@@ -23,9 +23,9 @@ pub struct RequestArgs {
     /// of the paths still waiting for approval, else anyone who may review.
     #[arg(long = "to", value_name = "NAME")]
     pub to: Vec<String>,
-    /// A note for the reviewers.
-    #[arg(short = 'm', long)]
-    pub message: Option<String>,
+    /// A note for the reviewers; repeat for more paragraphs.
+    #[arg(short = 'm', long, value_name = "MESSAGE")]
+    pub message: Vec<String>,
     /// Ref the changeset is meant to land on (default: the target ref).
     #[arg(long = "ref")]
     pub target_ref: Option<String>,
@@ -82,7 +82,7 @@ pub fn request(r: &Remote, args: &RequestArgs) -> Result<i32> {
             changeset: id,
             target_ref: target.to_string(),
             reviewers: args.to.clone(),
-            message: args.message.clone().unwrap_or_default(),
+            message: super::paragraphs(&args.message).unwrap_or_default(),
         })
         .map_err(unsupported)?;
     let q = &resp.request.request;

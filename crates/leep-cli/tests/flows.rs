@@ -47,7 +47,7 @@ fn read(ctx: &Ctx, rel: &str) -> String {
 
 fn commit_args(msg: &str) -> CommitArgs {
     CommitArgs {
-        message: Some(msg.into()),
+        message: vec![msg.into()],
         author: Some("tester".into()),
         ..Default::default()
     }
@@ -1031,6 +1031,73 @@ fn diff_and_log_flags_parse() {
     };
     assert!(log(&["--follow", "a.rs"]).is_ok());
     assert!(log(&["--follow", "a.rs", "--path", "b"]).is_err());
+}
+
+/// `-m SUBJECT -m BODY`, as git users and agent prompts write it: every
+/// command with `-m` takes it repeated, and the values become paragraphs.
+#[test]
+fn repeated_message_flags_become_paragraphs() {
+    use clap::Parser;
+    use leep_cli::cli::{Cli, Command};
+    use leep_cli::commands::paragraphs;
+    use leep_cli::commands::review::ReviewCmd;
+
+    let parse = |args: &[&str]| {
+        let mut v = vec!["leep"];
+        v.extend(args);
+        Cli::try_parse_from(v).map(|c| c.command)
+    };
+    let msg = |c: Command| match c {
+        Command::Commit(a) => paragraphs(&a.message),
+        Command::Amend(a) => paragraphs(&a.message),
+        Command::Merge(a) => paragraphs(&a.message),
+        Command::Stash(a) => paragraphs(&a.push.message),
+        Command::Review(ReviewCmd::Approve(a) | ReviewCmd::Withdraw(a)) => paragraphs(&a.message),
+        Command::Review(ReviewCmd::Reject(a)) => paragraphs(&a.message),
+        Command::Review(ReviewCmd::Request(a)) => paragraphs(&a.message),
+        c => unreachable!("{c:?}"),
+    };
+    let two = Some("cli: x\n\nwhy".to_string());
+    for argv in [
+        &["commit", "-m", "cli: x", "-m", "why"][..],
+        &["commit", "--message", "cli: x\n", "--message=why"],
+        &["amend", "-m", "cli: x", "-m", "why"],
+        &["merge", "main", "-m", "cli: x", "-m", "why"],
+        &["stash", "-m", "cli: x", "-m", "why"],
+        &["review", "approve", "@", "-m", "cli: x", "-m", "why"],
+        &["review", "withdraw", "@", "-m", "cli: x", "-m", "why"],
+        &["review", "reject", "@", "-m", "cli: x", "-m", "why"],
+        &["review", "request", "@", "-m", "cli: x", "-m", "why"],
+    ] {
+        assert_eq!(msg(parse(argv).unwrap()), two, "{argv:?}");
+    }
+    assert_eq!(
+        msg(parse(&["commit", "-m", "one"]).unwrap()),
+        Some("one".into())
+    );
+    assert_eq!(msg(parse(&["commit"]).unwrap()), None);
+    assert!(
+        parse(&["review", "reject", "@"]).is_err(),
+        "reject needs -m"
+    );
+
+    // The joined message is what the changeset records.
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    write(&ctx, "a.txt", "a\n");
+    let Command::Commit(mut args) =
+        parse(&["commit", "-m", "cli: x", "-m", "first line\nsecond line"]).unwrap()
+    else {
+        unreachable!()
+    };
+    args.author = Some("tester".into());
+    commit::run(&mut ctx, &args).unwrap();
+    let d = mock.data.lock().unwrap();
+    assert_eq!(
+        d.changesets[&ctx.wc.state.base.unwrap()].message,
+        "cli: x\n\nfirst line\nsecond line"
+    );
 }
 
 #[test]

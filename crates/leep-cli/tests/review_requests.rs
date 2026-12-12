@@ -209,7 +209,7 @@ fn ask(rev: &str, to: &[&str], msg: Option<&str>) -> RequestArgs {
     RequestArgs {
         rev: rev.into(),
         to: to.iter().map(|s| s.to_string()).collect(),
-        message: msg.map(Into::into),
+        message: msg.into_iter().map(Into::into).collect(),
         target_ref: None,
         wait: None,
     }

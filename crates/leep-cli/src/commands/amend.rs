@@ -19,9 +19,10 @@ use crate::status::status;
 
 #[derive(Args, Debug, Default, Clone)]
 pub struct AmendArgs {
-    /// New commit message (default: keep the old one).
-    #[arg(short, long)]
-    pub message: Option<String>,
+    /// New commit message (default: keep the old one); repeat for more
+    /// paragraphs, joined with a blank line.
+    #[arg(short, long, value_name = "MESSAGE")]
+    pub message: Vec<String>,
     /// Replace the author (default: keep it).
     #[arg(long)]
     pub author: Option<String>,
@@ -74,7 +75,7 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
         &args.agent_prompt,
         &args.agent_tests,
     );
-    if st.is_clean() && args.message.is_none() && extra_given.is_empty() && args.author.is_none() {
+    if st.is_clean() && args.message.is_empty() && extra_given.is_empty() && args.author.is_none() {
         return Err(CliError::nothing_to_do(
             "nothing to amend: no uncommitted changes and no new message",
         ));
@@ -89,7 +90,7 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
         parents: old.parents.clone(),
         author: args.author.clone().unwrap_or_else(|| old.author.clone()),
         timestamp: snapshot::now_secs(),
-        message: args.message.clone().unwrap_or_else(|| old.message.clone()),
+        message: super::paragraphs(&args.message).unwrap_or_else(|| old.message.clone()),
         changes,
         extra,
     };

@@ -90,7 +90,7 @@ fn exists(ctx: &Ctx, rel: &str) -> bool {
 
 fn commit_args(msg: &str) -> CommitArgs {
     CommitArgs {
-        message: Some(msg.into()),
+        message: vec![msg.into()],
         author: Some("tester".into()),
         ..Default::default()
     }
@@ -141,7 +141,7 @@ fn stash_push(ctx: &mut Ctx, message: Option<&str>) -> Result<i32, CliError> {
         &StashArgs {
             cmd: None,
             push: PushArgs {
-                message: message.map(Into::into),
+                message: message.into_iter().map(Into::into).collect(),
             },
         },
     )
@@ -745,7 +745,7 @@ fn amend_folds_changes_into_an_unlanded_base() {
 
     // A new message and a new agent model replace the old ones; no changes needed.
     let mut args = AmendArgs {
-        message: Some("better words".into()),
+        message: vec!["better words".into()],
         ..Default::default()
     };
     args.agent_model = Some("model-b".into());
@@ -769,7 +769,7 @@ fn amend_drops_a_change_put_back_to_the_parent_content() {
     amend::run(
         &mut ctx,
         &AmendArgs {
-            message: Some("empty now".into()),
+            message: vec!["empty now".into()],
             ..Default::default()
         },
     )

@@ -248,3 +248,44 @@ pub fn print_json<T: Serialize>(v: &T) -> Result<()> {
     outln!("{}", serde_json::to_string_pretty(v)?);
     Ok(())
 }
+
+/// The message from repeated `-m`, joined as git does: each value is a
+/// paragraph, separated by a blank line, so `-m SUBJECT -m BODY` works.
+/// One value is kept as given; with several, trailing whitespace of each is
+/// trimmed and empty ones are dropped, so no paragraph break doubles up.
+/// `None` when no `-m` was given.
+pub fn paragraphs(parts: &[String]) -> Option<String> {
+    match parts {
+        [] => None,
+        [one] => Some(one.clone()),
+        _ => Some(
+            parts
+                .iter()
+                .map(|p| p.trim_end())
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paragraphs;
+
+    fn p(parts: &[&str]) -> Option<String> {
+        paragraphs(&parts.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn repeated_messages_become_paragraphs() {
+        assert_eq!(p(&[]), None);
+        assert_eq!(p(&["only\n"]), Some("only\n".into()));
+        assert_eq!(p(&[""]), Some(String::new()));
+        assert_eq!(p(&["cli: x", "why"]), Some("cli: x\n\nwhy".into()));
+        assert_eq!(
+            p(&["cli: x\n", "", "a\nb\n\n", "c"]),
+            Some("cli: x\n\na\nb\n\nc".into())
+        );
+    }
+}

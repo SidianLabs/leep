@@ -124,6 +124,17 @@ names an author (then `author` is `null`); after a set or unset it is the
 level written (`repo` or `user`). A value with a line break or another
 control character is refused (exit 1); so is an empty one: use `--unset`.
 
+## Commit messages
+
+`-m MESSAGE` may be repeated, as in git: each value becomes a paragraph,
+separated by a blank line, so `leep commit -m "cli: add x" -m "Why it
+changed."` records `cli: add x`, a blank line, then `Why it changed.`.
+With several values each one's trailing whitespace is trimmed and an empty
+one is dropped; a single `-m` is kept exactly as given. The same holds for
+every command that takes `-m`: `commit`, `amend`, `merge`, `stash`,
+`review approve`, `review reject`, `review withdraw` and `review request`.
+(`checks post -m` is a one-line summary and takes it once.)
+
 ## Commit trailers
 
 `leep commit --trailer KEY=VALUE` (repeatable; `KEY: VALUE` works too)
