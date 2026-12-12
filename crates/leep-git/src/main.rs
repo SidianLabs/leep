@@ -37,6 +37,9 @@ enum Cmd {
         /// Fast-forward this Leep ref to the imported head.
         #[arg(long)]
         set_ref: Option<String>,
+        /// Commits stored per transaction (ADR 0115); 1 stores each alone.
+        #[arg(long, default_value_t = leep_git::DEFAULT_BATCH_COMMITS as u64, value_parser = clap::value_parser!(u64).range(1..))]
+        batch_commits: u64,
     },
     /// Export a Leep revision (ref name or changeset id) as a git branch.
     Export {
@@ -436,6 +439,8 @@ fn limit_malloc_arenas() {}
 
 fn main() {
     limit_malloc_arenas();
+    // An import opens every pack it writes (see leep_store::fdlimit).
+    leep_store::raise_open_file_limit();
     let cli = Cli::parse();
     let result = (|| -> Result<()> {
         if let Cmd::Mirror { cmd } = cli.cmd {
@@ -460,9 +465,14 @@ async fn run(cmd: Cmd) -> Result<()> {
             git_dir,
             rev,
             set_ref,
+            batch_commits,
         } => {
             let repo = open(&meta, &blobs).await?;
-            let r = leep_git::import(&repo, &git_dir, &rev, &ImportOptions { set_ref }).await?;
+            let opts = ImportOptions {
+                set_ref,
+                batch_commits: batch_commits as usize,
+            };
+            let r = leep_git::import(&repo, &git_dir, &rev, &opts).await?;
             outln!(
                 "imported {} commits ({} already present), {} blobs, {} submodules skipped",
                 r.commits_imported,

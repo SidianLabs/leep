@@ -590,20 +590,6 @@ struct Args {
     /// that (repair the store, or `repair drop` the family).
     #[arg(long, env = "LEEP_DERIVED_SEGMENTS_DROP_FAILING_AFTER", default_value = "1d", value_parser = parse_duration_or_off)]
     derived_segments_drop_failing_after: DurationOrOff,
-    /// A `content-v1` segment whose dead values (search rows retention no
-    /// longer keeps) are under a third of its bytes is rewritten without
-    /// them once they reach 64 KiB and 5% of it and stayed so this long
-    /// (a third or more is rewritten at once). At most a rewrite a day per
-    /// segment by default. Also the delay before a keyframe no stored patch
-    /// names is left out, and the interval of directory filter expiry
-    /// rounds. `off` leaves only the third rule: no keyframe or directory
-    /// filter expires (ADR 0109).
-    #[arg(long, env = "LEEP_DERIVED_SEGMENTS_EXPIRE_AFTER", default_value = "1d", value_parser = parse_duration_or_off)]
-    derived_segments_expire_after: DurationOrOff,
-    /// Testing only: the least dead bytes an expiry rewrites a
-    /// `content-v1` segment for (default 64 KiB, and 5% of it).
-    #[arg(long, hide = true, value_parser = parse_byte_size)]
-    debug_derived_segments_expire_floor: Option<u64>,
     /// Testing only: when the first derived segments pass runs after start
     /// (default 2 minutes, plus up to 1 of jitter).
     #[arg(long, hide = true, value_parser = parse_interval)]
@@ -800,11 +786,7 @@ enum Cmd {
         dry_run: bool,
         /// Do not condemn unreferenced blobs written or claimed within this
         /// long (0, 30m, 24h, 7d). Must exceed the time clients take from
-        /// upload to commit, and the hour a derived segment pass may hold a
-        /// stored blob before its manifest names it (ADR 0109): under two
-        /// hours (that hour with a margin for the swap's write and clock
-        /// skew) `gc` warns, as it is then safe only while no server runs a
-        /// derived segment pass.
+        /// upload to commit.
         #[arg(long, global = true, default_value = "24h", value_parser = parse_grace)]
         grace: std::time::Duration,
         /// Delete only what was condemned at least this long ago. Must exceed
@@ -1484,25 +1466,6 @@ fn start_derived_segments(args: &Args, repo: &Repo) {
             DurationOrOff::Off => None,
         };
     }
-    pass.content_expire_after = match args.derived_segments_expire_after {
-        DurationOrOff::For(d) => Some(d),
-        DurationOrOff::Off => None,
-    };
-    if let DurationOrOff::For(d) = args.derived_segments_expire_after {
-        // Not refused: liveness comes from the search window, this only
-        // paces; but a keyframe delay this short can drop one a slow
-        // derivation is still patching on, which then derives again.
-        if d < std::time::Duration::from_secs(300) {
-            tracing::warn!(
-                expire_after = ?d,
-                "--derived-segments-expire-after under 5 minutes: keyframes may be dropped \
-                 under derivations still writing patches on them (ADR 0109)"
-            );
-        }
-    }
-    if let Some(floor) = args.debug_derived_segments_expire_floor {
-        pass.content_expire_floor = floor as usize;
-    }
     // A failing segment's streak survives about two missed passes.
     pass.failing_gap = args
         .derived_segments_interval
@@ -2153,8 +2116,12 @@ fn limit_malloc_arenas() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn limit_malloc_arenas() {}
 
+static OPEN_FILE_LIMIT: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+
 fn main() -> anyhow::Result<()> {
     limit_malloc_arenas();
+    // The file store keeps every pack open (see leep_store::fdlimit).
+    let _ = OPEN_FILE_LIMIT.set(leep_store::raise_open_file_limit());
     std::thread::Builder::new()
         .name("main".into())
         .stack_size(MAIN_STACK_BYTES)
@@ -2215,6 +2182,9 @@ async fn run() -> anyhow::Result<()> {
             .with_env_filter(filter)
             .with_writer(writer)
             .init(),
+    }
+    if let Some(Some((before, after))) = OPEN_FILE_LIMIT.get() {
+        tracing::debug!(before, after, "open file limit");
     }
     NO_MIGRATE.store(args.no_migrate, std::sync::atomic::Ordering::Relaxed);
     META_POOL_SIZE.store(args.meta_pool_size, std::sync::atomic::Ordering::Relaxed);
@@ -2365,15 +2335,6 @@ async fn run() -> anyhow::Result<()> {
                         );
                     }
                 }
-            }
-            if grace < leep_derive::derived_segments::FILTER_ROUND_MAX * 2 {
-                tracing::warn!(
-                    grace = ?grace,
-                    "--grace is under twice the hour a derived segment pass may hold a stored \
-                     blob before its manifest names it (ADR 0109): a blob such a pass is about \
-                     to name can be condemned and collected; safe only while no server runs a \
-                     derived segment pass"
-                );
             }
             let backup_fence = match (full, backup_fence, backups) {
                 (_, Some(f), _) => Some(f),
@@ -2758,18 +2719,6 @@ async fn run() -> anyhow::Result<()> {
                 pass: leep_derive::search::retention::RetentionOptions {
                     keep,
                     filters: warms_search(&args),
-                    // Where no derived segment pass expires directory
-                    // filters at rest, retention deletes their rows (ADR
-                    // 0109).
-                    expire_filters: match (
-                        args.derived_segments,
-                        args.derived_segments_expire_after,
-                    ) {
-                        (leep_derive::derived_segments::Mode::Off, DurationOrOff::For(d)) => {
-                            Some(d)
-                        }
-                        _ => None,
-                    },
                     ..Default::default()
                 },
                 ..Default::default()
