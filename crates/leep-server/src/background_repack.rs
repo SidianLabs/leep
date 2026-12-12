@@ -531,6 +531,8 @@ struct AutoState {
     waiting_since: Option<Instant>,
     /// The last batch left work: the next runs without a threshold.
     more: bool,
+    /// The walk of this tick's delta run was cut short, for the report.
+    walk_truncated: bool,
     /// Held because cleanups wait on too many bytes: the next cleanup
     /// that finishes ends the back-off.
     held: bool,
@@ -688,6 +690,10 @@ pub struct TickReport {
     pub auto: AutoOutcome,
     /// What the consolidation of delta packs did.
     pub consolidate: ConsolidateOutcome,
+    /// The walk that ordered this tick's delta run was cut short
+    /// (`PackOrder::truncated`): it gave fewer objects a base than it should,
+    /// and the run packed the rest whole.
+    pub auto_walk_truncated: bool,
 }
 
 impl BackgroundRepack {
@@ -721,6 +727,7 @@ impl BackgroundRepack {
             metrics::counter!("leep_repack_auto_input_bytes_total").increment(0);
             metrics::counter!("leep_repack_auto_delta_bytes_total").increment(0);
             metrics::counter!("leep_repack_auto_objects_total").increment(0);
+            metrics::counter!("leep_repack_auto_walks_truncated_total").increment(0);
             if self
                 .opts
                 .auto
@@ -732,6 +739,7 @@ impl BackgroundRepack {
                         .increment(0);
                 }
                 metrics::counter!("leep_repack_consolidate_gain_bytes_total").increment(0);
+                metrics::counter!("leep_repack_consolidate_walks_truncated_total").increment(0);
             }
         }
         self.repo = Some(repo);
@@ -799,6 +807,7 @@ impl BackgroundRepack {
             }
         };
         report.consolidate = std::mem::take(&mut self.auto.consolidated);
+        report.auto_walk_truncated = std::mem::take(&mut self.auto.walk_truncated);
         loop {
             let sizes = self.store.pack_sizes().await?;
             report.packs = sizes.len();
@@ -1199,6 +1208,18 @@ impl BackgroundRepack {
             }
         };
         let walked = started.elapsed();
+        let truncated = order.truncated;
+        if truncated {
+            // Not a failure: what the walk missed is packed whole, and a
+            // consolidation compresses it later.
+            self.auto.walk_truncated = true;
+            metrics::counter!("leep_repack_auto_walks_truncated_total").increment(1);
+            tracing::info!(
+                changesets = order.changesets,
+                walk_limit = auto.walk_limit,
+                "the delta repack's walk was cut short; the objects it missed are packed whole"
+            );
+        }
         let pending = match self.store.publish_with(order.objects, opts).await {
             Ok(p) => p,
             Err(Error::Conflict(m)) => {
@@ -1254,6 +1275,7 @@ impl BackgroundRepack {
             waiting_bytes = bytes,
             pack_bytes = report.pack_bytes,
             more,
+            walk_truncated = truncated,
             walk_seconds = walked.as_secs_f64(),
             seconds = took.as_secs_f64(),
             "automatic delta repack published a pack"
@@ -1840,6 +1862,9 @@ async fn consolidation_walk(
     let wanted = |h: &Hash| whole_walked(h).is_some();
     let through = |h: &Hash| loose.contains(h) || in_whole(h) || in_walked(h);
     let order = leep_derive::pack_order::pack_order_where(repo, &wanted, &through, limit).await?;
+    if order.truncated {
+        metrics::counter!("leep_repack_consolidate_walks_truncated_total").increment(1);
+    }
     let (mut inside, mut outside) = (Vec::new(), Vec::new());
     for (hash, base) in order.objects.iter() {
         let (Some(base), Some(stored)) = (base, whole_walked(&hash)) else {

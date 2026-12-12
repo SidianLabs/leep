@@ -1399,7 +1399,8 @@ stack's members, a head moved by a plain ref update), it goes through
 that changeset's derived nodes, kept by the walk (a hard cap of 256 MiB)
 and listed only if stored since; a node based on an unstored one takes
 its base, and a tree it cannot read or derive ends the walk there (or,
-a parent's, is lost as a base) with a warning. A walk cut short is flagged (`PackOrder::truncated`): its
+a parent's, is lost as a base) with a warning. A walk cut short, by those
+or by `walk_limit`, is flagged (`PackOrder::truncated`), logged and counted: its
 figures are not remembered for the pack and stand only for a back-off
 (as a failed walk's). The largest pack's own
 history is walked once per pack and process, which finds frames older

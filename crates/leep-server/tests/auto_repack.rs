@@ -1068,6 +1068,41 @@ async fn a_walk_cut_short_is_neither_remembered_nor_repeated_at_once() {
     assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "cut short").await;
 }
 
+/// A delta run whose walk is cut short (here by its changeset limit) still
+/// runs, packing what the walk missed whole, and says so in the tick's
+/// report; one whose walk reaches all it should does not.
+#[tokio::test]
+async fn a_delta_run_reports_a_walk_cut_short() {
+    for (limit, cut) in [(4, true), (usize::MAX, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fs_store(dir.path());
+        let meta = Arc::new(MemoryMetaStore::new());
+        let repo = Repo::new(Arc::new(store.clone()), meta.clone());
+        import(&repo, &meta, 10).await;
+        let mut bg = task(
+            &store,
+            &meta,
+            opts(AutoRepackOptions {
+                walk_limit: limit,
+                ..no_consolidation()
+            }),
+        );
+        let tick = bg.tick().await.unwrap();
+        assert_eq!(tick.auto_walk_truncated, cut, "limit {limit}");
+        let r = ran(tick.auto);
+        assert!(r.whole > 0 && r.deltas > 0, "{r:?}");
+        bg.finish_all().await.unwrap();
+        assert_eq!(store.loose_stats().unwrap(), (0, 0), "all packed");
+        // The next tick runs nothing, so reports no walk.
+        let tick = bg.tick().await.unwrap();
+        assert_eq!(
+            (tick.auto, tick.auto_walk_truncated),
+            (AutoOutcome::Nothing, false)
+        );
+        assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "cut").await;
+    }
+}
+
 /// A consolidation walk cut short by its changeset limit is not remembered
 /// either: the pack it wrote is walked again at the next check, where a
 /// walk that reached all of history is remembered and not repeated.
