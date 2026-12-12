@@ -585,6 +585,58 @@ mod tests {
         assert_eq!(change_of(&s, "f.txt"), Some(Change::Modified));
     }
 
+    fn set_mtime(dir: &Path, rel: &str, t: std::time::SystemTime) {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(rel))
+            .unwrap();
+        f.set_modified(t).unwrap();
+    }
+
+    /// A same-size edit within the timestamp tick of the state write leaves
+    /// size and mtime as recorded; saving must have marked the entry racy.
+    /// The tick is pinned by setting the mtime explicitly (ahead of the
+    /// save), so this does not depend on the filesystem's granularity.
+    #[test]
+    fn same_size_edit_in_the_tick_of_the_state_write_is_detected() {
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = wc(d.path());
+        let tick = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        write(d.path(), "f.txt", "aaaa");
+        set_mtime(d.path(), "f.txt", tick);
+        track_all(&mut wc);
+        wc.save_state().unwrap();
+
+        write(d.path(), "f.txt", "bbbb");
+        set_mtime(d.path(), "f.txt", tick);
+        let wc = WorkCopy::open(d.path()).unwrap();
+        let s = status(&wc).unwrap();
+        assert_eq!(change_of(&s, "f.txt"), Some(Change::Modified));
+    }
+
+    /// Entries older than the state write keep their cached hash: the racy
+    /// marking must not turn every status into a full rehash.
+    #[test]
+    fn entries_older_than_the_state_write_stay_cached() {
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = wc(d.path());
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        write(d.path(), "f.txt", "aaaa");
+        set_mtime(d.path(), "f.txt", old);
+        track_all(&mut wc);
+        wc.save_state().unwrap();
+        let wc = WorkCopy::open(d.path()).unwrap();
+        let recorded = &wc.state.files["f.txt"];
+        assert_eq!(
+            recorded.mtime_ns,
+            mtime_ns(&fs::metadata(d.path().join("f.txt")).unwrap())
+        );
+        // Same stat, different bytes: proof the cache was used, not the file.
+        write(d.path(), "f.txt", "bbbb");
+        set_mtime(d.path(), "f.txt", old);
+        assert!(status(&wc).unwrap().is_clean());
+    }
+
     #[cfg(unix)]
     #[test]
     fn detects_exec_bit_and_symlink_changes() {

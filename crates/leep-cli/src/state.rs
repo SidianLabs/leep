@@ -253,6 +253,37 @@ pub fn atomic_write_mode(path: &Path, bytes: &[u8], private: bool) -> Result<()>
     Ok(())
 }
 
+/// The `mtime_ns` of an entry whose cached hash must not be trusted: no
+/// file has it, so the next scan reads and hashes the file again.
+pub const RACY_MTIME_NS: i64 = i64::MIN;
+
+/// The filesystem's current time, as the mtime of a file written now in
+/// `dir`. `None` if it cannot be written or read; callers then trust nothing
+/// less than they did before.
+fn fs_now_ns(dir: &Path) -> Option<i64> {
+    let stamp = dir.join("clock");
+    fs::write(&stamp, b"").ok()?;
+    let md = fs::metadata(&stamp).ok()?;
+    let ns = crate::status::mtime_ns(&md);
+    (ns != 0).then_some(ns)
+}
+
+/// An entry recorded in the same timestamp tick as `now` (or later, with a
+/// clock set ahead): an edit after this point could leave mtime and size
+/// unchanged.
+fn is_racy(f: &FileState, now: i64) -> bool {
+    f.mtime_ns != RACY_MTIME_NS && f.mtime_ns >= now
+}
+
+/// Mark racily clean entries ([`is_racy`]) so they are rehashed next time.
+fn smudge_racy(files: &mut BTreeMap<String, FileState>, now: i64) {
+    for f in files.values_mut() {
+        if is_racy(f, now) {
+            f.mtime_ns = RACY_MTIME_NS;
+        }
+    }
+}
+
 /// Whether a path component names a control directory once the filesystem
 /// has normalized it: case-insensitively, ignoring the code points HFS+
 /// drops and the trailing dots and spaces Windows drops, and including the
@@ -376,9 +407,24 @@ impl WorkCopy {
         )
     }
 
+    /// Save the state, first marking "racily clean" entries so the next
+    /// status rehashes them (as git does with its index). A file whose
+    /// recorded mtime is not older than this save can still be rewritten
+    /// within the same timestamp tick, with the same size, and nothing on
+    /// disk would tell the two versions apart. "Now" is read from the
+    /// filesystem itself, by stamping a file in `.leep`, so the comparison
+    /// uses the same clock and granularity as the files' own mtimes.
     pub fn save_state(&self) -> Result<()> {
-        let b = serde_json::to_vec(&self.state)?;
-        atomic_write(&self.root.join(DIR).join("state.json"), &b)
+        let dir = self.root.join(DIR);
+        let b = match fs_now_ns(&dir) {
+            Some(now) if self.state.files.values().any(|f| is_racy(f, now)) => {
+                let mut state = self.state.clone();
+                smudge_racy(&mut state.files, now);
+                serde_json::to_vec(&state)?
+            }
+            _ => serde_json::to_vec(&self.state)?,
+        };
+        atomic_write(&dir.join("state.json"), &b)
     }
 
     pub fn abs(&self, path: &str) -> PathBuf {

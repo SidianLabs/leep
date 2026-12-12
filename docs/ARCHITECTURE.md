@@ -1031,7 +1031,13 @@ branch head the way `sync` does.
 **Working copy** ([ADR 0017](adr/0017-working-copy-workflow.md)).
 `.leep/state.json` records the base, the files as materialized (content, kind,
 size, mtime) so `status` rehashes only files whose size or mtime changed, the
-paths where conflict markers were written, and the local stash list. Uncommitted
+paths where conflict markers were written, and the local stash list. As git does
+with "racily clean" index entries, saving the state first stamps
+`.leep/clock` to read the filesystem's own "now" and records any file whose
+mtime is not older than it with mtime `i64::MIN`, so the next `status`
+rehashes it: a same-size edit in the same timestamp tick (a jiffy on ext4,
+seconds on some filesystems) would otherwise leave size and mtime unchanged
+and go unseen. Uncommitted
 work is whatever differs from that record. A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
 `materializing` until the base is recorded, so a run cut off part-way blocks

@@ -18,7 +18,7 @@ use leep_cli::commands::restore::{self, RestoreArgs};
 use leep_cli::commands::stash::{self, ApplyArg, IndexArg, PushArgs, StashArgs, StashCmd};
 use leep_cli::commands::Ctx;
 use leep_cli::error::CliError;
-use leep_cli::state::WorkCopy;
+use leep_cli::state::{State, WorkCopy, RACY_MTIME_NS};
 use leep_cli::status::{status, Change};
 use leep_core::changeset::{EXTRA_AGENT_MODEL, EXTRA_REBASED_FROM, EXTRA_SNAPSHOT};
 use leep_core::{ChangesetId, FileKind};
@@ -78,6 +78,21 @@ fn write(ctx: &Ctx, rel: &str, body: &str) {
     let p = ctx.wc.abs(rel);
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, body).unwrap();
+}
+
+/// The state saved in `root`, with entries a save marked racily clean
+/// (`RACY_MTIME_NS`: rehash next time) given `like`'s mtime back, so a
+/// rollback can be compared with the state it restored.
+fn saved_state(root: &std::path::Path, like: &State) -> State {
+    let mut s = WorkCopy::open(root).unwrap().state;
+    for (p, f) in s.files.iter_mut() {
+        if f.mtime_ns == RACY_MTIME_NS {
+            if let Some(o) = like.files.get(p) {
+                f.mtime_ns = o.mtime_ns;
+            }
+        }
+    }
+    s
 }
 
 fn read(ctx: &Ctx, rel: &str) -> String {
@@ -414,7 +429,7 @@ fn a_failed_sync_loses_nothing() {
     assert_eq!(read(&ctx, "new.txt"), "new\n");
     assert!(!exists(&ctx, "b.txt") && !exists(&ctx, "c.txt"));
     assert_eq!(ctx.wc.state, before_state);
-    assert_eq!(WorkCopy::open(&ctx.wc.root).unwrap().state, before_state);
+    assert_eq!(saved_state(&ctx.wc.root, &before_state), before_state);
     assert_eq!(changes(&ctx), before);
 }
 
@@ -953,7 +968,7 @@ fn a_write_failing_midway_is_rolled_back() {
     assert_eq!(read(&ctx, "b.txt"), "b edited\n");
     assert_eq!(read(&ctx, "sub"), "in the way\n");
     assert_eq!(ctx.wc.state, before);
-    assert_eq!(WorkCopy::open(&ctx.wc.root).unwrap().state, before);
+    assert_eq!(saved_state(&ctx.wc.root, &before), before);
 }
 
 // ---- conflicts without a text merge ----
