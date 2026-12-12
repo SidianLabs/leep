@@ -492,9 +492,13 @@ fn sorted(v: &[String]) -> Vec<String> {
 }
 
 /// The session `u` makes of `old` (absent: a new one with id `id`). A
-/// session that had ended is revived: active again, with no head, landed
-/// copy, touched paths, task key or target ref, and an inferred one also
-/// loses its title. Stores
+/// session that had ended is revived: active again, with no head or landed
+/// copy. A declared revival (the agent says it keeps working) keeps every
+/// field it does not give, with the landed copy as its new base: a land
+/// must not silently cost the session its task, ref and paths. An
+/// inferred one (a commit after the land) is new work as far as the
+/// server knows: it loses the touched paths, task key and target ref, and
+/// an inferred session also its title. Stores
 /// call this under their row lock, so concurrent upserts never lose each
 /// other's paths.
 pub fn apply_update(old: Option<&Session>, u: &SessionUpdate, id: u64) -> Session {
@@ -525,18 +529,23 @@ pub fn apply_update(old: Option<&Session>, u: &SessionUpdate, id: u64) -> Sessio
     if s.state.is_ended() {
         s.state = SessionState::Active;
         s.ended = None;
-        s.landed_as = None;
         s.head = None;
-        s.base = None;
-        s.touched.clear();
-        // New work after a land: the old task and ref are not known to be
-        // its; this update (a declaration, or a commit's `Leep-Target-Ref`)
-        // says them again.
-        s.task_key = None;
-        s.target_ref = None;
-        if s.origin == SessionOrigin::Inferred {
-            s.title.clear();
+        if u.origin == SessionOrigin::Declared {
+            // The agent goes on with the same task: what it landed is the
+            // base of what comes next.
+            s.base = s.landed_as.or(s.base);
+        } else {
+            s.base = None;
+            s.touched.clear();
+            // New work after a land: the old task and ref are not known to
+            // be its; a commit's `Leep-Target-Ref` says the ref again.
+            s.task_key = None;
+            s.target_ref = None;
+            if s.origin == SessionOrigin::Inferred {
+                s.title.clear();
+            }
         }
+        s.landed_as = None;
     }
     let declared = u.origin == SessionOrigin::Declared;
     if declared {
@@ -1914,6 +1923,48 @@ mod tests {
         i.target_ref = Some("review/e".into());
         s = apply_update(Some(&s), &i, 0);
         assert_eq!(s.target_ref.as_deref(), Some("review/a"));
+    }
+
+    /// Declaring again after a land (`leep session start` with nothing
+    /// but a title, say) goes on with the same work: every field it does
+    /// not give stays, and the landed copy is the new base.
+    #[test]
+    fn a_declared_revival_keeps_what_it_does_not_give() {
+        let h = |b: &[u8]| ChangesetId(crate::Hash::of_blob(b));
+        let mut d = SessionUpdate::new("ada", "sess-1", SessionOrigin::Declared, 10);
+        d.title = Some("t".into());
+        d.approach = Some("a".into());
+        d.task_key = Some("BILL-42".into());
+        d.target_ref = Some("review/a".into());
+        d.base = Some(h(b"base"));
+        d.head = Some(h(b"head"));
+        d.scope = Some(vec!["src".into()]);
+        d.claims = Some(vec!["src/a.rs".into()]);
+        d.touch = vec!["src/a.rs".into(), "src/b.rs".into()];
+        let mut s = apply_update(None, &d, 1);
+        s.state = SessionState::Landed;
+        s.ended = Some(11);
+        s.landed_as = Some(h(b"landed"));
+        let again = SessionUpdate::new("ada", "sess-1", SessionOrigin::Declared, 12);
+        let r = apply_update(Some(&s), &again, 0);
+        assert_eq!(r.state, SessionState::Active);
+        assert_eq!((r.ended, r.landed_as, r.head), (None, None, None));
+        assert_eq!(r.base, Some(h(b"landed")), "the land is the new base");
+        assert_eq!((r.title.as_str(), r.approach.as_str()), ("t", "a"));
+        assert_eq!(r.task_key.as_deref(), Some("BILL-42"));
+        assert_eq!(r.target_ref.as_deref(), Some("review/a"));
+        assert_eq!(r.scope, ["src"]);
+        assert_eq!(r.claims, ["src/a.rs"]);
+        assert_eq!(r.touched, ["src/a.rs", "src/b.rs"]);
+        // What it does give replaces, as for an active session.
+        let mut given = again.clone();
+        given.target_ref = Some("review/b".into());
+        given.base = Some(h(b"mine"));
+        given.claims = Some(vec![]);
+        let r = apply_update(Some(&s), &given, 0);
+        assert_eq!(r.target_ref.as_deref(), Some("review/b"));
+        assert_eq!(r.base, Some(h(b"mine")));
+        assert!(r.claims.is_empty() && r.scope == ["src"]);
     }
 
     #[test]

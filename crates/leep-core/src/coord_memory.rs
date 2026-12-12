@@ -938,6 +938,24 @@ pub async fn check_coord_contract(store: &dyn CoordStore) {
     assert_eq!(b2.touched, ["lib/new.rs"]);
     assert_eq!(list(at("web")).await, Vec::<u64>::new());
 
+    // Declared again after a land, it keeps its paths and takes the
+    // landed copy as its base (the agent goes on with the same task).
+    assert!(store
+        .end_session(b2.id, &end(SessionState::Landed, None, None))
+        .await
+        .unwrap());
+    let (b3, revived) = store
+        .upsert_session(&declare("bo", "s-1", t0 + 400))
+        .await
+        .unwrap();
+    assert!(revived);
+    assert_eq!(
+        (b3.state, b3.base),
+        (SessionState::Active, Some(cs("landed")))
+    );
+    assert_eq!(b3.touched, ["lib/new.rs"]);
+    assert_eq!(store.get_session(b3.id).await.unwrap(), Some(b3.clone()));
+
     // At most `max_active` active sessions per principal.
     let mut capped = declare("dee", "k1", t0);
     capped.max_active = 2;

@@ -2037,6 +2037,32 @@ fn sessions_show_who_works_where() {
         1,
         "{log}"
     );
+    // That land ended b's session; declaring it again with only a title
+    // revives it with its scope, task key and target ref (ADR 0095).
+    let mut state = Value::Null;
+    for _ in 0..200 {
+        let all = call(&a, "leep_who", json!({ "all": true }));
+        state = all["structuredContent"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["session"] == b_key.as_str())
+            .map(|s| s["state"].clone())
+            .unwrap_or(Value::Null);
+        if state == "landed" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(state, "landed");
+    let again = call(&b, "leep_session_start", json!({ "title": "more auth" }));
+    assert_eq!(again["isError"], false, "{again}");
+    let s = &again["structuredContent"]["session"];
+    assert_eq!(s["state"], "active", "{again}");
+    assert_eq!(s["scope"], json!(["src/auth"]), "{again}");
+    assert_eq!(s["task_key"], "L-12", "{again}");
+    assert_eq!(s["target_ref"], "main", "{again}");
+    assert!(s["base"].is_string(), "the land is the new base: {again}");
 }
 
 /// Wait until the server has appended the events of `n` lands by

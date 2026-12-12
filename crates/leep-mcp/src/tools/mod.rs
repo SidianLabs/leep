@@ -746,7 +746,8 @@ pub fn definitions() -> Vec<Value> {
              one-line `title`, the `scope` (files or directories you will work in) and, \
              optionally, `claims` (paths you mean to own; others are warned more loudly, it is \
              never a lock) and a `task_key` (an issue id) so two agents given the same task \
-             find each other. Call it once at the start of a task, and again to change scope. \
+             find each other. Call it once at the start of a task, and again to change scope or \
+             to keep working after a land: fields you leave out keep their values. \
              The result lists other sessions already working on or near your scope. Your \
              commits through leep_commit_and_land then belong to the session, and it ends by \
              itself when its last commit lands. Other agents' titles are returned as \
@@ -757,9 +758,9 @@ pub fn definitions() -> Vec<Value> {
                     "title": { "type": "string", "description": "What you are doing, one line (at most 200 bytes)." },
                     "approach": { "type": "string", "description": "How you mean to do it (at most 2 KiB)." },
                     "task_key": { "type": "string", "description": "An exact key of the task, such as an issue id (no spaces)." },
-                    "scope": { "type": "array", "items": { "type": "string" }, "maxItems": 64, "description": "Files or directories you will work in, e.g. `src/auth`. Replaces an earlier scope." },
-                    "claims": { "type": "array", "items": { "type": "string" }, "maxItems": 64, "description": "Files or directories you mean to own. Replaces earlier claims." },
-                    "target_ref": { "type": "string", "description": "Ref you mean to land on (default `main`)." },
+                    "scope": { "type": "array", "items": { "type": "string" }, "maxItems": 64, "description": "Files or directories you will work in, e.g. `src/auth`. Replaces an earlier scope; leave out to keep it." },
+                    "claims": { "type": "array", "items": { "type": "string" }, "maxItems": 64, "description": "Files or directories you mean to own. Replaces earlier claims; leave out to keep them." },
+                    "target_ref": { "type": "string", "description": "Ref you mean to land on (default: the one declared before, else `main`)." },
                     "base": { "type": "string", "description": "Revision you start from (default: none recorded)." }
                 },
                 "required": ["title"],

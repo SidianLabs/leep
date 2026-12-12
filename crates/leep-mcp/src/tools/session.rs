@@ -28,10 +28,12 @@ struct StartArgs {
     approach: Option<String>,
     #[serde(default)]
     task_key: Option<String>,
+    /// Absent keeps the declared scope (`[]` clears it), so declaring
+    /// again after a land does not wipe the session.
     #[serde(default)]
-    scope: Vec<String>,
+    scope: Option<Vec<String>>,
     #[serde(default)]
-    claims: Vec<String>,
+    claims: Option<Vec<String>>,
     #[serde(default)]
     target_ref: Option<String>,
     #[serde(default)]
@@ -294,18 +296,29 @@ impl Server {
             Some(b) => Some(self.resolve_rev(Some(&b))?),
             None => None,
         };
-        let req = DeclareSessionRequest {
+        // Only what the agent gave: a session declared again (after a land
+        // ended it, say) keeps the rest.
+        let mut req = DeclareSessionRequest {
             session: key.clone(),
             title: Some(a.title),
             approach: non_empty(a.approach),
             task_key: non_empty(a.task_key),
-            target_ref: Some(non_empty(a.target_ref).unwrap_or_else(|| super::DEFAULT_REF.into())),
+            target_ref: non_empty(a.target_ref),
             base,
             agent_model: self.cfg.agent_model.clone().filter(|m| !m.is_empty()),
-            scope: Some(a.scope),
-            claims: Some(a.claims),
+            scope: a.scope,
+            claims: a.claims,
         };
-        let resp = self.client.declare_session(&req).map_err(sessions_off)?;
+        let mut resp = self.client.declare_session(&req).map_err(sessions_off)?;
+        if resp.session.target_ref.is_none() {
+            // A new session without a ref lands on the default one.
+            req.target_ref = Some(super::DEFAULT_REF.into());
+            resp.session = self
+                .client
+                .declare_session(&req)
+                .map_err(sessions_off)?
+                .session;
+        }
         let s = &resp.session;
         let _ = self.principal.set(s.principal.clone());
         // Others already near the declared paths: what the agent should
@@ -330,7 +343,8 @@ impl Server {
         });
         let mut text = format!(
             "Session {} {} as {} (agent.session={key}). Your commits through leep_commit_and_land \
-             record this key, and the session ends by itself when its last commit lands.",
+             record this key, and the session ends by itself when its last commit lands; \
+             call leep_session_start again to keep working (fields you leave out are kept).",
             s.id,
             if resp.created { "started" } else { "updated" },
             s.principal
