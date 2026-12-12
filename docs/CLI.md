@@ -300,7 +300,7 @@ following many agents.
 
 | Command | Effect |
 |---|---|
-| `leep watch [PATH...] [--kind KIND]... [--after CURSOR] [--once]` | Long-poll the server from now (or after `CURSOR`) and print one line per event on or around the paths (at most 16): `CURSOR TIME KIND SUBJECT PRINCIPAL FACTS ["PATHS"]`, for example `e812  2026-11-10 14:03:05  session.ended  session:41  ada  landed as 3f2a9c01b7e4  ["src/auth"]`. `--kind` keeps one kind (repeatable). `--once` prints what is there now and stops. With `--json`, one `EventEntry` object per line, whose `cursor` `--after` takes. Ctrl-C stops. |
+| `leep watch [PATH...] [--kind KIND]... [--after CURSOR] [--once]` | Long-poll the server from now (or after `CURSOR`) and print one line per event on or around the paths (at most 16): `CURSOR TIME KIND SUBJECT PRINCIPAL FACTS ["PATHS"]`, for example `e812  2026-11-10 14:03:05  session.ended  session:41  ada  landed as 3f2a9c01b7e4  ["src/auth"]`. `--kind` keeps one kind (repeatable). `--once` prints the events after `--after` and stops, then says on stderr the cursor to pass next time (`next: leep watch --once --after e57`); without `--after` it starts now, so it prints no events, only that cursor. With `--json`, one `EventEntry` object per line, whose `cursor` `--after` takes. Ctrl-C stops. |
 
 Events never carry what agents wrote; the paths are agent-chosen names,
 printed quoted and escaped. The server keeps a day of events

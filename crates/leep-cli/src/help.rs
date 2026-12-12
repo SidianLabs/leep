@@ -180,6 +180,7 @@ Examples:
   leep watch src/auth docs/api.md       # events on or around these paths
   leep watch --kind session.ended       # lands and abandons only
   leep --json watch --once --after e120 # what came after a cursor, then stop
+  leep watch --once                     # no events yet; says the cursor for --after
 Events say who started, changed paths or ended a session (landed, with the
 changeset), and which notes were added; never what agents wrote. Paths are
 agent-chosen names, printed quoted. Ctrl-C stops.";
