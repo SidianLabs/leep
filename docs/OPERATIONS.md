@@ -846,7 +846,9 @@ refuse a land, whatever is missing or red. What changes is what agents see:
   (by pattern review/*): clippy, test` and `missing: clippy`.
 
 CI posts for review heads as it does for `main`: test the head of the
-review ref after each land and `leep checks post ID CHECK pass|fail`. A
+review ref after each land and `leep checks post ID CHECK pass|fail`.
+`leep checks pending --ref 'review/*'` lists the review heads that still
+lack a result for the checks the CI token may post. A
 result is keyed by changeset, so the squash that later lands on `main` is
 a new changeset and is tested there again. Nothing makes a land wait for
 checks (ADR 0091); a missing or failing check is information, not a gate.

@@ -1,15 +1,18 @@
 //! `leep checks`: post CI check results, see where a ref's known-good
-//! `green/<ref>` stands, and list the suspects for a failure (ADR 0091).
+//! `green/<ref>` stands and what it still lacks, list the suspects for a
+//! failure, and list the heads a CI agent has yet to check (ADR 0091).
+
+use std::collections::BTreeMap;
 
 use clap::{Args, Subcommand, ValueEnum};
 use leep_core::api::{
     ChecksResponse, CulpritsResponse, Outcome, PostCheckRequest, RefChecksResponse,
 };
-use leep_core::outln;
-use leep_core::ChangesetId;
+use leep_core::{outln, ChangesetId};
+use serde::Serialize;
 
 use super::{print_json, Remote};
-use crate::error::Result;
+use crate::error::{CliError, Result};
 use crate::fmt::{one_line, plural, short, utc_time};
 
 #[derive(Subcommand, Debug)]
@@ -29,6 +32,10 @@ pub enum ChecksCmd {
     /// known-good ref (or --good) up to --bad (default: the head). A suspect
     /// is a land in the range, not a verdict.
     Culprits(CulpritsArgs),
+    /// List ref heads still missing a result for the checks this token may
+    /// post (or --check): what a CI agent should run next. Refs that share
+    /// a head are listed together; one post covers them all.
+    Pending(PendingArgs),
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -91,12 +98,25 @@ pub struct CulpritsArgs {
     pub before: Option<u64>,
 }
 
+#[derive(Args, Debug)]
+pub struct PendingArgs {
+    /// Only refs matching this pattern (`*` matches any run of characters,
+    /// `/` included); repeat for several. Default: every ref but `green/*`.
+    #[arg(long = "ref", value_name = "PATTERN")]
+    pub refs: Vec<String>,
+    /// Look for this check instead of the ones the token may post; repeat
+    /// for several.
+    #[arg(long = "check", value_name = "NAME")]
+    pub checks: Vec<String>,
+}
+
 pub fn run(r: &Remote, cmd: &ChecksCmd) -> Result<i32> {
     match cmd {
         ChecksCmd::Post(a) => post(r, a),
         ChecksCmd::Status(a) => status(r, a),
         ChecksCmd::Ref(a) => for_ref(r, a),
         ChecksCmd::Culprits(a) => culprits(r, a),
+        ChecksCmd::Pending(a) => pending(r, a),
     }
 }
 
@@ -275,6 +295,157 @@ fn ref_lines(s: &RefChecksResponse) -> Vec<String> {
             s.name
         ));
     }
+    out
+}
+
+/// One head that still lacks results, with every ref that points at it.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct PendingHead {
+    head: ChangesetId,
+    refs: Vec<String>,
+    missing: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PendingReport {
+    /// The checks looked for.
+    checks: Vec<String>,
+    /// Distinct heads looked at.
+    heads: usize,
+    pending: Vec<PendingHead>,
+}
+
+fn pending(r: &Remote, a: &PendingArgs) -> Result<i32> {
+    let mut wanted = if a.checks.is_empty() {
+        r.client.whoami()?.checks
+    } else {
+        a.checks.clone()
+    };
+    wanted.sort();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return Err(CliError::user(
+            "this token may post no checks, or the server is too old to say which",
+        )
+        .with_hint("name the checks to look for: leep checks pending --check test"));
+    }
+    let by_head = heads_by_ref(r.client.refs()?.refs, &a.refs);
+    let mut pending = Vec::new();
+    let mut unread = 0;
+    for (head, refs) in &by_head {
+        // One unreadable head should not hide the rest of the list.
+        let done = match r.client.checks(head) {
+            Ok(c) => c.checks,
+            Err(e) => {
+                eprintln!(
+                    "leep: could not read the checks of {} ({}): {}",
+                    short(*head),
+                    refs.join(" "),
+                    e.message()
+                );
+                unread += 1;
+                continue;
+            }
+        };
+        let missing = missing_checks(&wanted, done.iter().map(|c| c.check.as_str()));
+        if !missing.is_empty() {
+            pending.push(PendingHead {
+                head: *head,
+                refs: refs.clone(),
+                missing,
+            });
+        }
+    }
+    pending.sort_by(|x, y| x.refs.cmp(&y.refs));
+    let report = PendingReport {
+        checks: wanted,
+        heads: by_head.len(),
+        pending,
+    };
+    let code = if unread > 0 { 1 } else { 0 };
+    if r.json {
+        return print_json(&report).map(|_| code);
+    }
+    for line in pending_lines(&report) {
+        outln!("{line}");
+    }
+    Ok(code)
+}
+
+/// Group the refs matching any pattern (all but `green/*` when there are
+/// none) by their head.
+fn heads_by_ref(
+    refs: BTreeMap<String, ChangesetId>,
+    patterns: &[String],
+) -> BTreeMap<ChangesetId, Vec<String>> {
+    let mut out: BTreeMap<ChangesetId, Vec<String>> = BTreeMap::new();
+    for (name, head) in refs {
+        let keep = if patterns.is_empty() {
+            !name.starts_with("green/")
+        } else {
+            patterns.iter().any(|p| glob(p, &name))
+        };
+        if keep {
+            out.entry(head).or_default().push(name);
+        }
+    }
+    out
+}
+
+/// The wanted checks with no result yet; a fail counts as a result.
+fn missing_checks<'a>(wanted: &[String], done: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let done: Vec<&str> = done.collect();
+    wanted
+        .iter()
+        .filter(|w| !done.contains(&w.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// `*` matches any run of characters, `/` included; nothing else is special.
+fn glob(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for p in middle {
+        match rest.find(p) {
+            Some(i) => rest = &rest[i + p.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
+fn pending_lines(p: &PendingReport) -> Vec<String> {
+    let checks = p.checks.join(", ");
+    if p.pending.is_empty() {
+        return vec![format!(
+            "Nothing pending: {} {} every result for {checks}",
+            plural(p.heads, "head"),
+            if p.heads == 1 { "has" } else { "have" }
+        )];
+    }
+    let mut out = vec![format!(
+        "{} of {} {} still missing results for {checks}:",
+        p.pending.len(),
+        plural(p.heads, "head"),
+        if p.pending.len() == 1 { "is" } else { "are" }
+    )];
+    for h in &p.pending {
+        out.push(format!(
+            "  {}  {:<14} {}",
+            short(h.head),
+            h.missing.join(","),
+            h.refs.join(" ")
+        ));
+    }
+    out.push("Post with: leep checks post <head> <check> pass|fail -m ...".into());
     out
 }
 
@@ -469,6 +640,64 @@ mod tests {
         };
         let text = status_lines(id(2), &old).join("\n");
         assert!(!text.contains("required"), "{text}");
+    }
+
+    #[test]
+    fn glob_matches_stars_across_slashes() {
+        assert!(glob("review/*", "review/cli-x"));
+        assert!(glob("review/*", "review/a/b"));
+        assert!(!glob("review/*", "main"));
+        assert!(glob("main", "main"));
+        assert!(!glob("main", "main2"));
+        assert!(glob("*-wave5", "review/test-ci-wave5"));
+        assert!(glob("review/*ci*5", "review/test-ci-wave5"));
+        assert!(!glob("review/*ci*6", "review/test-ci-wave5"));
+        assert!(glob("a*a", "aa") && !glob("a*a", "a"));
+        assert!(glob("*", ""));
+    }
+
+    #[test]
+    fn pending_groups_refs_by_head_and_skips_green() {
+        let refs: BTreeMap<String, ChangesetId> = [
+            ("main", id(1)),
+            ("green/main", id(1)),
+            ("review/a", id(1)),
+            ("review/b", id(2)),
+        ]
+        .into_iter()
+        .map(|(n, h)| (n.to_string(), h))
+        .collect();
+        let all = heads_by_ref(refs.clone(), &[]);
+        assert_eq!(all[&id(1)], ["main", "review/a"]);
+        assert_eq!(all.len(), 2);
+        let only = heads_by_ref(refs, &["review/*".into()]);
+        assert_eq!(only[&id(1)], ["review/a"]);
+        assert_eq!(only[&id(2)], ["review/b"]);
+    }
+
+    #[test]
+    fn a_fail_is_a_result_and_others_are_missing() {
+        let wanted = vec!["clippy".to_string(), "test".to_string()];
+        assert_eq!(missing_checks(&wanted, ["test"].into_iter()), ["clippy"]);
+        assert!(missing_checks(&wanted, ["clippy", "test", "lint"].into_iter()).is_empty());
+        let p = PendingReport {
+            checks: wanted.clone(),
+            heads: 3,
+            pending: vec![PendingHead {
+                head: id(2),
+                refs: vec!["review/b".into(), "review/c".into()],
+                missing: vec!["clippy".into()],
+            }],
+        };
+        let text = pending_lines(&p).join("\n");
+        assert!(text.contains("1 of 3 heads is still missing"), "{text}");
+        assert!(text.contains("review/b review/c"), "{text}");
+        let none = PendingReport {
+            checks: wanted,
+            heads: 1,
+            pending: vec![],
+        };
+        assert!(pending_lines(&none)[0].starts_with("Nothing pending: 1 head has"));
     }
 
     #[test]
