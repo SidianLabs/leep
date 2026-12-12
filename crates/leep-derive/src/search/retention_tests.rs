@@ -7,7 +7,7 @@ use bytes::Bytes;
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
 use leep_core::{Changeset, ChangesetId, FileKind, Hash, MetaStore, Result};
 
-use super::index::{BLOB_KIND, RETIRED_BLOB_KIND};
+use super::index::{BLOB_KIND, RETIRED_BLOB_KIND, TREE_KIND};
 use super::retention::{RetentionOptions, RetentionState};
 use super::tests::{assert_closed, commit_files, Files};
 use super::SearchQuery;
@@ -116,7 +116,7 @@ async fn rows_no_head_holds_are_deleted_after_the_window() {
             &RetentionOptions::default(),
             now(),
             &mut RetentionState::default(),
-            &ok,
+            ok,
         )
         .await
         .unwrap();
@@ -129,7 +129,7 @@ async fn rows_no_head_holds_are_deleted_after_the_window() {
         ..at_once()
     };
     let report = r
-        .retire_search_rows(&opts, now() + 86_400, &mut RetentionState::default(), &ok)
+        .retire_search_rows(&opts, now() + 86_400, &mut RetentionState::default(), ok)
         .await
         .unwrap();
     let live = blobs_of(&r, head).await;
@@ -183,7 +183,7 @@ async fn a_small_skew_retires_rows_of_heads_superseded_just_now() {
     };
     assert_eq!(default.skew, RetentionOptions::default().skew);
     let kept = r
-        .retire_search_rows(&default, at, &mut RetentionState::default(), &ok)
+        .retire_search_rows(&default, at, &mut RetentionState::default(), ok)
         .await
         .unwrap();
     assert_eq!(kept.deleted, 0);
@@ -194,7 +194,7 @@ async fn a_small_skew_retires_rows_of_heads_superseded_just_now() {
         ..opts
     };
     let report = r
-        .retire_search_rows(&small, at, &mut RetentionState::default(), &ok)
+        .retire_search_rows(&small, at, &mut RetentionState::default(), ok)
         .await
         .unwrap();
     assert_eq!(report.deleted, 3, "the superseded versions of one file");
@@ -219,7 +219,7 @@ async fn heads_inside_the_window_keep_their_rows() {
             &RetentionOptions::default(),
             now(),
             &mut RetentionState::default(),
-            &ok,
+            ok,
         )
         .await
         .unwrap();
@@ -247,7 +247,7 @@ async fn retired_v1_rows_are_retired_too() {
             .await
             .unwrap();
     }
-    r.retire_search_rows(&at_once(), later(), &mut RetentionState::default(), &ok)
+    r.retire_search_rows(&at_once(), later(), &mut RetentionState::default(), ok)
         .await
         .unwrap();
     let v1: HashSet<Hash> = r
@@ -272,7 +272,7 @@ async fn a_failed_check_deletes_nothing() {
     let before = blob_rows(&r).await;
     let lost = || Err(leep_core::Error::Conflict("lost the lease".into()));
     assert!(r
-        .retire_search_rows(&at_once(), later(), &mut RetentionState::default(), &lost)
+        .retire_search_rows(&at_once(), later(), &mut RetentionState::default(), lost)
         .await
         .is_err());
     assert_eq!(blob_rows(&r).await, before);
@@ -295,6 +295,8 @@ struct Racing {
     revert: Mutex<Option<(ChangesetId, ChangesetId)>>,
     /// A delete fires the hook only if it names this blob.
     target: Mutex<Option<Hash>>,
+    /// Writes of directory filters fail (a derivation that cannot finish).
+    fail_filters: std::sync::atomic::AtomicBool,
 }
 
 impl Racing {
@@ -364,6 +366,13 @@ impl MetaStore for Racing {
         self.inner.put_derived_if_absent(kind, key, value).await
     }
     async fn put_derived_many(&self, rows: &[leep_core::DerivedRow]) -> Result<()> {
+        if self.fail_filters.load(std::sync::atomic::Ordering::Relaxed)
+            && rows.iter().any(|r| r.kind == TREE_KIND)
+        {
+            return Err(leep_core::Error::Storage(
+                "filters cannot be written".into(),
+            ));
+        }
         self.inner.put_derived_many(rows).await
     }
     async fn list_derived(
@@ -419,6 +428,7 @@ async fn a_head_that_appears_during_a_pass_keeps_every_row() {
             when,
             revert: Mutex::new(None),
             target: Mutex::new(None),
+            fail_filters: Default::default(),
         });
         let r = Repo::new(Arc::new(MemoryBlobStore::new()), racing.clone());
         let ids = chain(&r, 8).await;
@@ -440,7 +450,7 @@ async fn a_head_that_appears_during_a_pass_keeps_every_row() {
         assert_eq!(back.len(), 1);
         *racing.target.lock().unwrap() = Some(back[0]);
         let report = r
-            .retire_search_rows(&at_once(), later(), &mut RetentionState::default(), &ok)
+            .retire_search_rows(&at_once(), later(), &mut RetentionState::default(), ok)
             .await
             .unwrap();
         assert_eq!(
@@ -460,6 +470,64 @@ async fn a_head_that_appears_during_a_pass_keeps_every_row() {
         r.derive_search(revert).await.unwrap();
         assert_closed(&r, r.root_tree(revert).await.unwrap(), "revert").await;
     }
+}
+
+/// A restore asks the pass's lease too: a pass that lost it after a delete
+/// writes no restore, leaves the row pending, and the next pass restores
+/// it first.
+#[tokio::test]
+async fn a_lost_lease_leaves_the_restore_to_the_next_pass() {
+    let meta = Arc::new(MemoryMetaStore::new());
+    let racing = Arc::new(Racing {
+        inner: meta.clone(),
+        when: When::Deleting,
+        revert: Mutex::new(None),
+        target: Mutex::new(None),
+        fail_filters: Default::default(),
+    });
+    let r = Repo::new(Arc::new(MemoryBlobStore::new()), racing.clone());
+    let ids = chain(&r, 8).await;
+    let head = *ids.last().unwrap();
+    let mut old = Files::new();
+    for f in r.list_files(ids[2], "").await.unwrap() {
+        let data = r.blobs().get(&f.content).await.unwrap().unwrap();
+        old.insert(f.path.as_str().to_string(), (data.to_vec(), f.kind));
+    }
+    let revert = commit_files(&r, &[head], &old).await;
+    *racing.revert.lock().unwrap() = Some((head, revert));
+    let back: Vec<Hash> = blobs_of(&r, revert)
+        .await
+        .difference(&blobs_of(&r, head).await)
+        .copied()
+        .collect();
+    assert_eq!(back.len(), 1);
+    *racing.target.lock().unwrap() = Some(back[0]);
+    // Lost once the revert raced the delete.
+    let check = {
+        let racing = racing.clone();
+        move || {
+            if racing.revert.lock().unwrap().is_none() {
+                Err(leep_core::Error::Conflict("lost the lease".into()))
+            } else {
+                Ok(())
+            }
+        }
+    };
+    let mut state = RetentionState::default();
+    let got = r
+        .retire_search_rows(&at_once(), later(), &mut state, check)
+        .await;
+    assert!(
+        matches!(&got, Err(e) if e.to_string().contains("lost the lease")),
+        "{got:?}"
+    );
+    assert!(!blob_rows(&r).await.contains(&back[0]), "restored unasked");
+    let next = r
+        .retire_search_rows(&at_once(), later(), &mut state, ok)
+        .await
+        .unwrap();
+    assert_eq!(next.restored, 1, "{next:?}");
+    assert!(blob_rows(&r).await.contains(&back[0]));
 }
 
 /// A head whose directory filters are stored but whose blob rows are not
@@ -488,14 +556,14 @@ async fn the_backfill_restores_rows_under_stored_filters() {
     };
     let mut state = RetentionState::default();
     let first = r
-        .retire_search_rows(&opts, now(), &mut state, &ok)
+        .retire_search_rows(&opts, now(), &mut state, ok)
         .await
         .unwrap();
     assert_eq!(first.backfilled, 8, "bounded: {first:?}");
     let mut passes = 1;
     loop {
         let rep = r
-            .retire_search_rows(&opts, now(), &mut state, &ok)
+            .retire_search_rows(&opts, now(), &mut state, ok)
             .await
             .unwrap();
         passes += 1;
@@ -507,7 +575,7 @@ async fn the_backfill_restores_rows_under_stored_filters() {
     assert_eq!(blob_rows(&r).await, blobs_of(&r, head).await);
     assert_closed(&r, r.root_tree(head).await.unwrap(), "backfilled").await;
     let quiet = r
-        .retire_search_rows(&opts, now(), &mut state, &ok)
+        .retire_search_rows(&opts, now(), &mut state, ok)
         .await
         .unwrap();
     assert!(quiet.skipped, "{quiet:?}");
@@ -519,10 +587,615 @@ async fn the_backfill_restores_rows_under_stored_filters() {
         .await
         .unwrap();
     let woke = r
-        .retire_search_rows(&opts, now(), &mut state, &ok)
+        .retire_search_rows(&opts, now(), &mut state, ok)
         .await
         .unwrap();
     assert!(!woke.skipped);
+}
+
+/// Every directory filter row in the store.
+async fn filter_rows(r: &Repo) -> Vec<Hash> {
+    r.meta()
+        .list_derived(TREE_KIND, None, usize::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// A head whose directory filters are gone (removed at rest) gets them
+/// back from the backfill, whole subtrees closed, only when the pass is
+/// asked to derive filters; a pass without filters leaves them missing.
+#[tokio::test]
+async fn the_backfill_derives_missing_directory_filters() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let ids = chain(&r, 3).await;
+    let head = *ids.last().unwrap();
+    let root = r.root_tree(head).await.unwrap();
+    let all = filter_rows(&r).await;
+    r.meta()
+        .delete_derived_keys(&[TREE_KIND], &all)
+        .await
+        .unwrap();
+
+    let without = r
+        .retire_search_rows(
+            &RetentionOptions::default(),
+            now(),
+            &mut RetentionState::default(),
+            ok,
+        )
+        .await
+        .unwrap();
+    assert_eq!(without.filters, 0, "{without:?}");
+    assert!(filter_rows(&r).await.is_empty());
+
+    let opts = RetentionOptions {
+        filters: true,
+        ..RetentionOptions::default()
+    };
+    let mut state = RetentionState::default();
+    let with = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    // The root, `src` and its four directories.
+    assert_eq!(with.filters, 6, "{with:?}");
+    assert_eq!(with.backfill_failed, 0, "{with:?}");
+    assert_eq!(assert_closed(&r, root, "filters backfilled").await, 6);
+    // Every filter is there, so the warmer has nothing left to derive.
+    assert_eq!(r.derive_search(head).await.unwrap().tree_rows, 0);
+    let quiet = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(quiet.skipped, "{quiet:?}");
+}
+
+/// Counts the warnings `leep_derive::search::retention` logs while it is
+/// the thread's default subscriber.
+struct Warnings(Arc<std::sync::atomic::AtomicUsize>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, e: &tracing::Event<'_>) {
+        let m = e.metadata();
+        if *m.level() == tracing::Level::WARN && m.target() == "leep_derive::search::retention" {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A head with a blob that cannot be read (its bytes lost, its row and
+/// the filters above it gone) neither stops the pass nor its deletes: the
+/// directories beside it get their filters, the failures are counted and
+/// warned about once, and once the blob is back the next pass finishes.
+#[tokio::test]
+async fn an_unreadable_blob_does_not_stop_the_pass() {
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new()));
+    let ids = chain(&r, 3).await;
+    let head = *ids.last().unwrap();
+    let root = r.root_tree(head).await.unwrap();
+    let lost = r
+        .list_files(head, "")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|f| f.path.as_str() == "src/d2/f0.rs")
+        .unwrap()
+        .content;
+    let bytes = r.blobs().get(&lost).await.unwrap().unwrap();
+    leep_core::BlobStore::delete(&*blobs, &lost).await.unwrap();
+    r.meta()
+        .delete_derived_keys(&[BLOB_KIND], &[lost])
+        .await
+        .unwrap();
+    let all = filter_rows(&r).await;
+    r.meta()
+        .delete_derived_keys(&[TREE_KIND], &all)
+        .await
+        .unwrap();
+
+    let opts = RetentionOptions {
+        filters: true,
+        ..at_once()
+    };
+    let mut state = RetentionState::default();
+    let warned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first = {
+        let _log = tracing::subscriber::set_default(Warnings(warned.clone()));
+        r.retire_search_rows(&opts, later(), &mut state, ok)
+            .await
+            .unwrap()
+    };
+    // The rows of the three versions no head holds.
+    assert_eq!(first.deleted, 3, "{first:?}");
+    // The root, `src` and `src/d2` above the blob, and the blob itself.
+    assert_eq!(first.backfill_failed, 4, "{first:?}");
+    assert_eq!(warned.load(std::sync::atomic::Ordering::Relaxed), 1);
+    // `src/d0`, `src/d1` and `src/d3`.
+    assert_eq!(first.filters, 3, "{first:?}");
+    assert_eq!(assert_closed(&r, root, "beside the lost blob").await, 3);
+
+    leep_core::BlobStore::put(&*blobs, bytes).await.unwrap();
+    let second = r
+        .retire_search_rows(&opts, later(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(!second.skipped, "an unfinished backfill runs again");
+    assert_eq!(second.backfill_failed, 0, "{second:?}");
+    assert_eq!(second.filters, 3, "{second:?}");
+    assert_eq!(assert_closed(&r, root, "blob back").await, 6);
+    assert_eq!(blob_rows(&r).await, blobs_of(&r, head).await);
+}
+
+/// A pass whose backfill could not derive a blob's row leaves it
+/// unfinished: the next pass runs although nothing moved and nothing was
+/// deleted, and tries again.
+#[tokio::test]
+async fn a_failed_blob_row_keeps_the_next_pass_running() {
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new()));
+    let ids = chain(&r, 3).await;
+    let head = *ids.last().unwrap();
+    let lost = r
+        .list_files(head, "")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|f| f.path.as_str() == "src/d2/f0.rs")
+        .unwrap()
+        .content;
+    leep_core::BlobStore::delete(&*blobs, &lost).await.unwrap();
+    r.meta()
+        .delete_derived_keys(&[BLOB_KIND], &[lost])
+        .await
+        .unwrap();
+    let opts = RetentionOptions::default();
+    let mut state = RetentionState::default();
+    for pass in 0..3 {
+        let rep = r
+            .retire_search_rows(&opts, now(), &mut state, ok)
+            .await
+            .unwrap();
+        assert!(!rep.skipped, "pass {pass}: {rep:?}");
+        assert_eq!(rep.deleted, 0, "pass {pass}: {rep:?}");
+        assert_eq!(rep.backfill_failed, 1, "pass {pass}: {rep:?}");
+    }
+}
+
+/// The same for directory filters that cannot be written: every pass
+/// runs and counts them until they are stored.
+#[tokio::test]
+async fn failed_filters_keep_the_next_pass_running() {
+    let meta = Arc::new(MemoryMetaStore::new());
+    let racing = Arc::new(Racing {
+        inner: meta.clone(),
+        when: When::Listing,
+        revert: Mutex::new(None),
+        target: Mutex::new(None),
+        fail_filters: Default::default(),
+    });
+    let r = Repo::new(Arc::new(MemoryBlobStore::new()), racing.clone());
+    let ids = chain(&r, 3).await;
+    let root = r.root_tree(*ids.last().unwrap()).await.unwrap();
+    let all = filter_rows(&r).await;
+    r.meta()
+        .delete_derived_keys(&[TREE_KIND], &all)
+        .await
+        .unwrap();
+    racing
+        .fail_filters
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let opts = RetentionOptions {
+        filters: true,
+        ..RetentionOptions::default()
+    };
+    let mut state = RetentionState::default();
+    for pass in 0..3 {
+        let rep = r
+            .retire_search_rows(&opts, now(), &mut state, ok)
+            .await
+            .unwrap();
+        assert!(!rep.skipped, "pass {pass}: {rep:?}");
+        assert_eq!(rep.deleted, 0, "pass {pass}: {rep:?}");
+        // The root, `src` and its four directories.
+        assert_eq!(rep.backfill_failed, 6, "pass {pass}: {rep:?}");
+        assert!(!state.backfilled(), "pass {pass}: a failed filter finished");
+    }
+    racing
+        .fail_filters
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let done = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert_eq!(done.filters, 6, "{done:?}");
+    assert!(state.backfilled());
+    assert_eq!(assert_closed(&r, root, "filters written").await, 6);
+    let quiet = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(quiet.skipped, "{quiet:?}");
+}
+
+/// A root the backfill checked before, whose filters went while it was
+/// not a head (an expiry, a `repair drop`), is asked about again when it
+/// is a head again, and its filters derived.
+#[tokio::test]
+async fn a_checked_root_whose_filters_went_is_derived_again() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let ids = chain(&r, 3).await;
+    let head = *ids.last().unwrap();
+    let root = r.root_tree(head).await.unwrap();
+    let opts = RetentionOptions {
+        filters: true,
+        ..RetentionOptions::default()
+    };
+    let mut state = RetentionState::default();
+    let first = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert_eq!(first.filters, 0, "{first:?}");
+    assert!(r
+        .meta()
+        .cas_ref("main", Some(head), Some(ids[0]))
+        .await
+        .unwrap());
+    r.retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    let all = filter_rows(&r).await;
+    r.meta()
+        .delete_derived_keys(&[TREE_KIND], &all)
+        .await
+        .unwrap();
+    assert!(r
+        .meta()
+        .cas_ref("main", Some(ids[0]), Some(head))
+        .await
+        .unwrap());
+    let back = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert_eq!(back.filters, 6, "{back:?}");
+    assert_eq!(assert_closed(&r, root, "head again").await, 6);
+}
+
+/// Nodes checked before are checked again a day later: a blob row
+/// removed under a stored filter since is found and derived.
+#[tokio::test]
+async fn a_day_later_checked_nodes_are_checked_again() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let ids = chain(&r, 3).await;
+    let head = *ids.last().unwrap();
+    let opts = RetentionOptions::default();
+    let mut state = RetentionState::default();
+    r.retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    let gone = *blobs_of(&r, head).await.iter().next().unwrap();
+    r.meta()
+        .delete_derived_keys(&[BLOB_KIND], &[gone])
+        .await
+        .unwrap();
+    let quiet = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(quiet.skipped, "{quiet:?}");
+    state.as_if_a_day_passed();
+    let later = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(!later.skipped, "{later:?}");
+    assert_eq!(later.backfilled, 1, "{later:?}");
+    assert!(blob_rows(&r).await.contains(&gone));
+}
+
+/// Filter derivations count against the row budget: past it the pass
+/// leaves the other heads' filters to the next pass, and still deletes.
+#[tokio::test]
+async fn the_backfill_yields_past_its_row_budget() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let ids = chain(&r, 3).await;
+    let head = *ids.last().unwrap();
+    r.meta().cas_ref("old", None, Some(ids[0])).await.unwrap();
+    let all = filter_rows(&r).await;
+    r.meta()
+        .delete_derived_keys(&[TREE_KIND], &all)
+        .await
+        .unwrap();
+    let opts = RetentionOptions {
+        filters: true,
+        backfill_rows: 1,
+        ..at_once()
+    };
+    let mut state = RetentionState::default();
+    let first = r
+        .retire_search_rows(&opts, later(), &mut state, ok)
+        .await
+        .unwrap();
+    // Some of the 9 filters (6 for the head, and the 3 above `src/d1`
+    // that differ for the other head): a derivation stops at its first
+    // write past the budget, leaving whole subtrees stored.
+    assert!(first.filters > 0 && first.filters < 9, "{first:?}");
+    assert_eq!(first.backfill_failed, 0, "{first:?}");
+    // The two versions of `src/d1/f1.rs` between them.
+    assert_eq!(first.deleted, 2, "{first:?}");
+    assert!(
+        !state.backfilled(),
+        "a deferred filter finished the backfill"
+    );
+    let mut filters = first.filters;
+    for pass in 1.. {
+        let rep = r
+            .retire_search_rows(&opts, later(), &mut state, ok)
+            .await
+            .unwrap();
+        if filters == 9 {
+            assert!(rep.skipped, "{rep:?}");
+            break;
+        }
+        assert!(!rep.skipped && rep.filters > 0, "pass {pass}: {rep:?}");
+        filters += rep.filters;
+        assert_eq!(state.backfilled(), filters == 9, "pass {pass}: {rep:?}");
+        assert!(pass < 9, "{rep:?}");
+    }
+    assert_eq!(filters, 9);
+    for id in [head, ids[0]] {
+        let root = r.root_tree(id).await.unwrap();
+        assert_eq!(assert_closed(&r, root, "both heads").await, 6);
+    }
+}
+
+/// A pass that loses its lease while a filter derivation runs stops before
+/// that derivation's next write: nothing is written over rows a `repair
+/// drop` that took the lease may be removing, and the pass fails instead
+/// of counting every directory below as a failure.
+#[tokio::test]
+async fn a_lost_lease_stops_the_next_filter_write() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let ids = chain(&r, 3).await;
+    let all = filter_rows(&r).await;
+    r.meta()
+        .delete_derived_keys(&[TREE_KIND], &all)
+        .await
+        .unwrap();
+    let opts = RetentionOptions {
+        filters: true,
+        ..RetentionOptions::default()
+    };
+    // Held when the derivation starts, lost by its first write.
+    let left = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let check = {
+        let left = left.clone();
+        move || {
+            use std::sync::atomic::Ordering::SeqCst;
+            match left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)) {
+                Ok(_) => Ok(()),
+                Err(_) => Err(leep_core::Error::Conflict("lost the lease".into())),
+            }
+        }
+    };
+    let err = r
+        .retire_search_rows(&opts, now(), &mut RetentionState::default(), check)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("lost the lease"), "{err}");
+    assert!(filter_rows(&r).await.is_empty());
+    let root = r.root_tree(*ids.last().unwrap()).await.unwrap();
+    assert_eq!(assert_closed(&r, root, "lease lost").await, 0);
+}
+
+/// Filters dropped with no ref moving (a `repair drop`): the next pass,
+/// with the same state, is not skipped and derives them again.
+#[tokio::test]
+async fn filters_dropped_under_a_quiet_store_are_derived_again() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let ids = chain(&r, 3).await;
+    let root = r.root_tree(*ids.last().unwrap()).await.unwrap();
+    let opts = RetentionOptions {
+        filters: true,
+        ..RetentionOptions::default()
+    };
+    let mut state = RetentionState::default();
+    r.retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    let quiet = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(quiet.skipped, "{quiet:?}");
+    let all = filter_rows(&r).await;
+    r.meta()
+        .delete_derived_keys(&[TREE_KIND], &all)
+        .await
+        .unwrap();
+    let woke = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(!woke.skipped, "{woke:?}");
+    assert_eq!(woke.filters, 6, "{woke:?}");
+    assert_eq!(assert_closed(&r, root, "dropped and back").await, 6);
+}
+
+/// A lease lost during a root's filter derivation fails the pass, even
+/// with nothing below the root to ask about: not counted as a derivation
+/// that failed and left to the deletes.
+#[tokio::test]
+async fn a_lost_lease_fails_the_pass_rather_than_the_derivation() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let flat = Files::from([
+        ("a.rs".into(), file("fn a() { needle_a }\n")),
+        ("b.rs".into(), file("fn b() { needle_b }\n")),
+    ]);
+    let id = commit_files(&r, &[], &flat).await;
+    r.meta().cas_ref("main", None, Some(id)).await.unwrap();
+    r.derive_search(id).await.unwrap();
+    let all = filter_rows(&r).await;
+    r.meta()
+        .delete_derived_keys(&[TREE_KIND], &all)
+        .await
+        .unwrap();
+    let opts = RetentionOptions {
+        filters: true,
+        ..RetentionOptions::default()
+    };
+    let left = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let check = move || {
+        use std::sync::atomic::Ordering::SeqCst;
+        match left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(leep_core::Error::Conflict("lost the lease".into())),
+        }
+    };
+    let got = r
+        .retire_search_rows(&opts, now(), &mut RetentionState::default(), check)
+        .await;
+    assert!(
+        matches!(&got, Err(e) if e.to_string().contains("lost the lease")),
+        "{got:?}"
+    );
+    assert!(filter_rows(&r).await.is_empty());
+}
+
+/// Below a root whose filter cannot be derived, directories checked by an
+/// earlier pass are asked again: their filters may have gone with the
+/// root's, and those that can be derived are.
+#[tokio::test]
+async fn directories_below_a_failed_root_are_asked_again() {
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new()));
+    let ids = chain(&r, 3).await;
+    let head = *ids.last().unwrap();
+    let root = r.root_tree(head).await.unwrap();
+    let opts = RetentionOptions {
+        filters: true,
+        ..RetentionOptions::default()
+    };
+    let mut state = RetentionState::default();
+    r.retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    let lost = r
+        .list_files(head, "")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|f| f.path.as_str() == "src/d2/f0.rs")
+        .unwrap()
+        .content;
+    leep_core::BlobStore::delete(&*blobs, &lost).await.unwrap();
+    r.meta()
+        .delete_derived_keys(&[BLOB_KIND], &[lost])
+        .await
+        .unwrap();
+    let all = filter_rows(&r).await;
+    r.meta()
+        .delete_derived_keys(&[TREE_KIND], &all)
+        .await
+        .unwrap();
+    let rep = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    // `src/d0`, `src/d1` and `src/d3`; the root, `src`, `src/d2` and the
+    // blob fail.
+    assert_eq!(rep.filters, 3, "{rep:?}");
+    assert_eq!(rep.backfill_failed, 4, "{rep:?}");
+    assert_eq!(assert_closed(&r, root, "below a failed root").await, 3);
+}
+
+/// A drop of search kinds holds the retention's lease: refused while a
+/// pass holds it, and no pass runs while the drop holds it. A drop of
+/// other kinds does not need it.
+#[tokio::test]
+async fn a_drop_of_search_kinds_holds_the_retention_lease() {
+    use super::retention::{lease_key, retention_pass, DropFence};
+    use crate::integrity::{drop_kinds, drop_kinds_holding, Quiet};
+    let meta: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::new());
+    let r = Repo::new(Arc::new(MemoryBlobStore::new()), meta.clone());
+    chain(&r, 3).await;
+    let held = crate::gc_lease::GcLease::acquire_key(&meta, lease_key(), "search-retention")
+        .await
+        .unwrap()
+        .expect("memory store has leases");
+    let err = drop_kinds(&r, &[TREE_KIND], false, &Quiet)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, leep_core::Error::Conflict(_))
+            && err.to_string().contains("search retention"),
+        "{err}"
+    );
+    assert!(!filter_rows(&r).await.is_empty(), "nothing dropped");
+    drop_kinds(&r, &["blame-v2"], false, &Quiet).await.unwrap();
+    held.release().await.unwrap();
+
+    // Another drop holding it is named as such.
+    let other = DropFence::take(&r, super::retention::DROP_JOB)
+        .await
+        .unwrap();
+    let err = drop_kinds(&r, &[TREE_KIND], false, &Quiet)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("another repair drop"), "{err}");
+    other.release().await.unwrap();
+
+    let fence = DropFence::take(&r, "repair-drop").await.unwrap();
+    let mut state = RetentionState::default();
+    let busy = retention_pass(&r, &at_once(), later(), &mut state)
+        .await
+        .unwrap();
+    assert!(busy.is_none(), "a pass runs beside the drop");
+    drop_kinds_holding(&r, &[TREE_KIND], false, &Quiet, Some(fence))
+        .await
+        .unwrap();
+    assert!(filter_rows(&r).await.is_empty());
+    // Released when the drop ends.
+    let ran = retention_pass(&r, &at_once(), later(), &mut state)
+        .await
+        .unwrap();
+    assert!(ran.is_some());
 }
 
 /// One server at a time runs a pass: while another holds the lease, a
@@ -606,6 +1279,305 @@ async fn dropping_v1_rows_copies_them_to_v2_first() {
     assert_eq!(got.stats.blob_rows_derived, 0);
 }
 
+/// One head of a flat directory of more files than two budgets, with no
+/// blob rows and no filters: the backfill converges over passes. Each pass
+/// derives some rows, no row is derived twice (the rows a refused flush
+/// computed are dropped and computed again, never written twice), every
+/// stored filter's subtree is stored after every pass, the root's filter
+/// comes with the last pass, and the pass after it is skipped.
+#[tokio::test]
+async fn a_head_larger_than_the_budget_converges_over_passes() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    const FILES: usize = 2 * 1024 + 77;
+    let mut flat = Files::new();
+    for i in 0..FILES {
+        flat.insert(
+            format!("f{i:05}.rs"),
+            file(&format!("fn f{i}() {{ n{i} }}\n")),
+        );
+    }
+    let id = commit_files(&r, &[], &flat).await;
+    r.meta().cas_ref("main", None, Some(id)).await.unwrap();
+    r.derive_search(id).await.unwrap();
+    let root = r.root_tree(id).await.unwrap();
+    let rows: Vec<Hash> = blob_rows(&r).await.into_iter().collect();
+    assert_eq!(rows.len(), FILES);
+    r.meta()
+        .delete_derived_keys(&[BLOB_KIND], &rows)
+        .await
+        .unwrap();
+    let all = filter_rows(&r).await;
+    r.meta()
+        .delete_derived_keys(&[TREE_KIND], &all)
+        .await
+        .unwrap();
+    let opts = RetentionOptions {
+        filters: true,
+        backfill_rows: 1024,
+        ..RetentionOptions::default()
+    };
+    let mut state = RetentionState::default();
+    let mut backfilled = 0;
+    for pass in 0.. {
+        assert!(pass < 10, "no convergence");
+        let rep = r
+            .retire_search_rows(&opts, now(), &mut state, ok)
+            .await
+            .unwrap();
+        assert!(!rep.skipped, "pass {pass}: {rep:?}");
+        assert!(rep.backfilled > 0, "pass {pass}: {rep:?}");
+        assert_eq!(rep.backfill_failed, 0, "pass {pass}: {rep:?}");
+        backfilled += rep.backfilled;
+        assert_eq!(blob_rows(&r).await.len() as u64, backfilled, "pass {pass}");
+        let closed = assert_closed(&r, root, &format!("pass {pass}")).await;
+        assert_eq!(closed, rep.filters as usize, "pass {pass}: {rep:?}");
+        if rep.filters > 0 {
+            assert_eq!(rep.filters, 1, "pass {pass}: {rep:?}");
+            assert!(state.backfilled(), "pass {pass}");
+            break;
+        }
+        assert!(!state.backfilled(), "pass {pass}");
+    }
+    assert_eq!(backfilled, FILES as u64);
+    let quiet = r
+        .retire_search_rows(&opts, now(), &mut state, ok)
+        .await
+        .unwrap();
+    assert!(quiet.skipped, "{quiet:?}");
+}
+
+/// The backfill's own blob rows ask the pass's lease before each write:
+/// a pass that lost it writes none.
+#[tokio::test]
+async fn a_lost_lease_stops_the_backfills_own_rows() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    chain(&r, 3).await;
+    let all: Vec<Hash> = blob_rows(&r).await.into_iter().collect();
+    r.meta()
+        .delete_derived_keys(&[BLOB_KIND], &all)
+        .await
+        .unwrap();
+    let lost = || Err(leep_core::Error::Conflict("lost the lease".into()));
+    let got = r
+        .retire_search_rows(
+            &RetentionOptions::default(),
+            now(),
+            &mut RetentionState::default(),
+            lost,
+        )
+        .await;
+    assert!(
+        matches!(&got, Err(e) if e.to_string().contains("lost the lease")),
+        "{got:?}"
+    );
+    assert!(blob_rows(&r).await.is_empty());
+}
+
+/// A guard that refuses every write.
+struct Refuse;
+
+#[async_trait::async_trait]
+impl crate::repo::WriteGuard for Refuse {
+    async fn allowed(&self) -> bool {
+        false
+    }
+}
+
+/// A blob row computed by a derivation under a write guard (a directory
+/// whose rows did not fit in memory reads them again) asks it first.
+#[tokio::test]
+async fn a_blob_row_stored_by_a_derivation_asks_its_guard() {
+    let r = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let data = b"fn guarded() { needle }\n".repeat(8);
+    let blob = r.blobs().put(Bytes::from(data.clone())).await.unwrap();
+    let c = super::index::Counters::default();
+    let guarded = r.with_write_guard(Arc::new(Refuse));
+    assert!(guarded
+        .blob_row_stored(blob, data.len() as u64, &c)
+        .await
+        .is_err());
+    assert!(blob_rows(&r).await.is_empty());
+    r.blob_row_stored(blob, data.len() as u64, &c)
+        .await
+        .unwrap();
+    assert!(blob_rows(&r).await.contains(&blob));
+}
+
+/// A memory store with leases whose deletes of derived rows can fail.
+struct Leased {
+    inner: Arc<MemoryMetaStore>,
+    fail_deletes: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl MetaStore for Leased {
+    async fn put_changeset(&self, cs: &Changeset) -> Result<ChangesetId> {
+        self.inner.put_changeset(cs).await
+    }
+    async fn get_changeset(&self, id: &ChangesetId) -> Result<Option<Changeset>> {
+        self.inner.get_changeset(id).await
+    }
+    async fn list_changesets(
+        &self,
+        after: Option<ChangesetId>,
+        limit: usize,
+    ) -> Result<Vec<ChangesetId>> {
+        self.inner.list_changesets(after, limit).await
+    }
+    async fn get_ref(&self, name: &str) -> Result<Option<ChangesetId>> {
+        self.inner.get_ref(name).await
+    }
+    async fn cas_ref_logged(
+        &self,
+        name: &str,
+        expected: Option<ChangesetId>,
+        new: Option<ChangesetId>,
+        ctx: &leep_core::RefUpdateContext,
+    ) -> Result<bool> {
+        self.inner.cas_ref_logged(name, expected, new, ctx).await
+    }
+    async fn ref_log(
+        &self,
+        name: Option<&str>,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<leep_core::RefLogEntry>> {
+        self.inner.ref_log(name, before_seq, limit).await
+    }
+    async fn list_refs(&self) -> Result<BTreeMap<String, ChangesetId>> {
+        self.inner.list_refs().await
+    }
+    async fn get_derived(&self, kind: &str, key: &Hash) -> Result<Option<Bytes>> {
+        self.inner.get_derived(kind, key).await
+    }
+    async fn get_derived_many(&self, kind: &str, keys: &[Hash]) -> Result<Vec<Option<Bytes>>> {
+        self.inner.get_derived_many(kind, keys).await
+    }
+    async fn put_derived(&self, kind: &str, key: &Hash, value: Bytes) -> Result<()> {
+        self.inner.put_derived(kind, key, value).await
+    }
+    async fn put_derived_if_absent(&self, kind: &str, key: &Hash, value: Bytes) -> Result<Bytes> {
+        self.inner.put_derived_if_absent(kind, key, value).await
+    }
+    async fn put_derived_many(&self, rows: &[leep_core::DerivedRow]) -> Result<()> {
+        self.inner.put_derived_many(rows).await
+    }
+    async fn list_derived(
+        &self,
+        kind: &str,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> Result<Vec<(Hash, Bytes)>> {
+        self.inner.list_derived(kind, after, limit).await
+    }
+    async fn delete_derived_step(
+        &self,
+        kinds: &[&str],
+        cursor: Option<&[u8]>,
+    ) -> Result<leep_core::DeleteStep> {
+        if self.fail_deletes.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(leep_core::Error::Storage("deletes fail".into()));
+        }
+        self.inner.delete_derived_step(kinds, cursor).await
+    }
+    async fn cas_derived(
+        &self,
+        kind: &str,
+        key: &Hash,
+        expected: Option<&[u8]>,
+        new: Bytes,
+    ) -> Result<bool> {
+        self.inner.cas_derived(kind, key, expected, new).await
+    }
+    fn supports_leases(&self) -> bool {
+        true
+    }
+    async fn lease(
+        &self,
+        key: &leep_core::LeaseKey,
+        timing: leep_core::LeaseTiming,
+    ) -> Result<Option<leep_core::Lease>> {
+        self.inner.lease(key, timing).await
+    }
+    async fn acquire_lease(
+        &self,
+        claim: &leep_core::LeaseClaim<'_>,
+        timing: leep_core::LeaseTiming,
+    ) -> Result<leep_core::Lease> {
+        self.inner.acquire_lease(claim, timing).await
+    }
+    async fn renew_leases(
+        &self,
+        holder: &str,
+        held: &[(leep_core::LeaseKey, u64)],
+        timing: leep_core::LeaseTiming,
+    ) -> Result<Vec<Option<std::time::Duration>>> {
+        self.inner.renew_leases(holder, held, timing).await
+    }
+    async fn release_lease(
+        &self,
+        key: &leep_core::LeaseKey,
+        holder: &str,
+        epoch: u64,
+    ) -> Result<bool> {
+        self.inner.release_lease(key, holder, epoch).await
+    }
+}
+
+/// Whether the search retention's lease is live right now: read at once,
+/// before a release spawned on drop could run.
+async fn retention_lease_live(meta: &dyn MetaStore) -> bool {
+    meta.lease(&super::retention::lease_key(), crate::gc_lease::timing())
+        .await
+        .unwrap()
+        .is_some_and(|l| l.is_live())
+}
+
+/// A drop that fails, before or after it takes the search retention's
+/// lease, gives the lease back before it returns: not left to a release
+/// spawned on drop, which a process exiting at once never runs, nor to
+/// the lease's TTL.
+#[tokio::test]
+async fn a_failed_drop_releases_the_retention_lease_at_once() {
+    use super::retention::{DropFence, DROP_JOB};
+    use crate::integrity::{drop_kinds, drop_kinds_holding, Quiet};
+    let leased = Arc::new(Leased {
+        inner: Arc::new(MemoryMetaStore::new()),
+        fail_deletes: Default::default(),
+    });
+    let r = Repo::new(Arc::new(MemoryBlobStore::new()), leased.clone());
+    chain(&r, 3).await;
+
+    // A fence passed in, and a name refused before anything is deleted.
+    let fence = DropFence::take(&r, DROP_JOB).await.unwrap();
+    assert!(retention_lease_live(r.meta().as_ref()).await);
+    let err = drop_kinds_holding(&r, &[TREE_KIND, "no-such-kind"], false, &Quiet, Some(fence))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no-such-kind"), "{err}");
+    assert!(!retention_lease_live(r.meta().as_ref()).await);
+
+    // The drop takes the lease itself, and a delete fails.
+    leased
+        .fail_deletes
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let err = drop_kinds(&r, &[TREE_KIND], false, &Quiet)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("deletes fail"), "{err}");
+    assert!(!retention_lease_live(r.meta().as_ref()).await);
+    assert!(!filter_rows(&r).await.is_empty(), "nothing dropped");
+}
+
 /// One seed of the retention fault sweep (`fault_tests`): a pass over a
 /// store whose calls fail at random (deletes applied then failed among
 /// them), with a land of old content racing its deletes and, now and then,
@@ -621,6 +1593,7 @@ pub(crate) async fn retention_fault_sweep(seed: u64) -> u64 {
         when: When::Deleting,
         revert: Mutex::new(None),
         target: Mutex::new(None),
+        fail_filters: Default::default(),
     });
     let clean = Repo::new(blobs.clone(), racing.clone());
     let ids = chain(&clean, 8).await;
@@ -652,6 +1625,9 @@ pub(crate) async fn retention_fault_sweep(seed: u64) -> u64 {
     let mut rng = leep_testkit::Rng::new(seed ^ 0x0102);
     let mut state = RetentionState::default();
     let mut failures = 0;
+    // A pass whose backfill failed leaves it unfinished, so the next pass
+    // runs: never skipped as if nothing were left.
+    let mut must_run = false;
     // Derived segment passes beside it (ADR 0106), through faults of their
     // own and killed at random points: they seal the live search rows and
     // retire them, under their own lease; retention touches only rows.
@@ -694,11 +1670,25 @@ pub(crate) async fn retention_fault_sweep(seed: u64) -> u64 {
         // reader's manifest may be old (ADR 0104), which these passes,
         // retiring at once, stand in for.
         let faulty = Repo::new(faulty_blobs.clone(), faulty_meta.clone());
-        match faulty
-            .retire_search_rows(&at_once(), later(), &mut state, &ok)
-            .await
-        {
-            Ok(_) => break,
+        // Directory filters too, as the server derives them; a pass whose
+        // backfill met a fault leaves it to the next pass.
+        let opts = RetentionOptions {
+            filters: true,
+            ..at_once()
+        };
+        let result = faulty
+            .retire_search_rows(&opts, later(), &mut state, ok)
+            .await;
+        if let Ok(rep) = &result {
+            assert!(
+                !(must_run && rep.skipped),
+                "seed {seed}: a pass after a failed backfill was skipped"
+            );
+        }
+        must_run = matches!(&result, Ok(rep) if rep.backfill_failed > 0);
+        match result {
+            Ok(rep) if rep.backfill_failed == 0 => break,
+            Ok(_) => failures += 1,
             Err(e) if is_injected(&e) => {
                 failures += 1;
                 if rng.below(4) == 0 {

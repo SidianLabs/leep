@@ -20,7 +20,7 @@ pub const GC_LEASE_RENEW: Duration = Duration::from_secs(10);
 /// The protocol a GC holder publishes; nothing is ever forwarded to it.
 const GC_LEASE_PROTOCOL: u32 = 1;
 
-fn timing() -> LeaseTiming {
+pub(crate) fn timing() -> LeaseTiming {
     LeaseTiming {
         ttl: GC_LEASE_TTL,
         stale_after: GC_LEASE_TTL,
@@ -169,16 +169,18 @@ impl GcLease {
     ///   the TTL expires, so it can resume believing it still holds the
     ///   lease. As with ADR 0012's VM freeze, the fence margin covers it.
     pub fn check(&self) -> Result<()> {
-        let since = self.last_ok.lock().unwrap().elapsed();
-        if self.lost.load(Ordering::SeqCst) || since >= GC_LEASE_TTL - GC_LEASE_RENEW {
-            return Err(Error::Conflict(format!(
-                "lost the {} lease (not renewed for {}s, TTL {}s); stopping",
-                self.key.scope,
-                since.as_secs(),
-                GC_LEASE_TTL.as_secs()
-            )));
-        }
-        Ok(())
+        lease_check(&self.lost, &self.last_ok, &self.key.scope)
+    }
+
+    /// [`GcLease::check`] as a function that outlives the borrow, for a
+    /// derivation's write guard that asks before each flush.
+    pub fn checker(&self) -> impl Fn() -> Result<()> + Send + Sync + 'static {
+        let (lost, last_ok, scope) = (
+            self.lost.clone(),
+            self.last_ok.clone(),
+            self.key.scope.clone(),
+        );
+        move || lease_check(&lost, &last_ok, &scope)
     }
 
     /// Stop renewing and give the lease up at once.
@@ -206,6 +208,22 @@ impl Drop for GcLease {
             ABANDONED.lock().unwrap().push(self.holder.clone());
         }
     }
+}
+
+fn lease_check(
+    lost: &AtomicBool,
+    last_ok: &std::sync::Mutex<tokio::time::Instant>,
+    scope: &str,
+) -> Result<()> {
+    let since = last_ok.lock().unwrap().elapsed();
+    if lost.load(Ordering::SeqCst) || since >= GC_LEASE_TTL - GC_LEASE_RENEW {
+        return Err(Error::Conflict(format!(
+            "lost the {scope} lease (not renewed for {}s, TTL {}s); stopping",
+            since.as_secs(),
+            GC_LEASE_TTL.as_secs()
+        )));
+    }
+    Ok(())
 }
 
 /// Holder names of this process's runs that stopped without releasing.

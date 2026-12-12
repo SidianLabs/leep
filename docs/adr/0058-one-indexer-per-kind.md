@@ -739,3 +739,41 @@ reason given:
   table.
 - One trunk's index keeps up with its lands on the measured shapes. Whether
   real histories do too is the next measurement.
+
+## Amendments
+
+### A drop of search kinds also excludes the search retention (2026-12-11)
+"A drop must not race derivation" (section 6) assumed the warmer was the
+only background deriver of the search kinds. The search row retention (ADR
+0102) derives them too: its backfill stores the current heads' missing
+blob rows and directory filters, under its own store-wide lease
+(`maintenance/search-retention`), held by any server in any `--indexing`
+mode. A drop that fenced only the `search` index lease could race it and
+leave a filter over rows the drop removed. So:
+
+- `repair drop` of a search kind takes the retention lease too, before the
+  index leases, and is refused (exit 2) while a pass holds it. A pass holds
+  the lease for its whole run, rests between delete batches included, and
+  a server's first pass on a large store (every head walked, every row
+  listed) can run for a long time: the drop is refused throughout, and
+  `--ignore-lease` does not override it (it is not allowed with `repair
+  drop` at all). The operator runs the drop again once the pass ends; to
+  keep passes away for longer, restart the servers with
+  `--search-retention off` (a pass stopped part way leaves its lease live
+  for up to its 60 s TTL).
+  After the index fence the drop waits what is left of `--index-fence`
+  since it took the retention lease, if the lease has a row (any pass ever
+  ran: a released lease keeps its row), so a former holder's write in
+  flight lands first. It holds the lease to the end, checks it before
+  every delete step, and releases it, awaited, however it ends. The
+  library's drop (`drop_kinds`, for embedders and tests; `upgrade-index`
+  never drops a search kind) takes it without a fence.
+- Every write a pass makes asks its lease first: the filter derivations'
+  through a guard asked before every flush (and before a blob row one of
+  them stores on its own), as the warmer's are by the index lease, and the
+  backfill's own blob rows and restores before each row. A holder that
+  lost the lease stops before its next write, and the pass stops.
+- In `local` mode servers take no index leases, so the index leases a
+  drop takes exclude no one and the retention lease is the only one that
+  keeps a deriver away; the servers' own warmers still need them stopped,
+  as before.
