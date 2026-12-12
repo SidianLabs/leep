@@ -15,11 +15,11 @@ use leep_core::api::{
 use leep_core::ChangesetId;
 use serde::Serialize;
 
-use super::review::{path_state, status_lines};
+use super::review::{path_state, status_lines_with};
 use super::review_request::entry_lines;
 use super::{print_json, Ctx, Remote};
 use crate::error::{CliError, ErrorKind, Result};
-use crate::fmt::{plural, utc_time};
+use crate::fmt::{plural, short, utc_time};
 use crate::state::{Config, WorkCopy};
 
 #[derive(Args, Debug)]
@@ -75,7 +75,7 @@ struct Out<'a> {
 
 /// A request number: `#N`, or digits short enough not to be meant as a
 /// changeset prefix first.
-fn request_number(id: &str) -> Option<(u64, bool)> {
+pub(crate) fn request_number(id: &str) -> Option<(u64, bool)> {
     if let Some(n) = id.strip_prefix('#') {
         return n.parse().ok().map(|n| (n, true));
     }
@@ -84,19 +84,47 @@ fn request_number(id: &str) -> Option<(u64, bool)> {
         .flatten()
 }
 
-pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
-    let asked = match request_number(&args.id) {
+/// What a reviewer names: a review request (`#N`, or `N` when such a
+/// request exists) or a changeset. Answers the changeset and the request
+/// when one was named. Bare digits that are both a request number and a
+/// different changeset's prefix are refused rather than guessed, since a
+/// verdict on the wrong changeset is easy to miss.
+pub(crate) fn resolve_request_or_rev(
+    r: &Remote,
+    id: &str,
+) -> Result<(ChangesetId, Option<ReviewRequestEntry>)> {
+    let asked = match request_number(id) {
         Some((n, sure)) => match r.client.review_request(n) {
-            Ok(e) => Some(e),
+            Ok(e) => Some((e, sure)),
             Err(e) if !sure && e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         },
         None => None,
     };
-    let id = match &asked {
-        Some(e) => e.request.changeset,
-        None => r.resolve(&args.id)?,
-    };
+    match asked {
+        Some((e, sure)) => {
+            let cs = e.request.changeset;
+            // Four hex digits is the shortest prefix a changeset resolves by.
+            if !sure && id.len() >= 4 {
+                if let Ok(other) = r.resolve(id) {
+                    if other != cs {
+                        return Err(CliError::user(format!(
+                            "{id} is both review request #{id} (changeset {}) and changeset {}; \
+                             say #{id} for the request or give a longer changeset id",
+                            short(cs),
+                            short(other)
+                        )));
+                    }
+                }
+            }
+            Ok((cs, Some(e)))
+        }
+        None => Ok((r.resolve(id)?, None)),
+    }
+}
+
+pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
+    let (id, asked) = resolve_request_or_rev(r, &args.id)?;
     // Every request for the changeset, the asked one first. An older
     // server without requests has none.
     let mut requests: Vec<ReviewRequestEntry> = asked.into_iter().collect();
@@ -114,6 +142,7 @@ pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
         .unwrap_or_else(|| r.target_ref.to_string());
     let info = r.client.get_changeset(&id)?;
     let st = r.client.review_status(&id, &target)?;
+    let reasons = super::review::reasons_if_rejected(r, &st);
     let parent = info.changeset.parents.first().copied();
     let resp = r.client.diff(parent.as_ref(), &id, None)?;
     let stat = file_stats(r, &resp)?;
@@ -137,7 +166,7 @@ pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
         })?;
         return Ok(0);
     }
-    let mut out = show_lines(&info, &requests, &st, &stat).join("\n");
+    let mut out = show_lines(&info, &requests, &st, &reasons, &stat).join("\n");
     out.push('\n');
     if let Some(s) = &scratch {
         out.push('\n');
@@ -346,6 +375,7 @@ pub fn show_lines(
     info: &ChangesetInfo,
     requests: &[ReviewRequestEntry],
     st: &ReviewStatusResponse,
+    reasons: &[(String, String)],
     stat: &[FileStat],
 ) -> Vec<String> {
     let cs = &info.changeset;
@@ -374,7 +404,7 @@ pub fn show_lines(
     out.push(String::new());
     // The status as `review status` says it, with each path's stat and
     // carry rule beside it.
-    let lines = status_lines(st);
+    let lines = status_lines_with(st, None, reasons);
     out.push(lines[0].clone());
     let width = st
         .paths

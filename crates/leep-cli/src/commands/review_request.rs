@@ -166,6 +166,16 @@ pub fn inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
         for line in entry_lines(e, Some(&me)) {
             outln!("{line}");
         }
+        // Why it was rejected, so the author need not ask `review list`.
+        // entry_lines already says so from the entry's verdicts; a server
+        // too old to send them gets one more call, only for rejected rows.
+        if !e.rejected_by.is_empty() && !e.verdicts.iter().any(|v| v.verdict == Verdict::Reject) {
+            if let Ok(reviews) = r.client.reviews(&e.request.changeset) {
+                for line in rejection_lines(e, &super::review::reject_reasons(&reviews)) {
+                    outln!("{line}");
+                }
+            }
+        }
     }
     if hidden > 0 {
         outln!(
@@ -426,6 +436,20 @@ fn state_word(e: &ReviewRequestEntry) -> &'static str {
     }
 }
 
+/// `    rejected by bo: "why"` for each of a request's rejecters who gave a
+/// reason (reviewer, comment, as `review::reject_reasons` gives them).
+pub fn rejection_lines(e: &ReviewRequestEntry, reasons: &[(String, String)]) -> Vec<String> {
+    e.rejected_by
+        .iter()
+        .filter_map(|who| {
+            reasons
+                .iter()
+                .find(|(r, _)| r == who)
+                .map(|(_, why)| format!("    rejected by {who}: {why:?}"))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use leep_core::api::{CreatedBy, RequestVerdict, ReviewRequest};
@@ -603,6 +627,39 @@ mod tests {
             entry_lines(&e, None)[1],
             "    rejected by bo (no reason given)"
         );
+    }
+
+    #[test]
+    fn rejected_rows_give_the_reason_when_there_is_one() {
+        let mut e = ReviewRequestEntry {
+            request: ReviewRequest {
+                id: 3,
+                changeset: ChangesetId(Hash::of_blob(b"c")),
+                target_ref: "main".into(),
+                requester: "ada".into(),
+                reviewers: vec![],
+                message: String::new(),
+                created: 0,
+                state: ReviewRequestState::Open,
+                closed: None,
+                landed_as: None,
+            },
+            created_by: None,
+            title: None,
+            approved_by: vec![],
+            rejected_by: vec!["bo".into(), "cy".into()],
+            paths: vec![],
+            changed: 0,
+            outcome: None,
+            verdicts: vec![],
+        };
+        let reasons = [("bo".to_string(), "needs a test".to_string())];
+        assert_eq!(
+            rejection_lines(&e, &reasons),
+            ["    rejected by bo: \"needs a test\""]
+        );
+        e.rejected_by.clear();
+        assert!(rejection_lines(&e, &reasons).is_empty());
     }
 
     #[test]

@@ -131,7 +131,8 @@ Examples:
   leep review status @ --wait 600       # until approved (0), rejected (1) or time is up (7)
   leep review inbox                     # requests waiting for you (--mine: the ones you made)
   leep review inbox --wait 30m          # until one comes (0), or nothing yet (7)
-  leep review show 4                    # request #4: message, files, status, stat (--diff)";
+  leep review show 4                    # request #4: message, files, status, stat (--diff)
+  leep review approve '#4'              # approve request #4's changeset, judged on its ref";
 pub const CHECKS: &str = "\
 Examples:
   leep checks post @ test pass --url https://ci.example/run/1   # CI, with a checks token

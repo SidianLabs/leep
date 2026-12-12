@@ -84,6 +84,9 @@ pub struct Data {
     pub log_heads: Vec<String>,
     /// `(changeset, verdict)` of every review posted, by reviewer `mock`.
     pub reviews: Vec<(ChangesetId, leep_core::review::Verdict)>,
+    /// The comment of each entry of `reviews`, in the same order, for
+    /// `GET /v1/changesets/{id}/reviews`.
+    pub review_comments: Vec<String>,
     /// Write land conflicts diff3 style, with the base between the sides as
     /// `||||||| original`, as the real server does.
     pub diff3: bool,
@@ -275,7 +278,10 @@ impl Mock {
                 "/v1/changesets/{id}/signatures",
                 post(add_signature).get(list_signatures),
             )
-            .route("/v1/changesets/{id}/reviews", post(add_review))
+            .route(
+                "/v1/changesets/{id}/reviews",
+                post(add_review).get(list_reviews),
+            )
             .route("/v1/changesets/{id}/review-status", get(review_status))
             .route("/v1/refs", get(list_refs))
             .route("/v1/refs/{*name}", get(get_ref).post(cas_ref))
@@ -492,7 +498,11 @@ async fn add_review(
     if !d.changesets.contains_key(&id) {
         return Err(err(StatusCode::NOT_FOUND, "no such changeset"));
     }
+    // Tests may push to `reviews` alone; keep the comments in step.
+    let n = d.reviews.len();
+    d.review_comments.resize(n, String::new());
     d.reviews.push((id, req.verdict));
+    d.review_comments.push(req.comment.clone());
     let taken_back = if req.verdict == leep_core::review::Verdict::Approve {
         vec![]
     } else {
@@ -504,6 +514,31 @@ async fn add_review(
         on_refs: on_refs(&d, id),
         taken_back,
     }))
+}
+
+/// The newest verdict reviewer `mock` posted on the changeset, if any.
+async fn list_reviews(State(s): State<Shared>, Path(id): Path<String>) -> Resp<ReviewsResponse> {
+    let id: ChangesetId = id
+        .parse()
+        .map_err(|_| err(StatusCode::BAD_REQUEST, "bad id"))?;
+    let d = s.lock().unwrap();
+    let reviews = d
+        .reviews
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, (c, _))| *c == id)
+        .map(|(i, (_, verdict))| {
+            ReviewEntry::from(leep_core::review::Review {
+                reviewer: "mock".into(),
+                verdict: *verdict,
+                comment: d.review_comments.get(i).cloned().unwrap_or_default(),
+                timestamp: 0,
+            })
+        })
+        .into_iter()
+        .collect();
+    Ok(Json(ReviewsResponse { reviews, via: None }))
 }
 
 fn on_refs(d: &Data, id: ChangesetId) -> Vec<String> {

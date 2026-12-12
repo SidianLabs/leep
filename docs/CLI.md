@@ -422,9 +422,16 @@ identical-only (src/OWNERS)` where only identical changes carry, ADR
 holds the changeset (the server's `on_refs` names it,
 [ADR 0087](adr/0087-review-requests-close-by-content.md)), the first line
 says `landed on main` instead of `not approved` and the exit status is 0:
-nothing is left to wait for. `leep review approve` and `reject` then read
-the status on the target ref and print `now approved for main` or the
-paths still waiting. A verdict on a changeset already on a protected ref
+nothing is left to wait for. A path rejected with a reason is followed by
+`rejected by NAME: "REASON"` (in `review show` too), so the author need not
+ask `review list`.
+
+`leep review approve ID` and `leep review reject ID -m WHY` (and
+`withdraw`) take what `review show` takes: a request (`#N`, or `N` when
+such a request exists; digits that are also a different changeset's
+prefix are refused as ambiguous) or a changeset. They then read the
+status on the request's ref, else the target ref (`--ref REF` for
+another), and print `now approved for REF` or the paths still waiting. A verdict on a changeset already on a protected ref
 is stored all the same and prints `already on main: verdicts now only
 affect copies (cherry-picks, rebases)`; a reject or withdrawal that the
 server also wrote on originals whose approval carried here prints
