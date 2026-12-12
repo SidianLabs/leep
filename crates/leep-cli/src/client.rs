@@ -675,22 +675,35 @@ impl Client {
                 .and_then(|u| u.host_str())
                 .map(str::to_string)
                 .unwrap_or_else(|| self.base.clone());
-            let what = if auth {
-                format!("asked for proxy authentication (407) instead of connecting to {host}")
+            // hyper-util keeps no status for a non-407 refusal: a 403 from an
+            // allow-list is the common case, but a 502/503 from a proxy whose
+            // upstream is down reads the same, so the hint names both.
+            let (what, hint) = if auth {
+                (
+                    format!("asked for proxy authentication (407) instead of connecting to {host}"),
+                    format!(
+                        "the proxy in HTTPS_PROXY wants credentials: put them in its URL \
+                         (http://USER:PASS@HOST:PORT), or have {host} allowed without them"
+                    ),
+                )
             } else {
-                format!("refused to connect to {host} (its CONNECT answer was not 200)")
+                (
+                    format!("refused to connect to {host} (its CONNECT answer was not 200)"),
+                    format!(
+                        "most likely the network allow-list in front of this machine \
+                         (HTTPS_PROXY) does not include {host}, and running the command \
+                         again will not help: add {host} to it, or point --server / \
+                         LEEP_SERVER at a host it allows. If {host} is allowed, the proxy \
+                         or the server may be down"
+                    ),
+                )
             };
             // No request id: the request never left the proxy.
             return CliError::user(format!(
                 "cannot reach {}: the HTTPS proxy {what}",
                 self.base
             ))
-            .with_hint(format!(
-                "the network policy in front of this machine (HTTPS_PROXY) does not allow \
-                     {host}, so running the command again will not help: add {host} to the \
-                     sandbox's network allow-list, or point --server / LEEP_SERVER at a host \
-                     it allows"
-            ));
+            .with_hint(hint);
         }
         let kind = if e.is_timeout() {
             ErrorKind::Timeout
@@ -2618,7 +2631,7 @@ mod tests {
             let text = e.to_string();
             assert!(text.contains(said) && text.contains("leep.test"), "{text}");
             let hint = e.hint().unwrap_or_default();
-            assert!(hint.contains("allow-list"), "{hint}");
+            assert!(hint.contains("allow"), "{hint}");
             assert!(!hint.contains("leep-server runs"), "{hint}");
         }
     }
