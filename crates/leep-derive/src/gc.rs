@@ -2432,6 +2432,29 @@ mod tests {
         assert_eq!(count().await, 1, "only the undecodable row is left");
     }
 
+    /// The prune pages through more claims than fit in one listing.
+    #[tokio::test]
+    async fn claim_prune_pages_through_every_claim() {
+        let (r, _) = setup();
+        let t = now();
+        let n = 2 * PRUNE_PAGE + 1;
+        let mut rows: Vec<DerivedRow> = (0..n)
+            .map(|i| {
+                let key = Hash::of_blob(format!("claim {i}").as_bytes());
+                DerivedRow::new(BLOB_CLAIM, key, time_value(t - 100 * HOUR))
+            })
+            .collect();
+        let fresh = Hash::of_blob(b"fresh");
+        rows.push(DerivedRow::new(BLOB_CLAIM, fresh, time_value(t)));
+        r.meta().put_derived_many(&rows).await.unwrap();
+        let rep = condemn(&r, &opts(24, false), &TestClock::at(t))
+            .await
+            .unwrap();
+        assert_eq!(rep.claims_pruned, n as u64);
+        assert_eq!(r.meta().count_derived(BLOB_CLAIM).await.unwrap(), 1);
+        assert!(claim_at(&r, &fresh).await.is_some());
+    }
+
     /// An upload or dedup check that rewrites a claim between the prune's
     /// listing and its delete keeps it: the delete is conditional on the
     /// value listed, and the claim then protects its blob as before.

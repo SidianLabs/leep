@@ -36,7 +36,8 @@ A blob is **condemned** iff its condemnation time is strictly greater than its
 rescue value (or it has no rescue row). A condemnation is **blocked** while it
 is condemned, or while its doom row names the current condemnation time with
 state *deleting*. Absent rows mean "not condemned". Rows cannot be deleted, so
-they accumulate harmlessly: a re-condemnation is written strictly later than
+they accumulate harmlessly (until the amendments under "Pruning" and
+"Pruning claims" below, which delete only rows no reader needs any more): a re-condemnation is written strictly later than
 the previous one (`max(now, previous + 1)`), which makes any older rescue
 stale by construction.
 
@@ -200,8 +201,7 @@ steps back.
 - Pruning claims (amended 2026-12-12). Every upload and every "present"
   answer writes a `blob-claim-v1` row, and nothing deleted them, so they
   grew with every blob ever stored or checked: about 6,000 rows, 0.9 MB on
-  Postgres, on an aged store (ADR 0105's census), about 0.15 of the size
-  of the same history in Git. Only condemn reads them, and a claim keeps
+  Postgres, on an aged store (ADR 0105's census). Only condemn reads them, and a claim keeps
   a blob only while it is at or after `started_at - grace`. Condemn now
   ends, after its listing and outside a dry run, by deleting every claim
   older than `started_at - grace - fence`: claims this run already
