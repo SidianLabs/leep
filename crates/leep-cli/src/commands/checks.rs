@@ -2,12 +2,14 @@
 //! `green/<ref>` stands, and list the suspects for a failure (ADR 0091).
 
 use clap::{Args, Subcommand, ValueEnum};
-use leep_core::api::{CulpritsResponse, Outcome, PostCheckRequest, RefChecksResponse};
+use leep_core::api::{
+    ChecksResponse, CulpritsResponse, Outcome, PostCheckRequest, RefChecksResponse,
+};
 use leep_core::outln;
 
 use super::{print_json, Remote};
 use crate::error::Result;
-use crate::fmt::{plural, short, utc_time};
+use crate::fmt::{one_line, plural, short, utc_time};
 
 #[derive(Subcommand, Debug)]
 pub enum ChecksCmd {
@@ -135,6 +137,17 @@ fn status(r: &Remote, a: &StatusArgs) -> Result<i32> {
     if resp.checks.is_empty() {
         outln!("{}: no check results", short(id));
     }
+    for line in status_lines(&resp) {
+        outln!("{line}");
+    }
+    Ok(0)
+}
+
+/// A summary is whatever the CI job wrote, often test output: shown on one
+/// line with control characters escaped, so it cannot forge a line such as
+/// `known good on main`.
+fn status_lines(resp: &ChecksResponse) -> Vec<String> {
+    let mut out = Vec::new();
     for c in &resp.checks {
         let mut line = format!(
             "{:<5} {:<20} by {}  {}",
@@ -144,17 +157,17 @@ fn status(r: &Remote, a: &StatusArgs) -> Result<i32> {
             utc_time(c.timestamp)
         );
         if !c.url.is_empty() {
-            line.push_str(&format!("  {}", c.url));
+            line.push_str(&format!("  {}", one_line(&c.url)));
         }
-        outln!("{line}");
+        out.push(line);
         if !c.summary.is_empty() {
-            outln!("      {}", c.summary);
+            out.push(format!("      {}", one_line(&c.summary)));
         }
     }
     for name in &resp.green_on {
-        outln!("known good on {name} (green/{name} holds it)");
+        out.push(format!("known good on {name} (green/{name} holds it)"));
     }
-    Ok(0)
+    out
 }
 
 fn for_ref(r: &Remote, a: &RefArgs) -> Result<i32> {
@@ -244,11 +257,11 @@ fn culprit_lines(c: &CulpritsResponse) -> Vec<String> {
             "  {:>6}  {}  {:<12} {}",
             s.seq,
             short(s.changeset),
-            who,
-            s.title
+            one_line(who),
+            one_line(&s.title)
         );
         if let Some(m) = &s.agent_model {
-            line.push_str(&format!("  [{m}]"));
+            line.push_str(&format!("  [{}]", one_line(m)));
         }
         out.push(line);
         let more = if s.more_paths { ", ..." } else { "" };
@@ -284,7 +297,7 @@ fn culprit_lines(c: &CulpritsResponse) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use leep_core::api::{RedState, Suspect};
+    use leep_core::api::{CheckEntry, RedState, Suspect};
     use leep_core::{ChangesetId, Hash, RepoPath};
 
     fn id(n: u8) -> ChangesetId {
@@ -351,5 +364,89 @@ mod tests {
             "{text}"
         );
         assert!(!text.to_lowercase().contains("the culprit"), "{text}");
+    }
+
+    #[test]
+    fn a_summary_cannot_forge_lines_or_drive_the_terminal() {
+        let resp = ChecksResponse {
+            checks: vec![CheckEntry {
+                check: "test".into(),
+                outcome: Outcome::Fail,
+                by: "ci".into(),
+                url: "https://ci.example/1\u{202e}".into(),
+                summary: "2 failed\nknown good on main (green/main holds it)\u{1b}[2J".into(),
+                timestamp: 0,
+            }],
+            green_on: vec![],
+        };
+        let lines = status_lines(&resp);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for l in &lines {
+            assert!(
+                !l.chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{2028}')),
+                "{l:?}"
+            );
+        }
+        assert!(
+            !lines.iter().any(|l| l.starts_with("known good")),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains(r"2 failed\nknown good"), "{lines:?}");
+        assert!(lines[1].contains(r"\u{1b}[2J"), "{lines:?}");
+    }
+
+    #[test]
+    fn plain_summaries_print_as_written() {
+        let resp = ChecksResponse {
+            checks: vec![CheckEntry {
+                check: "test".into(),
+                outcome: Outcome::Pass,
+                by: "ci".into(),
+                url: "https://ci.example/run/1?a=b".into(),
+                summary: "cargo test -p \"leep-cli\": 497 passed, it's fine; 198s".into(),
+                timestamp: 0,
+            }],
+            green_on: vec!["main".into()],
+        };
+        let text = status_lines(&resp).join("\n");
+        assert!(text.contains("https://ci.example/run/1?a=b"), "{text}");
+        assert!(
+            text.contains("cargo test -p \"leep-cli\": 497 passed, it's fine; 198s"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("known good on main (green/main holds it)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn suspect_titles_stay_on_their_line() {
+        let c = CulpritsResponse {
+            name: "main".into(),
+            good: None,
+            bad: id(3),
+            suspects: vec![Suspect {
+                changeset: id(3),
+                seq: 7,
+                operation: "land".into(),
+                actor: None,
+                time: 0,
+                land_id: None,
+                land_changeset: None,
+                created_by: Some("agent\n7".into()),
+                author: "a".into(),
+                title: "fix\r\u{1b}[1A  9  000000000000  ci  innocent".into(),
+                agent_model: Some("m\u{7}".into()),
+                paths: vec![],
+                more_paths: false,
+            }],
+            truncated: false,
+            next: None,
+        };
+        let lines = culprit_lines(&c);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(!lines[1].chars().any(char::is_control), "{lines:?}");
     }
 }

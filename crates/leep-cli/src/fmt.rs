@@ -7,12 +7,28 @@ pub fn short(id: impl std::fmt::Display) -> String {
     id.to_string().chars().take(12).collect()
 }
 
-/// `YYYY-MM-DD HH:MM:SS` in UTC for a unix timestamp.
+/// Text someone else wrote (a CI summary, a changeset title), made safe to
+/// print on one line: control, bidirectional and other invisible characters
+/// are shown escaped (`\n`, `\u{1b}`), so the text cannot start a line of
+/// its own or drive the terminal. Plain text, quotes included, is unchanged.
+pub fn one_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\'' | '"' | '\\') {
+            out.push(c);
+        } else {
+            out.extend(c.escape_debug());
+        }
+    }
+    out
+}
+
 /// `1 file`, `2 files`.
 pub fn plural(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
+/// `YYYY-MM-DD HH:MM:SS` in UTC for a unix timestamp.
 pub fn utc_time(ts: i64) -> String {
     let days = ts.div_euclid(86_400);
     let secs = ts.rem_euclid(86_400);
