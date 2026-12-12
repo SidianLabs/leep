@@ -1924,22 +1924,92 @@ const SEGMENT_KILLS: [(&str, &str); 17] = [
     ("retire", "content-v1:expire-stored"),
 ];
 
+/// The kill points of one group, run in turn. The groups are separate
+/// tests so they run in parallel: run in one test, the Postgres points
+/// alone outgrew CI's time limit.
+fn run_segment_kills(backend: &str, group: fn(&str) -> bool) {
+    let points: Vec<_> = SEGMENT_KILLS.iter().filter(|(_, p)| group(p)).collect();
+    assert!(!points.is_empty());
+    for (mode, point) in points {
+        if backend == "sqlite" {
+            run_segments_kill("sqlite", None, mode, point);
+        } else {
+            let Some(db) = PgDb::create("leep_e2e") else {
+                return;
+            };
+            run_segments_kill("postgres", Some(db.url.clone()), mode, point);
+            drop(db);
+        }
+    }
+}
+
+fn changeset_v1_point(p: &str) -> bool {
+    !p.contains(':')
+}
+
+fn changeset_v2_point(p: &str) -> bool {
+    p.starts_with("changeset-v2:")
+}
+
+fn content_point(p: &str) -> bool {
+    p.starts_with("content-v1:") && !p.contains(":expire-")
+}
+
+fn content_expiry_point(p: &str) -> bool {
+    p.starts_with("content-v1:expire-")
+}
+
 #[test]
-fn killed_derived_segment_passes_lose_nothing_sqlite() {
-    for (mode, point) in SEGMENT_KILLS {
-        run_segments_kill("sqlite", None, mode, point);
+fn every_segment_kill_point_is_in_one_group() {
+    let groups: [fn(&str) -> bool; 4] = [
+        changeset_v1_point,
+        changeset_v2_point,
+        content_point,
+        content_expiry_point,
+    ];
+    for (_, p) in SEGMENT_KILLS {
+        assert_eq!(groups.iter().filter(|g| g(p)).count(), 1, "{p}");
     }
 }
 
 #[test]
+fn killed_derived_segment_passes_lose_nothing_sqlite() {
+    run_segment_kills("sqlite", changeset_v1_point);
+}
+
+#[test]
 fn killed_derived_segment_passes_lose_nothing_postgres() {
-    for (mode, point) in SEGMENT_KILLS {
-        let Some(db) = PgDb::create("leep_e2e") else {
-            return;
-        };
-        run_segments_kill("postgres", Some(db.url.clone()), mode, point);
-        drop(db);
-    }
+    run_segment_kills("postgres", changeset_v1_point);
+}
+
+#[test]
+fn killed_changeset_v2_segment_passes_lose_nothing_sqlite() {
+    run_segment_kills("sqlite", changeset_v2_point);
+}
+
+#[test]
+fn killed_changeset_v2_segment_passes_lose_nothing_postgres() {
+    run_segment_kills("postgres", changeset_v2_point);
+}
+
+#[test]
+fn killed_content_segment_passes_lose_nothing_sqlite() {
+    run_segment_kills("sqlite", content_point);
+}
+
+#[test]
+fn killed_content_segment_passes_lose_nothing_postgres() {
+    run_segment_kills("postgres", content_point);
+}
+
+#[test]
+fn killed_content_segment_expiry_loses_nothing_sqlite() {
+    run_segment_kills("sqlite", content_expiry_point);
+}
+
+#[test]
+fn killed_content_segment_expiry_loses_nothing_postgres() {
+    run_segment_kills("postgres", content_expiry_point);
 }
 
 // ---------------------------------------------------------------------------
