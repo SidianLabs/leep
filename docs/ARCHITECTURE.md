@@ -1120,7 +1120,13 @@ unbounded; every entry's targets are roots of the changeset sweep (ADR
 
 **Checkout** (`leep checkout`): the client resolves a rev to an id and lists
 files under the requested prefixes (`GET /v1/files`, in pages of 10,000). It then fetches the
-missing blobs through its local content-addressed cache and writes them. Only
+missing blobs through its local content-addressed cache and writes them. A
+server that lists the `blob-batch` feature is asked for many blobs per
+request (`POST /v1/blobs/batch`, up to 1024 blobs or 8 MiB an answer, a few
+requests in flight; ADR 0109), so a cold checkout is a handful of round trips
+rather than one per file; the client verifies each blob against its hash and
+leaves anything a batch did not bring to one `GET /v1/blobs/{hash}` per blob,
+which is also the only path against older servers. Only
 requested prefixes are materialized; other files are fetched on demand with
 `leep cat`.
 

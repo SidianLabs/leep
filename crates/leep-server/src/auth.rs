@@ -45,7 +45,8 @@ const TOKEN_BYTES: usize = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    /// GET endpoints, plus `POST /v1/blobs/missing` (a query).
+    /// GET endpoints, plus `POST /v1/blobs/missing` and `/v1/blobs/batch`
+    /// (queries).
     Read,
     /// Everything.
     Write,
@@ -571,12 +572,16 @@ impl Auth {
     }
 }
 
-/// Mutating requests need `write`. `POST /v1/blobs/missing` and `POST
-/// /v1/context` (ADR 0097) are queries, so a read token may call them.
+/// Mutating requests need `write`. `POST /v1/blobs/missing`, `POST
+/// /v1/blobs/batch` (ADR 0109) and `POST /v1/context` (ADR 0097) are
+/// queries, so a read token may call them.
 pub(crate) fn needs_write(method: &Method, path: &str) -> bool {
     match *method {
         Method::GET | Method::HEAD => false,
-        Method::POST => path != "/v1/blobs/missing" && path != "/v1/context",
+        Method::POST => !matches!(
+            path,
+            "/v1/blobs/missing" | "/v1/blobs/batch" | "/v1/context"
+        ),
         _ => true,
     }
 }
@@ -837,6 +842,7 @@ mod tests {
         assert!(!needs_write(&Method::GET, "/v1/search/main"));
         assert!(!needs_write(&Method::POST, "/v1/blobs/missing"));
         assert!(!needs_write(&Method::POST, "/v1/context"));
+        assert!(!needs_write(&Method::POST, "/v1/blobs/batch"));
         assert!(needs_write(&Method::POST, "/v1/land"));
         assert!(needs_write(&Method::POST, "/v1/changesets/abc/signatures"));
         assert!(needs_write(&Method::POST, "/v1/changesets/abc/reviews"));

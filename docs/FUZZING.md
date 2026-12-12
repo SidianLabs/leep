@@ -26,6 +26,7 @@ The targets run three ways:
 | `gc_rows` | `blob-claim`, `-condemned`, `-rescue` and `-doom` rows, the GC mark manifest and segments |
 | `skiplist_row` | the skiplist derived row |
 | `derived_segment` | the derived segment manifest, and an index and data blob pair parsed past their address checks; what decodes re-encodes to the same values (ADR 0104) |
+| `blob_batch` | the framed answer of `POST /v1/blobs/batch` (ADR 0109): decode never panics, and what decodes re-encodes to the same bytes |
 | `api_json` | every `/v1` request body, and the response types clients parse, as JSON |
 | `server_router` | the real axum router over a seeded in-memory repo, driven with arbitrary methods, paths, queries and bodies: anything below 500 is fine, 5xx is a bug |
 | `owners`, `review_policy`, `signing_keys`, `auth_tokens` | `OWNERS` files and the server's three config files |

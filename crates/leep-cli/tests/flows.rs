@@ -341,6 +341,87 @@ fn corrupt_download_is_rejected_and_not_cached() {
     assert!(!wc_dir.path().join("a.txt").exists());
 }
 
+#[test]
+fn checkout_downloads_blobs_in_batches_from_a_server_that_can() {
+    let mock = Mock::start();
+    let files: Vec<(String, String)> = (0..7)
+        .map(|i| (format!("f{i}.txt"), format!("file {i}\n")))
+        .collect();
+    let seed: Vec<(&str, &str, FileKind)> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str(), FileKind::Regular))
+        .collect();
+    mock.seed(None, &seed, &[]);
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.batch = true;
+        d.batch_cap = Some(2);
+        // Every per-blob GET fails: the checkout can only succeed by batch.
+        d.fail_blobs = d.blobs.keys().copied().collect();
+    }
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    for (p, b) in &files {
+        assert_eq!(read(&ctx, p), *b);
+    }
+    let d = mock.data.lock().unwrap();
+    // Up to 4 lists in parallel, each asked again for what a capped answer
+    // left out: 7 blobs at 2 an answer take at least 4 requests.
+    assert!(d.batches.len() >= 4, "{:?}", d.batches);
+    let asked: usize = d.batches.iter().map(Vec::len).sum();
+    assert!(asked < 7 * 4, "no blob asked for over and over: {asked}");
+}
+
+#[test]
+fn a_bad_batch_answer_falls_back_to_verified_single_downloads() {
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", FileKind::Regular),
+            ("b.txt", "b\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let bad = Hash::of_blob(b"a\n");
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.batch = true;
+        d.corrupt.insert(bad);
+    }
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // The batch's bad bytes are not kept; the single GET's are refused too.
+    let err = init_wc(&mock, wc_dir.path(), cache.path(), &[])
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("does not match"), "{err}");
+    let h = bad.to_hex();
+    assert!(!cache.path().join(&h[..2]).join(&h[2..]).exists());
+    assert!(!wc_dir.path().join("a.txt").exists());
+    // Once the server answers right, the checkout completes.
+    mock.data.lock().unwrap().corrupt.clear();
+    let wc2 = tempfile::tempdir().unwrap();
+    let ctx = init_wc(&mock, wc2.path(), cache.path(), &[]).unwrap();
+    assert_eq!(read(&ctx, "a.txt"), "a\n");
+}
+
+#[test]
+fn an_old_server_gets_no_batch_request() {
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", FileKind::Regular),
+            ("b.txt", "b\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    assert_eq!(read(&ctx, "b.txt"), "b\n");
+    assert!(mock.data.lock().unwrap().batches.is_empty());
+}
+
 mod auth {
     use super::*;
     use common::Tokens;

@@ -92,6 +92,10 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
         }
     }
 
+    // Many blobs to a request where the server can (ADR 0109); whatever
+    // that leaves out is fetched one by one below.
+    ctx.cache
+        .prefetch(&ctx.client, todo.iter().map(|(_, info)| info.content));
     // Everything that can fail without touching the disk happens first.
     for path in &stale {
         ctx.wc.abs_for_write(path)?;

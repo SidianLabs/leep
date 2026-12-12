@@ -726,6 +726,20 @@ impl Client {
             .map_err(|e| CliError::server(format!("download of blob {hash} failed: {e}")))
     }
 
+    /// One `POST /v1/blobs/batch` (ADR 0109): the answer's bytes, framed as
+    /// [`leep_core::blob_batch`] says and not yet verified. Only for a
+    /// server whose features name [`FEATURE_BLOB_BATCH`].
+    pub fn get_blobs(&self, hashes: &[Hash], max_bytes: Option<u64>) -> Result<Vec<u8>> {
+        let req = BlobBatchRequest {
+            hashes: hashes.to_vec(),
+            max_bytes,
+        };
+        let resp = self.send(self.http.post(self.url("/v1/blobs/batch")).json(&req))?;
+        resp.bytes()
+            .map(|b| b.to_vec())
+            .map_err(|e| CliError::server(format!("download of a blob batch failed: {e}")))
+    }
+
     /// Asks in requests of [`MISSING_BLOBS_CHUNK`] hashes, well under the
     /// server's cap and a read token's body limit.
     pub fn missing_blobs(&self, hashes: Vec<Hash>) -> Result<Vec<Hash>> {

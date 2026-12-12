@@ -312,6 +312,7 @@ pub fn router_with_read_classes(
         .route("/v1/ready", get(ready).with_state(ready_state))
         .route("/v1/whoami", get(whoami))
         .route("/v1/blobs/missing", post(missing_blobs))
+        .route("/v1/blobs/batch", post(blob_batch))
         .route("/v1/blobs/{hash}", get(get_blob).put(put_blob))
         .route("/v1/changesets", post(create_changeset))
         .route("/v1/changesets/{id}", get(get_changeset))
@@ -452,6 +453,7 @@ fn features() -> Vec<String> {
         leep_core::api::FEATURE_INDEXING_RETRY.into(),
         leep_core::api::FEATURE_CHANGESET_RESCUE.into(),
         leep_core::api::FEATURE_LAND_CLEAN_BLOBS.into(),
+        leep_core::api::FEATURE_BLOB_BATCH.into(),
     ]
 }
 
@@ -940,6 +942,58 @@ async fn missing_blobs(State(repo): S, body: Bytes) -> ApiResult<Json<MissingBlo
     }
     let missing = repo.missing_blobs(&req.hashes).await?;
     Ok(Json(MissingBlobsResponse { missing }))
+}
+
+/// Many blobs in one answer (ADR 0109), so a cold checkout is not one
+/// round trip per file. Blobs are read [`leep_core::store::GET_IN_FLIGHT`]
+/// at a time, and reading stops once the answer's byte budget is spent, so
+/// the server holds at most the budget plus one read's worth per request.
+/// A hash left out was not reached; the client asks for it again.
+async fn blob_batch(State(repo): S, body: Bytes) -> ApiResult<Response> {
+    let req: BlobBatchRequest = parse_json(&body)?;
+    if req.hashes.len() > MAX_BLOB_BATCH {
+        return Err(Error::Invalid(format!(
+            "at most {MAX_BLOB_BATCH} hashes per batch, got {}; split the list",
+            req.hashes.len()
+        ))
+        .into());
+    }
+    let budget = req
+        .max_bytes
+        .map_or(MAX_BLOB_BATCH_BYTES, |b| b.min(MAX_BLOB_BATCH_BYTES));
+    let mut seen = std::collections::HashSet::new();
+    let hashes: Vec<Hash> = req.hashes.into_iter().filter(|h| seen.insert(*h)).collect();
+    let answer = blob_batch_answer(&repo, &hashes, budget).await?;
+    Ok(octet_stream(Bytes::from(answer), []))
+}
+
+/// The framed answer for `hashes` (distinct), stopping before the blob that
+/// would take the blob bytes past `budget`, unless it is the first blob.
+async fn blob_batch_answer(repo: &Repo, hashes: &[Hash], budget: u64) -> ApiResult<Vec<u8>> {
+    let mut out = leep_core::blob_batch::Encoder::new();
+    let mut spent = 0u64;
+    let mut any_blob = false;
+    for chunk in hashes.chunks(leep_core::store::GET_IN_FLIGHT) {
+        let found = repo.read_contents(chunk).await?;
+        for (h, data) in chunk.iter().zip(found) {
+            match data {
+                None => out.missing(h),
+                Some(d) => {
+                    let size = d.len() as u64;
+                    if any_blob && spent.saturating_add(size) > budget {
+                        return Ok(out.finish());
+                    }
+                    out.blob(h, &d);
+                    spent += size;
+                    any_blob = true;
+                }
+            }
+        }
+        if spent >= budget {
+            break;
+        }
+    }
+    Ok(out.finish())
 }
 
 /// The creating token is recorded with the changeset (ADR 0086).

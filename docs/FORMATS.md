@@ -1707,6 +1707,29 @@ older server could name merged text it had only staged in memory, so a
 client that applied `clean` from it could hit `missing blob`. No `/v1`
 field, stored object or encoding changed.
 
+## Batched blob download (new endpoint and wire framing, ADR 0109)
+
+`POST /v1/blobs/batch` takes JSON `BlobBatchRequest { hashes, max_bytes }`
+(`max_bytes` optional, omitted when unset) and answers
+`application/octet-stream` framed by `leep_core::blob_batch`, version 1:
+
+| Part | Bytes |
+|---|---|
+| version | `0x01` |
+| blob record | `0x01`, hash (32), length (`u64` big-endian), the blob's bytes |
+| missing record | `0x02`, hash (32) |
+| end record | `0x00`, record count (`u32` big-endian); nothing may follow |
+
+Records follow the order of `hashes`, each hash at most once; a hash with no
+record was not reached within the byte budget. A decoder refuses the whole
+answer on any framing fault (another version, an unknown tag, a cut record,
+a count that does not match, trailing bytes, a hash twice). Golden bytes
+are asserted in `blob_batch::tests::golden_bytes`. A new layout gets a new
+version byte; servers answer version 1 only. `GET /v1/ready` lists
+`blob-batch` in `features`. Nothing stored and no existing endpoint or field
+changed; older clients never call it and the CLI asks only servers listing
+the feature.
+
 ## Fenced garbage collection (new derived kinds, no other format change)
 
 ADR 0012 adds the three GC kinds in the table above (`blob-claim-v1` already

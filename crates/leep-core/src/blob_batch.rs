@@ -1,0 +1,227 @@
+//! The body of a `POST /v1/blobs/batch` answer (ADR 0109): many blobs in one
+//! response, so a cold checkout waits on a few round trips instead of one
+//! per file.
+//!
+//! The answer is a version byte, then records, then an end record:
+//!
+//! - `0x01` blob: the 32-byte hash, the length as a big-endian `u64`, then
+//!   that many bytes;
+//! - `0x02` missing: the 32-byte hash of a blob the server does not have;
+//! - `0x00` end: the number of records before it, as a big-endian `u32`.
+//!
+//! Nothing may follow the end record. Records come in the order the hashes
+//! were asked for, each hash at most once; a hash the answer leaves out was
+//! not reached within the answer's byte budget and may be asked for again.
+//! The decoder checks framing only: a client must check that each blob's
+//! bytes hash to its hash ([`Hash::of_blob`]) and that it asked for it, and
+//! keep nothing else.
+
+use crate::{Error, Hash, Result};
+
+/// The format this module reads and writes.
+pub const VERSION: u8 = 1;
+
+const TAG_END: u8 = 0;
+const TAG_BLOB: u8 = 1;
+const TAG_MISSING: u8 = 2;
+
+/// Bytes a blob record adds to an answer besides the blob itself.
+pub const BLOB_OVERHEAD: usize = 1 + 32 + 8;
+
+/// One record of an answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry<'a> {
+    /// A blob's bytes as the server sent them, not yet verified.
+    Blob(Hash, &'a [u8]),
+    /// The server does not have this blob.
+    Missing(Hash),
+}
+
+impl Entry<'_> {
+    pub fn hash(&self) -> &Hash {
+        match self {
+            Entry::Blob(h, _) | Entry::Missing(h) => h,
+        }
+    }
+}
+
+/// Builds an answer record by record.
+#[derive(Debug)]
+pub struct Encoder {
+    buf: Vec<u8>,
+    records: u32,
+}
+
+impl Default for Encoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Encoder {
+    pub fn new() -> Self {
+        Encoder {
+            buf: vec![VERSION],
+            records: 0,
+        }
+    }
+
+    /// Bytes written so far, the end record left out.
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records == 0
+    }
+
+    pub fn blob(&mut self, hash: &Hash, data: &[u8]) {
+        self.buf.reserve(BLOB_OVERHEAD + data.len());
+        self.buf.push(TAG_BLOB);
+        self.buf.extend_from_slice(hash.as_bytes());
+        self.buf
+            .extend_from_slice(&(data.len() as u64).to_be_bytes());
+        self.buf.extend_from_slice(data);
+        self.records += 1;
+    }
+
+    pub fn missing(&mut self, hash: &Hash) {
+        self.buf.push(TAG_MISSING);
+        self.buf.extend_from_slice(hash.as_bytes());
+        self.records += 1;
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        self.buf.push(TAG_END);
+        self.buf.extend_from_slice(&self.records.to_be_bytes());
+        self.buf
+    }
+}
+
+/// The records of an answer, in order. Any framing fault (another version,
+/// an unknown tag, a cut record, a wrong count, bytes after the end, a hash
+/// twice) is [`Error::Invalid`]: an answer is taken whole or not at all.
+pub fn decode(bytes: &[u8]) -> Result<Vec<Entry<'_>>> {
+    let bad = |what: &str| Error::Invalid(format!("blob batch answer: {what}"));
+    let (&version, mut rest) = bytes.split_first().ok_or_else(|| bad("empty"))?;
+    if version != VERSION {
+        return Err(bad(&format!("unknown version {version}")));
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let (&tag, after) = rest.split_first().ok_or_else(|| bad("no end record"))?;
+        rest = after;
+        let entry = match tag {
+            TAG_END => {
+                let (count, after) = take::<4>(rest).ok_or_else(|| bad("cut end record"))?;
+                if !after.is_empty() {
+                    return Err(bad("bytes after the end record"));
+                }
+                if u32::from_be_bytes(count) as usize != out.len() {
+                    return Err(bad("record count does not match"));
+                }
+                return Ok(out);
+            }
+            TAG_BLOB => {
+                let (h, after) = take::<32>(rest).ok_or_else(|| bad("cut blob record"))?;
+                let (len, after) = take::<8>(after).ok_or_else(|| bad("cut blob record"))?;
+                let len = usize::try_from(u64::from_be_bytes(len))
+                    .ok()
+                    .filter(|&n| n <= after.len())
+                    .ok_or_else(|| bad("cut blob record"))?;
+                let (data, after) = after.split_at(len);
+                rest = after;
+                Entry::Blob(Hash(h), data)
+            }
+            TAG_MISSING => {
+                let (h, after) = take::<32>(rest).ok_or_else(|| bad("cut missing record"))?;
+                rest = after;
+                Entry::Missing(Hash(h))
+            }
+            t => return Err(bad(&format!("unknown record tag {t}"))),
+        };
+        if !seen.insert(*entry.hash()) {
+            return Err(bad(&format!("{} answered twice", entry.hash())));
+        }
+        out.push(entry);
+    }
+}
+
+fn take<const N: usize>(b: &[u8]) -> Option<([u8; N], &[u8])> {
+    let head = b.get(..N)?;
+    Some((head.try_into().ok()?, &b[N..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let (a, b) = (Hash::of_blob(b"a"), Hash::of_blob(b""));
+        let gone = Hash::of_blob(b"gone");
+        let mut e = Encoder::new();
+        assert!(e.is_empty());
+        e.blob(&a, b"a");
+        e.missing(&gone);
+        e.blob(&b, b"");
+        let bytes = e.finish();
+        assert_eq!(
+            decode(&bytes).unwrap(),
+            [
+                Entry::Blob(a, b"a"),
+                Entry::Missing(gone),
+                Entry::Blob(b, b"")
+            ]
+        );
+        assert_eq!(decode(&Encoder::new().finish()).unwrap(), []);
+    }
+
+    /// The layout is a wire format: these bytes must keep decoding.
+    #[test]
+    fn golden_bytes() {
+        let h = Hash([7; 32]);
+        let mut e = Encoder::new();
+        e.blob(&h, b"hi");
+        let mut want = vec![1, 1];
+        want.extend([7; 32]);
+        want.extend([0, 0, 0, 0, 0, 0, 0, 2]);
+        want.extend(b"hi");
+        want.extend([0, 0, 0, 0, 1]);
+        assert_eq!(e.finish(), want);
+    }
+
+    #[test]
+    fn framing_faults_are_refused() {
+        let h = Hash::of_blob(b"x");
+        let mut e = Encoder::new();
+        e.blob(&h, b"x");
+        let good = e.finish();
+        // Every cut is refused, never read as a shorter answer.
+        for n in 0..good.len() {
+            assert!(decode(&good[..n]).is_err(), "cut at {n}");
+        }
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert!(decode(&trailing).is_err());
+        let mut version = good.clone();
+        version[0] = 2;
+        assert!(decode(&version).is_err());
+        let mut tag = good.clone();
+        tag[1] = 9;
+        assert!(decode(&tag).is_err());
+        let mut count = good.clone();
+        *count.last_mut().unwrap() = 2;
+        assert!(decode(&count).is_err());
+        let mut twice = Encoder::new();
+        twice.blob(&h, b"x");
+        twice.missing(&h);
+        assert!(decode(&twice.finish()).is_err());
+        // A length past the end, even one that overflows usize.
+        let mut huge = vec![1, 1];
+        huge.extend([0; 32]);
+        huge.extend(u64::MAX.to_be_bytes());
+        assert!(decode(&huge).is_err());
+    }
+}
