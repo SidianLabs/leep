@@ -229,6 +229,7 @@ fn repack_beside_a_server_changes_no_answer() {
     let r2 = repack(&stores, &[]);
     assert_eq!(r2["mode"], "incremental", "{r2}");
     assert_eq!(r2["changesets"], 2, "{r2}");
+    assert_eq!(r2["walk_truncated"], false, "{r2}");
     assert_eq!(r2["objects"].as_u64().unwrap(), new_loose, "{r2}");
     assert_eq!(
         (r2["packs_merged"].as_u64(), r2["packs_after"].as_u64()),

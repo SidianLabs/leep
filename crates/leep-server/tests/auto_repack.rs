@@ -1068,6 +1068,96 @@ async fn a_walk_cut_short_is_neither_remembered_nor_repeated_at_once() {
     assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "cut short").await;
 }
 
+/// A delta run whose walk is cut short (here by its changeset limit) still
+/// runs, packing what the walk missed whole, and says so in the tick's
+/// report; one whose walk reaches all it should does not.
+#[tokio::test]
+async fn a_delta_run_reports_a_walk_cut_short() {
+    for (limit, cut) in [(4, true), (usize::MAX, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fs_store(dir.path());
+        let meta = Arc::new(MemoryMetaStore::new());
+        let repo = Repo::new(Arc::new(store.clone()), meta.clone());
+        import(&repo, &meta, 10).await;
+        let mut bg = task(
+            &store,
+            &meta,
+            opts(AutoRepackOptions {
+                walk_limit: limit,
+                ..no_consolidation()
+            }),
+        );
+        let tick = bg.tick().await.unwrap();
+        assert_eq!(tick.auto_walk_truncated, cut, "limit {limit}");
+        let r = ran(tick.auto);
+        assert!(r.whole > 0 && r.deltas > 0, "{r:?}");
+        bg.finish_all().await.unwrap();
+        assert_eq!(store.loose_stats().unwrap(), (0, 0), "all packed");
+        // The next tick runs nothing, so reports no walk.
+        let tick = bg.tick().await.unwrap();
+        assert_eq!(
+            (tick.auto, tick.auto_walk_truncated),
+            (AutoOutcome::Nothing, false)
+        );
+        assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "cut").await;
+    }
+}
+
+/// A consolidation walk stopped only by its changeset limit is exact for
+/// the changesets it took, and a walk again from the same refs takes the
+/// same ones: unlike one
+/// cut short by damage, it is remembered. Its figure stands past the
+/// back-off a walk cut short gets, and the pack a run writes from it is
+/// not walked again.
+#[tokio::test(start_paused = true)]
+async fn a_consolidation_walk_stopped_by_the_limit_is_remembered() {
+    // Below the ratio, an age rule (a day away) lets the walk judge.
+    let limited = |ratio| AutoRepackOptions {
+        walk_limit: 6,
+        consolidate: Some(ConsolidateOptions {
+            ratio,
+            age: Some(Duration::from_secs(86_400)),
+            min_gain: 1,
+            ..ConsolidateOptions::default()
+        }),
+        ..eager()
+    };
+    let walks = |o: ConsolidateOutcome| match o {
+        ConsolidateOutcome::Below { walked, .. } => walked,
+        ConsolidateOutcome::Nothing => 0,
+        other => panic!("expected a judgement, got {other:?}"),
+    };
+    // Below the ratio: the judgement stands, past a minute and longer.
+    let dir = tempfile::tempdir().unwrap();
+    let (store, meta, _) = heads_world(dir.path(), 2).await;
+    let copy = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), copy.path());
+    let mut bg = task(&store, &meta, opts(limited(1)));
+    let tick = bg.tick().await.unwrap();
+    let ConsolidateOutcome::Below { gain, walked } = tick.consolidate else {
+        panic!("{:?}", tick.consolidate)
+    };
+    assert!(gain > 0 && walked == 6, "{gain} {walked}");
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert_eq!(walks(bg.tick().await.unwrap().consolidate), 0);
+    }
+
+    // Run: the pack it writes is not walked again either.
+    let store = fs_store(copy.path());
+    let mut bg = task(&store, &meta, opts(limited(u64::MAX)));
+    let tick = bg.tick().await.unwrap();
+    assert_eq!(tick.auto, AutoOutcome::Nothing);
+    let (_, _, walked) = consolidated(tick.consolidate);
+    assert!(walked > 0);
+    bg.finish_all().await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(walks(bg.tick().await.unwrap().consolidate), 0);
+        tokio::time::advance(Duration::from_secs(600)).await;
+    }
+    assert_main_readable(Arc::new(FsBlobStore::new(copy.path())), &meta, "limit").await;
+}
+
 /// After each delta run the consolidation judges the packs again, but walks
 /// only once the whole bytes written since its last walk reach an eighth of
 /// the ratio rule's floor: otherwise each run would walk all the history

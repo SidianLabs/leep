@@ -151,6 +151,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_repack_auto_seconds` | histogram | none | Time of each automatic delta repack: walk, write and publish. |
 | `leep_repack_auto_input_bytes_total` / `leep_repack_auto_delta_bytes_total` | counter | none | Bytes that waited (loose files and whole packs) and pack bytes written for them. Their ratio is the compression the runs achieve. |
 | `leep_repack_auto_objects_total` | counter | none | Objects the automatic runs wrote. |
+| `leep_repack_auto_walks_truncated_total` / `leep_repack_consolidate_walks_truncated_total` | counter | none | Walks for delta bases cut short: by a tree they could not read or derive (a warning names the first), by the cap on derived nodes, or by `walk_limit` (logged apart). The run goes on and packs what the walk missed whole, so compression suffers, not correctness. An occasional count can be a lazy tree node that no longer derives (evicted from the caches that derive it), and clears on its own; steady growth is the signal: damaged history (`leep-server verify`) or history past the walk limit (2,000,000 changesets). |
 | `leep_repack_auto_waiting_objects` / `leep_repack_auto_waiting_bytes` | gauge | none | Objects (and their bytes on disk) waiting to be compressed at the last check: loose, or in packs written whole. Falls to near zero after each run; climbing past the thresholds means runs are held or failing. |
 | `leep_repack_consolidate_runs_total` | counter | `outcome` = `ran`, `error`, `held` | Consolidations of the delta packs (ADR 0107). `held`: due, but other cleanups wait on too many bytes, or another repack holds the store. An error is logged and retried at the next check. |
 | `leep_repack_left_loose_objects`, `leep_repack_left_loose_bytes` | gauge | | Segment blobs (derived-data and GC mark segments) loose at the last check, left out of packing (ADR 0108). GC is what bounds them: they grow between GC runs and fall when GC deletes retired segments. |
@@ -2846,6 +2847,12 @@ such a pack stay whole until a `leep-server repack --full`. Raise the limit
 if the volume has room for the pack twice over for the fence and a rewrite
 of that size at the lowest priority suits you; otherwise schedule
 `repack --full` (monthly, say) on such stores.
+
+**History past the walk limit.** Consolidation walks at most 2,000,000
+changesets back. On a longer history the server logs "the consolidation's
+walk reached its changeset limit" once per largest pack and process, and
+whole frames older than that stay whole until a `leep-server repack
+--full`.
 
 **After upgrading an existing store** nothing needs to be run: once nothing
 waits, the first consolidation check walks the delta packs' history (within

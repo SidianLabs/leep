@@ -103,9 +103,12 @@ down the nodes a derivation from the nearest stored tree builds:
 - A root the walk cannot read (a corrupt node, a failed read) or derive
   ends the walk at that changeset, instead of failing every repack: the
   walk only orders the repack, which still packs what it misses, whole.
-  The root of a first parent at the walk's boundary that cannot be read
-  is only lost as a base for its child's objects. One warning per walk
-  counts them.
+  A first parent's node the walk cannot read or finds missing is only
+  lost as a base: for its child's objects, and for the child's node
+  itself, which a repack (or the gain's measure) could not read it
+  against either; the node takes the last node the walk met at its path
+  instead, if that is another. One warning per walk counts them. Other
+  read errors still fail the walk.
 - A walk cut short any of these ways says so (`PackOrder::truncated`). The
   consolidation then remembers no figure for `L`, and a pack it writes
   from such a walk is not recorded as saving nothing, so its history is
@@ -114,6 +117,19 @@ down the nodes a derivation from the nearest stored tree builds:
   hours, as after a failed walk), so a walk that stops early every time
   is not repeated over up to `walk_limit` changesets at every check. Such
   an under-count below the age rule's floor does not restart its clock.
+- A walk stopped by `walk_limit` with a changeset it would have taken
+  left says so apart (`PackOrder::limited`). It is logged and counted
+  like a walk cut short, but its figures are remembered: they are exact
+  for the `walk_limit` changesets it took, and a walk again from the same
+  refs (depth first) takes the same ones. The server logs once per
+  largest pack that whole frames past the limit stay whole until a
+  `leep-server repack --full`.
+  In one narrow case a walk stopped only by the limit can still read as
+  truncated: with history past the limit, a lazy parent just past it
+  whose sub-node has been evicted from both the lazy node cache and
+  `node_origins` no longer derives, and is lost as a base. The walk then
+  backs off as a walk cut short does, until a later walk does not meet
+  that node; it is transient and bounded by the 6-hour back-off.
 
 The cost a walk adds is one read per root where it would have stopped,
 and one derivation per lazy head, which reads the stored directories on
@@ -124,7 +140,8 @@ history, and `leep-derive` gains no backend dependency.
 ### 3. The largest pack's own frames, and upgrades
 Frames whole inside `L` (left there by older tiered merges or geometric
 folds, or by servers before this change) are judged once per pack and
-process: the first judgement of a pack as `L` walks its history too (it is
+process (again after a back-off if the walk was cut short), up to
+`walk_limit` changesets back: the first judgement of a pack as `L` walks its history too (it is
 then also `wanted` and `walk_through`), and records what its own frames
 would save. While `L` stays the largest pack, later walks stop at it and
 add that recorded figure. A consolidation that included `L` writes a pack

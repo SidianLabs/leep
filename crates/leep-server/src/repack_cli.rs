@@ -176,6 +176,12 @@ pub async fn run_repack(meta: &str, blobs: &str, args: RepackArgs) -> anyhow::Re
         _ => leep_derive::pack_order::pack_order(&repo).await?,
     };
     let walked = started.elapsed();
+    if order.truncated || order.limited {
+        tracing::warn!(
+            changesets = order.changesets,
+            "the walk for delta bases was cut short; the objects it missed are packed whole"
+        );
+    }
     tracing::info!(
         changesets = order.changesets,
         objects = order.objects.len(),
@@ -192,7 +198,10 @@ pub async fn run_repack(meta: &str, blobs: &str, args: RepackArgs) -> anyhow::Re
         leave_loose: super::leave_segments_loose(args.repack_leave_segments_loose),
         ..RepackOptions::default()
     };
-    let changesets = order.changesets;
+    let walk = Walk {
+        changesets: order.changesets,
+        truncated: order.truncated || order.limited,
+    };
     let published = target.publish(order.objects, opts).await?;
     let written = started.elapsed();
     tracing::info!(fence = ?args.fence, "published; waiting out the fence before cleanup");
@@ -210,11 +219,18 @@ pub async fn run_repack(meta: &str, blobs: &str, args: RepackArgs) -> anyhow::Re
         total,
     };
     if args.json {
-        outln!("{}", json(&report, full, changesets, &timing));
+        outln!("{}", json(&report, full, &walk, &timing));
     } else {
-        print_report(&report, full, changesets, &timing);
+        print_report(&report, full, &walk, &timing);
     }
     Ok(())
+}
+
+/// What the walk for delta bases did.
+struct Walk {
+    changesets: u64,
+    /// `PackOrder::truncated` or `limited`: fewer objects got a base than could.
+    truncated: bool,
 }
 
 struct Timing {
@@ -225,10 +241,11 @@ struct Timing {
     total: Duration,
 }
 
-fn json(r: &RepackReport, full: bool, changesets: u64, t: &Timing) -> serde_json::Value {
+fn json(r: &RepackReport, full: bool, w: &Walk, t: &Timing) -> serde_json::Value {
     serde_json::json!({
         "mode": if full { "full" } else { "incremental" },
-        "changesets": changesets,
+        "changesets": w.changesets,
+        "walk_truncated": w.truncated,
         "loose_before": r.loose_before,
         "loose_bytes_before": r.loose_bytes_before,
         "packs_before": r.packs_before,
@@ -267,7 +284,7 @@ fn json(r: &RepackReport, full: bool, changesets: u64, t: &Timing) -> serde_json
     })
 }
 
-fn print_report(r: &RepackReport, full: bool, changesets: u64, t: &Timing) {
+fn print_report(r: &RepackReport, full: bool, w: &Walk, t: &Timing) {
     outln!(
         "mode: {}",
         if full {
@@ -276,7 +293,10 @@ fn print_report(r: &RepackReport, full: bool, changesets: u64, t: &Timing) {
             "incremental (loose objects and whole packs, merging packs by the geometric rule)"
         }
     );
-    outln!("changesets walked: {changesets}");
+    outln!("changesets walked: {}", w.changesets);
+    if w.truncated {
+        outln!("walk cut short (see the warnings logged): the objects it missed were packed whole");
+    }
     outln!(
         "before: {} loose objects ({} bytes), {} packs ({} objects, {} bytes)",
         r.loose_before,
@@ -358,4 +378,30 @@ fn print_report(r: &RepackReport, full: bool, changesets: u64, t: &Timing) {
         t.fence.as_secs_f64(),
         t.cleanup.as_secs_f64()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_json_report_says_whether_the_walk_was_cut_short() {
+        let t = Timing {
+            walk: Duration::ZERO,
+            write: Duration::ZERO,
+            fence: Duration::ZERO,
+            cleanup: Duration::ZERO,
+            total: Duration::ZERO,
+        };
+        let r = RepackReport::default();
+        for truncated in [false, true] {
+            let w = Walk {
+                changesets: 3,
+                truncated,
+            };
+            let j = json(&r, false, &w, &t);
+            assert_eq!(j["walk_truncated"], truncated, "{j}");
+            assert_eq!(j["changesets"], 3, "{j}");
+        }
+    }
 }

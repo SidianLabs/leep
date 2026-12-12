@@ -1399,10 +1399,14 @@ stack's members, a head moved by a plain ref update), it goes through
 that changeset's derived nodes, kept by the walk (a hard cap of 256 MiB)
 and listed only if stored since; a node based on an unstored one takes
 its base, and a tree it cannot read or derive ends the walk there (or,
-a parent's, is lost as a base) with a warning. A walk cut short is flagged (`PackOrder::truncated`): its
-figures are not remembered for the pack and stand only for a back-off
-(as a failed walk's). The largest pack's own
-history is walked once per pack and process, which finds frames older
+a parent's, is lost as a base) with a warning. A walk cut short so is
+flagged (`PackOrder::truncated`), logged and counted: its figures are not
+remembered for the pack and stand only for a back-off (as a failed
+walk's). A walk stopped by `walk_limit` is flagged apart
+(`PackOrder::limited`), logged and counted, but remembered: a walk again
+from the same refs takes the same changesets. The largest pack's own history (up to
+`walk_limit` changesets) is walked once per pack and process, or again
+after a back-off if cut short, which finds frames older
 merges left whole next to their bases, so upgraded stores need no manual
 `repack --full`. A delta run also compresses again the whole frames of the
 land and import packs it takes (level 1) instead of copying them.
