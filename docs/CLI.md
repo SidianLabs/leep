@@ -688,3 +688,7 @@ print their normal JSON result and exit 5 rather than an error.
   not a terminal, so `id=$(leep commit -m ...)` works, with
   `committed ID (N files)` on stderr; on a terminal it prints that one line
   only.
+- **In a remote sandbox** (a cloud coding session, a CI runner): getting
+  the CLI, passing the token through the environment, network allow-lists,
+  sparse checkouts and landing for review are in
+  [CLOUD-AGENTS.md](CLOUD-AGENTS.md).
