@@ -908,6 +908,20 @@ impl Repo {
         }
     }
 
+    /// `by` spawned (`agent.spawned`) or revoked (`agent.revoked`) the
+    /// delegated identity `name` (ADR 0112): the audit trail's live half;
+    /// the identity's row keeps who and when for good.
+    pub fn agent_event(&self, kind: EventKind, by: &str, name: &str) {
+        self.emit(
+            kind,
+            None,
+            by,
+            format!("agent:{name}"),
+            Vec::new(),
+            &EventFacts::default(),
+        );
+    }
+
     /// `by` endorsed note `n` (ADR 0098): `note.endorsed`. For the
     /// endorsement route to call once its update succeeded.
     pub fn note_endorsed_event(&self, n: &NoteEntry, by: &str) {

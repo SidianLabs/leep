@@ -6,6 +6,7 @@
 //! advisory and expiring, and never changes a land. See
 //! `docs/ARCHITECTURE.md`.
 
+pub mod agent;
 pub mod api;
 pub mod blob_batch;
 pub mod build;

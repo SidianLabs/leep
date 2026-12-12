@@ -1058,6 +1058,13 @@ pub trait MetaStore: Send + Sync + 'static {
         None
     }
 
+    /// The delegated identity store kept beside this store's tables, if
+    /// its schema has one (ADR 0112). Without one, tokens cannot spawn and
+    /// only tokens-file entries authenticate.
+    fn identity_store(&self) -> Option<std::sync::Arc<dyn crate::agent::IdentityStore>> {
+        None
+    }
+
     /// Whether the review request methods below work (ADR 0086). Without
     /// them the server answers the review request endpoints with 400 and
     /// lands close nothing.

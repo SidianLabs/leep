@@ -392,6 +392,7 @@ impl ReloadReport {
                 review_changed = ?t.review_changed,
                 checks_changed = ?t.checks_changed,
                 kind_changed = ?t.kind_changed,
+                grants_changed = ?t.grants_changed,
                 "tokens changed"
             );
         }

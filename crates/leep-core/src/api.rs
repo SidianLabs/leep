@@ -4,7 +4,10 @@
 //! | Method | Path | Request | Response |
 //! |---|---|---|---|
 //! | GET  | `/v1/health` | – | `"ok"` (liveness: the process is up and serving HTTP; checks nothing else) |
-//! | GET  | `/v1/whoami` | – | [`WhoAmIResponse`] (the calling token's name, role, optional `author`, and the checks it may post; null when authentication is off) |
+//! | GET  | `/v1/whoami` | – | [`WhoAmIResponse`] (the calling token's name, role, optional `author`, and the checks it may post; null when authentication is off; with `lineage`, `grants` and `expires`, ADR 0112) |
+//! | POST | `/v1/agents` | [`SpawnAgentRequest`] | [`SpawnAgentResponse`] (create the child identity `<caller>/<name>` and return its token, once; needs the `spawn` grant; 422 `forbidden`-free policy refusal naming the rule when a grant would be wider than the caller's; 409 when the name was ever used; ADR 0112) |
+//! | GET  | `/v1/agents` | `?after=NAME&limit=N` | [`ListAgentsResponse`] (the caller's descendants, revoked and expired ones too, by name; ADR 0112) |
+//! | DELETE | `/v1/agents/{name}` | – | [`RevokeAgentResponse`] (revoke a descendant, named in full or relative to the caller, and every descendant of it; 404 for a name that is not the caller's descendant; ADR 0112) |
 //! | GET  | `/v1/ready` | – | [`ReadyResponse`] (readiness: 200 `{"status":"ready","features":[...]}` when the metadata and blob stores each answered a cheap read within the server's ready timeout, else 503 with `failed` naming the stores; `features` lists optional behaviours such as `land-id`, ADR 0057) |
 //! | PUT  | `/v1/blobs/{hash}` | raw bytes | 204; 400 if `Hash::of_blob(body) != hash` |
 //! | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
@@ -347,9 +350,17 @@ pub mod error_code {
     /// 401: the token is known but past its `expires` (ADR 0007). Fetch a
     /// new token; retrying with this one will not help.
     pub const TOKEN_EXPIRED: &str = "token_expired";
+    /// 401: a delegated identity (ADR 0112) that was revoked, or whose
+    /// root token is gone, expired or may no longer spawn. Ask the identity
+    /// that spawned it for a new one.
+    pub const TOKEN_REVOKED: &str = "token_revoked";
     /// 403: a `read` token on a write, or a `"review": false` token posting
     /// a review (ADR 0011).
     pub const FORBIDDEN: &str = "forbidden";
+    /// 403: the identity's ref patterns or path scopes (ADR 0112) do not
+    /// cover what the request would land, move or attest; the message names
+    /// the rule and the scope.
+    pub const OUT_OF_SCOPE: &str = "out_of_scope";
     /// 404: a land onto a missing ref with `create: false`
     /// ([`crate::refname::MISSING_REF_MARKER`]).
     pub const REF_MISSING: &str = "ref_missing";
@@ -402,7 +413,9 @@ pub mod error_code {
         INVALID,
         UNAUTHORIZED,
         TOKEN_EXPIRED,
+        TOKEN_REVOKED,
         FORBIDDEN,
+        OUT_OF_SCOPE,
         REF_MISSING,
         NOT_FOUND,
         TIMEOUT,
@@ -551,6 +564,98 @@ pub struct WhoAmIResponse {
     /// CI client ask `leep checks pending` what is left to run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
+    /// The identity's lineage, root (a tokens-file entry) first and the
+    /// caller last (ADR 0112); absent from older servers and without
+    /// authentication.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lineage: Vec<String>,
+    /// Everything the identity may do (ADR 0112).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<crate::agent::Grants>,
+    /// When the token stops working, unix seconds; absent when it never
+    /// does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
+}
+
+/// Body of `POST /v1/agents` (ADR 0112). Absent `role`, `refs` and
+/// `paths` inherit the caller's; absent `checks`, `review` and `spawn`
+/// grant nothing; absent `ttl` is an hour or the caller's remaining life.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnAgentRequest {
+    /// One name segment: lowercase letters, digits and `-`.
+    pub name: String,
+    /// Seconds the identity lives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<bool>,
+    /// May review for a principal it names (ADR 0063); only if the caller
+    /// may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_for: Option<bool>,
+    /// The GitHub login the identity stands for, for the git mirror to
+    /// map logins to identities (ADR 0114). Not a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
+}
+
+/// One delegated identity, as `GET /v1/agents` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    /// The full name, `root/.../self`.
+    pub name: String,
+    /// Who spawned it.
+    pub parent: String,
+    /// `live`, `expired` or `revoked`.
+    pub state: String,
+    pub grants: crate::agent::Grants,
+    /// Unix seconds.
+    pub created: i64,
+    pub expires: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
+}
+
+/// Body of a `POST /v1/agents` answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnAgentResponse {
+    pub agent: AgentInfo,
+    /// The bearer token, shown this once: only its digest is stored.
+    pub token: String,
+    /// Root first, the new identity last.
+    pub lineage: Vec<String>,
+}
+
+/// Body of `GET /v1/agents`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListAgentsResponse {
+    pub agents: Vec<AgentInfo>,
+    /// Pass as `after` for the next page; absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// Body of a `DELETE /v1/agents/{name}` answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeAgentResponse {
+    /// Every identity this revoked, sorted: the one named and its live
+    /// descendants. Empty when all of them already were.
+    pub revoked: Vec<String>,
 }
 
 /// Body of `GET /v1/ready`. `status` is `ready` (HTTP 200) or `not ready`
@@ -2787,6 +2892,7 @@ mod tests {
             author: None,
             kind: None,
             checks: vec![],
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(v, serde_json::json!({ "name": "ci", "role": "write" }));
@@ -2796,8 +2902,21 @@ mod tests {
             author: Some("Bo <bo@example.com>".into()),
             kind: Some("human".into()),
             checks: vec!["clippy".into(), "test".into()],
+            lineage: vec!["bo".into()],
+            grants: Some(crate::agent::Grants {
+                role: "write".into(),
+                spawn: true,
+                ..Default::default()
+            }),
+            expires: Some(1_900_000_000),
         })
         .unwrap();
+        assert_eq!(v["lineage"], serde_json::json!(["bo"]));
+        assert_eq!(
+            v["grants"],
+            serde_json::json!({ "role": "write", "review": false, "spawn": true })
+        );
+        assert_eq!(v["expires"], 1_900_000_000);
         assert_eq!(v["author"], "Bo <bo@example.com>");
         assert_eq!(v["kind"], "human");
         assert_eq!(v["checks"], serde_json::json!(["clippy", "test"]));

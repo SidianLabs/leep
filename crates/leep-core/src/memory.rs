@@ -123,6 +123,8 @@ pub struct MemoryMetaStore {
     review_requests: Mutex<BTreeMap<u64, ReviewRequest>>,
     /// Sessions (ADR 0095), handed out by `coord_store`.
     coord: Arc<MemoryCoordStore>,
+    /// Delegated identities (ADR 0112), handed out by `identity_store`.
+    identities: Arc<crate::agent::MemoryIdentityStore>,
 }
 
 /// The clock land leases are judged by, in milliseconds. The system clock
@@ -378,6 +380,10 @@ impl MetaStore for MemoryMetaStore {
 
     fn coord_store(&self) -> Option<Arc<dyn crate::coord::CoordStore>> {
         Some(self.coord.clone())
+    }
+
+    fn identity_store(&self) -> Option<Arc<dyn crate::agent::IdentityStore>> {
+        Some(self.identities.clone())
     }
 
     fn supports_review_requests(&self) -> bool {

@@ -39,6 +39,7 @@ fn start(with_endpoints: bool) -> (String, Shared) {
                 author: None,
                 kind: None,
                 checks: vec![],
+                ..Default::default()
             })
         }),
     );
