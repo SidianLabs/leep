@@ -2889,6 +2889,12 @@ fn a_fake_ci_loop_promotes_green_and_narrows_suspects_to_a_planted_break() {
     let out = alice.run(root, &["checks", "ref", "main"]);
     assert_eq!(out.status.code(), Some(1), "red exits 1");
     assert!(stdout(&out).contains("is red since"), "{}", stdout(&out));
+    // The head's own results, so a ref without a policy shows CI's verdict too.
+    assert!(
+        stdout(&out).contains("head:\n  fail  test") && stdout(&out).contains("by ci-test"),
+        "{}",
+        stdout(&out)
+    );
 
     // The suspects: every land above green.
     let c = alice.json(root, &["checks", "culprits", "main"]);
