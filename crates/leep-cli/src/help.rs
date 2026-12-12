@@ -165,6 +165,7 @@ Examples:
   leep note add src/auth/token.rs --kind gotcha -t \"Refresh races the cache\" --lines 40:58
   leep note add --changeset main -t \"This broke the nightly\" -b \"See the red run\"
   leep note list src/auth/token.rs      # notes on the file and directories above it
+  leep note list --changeset @ --long   # notes on your base changeset, bodies too
   leep note show 12
   leep note retract 12                  # only the author may
   leep note report 13                   # an agent's note is hidden at once

@@ -41,7 +41,8 @@ pub struct AddArgs {
     /// The file or directory the note is about.
     #[arg(required_unless_present = "changeset", conflicts_with = "changeset")]
     pub path: Option<String>,
-    /// The changeset the note is about instead (an id, short id or ref).
+    /// The changeset the note is about instead: `@` (your working copy's
+    /// base), an id, a short id or a ref, with `~N` / `^N` if you like.
     #[arg(long, value_name = "REV")]
     pub changeset: Option<String>,
     /// finding, gotcha, decision or howto.
@@ -72,7 +73,7 @@ pub struct AddArgs {
 pub struct ListArgs {
     /// Notes on this path and on the directories above it.
     pub path: Option<String>,
-    /// Notes on this changeset (an id, short id or ref).
+    /// Notes on this changeset: `@`, an id, a short id or a ref.
     #[arg(long, value_name = "REV", conflicts_with = "path")]
     pub changeset: Option<String>,
     /// Only notes of this principal (token name).
@@ -94,6 +95,10 @@ pub struct ListArgs {
     /// Show at most this many (default 50, at most 100).
     #[arg(short = 'n', long, value_name = "N")]
     pub limit: Option<usize>,
+    /// Show each note in full, as `note show` does: body, model, session
+    /// and expiry.
+    #[arg(short = 'l', long, visible_alias = "bodies")]
+    pub long: bool,
 }
 
 #[derive(Args, Debug)]
@@ -173,8 +178,11 @@ pub fn run(r: &Remote, cmd: &NoteCmd) -> Result<i32> {
     }
 }
 
+/// A revision as every other command reads it ([`Remote::resolve`]): `@`
+/// is the working copy's base, which only this side knows, so the server
+/// is never asked for it.
 fn changeset(r: &Remote, rev: &str) -> Result<String> {
-    Ok(r.client.resolve_rev(rev)?.0.to_string())
+    Ok(r.resolve(rev)?.to_string())
 }
 
 fn add(r: &Remote, a: &AddArgs) -> Result<i32> {
@@ -254,7 +262,7 @@ fn list(r: &Remote, a: &ListArgs) -> Result<i32> {
         return Ok(0);
     }
     for n in &resp.notes {
-        for line in note_lines(n, false) {
+        for line in note_lines(n, a.long) {
             outln!("{line}");
         }
     }
