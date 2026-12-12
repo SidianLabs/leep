@@ -9,7 +9,7 @@ use clap::Args;
 use super::{print_json, Ctx};
 use crate::cache::Cache;
 use crate::client::Client;
-use crate::error::Result;
+use crate::error::{CliError, Result};
 use crate::fmt::{plural, short};
 use crate::materialize::{list_files, materialize, prune_empty_dirs};
 use crate::state::{normalize_prefix, Config, WorkCopy};
@@ -43,6 +43,9 @@ pub fn run(
     let client = Client::with_token(server, token.as_deref());
     // Ask first so an unreachable server does not leave a half-made `.leep`.
     let head = client.get_ref(&args.target_ref)?.target;
+    if head.is_none() {
+        refuse_changeset_ref(&client, &args.target_ref)?;
+    }
     let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
     fs::create_dir_all(&dir)?;
     let root = fs::canonicalize(&dir)?;
@@ -110,6 +113,22 @@ pub fn run(
         ),
     }
     Ok((ctx, 0))
+}
+
+/// `--ref` names the ref `land` moves, so a changeset id there would give an
+/// empty checkout whose first land creates a ref named after the hash. A ref
+/// that exists wins, so only a missing one is checked.
+fn refuse_changeset_ref(client: &Client, target_ref: &str) -> Result<()> {
+    if !leep_core::prefix::looks_like_prefix(target_ref) {
+        return Ok(());
+    }
+    match client.resolve_rev(target_ref) {
+        Ok((id, _)) => Err(CliError::user(format!(
+            "--ref {target_ref} is a changeset, not a ref; init with the ref \
+             to land on (e.g. `leep init --ref main`), then `leep checkout {id}`"
+        ))),
+        Err(_) => Ok(()),
+    }
 }
 
 /// Put the directory back as `init` found it after a failed checkout: remove

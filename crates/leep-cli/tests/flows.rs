@@ -1278,6 +1278,146 @@ fn branch_create_switch_land_and_delete() {
 }
 
 #[test]
+fn switch_to_a_changeset_id_points_at_checkout() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let feat = mock.seed_on(
+        "feature",
+        Some(base),
+        &[("b.txt", "b\n", FileKind::Regular)],
+        &[],
+    );
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+
+    // The head of a branch: checkout (keeping our target) or that branch.
+    let short_feat = feat.to_string()[..12].to_string();
+    let e = missing(branch::switch(&mut ctx, &switch_args(&short_feat, false, None)).unwrap_err());
+    assert!(e.contains(&format!("leep checkout {feat}")), "{e}");
+    assert!(e.contains("keeps the target ref main"), "{e}");
+    assert!(e.contains("`leep switch feature`"), "{e}");
+    assert!(!e.contains("switch -c"), "{e}");
+    assert_eq!(ctx.wc.config.target_ref, "main");
+    assert_eq!(ctx.wc.state.base, Some(base));
+
+    // A changeset no branch points at: checkout, or a new branch there.
+    write(&ctx, "a.txt", "local\n");
+    commit::run(&mut ctx, &commit_args("local")).unwrap();
+    let local = ctx.wc.state.base.unwrap();
+    let e = missing(
+        branch::switch(&mut ctx, &switch_args(&local.to_string(), false, None)).unwrap_err(),
+    );
+    assert!(e.contains(&format!("leep checkout {local}")), "{e}");
+    assert!(e.contains("leep switch -c <name>"), "{e}");
+
+    // The hint comes even with uncommitted changes, which would block a switch.
+    write(&ctx, "dirty.txt", "x\n");
+    let e = missing(branch::switch(&mut ctx, &switch_args(&short_feat, false, None)).unwrap_err());
+    assert!(e.contains("leep checkout"), "{e}");
+    fs::remove_file(ctx.wc.abs("dirty.txt")).unwrap();
+
+    // A hex name that is no changeset is still just a missing branch.
+    let e = missing(branch::switch(&mut ctx, &switch_args("abcd1234", false, None)).unwrap_err());
+    assert!(
+        e.contains("create it with `leep switch -c abcd1234`"),
+        "{e}"
+    );
+}
+
+#[test]
+fn switch_notes_only_a_base_nothing_reaches() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let feat = mock.seed_on(
+        "feature",
+        Some(base),
+        &[("b.txt", "b\n", FileKind::Regular)],
+        &[],
+    );
+    let other = mock.seed_on(
+        "other",
+        Some(base),
+        &[("c.txt", "c\n", FileKind::Regular)],
+        &[],
+    );
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+
+    // Leaving the head of the ref we switch away from, or of any branch,
+    // loses nothing; neither does leaving an ancestor of the new head.
+    assert_eq!(
+        branch::left_behind_note(&ctx, feat, base, "main", "feature"),
+        None
+    );
+    assert_eq!(
+        branch::left_behind_note(&ctx, other, feat, "feature", "main"),
+        None
+    );
+    assert_eq!(
+        branch::left_behind_note(&ctx, base, feat, "feature", "main"),
+        None
+    );
+
+    // A local commit that was never landed is on no branch.
+    write(&ctx, "a.txt", "local\n");
+    commit::run(&mut ctx, &commit_args("local")).unwrap();
+    let local = ctx.wc.state.base.unwrap();
+    let note = branch::left_behind_note(&ctx, local, feat, "feature", "main").unwrap();
+    assert!(note.contains("on no branch"), "{note}");
+    assert!(note.contains(&format!("leep checkout {local}")), "{note}");
+
+    // Switching between two refs' heads still works.
+    branch::switch(&mut ctx, &switch_args("feature", false, None)).unwrap();
+    branch::switch(&mut ctx, &switch_args("other", false, None)).unwrap();
+    assert_eq!(ctx.wc.state.base, Some(other));
+}
+
+#[test]
+fn init_refuses_a_changeset_id_as_its_ref() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    for rev in [base.to_string(), base.to_string()[..12].to_string()] {
+        let args = InitArgs {
+            target_ref: rev.clone(),
+            prefixes: vec![],
+            dir: Some(wc_dir.path().to_path_buf()),
+        };
+        let e = init::run(
+            &args,
+            &mock.url,
+            None,
+            false,
+            Cache::new(cache.path()),
+            false,
+        )
+        .map(|_| ())
+        .unwrap_err();
+        let e = msg(e);
+        assert!(e.contains("is a changeset, not a ref"), "{e}");
+        assert!(e.contains(&format!("leep checkout {base}")), "{e}");
+        assert!(!wc_dir.path().join(".leep").exists(), "nothing made");
+    }
+
+    // A new ref with a hex name that is no changeset is still fine.
+    let args = InitArgs {
+        target_ref: "abcd1234".into(),
+        prefixes: vec![],
+        dir: Some(wc_dir.path().to_path_buf()),
+    };
+    let (ctx, code) = init::run(
+        &args,
+        &mock.url,
+        None,
+        false,
+        Cache::new(cache.path()),
+        false,
+    )
+    .unwrap();
+    assert_eq!((code, ctx.wc.state.base), (0, None));
+}
+
+#[test]
 fn switch_create_starts_at_the_base_or_a_given_rev() {
     let mock = Mock::start();
     let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
