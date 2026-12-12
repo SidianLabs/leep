@@ -3485,7 +3485,7 @@ rules are in [Suggested alerts](#suggested-alerts), each with a runbook:
 | Alert | Fires when | Runbook |
 |---|---|---|
 | LeepBackupStale | `leep_backup_last_success_timestamp_seconds` is older than twice your interval, or absent (never succeeded, or the metric is not collected). A run that exits 2 writes nothing, so this is how it shows | [LeepBackupStale](RUNBOOKS.md#leepbackupstale) |
-| LeepBackupCheckFailed | `leep_backup_last_run_ok == 0`: a sealed snapshot is not restorable (or the run used `--no-check`) | [LeepBackupCheckFailed](RUNBOOKS.md#leepbackupcheckfailed) |
+| LeepBackupCheckFailed | `leep_backup_last_run_ok == 0`: the newest snapshot was sealed but its closure check found problems, so it is not restorable | [LeepBackupCheckFailed](RUNBOOKS.md#leepbackupcheckfailed) |
 | LeepBackupSlow | `leep_backup_duration_seconds` averages over 1.5 times last week's and over 10 minutes | [LeepBackupSlow](RUNBOOKS.md#leepbackupslow) |
 | LeepBackupVerifyFailed | the weekly `backup-verify` exited non-zero or has not passed in 9 days (cron wrapper metric) | [LeepBackupVerifyFailed](RUNBOOKS.md#leepbackupverifyfailed) |
 | LeepRestoreDrillOverdue | no passing drill in 35 days (cron wrapper metric) | [LeepRestoreDrillOverdue](RUNBOOKS.md#leeprestoredrilloverdue) |
@@ -3497,6 +3497,16 @@ space where `--out` lives too ([LeepDiskSpaceLow](RUNBOOKS.md#leepdiskspacelow))
 The backup metrics (`last_run_timestamp`, `snapshot_timestamp` (the recovery
 point), `duration`, `check_problems`, `changesets`, `blobs_copied`,
 `blob_bytes_copied`) are listed in ADR 0026.
+
+A run is ok (`leep_backup_last_run_ok 1`, last-success time advanced) when it
+sealed and its closure check, if it ran, found nothing. `--no-check` skips the
+check by choice, so it is not a failure: `leep_backup_last_run_checked` is 0
+instead, and `restore` still refuses that snapshot unless given
+`--accept-failed-check`. If your backups skip the check, the weekly
+`backup-verify` ([LeepBackupVerifyFailed](RUNBOOKS.md#leepbackupverifyfailed))
+is what proves them; if every backup must be checked, alert on
+`leep_backup_last_run_checked == 0` too (the comment on LeepBackupCheckFailed
+shows how).
 
 ## Crash and fault tests
 

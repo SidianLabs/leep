@@ -342,10 +342,12 @@ groups:
       summary: "No backup has passed its check recently (or ever): your recovery point is getting older."
       runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leepbackupstale
   - alert: LeepBackupCheckFailed
+    # A --no-check run is ok (leep_backup_last_run_checked == 0 says it skipped
+    # the check); add `or leep_backup_last_run_checked == 0` to forbid that.
     expr: leep_backup_last_run_ok == 0
     labels: {severity: ticket}
     annotations:
-      summary: "The newest backup was sealed but failed its check (or ran with --no-check); restore refuses it."
+      summary: "The newest backup was sealed but its closure check found problems; restore refuses it."
       runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leepbackupcheckfailed
   - alert: LeepBackupSlow
     # Last 7 days against the 7 days before (needs 14 days of retention), above 10 minutes.

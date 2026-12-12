@@ -264,7 +264,10 @@ stores and `verify --full --rehash`.
 node_exporter's textfile collector): last run time, last run ok, last
 successful backup time, snapshot instant, duration, check problems and bytes
 copied. A failed check carries the previous last-success time forward so an
-alert on its age fires.
+alert on its age fires. A run with `--no-check` is ok (it sealed and nothing
+was found wrong) and advances last-success; `leep_backup_last_run_checked 0`
+records that the check was skipped, so a scheduled `--no-check` job does not
+alert every night, and a deployment that requires the check can alert on it.
 
 ## Alternatives considered
 - **`VACUUM INTO` and `pg_dump` wrapped by a script.** Two formats, two tools

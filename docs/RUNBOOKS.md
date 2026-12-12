@@ -1963,7 +1963,8 @@ around the conflict: that only moves the conflict to a divergence.
 a page when the stores have had trouble lately or the gap passes three intervals.
 The metric is written by `leep-server backup --metrics-file` and served by
 node_exporter's textfile collector. It moves only when a backup is sealed *and*
-passes its check; a run that exits 2 (nothing sealed) writes nothing, so staleness is
+its check passes or was skipped (`--no-check`, shown by
+`leep_backup_last_run_checked 0`); a run that exits 2 (nothing sealed) writes nothing, so staleness is
 how that failure shows. `absent()` also catches a backup that never succeeded, or a
 textfile collector that is not reading the file.
 
@@ -2029,8 +2030,10 @@ next backup has passed.
 ## LeepBackupCheckFailed
 
 **Meaning.** `leep_backup_last_run_ok == 0`: the newest backup was sealed but its
-closure check found problems, or the run used `--no-check` (the manifest's check
-`mode` is `skipped`, the run exits 0, and the metric is still 0). **Ticket**, same
+closure check found problems (the run exits 1). A run with `--no-check` is not a
+failure: it exits 0, writes `leep_backup_last_run_ok 1` and
+`leep_backup_last_run_checked 0`, and does not fire this alert unless you added
+`or leep_backup_last_run_checked == 0` to the rule. **Ticket**, same
 day. That snapshot is not proven restorable and `restore` refuses it: `this
 snapshot's closure check failed (N problem(s): ...); a restore from it would not
 verify. Restore an earlier snapshot, or pass --accept-failed-check` (or `was
@@ -2052,7 +2055,9 @@ themselves are damaged.
    [Verify and repair](OPERATIONS.md#runbook-verify-found-x).
 3. Was it transient? Run the backup again. A source or destination object store
    whose listing lagged (S3) can fail one run and pass the next.
-4. Was the check skipped on purpose? `--no-check` in the job's command line.
+4. Did the alert fire on a skipped check? Only if your rule adds
+   `leep_backup_last_run_checked == 0`; then look for `--no-check` in the job's
+   command line.
 5. `--no-blobs`: the check ran against the source blobs; the platform's own copy is
    still unproven until `backup-verify --blobs-from URL` passes.
 
@@ -2064,7 +2069,7 @@ themselves are damaged.
    than the request timeout. Confirm: GC command lines in cron and shell history;
    `verify` shows `missing_blob`.
 3. A transient listing or copy problem. Confirm: step 3 passes.
-4. `--no-check`. Confirm: step 4.
+4. `--no-check`, where your rule forbids it. Confirm: step 4.
 
 **Mitigate / fix.**
 

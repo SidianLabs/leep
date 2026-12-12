@@ -1036,10 +1036,16 @@ pub async fn restore(opts: RestoreOptions, progress: Arc<dyn Progress>) -> Resul
 }
 
 /// Write the Prometheus text-file metrics `node_exporter` serves from its
-/// textfile directory. The last-success timestamp is carried over from the
-/// previous file when this run found problems, so an alert on its age fires.
+/// textfile directory. A run is ok when it sealed and its check, if it ran,
+/// found nothing: `--no-check` is a choice, not a failure, so it is reported
+/// by `leep_backup_last_run_checked` instead (a nightly `--no-check` job would
+/// otherwise alert every night). The last-success timestamp is carried over
+/// from the previous file when the check found problems, so an alert on its
+/// age fires.
 pub fn write_textfile_metrics(path: &Path, o: &BackupOutcome) -> Result<()> {
     let m = &o.manifest;
+    let checked = m.check.mode != "skipped";
+    let run_ok = !checked || o.ok();
     let old = std::fs::read_to_string(path).unwrap_or_default();
     let carried = old
         .lines()
@@ -1058,8 +1064,13 @@ pub fn write_textfile_metrics(path: &Path, o: &BackupOutcome) -> Result<()> {
     );
     gauge(
         "leep_backup_last_run_ok",
-        "1 when the last backup's closure check found nothing wrong.",
-        u8::from(o.ok()).to_string(),
+        "1 when the last backup was sealed and its closure check, if it ran, found nothing wrong.",
+        u8::from(run_ok).to_string(),
+    );
+    gauge(
+        "leep_backup_last_run_checked",
+        "1 when the last backup ran its closure check, 0 when it was skipped (--no-check).",
+        u8::from(checked).to_string(),
     );
     gauge(
         "leep_backup_snapshot_timestamp_seconds",
@@ -1091,7 +1102,7 @@ pub fn write_textfile_metrics(path: &Path, o: &BackupOutcome) -> Result<()> {
         "Bytes of blobs the last backup copied.",
         m.blobs.bytes_copied.to_string(),
     );
-    let last = if o.ok() {
+    let last = if run_ok {
         Some(format!(
             "leep_backup_last_success_timestamp_seconds {}",
             m.created_at
@@ -1101,7 +1112,7 @@ pub fn write_textfile_metrics(path: &Path, o: &BackupOutcome) -> Result<()> {
     };
     if let Some(line) = last {
         out.push_str(
-            "# HELP leep_backup_last_success_timestamp_seconds Unix time of the last backup that passed its check.\n\
+            "# HELP leep_backup_last_success_timestamp_seconds Unix time of the last backup that sealed with no check problems (checked or not).\n\
              # TYPE leep_backup_last_success_timestamp_seconds gauge\n",
         );
         out.push_str(&line);
