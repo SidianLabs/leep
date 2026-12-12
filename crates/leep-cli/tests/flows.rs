@@ -1677,6 +1677,36 @@ fn a_checkout_whose_third_blob_fails_moves_nothing() {
 }
 
 #[test]
+fn a_checkout_downloads_missing_blobs_in_parallel() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let bodies: Vec<(String, String)> = (0..40)
+        .map(|i| (format!("f{i:02}.txt"), format!("file {i}\n")))
+        .collect();
+    let files: Vec<(&str, &str, FileKind)> = bodies
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str(), FileKind::Regular))
+        .collect();
+    let head = mock.seed(None, &files, &[]);
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.refs.insert("main".into(), head);
+        d.blob_delay = Some(std::time::Duration::from_millis(50));
+    }
+    let ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    assert_eq!(ctx.wc.state.base, Some(head));
+    for (p, b) in &bodies {
+        assert_eq!(read(&ctx, p), *b);
+    }
+    let d = mock.data.lock().unwrap();
+    assert!(
+        (2..=16).contains(&d.max_blob_gets_in_flight),
+        "downloads in flight at once: {}",
+        d.max_blob_gets_in_flight
+    );
+}
+
+#[test]
 fn an_interrupted_checkout_blocks_status_and_commit_until_rerun() {
     let mock = Mock::start();
     let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

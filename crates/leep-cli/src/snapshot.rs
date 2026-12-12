@@ -97,11 +97,19 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
 const UPLOAD_JOBS: usize = 8;
 
 fn upload_jobs() -> usize {
-    std::env::var("LEEP_UPLOAD_JOBS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    jobs_from_env("LEEP_UPLOAD_JOBS", UPLOAD_JOBS)
+}
+
+/// A worker count from the variable `var`: a positive integer, capped at
+/// 256; unset, empty or unparsable means `default`.
+pub(crate) fn jobs_from_env(var: &str, default: usize) -> usize {
+    parse_jobs(std::env::var(var).ok().as_deref(), default)
+}
+
+fn parse_jobs(v: Option<&str>, default: usize) -> usize {
+    v.and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n > 0)
-        .map_or(UPLOAD_JOBS, |n| n.min(256))
+        .map_or(default, |n| n.min(256))
 }
 
 /// Run `f` on every item with at most `jobs` threads, each holding one
@@ -109,7 +117,7 @@ fn upload_jobs() -> usize {
 /// taken in order, so every item before a failing one has run, and the
 /// error returned is the earliest item's: the one a sequential loop would
 /// have reported.
-fn for_each_parallel<T: Sync>(
+pub(crate) fn for_each_parallel<T: Sync>(
     items: &[T],
     jobs: usize,
     f: impl Fn(&T) -> Result<()> + Sync,
@@ -171,6 +179,16 @@ pub fn create(ctx: &Ctx, st: &Status, message: String, kind: &str) -> Result<Cha
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn job_counts_parse_with_a_default_and_a_cap() {
+        assert_eq!(parse_jobs(None, 8), 8);
+        assert_eq!(parse_jobs(Some(""), 8), 8);
+        assert_eq!(parse_jobs(Some("0"), 8), 8);
+        assert_eq!(parse_jobs(Some("lots"), 16), 16);
+        assert_eq!(parse_jobs(Some(" 4 "), 16), 4);
+        assert_eq!(parse_jobs(Some("100000"), 16), 256);
+    }
 
     #[test]
     fn every_item_runs_once_whatever_the_job_count() {
