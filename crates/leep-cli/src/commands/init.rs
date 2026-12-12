@@ -28,6 +28,36 @@ pub struct InitArgs {
     pub dir: Option<PathBuf>,
 }
 
+/// `leep init` as typed: [`InitArgs`] plus what only the command line
+/// decides (which token to keep), so callers that build `InitArgs` in code
+/// need not change.
+#[derive(Args, Debug)]
+pub struct InitCommand {
+    #[command(flatten)]
+    pub args: InitArgs,
+    /// Read the bearer token from this file (such as one `leep agent spawn
+    /// --token-file` wrote) and keep it in `.leep/config.json` (mode 0600),
+    /// so every later command in the working copy uses it without
+    /// `LEEP_TOKEN`. `LEEP_TOKEN` and `--token` still win over it.
+    #[arg(long, value_name = "FILE")]
+    pub token_file: Option<PathBuf>,
+}
+
+/// The token in `path`: its first line, trimmed. An empty file is refused
+/// rather than initializing a working copy that authenticates as nobody.
+pub fn read_token_file(path: &std::path::Path) -> Result<String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| CliError::user(format!("cannot read token file {}: {e}", path.display())))?;
+    let token = text.lines().next().unwrap_or("").trim().to_string();
+    if token.is_empty() {
+        return Err(CliError::user(format!(
+            "token file {} is empty",
+            path.display()
+        )));
+    }
+    Ok(token)
+}
+
 /// Create `.leep` in the directory and check out the ref if it exists.
 ///
 /// `token` authenticates the requests; `store_token` also writes it to

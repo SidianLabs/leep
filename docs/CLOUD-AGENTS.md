@@ -66,10 +66,13 @@ The CLI is a single static binary and needs no other files.
 | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION` | The model, and a key unique to this run (`agent-$(date +%s)` will do), recorded on every commit and used as the session key. |
 | `LEEP_PAGER` | Empty, so `log`, `diff` and `show` never wait on a pager. |
 
-Pass the token only through `LEEP_TOKEN`. `--token` works but shows up in
-process listings and in the agent's transcript. `leep init` saves the
-server URL in `.leep/config.json`, never the token, so the working copy is
-safe to archive; every later command still needs `LEEP_TOKEN` set.
+Pass the token through `LEEP_TOKEN` or a file. `--token` works but shows
+up in process listings and in the agent's transcript. A plain `leep init`
+saves the server URL in `.leep/config.json`, not the token, so the working
+copy is safe to archive and every later command needs `LEEP_TOKEN` set.
+`leep init --token-file F` instead keeps the token from `F` in that file
+(mode 0600) for every later command there; don't archive such a working
+copy (section 7).
 
 Two failures to recognize:
 
@@ -224,35 +227,39 @@ the paths it is meant to change, with a lifetime a little longer than the
 task:
 
 ```sh
-curl -sf -X POST "$LEEP_SERVER/v1/agents" \
-  -H "Authorization: Bearer $LEEP_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"name":"w07","ttl":7200,"role":"write","refs":["review/w07-*"],
-       "paths":["crates/parser"],"review":true}' \
-  | (umask 077; jq -r .token > /run/secrets/w07)
+umask 077
+leep agent spawn w07 --ttl 2h --ref 'review/w07-*' --path crates/parser \
+  --review --token-file /run/secrets/w07
 ```
 
-The answer holds `name` (`lead/w07`: the child is named under its parent),
-`token`, `expires` and the grants. **The token is shown once**; the server
-keeps only its digest, so a lost token means revoking the child and
-spawning another. Don't print it into the transcript: pipe the answer
-straight to where the worker will read it, as above (a file only the
-worker can read), or into the worker sandbox's secret store as
-`LEEP_TOKEN`. Through MCP the lead calls
-`leep_agent_spawn` with the same fields; its result names the child and
-returns the token for the lead to pass on, never to show or log.
+The child is named under its parent (`lead/w07`). **The token is shown
+once**; the server keeps only its digest, so a lost token means revoking
+the child and spawning another. `--token-file` writes it to a new file of
+mode 0600 and prints it nowhere, so it never enters the lead's transcript
+(an existing file is refused before anything is made). Without the CLI,
+`POST /v1/agents` takes `{"name","ttl","role","refs","paths","checks",
+"review","spawn"}` and answers with the child and its `token`. Through MCP
+the lead calls `leep_agent_spawn` with the same fields and an `env_file`
+or `token_file` to write.
 
 **Give the worker its token so it survives every shell.** Harnesses that
-start a new shell per command lose an `export`, so prefer one of:
+start a new shell per command lose an `export`, so use one of:
 
 - the sandbox's own secret store, which sets `LEEP_TOKEN` in every shell;
 - an env file the worker sources at the start of every command (section 3,
-  "Shells that don't persist"), with `export LEEP_TOKEN=...` in it and
-  `umask 077` before writing it.
+  "Shells that don't persist"). `leep_agent_spawn` with `env_file` writes
+  one (`export LEEP_SERVER=... LEEP_TOKEN=...`, mode 0600); from the
+  shell, `printf 'export LEEP_TOKEN=%s\n' "$(cat /run/secrets/w07)" >>
+  ~/.leep-env` after `umask 077`;
+- the working copy itself: `leep init --token-file /run/secrets/w07
+  ~/work` keeps the token in `.leep/config.json`
+  (mode 0600), so every command run inside `~/work` is the worker, with no
+  variable to lose. `LEEP_TOKEN` still wins over it: if the sandbox
+  inherited the lead's `LEEP_TOKEN`, unset it (init warns when it differs).
 
 Each worker also sets its own `LEEP_AGENT_SESSION`. Its first command
-should be `curl -s -H "Authorization: Bearer $LEEP_TOKEN"
-$LEEP_SERVER/v1/whoami` (or `leep_whoami` through MCP): `name` must be its
-own child name and `lineage` must read `["lead", "lead/w07"]`. A worker
+should be `leep whoami` (or `leep_whoami` through MCP): the name must be
+its own child name and the lineage must read `lead -> lead/w07`. A worker
 whose whoami names the lead or another worker is running on the wrong
 token: it stops and says so, rather than working as someone else.
 
@@ -269,18 +276,13 @@ fails with 403, exit 1); its `paths` limit what a land may change. A
 worker refused this way asks the lead for a wider child rather than
 retrying.
 
-**End of the run: revoke.** `DELETE /v1/agents/<name>` (the full name with
-`/` sent as `%2F`, or the bare child name) revokes the child and every
-identity it spawned; the next request with any of their tokens fails with
-401 (`the server rejected the token`). `GET /v1/agents` lists the lead's
-descendants with their grants and expiry, never their tokens. Through MCP:
-`leep_agent_revoke` with `name`. Every spawn and revoke is recorded with
-the lead as the actor.
-
-```sh
-curl -sf -X DELETE "$LEEP_SERVER/v1/agents/lead%2Fw07" \
-  -H "Authorization: Bearer $LEEP_TOKEN"
-```
+**End of the run: revoke.** `leep agent revoke w07` (or `leep_agent_revoke`
+through MCP; `DELETE /v1/agents/<name>` with `/` sent as `%2F`) revokes the
+child and every identity it spawned; the next request with any of their
+tokens fails with 401 (`the server rejected the token`). `leep agent list`
+(`leep_agents`) shows the lead's descendants with their grants and expiry,
+never their tokens. Every spawn and revoke is recorded with the lead as
+the actor.
 
 Expiry needs no cleanup: an expired child is refused the same way. Set
 `ttl` so a lead that crashes leaves nothing usable behind.
@@ -296,5 +298,6 @@ Expiry needs no cleanup: an expired child is refused the same way. Set
 6. `commit`, `who --overlaps`, `land --ref review/... --create`,
    `review request`.
 7. Orchestrating many workers: one child identity per worker
-   (`POST /v1/agents` or `leep_agent_spawn`), its token only in the worker's
-   environment, `whoami` checked first, revoked at the end.
+   (`leep agent spawn --token-file` or `leep_agent_spawn`), its token only
+   in the worker's sandbox (`leep init --token-file`), `leep whoami`
+   checked first, `leep agent revoke` at the end.

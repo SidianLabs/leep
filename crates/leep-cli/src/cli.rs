@@ -60,7 +60,7 @@ pub struct Cli {
 pub enum Command {
     /// Create a working copy.
     #[command(after_help = help::INIT)]
-    Init(init::InitArgs),
+    Init(init::InitCommand),
     /// Materialize a revision.
     #[command(after_help = help::CHECKOUT)]
     Checkout(checkout::CheckoutArgs),
@@ -379,11 +379,33 @@ fn run_with(
         return config::run(args, cli.json);
     }
     let cache = Cache::from_env()?;
-    if let Command::Init(args) = &cli.command {
+    if let Command::Init(cmd) = &cli.command {
+        let args = &cmd.args;
         let server = cli.server.as_deref().unwrap_or(DEFAULT_SERVER);
-        let token = resolve_token(cli.token.as_deref(), env_token().as_deref(), None);
-        // Only an explicit `--token` is persisted, never an ambient env var.
-        let store = cli.token.as_deref().is_some_and(|t| !t.trim().is_empty());
+        // Only an explicit `--token` or `--token-file` is persisted, never
+        // an ambient env var.
+        let (token, store) = match &cmd.token_file {
+            Some(_) if cli.token.is_some() => {
+                return Err(CliError::user(
+                    "give either --token or --token-file, not both",
+                ))
+            }
+            Some(f) => {
+                let t = init::read_token_file(f)?;
+                if env_token().is_some_and(|e| !e.trim().is_empty() && e.trim() != t) {
+                    // Later commands would quietly run as someone else.
+                    eprintln!(
+                        "warning: LEEP_TOKEN is set to another token and overrides the one \
+                         stored here for every later command; unset it in this sandbox"
+                    );
+                }
+                (Some(t), true)
+            }
+            None => (
+                resolve_token(cli.token.as_deref(), env_token().as_deref(), None),
+                cli.token.as_deref().is_some_and(|t| !t.trim().is_empty()),
+            ),
+        };
         return init::run(args, server, token, store, cache, cli.json).map(|(_, code)| code);
     }
 

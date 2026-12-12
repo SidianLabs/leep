@@ -6,6 +6,7 @@
 use std::io::Write;
 use std::path::Path;
 
+use leep_cli::commands::agent::SpawnRequest;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -88,26 +89,23 @@ impl Server {
                  names it `<your name>/<name>`",
             ));
         }
-        let mut body = json!({
-            "name": name,
-            "refs": a.refs,
-            "paths": a.paths,
-            "checks": a.checks,
-            "review": a.review,
-            "spawn": a.spawn,
-        });
-        if let Some(t) = a.ttl {
-            body["ttl"] = json!(t);
+        let req = SpawnRequest {
+            name: name.to_string(),
+            ttl: a.ttl,
+            role: a.role.filter(|r| !r.is_empty()),
+            refs: a.refs,
+            paths: a.paths,
+            checks: a.checks,
+            review: a.review,
+            spawn: a.spawn,
+        };
+        let spawned = self.client.spawn_agent(&req)?;
+        if spawned.token.is_empty() {
+            return Err(ToolError::new("the server's answer holds no token"));
         }
-        if let Some(r) = a.role.filter(|r| !r.is_empty()) {
-            body["role"] = json!(r);
-        }
-        let mut made: Value = self.client.spawn_agent(&body)?;
-        let token = made
-            .as_object_mut()
-            .and_then(|m| m.remove("token"))
-            .and_then(|t| t.as_str().map(str::to_string))
-            .ok_or_else(|| ToolError::new("the server's answer holds no token"))?;
+        let token = spawned.token;
+        let mut made =
+            serde_json::to_value(&spawned.agent).map_err(|e| ToolError(e.to_string()))?;
         let full = made["name"].as_str().unwrap_or(name).to_string();
         let mut written = Vec::new();
         if let Some(p) = a.token_file.as_deref().filter(|p| !p.is_empty()) {
@@ -119,7 +117,7 @@ impl Server {
             written.push(json!({ "path": p, "holds": "env" }));
         }
         let mut text = format!("Spawned {full}");
-        if let Some(e) = made.get("expires").and_then(Value::as_u64) {
+        if let Some(e) = made.get("expires").and_then(Value::as_i64) {
             text.push_str(&format!(", expires at unix time {e}"));
         }
         text.push('.');
@@ -158,15 +156,9 @@ impl Server {
         if name.is_empty() {
             return Err(ToolError::new("`name` is required"));
         }
-        let out: Value = self.client.revoke_agent(name)?;
-        let revoked: Vec<String> = out["revoked"]
-            .as_array()
-            .map(|v| {
-                v.iter()
-                    .filter_map(|n| n.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let out = self.client.revoke_agent(name)?;
+        let revoked = out.revoked.clone();
+        let out = serde_json::to_value(&out).map_err(|e| ToolError(e.to_string()))?;
         let text = if revoked.is_empty() {
             format!("Revoked {name}.")
         } else {
@@ -185,19 +177,24 @@ impl Server {
     }
 
     pub(super) fn agents(&self) -> ToolResult {
-        let out: Value = self.client.agents()?;
+        let out = self.client.agents()?;
+        let out = serde_json::to_value(&out).map_err(|e| ToolError(e.to_string()))?;
         let list = out["agents"].as_array().cloned().unwrap_or_default();
         let mut text = if list.is_empty() {
             "You have spawned no identities.".to_string()
         } else {
-            format!("{} identit{}:", list.len(), if list.len() == 1 { "y" } else { "ies" })
+            format!(
+                "{} identit{}:",
+                list.len(),
+                if list.len() == 1 { "y" } else { "ies" }
+            )
         };
         for a in &list {
             let mut line = format!("\n{}", a["name"].as_str().unwrap_or("?"));
-            if a.get("revoked").is_some_and(|r| !r.is_null() && r != &json!(false)) {
+            if a.get("revoked").is_some_and(|r| !r.is_null()) {
                 line.push_str(" [revoked]");
             }
-            if let Some(e) = a.get("expires").and_then(Value::as_u64) {
+            if let Some(e) = a.get("expires").and_then(Value::as_i64) {
                 line.push_str(&format!(" expires {e}"));
             }
             text.push_str(&line);
@@ -210,9 +207,11 @@ impl Server {
     }
 
     pub(super) fn whoami(&self) -> ToolResult {
-        let me = self.client.whoami()?;
+        let me = self.client.identity()?;
         let v = serde_json::to_value(&me).map_err(|e| ToolError(e.to_string()))?;
-        let name = v["name"].as_str().unwrap_or("anonymous (authentication is off)");
+        let name = v["name"]
+            .as_str()
+            .unwrap_or("anonymous (authentication is off)");
         let mut text = format!("You are {name}");
         if let Some(role) = v["role"].as_str() {
             text.push_str(&format!(" ({role})"));
@@ -221,7 +220,7 @@ impl Server {
             let chain: Vec<&str> = l.iter().filter_map(Value::as_str).collect();
             text.push_str(&format!(", spawned through {}", chain.join(" -> ")));
         }
-        if let Some(e) = v["expires"].as_u64() {
+        if let Some(e) = v["expires"].as_i64() {
             text.push_str(&format!(", expires at unix time {e}"));
         }
         text.push('.');

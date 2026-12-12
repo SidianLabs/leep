@@ -39,7 +39,13 @@ fn gen_token(name: &str) -> (String, Value) {
 
 /// One authenticated JSON request straight to the server: the status and
 /// the body (`Value::Null` when it is not JSON).
-fn api(addr: SocketAddr, token: &str, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+fn api(
+    addr: SocketAddr,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
     let body = body.map(|b| b.to_string()).unwrap_or_default();
     let mut s = TcpStream::connect(addr).expect("connect");
     let head = format!(
@@ -61,7 +67,10 @@ fn api(addr: SocketAddr, token: &str, method: &str, path: &str, body: Option<Val
     let raw = &resp[split + 4..];
     // Small answers; a chunked one is a single chunk here.
     let text = String::from_utf8_lossy(raw).into_owned();
-    let text = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let text = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         text.split_once("\r\n")
             .map(|(_, rest)| rest.rsplit_once("\r\n0\r\n").map_or(rest, |(b, _)| b))
             .unwrap_or(&text)
@@ -118,39 +127,63 @@ fn orchestrator_spawns_twenty_workers_that_land_review_and_are_revoked() {
     ok(&orch_t, &lead_wc, &["commit", "-m", "base"]);
     ok(&orch_t, &lead_wc, &["land"]);
 
-    // One identity per worker, each limited to its own review ref.
+    // One identity per worker, each limited to its own review ref; the
+    // token goes straight to a file, never to the lead's output.
+    let secrets = root.join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
     let mut agents = Vec::new();
     for i in 1..=WORKERS {
         let short = format!("w{i:02}");
-        let (status, body) = api(
-            server.addr,
+        let file = secrets.join(&short);
+        let out = ok(
             &orch_t,
-            "POST",
-            "/v1/agents",
-            Some(json!({
-                "name": short,
-                "ttl": 3600,
-                "role": "write",
-                "refs": [format!("review/{short}")],
-                "review": true,
-            })),
+            &lead_wc,
+            &[
+                "agent",
+                "spawn",
+                &short,
+                "--ttl",
+                "1h",
+                "--ref",
+                &format!("review/{short}"),
+                "--review",
+                "--token-file",
+                file.to_str().unwrap(),
+            ],
         );
-        assert!((200..300).contains(&status), "spawn {short}: {status} {body}");
-        assert_eq!(body["name"], format!("orch/{short}"), "{body}");
-        let token = body["token"].as_str().expect("token in spawn answer").to_string();
-        assert_ne!(token, orch_t);
+        assert!(out.contains(&format!("orch/{short}")), "{out}");
+        let token = std::fs::read_to_string(&file).unwrap().trim().to_string();
+        assert!(!token.is_empty() && token != orch_t);
+        assert!(!out.contains(&token), "spawn printed the token: {out}");
         agents.push(Agent {
             name: format!("orch/{short}"),
             token,
             wc: root.join(&short),
         });
     }
-    // The token is shown once: listing never repeats it.
+    // The raw API gives the same, and the token only once.
+    let (status, extra) = api(
+        server.addr,
+        &orch_t,
+        "POST",
+        "/v1/agents",
+        Some(json!({ "name": "spare", "ttl": 60, "refs": ["review/spare"] })),
+    );
+    assert!((200..300).contains(&status), "{status} {extra}");
+    assert_eq!(extra["name"], "orch/spare", "{extra}");
+    let spare = extra["token"].as_str().expect("token").to_string();
     let (status, list) = api(server.addr, &orch_t, "GET", "/v1/agents", None);
     assert_eq!(status, 200, "{list}");
-    let listed = list["agents"].as_array().expect("agents list");
-    assert_eq!(listed.len(), WORKERS, "{list}");
-    assert!(!list.to_string().contains(&agents[0].token), "token leaked in list");
+    assert_eq!(
+        list["agents"].as_array().unwrap().len(),
+        WORKERS + 1,
+        "{list}"
+    );
+    assert!(!list.to_string().contains(&spare), "token leaked in list");
+    assert!(
+        !list.to_string().contains(&agents[0].token),
+        "token leaked in list"
+    );
 
     // Spawning keeps grants at or under the parent's: a worker without the
     // spawn grant cannot make a child of its own.
@@ -161,34 +194,73 @@ fn orchestrator_spawns_twenty_workers_that_land_review_and_are_revoked() {
         "/v1/agents",
         Some(json!({ "name": "sub", "ttl": 60 })),
     );
-    assert_eq!(status, 403, "a worker without spawn must be refused: {body}");
+    assert_eq!(
+        status, 403,
+        "a worker without spawn must be refused: {body}"
+    );
 
-    // Each worker knows who it is and where it comes from, works in its
-    // own checkout, and lands on its own ref.
+    // Each worker checks who it is, takes its token into its own working
+    // copy, and from then on runs with no LEEP_TOKEN at all (a new shell
+    // per command), landing on its own ref.
+    let worker = |a: &Agent, args: &[&str]| -> Output {
+        client
+            .cmd(&a.wc)
+            .env_remove("LEEP_TOKEN")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let worker_ok = |a: &Agent, args: &[&str]| -> String {
+        let out = worker(a, args);
+        assert_ok(&out, &format!("{} leep {args:?}", a.name));
+        stdout(&out)
+    };
     let mut landed = Vec::new();
     for a in &agents {
+        let short = a.name.trim_start_matches("orch/");
+        let ref_name = format!("review/{short}");
+        let file = secrets.join(short);
+        let init = client
+            .cmd(root)
+            .env_remove("LEEP_TOKEN")
+            .args([
+                "init",
+                "--token-file",
+                file.to_str().unwrap(),
+                a.wc.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_ok(&init, &format!("{} init --token-file", a.name));
+
         let (status, me) = api(server.addr, &a.token, "GET", "/v1/whoami", None);
         assert_eq!(status, 200, "{me}");
         assert_eq!(me["name"], a.name.as_str(), "{me}");
         assert_eq!(me["lineage"], json!(["orch", a.name]), "{me}");
-        assert!(me["expires"].as_u64().is_some(), "a ttl gives an expiry: {me}");
+        assert!(
+            me["expires"].as_i64().is_some(),
+            "a ttl gives an expiry: {me}"
+        );
+        let who = worker_ok(a, &["whoami"]);
+        assert_eq!(who.lines().next(), Some(a.name.as_str()), "{who}");
 
-        let short = a.name.trim_start_matches("orch/");
-        let ref_name = format!("review/{short}");
-        ok(&a.token, root, &["init", a.wc.to_str().unwrap()]);
-        write(&a.wc, &format!("work/{short}.txt"), &format!("{short} was here\n"));
-        ok(&a.token, &a.wc, &["commit", "-m", &format!("work: {short}")]);
-        ok(&a.token, &a.wc, &["land", "--ref", &ref_name, "--create"]);
-        let id = ok(&a.token, &a.wc, &["--json", "log", "-n", "1", &ref_name]);
-        let id: Value = serde_json::from_str(&id).unwrap();
-        landed.push(id["entries"][0]["id"].as_str().unwrap().to_string());
+        write(
+            &a.wc,
+            &format!("work/{short}.txt"),
+            &format!("{short} was here\n"),
+        );
+        worker_ok(a, &["commit", "-m", &format!("work: {short}")]);
+        worker_ok(a, &["land", "--ref", &ref_name, "--create"]);
+        let log: Value =
+            serde_json::from_str(&worker_ok(a, &["--json", "log", "-n", "1", &ref_name])).unwrap();
+        landed.push(log["entries"][0]["id"].as_str().unwrap().to_string());
     }
 
     // The ref scope holds at land: w01 cannot land on w02's ref.
     let first = &agents[0];
     write(&first.wc, "work/stray.txt", "not mine to land\n");
-    ok(&first.token, &first.wc, &["commit", "-m", "stray"]);
-    let out = run(&first.token, &first.wc, &["land", "--ref", "review/w02"]);
+    worker_ok(first, &["commit", "-m", "stray"]);
+    let out = worker(first, &["land", "--ref", "review/w02"]);
     assert!(
         !out.status.success(),
         "landing outside the ref scope must fail\n{}",
@@ -199,36 +271,53 @@ fn orchestrator_spawns_twenty_workers_that_land_review_and_are_revoked() {
     // ancestor or descendant; siblings may (the default policy).
     for (i, id) in landed.iter().enumerate() {
         let next = &agents[(i + 1) % WORKERS];
-        let out = run(
-            &next.token,
-            &next.wc,
-            &["review", "approve", id, "-m", "sibling review"],
-        );
+        let out = worker(next, &["review", "approve", id, "-m", "sibling review"]);
         assert_ok(&out, &format!("{} approves {}", next.name, agents[i].name));
     }
-    let own = run(&first.token, &first.wc, &["review", "approve", &landed[0]]);
+    let own = worker(first, &["review", "approve", &landed[0]]);
     assert!(!own.status.success(), "self-approval must be refused");
     let parent = run(&orch_t, &lead_wc, &["review", "approve", &landed[0]]);
-    assert!(!parent.status.success(), "the parent must not approve its child");
+    assert!(
+        !parent.status.success(),
+        "the parent must not approve its child"
+    );
     let why = stderr(&parent);
     assert!(why.contains("lineage") || why.contains("ancestor"), "{why}");
 
-    // Revoke every worker: the next request of each fails, and the list
-    // shows them gone or revoked.
+    // Revoke every worker (and the spare): the next request of each fails,
+    // from the API and from its working copy alike.
     for a in &agents {
-        let path = format!("/v1/agents/{}", a.name.replace('/', "%2F"));
-        let (status, body) = api(server.addr, &orch_t, "DELETE", &path, None);
-        assert!((200..300).contains(&status), "revoke {}: {status} {body}", a.name);
-        assert!(body["revoked"].to_string().contains(&a.name), "{body}");
+        let short = a.name.trim_start_matches("orch/");
+        let out = ok(&orch_t, &lead_wc, &["agent", "revoke", short]);
+        assert!(out.contains(&a.name), "{out}");
     }
+    let (status, body) = api(
+        server.addr,
+        &orch_t,
+        "DELETE",
+        "/v1/agents/orch%2Fspare",
+        None,
+    );
+    assert!((200..300).contains(&status), "{status} {body}");
+    assert!(body["revoked"].to_string().contains("orch/spare"), "{body}");
     for a in &agents {
         let (status, _) = api(server.addr, &a.token, "GET", "/v1/whoami", None);
-        assert_eq!(status, 401, "{} must be locked out after revocation", a.name);
-        let out = run(&a.token, &a.wc, &["status"]);
-        let out2 = run(&a.token, &a.wc, &["land", "--ref", &format!("review/{}", a.name.trim_start_matches("orch/"))]);
-        assert!(!out2.status.success(), "{}: land after revoke must fail", a.name);
-        let _ = out;
+        assert_eq!(
+            status, 401,
+            "{} must be locked out after revocation",
+            a.name
+        );
+        let out = worker(a, &["log", "-n", "1"]);
+        assert_eq!(out.status.code(), Some(1), "{}: {}", a.name, stderr(&out));
+        assert!(
+            stderr(&out).contains("authentication required"),
+            "{}",
+            stderr(&out)
+        );
     }
+    let (status, _) = api(server.addr, &spare, "GET", "/v1/whoami", None);
+    assert_eq!(status, 401);
+
     // The orchestrator itself is untouched.
     let (status, me) = api(server.addr, &orch_t, "GET", "/v1/whoami", None);
     assert_eq!(status, 200, "{me}");

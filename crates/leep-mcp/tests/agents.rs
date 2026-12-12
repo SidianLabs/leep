@@ -62,7 +62,11 @@ fn lead_spawns_a_worker_that_sees_its_lineage_until_revoked() {
     assert!(!text(&r).contains(&token), "the token leaked into the text");
 
     // Without a file, it is returned once.
-    let made2 = data(&call(&lead, "leep_agent_spawn", json!({ "name": "w2", "ttl": 600 })));
+    let made2 = data(&call(
+        &lead,
+        "leep_agent_spawn",
+        json!({ "name": "w2", "ttl": 600 }),
+    ));
     assert!(made2["token"].as_str().is_some_and(|t| !t.is_empty()));
 
     let worker = as_token(&url, &token);
