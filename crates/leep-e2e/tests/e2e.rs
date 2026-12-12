@@ -3154,6 +3154,37 @@ fn run_two_agents_sessions(stores: &Stores, root: &Path) {
     let shown = client.json(&a, &["session", "show"]);
     assert_eq!(shown["touched"], serde_json::json!(["src/auth/mod.rs"]));
 
+    // Several claims in one flag; one dropped without restating the rest.
+    let claims = |v: &serde_json::Value| v["session"]["claims"].clone();
+    let upd = client.json(
+        &a,
+        &[
+            "session",
+            "update",
+            "--claim",
+            "src/auth/mod.rs",
+            "src/auth/token.rs",
+        ],
+    );
+    assert_eq!(
+        claims(&upd),
+        serde_json::json!(["src/auth/mod.rs", "src/auth/token.rs"]),
+        "{upd}"
+    );
+    let upd = client.json(&a, &["session", "update", "--unclaim", "src/auth/token.rs"]);
+    assert_eq!(
+        claims(&upd),
+        serde_json::json!(["src/auth/mod.rs"]),
+        "{upd}"
+    );
+    assert_eq!(upd["session"]["scope"], serde_json::json!(["src/auth"]));
+    let typo = client
+        .cmd(&a)
+        .args(["session", "update", "--unclaim", "src/nope.rs"])
+        .output()
+        .unwrap();
+    assert_eq!(typo.status.code(), Some(1), "{typo:?}");
+
     // b lands: its session ends as landed and leaves the live list.
     run_b(&["land"]);
     let mut live = Vec::new();

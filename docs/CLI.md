@@ -203,8 +203,8 @@ it kept in the working copy, so the next commit starts a new session.
 
 | Command | Effect |
 |---|---|
-| `leep session start [-t TITLE] [--approach TEXT] [--task KEY] [--scope PATH]... [--claim PATH]... [--ref REF]` | Declare (or update) your session; prints `session N started as PRINCIPAL (KEY)` and what it holds. The working copy's base and target ref are recorded. |
-| `leep session update [...]` | Change the title, approach, task, scope (`--scope` replaces it) or claims (`--claim` replaces them); `--clear-paths` empties both. |
+| `leep session start [-t TITLE] [--approach TEXT] [--task KEY] [--scope PATH...] [--claim PATH...] [--ref REF]` | Declare (or update) your session; prints `session N started as PRINCIPAL (KEY)` and what it holds. `--scope` and `--claim` each take one or more paths (`--scope src docs`), and may be repeated. The working copy's base and target ref are recorded. |
+| `leep session update [...] [--unscope PATH...] [--unclaim PATH...]` | Change the title, approach, task, scope (`--scope` replaces it) or claims (`--claim` replaces them); `--unscope` / `--unclaim` drop just the paths named and keep the rest (a path that is not declared is an error, exit 1); `--clear-paths` empties both. |
 | `leep session show [N]` | Your session (or session `N`): title, approach, task, claims, scope, touched paths, origin, base, head. |
 | `leep session end [N]` | End your session as `abandoned`; only its principal may end one. |
 | `leep who --overlaps` | Everything overlapping your session now, every level, highest first (ADR 0096): one `[LEVEL] ...` line per overlap, as notices are shown below. `--json` prints `OverlapsResponse`. |
@@ -254,7 +254,7 @@ what a command does or its exit code.
 | Command | Effect |
 |---|---|
 | `leep context [-t TEXT] [PATHS...] [--task-key KEY] [--ref REF] [--budget BYTES]` | The context pack for the task `TEXT` (default: your session's title and approach) starting from `PATHS`: `files:` (each `[seed, search, co_change]` with its matching lines and how often it changed with your paths), `owners:` (names, the `carry` rule and the `OWNERS` file stating it), `last changes:` (changeset, creator, author, model, title), `work in flight:` and `possible duplicates:` (as notices are shown, without marking them said), `ref:` (head, `green/<ref>`, how far behind, red and the suspects touching these files), then what the budget `cut:` and which parts were `omitted:` (timeout, error, or `off` without sessions). `--budget` defaults to 32768 bytes, at most 262144. `--json` prints `ContextPack`. Files with the same owners, or the same last change, share one line naming them all; `leep work start` does not repeat as a notice what its pack lists. |
-| `leep work start [-t TITLE] [--approach TEXT] [--task KEY] [--scope PATH]... [--claim PATH]... [--ref REF] [--budget BYTES]` | `leep session start`, then `leep context` for the declared title, approach, scope and claims: one command to begin a task. `--json` prints `{session, context}`. |
+| `leep work start [-t TITLE] [--approach TEXT] [--task KEY] [--scope PATH...] [--claim PATH...] [--ref REF] [--budget BYTES]` | `leep session start`, then `leep context` for the declared title, approach, scope and claims: one command to begin a task. `--json` prints `{session, context}`. |
 
 Identifiers in the task (words in backticks, `snake_case`, `camelCase`)
 are searched for. Every path, title, author, model and owner name is
