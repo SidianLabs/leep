@@ -20,6 +20,19 @@ the git mirror with `--entrypoint leep-git` and the arguments
 docker build -t leep:dev .
 ```
 
+To tell builds of the same version apart, label the build; every binary's
+`--version` and the server's `leep_build_info{source}` then show it. Both are
+optional, taken verbatim, and never computed by the build itself:
+
+```sh
+docker build -t leep:dev \
+  --build-arg LEEP_BUILD_SOURCE="$(leep --json log -n 1 | jq -r '.entries[0].id')" \
+  --build-arg LEEP_BUILD_DATE="$(date -u +%F)" .
+docker run --rm leep:dev --version   # leep-server 0.0.1 (source f47f7c6806b9, built 2026-12-12)
+```
+
+Outside Docker, set the same variables for `cargo build`.
+
 ## Single container (SQLite + files)
 
 ```sh

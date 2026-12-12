@@ -1,0 +1,116 @@
+//! Build identity for `--version` and `leep_build_info`.
+//!
+//! The workspace version alone can't tell two builds apart (a hot-patched
+//! binary still says `0.0.1`), so whoever builds may label the build with
+//! two environment variables read at compile time:
+//!
+//! - `LEEP_BUILD_SOURCE`: what was built, such as a Leep changeset id or a
+//!   git commit;
+//! - `LEEP_BUILD_DATE`: when, such as `2026-12-12` or an RFC 3339 time.
+//!
+//! Both are optional and taken verbatim: the build never runs git or touches
+//! the network. Without them the version is the bare workspace version.
+
+/// The version string for the calling crate: `0.0.1`, or
+/// `0.0.1 (source f47f7c6806b9, built 2026-12-12)` when the build was
+/// labelled. A macro so the variables are read where it expands: setting
+/// them then rebuilds only the binary crate, not everything on `leep-core`.
+#[macro_export]
+macro_rules! build_version {
+    () => {{
+        static VERSION: ::std::sync::OnceLock<::std::string::String> = ::std::sync::OnceLock::new();
+        VERSION
+            .get_or_init(|| {
+                $crate::build::describe(
+                    env!("CARGO_PKG_VERSION"),
+                    option_env!("LEEP_BUILD_SOURCE"),
+                    option_env!("LEEP_BUILD_DATE"),
+                )
+            })
+            .as_str()
+    }};
+}
+
+/// The build's source label, or `"unknown"` when the build was not
+/// labelled. For a metric label, which can't be absent.
+#[macro_export]
+macro_rules! build_source {
+    () => {
+        $crate::build::label(option_env!("LEEP_BUILD_SOURCE")).unwrap_or("unknown")
+    };
+}
+
+/// Format a version from its parts; empty labels count as absent.
+pub fn describe(version: &str, source: Option<&str>, date: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(s) = label(source) {
+        parts.push(format!("source {s}"));
+    }
+    if let Some(d) = label(date) {
+        parts.push(format!("built {d}"));
+    }
+    if parts.is_empty() {
+        version.to_string()
+    } else {
+        format!("{version} ({})", parts.join(", "))
+    }
+}
+
+/// A usable label: trimmed, non-empty, one line of printable text. Anything
+/// else is ignored rather than printed, so a stray newline in a build script
+/// can't break `--version` output or a metric line.
+pub fn label(value: Option<&str>) -> Option<&str> {
+    let v = value?.trim();
+    (!v.is_empty() && !v.chars().any(char::is_control)).then_some(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unlabelled_build_is_the_bare_version() {
+        assert_eq!(describe("0.0.1", None, None), "0.0.1");
+        assert_eq!(describe("0.0.1", Some(""), Some("  ")), "0.0.1");
+    }
+
+    #[test]
+    fn labels_are_shown_in_order() {
+        assert_eq!(
+            describe("0.0.1", Some("f47f7c6806b9"), Some("2026-12-12")),
+            "0.0.1 (source f47f7c6806b9, built 2026-12-12)"
+        );
+        assert_eq!(describe("0.0.1", Some(" abc "), None), "0.0.1 (source abc)");
+        assert_eq!(
+            describe("0.0.1", None, Some("2026-12-12")),
+            "0.0.1 (built 2026-12-12)"
+        );
+    }
+
+    #[test]
+    fn control_characters_drop_the_label() {
+        assert_eq!(
+            describe("0.0.1", Some("abc\ndef"), Some("x\u{1b}[31m")),
+            "0.0.1"
+        );
+        assert_eq!(label(Some("abc\tdef")), None);
+    }
+
+    #[test]
+    fn macros_expand_in_the_calling_crate() {
+        // This crate is built without the variables in tests unless the
+        // environment sets them; either way the output must agree.
+        let v = crate::build_version!();
+        assert!(v.starts_with(env!("CARGO_PKG_VERSION")), "{v}");
+        assert_eq!(
+            v,
+            describe(
+                env!("CARGO_PKG_VERSION"),
+                option_env!("LEEP_BUILD_SOURCE"),
+                option_env!("LEEP_BUILD_DATE")
+            )
+        );
+        let s = crate::build_source!();
+        assert!(!s.is_empty());
+    }
+}

@@ -7,6 +7,13 @@ use std::process::ExitCode;
 use leep_mcp::{Config, Server};
 
 fn main() -> ExitCode {
+    // No argument parser: stdio is the protocol and other arguments were
+    // always ignored, so only `--version` is recognised, letting operators
+    // tell builds apart without starting a session.
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("leep-mcp {}", leep_core::build_version!());
+        return ExitCode::SUCCESS;
+    }
     let cfg = match Config::from_env() {
         Ok(c) => c,
         Err(e) => {

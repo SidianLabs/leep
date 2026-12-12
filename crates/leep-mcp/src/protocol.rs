@@ -124,7 +124,7 @@ impl Server {
             "initialize" => Ok(json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "leep-mcp", "version": env!("CARGO_PKG_VERSION") },
+                "serverInfo": { "name": "leep-mcp", "version": leep_core::build_version!() },
                 "instructions": INSTRUCTIONS,
             })),
             "ping" => Ok(json!({})),
