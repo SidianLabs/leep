@@ -730,3 +730,7 @@ print their normal JSON result and exit 5 rather than an error.
   only.
 - `leep amend` does the same, with `amended OLD -> NEW (N files)` as the
   summary line.
+- **In a remote sandbox** (a cloud coding session, a CI runner): getting
+  the CLI, passing the token through the environment, network allow-lists,
+  sparse checkouts and landing for review are in
+  [CLOUD-AGENTS.md](CLOUD-AGENTS.md).
