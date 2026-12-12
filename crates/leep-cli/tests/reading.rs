@@ -625,8 +625,10 @@ fn a_land_refused_for_review_reads_as_guidance() {
         err.contains("hint: ask one to run `leep review approve "),
         "{err}"
     );
+    // The status as the client prints it ("(422 ..." or "returned 422 ..."),
+    // not a bare "422", which a changeset id can contain.
     assert!(
-        !err.contains("422") && !err.contains("Unprocessable"),
+        !err.contains("(422") && !err.contains("returned 422") && !err.contains("Unprocessable"),
         "{err}"
     );
     assert!(!err.contains("request id"), "{err}");
