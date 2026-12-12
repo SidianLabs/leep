@@ -341,7 +341,11 @@ pub fn with_trailers(message: &str, trailers: &[String]) -> String {
 /// What `leep commit` prints to stdout and to stderr. On a terminal one
 /// line says it all; piped, stdout is the full id alone, for scripts
 /// (`id=$(leep commit -m ...)`), and the summary goes to stderr.
-fn commit_lines(id: ChangesetId, summary: String, tty: bool) -> (Vec<String>, Vec<String>) {
+pub(super) fn commit_lines(
+    id: ChangesetId,
+    summary: String,
+    tty: bool,
+) -> (Vec<String>, Vec<String>) {
     if tty {
         (vec![summary], vec![])
     } else {
