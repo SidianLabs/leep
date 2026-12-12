@@ -1,4 +1,9 @@
-### Orchestrators can give each worker its own identity through MCP
+### Orchestrators can give each worker its own identity
+- **Added.** `leep init --token-file F` keeps the token from `F` (as
+  `leep agent spawn --token-file` writes it) in `.leep/config.json`, mode
+  0600, so a worker's identity survives harnesses that start a new shell
+  per command. It warns when `LEEP_TOKEN` holds a different token, which
+  would still win.
 - **Added.** MCP tools `leep_agent_spawn`, `leep_agent_revoke`,
   `leep_agents` and `leep_whoami` (ADR 0112). `leep_agent_spawn` can write
   the one-time token to a new mode-0600 `token_file`, or an `env_file` a
