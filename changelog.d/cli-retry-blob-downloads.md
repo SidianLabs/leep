@@ -8,8 +8,9 @@
   still fails at once. The checkout stays all-or-nothing: nothing on disk
   changes until every blob is in.
 - **Fixed.** A stalled blob download now gives up after 30 s plus 1 s per
-  256 KiB of the file (at most 300 s) instead of the client's 300 s, so a
-  hung server fails a checkout in about two minutes rather than twenty.
+  32 KiB of the file (at most 300 s, reached at 9 MiB) instead of always
+  the client's 300 s, so a hung server fails a checkout of small files in
+  about two minutes rather than twenty; large files keep the full 300 s.
 - **Fixed.** Once one download has failed for good, the others stop
   retrying, and the checkout reports that failure rather than another
   blob's last transient error.

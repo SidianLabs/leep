@@ -13,9 +13,10 @@
 //! Both waits get up to 50% random jitter so clients refused together, such
 //! as the parallel downloads of one checkout, do not return together. A
 //! stated `Retry-After` stays on the error (`retry_after_ms`) when it is
-//! reported, so a caller that retries does not come back sooner. The one write sent again after such a 503 is a land
-//! ([`Client::land_resending`]): the header says it was not admitted, so
-//! even a land without a land id may be resent.
+//! reported, so a caller that retries does not come back sooner. The one
+//! write sent again after such a 503 is a land ([`Client::land_resending`]):
+//! the header says it was not admitted, so even a land without a land id
+//! may be resent.
 //!
 //! Index-backed queries (log, last-change, blame, search) send
 //! `Leep-Indexing: retry` (ADR 0058): a server whose index lags answers 503

@@ -175,8 +175,13 @@ const NAP_SLICE: Duration = Duration::from_millis(50);
 /// at [`BLOB_MIN_RATE`] bytes a second before it counts as stalled, and
 /// never more than the client's own 300 s. Without it a hung GET took the
 /// full 300 s per try, so four tries could hold a checkout for 20 minutes.
+///
+/// The rate is per download, and up to `LEEP_DOWNLOAD_JOBS` (16) share the
+/// link: 32 KiB/s each is a 4 Mbit/s link shared 16 ways. A file of 9 MiB
+/// or more gets the full 300 s, as before, so a slow link that used to
+/// finish a checkout still does; only small blobs fail sooner.
 const BLOB_TIMEOUT_BASE: Duration = Duration::from_secs(30);
-const BLOB_MIN_RATE: u64 = 256 * 1024;
+const BLOB_MIN_RATE: u64 = 32 * 1024;
 const MAX_BLOB_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Bring every blob of `blobs` (hash and size) into the cache, verified,
@@ -572,6 +577,11 @@ mod tests {
             BLOB_TIMEOUT_BASE + Duration::from_secs(10)
         );
         assert_eq!(blob_timeout(u64::MAX), MAX_BLOB_TIMEOUT);
+        // 16 downloads sharing a 10 Mbit/s link get ~78 KB/s each; a 10 MiB
+        // blob needs ~135 s, so it keeps the old 300 s (helium-1's review).
+        assert_eq!(blob_timeout(10 * 1024 * 1024), MAX_BLOB_TIMEOUT);
+        let one_mib = blob_timeout(1024 * 1024);
+        assert!(one_mib >= Duration::from_secs(60), "{one_mib:?}");
         // The worst a small blob can now cost before the checkout fails.
         let worst = blob_timeout(4096) * DOWNLOAD_ATTEMPTS;
         assert!(worst <= Duration::from_secs(150), "{worst:?}");
