@@ -24,6 +24,7 @@ pub enum ChecksCmd {
     Post(PostArgs),
     /// Show a changeset's check results, the refs whose green holds it, and
     /// which checks the target ref requires that have no result yet.
+    #[command(visible_alias = "list")]
     Status(StatusArgs),
     /// Show a ref's head, its known-good `green/<ref>`, how far behind that
     /// is, and whether the head is red (exit 1 when red).
@@ -542,6 +543,30 @@ mod tests {
 
     fn id(n: u8) -> ChangesetId {
         ChangesetId(Hash([n; 32]))
+    }
+
+    /// `checks list` is `checks status` under the name agents reach for
+    /// first (`note list`, `review list`).
+    #[test]
+    fn list_is_an_alias_of_status() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: ChecksCmd,
+        }
+        let cmd = Cli::try_parse_from(["checks", "list", "main", "--ref", "r"])
+            .unwrap()
+            .cmd;
+        match cmd {
+            ChecksCmd::Status(a) => {
+                assert_eq!(a.rev, "main");
+                assert_eq!(a.target_ref.as_deref(), Some("r"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let a = Cli::try_parse_from(["checks", "list"]).unwrap().cmd;
+        assert!(matches!(a, ChecksCmd::Status(StatusArgs { ref rev, .. }) if rev == "@"));
     }
 
     #[test]
