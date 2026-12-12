@@ -2878,6 +2878,18 @@ fn a_fake_ci_loop_promotes_green_and_narrows_suspects_to_a_planted_break() {
         assert!(run_ci(id));
     }
     assert!(!run_ci(&lands[20]));
+    // A result for a land that is no longer a head is recorded, with a
+    // warning; one for the head is not warned about.
+    let out = ci.run(root, &["checks", "post", &lands[0], "test", "pass"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("is not the head of any ref"),
+        "{}",
+        stderr(&out)
+    );
+    let out = ci.run(root, &["checks", "post", &lands[20], "test", "fail"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("warning"), "{}", stderr(&out));
     // Exit 1 while red, JSON or not.
     let ref_status = || -> serde_json::Value {
         let out = alice.run(root, &["--json", "checks", "ref", "main"]);

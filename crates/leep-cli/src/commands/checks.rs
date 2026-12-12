@@ -135,6 +135,7 @@ fn post(r: &Remote, a: &PostArgs) -> Result<i32> {
             summary: a.summary.clone().unwrap_or_default(),
         },
     )?;
+    warn_if_stale(r, &id);
     if r.json {
         return print_json(&resp).map(|_| 0);
     }
@@ -847,5 +848,57 @@ mod tests {
             crate::fmt::one_line(s),
             "cafe\u{301} a\u{200d}b \u{1f600} \\u{2066}x"
         );
+    }
+}
+
+/// Warns on stderr when `id` heads no ref: CI that fell behind posts for a
+/// changeset someone has since landed over, and the result then says
+/// nothing about any ref's current tree. The post itself still stands
+/// (`checks culprits` needs results on older lands). `green/*` refs are
+/// skipped, since they only follow results. Best effort: a failed listing
+/// prints nothing.
+fn warn_if_stale(r: &Remote, id: &leep_core::ChangesetId) {
+    let Ok(refs) = r.client.refs() else { return };
+    if let Some(msg) = stale_warning(id, &refs.refs) {
+        eprintln!("{msg}");
+    }
+}
+
+fn stale_warning(
+    id: &leep_core::ChangesetId,
+    refs: &std::collections::BTreeMap<String, leep_core::ChangesetId>,
+) -> Option<String> {
+    let heads = refs
+        .iter()
+        .filter(|(name, _)| !name.starts_with("green/"))
+        .any(|(_, head)| head == id);
+    (!heads).then(|| {
+        format!(
+            "warning: {} is not the head of any ref (it was landed over); \
+             the result is recorded for it, not for the refs' current heads",
+            short(id)
+        )
+    })
+}
+
+#[cfg(test)]
+mod stale_head_tests {
+    use super::*;
+    use leep_core::{ChangesetId, Hash};
+    use std::collections::BTreeMap;
+
+    fn id(b: u8) -> ChangesetId {
+        ChangesetId(Hash([b; 32]))
+    }
+
+    #[test]
+    fn stale_warning_only_when_no_ref_but_green_holds_the_id() {
+        let mut refs = BTreeMap::new();
+        refs.insert("main".to_string(), id(1));
+        refs.insert("green/main".to_string(), id(2));
+        assert_eq!(stale_warning(&id(1), &refs), None);
+        let w = stale_warning(&id(2), &refs).expect("green alone is stale");
+        assert!(w.starts_with("warning: ") && w.contains("not the head of any ref"));
+        assert!(stale_warning(&id(3), &refs).is_some());
     }
 }
