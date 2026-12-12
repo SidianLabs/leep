@@ -194,7 +194,11 @@ pub const EXPIRY_WARNING: Duration = Duration::from_secs(7 * 24 * 3600);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TokenFile {
+    #[serde(default)]
     tokens: Vec<TokenEntry>,
+    /// Signed tokens: GitHub login and agent delegation (ADR 0117).
+    #[serde(default)]
+    signed: Option<crate::signed::SignedFile>,
 }
 
 struct Known {
@@ -262,6 +266,7 @@ impl AuthChange {
 /// The loaded token table.
 pub struct Auth {
     tokens: Vec<Known>,
+    signed: Option<crate::signed::Signed>,
 }
 
 /// `blake3:<hex>` of a token. Surrounding whitespace is not part of the token.
@@ -313,9 +318,10 @@ impl Auth {
     /// Parse the JSON tokens file contents.
     pub fn parse(text: &str) -> Result<Auth, String> {
         let file: TokenFile = serde_json::from_str(text).map_err(|e| format!("bad JSON: {e}"))?;
-        if file.tokens.is_empty() {
+        if file.tokens.is_empty() && file.signed.is_none() {
             return Err("no tokens listed; remove the file to disable authentication".into());
         }
+        let signed = file.signed.map(crate::signed::Signed::parse).transpose()?;
         let mut names = HashSet::new();
         let mut tokens = Vec::new();
         for (i, t) in file.tokens.into_iter().enumerate() {
@@ -380,13 +386,41 @@ impl Auth {
                 kind: t.kind.unwrap_or_default(),
             });
         }
-        Ok(Auth { tokens })
+        Ok(Auth { tokens, signed })
     }
 
     pub fn from_file(path: &Path) -> Result<Auth, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read tokens file {}: {e}", path.display()))?;
-        Auth::parse(&text).map_err(|e| format!("tokens file {}: {e}", path.display()))
+        let mut auth =
+            Auth::parse(&text).map_err(|e| format!("tokens file {}: {e}", path.display()))?;
+        // The signing key sits beside the tokens file, in the same
+        // owner-only directory; a relative path is relative to it.
+        if let Some(s) = auth.signed.take() {
+            auth.signed = Some(match s.signing_key_file.clone() {
+                None => s,
+                Some(f) => {
+                    let p = path.parent().unwrap_or(Path::new(".")).join(f);
+                    let text = std::fs::read_to_string(&p)
+                        .map_err(|e| format!("cannot read signing key {}: {e}", p.display()))?;
+                    crate::signed::parse_secret(&text)
+                        .and_then(|k| s.with_signing_key(k))
+                        .map_err(|e| format!("signing key {}: {e}", p.display()))?
+                }
+            });
+        }
+        Ok(auth)
+    }
+
+    /// Signed-token configuration, when the tokens file has a `signed`
+    /// section (ADR 0117).
+    pub fn signed(&self) -> Option<&crate::signed::Signed> {
+        self.signed.as_ref()
+    }
+
+    /// Whether the tokens file names `name`.
+    pub fn has_name(&self, name: &str) -> bool {
+        self.tokens.iter().any(|k| k.name == name)
     }
 
     pub fn len(&self) -> usize {
@@ -501,6 +535,9 @@ impl Auth {
         if !humans.is_empty() {
             c.set("token-human", humans);
         }
+        if let Some(s) = &self.signed {
+            s.fingerprint_into(c);
+        }
     }
 
     /// What `newer` changes relative to `self`, each list sorted by name.
@@ -606,7 +643,9 @@ fn bearer(req: &Request) -> Option<&str> {
 /// config snapshot the request started with, so a token revoked mid-request
 /// does not change that request's answer, and the next request sees it.
 pub async fn require_token(mut req: Request, next: Next) -> Response {
-    if crate::is_probe(req.method(), req.uri().path()) {
+    if crate::is_probe(req.method(), req.uri().path())
+        || crate::is_public_auth(req.method(), req.uri().path())
+    {
         return next.run(req).await;
     }
     let Some(config) = req.extensions().get::<Arc<RuntimeConfig>>().cloned() else {
@@ -620,6 +659,35 @@ pub async fn require_token(mut req: Request, next: Next) -> Response {
     let Some(auth) = &config.auth else {
         return next.run(req).await;
     };
+    if let Some(t) = bearer(&req).filter(|t| t.starts_with(crate::signed::PREFIX)) {
+        let Some(signed) = auth.signed() else {
+            return reject(
+                StatusCode::UNAUTHORIZED,
+                error_code::UNAUTHORIZED,
+                "authentication required: this server does not accept signed tokens",
+            );
+        };
+        let claims =
+            match signed.verify(t, jiff::Timestamp::now().as_second(), &|n| auth.has_name(n)) {
+                Ok(c) => c,
+                Err(crate::signed::Refusal(code, msg)) => {
+                    return reject(StatusCode::UNAUTHORIZED, code, &msg)
+                }
+            };
+        if claims.role == Role::Read && needs_write(req.method(), req.uri().path()) {
+            return reject(
+                StatusCode::FORBIDDEN,
+                error_code::FORBIDDEN,
+                "token lacks write access",
+            );
+        }
+        let span = tracing::debug_span!("auth", token = claims.sub, role = claims.role.as_str());
+        req.extensions_mut()
+            .insert(crate::signed::PrincipalExpiry(Some(claims.exp)));
+        req.extensions_mut()
+            .insert(crate::signed::principal(&claims));
+        return next.run(req).instrument(span).await;
+    }
     let Some(known) = bearer(&req).and_then(|t| auth.lookup(t)) else {
         return reject(
             StatusCode::UNAUTHORIZED,
@@ -658,6 +726,9 @@ pub async fn require_token(mut req: Request, next: Next) -> Response {
         );
     }
     let span = tracing::debug_span!("auth", token = name, role = role.as_str());
+    req.extensions_mut().insert(crate::signed::PrincipalExpiry(
+        known.expires.map(|e| e.as_second()),
+    ));
     req.extensions_mut().insert(Principal {
         name: name.to_string(),
         role,

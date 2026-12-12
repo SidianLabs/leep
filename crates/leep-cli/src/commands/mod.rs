@@ -2,6 +2,7 @@
 
 pub mod amend;
 pub mod auth;
+pub mod auth_device;
 pub mod bisect;
 pub mod branch;
 pub mod checkout;

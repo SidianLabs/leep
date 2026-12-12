@@ -1,0 +1,67 @@
+# 0117. GitHub login and signed tokens
+Status: Accepted
+Date: 2026-12-12
+
+Builds on [0007](0007-token-authentication.md) and
+[0116](0116-auth-login-and-identity-keys.md) (its phases 2 and 3, in a
+simpler form). Coexists with 0112 (delegated identities, per-repository).
+
+## Context
+Every identity is a tokens-file entry an operator makes by hand and
+someone carries to the machine. That does not scale to people on many
+machines, let alone thousands of agents, and an operator who runs many
+repository servers (20 at Sidian, one per repository) wants one login to
+cover all of them. ADR 0112 lets an identity spawn children, but stores
+them in one server's database, so a child exists on one repository only.
+
+## Decision
+**Signed tokens.** A token may be `leep1.<claims>.<signature>`: base64url
+JSON claims (`sub`, `role`, `kind`, `author`, `iat`, `exp`, `jti`, `kid`,
+`review`, `gh`) and an Ed25519 signature over `leep1.<claims>`. A server
+checks it with a public key from the tokens file's new `signed` section,
+with no database, so every server that lists the key accepts every token
+the key signed. Servers that also hold the private key (`signing_key_file`,
+beside the tokens file, owner-only) issue tokens; the others only verify.
+The middleware tries the signature first for a `leep1.` token and falls
+back to the file's digests for any other, so file tokens keep working.
+
+**GitHub login.** `GET /v1/auth/config` (public) names the GitHub OAuth
+app's client id and organization. `leep auth login` runs GitHub's device
+flow: it shows a one-time code and opens github.com/login/device, where the
+person approves with their own GitHub session (and its 2FA). The CLI sends
+the GitHub token once to `POST /v1/auth/github` (public), which reads
+`/user` and `/user/memberships/orgs/<org>`. An active member gets a human
+token named after their lowercased login, with role `github.role` (default
+`write`), for `human_ttl_days` (default 30). The GitHub token is discarded
+by both sides. `--with-token` and `--paste` remain, for CI and servers
+without a GitHub app.
+
+**Agents.** `POST /v1/auth/agent` (`leep auth agent <name>`) issues a child
+token `<caller>/<name>` to any authenticated caller, signed tokens and file
+tokens alike: kind `agent`, role and review no wider than the caller's,
+lifetime one day by default, 30 days at most and never past the caller's
+expiry, at most 8 levels deep. An orchestrator logs in once and gives each
+of its agents its own short-lived identity, valid on every server, without
+the operator or a shared token.
+
+**Revocation.** `signed.revoked` lists names and `jti:<id>`s; a name
+revokes its whole subtree (`alice/w1` revokes `alice/w1/*`, not
+`alice/w10`). It reloads with the tokens file on SIGHUP. A signed name whose
+first segment is a tokens-file name is refused, so a GitHub login can never
+pose as a file identity, and a login colliding with one is refused (409).
+Expiry is the other limit: human tokens last a month, agents a day.
+
+## Consequences
+- Setting up a machine is `leep auth login` and a browser click; setting up
+  an agent is one command by whoever runs it.
+- The operator creates one GitHub OAuth app (device flow enabled; its client
+  id is public, no client secret is used) and one key pair, and lists the
+  public key in the tokens file every server reads.
+- The private key is a single point of trust: it signs every login. ADR
+  0116's offline root key (signing per-host keys) is the next step;
+  `kid` already lets keys rotate (list old and new, sign with the new).
+- Signed principals are not in the tokens file, so they are not reviewers
+  for review policies, have no per-token rate limits (server defaults
+  apply), and post no checks. Reviews by signed humans need a later change.
+- Revocation is a list the operator edits; nothing tracks every issued
+  token (the server keeps no state), so lifetimes stay short.

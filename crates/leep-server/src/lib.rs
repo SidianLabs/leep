@@ -28,6 +28,7 @@ pub mod review;
 mod review_requests;
 pub mod search_retention;
 pub mod sessions;
+pub mod signed;
 pub mod signing;
 pub mod timing;
 
@@ -311,6 +312,9 @@ pub fn router_with_read_classes(
         .route("/v1/health", get(health))
         .route("/v1/ready", get(ready).with_state(ready_state))
         .route("/v1/whoami", get(whoami))
+        .route("/v1/auth/config", get(signed::auth_config))
+        .route("/v1/auth/github", post(signed::auth_github))
+        .route("/v1/auth/agent", post(signed::auth_agent))
         .route("/v1/blobs/missing", post(missing_blobs))
         .route("/v1/blobs/{hash}", get(get_blob).put(put_blob))
         .route("/v1/changesets", post(create_changeset))
@@ -731,6 +735,12 @@ async fn whoami(auth::MaybePrincipal(who): auth::MaybePrincipal) -> Json<WhoAmIR
 /// Whether a request is a public probe: no token, no per-token limits.
 pub(crate) fn is_probe(method: &axum::http::Method, path: &str) -> bool {
     method == axum::http::Method::GET && matches!(path, "/v1/health" | "/v1/ready")
+}
+
+/// The login endpoints a client calls before it has a token (ADR 0117).
+pub(crate) fn is_public_auth(method: &axum::http::Method, path: &str) -> bool {
+    (method == axum::http::Method::GET && path == "/v1/auth/config")
+        || (method == axum::http::Method::POST && path == "/v1/auth/github")
 }
 
 fn register_ready_metrics() {

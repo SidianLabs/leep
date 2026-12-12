@@ -1,0 +1,344 @@
+//! GitHub login and agent delegation with signed tokens (ADR 0117),
+//! against a fake GitHub API.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::Path;
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::routing::get;
+use axum::{Json, Router};
+use http_body_util::BodyExt;
+use leep_core::api::*;
+use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+use leep_derive::Repo;
+use leep_server::auth::{hash_token, Auth};
+use leep_server::signed::generate_key;
+use tower::ServiceExt;
+
+const FILE_TOKEN: &str = "file-token-for-tests";
+
+/// GitHub as the server sees it: `gh-member` is octocat, an active member
+/// of SidianLabs; `gh-outsider` is not a member; `gh-ci` is a member whose
+/// login collides with a tokens-file name.
+async fn fake_github() -> String {
+    fn login(h: &HeaderMap) -> Option<&'static str> {
+        match h.get(header::AUTHORIZATION)?.to_str().ok()? {
+            "Bearer gh-member" => Some("Octocat"),
+            "Bearer gh-outsider" => Some("stranger"),
+            "Bearer gh-ci" => Some("ci"),
+            _ => None,
+        }
+    }
+    let app = Router::new()
+        .route(
+            "/user",
+            get(|h: HeaderMap| async move {
+                match login(&h) {
+                    Some(l) => Ok(Json(serde_json::json!({
+                        "login": l, "id": 42, "name": "The Octocat", "email": null
+                    }))),
+                    None => Err(StatusCode::UNAUTHORIZED),
+                }
+            }),
+        )
+        .route(
+            "/user/memberships/orgs/{org}",
+            get(|h: HeaderMap, Path(org): Path<String>| async move {
+                match login(&h) {
+                    Some(l) if org == "SidianLabs" && l != "stranger" => {
+                        Ok(Json(serde_json::json!({ "state": "active" })))
+                    }
+                    _ => Err(StatusCode::NOT_FOUND),
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// A tokens file with a `signed` section; `issue` adds the private key.
+fn auth(
+    dir: &std::path::Path,
+    public: &str,
+    secret: &str,
+    api: &str,
+    issue: bool,
+    revoked: &[&str],
+) -> Auth {
+    let mut signed = serde_json::json!({
+        "keys": { "k1": public },
+        "key_id": "k1",
+        "revoked": revoked,
+        "github": { "client_id": "Ov23test", "org": "SidianLabs", "api_url": api },
+    });
+    if issue {
+        std::fs::write(dir.join("signing.key"), secret).unwrap();
+        signed["signing_key_file"] = "signing.key".into();
+    }
+    let file = serde_json::json!({
+        "tokens": [{ "name": "ci", "role": "write", "hash": hash_token(FILE_TOKEN) }],
+        "signed": signed,
+    });
+    let path = dir.join(if issue {
+        "tokens.json"
+    } else {
+        "verify-only.json"
+    });
+    std::fs::write(&path, file.to_string()).unwrap();
+    Auth::from_file(&path).unwrap()
+}
+
+fn app(auth: Auth) -> Router {
+    let repo = Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    leep_server::router_with_auth(repo, 1 << 20, Some(auth))
+}
+
+async fn call(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(t) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    let resp = app
+        .clone()
+        .oneshot(b.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn github_login_then_agents_work_on_every_server() {
+    let api = fake_github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (secret, public) = generate_key().unwrap();
+    let issuer = app(auth(dir.path(), &public, &secret, &api, true, &[]));
+
+    // Public: what a client needs to start the browser login.
+    let (s, cfg) = call(
+        &issuer,
+        Method::GET,
+        "/v1/auth/config",
+        None,
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let cfg: AuthConfigResponse = serde_json::from_value(cfg).unwrap();
+    assert!(cfg.signed);
+    assert_eq!(cfg.github.unwrap().client_id, "Ov23test");
+
+    // A member logs in.
+    let (s, body) = call(
+        &issuer,
+        Method::POST,
+        "/v1/auth/github",
+        None,
+        serde_json::json!({ "access_token": "gh-member" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let human: IssuedToken = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        (
+            human.name.as_str(),
+            human.kind.as_str(),
+            human.role.as_str()
+        ),
+        ("octocat", "human", "write")
+    );
+    assert!(human.token.starts_with("leep1."));
+    let (s, who) = call(
+        &issuer,
+        Method::GET,
+        "/v1/whoami",
+        Some(&human.token),
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(who["name"], "octocat");
+    assert_eq!(
+        who["author"],
+        "The Octocat <42+Octocat@users.noreply.github.com>"
+    );
+
+    // Outsiders, bad GitHub tokens and tokens-file names are refused.
+    let (s, _) = call(
+        &issuer,
+        Method::POST,
+        "/v1/auth/github",
+        None,
+        serde_json::json!({ "access_token": "gh-outsider" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(
+        &issuer,
+        Method::POST,
+        "/v1/auth/github",
+        None,
+        serde_json::json!({ "access_token": "nope" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = call(
+        &issuer,
+        Method::POST,
+        "/v1/auth/github",
+        None,
+        serde_json::json!({ "access_token": "gh-ci" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    // The person delegates to an agent, which delegates further.
+    let (s, body) = call(
+        &issuer,
+        Method::POST,
+        "/v1/auth/agent",
+        Some(&human.token),
+        serde_json::json!({ "name": "w1", "ttl_secs": 3600 }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let agent: IssuedToken = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        (agent.name.as_str(), agent.kind.as_str()),
+        ("octocat/w1", "agent")
+    );
+    let (s, body) = call(
+        &issuer,
+        Method::POST,
+        "/v1/auth/agent",
+        Some(&agent.token),
+        serde_json::json!({ "name": "sub", "role": "read" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let sub: IssuedToken = serde_json::from_value(body).unwrap();
+    assert_eq!(sub.name, "octocat/w1/sub");
+    // A read token cannot write; delegation needs authentication.
+    let (s, _) = call(
+        &issuer,
+        Method::POST,
+        "/v1/auth/agent",
+        Some(&sub.token),
+        serde_json::json!({ "name": "x" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(
+        &issuer,
+        Method::POST,
+        "/v1/auth/agent",
+        None,
+        serde_json::json!({ "name": "x" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // A tokens-file token may delegate too.
+    let (s, body) = call(
+        &issuer,
+        Method::POST,
+        "/v1/auth/agent",
+        Some(FILE_TOKEN),
+        serde_json::json!({ "name": "runner" }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["name"], "ci/runner");
+
+    // Another repository's server, with only the public key, accepts them all.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = app(auth(other_dir.path(), &public, &secret, &api, false, &[]));
+    for t in [&human.token, &agent.token, &sub.token] {
+        let (s, _) = call(
+            &other,
+            Method::GET,
+            "/v1/whoami",
+            Some(t),
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    // It verifies but does not issue.
+    let (_, cfg) = call(
+        &other,
+        Method::GET,
+        "/v1/auth/config",
+        None,
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(cfg["signed"], false);
+
+    // Revoking the agent revokes its children, not its parent.
+    let revoking = app(auth(
+        other_dir.path(),
+        &public,
+        &secret,
+        &api,
+        false,
+        &["octocat/w1"],
+    ));
+    for (t, want) in [
+        (&human.token, StatusCode::OK),
+        (&agent.token, StatusCode::UNAUTHORIZED),
+        (&sub.token, StatusCode::UNAUTHORIZED),
+    ] {
+        let (s, body) = call(
+            &revoking,
+            Method::GET,
+            "/v1/whoami",
+            Some(t),
+            serde_json::Value::Null,
+        )
+        .await;
+        assert_eq!(s, want, "{body}");
+        if want != StatusCode::OK {
+            assert_eq!(body["code"], "token_revoked");
+        }
+    }
+
+    // A server with a different key accepts none of them.
+    let stranger_dir = tempfile::tempdir().unwrap();
+    let (secret2, public2) = generate_key().unwrap();
+    let stranger = app(auth(
+        stranger_dir.path(),
+        &public2,
+        &secret2,
+        &api,
+        true,
+        &[],
+    ));
+    let (s, _) = call(
+        &stranger,
+        Method::GET,
+        "/v1/whoami",
+        Some(&human.token),
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}

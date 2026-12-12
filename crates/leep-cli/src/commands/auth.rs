@@ -22,8 +22,12 @@ use crate::state::atomic_write_mode;
 
 #[derive(Subcommand, Debug)]
 pub enum AuthCommand {
-    /// Check a token with the server and store it for this user.
+    /// Log in through the browser (GitHub) and store the token for this
+    /// user; `--with-token` or `--paste` take a token instead.
     Login(LoginArgs),
+    /// Issue a short-lived, narrower token for an agent, derived from your
+    /// login (printed on stdout).
+    Agent(AgentArgs),
     /// Show the stored logins and which token commands here use.
     Status,
     /// Forget the stored token for the server.
@@ -34,13 +38,37 @@ pub enum AuthCommand {
 
 #[derive(Args, Debug)]
 pub struct LoginArgs {
-    /// Read the token from stdin instead of prompting for it.
-    #[arg(long)]
+    /// Read a token from stdin instead of logging in through the browser.
+    #[arg(long, conflicts_with = "paste")]
     pub with_token: bool,
+    /// Prompt for a token (input hidden) instead of logging in through the
+    /// browser.
+    #[arg(long)]
+    pub paste: bool,
+    /// Print the login page's address instead of opening a browser.
+    #[arg(long)]
+    pub no_browser: bool,
     /// Store the token for this exact server URL only, not for every
     /// repository on its host.
     #[arg(long)]
     pub exact: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct AgentArgs {
+    /// The agent's name, one segment of a-z, 0-9 and -; it becomes
+    /// `<you>/<name>`.
+    pub name: String,
+    /// How long the token lives: 30m, 12h, 7d (default 1d, at most 30d,
+    /// never past your own token's expiry).
+    #[arg(long, value_parser = super::auth_device::parse_ttl)]
+    pub ttl: Option<u64>,
+    /// read or write (default: yours; never wider).
+    #[arg(long, value_parser = ["read", "write"])]
+    pub role: Option<String>,
+    /// Let the agent post reviews (needs you to be able to).
+    #[arg(long)]
+    pub review: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -196,6 +224,7 @@ pub struct AuthCtx<'a> {
 pub fn run(cmd: &AuthCommand, ctx: &AuthCtx) -> Result<i32> {
     match cmd {
         AuthCommand::Login(a) => login(a, ctx),
+        AuthCommand::Agent(a) => agent(a, ctx),
         AuthCommand::Status => status(ctx),
         AuthCommand::Logout => logout(ctx),
         AuthCommand::Token => token(ctx),
@@ -258,9 +287,78 @@ struct LoginOut {
     kind: Option<String>,
 }
 
+/// Browser login when the server offers it and nothing asked for a token;
+/// otherwise read a token (stdin or a hidden prompt).
+fn obtain_token(a: &LoginArgs, server: &str, json: bool) -> Result<String> {
+    if !a.with_token && !a.paste {
+        match super::auth_device::auth_config(server)? {
+            Some(cfg) if cfg.github.is_some() => {
+                let gh = cfg.github.expect("checked");
+                // On stderr either way, so `--json` keeps stdout to the result.
+                let _ = json;
+                let mut say = |l: &str| eprintln!("{l}");
+                say(&format!(
+                    "Logging in to {server} with GitHub (organization {}).",
+                    gh.org
+                ));
+                let gh_token = super::auth_device::github_device_flow(
+                    &super::auth_device::github_url(),
+                    &gh.client_id,
+                    !a.no_browser,
+                    &mut say,
+                )?;
+                return Ok(super::auth_device::exchange(server, &gh_token)?.token);
+            }
+            _ => {
+                if !std::io::stdin().is_terminal() {
+                    return Err(CliError::user(format!(
+                        "{server} does not offer browser login; pipe a token to `leep auth login --with-token`"
+                    )));
+                }
+                eprintln!("{server} does not offer browser login; paste a token instead.");
+            }
+        }
+    }
+    read_token(a.with_token)
+}
+
+fn agent(a: &AgentArgs, ctx: &AuthCtx) -> Result<i32> {
+    let server = need_server(ctx)?;
+    let set = |t: Option<&str>| {
+        t.map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+    };
+    let parent = set(ctx.flag)
+        .or_else(|| set(ctx.env))
+        .or_else(|| set(ctx.working_copy))
+        .or_else(|| stored_token(&server))
+        .ok_or_else(|| CliError::user("not logged in; run `leep auth login` first"))?;
+    let issued = super::auth_device::delegate(
+        &server,
+        &parent,
+        &leep_core::api::AgentTokenRequest {
+            name: a.name.clone(),
+            ttl_secs: a.ttl,
+            role: a.role.clone(),
+            review: a.review,
+        },
+    )?;
+    if ctx.json {
+        print_json(&issued)?;
+    } else {
+        outln!("{}", issued.token);
+        eprintln!(
+            "Issued {} ({}, {}) until {}. Give it to the agent as LEEP_TOKEN.",
+            issued.name, issued.role, issued.kind, issued.expires
+        );
+    }
+    Ok(0)
+}
+
 fn login(a: &LoginArgs, ctx: &AuthCtx) -> Result<i32> {
     let server = need_server(ctx)?;
-    let tok = read_token(a.with_token)?;
+    let tok = obtain_token(a, &server, ctx.json)?;
     let who = Client::with_token(&server, Some(&tok))
         .whoami()
         .map_err(|e| {

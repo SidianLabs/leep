@@ -343,6 +343,10 @@ pub mod error_code {
     /// 401: the token is known but past its `expires` (ADR 0007). Fetch a
     /// new token; retrying with this one will not help.
     pub const TOKEN_EXPIRED: &str = "token_expired";
+    /// A signed token (ADR 0117) that the operator revoked, by name or id.
+    pub const TOKEN_REVOKED: &str = "token_revoked";
+    /// Signed login is not configured on this server (ADR 0117).
+    pub const LOGIN_UNAVAILABLE: &str = "login_unavailable";
     /// 403: a `read` token on a write, or a `"review": false` token posting
     /// a review (ADR 0011).
     pub const FORBIDDEN: &str = "forbidden";
@@ -525,6 +529,57 @@ pub const REFUSED_NOTE_LOCK: &str = "note-lock";
 /// stream) refused because the server, or the caller's principal, already
 /// had as many waiting as it allows (ADR 0099).
 pub const REFUSED_EVENTS: &str = "events";
+
+/// `GET /v1/auth/config` (ADR 0117), public: how a client may log in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthConfigResponse {
+    /// Whether this server issues signed tokens at all.
+    pub signed: bool,
+    /// GitHub login, when configured: the OAuth app's client id (public)
+    /// and the organization whose members may log in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GithubLoginConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubLoginConfig {
+    pub client_id: String,
+    pub org: String,
+}
+
+/// `POST /v1/auth/github`: a GitHub user access token from the device
+/// flow, exchanged once for a Leep token and then discarded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GithubLoginRequest {
+    pub access_token: String,
+}
+
+/// `POST /v1/auth/agent`: a narrower, shorter-lived child of the caller.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentTokenRequest {
+    /// One segment, `[a-z0-9][a-z0-9-]{0,47}`; the child is `<caller>/<name>`.
+    pub name: String,
+    /// Seconds; default a day, never past the caller's own expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    /// `read` or `write`; default the caller's, never wider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Whether the child may review; needs the caller to.
+    #[serde(default)]
+    pub review: bool,
+}
+
+/// A token a login or delegation issued. Shown once; the server keeps no copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuedToken {
+    pub token: String,
+    pub name: String,
+    pub role: String,
+    pub kind: String,
+    /// RFC 3339.
+    pub expires: String,
+}
 
 /// Body of `GET /v1/whoami`. Lets a client name the author of its changesets
 /// after the token when nothing local names one.

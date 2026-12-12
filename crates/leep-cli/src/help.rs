@@ -111,10 +111,10 @@ Examples:
 
 pub const AUTH: &str = "\
 Examples:
-  leep auth login --server https://leep.sidian.dev/sidian-leep
-  echo \"$TOKEN\" | leep auth login --with-token --server https://leep.example
+  leep auth login --server https://leep.sidian.dev/sidian-leep   # opens GitHub in a browser
   leep auth status
-  LEEP_TOKEN=$(leep auth token) some-script
+  LEEP_TOKEN=$(leep auth agent worker-1 --ttl 12h) some-agent     # a token per agent
+  echo \"$TOKEN\" | leep auth login --with-token --server URL   # fallback: paste a token
 
 A login is stored for the server's host, so it covers every repository there
 (use --exact for one repository). Commands use, in order: --token, LEEP_TOKEN,

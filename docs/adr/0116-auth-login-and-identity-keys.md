@@ -1,5 +1,5 @@
 # 0116. Logging in, and a key for every identity
-Status: Accepted (phase 1); phases 2–4 proposed
+Status: Accepted (phase 1); phase 2 done by ADR 0117 with GitHub login; phases 3–4 proposed
 Date: 2026-12-12
 
 Builds on [0007](0007-token-authentication.md), [0010](0010-signed-changesets.md)

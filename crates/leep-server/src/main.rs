@@ -747,6 +747,13 @@ enum NotesCmd {
 enum Cmd {
     /// Read a token from stdin and print its `blake3:` digest.
     HashToken,
+    /// Create the key pair that signs login tokens (ADR 0117): writes the
+    /// private key to FILE (owner-only, never overwritten) and prints the
+    /// public key for the tokens file's `signed.keys`.
+    GenSigningKey {
+        /// Where to write the private key, e.g. beside the tokens file.
+        file: std::path::PathBuf,
+    },
     /// Print a fresh random token (once) and its tokens-file entry.
     GenToken {
         /// Name recorded in the file and in logs.
@@ -1875,6 +1882,23 @@ fn run_command(cmd: Cmd) -> anyhow::Result<()> {
         | Cmd::BackupVerify(_)
         | Cmd::UpgradeIndex(_) => {
             unreachable!("handled in main")
+        }
+        Cmd::GenSigningKey { file } => {
+            let (secret, public) =
+                leep_server::signed::generate_key().map_err(anyhow::Error::msg)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            let mut f = opts
+                .open(&file)
+                .with_context(|| format!("creating {} (it must not exist)", file.display()))?;
+            std::io::Write::write_all(&mut f, format!("{secret}\n").as_bytes())?;
+            outln!("{public}");
+            eprintln!(
+                "Wrote the private key to {}. Add the public key above to `signed.keys` in the tokens file of every server.",
+                file.display()
+            );
         }
         Cmd::GenToken {
             name,
