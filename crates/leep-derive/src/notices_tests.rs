@@ -17,7 +17,7 @@ use leep_core::coord::{
 use leep_core::memory::{MemoryBlobStore, MemoryCoordStore, MemoryMetaStore};
 use leep_core::{Changeset, ChangesetId, FileChange, FileKind, RepoPath, Result};
 
-use crate::notices::{NoticeAsk, HOT_SESSIONS, MAX_NOTICES, NOTICE_BOUND};
+use crate::notices::{NoticeAsk, HOT_SESSIONS, MAX_NOTICES, NOTICE_BOUND, SHARED_WORDS_PERCENT};
 use crate::sessions::SessionSeed;
 use crate::Repo;
 
@@ -415,6 +415,32 @@ async fn duplicates_by_task_key_and_by_similar_intent() {
     // A near miss: same shape, different task.
     let d = declare("d-1", "Fix the flaky logout test in the billing module");
     let resp = r.declare_session("dee", d).await.unwrap();
+    assert!(resp.notices.is_empty(), "{:?}", resp.notices);
+}
+
+#[tokio::test]
+async fn duplicates_in_other_words_name_who_to_ask() {
+    let r = repo();
+    let mut a = declare("a-1", "server: return reject reasons in the land response");
+    a.approach = Some("carry each refusal's reason through LandResponse".into());
+    r.declare_session("ada", a).await.unwrap();
+    let mut b = declare("b-1", "cli: show why a land was rejected, with the reasons");
+    b.task_key = Some("land-reject-reasons".into());
+    let resp = r.declare_session("bo", b).await.unwrap();
+    assert_eq!(levels(&resp.notices), ["possible_duplicate"]);
+    let n = &resp.notices[0];
+    assert_eq!(n.by.as_deref(), Some("words"));
+    assert_eq!(n.principal.as_deref(), Some("ada"));
+    assert_eq!(n.session, Some(mine_id(&r, "ada").await));
+    assert!(n.similarity.unwrap() >= SHARED_WORDS_PERCENT);
+    // `who --overlaps` lists it for both.
+    let id = mine_id(&r, "ada").await;
+    let o = r.session_overlaps(id).await.unwrap().overlaps;
+    assert_eq!(levels(&o), ["possible_duplicate"]);
+    assert_eq!(o[0].principal.as_deref(), Some("bo"));
+    // Sharing a word or two is not a duplicate.
+    let c = declare("c-1", "docs: duplicate ADR number check and CI recipe");
+    let resp = r.declare_session("cy", c).await.unwrap();
     assert!(resp.notices.is_empty(), "{:?}", resp.notices);
 }
 

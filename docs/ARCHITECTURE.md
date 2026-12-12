@@ -2003,9 +2003,10 @@ a second kind of mutable state beside refs, behind its own trait,
   ref since its base, found by walking at most 64 first parents; `by
   task_key` when a session with the same task key landed it),
   `possible_duplicate` (same task key, looked for on every answer, or a
-  declared title and approach at least 60% alike by trigrams, compared on
-  declarations), `claimed`, `same_file`, `in_scope` (one path only in a
-  directory the other scoped) and `near` (one
+  declared title and approach at least 60% alike by trigrams, or sharing
+  at least 3 telling words that are half of the smaller set (`by words`),
+  compared on declarations), `claimed`, `same_file`, `in_scope` (one path
+  only in a directory the other scoped) and `near` (one
   `CoordStore::near_paths` call: exact probes plus capped range scans on
   `(repo_id, path)`, claims and exact rows first). Each other session is
   one notice at its highest level, said once per session for 30 minutes
