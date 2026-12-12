@@ -46,6 +46,7 @@ pub mod import;
 mod land;
 pub mod map;
 pub mod status;
+mod sync;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -57,8 +58,9 @@ use gix::ObjectId;
 use leep_cli::client::Client;
 use leep_cli::error::ErrorKind;
 use leep_core::api::{
-    AddReviewRequest, Authorship, CasRefRequest, LandRequest, LandResponse, MergeRequest,
-    MergeResponse, RebaseOntoRequest, RebaseOntoResponse, ReviewEntry,
+    AddReviewRequest, Authorship, CasRefRequest, CheckEntry, LandRequest, LandResponse,
+    MergeRequest, MergeResponse, PostCheckRequest, RebaseOntoRequest, RebaseOntoResponse,
+    ReviewEntry,
 };
 use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::review::Verdict;
@@ -152,6 +154,20 @@ pub trait Leep {
         verdict: Verdict,
         source: &str,
     ) -> Result<()>;
+    /// `GET /v1/changesets/{id}/checks`: the newest result per check.
+    fn checks(&self, id: ChangesetId) -> Result<Vec<CheckEntry>>;
+    /// `POST /v1/changesets/{id}/checks` (ADR 0091); needs a token whose
+    /// `checks` grant names the check.
+    fn post_check(&self, id: ChangesetId, req: &PostCheckRequest) -> Result<CheckPost>;
+}
+
+/// How posting a check result ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckPost {
+    Posted,
+    /// The server refused it (4xx): usually a name the token's `checks`
+    /// grant does not list, or a path or ref scope that excludes it.
+    Refused(String),
 }
 
 /// How a replay (`rebase-onto`) ended.
@@ -406,6 +422,20 @@ impl Leep for Client {
         Client::add_review(self, &id, &req)?;
         Ok(())
     }
+
+    fn checks(&self, id: ChangesetId) -> Result<Vec<CheckEntry>> {
+        Ok(Client::checks(self, &id)?.checks)
+    }
+
+    fn post_check(&self, id: ChangesetId, req: &PostCheckRequest) -> Result<CheckPost> {
+        match Client::post_check(self, &id, req) {
+            Ok(_) => Ok(CheckPost::Posted),
+            Err(e) if matches!(e.kind(), ErrorKind::User | ErrorKind::Auth) => {
+                Ok(CheckPost::Refused(e.message().to_string()))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
 }
 
 /// Which side of a `--ref` is the source of truth (ADR 0062).
@@ -567,8 +597,9 @@ pub struct Config {
     pub git_timeout: Duration,
     pub max_backoff: Duration,
     pub listen: Option<std::net::SocketAddr>,
-    /// Bring GitHub pull request reviews into Leep's review gate for two-way
-    /// prefix refs (ADR 0063).
+    /// GitHub sync: pull request reviews into Leep's review gate for two-way
+    /// prefix refs (ADR 0063), pull requests for prefix refs and GitHub
+    /// checks into Leep checks (ADR 0112, "GitHub sync").
     pub github: Option<github::GitHubConfig>,
 }
 
@@ -643,14 +674,37 @@ impl Config {
             bail!("--merge-author must not be empty");
         }
         if let Some(g) = &self.github {
-            if !self.import || self.ref_prefixes.is_empty() {
+            if !(g.reviews || g.pulls || g.checks) {
+                bail!("GitHub sync configured with none of --github-reviews, --github-pulls or --github-checks");
+            }
+            if g.reviews && (!self.import || self.ref_prefixes.is_empty()) {
                 bail!(
                     "--github-reviews needs --import and a --ref-prefix: reviews are read for \
                      the pull requests of two-way prefix refs"
                 );
             }
-            if g.users.is_empty() {
-                bail!("--github-reviews: --github-users maps no login, so no review would count");
+            if g.reviews && g.users.is_empty() && !g.identities {
+                bail!(
+                    "--github-reviews: --github-users maps no login and \
+                     --github-users-from-identities is off, so no review would count"
+                );
+            }
+            if g.pulls && self.ref_prefixes.is_empty() {
+                bail!(
+                    "--github-pulls needs a --ref-prefix: pull requests are opened for prefix refs"
+                );
+            }
+            if g.pulls && g.pull_base.trim().is_empty() {
+                bail!("--github-pull-base must name a branch");
+            }
+            if g.checks {
+                let probe = github::leep_check_name(&g.check_prefix, "x");
+                leep_core::check::check_name(&probe).map_err(|_| {
+                    anyhow!(
+                        "--github-check-prefix {:?}: Leep check names are a-z 0-9 - _ . only",
+                        g.check_prefix
+                    )
+                })?;
             }
             if g.owner.is_empty() || g.repo.is_empty() {
                 bail!("--github-reviews: no repository; pass --github-repo OWNER/REPO");
@@ -735,6 +789,9 @@ struct Tracked {
     /// found deleted on the remote with the work landed nowhere. The branch
     /// is not pushed again until the ref moves on from it.
     gone_at: Option<ChangesetId>,
+    /// Whether this Leep value was found landed on the configured refs at
+    /// those heads, so `--github-pulls` asks the server only when one moves.
+    landed_memo: Option<(ChangesetId, Vec<ChangesetId>, bool)>,
 }
 
 struct MergeMemo {
@@ -765,6 +822,7 @@ impl Tracked {
             bad_name: None,
             merge_memo: None,
             gone_at: None,
+            landed_memo: None,
         }
     }
 
@@ -808,8 +866,14 @@ pub struct Mirror<'a> {
     /// last.
     deleted_refs: Vec<status::DeletedBranch>,
     refs_deleted: u64,
-    /// GitHub, when `--github-reviews` is on.
+    /// GitHub, when any GitHub sync is on.
     github: Option<Box<dyn github::GitHubApi>>,
+    /// Delegated identities, for `--github-users-from-identities`.
+    identities: Option<Box<dyn github::Identities>>,
+    /// Login map problems already logged, so each is logged once.
+    login_warnings: std::collections::BTreeSet<String>,
+    /// Check names the server refused, and when to try them again.
+    refused_checks: BTreeMap<String, Instant>,
     _lock: std::fs::File,
 }
 
@@ -907,6 +971,14 @@ impl<'a> Mirror<'a> {
             )?) as Box<dyn github::GitHubApi>),
             None => None,
         };
+        let identities = match &cfg.github {
+            Some(g) if g.identities => Some(Box::new(github::LeepAgents::new(
+                &cfg.server,
+                cfg.token.clone(),
+                cfg.git_timeout,
+            )?) as Box<dyn github::Identities>),
+            _ => None,
+        };
         Ok(Mirror {
             status_path: cfg.work_dir.join("status.json"),
             cfg,
@@ -926,6 +998,9 @@ impl<'a> Mirror<'a> {
             deleted_refs: Vec::new(),
             refs_deleted: 0,
             github,
+            identities,
+            login_warnings: Default::default(),
+            refused_checks: BTreeMap::new(),
             _lock: lock,
         })
     }
@@ -933,6 +1008,11 @@ impl<'a> Mirror<'a> {
     /// Use `api` for GitHub instead of the HTTPS client (tests).
     pub fn set_github(&mut self, api: Box<dyn github::GitHubApi>) {
         self.github = Some(api);
+    }
+
+    /// Use `ids` for delegated identities instead of the server (tests).
+    pub fn set_identities(&mut self, ids: Box<dyn github::Identities>) {
+        self.identities = Some(ids);
     }
 
     /// Run until the process is killed. `wake` cuts a sleep short and makes
@@ -1047,6 +1127,8 @@ impl<'a> Mirror<'a> {
         self.sync_lands();
         if polled {
             self.sync_github_reviews();
+            self.sync_github_pulls();
+            self.sync_github_checks();
         }
         if self.pushes_since_gc >= 200 {
             self.remote.gc_auto();
@@ -1481,9 +1563,15 @@ impl<'a> Mirror<'a> {
             return Ok(());
         }
         let max = self.cfg.max_backoff;
+        // Found before the branch goes: GitHub closes it then, and closed
+        // pull requests are not listed by branch.
+        let pull = self.pull_to_close(i);
         match self.remote.push(&git_ref, None, Some(Some(g))) {
             Ok(PushOutcome::Ok) => {
                 crash_point("prefix-deleted");
+                if let Some(number) = pull {
+                    self.close_pull_of_deleted(i, number, g);
+                }
                 log(format!(
                     "{name}: deleted in Leep; deleted {git_ref} at {g} with a lease"
                 ));
@@ -2376,6 +2464,12 @@ mod tests {
                 .iter()
                 .map(|(l, p)| (l.to_string(), p.to_string()))
                 .collect(),
+            reviews: true,
+            pulls: false,
+            pull_base: "main".into(),
+            checks: false,
+            check_prefix: "github.".into(),
+            identities: false,
             token: None,
             api_url: "https://api.github.com".into(),
         };
@@ -2388,6 +2482,49 @@ mod tests {
         assert!(c.validate().is_ok());
         c.github = Some(gh(&[]));
         assert!(c.validate().is_err(), "no users");
+        c.github.as_mut().unwrap().identities = true;
+        assert!(c.validate().is_ok(), "logins from identities");
+    }
+
+    #[test]
+    fn github_pulls_and_checks_have_their_own_needs() {
+        let mut c = config();
+        let mut g = github::GitHubConfig {
+            owner: "acme".into(),
+            repo: "app".into(),
+            users: Default::default(),
+            reviews: false,
+            pulls: false,
+            pull_base: "main".into(),
+            checks: false,
+            check_prefix: "github.".into(),
+            identities: false,
+            token: None,
+            api_url: String::new(),
+        };
+        c.github = Some(g.clone());
+        assert!(c.validate().is_err(), "nothing turned on");
+        g.checks = true;
+        c.github = Some(g.clone());
+        assert!(
+            c.validate().is_ok(),
+            "checks need neither import nor a prefix"
+        );
+        g.check_prefix = "GitHub/".into();
+        c.github = Some(g.clone());
+        assert!(
+            c.validate().is_err(),
+            "a prefix Leep check names cannot hold"
+        );
+        g.check_prefix = "gh-".into();
+        g.pulls = true;
+        c.github = Some(g.clone());
+        assert!(c.validate().is_err(), "pulls need a prefix");
+        c.ref_prefixes = vec!["review/".into()];
+        assert!(
+            c.validate().is_ok(),
+            "push-only prefix refs get pull requests"
+        );
     }
 
     #[test]

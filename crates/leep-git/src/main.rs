@@ -186,6 +186,31 @@ struct RunArgs {
     /// "review_for": true.
     #[arg(long)]
     github_reviews: bool,
+    /// Open a pull request into --github-pull-base for each prefix ref the
+    /// mirror pushes, keep its title and body in step with the ref's
+    /// changesets, and close it when the ref is landed or deleted in Leep.
+    /// Needs a --ref-prefix and a GitHub token that may write pull requests.
+    #[arg(long)]
+    github_pulls: bool,
+    /// The branch --github-pulls opens pull requests into.
+    #[arg(long, default_value = "main", value_name = "BRANCH")]
+    github_pull_base: String,
+    /// Post the GitHub check runs and commit statuses of each commit the
+    /// mirror pushed as Leep checks on its changeset, so a Leep checks
+    /// policy can require GitHub CI. Needs a Leep token whose "checks"
+    /// grant names them (see --github-check-prefix).
+    #[arg(long)]
+    github_checks: bool,
+    /// Leep check name of a GitHub check: this prefix, then the GitHub name
+    /// lowercased with other characters as '-' ("Unit tests" becomes
+    /// "github.unit-tests").
+    #[arg(long, default_value = "github.", value_name = "PREFIX")]
+    github_check_prefix: String,
+    /// Also map GitHub logins to Leep principals from the "github" field of
+    /// the mirror token's delegated identities (GET /v1/agents, ADR 0112).
+    /// --github-users wins where both map a login.
+    #[arg(long)]
+    github_users_from_identities: bool,
     /// File holding a GitHub token with read access to pull requests
     /// (LEEP_GITHUB_TOKEN also works). Never on the command line.
     #[arg(long, value_name = "FILE")]
@@ -313,16 +338,21 @@ fn run_mirror(cmd: MirrorCmd) -> Result<i32> {
                 .iter()
                 .map(|r| RefSpec::parse(r))
                 .collect::<Result<Vec<_>>>()?;
-            let github = if a.github_reviews {
-                let users_path = a
-                    .github_users
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("--github-reviews needs --github-users FILE"))?;
-                let users = mirror::github::parse_users(
-                    &std::fs::read_to_string(users_path)
-                        .with_context(|| format!("reading {}", users_path.display()))?,
-                )
-                .with_context(|| format!("{}", users_path.display()))?;
+            let github = if a.github_reviews || a.github_pulls || a.github_checks {
+                if a.github_reviews && a.github_users.is_none() && !a.github_users_from_identities {
+                    anyhow::bail!(
+                        "--github-reviews needs --github-users FILE or \
+                         --github-users-from-identities"
+                    );
+                }
+                let users = match &a.github_users {
+                    Some(users_path) => mirror::github::parse_users(
+                        &std::fs::read_to_string(users_path)
+                            .with_context(|| format!("reading {}", users_path.display()))?,
+                    )
+                    .with_context(|| format!("{}", users_path.display()))?,
+                    None => Default::default(),
+                };
                 let (owner, repo) = match &a.github_repo {
                     Some(r) => r
                         .split_once('/')
@@ -352,6 +382,12 @@ fn run_mirror(cmd: MirrorCmd) -> Result<i32> {
                     owner,
                     repo,
                     users,
+                    reviews: a.github_reviews,
+                    pulls: a.github_pulls,
+                    pull_base: a.github_pull_base.clone(),
+                    checks: a.github_checks,
+                    check_prefix: a.github_check_prefix.clone(),
+                    identities: a.github_users_from_identities,
                     token: gh_token,
                     api_url: a.github_api_url.clone(),
                 })

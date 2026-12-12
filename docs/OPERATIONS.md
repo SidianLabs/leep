@@ -1187,6 +1187,69 @@ changeset of the ref that is not yet on the pull request's base ref:
   logged; they never change a ref's state.
 - A pull request whose base is not a mirrored `--ref` is logged and
   skipped: the mirror cannot tell which changesets it covers.
+- **Logins from identities.** With `--github-users-from-identities`, the
+  mirror also reads `GET /v1/agents` with its own token and maps the
+  `github` login of each live delegated identity it spawned (ADR 0112) to
+  that identity's name, so an orchestrator can give a person on GitHub a
+  Leep reviewer identity without a redeploy. The file still wins: a login
+  it maps is never taken from an identity, and a login two identities
+  claim counts as neither (logged once). `--github-reviews` then needs
+  either a non-empty `--github-users` or this flag.
+
+### GitHub pull requests and checks
+
+[ADR 0114](adr/0114-github-native-sync.md). Two more opt-in flags make the
+mirror do the GitHub side of the review flow itself, so agents on Leep and
+people on GitHub work on the same code without anyone running `gh`:
+
+```sh
+leep-git mirror run --server "$LEEP" --token-file mirror.token \
+  --remote https://github.com/acme/app.git --ref main \
+  --ref-prefix review/ --import \
+  --github-pulls --github-checks --github-reviews \
+  --github-users people.txt --github-users-from-identities \
+  --github-api-token-file gh.token
+```
+
+**`--github-pulls`.** For every prefix ref whose branch holds Leep's head,
+the mirror opens a pull request into `--github-pull-base` (default `main`):
+the title is the oldest unlanded changeset's subject, the body its message
+body and the ref's stack, oldest first, ending in the marker
+`<!-- leep-mirror ref=review/... -->`. As the ref moves the title and body
+follow. Once the ref's head (or a rebased copy) is on a configured `--ref`,
+the pull request is closed with "Landed in Leep"; when the ref is deleted
+in Leep it is closed after the branch is deleted, with a comment saying
+whether the work landed.
+
+- Only pull requests with the marker are touched. If a person opened one
+  for the branch first, it stays theirs.
+- A person closing the mirror's pull request is respected until the ref
+  moves; the next push opens a fresh one.
+- The GitHub token needs `pull_requests: write` (fine-grained) for this.
+- Counted in `leep_mirror_github_pulls_total{result="opened|updated|closed"}`;
+  the open number is `pull_request` in `mirror status --json`.
+
+**`--github-checks`.** For every mirrored ref whose remote commit is Leep's
+head, the mirror reads the commit's check runs and commit statuses and posts
+each finished one as a Leep check on that changeset: `pass` for `success`,
+`neutral`, `skipped`; `fail` for `failure`, `cancelled`, `timed_out`,
+`action_required`, `error`. Queued and running ones are not posted (a
+required check that is missing already holds a land). The Leep name is
+`--github-check-prefix` (default `github.`) plus the GitHub name
+lowercased, with anything outside `a-z 0-9 - _ .` as `-`: `Unit tests`
+becomes `github.unit-tests`.
+
+- To gate lands on GitHub CI, name those checks in the server's checks
+  policy for the ref and in the mirror token's `checks` grant:
+  `{ "name": "mirror", "role": "write", "review_for": true,
+  "checks": ["github.unit-tests", "github.lint"], ... }`.
+- A name the token may not post is refused by the server; the mirror
+  counts it (`leep_mirror_github_checks_total{result="refused"}`), logs
+  the fix and retries that name after ten minutes (a token reload may
+  have granted it).
+- The GitHub token needs `checks: read` and `statuses: read`.
+- Only differences are posted, and nothing is remembered: a re-run on
+  GitHub replaces the Leep result at the next poll.
 
 ### Land branches
 
@@ -1240,7 +1303,9 @@ land work on Leep refs `review/<area>-<desc>`; the mirror pushes each one to
 the GitHub branch of the same name, where the pull request and CI run. When
 CI is green the agent squashes and lands on `leep-main`, and the mirror
 pushes that to `main` as a fast-forward. The maintainer reviews on GitHub.
-Nothing is merged on GitHub.
+Nothing is merged on GitHub. With `--github-pulls` and `--github-checks`
+(see "GitHub pull requests and checks") the mirror opens and closes those
+pull requests itself and brings GitHub CI back as `github.*` Leep checks.
 
 ### Server and mirror
 
