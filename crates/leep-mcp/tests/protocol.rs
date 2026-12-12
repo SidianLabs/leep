@@ -68,6 +68,10 @@ fn tools_list_schemas_are_sane() {
         "leep_review_inbox",
         "leep_note_add",
         "leep_notes",
+        "leep_whoami",
+        "leep_agent_spawn",
+        "leep_agent_revoke",
+        "leep_agents",
     ] {
         assert!(names.contains(&expected), "missing {expected}");
     }

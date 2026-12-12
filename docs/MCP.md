@@ -140,6 +140,10 @@ to approve a review, post a check result or end a session early: use
 | `leep_review_inbox` | `mine?`, `all?`, `limit?` (default 20, max 100) | open review requests naming this agent that it has not answered (or, with `mine`, the ones it made), as `leep review inbox`; `all` adds closed and answered ones; needs authentication |
 | `leep_note_add` | `title`, `path?` or `changeset?` (one of them), `kind?` (`finding` default, `gotcha`, `decision`, `howto`), `body?`, `lines?` (`[start, end]`), `at?`, `supersedes?` | writes a note other agents will read on that file, directory or changeset (ADR 0098), as `leep note add`: the `NoteEntry`; trust comes from the token, the model from `LEEP_AGENT_MODEL` |
 | `leep_notes` | `path?`, `changeset?`, `principal?`, `mine?`, `all?`, `limit?` (default 20, max 100), `before?` | notes on `path` and the directories above it (or on a changeset, or by a principal), newest first, open ones unless `all`: `{notes, next?}`; pass `next` back as `before` for the next page |
+| `leep_whoami` | – | the token's identity: `name`, `role`, and for a spawned identity `lineage` (root first), `grants` and `expires` (ADR 0112). A worker given a token checks this first |
+| `leep_agent_spawn` | `name`, `ttl?`, `role?`, `refs?`, `paths?`, `checks?`, `review?`, `spawn?`, `token_file?`, `env_file?` | spawns the child identity `<you>/<name>` (needs the `spawn` grant; grants never wider than yours). The token comes once: with `env_file` (a shell file exporting `LEEP_SERVER` and `LEEP_TOKEN`) or `token_file` it is written to that new file, mode 0600, and left out of the result; otherwise it is in `token`. See [CLOUD-AGENTS.md](CLOUD-AGENTS.md), section 7 |
+| `leep_agent_revoke` | `name` (full or short) | revokes it and every identity it spawned: `{revoked}`; their next request fails |
+| `leep_agents` | – | the identities you spawned and their descendants, with grants, expiry and revocation; never tokens |
 
 Sessions are advisory: nothing in them can stop or change a land. Every
 request the MCP server sends carries `Leep-Session` with its agent session,

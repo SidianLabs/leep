@@ -2,6 +2,7 @@
 //! `isError: true`, never as protocol errors, so the agent can read and act
 //! on them.
 
+mod agents;
 mod commit;
 mod history;
 mod notes;
@@ -324,6 +325,10 @@ impl Server {
             "leep_review_inbox" => self.review_inbox(args),
             "leep_note_add" => self.note_add(args),
             "leep_notes" => self.notes(args),
+            "leep_whoami" => self.whoami(),
+            "leep_agent_spawn" => self.agent_spawn(args),
+            "leep_agent_revoke" => self.agent_revoke(args),
+            "leep_agents" => self.agents(),
             _ => return None,
         })
     }
@@ -932,6 +937,69 @@ pub fn definitions() -> Vec<Value> {
                 },
                 "additionalProperties": false
             }),
+            true,
+        ),
+        tool(
+            "leep_whoami",
+            "Who am I",
+            "The identity this server's token authenticates as: `name` (the principal), `role`, \
+             and for a spawned identity its `lineage` (root first, you last), its `grants` (ref \
+             patterns, path scopes, checks, review, spawn) and `expires` (unix seconds). Call it \
+             first when you were given a token, and stop if `name` is not the identity you were \
+             told to be: never work as someone else.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+            true,
+        ),
+        tool(
+            "leep_agent_spawn",
+            "Spawn a worker identity",
+            "Make a child identity `<you>/<name>` for one worker you start, so each worker is its \
+             own principal (separate sessions, review inbox and provenance) instead of sharing \
+             your token. Needs a token with the `spawn` grant. The child's grants can only be \
+             narrower than yours: give it the worker's own review ref (`refs`, glob patterns \
+             such as `review/w07-*`), the paths it should change, and a `ttl` a little longer \
+             than the task. The token is returned once: give `env_file` (a shell file setting \
+             LEEP_SERVER and LEEP_TOKEN for the worker to source in every command) or \
+             `token_file` to have it written there (new file, mode 0600) and kept out of the \
+             transcript; otherwise it is in `token`. Revoke with leep_agent_revoke at the end.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "The child's short name, without `/` (such as `w07`)." },
+                    "ttl": { "type": "integer", "minimum": 1, "description": "Lifetime in seconds; never past your own expiry." },
+                    "role": { "type": "string", "enum": ["read", "write"], "description": "Default: your role." },
+                    "refs": { "type": "array", "items": { "type": "string" }, "description": "Ref patterns the child may land on or move (glob)." },
+                    "paths": { "type": "array", "items": { "type": "string" }, "description": "Paths a land by the child may change." },
+                    "checks": { "type": "array", "items": { "type": "string" }, "description": "Checks it may post (a subset of yours)." },
+                    "review": { "type": "boolean", "description": "Whether it may approve or reject (default false)." },
+                    "spawn": { "type": "boolean", "description": "Whether it may spawn identities of its own (default false)." },
+                    "token_file": { "type": "string", "description": "Write the bare token to this new file (mode 0600) instead of returning it." },
+                    "env_file": { "type": "string", "description": "Write `export LEEP_SERVER=... LEEP_TOKEN=...` to this new file (mode 0600) instead of returning the token." }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+            false,
+        ),
+        tool(
+            "leep_agent_revoke",
+            "Revoke a spawned identity",
+            "Revoke an identity you spawned, and every identity it spawned: their next request \
+             is refused. `name` is the full name (`you/w07`) or the short one (`w07`).",
+            json!({
+                "type": "object",
+                "properties": { "name": { "type": "string", "description": "The identity to revoke." } },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+            false,
+        ),
+        tool(
+            "leep_agents",
+            "List spawned identities",
+            "The identities you spawned and their descendants, with grants, expiry and whether \
+             they were revoked. Never their tokens.",
+            json!({ "type": "object", "properties": {}, "additionalProperties": false }),
             true,
         ),
         tool(

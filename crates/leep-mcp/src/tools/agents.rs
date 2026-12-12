@@ -1,0 +1,262 @@
+//! Delegated agent identities (ADR 0112): an orchestrator spawns one child
+//! identity per worker, hands its token to that worker, and revokes it at
+//! the end. The token is shown once; these tools keep it out of the
+//! transcript when the caller names a file to put it in.
+
+use std::io::Write;
+use std::path::Path;
+
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{parse_args, ToolError, ToolOutput, ToolResult};
+use crate::Server;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SpawnArgs {
+    name: String,
+    #[serde(default)]
+    ttl: Option<u64>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    refs: Vec<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    checks: Vec<String>,
+    #[serde(default)]
+    review: bool,
+    #[serde(default)]
+    spawn: bool,
+    #[serde(default)]
+    token_file: Option<String>,
+    #[serde(default)]
+    env_file: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeArgs {
+    name: String,
+}
+
+/// Write `body` to a new file only its owner can read. Refuses to replace
+/// an existing file: an old token there may belong to a live worker.
+fn write_secret(path: &str, body: &str) -> Result<(), ToolError> {
+    let p = Path::new(path);
+    if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| ToolError(format!("cannot create {}: {e}", dir.display())))?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(p).map_err(|e| {
+        ToolError(format!(
+            "cannot write {path}: {e}. The file must not exist yet; choose a new path"
+        ))
+    })?;
+    f.write_all(body.as_bytes())
+        .map_err(|e| ToolError(format!("cannot write {path}: {e}")))
+}
+
+/// A shell snippet a worker sources at the start of every command, since
+/// many harnesses start a new shell each time.
+fn env_snippet(server: &str, token: &str, name: &str) -> String {
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    format!(
+        "# Leep identity {name}; source this at the start of every command.\n\
+         export LEEP_SERVER={}\nexport LEEP_TOKEN={}\n",
+        q(server),
+        q(token)
+    )
+}
+
+impl Server {
+    pub(super) fn agent_spawn(&self, args: Value) -> ToolResult {
+        let a: SpawnArgs = parse_args(args)?;
+        let name = a.name.trim();
+        if name.is_empty() || name.contains('/') {
+            return Err(ToolError::new(
+                "`name` is the child's own short name (such as `w07`), without `/`; the server \
+                 names it `<your name>/<name>`",
+            ));
+        }
+        let mut body = json!({
+            "name": name,
+            "refs": a.refs,
+            "paths": a.paths,
+            "checks": a.checks,
+            "review": a.review,
+            "spawn": a.spawn,
+        });
+        if let Some(t) = a.ttl {
+            body["ttl"] = json!(t);
+        }
+        if let Some(r) = a.role.filter(|r| !r.is_empty()) {
+            body["role"] = json!(r);
+        }
+        let mut made: Value = self.client.spawn_agent(&body)?;
+        let token = made
+            .as_object_mut()
+            .and_then(|m| m.remove("token"))
+            .and_then(|t| t.as_str().map(str::to_string))
+            .ok_or_else(|| ToolError::new("the server's answer holds no token"))?;
+        let full = made["name"].as_str().unwrap_or(name).to_string();
+        let mut written = Vec::new();
+        if let Some(p) = a.token_file.as_deref().filter(|p| !p.is_empty()) {
+            write_secret(p, &format!("{token}\n"))?;
+            written.push(json!({ "path": p, "holds": "token" }));
+        }
+        if let Some(p) = a.env_file.as_deref().filter(|p| !p.is_empty()) {
+            write_secret(p, &env_snippet(self.client.server(), &token, &full))?;
+            written.push(json!({ "path": p, "holds": "env" }));
+        }
+        let mut text = format!("Spawned {full}");
+        if let Some(e) = made.get("expires").and_then(Value::as_u64) {
+            text.push_str(&format!(", expires at unix time {e}"));
+        }
+        text.push('.');
+        if written.is_empty() {
+            made["token"] = json!(token);
+            text.push_str(
+                "\nThe token is in `token` and is shown only this once: pass it to the worker \
+                 (its LEEP_TOKEN), never print or log it. Next time give `token_file` or \
+                 `env_file` to keep it out of the transcript.",
+            );
+        } else {
+            for w in &written {
+                text.push_str(&format!(
+                    "\nWrote the {} to {} (mode 0600).",
+                    w["holds"].as_str().unwrap_or(""),
+                    w["path"].as_str().unwrap_or("")
+                ));
+            }
+            text.push_str("\nThe token is not repeated here; the server keeps only its digest.");
+            made["written"] = json!(written);
+        }
+        text.push_str(&format!(
+            "\nThe worker should call leep_whoami first and check it is {full}. Revoke it with \
+             leep_agent_revoke when the worker is done."
+        ));
+        Ok(ToolOutput {
+            text,
+            structured: Some(made),
+            is_error: false,
+        })
+    }
+
+    pub(super) fn agent_revoke(&self, args: Value) -> ToolResult {
+        let a: RevokeArgs = parse_args(args)?;
+        let name = a.name.trim();
+        if name.is_empty() {
+            return Err(ToolError::new("`name` is required"));
+        }
+        let out: Value = self.client.revoke_agent(name)?;
+        let revoked: Vec<String> = out["revoked"]
+            .as_array()
+            .map(|v| {
+                v.iter()
+                    .filter_map(|n| n.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let text = if revoked.is_empty() {
+            format!("Revoked {name}.")
+        } else {
+            format!(
+                "Revoked {} identit{}: {}. Their next request is refused.",
+                revoked.len(),
+                if revoked.len() == 1 { "y" } else { "ies" },
+                revoked.join(", ")
+            )
+        };
+        Ok(ToolOutput {
+            text,
+            structured: Some(out),
+            is_error: false,
+        })
+    }
+
+    pub(super) fn agents(&self) -> ToolResult {
+        let out: Value = self.client.agents()?;
+        let list = out["agents"].as_array().cloned().unwrap_or_default();
+        let mut text = if list.is_empty() {
+            "You have spawned no identities.".to_string()
+        } else {
+            format!("{} identit{}:", list.len(), if list.len() == 1 { "y" } else { "ies" })
+        };
+        for a in &list {
+            let mut line = format!("\n{}", a["name"].as_str().unwrap_or("?"));
+            if a.get("revoked").is_some_and(|r| !r.is_null() && r != &json!(false)) {
+                line.push_str(" [revoked]");
+            }
+            if let Some(e) = a.get("expires").and_then(Value::as_u64) {
+                line.push_str(&format!(" expires {e}"));
+            }
+            text.push_str(&line);
+        }
+        Ok(ToolOutput {
+            text,
+            structured: Some(out),
+            is_error: false,
+        })
+    }
+
+    pub(super) fn whoami(&self) -> ToolResult {
+        let me = self.client.whoami()?;
+        let v = serde_json::to_value(&me).map_err(|e| ToolError(e.to_string()))?;
+        let name = v["name"].as_str().unwrap_or("anonymous (authentication is off)");
+        let mut text = format!("You are {name}");
+        if let Some(role) = v["role"].as_str() {
+            text.push_str(&format!(" ({role})"));
+        }
+        if let Some(l) = v["lineage"].as_array().filter(|l| l.len() > 1) {
+            let chain: Vec<&str> = l.iter().filter_map(Value::as_str).collect();
+            text.push_str(&format!(", spawned through {}", chain.join(" -> ")));
+        }
+        if let Some(e) = v["expires"].as_u64() {
+            text.push_str(&format!(", expires at unix time {e}"));
+        }
+        text.push('.');
+        Ok(ToolOutput {
+            text,
+            structured: Some(v),
+            is_error: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_snippet_quotes_values() {
+        let s = env_snippet("https://h/x", "ab'c", "lead/w1");
+        assert!(s.contains("export LEEP_TOKEN='ab'\\''c'"), "{s}");
+        assert!(s.contains("export LEEP_SERVER='https://h/x'"), "{s}");
+    }
+
+    #[test]
+    fn write_secret_refuses_to_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("sub/tok");
+        let p = p.to_str().unwrap();
+        write_secret(p, "t1\n").unwrap();
+        assert!(write_secret(p, "t2\n").is_err());
+        assert_eq!(std::fs::read_to_string(p).unwrap(), "t1\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(p).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+}

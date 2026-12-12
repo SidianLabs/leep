@@ -205,6 +205,86 @@ leep review show N --diff
 leep review approve N -m "..."    # or: leep review reject N -m "what must change"
 ```
 
+## 7. Orchestrators: one identity per worker
+
+A lead agent that starts many workers must not hand them its own token, or
+a shared one: every worker would then be the same principal, so `leep who`
+calls a colleague's live session "another session of yours", a review
+request `--to` one worker reaches whoever holds the token, and a worker can
+approve its own work. Give each worker its own child identity instead
+([ADR 0112](adr/0112-delegated-agent-identities.md)).
+
+**What the lead needs.** A token whose tokens-file entry carries the
+`spawn` grant, from the operator. A child gets at most its parent's grants
+(role, ref patterns, path scopes, checks it may post, whether it may review
+or spawn), and expires no later than its parent.
+
+**Spawn one child per worker**, scoped to the worker's own review ref and
+the paths it is meant to change, with a lifetime a little longer than the
+task:
+
+```sh
+curl -sf -X POST "$LEEP_SERVER/v1/agents" \
+  -H "Authorization: Bearer $LEEP_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"w07","ttl":7200,"role":"write","refs":["review/w07-*"],
+       "paths":["crates/parser"],"review":true}' \
+  | (umask 077; jq -r .token > /run/secrets/w07)
+```
+
+The answer holds `name` (`lead/w07`: the child is named under its parent),
+`token`, `expires` and the grants. **The token is shown once**; the server
+keeps only its digest, so a lost token means revoking the child and
+spawning another. Don't print it into the transcript: pipe the answer
+straight to where the worker will read it, as above (a file only the
+worker can read), or into the worker sandbox's secret store as
+`LEEP_TOKEN`. Through MCP the lead calls
+`leep_agent_spawn` with the same fields; its result names the child and
+returns the token for the lead to pass on, never to show or log.
+
+**Give the worker its token so it survives every shell.** Harnesses that
+start a new shell per command lose an `export`, so prefer one of:
+
+- the sandbox's own secret store, which sets `LEEP_TOKEN` in every shell;
+- an env file the worker sources at the start of every command (section 3,
+  "Shells that don't persist"), with `export LEEP_TOKEN=...` in it and
+  `umask 077` before writing it.
+
+Each worker also sets its own `LEEP_AGENT_SESSION`. Its first command
+should be `curl -s -H "Authorization: Bearer $LEEP_TOKEN"
+$LEEP_SERVER/v1/whoami` (or `leep_whoami` through MCP): `name` must be its
+own child name and `lineage` must read `["lead", "lead/w07"]`. A worker
+whose whoami names the lead or another worker is running on the wrong
+token: it stops and says so, rather than working as someone else.
+
+**Review between workers.** An identity may not approve a changeset made
+by itself, its ancestors or its descendants; with the default policy
+siblings may, so `lead/w07` reviews `lead/w08`. The lead cannot approve its
+workers' changes (refused, naming the lineage rule): route review to a
+sibling, or to a human or an agent outside the lead's tree. Ask for review
+with `leep review request @ --ref main --to lead/w08`.
+
+**Scopes are enforced where it matters.** A child whose `refs` are
+`["review/w07-*"]` cannot land on, create or move any other ref (`land`
+fails with 403, exit 1); its `paths` limit what a land may change. A
+worker refused this way asks the lead for a wider child rather than
+retrying.
+
+**End of the run: revoke.** `DELETE /v1/agents/<name>` (the full name with
+`/` sent as `%2F`, or the bare child name) revokes the child and every
+identity it spawned; the next request with any of their tokens fails with
+401 (`the server rejected the token`). `GET /v1/agents` lists the lead's
+descendants with their grants and expiry, never their tokens. Through MCP:
+`leep_agent_revoke` with `name`. Every spawn and revoke is recorded with
+the lead as the actor.
+
+```sh
+curl -sf -X DELETE "$LEEP_SERVER/v1/agents/lead%2Fw07" \
+  -H "Authorization: Bearer $LEEP_TOKEN"
+```
+
+Expiry needs no cleanup: an expired child is refused the same way. Set
+`ttl` so a lead that crashes leaves nothing usable behind.
+
 ## Checklist
 
 1. One host allowed; a first exit 3 means the allow-list, not the server.
@@ -215,3 +295,6 @@ leep review approve N -m "..."    # or: leep review reject N -m "what must chang
 5. `switch -c review/...`, `session start`, `who --overlaps`, `context`.
 6. `commit`, `who --overlaps`, `land --ref review/... --create`,
    `review request`.
+7. Orchestrating many workers: one child identity per worker
+   (`POST /v1/agents` or `leep_agent_spawn`), its token only in the worker's
+   environment, `whoami` checked first, revoked at the end.
