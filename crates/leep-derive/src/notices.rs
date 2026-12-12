@@ -775,13 +775,18 @@ pub fn intent_trigrams(title: &str, approach: &str) -> Vec<u32> {
 }
 
 /// What a session says it is doing, as compared for duplicates: its
-/// trigrams and the paths it names (words with a `/`, or a name and an
-/// extension).
+/// trigrams, the paths it names (words with a `/`, or a name and an
+/// extension), its telling words and, once its own paths are known
+/// ([`Intent::with_paths`]), the parts of them it names: its subjects.
 #[derive(Clone, Debug, Default)]
 pub struct Intent {
     grams: Vec<u32>,
     paths: BTreeSet<String>,
     words: BTreeSet<String>,
+    /// The words of the title's leading area tag (`server:`,
+    /// `fix(api):`): where, not what, so never a subject.
+    tag: BTreeSet<String>,
+    subjects: BTreeSet<String>,
 }
 
 impl Intent {
@@ -794,6 +799,62 @@ impl Intent {
         }
         self
     }
+
+    /// The intent with its subjects: the parts of the session's own paths
+    /// (scope, claims, touched) that its words name, so `job` for
+    /// "Retry failed jobs" scoped to `src/jobs/mod.rs`. Call after
+    /// [`Intent::with_key`].
+    pub fn with_paths<'a>(mut self, paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let parts: BTreeSet<String> = paths.into_iter().flat_map(path_parts).collect();
+        self.subjects = parts
+            .into_iter()
+            .filter(|p| {
+                self.words
+                    .iter()
+                    .any(|w| !self.tag.contains(w) && names_part(w, p))
+            })
+            .collect();
+        self
+    }
+
+    /// Whether this intent has subjects and `other` mentions none of them.
+    fn own_subject(&self, other: &Intent) -> bool {
+        !self.subjects.is_empty()
+            && !self
+                .subjects
+                .iter()
+                .any(|p| other.words.iter().any(|w| names_part(w, p)))
+    }
+}
+
+/// File names that every directory may have and that say nothing about
+/// what is in it.
+const ENTRY_NAMES: &[&str] = &["mod", "lib", "main", "index", "init"];
+
+/// The words of a path's directories and file stem, reduced like
+/// [`telling_words`]: `src/jobs/mod.rs` gives `job`.
+fn path_parts(path: &str) -> Vec<String> {
+    let mut parts: Vec<&str> = path.split('/').collect();
+    if let Some(last) = parts.last_mut() {
+        if let Some((stem, _)) = last.rsplit_once('.') {
+            *last = stem;
+        }
+    }
+    parts
+        .into_iter()
+        .flat_map(|c| c.split(|c: char| !c.is_alphanumeric()))
+        .filter_map(telling_word)
+        .filter(|w| !ENTRY_NAMES.contains(&w.as_str()))
+        .collect()
+}
+
+/// Whether word `w` names path part `p`: one starts the other (`exp`,
+/// `export`), or they share their first five letters (`notification`,
+/// `notify`). Loose on purpose: it only ever matches a session's words
+/// against its own paths.
+fn names_part(w: &str, p: &str) -> bool {
+    let common = w.bytes().zip(p.bytes()).take_while(|(a, b)| a == b).count();
+    common >= 5 || common >= 3 && common == w.len().min(p.len())
 }
 
 /// A word reduced so plural, past and gerund forms meet: `reasons` and
@@ -817,12 +878,28 @@ fn telling_words(text: &str) -> BTreeSet<String> {
     text.split_whitespace()
         .filter(|w| !is_path_word(w.trim_matches(|c: char| !c.is_alphanumeric() && c != '_')))
         .flat_map(|w| w.split(|c: char| !c.is_alphanumeric()))
-        .map(str::to_lowercase)
-        .filter(|w| w.len() >= 3 && !w.bytes().all(|b| b.is_ascii_digit()))
-        .filter(|w| !PLAIN_WORDS.contains(&w.as_str()))
-        .map(|w| stem(&w))
-        .filter(|w| !PLAIN_WORDS.contains(&w.as_str()))
+        .filter_map(telling_word)
         .collect()
+}
+
+/// One piece of text (no separators in it) as a telling word, if it is
+/// one.
+fn telling_word(w: &str) -> Option<String> {
+    let w = w.to_lowercase();
+    if w.len() < 3 || w.bytes().all(|b| b.is_ascii_digit()) || PLAIN_WORDS.contains(&w.as_str()) {
+        return None;
+    }
+    let w = stem(&w);
+    (!PLAIN_WORDS.contains(&w.as_str())).then_some(w)
+}
+
+/// The telling words of `title`'s leading area tag, `server:` or
+/// `fix(api):`, if it has one.
+fn area_tag(title: &str) -> BTreeSet<String> {
+    match title.split_whitespace().next() {
+        Some(t) if t.len() > 1 && t.ends_with(':') => telling_words(t),
+        _ => BTreeSet::new(),
+    }
 }
 
 /// A word naming a path: one with a `/`, or a name and an extension.
@@ -847,6 +924,8 @@ pub fn intent(title: &str, approach: &str) -> Intent {
         grams: intent_trigrams(title, approach),
         paths,
         words,
+        tag: area_tag(title),
+        subjects: BTreeSet::new(),
     }
 }
 
@@ -863,11 +942,18 @@ pub fn alike(a: &Intent, b: &Intent) -> u32 {
 
 /// How much two intents say the same task in other words: the telling
 /// words they share, as a percent of the smaller intent's, when they share
-/// at least [`MIN_SHARED_WORDS`]; else 0. Like [`alike`], none when both
-/// name paths and share none. Catches "reject reasons in land answers" and
-/// "show why a land was rejected (reasons)", which trigrams miss.
+/// at least [`MIN_SHARED_WORDS`]; else 0. Catches "reject reasons in land
+/// answers" and "show why a land was rejected (reasons)", which trigrams
+/// miss. Like [`alike`], none when both name paths and share none; and
+/// none when each names a subject of its own the other never mentions:
+/// "Retry failed jobs with backoff" (in `src/jobs`) and "Retry failed
+/// notification sends with backoff" (in `src/notify`) share how, not
+/// what.
 pub fn shared_words(a: &Intent, b: &Intent) -> u32 {
     if !a.paths.is_empty() && !b.paths.is_empty() && a.paths.is_disjoint(&b.paths) {
+        return 0;
+    }
+    if a.own_subject(b) && b.own_subject(a) {
         return 0;
     }
     let both = a.words.intersection(&b.words).count();
@@ -1357,7 +1443,9 @@ impl Repo {
         let mut out = Vec::new();
         // Only declared intents are compared: an inferred title is a commit
         // subject, and two commits to one file often read alike.
-        let me = intent(&s.title, &s.approach).with_key(s.task_key.as_deref());
+        let me = intent(&s.title, &s.approach)
+            .with_key(s.task_key.as_deref())
+            .with_paths(s.paths().map(|(_, p)| p));
         if me.grams.is_empty() || s.origin != SessionOrigin::Declared {
             return Ok(out);
         }
@@ -1372,19 +1460,33 @@ impl Repo {
             .await?;
         // Alike by trigrams (`similar`), else by the telling words shared
         // (`words`): a paraphrase, then the same task in other words.
-        let mut similar: Vec<(u32, &'static str, &Session)> = recent
-            .iter()
-            .filter(|o| live(o))
-            .filter_map(|o| {
-                let other = intent(&o.title, &o.approach).with_key(o.task_key.as_deref());
-                let pct = alike(&me, &other);
-                if pct >= SIMILAR_PERCENT {
-                    return Some((pct, "similar", o));
+        let mut similar: Vec<(u32, &'static str, &Session)> = Vec::new();
+        for o in recent.iter().filter(|o| live(o)) {
+            let other = intent(&o.title, &o.approach).with_key(o.task_key.as_deref());
+            let pct = alike(&me, &other);
+            if pct >= SIMILAR_PERCENT {
+                similar.push((pct, "similar", o));
+                continue;
+            }
+            if shared_words(&me, &other) < SHARED_WORDS_PERCENT {
+                continue;
+            }
+            // A pair by words is rare: only then are the other's paths
+            // read (the listing skips them), to tell apart two tasks that
+            // share how but each name their own part of the tree.
+            let other = if me.subjects.is_empty() {
+                other
+            } else {
+                match coord.get_session(o.id).await? {
+                    Some(full) => other.with_paths(full.paths().map(|(_, p)| p)),
+                    None => continue,
                 }
-                let pct = shared_words(&me, &other);
-                (pct >= SHARED_WORDS_PERCENT).then_some((pct, "words", o))
-            })
-            .collect();
+            };
+            let pct = shared_words(&me, &other);
+            if pct >= SHARED_WORDS_PERCENT {
+                similar.push((pct, "words", o));
+            }
+        }
         similar.sort_by_key(|s| std::cmp::Reverse(s.0));
         for (pct, by, o) in similar {
             let mut n = notice(NoticeLevel::PossibleDuplicate, Some(o));
@@ -1779,6 +1881,192 @@ mod tests {
         assert!(
             telling_words("fix the test in crates/leep-cli/src/commands/session.rs").is_empty()
         );
+    }
+
+    /// The coordination demo's fourteen unrelated agents, each with a task,
+    /// a key and a directory of its own, as `work start` declares them: no
+    /// two pair by words. Before subjects, pia's "Retry failed jobs with
+    /// backoff" paired lu's "Retry failed notification sends with backoff"
+    /// (`retry`, `fail`, `backoff`: 75% of pia's words).
+    #[test]
+    fn unrelated_tasks_in_one_codebase_do_not_pair() {
+        let demo = [
+            (
+                "Rank exact matches first in search",
+                "SRCH-3",
+                "src/search/mod.rs",
+            ),
+            (
+                "Batch small writes in the storage layer",
+                "STO-8",
+                "src/storage/mod.rs",
+            ),
+            (
+                "Show a spinner while the page loads",
+                "UI-21",
+                "src/ui/mod.rs",
+            ),
+            (
+                "Add a --quiet flag to the command line",
+                "CLI-4",
+                "src/cli/mod.rs",
+            ),
+            (
+                "Export request latency histograms",
+                "MET-2",
+                "src/metrics/mod.rs",
+            ),
+            (
+                "Retry failed notification sends with backoff",
+                "NOT-6",
+                "src/notify/mod.rs",
+            ),
+            (
+                "Stream CSV exports instead of buffering",
+                "EXP-1",
+                "src/export/mod.rs",
+            ),
+            ("Add German translations", "I18N-9", "src/i18n/mod.rs"),
+            (
+                "Evict cache entries by size, not count",
+                "CAC-5",
+                "src/cache/mod.rs",
+            ),
+            ("Retry failed jobs with backoff", "JOB-7", "src/jobs/mod.rs"),
+            ("Paginate the admin user list", "ADM-3", "src/admin/mod.rs"),
+            (
+                "Version the public routes under /v2",
+                "API-10",
+                "src/api/routes.rs",
+            ),
+            (
+                "Return 422 for invalid JSON bodies",
+                "API-11",
+                "src/api/handlers.rs",
+            ),
+            ("Document how refunds are taxed", "DOC-2", "docs/billing.md"),
+        ];
+        let of = |(t, k, p): (&str, &str, &str)| intent(t, "").with_key(Some(k)).with_paths([p]);
+        for (i, a) in demo.iter().enumerate() {
+            for b in &demo[i + 1..] {
+                let w = shared_words(&of(*a), &of(*b));
+                assert!(w < SHARED_WORDS_PERCENT, "{a:?} {b:?}: {w}%");
+            }
+        }
+        // It is their own directories that tell them apart: without paths
+        // the pair still reads as one task.
+        let (lu, pia) = (demo[5], demo[9]);
+        let bare = |(t, k, _): (&str, &str, &str)| intent(t, "").with_key(Some(k));
+        assert!(shared_words(&bare(lu), &bare(pia)) >= SHARED_WORDS_PERCENT);
+        assert_eq!(of(pia).subjects, BTreeSet::from(["job".to_string()]));
+        assert_eq!(of(lu).subjects, BTreeSet::from(["notify".to_string()]));
+
+        // More near misses: the same how, each on its own part of the tree.
+        for (a, b) in [
+            (
+                (
+                    "Retry failed webhook deliveries with backoff",
+                    "src/webhooks/send.rs",
+                ),
+                (
+                    "Retry failed mail deliveries with backoff",
+                    "src/mail/smtp.rs",
+                ),
+            ),
+            (
+                (
+                    "Cache parsed invoices to cut request latency",
+                    "src/billing/invoice.rs",
+                ),
+                (
+                    "Cache parsed sessions to cut request latency",
+                    "src/auth/session.rs",
+                ),
+            ),
+        ] {
+            let (x, y) = (
+                intent(a.0, "").with_paths([a.1]),
+                intent(b.0, "").with_paths([b.1]),
+            );
+            assert_eq!(shared_words(&x, &y), 0, "{a:?} {b:?}");
+        }
+        // A subject is a word naming a part of the session's own paths:
+        // "email" names nothing in `src/mail`, so this pair still reads as
+        // one task. Advisory, and the cost is one line.
+        let x = intent("Retry failed webhook deliveries with backoff", "")
+            .with_paths(["src/webhooks/send.rs"]);
+        let y = intent("Retry failed email deliveries with backoff", "")
+            .with_paths(["src/mail/smtp.rs"]);
+        assert!(shared_words(&x, &y) >= SHARED_WORDS_PERCENT);
+    }
+
+    /// Subjects never split what is one task: in one directory, across
+    /// areas whose tags differ, when one side names no part of its paths,
+    /// or when one mentions the other's part.
+    #[test]
+    fn subjects_keep_the_same_task_paired() {
+        let words = |a: (&str, &[&str]), b: (&str, &[&str])| {
+            let x = intent(a.0, "").with_paths(a.1.iter().copied());
+            let y = intent(b.0, "").with_paths(b.1.iter().copied());
+            shared_words(&x, &y)
+        };
+        for (a, b) in [
+            // One directory, other words.
+            (
+                ("Retry failed jobs with backoff", &["src/jobs/mod.rs"][..]),
+                (
+                    "Back off and retry when a job failed",
+                    &["src/jobs/runner.rs"][..],
+                ),
+            ),
+            // Two halves of one fix: the area tags are where, not what.
+            (
+                (
+                    "api: return reject reasons for refused lands",
+                    &["api/land.go"][..],
+                ),
+                (
+                    "web: show the reject reasons of a refused land",
+                    &["web/forms.ts"][..],
+                ),
+            ),
+            // Leep's own pair, scoped to the files each changed.
+            (
+                (
+                    "server: return reject reasons in the land response",
+                    &["crates/leep-server/src/land.rs"][..],
+                ),
+                (
+                    "cli: show why a land was rejected, with the reasons",
+                    &["crates/leep-cli/src/commands/land.rs"][..],
+                ),
+            ),
+            // One names the other's part: the same work seen from two ends.
+            (
+                (
+                    "Retry failed notification jobs with backoff",
+                    &["src/notify/mod.rs"][..],
+                ),
+                ("Retry failed jobs with backoff", &["src/jobs/mod.rs"][..]),
+            ),
+        ] {
+            let w = words(a, b);
+            assert!(w >= SHARED_WORDS_PERCENT, "{a:?} {b:?}: {w}%");
+        }
+    }
+
+    #[test]
+    fn path_parts_name_directories_and_file_stems() {
+        assert_eq!(path_parts("src/jobs/mod.rs"), ["job"]);
+        assert_eq!(
+            path_parts("crates/leep-cli/src/commands/land.rs"),
+            ["command", "land"]
+        );
+        assert!(names_part("notificat", "notify"));
+        assert!(names_part("exp", "export"));
+        assert!(!names_part("job", "jog"));
+        assert_eq!(area_tag("fix(api): x"), BTreeSet::from(["api".to_string()]));
+        assert!(area_tag("Retry failed jobs").is_empty());
     }
 
     /// A creator that could not be read never lets the writer-chosen
