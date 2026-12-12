@@ -23,7 +23,10 @@ Agents also polled `GET /v1/review-requests` to wait for work.
   (its `created-by-v1` time, through server rebases), are closed. The
   creation-time test keeps a stack asked about entry by entry open: its
   changesets all existed before the first request. A changeset with no
-  creator row supersedes nothing.
+  creator row supersedes nothing. The new request must also ask every
+  reviewer the old one asked (or be open to anyone): a request to cy about
+  newer work does not take rhea's request away while the work still needs
+  rhea.
 - **Expired.** An open request older than the server's
   `--review-request-expiry` (default 3 days, `off` to keep them) is closed
   when a listing or a read sees it, as a listing already closes requests
@@ -57,6 +60,12 @@ answer at once.
 - `state=withdrawn` filters also list superseded and expired requests;
   clients tell them apart by `closed_reason`.
 - Expiry is lazy: a request nobody lists stays open in the table until
-  someone does. Nothing needs a background job.
+  someone does. Nothing needs a background job. Listings and reads may
+  therefore write (for read tokens too), so they cannot be served from a
+  read replica.
+- Expiry compares the reading server's clock with the `created` time the
+  opening server wrote; with several servers it moves by their skew.
+- A waiting listing answers at once when `unanswered` emptied a page that
+  has a `next`, so the client reads on instead of waiting.
 - A supersede that races the insert of the new request can leave the old
   one closed if the insert then fails; the requester asks again.

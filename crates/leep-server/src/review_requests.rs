@@ -261,7 +261,9 @@ pub(crate) async fn list(
         changed.borrow_and_update();
         let page = list_once(&repo, &config, &q).await?;
         let now = tokio::time::Instant::now();
-        if !page.requests.is_empty() || now >= deadline {
+        // A page `unanswered` emptied may have work on the next one: the
+        // client reads on rather than wait.
+        if !page.requests.is_empty() || page.next.is_some() || now >= deadline {
             return Ok(Json(page));
         }
         let until = deadline.min(now + WAIT_RECHECK);

@@ -229,7 +229,9 @@ impl Repo {
     /// existed before the first request. A changeset with no creator row
     /// (made without authentication) supersedes nothing. Requests about
     /// other work, other refs or other requesters stay open, as does one
-    /// for the same changeset. Returns how many it closed.
+    /// for the same changeset, and one that names a reviewer the new request
+    /// does not ask (it still needs that reviewer). Returns how many it
+    /// closed.
     async fn supersede_review_requests(&self, req: &NewReviewRequest) -> Result<u64> {
         let Some(made) = self
             .created_by_through_rebases(req.changeset)
@@ -252,7 +254,13 @@ impl Repo {
         let mut closed = 0;
         let now = unix_now();
         for r in older {
+            // The newer request must ask everyone the older one asked:
+            // otherwise a reviewer whose approval the work still needs
+            // loses the only request telling them.
+            let covered =
+                req.reviewers.is_empty() || r.reviewers.iter().all(|x| req.reviewers.contains(x));
             if r.changeset == req.changeset
+                || !covered
                 || r.created >= made.timestamp
                 || !self
                     .on_first_parent_of(r.changeset, req.changeset)
@@ -1558,6 +1566,11 @@ mod tests {
             .request_review(early(ask(c1, "bo", &["rhea"])), None)
             .await
             .unwrap();
+        // Asks dan, whom the newer request does not ask: kept.
+        let (dans, _) = r
+            .request_review(early(ask(c1, "ada", &["dan"])), None)
+            .await
+            .unwrap();
         // Asked after c2 was made: a stack entry, not replaced by c2.
         let (stack, _) = r
             .request_review(ask(c1, "ada", &["cy"]), None)
@@ -1577,7 +1590,7 @@ mod tests {
         let old = r.review_request(old.id).await.unwrap();
         assert_eq!(old.state, ReviewRequestState::Withdrawn);
         assert_eq!(old.landed_as, Some(c2));
-        for q in [&unrelated, &bos, &stack, &elsewhere, &new] {
+        for q in [&unrelated, &bos, &dans, &stack, &elsewhere, &new] {
             assert_eq!(state(&r, q).await.0, ReviewRequestState::Open, "{q:?}");
         }
         let e = r.review_request_entries(vec![old]).await.unwrap().remove(0);
