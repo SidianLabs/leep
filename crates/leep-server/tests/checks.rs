@@ -237,13 +237,27 @@ async fn only_allow_listed_tokens_post_and_never_on_their_own_changes() {
     // A token without `checks` (every agent token) attests nothing.
     let e = api.check("alice", h[1], "test", Outcome::Pass).await;
     e.refused(StatusCode::FORBIDDEN, error_code::FORBIDDEN);
-    api.check("agent", h[1], "test", Outcome::Pass)
+    // The refusal says what the token may do and what to do instead, since
+    // agents meet it by posting for their own work.
+    let why = api
+        .check("agent", h[1], "test", Outcome::Pass)
         .await
         .refused(StatusCode::FORBIDDEN, error_code::FORBIDDEN);
-    // A CI token posts only the names it is allowed.
-    api.check("ci-test", h[1], "lint", Outcome::Pass)
+    for part in [
+        "may post no checks",
+        "changeset it created",
+        "ask CI",
+        "--agent-tests",
+        "note add",
+    ] {
+        assert!(why.contains(part), "{part:?} missing: {why}");
+    }
+    // A CI token posts only the names it is allowed, and is told which.
+    let why = api
+        .check("ci-test", h[1], "lint", Outcome::Pass)
         .await
         .refused(StatusCode::FORBIDDEN, error_code::FORBIDDEN);
+    assert!(why.contains(r#"may post only "test""#), "{why}");
     api.check("viewer", h[1], "test", Outcome::Pass)
         .await
         .refused(StatusCode::FORBIDDEN, error_code::FORBIDDEN);
@@ -260,6 +274,7 @@ async fn only_allow_listed_tokens_post_and_never_on_their_own_changes() {
         .await
         .refused(StatusCode::FORBIDDEN, error_code::FORBIDDEN);
     assert!(why.contains("created"), "{why}");
+    assert!(why.contains("--agent-tests"), "{why}");
     // Nor the copy the server made of it when it landed on a moved head.
     let theirs = api.commit("ci-test", &[h[0]], "y", "also by ci").await;
     let copy = api.land(theirs).await;
