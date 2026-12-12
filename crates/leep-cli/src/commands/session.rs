@@ -43,16 +43,23 @@ pub struct DeclareArgs {
     /// An exact key of the task, such as an issue id.
     #[arg(long = "task", value_name = "KEY")]
     pub task_key: Option<String>,
-    /// A file or directory you will work in; repeat for more. Replaces the
-    /// scope declared before.
-    #[arg(long = "scope", value_name = "PATH")]
+    /// Files or directories you will work in (`--scope a b`, or repeat the
+    /// flag). Replaces the scope declared before.
+    #[arg(long = "scope", value_name = "PATH", num_args = 1..)]
     pub scope: Vec<String>,
-    /// A file or directory you mean to own, so others are warned more
-    /// loudly; repeat for more. Never a lock. Replaces earlier claims.
-    #[arg(long = "claim", value_name = "PATH")]
+    /// Files or directories you mean to own, so others are warned more
+    /// loudly (`--claim a b`, or repeat the flag). Never a lock. Replaces
+    /// earlier claims.
+    #[arg(long = "claim", value_name = "PATH", num_args = 1..)]
     pub claims: Vec<String>,
+    /// Drop these paths from your declared scope, keeping the rest.
+    #[arg(long = "unscope", value_name = "PATH", num_args = 1.., conflicts_with = "scope")]
+    pub unscope: Vec<String>,
+    /// Drop these paths from your claims, keeping the rest.
+    #[arg(long = "unclaim", value_name = "PATH", num_args = 1.., conflicts_with = "claims")]
+    pub unclaim: Vec<String>,
     /// Clear the declared scope and claims.
-    #[arg(long, conflicts_with_all = ["scope", "claims"])]
+    #[arg(long, conflicts_with_all = ["scope", "claims", "unscope", "unclaim"])]
     pub clear_paths: bool,
     /// The ref the work is meant to land on (default: the target ref).
     #[arg(long = "ref")]
@@ -195,6 +202,18 @@ pub fn declare_session(
             Some(v.clone())
         }
     };
+    let (mut scope, mut claims) = (paths(&a.scope), paths(&a.claims));
+    // The server only replaces whole lists, so dropping one path means
+    // sending back what is declared now, less that path.
+    if !a.unscope.is_empty() || !a.unclaim.is_empty() {
+        let now = mine(r, &key)?;
+        if !a.unscope.is_empty() {
+            scope = Some(drop_paths("scope", &now.scope, &a.unscope)?);
+        }
+        if !a.unclaim.is_empty() {
+            claims = Some(drop_paths("claims", &now.claims, &a.unclaim)?);
+        }
+    }
     let req = DeclareSessionRequest {
         session: key.clone(),
         title: a.title.clone(),
@@ -206,8 +225,8 @@ pub fn declare_session(
             .or_else(|| start.then(|| r.target_ref.to_string())),
         base: if start { r.base } else { None },
         agent_model: a.agent_model.clone().filter(|m| !m.is_empty()),
-        scope: paths(&a.scope),
-        claims: paths(&a.claims),
+        scope,
+        claims,
     };
     r.client.set_session(Some(&key));
     let resp = r.client.declare_session(&req).map_err(unsupported)?;
@@ -222,6 +241,40 @@ pub fn declare_session(
         }
     }
     Ok((key, resp))
+}
+
+/// `declared` without the paths in `drop`. A path that is not declared is
+/// an error naming what is, so a typo does not pass for a removal. Paths
+/// compare without a leading `./` or a trailing `/`.
+fn drop_paths(what: &str, declared: &[String], drop: &[String]) -> Result<Vec<String>> {
+    let norm = |p: &str| {
+        let p = p.strip_prefix("./").unwrap_or(p);
+        p.trim_end_matches('/').to_string()
+    };
+    let gone: Vec<String> = drop.iter().map(|p| norm(p)).collect();
+    if let Some(missing) = gone
+        .iter()
+        .find(|g| !declared.iter().any(|d| norm(d) == **g))
+    {
+        let have = if declared.is_empty() {
+            "none".to_string()
+        } else {
+            declared
+                .iter()
+                .map(|d| word(d))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        return Err(CliError::user(format!(
+            "{} is not in your session's {what} (declared: {have})",
+            word(missing)
+        )));
+    }
+    Ok(declared
+        .iter()
+        .filter(|d| !gone.contains(&norm(d)))
+        .cloned()
+        .collect())
 }
 
 /// What `leep session start` and `update` say about the declared session.
@@ -531,7 +584,64 @@ pub fn entry_lines(s: &SessionEntry, full: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
     use leep_core::api::SessionText;
+
+    #[derive(Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        cmd: SessionCmd,
+    }
+
+    fn parse(args: &[&str]) -> std::result::Result<DeclareArgs, clap::Error> {
+        let argv = std::iter::once("session").chain(args.iter().copied());
+        match Cli::try_parse_from(argv)?.cmd {
+            SessionCmd::Start(a) | SessionCmd::Update(a) => Ok(a),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `--scope` and `--claim` take several paths at once, and repeating
+    /// them still adds more.
+    #[test]
+    fn scope_and_claim_take_several_paths() {
+        let a = parse(&[
+            "start", "--scope", "a", "b", "--claim", "c", "d", "-t", "x", "--scope", "e",
+        ])
+        .unwrap();
+        assert_eq!(a.scope, ["a", "b", "e"]);
+        assert_eq!(a.claims, ["c", "d"]);
+        assert_eq!(a.title.as_deref(), Some("x"));
+        let a = parse(&["update", "--unclaim", "c", "d", "--unscope", "a"]).unwrap();
+        assert_eq!(a.unclaim, ["c", "d"]);
+        assert_eq!(a.unscope, ["a"]);
+        // Replacing and dropping the same list at once is ambiguous.
+        assert!(parse(&["update", "--claim", "a", "--unclaim", "b"]).is_err());
+        assert!(parse(&["update", "--clear-paths", "--unscope", "b"]).is_err());
+        assert!(parse(&["update", "--claim"]).is_err());
+    }
+
+    /// Dropping paths keeps the rest in order, matches `./a` and `a/` to
+    /// `a`, and refuses a path that was never declared.
+    #[test]
+    fn dropping_paths_keeps_the_rest() {
+        let have: Vec<String> = ["src/a.rs", "docs/", "src/b.rs"].map(String::from).into();
+        let left = drop_paths("claims", &have, &["./src/a.rs".into(), "docs".into()]).unwrap();
+        assert_eq!(left, ["src/b.rs"]);
+        assert!(drop_paths("claims", &have, &["src/b.rs".into()])
+            .unwrap()
+            .iter()
+            .all(|p| p != "src/b.rs"));
+        let e = drop_paths("claims", &have, &["src/c.rs".into()]).unwrap_err();
+        let msg = e.message().to_string();
+        assert!(
+            msg.contains(r#""src/c.rs" is not in your session's claims"#),
+            "{msg}"
+        );
+        assert!(msg.contains(r#""src/a.rs" "docs/" "src/b.rs""#), "{msg}");
+        let e = drop_paths("scope", &[], &["x".into()]).unwrap_err();
+        assert!(e.message().contains("(declared: none)"), "{}", e.message());
+    }
 
     /// Text from other agents reaches the terminal quoted and escaped:
     /// no raw newline, no escape sequence.
