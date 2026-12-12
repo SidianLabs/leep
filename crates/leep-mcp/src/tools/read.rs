@@ -533,9 +533,15 @@ impl Server {
         let mut v = json!({ "ref": status });
         if let Some(rev) = non_empty(a.rev.as_deref()) {
             let id = self.resolve_rev(Some(rev))?;
-            let checks = self.client.checks(&id)?;
+            let checks = self.client.checks_for(&id, Some(target))?;
             v["changeset"] = json!(id.to_string());
             v["checks"] = serde_json::to_value(&checks).map_err(|e| ToolError(e.to_string()))?;
+        }
+        if status.red.is_none() && !status.missing.is_empty() {
+            v["next_step"] = json!(format!(
+                "CI has not reported {} on {target}'s head yet.",
+                status.missing.join(", ")
+            ));
         }
         if let Some(red) = &status.red {
             v["next_step"] = json!(format!(

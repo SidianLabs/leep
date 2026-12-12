@@ -6,8 +6,13 @@
 //! and is strict like the others:
 //!
 //! ```json
-//! { "refs": { "main": { "required": ["test", "clippy"] } } }
+//! { "refs": { "main": { "required": ["test", "clippy"] } },
+//!   "patterns": { "review/*": { "required": ["test", "clippy"] } } }
 //! ```
+//!
+//! `patterns` only report: a ref they match shows its required checks and
+//! the missing ones in `leep checks ref` and `status`, but gets no
+//! `green/<ref>` and no protection, so review refs stay deletable.
 //!
 //! Who may post a check is the tokens file's business (`"checks"`), never the
 //! request body's. The repository logic is in `leep_derive` (`checks.rs`).
@@ -39,6 +44,8 @@ const NEEDS_AUTH: &str = "check results need authentication (start the server wi
 struct PolicyFile {
     #[serde(default)]
     refs: BTreeMap<String, RefPolicy>,
+    #[serde(default)]
+    patterns: BTreeMap<String, RefPolicy>,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +60,56 @@ struct RefPolicy {
 pub struct ChecksPolicy {
     /// Ref name to its required check names, sorted and unique.
     pub refs: BTreeMap<String, Vec<String>>,
+    /// Ref name pattern (a prefix ending in `*`, as written) to its required
+    /// check names. Report-only: no known-good ref, no protection.
+    pub patterns: BTreeMap<String, Vec<String>>,
+}
+
+/// The checks a ref requires, and the pattern that named them when no
+/// exact `refs` entry did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Required<'a> {
+    pub checks: &'a [String],
+    pub pattern: Option<&'a str>,
+}
+
+fn required_list(name: &str, mut required: Vec<String>) -> Result<Vec<String>, String> {
+    if required.is_empty() {
+        return Err(format!("{name}: required lists no checks"));
+    }
+    for c in &required {
+        check_name(c).map_err(|e| {
+            format!(
+                "{name}: {}",
+                e.to_string().trim_start_matches("invalid input: ")
+            )
+        })?;
+    }
+    required.sort();
+    required.dedup();
+    Ok(required)
+}
+
+/// A pattern is a ref name prefix followed by one trailing `*` (`review/*`,
+/// `release-*`, `*`). Known-good refs and tags never match one.
+fn check_pattern(p: &str) -> Result<&str, String> {
+    let Some(prefix) = p.strip_suffix('*') else {
+        return Err(format!(
+            "pattern {p:?}: must end in `*` (name single refs under \"refs\")"
+        ));
+    };
+    if prefix.contains(['*', '?', '[', ']']) {
+        return Err(format!("pattern {p:?}: only one trailing `*` is supported"));
+    }
+    if prefix.contains(char::is_whitespace) || prefix.contains("..") || prefix.starts_with('/') {
+        return Err(format!("pattern {p:?}: not a ref name prefix"));
+    }
+    if is_green(prefix) || leep_core::refname::is_tag(prefix) {
+        return Err(format!(
+            "pattern {p:?}: known-good refs and tags never require checks"
+        ));
+    }
+    Ok(prefix)
 }
 
 impl ChecksPolicy {
@@ -67,23 +124,16 @@ impl ChecksPolicy {
                      known-good refs"
                 ));
             }
-            if p.required.is_empty() {
-                return Err(format!("ref {name:?}: required lists no checks"));
-            }
-            let mut required = p.required;
-            for c in &required {
-                check_name(c).map_err(|e| {
-                    format!(
-                        "ref {name:?}: {}",
-                        e.to_string().trim_start_matches("invalid input: ")
-                    )
-                })?;
-            }
-            required.sort();
-            required.dedup();
+            let required = required_list(&format!("ref {name:?}"), p.required)?;
             refs.insert(name, required);
         }
-        Ok(ChecksPolicy { refs })
+        let mut patterns = BTreeMap::new();
+        for (pattern, p) in file.patterns {
+            check_pattern(&pattern)?;
+            let required = required_list(&format!("pattern {pattern:?}"), p.required)?;
+            patterns.insert(pattern, required);
+        }
+        Ok(ChecksPolicy { refs, patterns })
     }
 
     pub fn from_file(path: &FsPath) -> Result<ChecksPolicy, String> {
@@ -98,9 +148,37 @@ impl ChecksPolicy {
         self.refs.get(name).map_or(&[], Vec::as_slice)
     }
 
+    /// The checks `name` requires, from its `refs` entry or else the
+    /// longest pattern matching it; `None` when nothing names it. Tags and
+    /// known-good refs match no pattern.
+    pub fn required_for(&self, name: &str) -> Option<Required<'_>> {
+        if let Some(r) = self.refs.get(name) {
+            return Some(Required {
+                checks: r,
+                pattern: None,
+            });
+        }
+        if is_green(name) || leep_core::refname::is_tag(name) {
+            return None;
+        }
+        self.patterns
+            .iter()
+            .filter(|(p, _)| name.starts_with(&p[..p.len() - 1]))
+            .max_by_key(|(p, _)| p.len())
+            .map(|(p, r)| Required {
+                checks: r,
+                pattern: Some(p.as_str()),
+            })
+    }
+
     /// Every required check name, sorted.
     pub fn check_names(&self) -> Vec<String> {
-        let all: BTreeSet<&String> = self.refs.values().flatten().collect();
+        let all: BTreeSet<&String> = self
+            .refs
+            .values()
+            .chain(self.patterns.values())
+            .flatten()
+            .collect();
         all.into_iter().cloned().collect()
     }
 
@@ -347,22 +425,55 @@ pub(crate) async fn post(
     .into_response())
 }
 
+#[derive(Deserialize)]
+pub(crate) struct ListQuery {
+    #[serde(rename = "ref")]
+    r#ref: Option<String>,
+}
+
+/// Those of `required` with no result in `rows`.
+fn missing(required: &[String], rows: &[Check]) -> Vec<String> {
+    required
+        .iter()
+        .filter(|n| !rows.iter().any(|c| &c.check == *n))
+        .cloned()
+        .collect()
+}
+
 pub(crate) async fn list(
     State(repo): S,
     Extension(config): Cfg,
     axum::extract::Path(id): axum::extract::Path<String>,
+    Query(q): Query<ListQuery>,
 ) -> ApiResult<Json<ChecksResponse>> {
     let id = cid(&id)?;
     repo.get_changeset(id).await?;
     let names = known_names(&config);
-    let mut checks: Vec<_> = repo
+    let rows = repo
         .checks_by(&[id], &names)
         .await?
         .remove(&id)
-        .unwrap_or_default()
-        .into_iter()
-        .map(Into::into)
-        .collect();
+        .unwrap_or_default();
+    // What the asked ref requires; the client sends its target ref so
+    // `leep checks status` can say what CI has not reported yet.
+    let asked = q.r#ref.as_deref().filter(|r| !r.is_empty());
+    let req = asked.zip(config.checks.as_ref()).and_then(|(r, p)| {
+        p.required_for(r).map(|req| {
+            (
+                r.to_string(),
+                req.pattern.map(str::to_string),
+                req.checks.to_vec(),
+            )
+        })
+    });
+    let (required_for, pattern, required, missing) = match req {
+        Some((r, pattern, required)) => {
+            let missing = missing(&required, &rows);
+            (Some(r), pattern, required, missing)
+        }
+        None => (None, None, Vec::new(), Vec::new()),
+    };
+    let mut checks: Vec<_> = rows.into_iter().map(Into::into).collect();
     checks.sort_by(|a: &leep_core::api::CheckEntry, b| a.check.cmp(&b.check));
     let refs: Vec<String> = config
         .checks
@@ -372,6 +483,10 @@ pub(crate) async fn list(
     Ok(Json(ChecksResponse {
         checks,
         green_on: repo.green_on(id, &refs).await?,
+        required_for,
+        pattern,
+        required,
+        missing,
     }))
 }
 
@@ -381,17 +496,28 @@ pub(crate) async fn for_ref(
     config: &crate::reload::RuntimeConfig,
     name: &str,
 ) -> ApiResult<Response> {
-    let required = config
+    let (required, pattern) = config
         .checks
         .as_ref()
-        .map(|p| p.required(name).to_vec())
+        .and_then(|p| p.required_for(name))
+        .map(|r| (r.checks.to_vec(), r.pattern.map(str::to_string)))
         .unwrap_or_default();
     let names = if required.is_empty() {
         known_names(config)
     } else {
         required.clone()
     };
-    Ok(Json(repo.ref_checks(name, &required, &names).await?).into_response())
+    let mut resp = repo.ref_checks(name, &required, &names).await?;
+    if !required.is_empty() {
+        let rows = repo
+            .checks_by(&[resp.head], &required)
+            .await?
+            .remove(&resp.head)
+            .unwrap_or_default();
+        resp.missing = missing(&required, &rows);
+    }
+    resp.pattern = pattern;
+    Ok(Json(resp).into_response())
 }
 
 #[derive(Deserialize)]
@@ -422,3 +548,57 @@ pub(crate) async fn culprits(repo: &Repo, name: &str, q: CulpritsQuery) -> ApiRe
 
 /// The query of a `GET /v1/refs/...` that may be a culprits request.
 pub(crate) type MaybeCulprits = Query<CulpritsQuery>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns_parse_and_match_longest_first() {
+        let p = ChecksPolicy::parse(
+            r#"{ "refs": { "main": { "required": ["test"] } },
+                 "patterns": { "review/*": { "required": ["test", "clippy", "test"] },
+                               "review/docs-*": { "required": ["lint"] },
+                               "*": { "required": ["build"] } } }"#,
+        )
+        .unwrap();
+        let req = |n: &str| p.required_for(n).map(|r| (r.checks.to_vec(), r.pattern));
+        assert_eq!(req("main"), Some((vec!["test".into()], None)));
+        assert_eq!(
+            req("review/a"),
+            Some((vec!["clippy".into(), "test".into()], Some("review/*")))
+        );
+        assert_eq!(
+            req("review/docs-a"),
+            Some((vec!["lint".into()], Some("review/docs-*")))
+        );
+        assert_eq!(req("dev"), Some((vec!["build".into()], Some("*"))));
+        // Known-good refs and tags are never checked.
+        assert_eq!(req("green/main"), None);
+        assert_eq!(req("tags/v1"), None);
+        // Patterns keep no known-good ref; exact entries do.
+        assert_eq!(p.green_refs(), ["green/main"]);
+        assert_eq!(p.required("review/a"), [] as [String; 0]);
+        assert_eq!(p.check_names(), ["build", "clippy", "lint", "test"]);
+    }
+
+    #[test]
+    fn bad_patterns_are_refused() {
+        for (pattern, why) in [
+            ("review/x", "must end in"),
+            ("review/*/x*", "only one trailing"),
+            ("green/*", "never require"),
+            ("tags/*", "never require"),
+            ("/a*", "not a ref name prefix"),
+        ] {
+            let text = format!(r#"{{ "patterns": {{ "{pattern}": {{ "required": ["t"] }} }} }}"#);
+            let e = ChecksPolicy::parse(&text).unwrap_err();
+            assert!(e.contains(why), "{pattern}: {e}");
+        }
+        let e = ChecksPolicy::parse(r#"{ "patterns": { "a*": { "required": [] } } }"#).unwrap_err();
+        assert!(e.contains("lists no checks"), "{e}");
+        let e = ChecksPolicy::parse(r#"{ "patterns": { "a*": { "required": ["Bad Name"] } } }"#)
+            .unwrap_err();
+        assert!(e.starts_with("pattern \"a*\""), "{e}");
+    }
+}

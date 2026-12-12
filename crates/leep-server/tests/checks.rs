@@ -89,6 +89,10 @@ impl Api {
     /// With a tokens file and the checks policy; `auth: false` is an open
     /// server with neither.
     fn new(auth: bool) -> Api {
+        Api::with_policy(auth, POLICY)
+    }
+
+    fn with_policy(auth: bool, policy: &str) -> Api {
         let dir = tempfile::tempdir().unwrap();
         let repo = Repo::new(
             Arc::new(MemoryBlobStore::new()),
@@ -98,7 +102,7 @@ impl Api {
             let tokens = dir.path().join("tokens.json");
             std::fs::write(&tokens, tokens_json()).unwrap();
             let checks = dir.path().join("checks.json");
-            std::fs::write(&checks, POLICY).unwrap();
+            std::fs::write(&checks, policy).unwrap();
             ReloadSources {
                 tokens_file: Some(tokens),
                 checks_policy_file: Some(checks),
@@ -581,8 +585,13 @@ fn wire_shapes_are_additive() {
     }))
     .unwrap();
     assert!(r.required.is_empty() && r.behind.is_none() && r.red.is_none());
+    assert!(r.pattern.is_none() && r.missing.is_empty());
     let r: ChecksResponse = serde_json::from_str(r#"{"checks":[]}"#).unwrap();
     assert!(r.green_on.is_empty());
+    assert!(r.required_for.is_none() && r.required.is_empty() && r.missing.is_empty());
+    // Empty newer fields stay off the wire, so old answers are unchanged.
+    let v = serde_json::to_value(&r).unwrap();
+    assert_eq!(v, serde_json::json!({ "checks": [], "green_on": [] }));
     let r: CulpritsResponse = serde_json::from_value(serde_json::json!({
         "name": "main", "good": null, "bad": id, "suspects": [{
             "changeset": id, "seq": 1, "operation": "land", "time": 0,
@@ -692,4 +701,107 @@ async fn a_merge_made_by_a_ci_token_is_its_own_and_cannot_be_attested() {
         info.created_by.map(|c| c.principal).as_deref(),
         Some("ci-test")
     );
+}
+
+/// `patterns` require checks of every matching ref, but only report: no
+/// known-good ref, no protection, and lands go through with checks missing.
+#[tokio::test]
+async fn patterns_report_missing_checks_without_green_or_protection() {
+    let api = Api::with_policy(
+        true,
+        r#"{ "refs": { "main": { "required": ["test", "lint"] } },
+             "patterns": { "review/*": { "required": ["test", "lint"] },
+                           "review/docs-*": { "required": ["lint"] } } }"#,
+    );
+    let h = api.lands(1).await;
+    let land_on = |c: ChangesetId, target: &'static str| {
+        let api = &api;
+        async move {
+            let body = serde_json::json!({ "changeset": c, "target_ref": target });
+            let r: serde_json::Value = api.post("/v1/land", Some("alice"), &body).await.ok();
+            assert_eq!(r["status"], "landed", "{r}");
+            api.repo.meta().get_ref(target).await.unwrap().unwrap()
+        }
+    };
+    let c = api.commit("alice", &[h[1]], "r/f", "review work").await;
+    let head = land_on(c, "review/x").await;
+
+    let s: RefChecksResponse = api.get("/v1/refs/review/x/checks").await.ok();
+    assert_eq!(s.required, ["lint", "test"]);
+    assert_eq!(s.pattern.as_deref(), Some("review/*"));
+    assert_eq!(s.missing, ["lint", "test"]);
+    assert_eq!((s.green, s.red), (None, None));
+
+    let r: PostCheckResponse = api.check("ci-test", head, "test", Outcome::Pass).await.ok();
+    assert!(r.promoted.is_empty(), "patterns never promote");
+    let r: PostCheckResponse = api.check("ci-lint", head, "lint", Outcome::Fail).await.ok();
+    assert!(r.promoted.is_empty());
+    let s: RefChecksResponse = api.get("/v1/refs/review/x/checks").await.ok();
+    assert!(s.missing.is_empty(), "{s:?}");
+    assert_eq!(s.red.map(|r| r.check).as_deref(), Some("lint"));
+    let r: PostCheckResponse = api.check("ci-lint", head, "lint", Outcome::Pass).await.ok();
+    assert!(r.promoted.is_empty());
+    assert_eq!(
+        api.repo.meta().get_ref("green/review/x").await.unwrap(),
+        None
+    );
+
+    // A changeset's status names what the asked ref still needs.
+    let next = api.commit("alice", &[head], "r/g", "more").await;
+    let next = land_on(next, "review/x").await;
+    let st: ChecksResponse = api
+        .get(&format!("/v1/changesets/{next}/checks?ref=review/x"))
+        .await
+        .ok();
+    assert_eq!(st.required_for.as_deref(), Some("review/x"));
+    assert_eq!(st.pattern.as_deref(), Some("review/*"));
+    assert_eq!(st.missing, ["lint", "test"]);
+    let st: ChecksResponse = api
+        .get(&format!("/v1/changesets/{head}/checks?ref=review/x"))
+        .await
+        .ok();
+    assert!(st.missing.is_empty(), "{st:?}");
+    // Without `ref`, or for a ref nothing names, nothing is required.
+    for q in ["", "?ref=scratch", "?ref=green/main", "?ref=tags/v1"] {
+        let st: ChecksResponse = api
+            .get(&format!("/v1/changesets/{next}/checks{q}"))
+            .await
+            .ok();
+        assert_eq!((st.required_for, st.required.len()), (None, 0), "{q}");
+    }
+    // An exact entry wins over a pattern, the longest pattern over others.
+    let s: RefChecksResponse = api.get("/v1/refs/main/checks").await.ok();
+    assert_eq!(
+        (s.pattern, s.required),
+        (None, vec!["lint".into(), "test".into()])
+    );
+    let d = api.commit("alice", &[h[1]], "docs/x", "docs").await;
+    land_on(d, "review/docs-x").await;
+    let s: RefChecksResponse = api.get("/v1/refs/review/docs-x/checks").await.ok();
+    assert_eq!(s.pattern.as_deref(), Some("review/docs-*"));
+    assert_eq!(s.required, ["lint"]);
+
+    // Not protected: the review ref moves back and is deleted as before.
+    let back = CasRefRequest {
+        expected: Some(next),
+        new: Some(head),
+        operation: None,
+        message: None,
+    };
+    let r: CasRefResponse = api
+        .post("/v1/refs/review/x", Some("alice"), &back)
+        .await
+        .ok();
+    assert!(r.ok);
+    let delete = CasRefRequest {
+        expected: Some(head),
+        new: None,
+        operation: None,
+        message: None,
+    };
+    let r: CasRefResponse = api
+        .post("/v1/refs/review/x", Some("alice"), &delete)
+        .await
+        .ok();
+    assert!(r.ok);
 }
