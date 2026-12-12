@@ -2115,7 +2115,10 @@ omitted when unset and absent from older servers. Every error body a server
 of this version sends carries one, including the answers that used to be
 plain text or empty (the global body cap's `413`, the request timeout's
 `408`, an unknown route's `404`, a `405`), which are now `ErrorResponse`
-JSON with the same status. `error` stays as before. The codes are a stable
+JSON with the same status. An unknown route's `error` reads `no such
+endpoint: METHOD /path; the server may be older than the client`, from an
+explicit fallback route, so a client can tell leep-server's 404 from an
+empty one a proxy or edge in front of it sends. `error` stays as before. The codes are a stable
 contract: a code keeps its meaning forever, new ones may be added, and a
 client treats an unknown or absent code by its HTTP status.
 

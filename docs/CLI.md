@@ -600,7 +600,7 @@ Decided in [ADR 0034](adr/0034-cli-exit-codes-and-json-errors.md).
 | 0 | Success. |
 | 1 | Generic failure: bad input, a refused operation (dirty working copy, existing tag, a land that needs review), authentication. Also "no" from `search` (no match), `review status` (not approved, and not yet on the ref; with `--wait`, rejected) and `checks ref` (the ref is red). |
 | 2 | The command line does not parse. |
-| 3 | The server or the network failed: unreachable, 5xx, a timeout, rate limited after retries. Running the command again may work. |
+| 3 | The server or the network failed: unreachable, 5xx, a timeout, rate limited after retries. Running the command again may work. An HTTPS proxy that refuses to connect to the server's host (its `CONNECT` answered 403, 407 or any other non-200, as a sandbox's network allow-list does) is exit 1 instead, with a hint to allow the host: retrying cannot help. |
 | 4 | Not found: a revision, ref, branch, tag, file, stash or log entry. |
 | 5 | Conflict: content conflicts to resolve (a land, sync, merge, cherry-pick, revert or stash apply that wrote markers; a command refused while conflicts wait), or a concurrent update that won (409, a lost compare-and-swap). |
 | 6 | Nothing to do: `commit`, `amend` or `stash push` found nothing to record. |
@@ -633,7 +633,7 @@ line, in addition to the usual text on stderr:
 | `auth` | 1 | Missing, unknown or read-only token (401, 403). |
 | `ambiguous` | 1 | A short changeset id matches several changesets; `candidates` lists them. |
 | `usage` | 2 | The command line does not parse. |
-| `unreachable` | 3 | No connection to the server. |
+| `unreachable` | 3 | No connection to the server. A proxy refusing the host is `user` (exit 1, `retryable: false`). |
 | `server` | 3 | A 5xx answer, an answer that does not decode, or data that fails its hash check. |
 | `timeout` | 3 | The request timed out; it may or may not have taken effect. |
 | `rate_limited` | 3 | 429 after the client's own retries. |

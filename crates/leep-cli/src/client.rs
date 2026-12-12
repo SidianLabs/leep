@@ -669,6 +669,29 @@ impl Client {
     /// A request that never got an answer. A timeout may have taken effect;
     /// a refused connection did not.
     fn unreachable(&self, e: reqwest::Error) -> CliError {
+        if let Some(auth) = proxy_refusal(&e) {
+            let host = e
+                .url()
+                .and_then(|u| u.host_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| self.base.clone());
+            let what = if auth {
+                format!("asked for proxy authentication (407) instead of connecting to {host}")
+            } else {
+                format!("refused to connect to {host} (its CONNECT answer was not 200)")
+            };
+            // No request id: the request never left the proxy.
+            return CliError::user(format!(
+                "cannot reach {}: the HTTPS proxy {what}",
+                self.base
+            ))
+            .with_hint(format!(
+                "the network policy in front of this machine (HTTPS_PROXY) does not allow \
+                     {host}, so running the command again will not help: add {host} to the \
+                     sandbox's network allow-list, or point --server / LEEP_SERVER at a host \
+                     it allows"
+            ));
+        }
         let kind = if e.is_timeout() {
             ErrorKind::Timeout
         } else {
@@ -1597,6 +1620,26 @@ fn bad_response(e: reqwest::Error) -> CliError {
 
 /// The error a non-success answer means, naming the request: by the id
 /// the server echoed, else the one `sent`.
+/// Whether an HTTPS proxy declined to open the tunnel (its CONNECT answered
+/// something other than 2xx), and how. That is a policy answer, usually a
+/// sandbox allow-list, not an outage: retrying cannot help. reqwest keeps
+/// the proxy's status only as hyper-util's `TunnelError` text, so the error
+/// chain is matched by message. `Some(true)` is a 407.
+fn proxy_refusal(e: &(dyn std::error::Error + 'static)) -> Option<bool> {
+    let mut cur = Some(e);
+    while let Some(err) = cur {
+        let text = err.to_string();
+        if text.contains("tunnel error: proxy authorization required") {
+            return Some(true);
+        }
+        if text.contains("tunnel error: unsuccessful") {
+            return Some(false);
+        }
+        cur = err.source();
+    }
+    None
+}
+
 fn error_from(resp: Response, has_token: bool, sent: &str) -> CliError {
     let echoed = resp
         .headers()
@@ -2543,6 +2586,51 @@ mod tests {
         let (url, seen) = body_stub(vec![not_admitted(0), landed(land_request(false).changeset)]);
         Client::new(&url).land(&land_request(true)).unwrap_err();
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// A client for `https://leep.test` whose HTTPS goes through a proxy
+    /// stub answering every CONNECT with `status`.
+    fn proxied_client(status: &str) -> Client {
+        let (proxy, _) = recording_stub(vec![format!(
+            "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )]);
+        let mut c = Client::new("https://leep.test");
+        c.http = Http::builder()
+            .proxy(reqwest::Proxy::https(&proxy).unwrap())
+            .build()
+            .unwrap();
+        c
+    }
+
+    #[test]
+    fn a_proxy_refusing_connect_is_a_user_error_not_unreachable() {
+        for (status, said) in [
+            ("403 Forbidden", "refused to connect to leep.test"),
+            (
+                "407 Proxy Authentication Required",
+                "asked for proxy authentication (407)",
+            ),
+        ] {
+            let e = proxied_client(status).server_features().unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::User, "{status}: {e}");
+            assert_eq!(e.exit_code(), 1);
+            assert!(!e.is_retryable());
+            let text = e.to_string();
+            assert!(text.contains(said) && text.contains("leep.test"), "{text}");
+            let hint = e.hint().unwrap_or_default();
+            assert!(hint.contains("allow-list"), "{hint}");
+            assert!(!hint.contains("leep-server runs"), "{hint}");
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_stays_unreachable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let e = Client::new(&url).server_features().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unreachable, "{e}");
+        assert!(e.hint().unwrap_or_default().contains("leep-server"));
     }
 
     #[test]
