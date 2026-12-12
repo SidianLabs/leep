@@ -335,12 +335,7 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
                 },
                 // Differs from the base on disk: an impossible mtime makes
                 // status rehash it instead of trusting size and time.
-                (false, _) => FileState {
-                    content: nb.content,
-                    kind: nb.kind,
-                    size: nb.size,
-                    mtime_ns: 0,
-                },
+                (false, _) => FileState::unverified(nb.content, nb.kind, nb.size),
             };
             files.insert(p.clone(), state);
         }

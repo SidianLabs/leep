@@ -1037,7 +1037,14 @@ with "racily clean" index entries, saving the state first stamps
 mtime is not older than it with mtime `i64::MIN`, so the next `status`
 rehashes it: a same-size edit in the same timestamp tick (a jiffy on ext4,
 seconds on some filesystems) would otherwise leave size and mtime unchanged
-and go unseen. Uncommitted
+and go unseen. The marks go into the state in memory as well, so a later
+save in the same command (`land` saves after the checkout it runs, and
+again after writing conflict markers) keeps them instead of writing the
+real mtimes back, and a scan in the same process rehashes too. Entries
+whose bytes on disk are not known to match (`reset --soft`, files `land`
+and `sync` rewrite after recording them) get the same mark
+(`FileState::unverified`), never mtime 0, which a real file can have.
+`WorkCopy::save_state` is the only writer of `state.json`. Uncommitted
 work is whatever differs from that record. A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
 `materializing` until the base is recorded, so a run cut off part-way blocks

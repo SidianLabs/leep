@@ -91,6 +91,20 @@ pub struct FileState {
     pub mtime_ns: i64,
 }
 
+impl FileState {
+    /// An entry for a file whose bytes on disk are not known to match
+    /// `content` (they are rehashed at the next scan): mtime
+    /// [`RACY_MTIME_NS`].
+    pub fn unverified(content: Hash, kind: FileKind, size: u64) -> Self {
+        FileState {
+            content,
+            kind,
+            size,
+            mtime_ns: RACY_MTIME_NS,
+        }
+    }
+}
+
 /// A stash entry. The content lives on the server as an ordinary changeset
 /// (`leep.snapshot = "stash"`); only this list is local.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,10 +271,52 @@ pub fn atomic_write_mode(path: &Path, bytes: &[u8], private: bool) -> Result<()>
 /// file has it, so the next scan reads and hashes the file again.
 pub const RACY_MTIME_NS: i64 = i64::MIN;
 
+thread_local! {
+    /// See [`pin_fs_clock`].
+    static PINNED_NOW: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Restores the real filesystem clock on drop; see [`pin_fs_clock`].
+#[doc(hidden)]
+pub struct PinnedFsClock(());
+
+impl Drop for PinnedFsClock {
+    fn drop(&mut self) {
+        PINNED_NOW.with(|p| p.borrow_mut().clear());
+    }
+}
+
+/// For tests, on this thread: the "now" each [`WorkCopy::save_state`] reads,
+/// in order, the last one repeating, instead of stamping `.leep/clock`.
+/// Which side of a timestamp tick a save falls on depends on the
+/// filesystem's granularity (multigrain kernels hand out fine timestamps
+/// after a stat), so tests pin it to fail the same way everywhere:
+/// `i64::MIN + 1` puts every recorded file in the save's tick, `i64::MAX`
+/// puts the save long after all of them.
+#[doc(hidden)]
+pub fn pin_fs_clock(nows: &[i64]) -> PinnedFsClock {
+    PINNED_NOW.with(|p| *p.borrow_mut() = nows.iter().rev().copied().collect());
+    PinnedFsClock(())
+}
+
+fn pinned_now() -> Option<i64> {
+    PINNED_NOW.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.len() > 1 {
+            p.pop()
+        } else {
+            p.last().copied()
+        }
+    })
+}
+
 /// The filesystem's current time, as the mtime of a file written now in
 /// `dir`. `None` if it cannot be written or read; callers then trust nothing
 /// less than they did before.
 fn fs_now_ns(dir: &Path) -> Option<i64> {
+    if let Some(now) = pinned_now() {
+        return Some(now);
+    }
     let stamp = dir.join("clock");
     fs::write(&stamp, b"").ok()?;
     let md = fs::metadata(&stamp).ok()?;
@@ -358,7 +414,7 @@ impl WorkCopy {
             )));
         }
         fs::create_dir_all(&dir)?;
-        let wc = WorkCopy {
+        let mut wc = WorkCopy {
             root: root.to_path_buf(),
             config,
             state: State::default(),
@@ -414,17 +470,19 @@ impl WorkCopy {
     /// disk would tell the two versions apart. "Now" is read from the
     /// filesystem itself, by stamping a file in `.leep`, so the comparison
     /// uses the same clock and granularity as the files' own mtimes.
-    pub fn save_state(&self) -> Result<()> {
+    ///
+    /// The marks go into the state in memory too, not only into the saved
+    /// copy. A command that writes files saves more than once (`land` saves
+    /// after the checkout it runs, `rebase_locally` after its marker files);
+    /// a later save, past the tick, would otherwise write the real mtimes
+    /// back and drop the marks, and anything that scans in the same process
+    /// would trust them. Every save of the state goes through here.
+    pub fn save_state(&mut self) -> Result<()> {
         let dir = self.root.join(DIR);
-        let b = match fs_now_ns(&dir) {
-            Some(now) if self.state.files.values().any(|f| is_racy(f, now)) => {
-                let mut state = self.state.clone();
-                smudge_racy(&mut state.files, now);
-                serde_json::to_vec(&state)?
-            }
-            _ => serde_json::to_vec(&self.state)?,
-        };
-        atomic_write(&dir.join("state.json"), &b)
+        if let Some(now) = fs_now_ns(&dir) {
+            smudge_racy(&mut self.state.files, now);
+        }
+        atomic_write(&dir.join("state.json"), &serde_json::to_vec(&self.state)?)
     }
 
     pub fn abs(&self, path: &str) -> PathBuf {

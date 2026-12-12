@@ -8,6 +8,7 @@ use std::fs;
 use common::Mock;
 use leep_cli::cache::Cache;
 use leep_cli::commands::amend::{self, AmendArgs};
+use leep_cli::commands::branch::{self, SwitchArgs};
 use leep_cli::commands::checkout::{sync, SyncArgs};
 use leep_cli::commands::commit::{self, CommitArgs};
 use leep_cli::commands::init::{self, InitArgs};
@@ -18,7 +19,7 @@ use leep_cli::commands::restore::{self, RestoreArgs};
 use leep_cli::commands::stash::{self, ApplyArg, IndexArg, PushArgs, StashArgs, StashCmd};
 use leep_cli::commands::Ctx;
 use leep_cli::error::CliError;
-use leep_cli::state::{State, WorkCopy, RACY_MTIME_NS};
+use leep_cli::state::{pin_fs_clock, State, WorkCopy, RACY_MTIME_NS};
 use leep_cli::status::{status, Change};
 use leep_core::changeset::{EXTRA_AGENT_MODEL, EXTRA_REBASED_FROM, EXTRA_SNAPSHOT};
 use leep_core::{ChangesetId, FileKind};
@@ -1140,7 +1141,7 @@ fn a_land_conflict_keeps_same_size_local_changes_visible() {
     // materialized keeps the mtime it recorded; the size is the same too.
     let mine = env.reopen(&mine);
     let recorded = mine.wc.state.files["c.txt"].mtime_ns;
-    if recorded != 0 {
+    if recorded != RACY_MTIME_NS {
         fs::File::options()
             .write(true)
             .open(mine.wc.abs("c.txt"))
@@ -1152,5 +1153,186 @@ fn a_land_conflict_keeps_same_size_local_changes_visible() {
         changes(&mine).contains(&("c.txt".to_string(), Change::Modified)),
         "{:?}",
         changes(&mine)
+    );
+}
+
+// Racily clean entries after Leep's own writes. Each test runs one command
+// on a clock so coarse that every file it records falls in the tick of its
+// state saves, saves once more on a later tick (as `land` does after the
+// checkout it runs), then edits the files the command wrote the way an edit
+// in that tick would leave them: same size, same mtime. The edit must show,
+// in this process and in the next. Pinning the clock and the mtimes makes
+// this fail the same way on every filesystem.
+
+/// Run `f` with every file recorded so far in the tick of each state save.
+fn in_one_tick<R>(f: impl FnOnce() -> R) -> R {
+    let _clock = pin_fs_clock(&[i64::MIN + 1]);
+    f()
+}
+
+/// Rewrite `rel` with other bytes of the same size and put its mtime back.
+fn same_tick_edit(ctx: &Ctx, rel: &str) {
+    let p = ctx.wc.abs(rel);
+    let mtime = fs::metadata(&p).unwrap().modified().unwrap();
+    let new: Vec<u8> = fs::read(&p)
+        .unwrap()
+        .iter()
+        .map(|b| if *b == b'#' { b'%' } else { b'#' })
+        .collect();
+    fs::write(&p, new).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+}
+
+#[track_caller]
+fn assert_same_tick_edits_seen(env: &Env, ctx: &mut Ctx, paths: &[&str]) {
+    {
+        let _later = pin_fs_clock(&[i64::MAX]);
+        ctx.wc.save_state().unwrap();
+    }
+    for p in paths {
+        same_tick_edit(ctx, p);
+    }
+    let reopened = env.reopen(ctx);
+    for (when, c) in [("in process", &*ctx), ("after reopening", &reopened)] {
+        let seen = changes(c);
+        for p in paths {
+            assert!(
+                seen.contains(&(p.to_string(), Change::Modified)),
+                "{p} {when}: {seen:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn same_tick_edits_after_a_checkout_are_seen_and_committed() {
+    let mut env = Env::new();
+    seed_two(&env);
+    let mut ctx = in_one_tick(|| env.wc());
+    assert_same_tick_edits_seen(&env, &mut ctx, &["a.txt", "b.txt"]);
+    commit::run(&mut ctx, &commit_args("same size")).unwrap();
+}
+
+#[test]
+fn same_tick_edits_after_a_switch_are_seen() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    env.mock
+        .seed(Some(cs1), &[("a.txt", "a2\n", FileKind::Regular)], &[]);
+    let mut ctx = env.wc();
+    let args = SwitchArgs {
+        name: "old".into(),
+        rev: Some(cs1.to_string()),
+        create: true,
+    };
+    in_one_tick(|| branch::switch(&mut ctx, &args)).unwrap();
+    assert_eq!(read(&ctx, "a.txt"), "a\n");
+    assert_same_tick_edits_seen(&env, &mut ctx, &["a.txt"]);
+}
+
+#[test]
+fn same_tick_edits_after_a_rebased_land_are_seen() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    write(&ctx, "b.txt", "b mine\n");
+    commit::run(&mut ctx, &commit_args("mine")).unwrap();
+    env.mock.seed(
+        Some(cs1),
+        &[("a.txt", "a theirs\n", FileKind::Regular)],
+        &[],
+    );
+    let land_args = LandArgs {
+        target_ref: None,
+        create: false,
+    };
+    assert_eq!(in_one_tick(|| land::run(&mut ctx, &land_args)).unwrap(), 0);
+    assert_eq!(read(&ctx, "a.txt"), "a theirs\n");
+    assert_same_tick_edits_seen(&env, &mut ctx, &["a.txt"]);
+}
+
+#[test]
+fn same_tick_edits_after_a_land_conflict_are_seen() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "a mine\n");
+    commit::run(&mut ctx, &commit_args("mine")).unwrap();
+    env.mock.seed(
+        Some(cs1),
+        &[
+            ("a.txt", "a theirs\n", FileKind::Regular),
+            ("b.txt", "b theirs\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let land_args = LandArgs {
+        target_ref: None,
+        create: false,
+    };
+    assert_eq!(in_one_tick(|| land::run(&mut ctx, &land_args)).unwrap(), 5);
+    assert_eq!(read(&ctx, "b.txt"), "b theirs\n");
+    assert_same_tick_edits_seen(&env, &mut ctx, &["b.txt"]);
+}
+
+#[test]
+fn same_tick_edits_after_a_sync_conflict_are_seen() {
+    let mut env = Env::new();
+    let cs1 = env.mock.seed(
+        None,
+        &[
+            ("img.bin", "base\0", FileKind::Regular),
+            ("a.txt", "a\n", FileKind::Regular),
+            ("c.txt", "c\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let mut ctx = env.wc();
+    write(&ctx, "img.bin", "mine\0");
+    write(&ctx, "a.txt", "a mine\n");
+    env.mock.seed(
+        Some(cs1),
+        &[
+            ("img.bin", "theirs\0", FileKind::Regular),
+            ("c.txt", "c theirs\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    assert_eq!(
+        in_one_tick(|| sync(&mut ctx, &SyncArgs::default())).unwrap(),
+        5
+    );
+    assert_eq!(ctx.wc.state.unresolved, ["img.bin"]);
+    assert_eq!(read(&ctx, "c.txt"), "c theirs\n");
+    assert_same_tick_edits_seen(&env, &mut ctx, &["c.txt"]);
+}
+
+/// `reset --soft` keeps files that differ from REV and records REV's
+/// content for them, unverified. A file can carry any mtime, the epoch
+/// included (archives built with `SOURCE_DATE_EPOCH=0`), so the mark must be
+/// one no file has: a recorded 0 once matched it and hid the difference.
+#[test]
+fn reset_soft_sees_a_same_size_difference_at_any_mtime() {
+    let mut env = Env::new();
+    seed_two(&env);
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "A\n");
+    commit::run(&mut ctx, &commit_args("caps")).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(ctx.wc.abs("a.txt"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    reset::run(&mut ctx, &reset_args(Some("main"), false, false)).unwrap();
+    assert_eq!(changes(&ctx), [("a.txt".to_string(), Change::Modified)]);
+    assert_eq!(
+        changes(&env.reopen(&ctx)),
+        [("a.txt".to_string(), Change::Modified)]
     );
 }

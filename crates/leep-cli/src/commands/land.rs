@@ -21,7 +21,7 @@ use crate::error::{exit, CliError, ErrorKind, Result};
 use crate::fmt::short;
 use crate::markers::{explain, relabel, Labels};
 use crate::materialize::{materialize, write_file};
-use crate::state::{PendingLand, ResolvingLand};
+use crate::state::{PendingLand, ResolvingLand, RACY_MTIME_NS};
 use crate::status::status;
 
 #[derive(Args, Debug)]
@@ -637,7 +637,7 @@ fn rebase_locally(
         .chain(conflicts.iter().map(|c| c.path.as_str()))
     {
         if let Some(f) = ctx.wc.state.files.get_mut(path) {
-            f.mtime_ns = 0;
+            f.mtime_ns = RACY_MTIME_NS;
         }
     }
     ctx.wc.save_state()?;

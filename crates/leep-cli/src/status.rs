@@ -189,11 +189,14 @@ pub fn walk(
     Ok(out)
 }
 
+/// A file's mtime in nanoseconds since the epoch; 0 before it or if
+/// unreadable. Saturates rather than wrapping, so no file can carry
+/// [`crate::state::RACY_MTIME_NS`].
 pub fn mtime_ns(md: &Metadata) -> i64 {
     md.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i64)
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
@@ -612,6 +615,41 @@ mod tests {
         let wc = WorkCopy::open(d.path()).unwrap();
         let s = status(&wc).unwrap();
         assert_eq!(change_of(&s, "f.txt"), Some(Change::Modified));
+    }
+
+    /// The marks are made in the state in memory too: a scan in the same
+    /// process rehashes the file, and a later save, past the tick, keeps the
+    /// mark instead of writing the real mtime back.
+    #[test]
+    fn racy_marks_hold_in_memory_and_through_a_later_save() {
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = wc(d.path());
+        write(d.path(), "f.txt", "aaaa");
+        let tick = fs::metadata(d.path().join("f.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        track_all(&mut wc);
+        {
+            let _in_tick = crate::state::pin_fs_clock(&[i64::MIN + 1, i64::MAX]);
+            wc.save_state().unwrap();
+            assert_eq!(
+                wc.state.files["f.txt"].mtime_ns,
+                crate::state::RACY_MTIME_NS
+            );
+            wc.save_state().unwrap();
+        }
+        write(d.path(), "f.txt", "bbbb");
+        set_mtime(d.path(), "f.txt", tick);
+        assert_eq!(
+            change_of(&status(&wc).unwrap(), "f.txt"),
+            Some(Change::Modified)
+        );
+        let wc = WorkCopy::open(d.path()).unwrap();
+        assert_eq!(
+            change_of(&status(&wc).unwrap(), "f.txt"),
+            Some(Change::Modified)
+        );
     }
 
     /// Entries older than the state write keep their cached hash: the racy
