@@ -34,6 +34,7 @@ async fn note(
             value: anchor.into(),
         },
         at: None,
+        at_candidates: vec![],
         lines: None,
         title: title.into(),
         body: body.into(),

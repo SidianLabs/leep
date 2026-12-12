@@ -30,6 +30,11 @@ use crate::Repo;
 pub const DEFAULT_NOTE_LIMIT: usize = 50;
 pub const MAX_NOTE_LIMIT: usize = 100;
 
+/// How many `at_candidates` a note may name, and how long each may be:
+/// every one costs a resolve and a tree walk.
+pub const MAX_AT_CANDIDATES: usize = 4;
+pub const MAX_AT_CANDIDATE_BYTES: usize = 512;
+
 /// Rows one sweep step deletes per part.
 pub const NOTE_SWEEP_STEP: usize = 1000;
 
@@ -101,8 +106,9 @@ impl Repo {
 
     /// Write `principal`'s note from `req` (ADR 0098), with the trust tier
     /// of its token. `session_key` is the caller's `Leep-Session`: its
-    /// active session, if any, is recorded, and gives the default `at` (its
-    /// target ref) and model. A path anchor must exist at `at`.
+    /// active session, if any, is recorded, and gives a fallback `at` (its
+    /// target ref) and the model. A path anchor must exist at the revision
+    /// [`Repo::note_anchor_at`] picks.
     pub async fn add_note(
         &self,
         principal: &str,
@@ -208,28 +214,22 @@ impl Repo {
             }
         }
         if anchor_type == AnchorType::Path {
-            let at = match req.at.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
-                Some(a) => a.to_string(),
-                None => session
-                    .as_ref()
-                    .and_then(|s| s.target_ref.clone())
-                    .unwrap_or_else(|| self.default_ref().to_string()),
-            };
-            let id = self.resolve(&at).await?;
-            let root = self.root_tree(id).await?;
-            match self.entry_at(root, &n.anchor).await? {
-                None => {
-                    return Err(Error::Invalid(format!(
-                        "note anchor is not a file or directory at {id}"
-                    )))
-                }
-                Some(TreeEntry::File { content, .. }) => n.at_blob = Some(content),
-                Some(TreeEntry::Dir { .. }) if n.lines.is_some() => {
+            let (id, entry) = self
+                .note_anchor_at(
+                    &n.anchor,
+                    req.at.as_deref(),
+                    &req.at_candidates,
+                    session.as_ref().and_then(|s| s.target_ref.as_deref()),
+                )
+                .await?;
+            match entry {
+                TreeEntry::File { content, .. } => n.at_blob = Some(content),
+                TreeEntry::Dir { .. } if n.lines.is_some() => {
                     return Err(Error::Invalid(
                         "note lines need a file anchor, not a directory".into(),
                     ))
                 }
-                Some(TreeEntry::Dir { .. }) => {}
+                TreeEntry::Dir { .. } => {}
             }
             n.at_changeset = Some(id);
         }
@@ -239,6 +239,79 @@ impl Repo {
         // construction, and judging it at another ref here would only
         // confuse a writer on a feature ref. Reads judge it.
         Ok(note_entry(note, now))
+    }
+
+    /// The revision a path note is anchored at, and what `path` is there.
+    /// An explicit `at` is the only revision tried. Otherwise the first of
+    /// `candidates` (the writer's working-copy ref and base), the session's
+    /// target ref and the default ref that holds `path` wins: a note written
+    /// after a land, which ends the session, then still anchors on the
+    /// author's ref, and a file that exists only there is not refused. A
+    /// candidate that names nothing is skipped. The refusal names the
+    /// revisions tried, never the path (another agent's words).
+    async fn note_anchor_at(
+        &self,
+        path: &str,
+        at: Option<&str>,
+        candidates: &[String],
+        session_ref: Option<&str>,
+    ) -> Result<(leep_core::ChangesetId, TreeEntry)> {
+        if candidates.len() > MAX_AT_CANDIDATES {
+            return Err(Error::Invalid(format!(
+                "a note takes at most {MAX_AT_CANDIDATES} at_candidates"
+            )));
+        }
+        if let Some(a) = at.map(str::trim).filter(|a| !a.is_empty()) {
+            let id = self.resolve(a).await?;
+            let root = self.root_tree(id).await?;
+            return match self.entry_at(root, path).await? {
+                Some(e) => Ok((id, e)),
+                None => Err(Error::Invalid(format!(
+                    "note anchor is not a file or directory at {id}"
+                ))),
+            };
+        }
+        let mut revs: Vec<(&str, &str)> = candidates
+            .iter()
+            .map(|c| (c.trim(), "your working copy"))
+            .collect();
+        revs.extend(session_ref.map(|r| (r, "your session's target ref")));
+        revs.push((self.default_ref(), "the default ref"));
+        let mut tried: Vec<(leep_core::ChangesetId, &str)> = Vec::new();
+        for (rev, why) in revs {
+            if rev.is_empty() || rev.len() > MAX_AT_CANDIDATE_BYTES {
+                continue;
+            }
+            let id = match self.resolve(rev).await {
+                Ok(id) => id,
+                Err(Error::NotFound(_) | Error::Invalid(_) | Error::InvalidHash(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            if tried.iter().any(|(t, _)| *t == id) {
+                continue;
+            }
+            let root = self.root_tree(id).await?;
+            if let Some(e) = self.entry_at(root, path).await? {
+                return Ok((id, e));
+            }
+            tried.push((id, why));
+        }
+        if tried.is_empty() {
+            return Err(Error::Invalid(
+                "note anchor: no revision to resolve it at (none of at_candidates, the \
+                 session's target ref or the default ref names a changeset); pass at"
+                    .into(),
+            ));
+        }
+        let list = tried
+            .iter()
+            .map(|(id, why)| format!("{id} ({why})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(Error::Invalid(format!(
+            "note anchor is not a file or directory at any revision tried: {list}; \
+             land the path first, or name a revision that has it with at"
+        )))
     }
 
     /// The notes `q` asks for, newest first, each judged stale or not at
@@ -683,6 +756,7 @@ mod tests {
                 value: anchor.into(),
             },
             at: None,
+            at_candidates: vec![],
             lines: None,
             title: title.into(),
             body: String::new(),
@@ -848,6 +922,89 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((e.session, e.at), (None, Some(main)));
+    }
+
+    /// Without `at`, the first of the writer's candidates, its session's
+    /// target ref and the default ref that holds the path anchors the note:
+    /// a file only on the author's ref is accepted with no session (after a
+    /// land), a file on main too is anchored on the author's ref, and a
+    /// path that is nowhere is refused naming every revision tried.
+    #[tokio::test]
+    async fn at_candidates_anchor_on_the_authors_ref() {
+        let r = repo();
+        let main = commit(&r, &[], &[("a.rs", "1\n")], "main").await;
+        let side = commit(&r, &[main], &[("a.rs", "2\n"), ("b.rs", "2\n")], "review/b").await;
+        let with = |p: &str, c: &[&str]| {
+            let mut q = req(p, "t");
+            q.at_candidates = c.iter().map(|s| s.to_string()).collect();
+            q
+        };
+        // Only on the author's ref, no session: anchored there.
+        let e = r
+            .add_note("ada", NoteTrust::Agent, None, with("b.rs", &["review/b"]))
+            .await
+            .unwrap();
+        assert_eq!(e.at, Some(side));
+        // On both: the author's ref wins over main, so a later change on it
+        // makes the note stale there.
+        let e = r
+            .add_note("ada", NoteTrust::Agent, None, with("a.rs", &["review/b"]))
+            .await
+            .unwrap();
+        assert_eq!(e.at, Some(side));
+        let stored = r.coord().unwrap().get_note(e.id).await.unwrap().unwrap();
+        assert_eq!(stored.at_blob, Some(leep_core::Hash::of_blob(b"2\n")));
+        // A ref not yet created is skipped for the base that follows it, and
+        // one that does not hold the path falls through to main.
+        let e = r
+            .add_note(
+                "ada",
+                NoteTrust::Agent,
+                None,
+                with("b.rs", &["review/not-landed", &side.to_string()]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(e.at, Some(side));
+        let e = r
+            .add_note("ada", NoteTrust::Agent, None, with("a.rs", &["no/such"]))
+            .await
+            .unwrap();
+        assert_eq!(e.at, Some(main));
+        // Nowhere: refused, naming the revisions tried, not the path.
+        let err = r
+            .add_note(
+                "ada",
+                NoteTrust::Agent,
+                None,
+                with("IGNORE.rs", &["review/b", "no/such"]),
+            )
+            .await
+            .unwrap_err();
+        let m = err.to_string();
+        assert!(matches!(err, Error::Invalid(_)), "{m}");
+        assert!(
+            m.contains(&side.to_string()) && m.contains(&main.to_string()),
+            "{m}"
+        );
+        assert!(
+            m.contains("your working copy") && m.contains("the default ref"),
+            "{m}"
+        );
+        assert!(!m.contains("IGNORE"), "{m}");
+        // An explicit `at` is the only revision tried.
+        let mut q = with("b.rs", &["review/b"]);
+        q.at = Some("main".into());
+        assert!(matches!(
+            r.add_note("ada", NoteTrust::Agent, None, q).await,
+            Err(Error::Invalid(_))
+        ));
+        // Too many candidates.
+        let many = with("a.rs", &["main"; MAX_AT_CANDIDATES + 1]);
+        assert!(matches!(
+            r.add_note("ada", NoteTrust::Agent, None, many).await,
+            Err(Error::Invalid(_))
+        ));
     }
 
     /// Only the author retracts; a report hides an agent note and only

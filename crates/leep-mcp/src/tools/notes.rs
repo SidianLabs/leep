@@ -156,6 +156,7 @@ impl Server {
                 Some(rev) => Some(self.resolve_rev(Some(&rev))?.to_string()),
                 None => None,
             },
+            at_candidates: vec![],
             lines: a.lines,
             title: a.title,
             body: a.body.unwrap_or_default(),

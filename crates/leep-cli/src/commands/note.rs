@@ -9,7 +9,7 @@
 
 use clap::{Args, Subcommand};
 use leep_core::api::{AddNoteRequest, NoteAnchor, NoteEntry};
-use leep_core::outln;
+use leep_core::{outln, ChangesetId};
 
 use super::session::word;
 use super::{print_json, Remote};
@@ -58,7 +58,8 @@ pub struct AddArgs {
     #[arg(long, value_name = "START:END", value_parser = parse_lines)]
     pub lines: Option<[u32; 2]>,
     /// The revision the path is read at: an id, short id or ref (default:
-    /// your session's target ref, else the server's default ref).
+    /// the first that holds the path of this working copy's ref, its base,
+    /// your session's target ref and the server's default ref).
     #[arg(long, value_name = "REV")]
     pub at: Option<String>,
     /// A note of yours this one replaces.
@@ -201,6 +202,11 @@ fn add(r: &Remote, a: &AddArgs) -> Result<i32> {
         kind: a.kind.clone(),
         anchor,
         at: a.at.as_deref().map(|rev| changeset(r, rev)).transpose()?,
+        at_candidates: if a.at.is_some() {
+            Vec::new()
+        } else {
+            at_candidates(r.base, r.target_ref)
+        },
         lines: a.lines,
         title: a.title.clone(),
         body: a.body.clone().unwrap_or_default(),
@@ -225,6 +231,23 @@ fn add(r: &Remote, a: &AddArgs) -> Result<i32> {
     }
     outln!("{line}");
     Ok(0)
+}
+
+/// Where a path note is anchored when `--at` is not given: the working
+/// copy's target ref, then its base. The server tries these before the
+/// session's target ref and its default ref, so a note written after a land
+/// (which ends the session) anchors on the author's ref, not on main.
+/// Outside a working copy there is no base and nothing is sent.
+fn at_candidates(base: Option<ChangesetId>, target_ref: &str) -> Vec<String> {
+    let Some(base) = base else {
+        return Vec::new();
+    };
+    let mut v = Vec::new();
+    if !target_ref.is_empty() {
+        v.push(target_ref.to_string());
+    }
+    v.push(base.to_string());
+    v
 }
 
 fn list(r: &Remote, a: &ListArgs) -> Result<i32> {
@@ -381,6 +404,19 @@ mod tests {
                 agent_model: Some("m\u{1b}[31m".into()),
             },
         }
+    }
+
+    /// Without `--at`, a note in a working copy names its target ref, then
+    /// its base; outside one, nothing (the server's defaults apply).
+    #[test]
+    fn at_candidates_name_the_working_copys_ref_then_base() {
+        let base = ChangesetId(leep_core::Hash::of_blob(b"x"));
+        assert_eq!(
+            at_candidates(Some(base), "review/x"),
+            ["review/x".to_string(), base.to_string()]
+        );
+        assert_eq!(at_candidates(Some(base), ""), [base.to_string()]);
+        assert!(at_candidates(None, "main").is_empty());
     }
 
     /// What other agents wrote reaches the terminal quoted and escaped: no
