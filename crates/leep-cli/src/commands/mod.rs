@@ -1,5 +1,6 @@
 //! One module per command family. Commands return the process exit code.
 
+pub mod agent;
 pub mod amend;
 pub mod bisect;
 pub mod branch;
