@@ -63,6 +63,11 @@ impl Cache {
         &self.dir
     }
 
+    /// Whether `h` has a cache entry, without reading or verifying it.
+    pub fn has(&self, h: &Hash) -> bool {
+        self.path(h).exists()
+    }
+
     fn path(&self, h: &Hash) -> PathBuf {
         let hex = h.to_hex();
         self.dir.join(&hex[..2]).join(&hex[2..])
@@ -165,7 +170,13 @@ impl Cache {
     /// those blobs stay uncached for [`Cache::fetch`] to get one by one,
     /// which reports any error. So nothing is trusted here that `fetch`
     /// would not verify, and an old server costs one `GET /v1/ready`.
-    pub fn prefetch(&self, client: &Client, hashes: impl IntoIterator<Item = Hash>) -> usize {
+    /// `stored` is called once per blob it keeps, from any thread.
+    pub fn prefetch(
+        &self,
+        client: &Client,
+        hashes: impl IntoIterator<Item = Hash>,
+        stored: &(dyn Fn() + Sync),
+    ) -> usize {
         let mut seen = HashSet::new();
         let todo: Vec<Hash> = hashes
             .into_iter()
@@ -180,24 +191,29 @@ impl Cache {
         }
         let per = todo.len().div_ceil(BATCH_JOBS).clamp(1, MAX_BLOB_BATCH);
         let lists: Vec<&[Hash]> = todo.chunks(per).collect();
-        let stored = AtomicUsize::new(0);
+        let kept = AtomicUsize::new(0);
         let next = AtomicUsize::new(0);
         std::thread::scope(|s| {
             for _ in 0..BATCH_JOBS.min(lists.len()) {
                 s.spawn(|| {
                     while let Some(list) = lists.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let n = self.fetch_batches(client, list);
-                        stored.fetch_add(n, Ordering::Relaxed);
+                        let n = self.fetch_batches(client, list, stored);
+                        kept.fetch_add(n, Ordering::Relaxed);
                     }
                 });
             }
         });
-        stored.into_inner()
+        kept.into_inner()
     }
 
     /// Ask for `list` in batches until every blob is answered, or an
     /// answer brings nothing new; returns how many blobs it stored.
-    fn fetch_batches(&self, client: &Client, list: &[Hash]) -> usize {
+    fn fetch_batches(
+        &self,
+        client: &Client,
+        list: &[Hash],
+        on_stored: &(dyn Fn() + Sync),
+    ) -> usize {
         let mut stored = 0;
         let mut left: Vec<Hash> = list.to_vec();
         while !left.is_empty() {
@@ -218,6 +234,7 @@ impl Cache {
                 if let blob_batch::Entry::Blob(h, data) = e {
                     if self.put(&h, data).is_ok() {
                         stored += 1;
+                        on_stored();
                     }
                 }
             }
