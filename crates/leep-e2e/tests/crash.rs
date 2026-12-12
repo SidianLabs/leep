@@ -1924,9 +1924,9 @@ const SEGMENT_KILLS: [(&str, &str); 17] = [
     ("retire", "content-v1:expire-stored"),
 ];
 
-/// The kill points of one group, run in turn. The groups are separate
-/// tests so they run in parallel: run in one test, the Postgres points
-/// alone outgrew CI's time limit.
+/// The kill points of one group, run in turn. Crash tests still run one at
+/// a time (`serial()`); a test per family keeps each short and lets CI's
+/// `crash (segment)` shard select them by name.
 fn run_segment_kills(backend: &str, group: fn(&str) -> bool) {
     let points: Vec<_> = SEGMENT_KILLS.iter().filter(|(_, p)| group(p)).collect();
     assert!(!points.is_empty());
