@@ -87,10 +87,10 @@ impl RuntimeConfig {
     ) -> RuntimeConfig {
         let review = review.or_else(|| {
             auth.as_ref().map(|a| {
-                Arc::new(ReviewService::new(
-                    a.reviewers(),
-                    leep_derive::review::ReviewRules::default(),
-                ))
+                Arc::new(
+                    ReviewService::new(a.reviewers(), leep_derive::review::ReviewRules::default())
+                        .with_delegated_roots(a.review_roots()),
+                )
             })
         });
         // A fixed config knows only the parts it was handed, so its fingerprint
@@ -211,7 +211,8 @@ impl ReloadSources {
         let review = match &auth {
             Some(a) => Some(Arc::new(
                 ReviewService::new(a.reviewers(), policy.rules)
-                    .with_lineage_siblings(policy.lineage_siblings),
+                    .with_lineage_siblings(policy.lineage_siblings)
+                    .with_delegated_roots(a.review_roots()),
             )),
             None if !review_refs.is_empty() || self.review_policy_file.is_some() => {
                 return Err("--require-review and --review-policy-file need --tokens-file".into())

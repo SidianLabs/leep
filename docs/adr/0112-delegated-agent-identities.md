@@ -74,6 +74,11 @@ on the server that this caller did not write. A merge the caller made may
 take a path unchanged from one of its other parents. Refusals are 403
 `out_of_scope` and name the identity, the scope and the path or ref.
 
+**GitHub logins.** A spawn may carry `github`, a GitHub login the
+identity stands for, stored and listed but granting nothing, so the git
+mirror can map logins to identities (ADR 0114). `review_for` (ADR 0063) is
+a grant like the others: a child has it only if its parent does.
+
 **Audit.** Every spawn and revoke is an event (`agent.spawned`,
 `agent.revoked`, ADR 0099) whose principal is the actor (the parent, or
 the revoker) and whose subject is `agent:<name>`. Rows are never deleted:
@@ -96,9 +101,14 @@ which is why a name, once used, is never used again (409).
 - A path-scoped identity may land changesets other principals created
   (they are not its writing), and may not land a merge that writes outside
   its scope; its parent, whose scope is wider, can.
-- Review policy over lineage (an identity may not approve its own,
-  its ancestors' or its descendants' changesets) is
-  ADR 0113's (in progress beside this one); delegated
-  reviews count only as that policy and the reviewer list allow.
+- Delegated reviewers count: a live identity with the `review` grant
+  whose root entry may still write, review and spawn is a reviewer like a
+  tokens-file entry (`ReviewService::all_reviewers`, read on every
+  judgement, so a revoke counts at once). Its verdicts are looked up in
+  batches; at most 4096 delegated reviewers are considered. Who may
+  approve whose changeset across a lineage (not its own, its ancestors'
+  or its descendants') is ADR 0113's rule.
+- Tokens-file names may no longer contain `/`, which is reserved for
+  delegated names, so a name's first segment is always its root.
 - Postgres was not exercised in this change's local run (no
   `LEEP_TEST_POSTGRES_URL`); the contract test runs there in CI.

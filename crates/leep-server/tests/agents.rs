@@ -731,3 +731,89 @@ async fn a_merge_is_held_only_to_what_it_writes() {
         r.body
     );
 }
+
+/// A delegated identity with the `review` grant reviews like a tokens-file
+/// reviewer: its verdict is listed and it may be asked; once revoked, its
+/// verdict stops counting on the next read.
+#[tokio::test]
+async fn delegated_reviewers_count_until_revoked() {
+    let app = app();
+    let reviewer = child(
+        &app,
+        ORCH,
+        serde_json::json!({ "name": "rev", "review": true }),
+    )
+    .await;
+    let mute = child(&app, ORCH, serde_json::json!({ "name": "mute" })).await;
+    let base = commit(&app, PLAIN, vec![], "base").await;
+    assert_eq!(land(&app, PLAIN, base, "main").await.status, StatusCode::OK);
+    let id = commit(&app, PLAIN, vec![base], "f").await;
+    let approve = serde_json::to_vec(&AddReviewRequest {
+        verdict: leep_core::review::Verdict::Approve,
+        comment: "ok".into(),
+        reviewer: None,
+        source: None,
+    })
+    .unwrap();
+    let uri = format!("/v1/changesets/{id}/reviews");
+    let r = call(&app, Method::POST, &uri, &mute, approve.clone()).await;
+    assert_eq!(
+        r.status,
+        StatusCode::FORBIDDEN,
+        "no review grant: {}",
+        r.body
+    );
+    let r = call(&app, Method::POST, &uri, &reviewer, approve).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let listed = |r: Reply| -> Vec<String> {
+        r.of::<ReviewsResponse>()
+            .reviews
+            .into_iter()
+            .map(|e| e.review.reviewer)
+            .collect()
+    };
+    assert_eq!(
+        listed(call(&app, Method::GET, &uri, PLAIN, vec![]).await),
+        ["orch/rev"]
+    );
+    // It may be asked for a review; one without the grant may not.
+    let ask = |who: &str| {
+        serde_json::to_vec(&CreateReviewRequest {
+            changeset: id,
+            target_ref: "main".into(),
+            reviewers: vec![who.into()],
+            message: String::new(),
+        })
+        .unwrap()
+    };
+    let r = call(
+        &app,
+        Method::POST,
+        "/v1/review-requests",
+        PLAIN,
+        ask("orch/rev"),
+    )
+    .await;
+    assert!(r.status.is_success(), "{}", r.body);
+    let r = call(
+        &app,
+        Method::POST,
+        "/v1/review-requests",
+        PLAIN,
+        ask("orch/mute"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    let l = call(&app, Method::GET, "/v1/review-requests", PLAIN, vec![]).await;
+    assert!(
+        l.body
+            .to_string()
+            .contains("\"approved_by\":[\"orch/rev\"]"),
+        "{}",
+        l.body
+    );
+    // Revoked: the verdict no longer counts.
+    let r = call(&app, Method::DELETE, "/v1/agents/rev", ORCH, vec![]).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(listed(call(&app, Method::GET, &uri, PLAIN, vec![]).await).is_empty());
+}

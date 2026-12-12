@@ -501,7 +501,16 @@ pub trait IdentityStore: Send + Sync {
     /// Revoke `name` and every descendant not revoked yet, at `at`, by
     /// `by`, as one statement. Answers the names it revoked, sorted.
     async fn revoke_identity(&self, name: &str, by: &str, at: i64) -> Result<Vec<String>>;
+
+    /// Names of the identities live at `now` (not revoked, not expired)
+    /// whose stored grants include `review`, sorted, at most `limit`: the
+    /// candidates whose reviews may count. The caller still checks each
+    /// one's root against the tokens file.
+    async fn live_reviewers(&self, now: i64, limit: usize) -> Result<Vec<String>>;
 }
+
+/// Most delegated reviewers a review judgement looks up.
+pub const MAX_DELEGATED_REVIEWERS: usize = 4096;
 
 /// [`IdentityStore`] in memory.
 #[derive(Default)]
@@ -600,6 +609,18 @@ impl IdentityStore for MemoryIdentityStore {
             .collect())
     }
 
+    async fn live_reviewers(&self, now: i64, limit: usize) -> Result<Vec<String>> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|(i, _)| i.grants.review && i.live(now))
+            .map(|(i, _)| i.name.clone())
+            .take(limit)
+            .collect())
+    }
+
     async fn revoke_identity(&self, name: &str, by: &str, at: i64) -> Result<Vec<String>> {
         let mut rows = self.rows.lock().unwrap();
         let mut out = Vec::new();
@@ -693,6 +714,16 @@ pub async fn check_identity_contract(store: &dyn IdentityStore) {
                 .unwrap()
         ),
         ["root/a/b/c", "root/ab"]
+    );
+    // Live reviewers: none have the grant yet.
+    assert!(store.live_reviewers(20, 10).await.unwrap().is_empty());
+    let mut rv = mk("root/rv", "root", 6, 15);
+    rv.identity.grants.review = true;
+    store.create_identity(&rv).await.unwrap();
+    assert_eq!(store.live_reviewers(20, 10).await.unwrap(), ["root/rv"]);
+    assert!(
+        store.live_reviewers(115, 10).await.unwrap().is_empty(),
+        "expired"
     );
     // Revoking cascades to descendants only, once.
     let r = store

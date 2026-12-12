@@ -510,6 +510,16 @@ impl Auth {
             .collect()
     }
 
+    /// The entries whose delegated descendants' reviews may count: write
+    /// tokens that may review and spawn, with when each expires.
+    pub fn review_roots(&self) -> Vec<(String, Option<i64>)> {
+        self.tokens
+            .iter()
+            .filter(|k| k.role == Role::Write && k.review && k.spawn)
+            .map(|k| (k.name.clone(), k.expires.map(|e| e.as_second())))
+            .collect()
+    }
+
     /// Every check name some token may post, sorted: with the checks
     /// policy's required names, the names a changeset's results are looked
     /// up by.

@@ -68,7 +68,12 @@ pub(crate) async fn create(
             ))
             .into());
         }
-        if !may_review.contains(name) {
+        // A delegated identity with the review grant (ADR 0112) reviews too.
+        let delegated = match config.review.as_ref() {
+            Some(s) if !may_review.contains(name) => s.may_review(&repo, name).await?,
+            _ => false,
+        };
+        if !may_review.contains(name) && !delegated {
             return Err(Error::Invalid(format!(
                 "{name:?} is not a reviewer on this server: reviewers are the names of write \
                  tokens that may review"
@@ -187,7 +192,8 @@ async fn entries(
     let mut ids: Vec<ChangesetId> = out.iter().map(|e| e.request.changeset).collect();
     ids.sort();
     ids.dedup();
-    let verdicts = repo.reviews_by(&ids, service.reviewers()).await?;
+    let reviewers = service.all_reviewers(repo).await?;
+    let verdicts = repo.reviews_by(&ids, &reviewers).await?;
     for e in &mut out {
         for r in verdicts.get(&e.request.changeset).into_iter().flatten() {
             match r.verdict {
