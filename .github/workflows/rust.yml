@@ -136,10 +136,13 @@ jobs:
         with:
           key: perf
       - name: Build this change
+        id: build
         run: |
-          cargo build --release -p leep-server -p leep-soak
-          mkdir -p "$RUNNER_TEMP/perf/pr"
-          cp target/release/leep-{server,land-bench,swarm,perf-compare} "$RUNNER_TEMP/perf/pr/"
+          cargo build --release -p leep-server -p leep-soak -p leep-git
+          cargo build --release -p leep-server --example storage_breakdown
+          mkdir -p "$RUNNER_TEMP/perf/pr/examples"
+          cp target/release/leep-{server,land-bench,swarm,perf-compare,git} "$RUNNER_TEMP/perf/pr/"
+          cp target/release/examples/storage_breakdown "$RUNNER_TEMP/perf/pr/examples/"
       # The same target directory: dependencies build once for both.
       - name: Build the merge base
         run: |
@@ -152,9 +155,26 @@ jobs:
         run: >-
           ./scripts/perf-ratio.sh --pg postgres://postgres:leep@localhost:5432/postgres
           --base "$RUNNER_TEMP/perf/base" --pr "$RUNNER_TEMP/perf/pr" --out "$RUNNER_TEMP/perf/runs"
+      # Aged storage at rest (ADR 0109; docs/PERFORMANCE.md, "Aged storage
+      # at rest"): Leep's history to 89fb9ad plus 2,000 seeded edits, aged
+      # in both orders, against Git's `repack -adf` computed here. Fails
+      # above 2.0x Git, on a failed verify, or when expiry did not run.
+      # Runs after a failed ratio bench too: the two guard different things.
+      - name: Aged storage
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          CORPUS_GIT: ${{ github.workspace }}
+          WORK: ${{ runner.temp }}/aged
+          LEEP_BIN: ${{ runner.temp }}/perf/pr
+          PG_ADMIN: postgres://postgres:leep@localhost:5432/postgres
+          CLEANUP: "1"
+          SETTLE_MAX: "600"
+        run: ./scripts/storage-aged.sh A B
       - name: Server logs
         if: failure()
-        run: tail -n 50 "$RUNNER_TEMP"/perf/runs/*/server.log || true
+        run: |
+          tail -n 50 "$RUNNER_TEMP"/perf/runs/*/server.log || true
+          tail -n 50 "$RUNNER_TEMP"/aged/*/server.log "$RUNNER_TEMP"/aged/*/import.log || true
 
   docker:
     runs-on: ubuntu-latest

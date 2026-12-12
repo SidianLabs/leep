@@ -31,9 +31,15 @@
 #   RUN         tag of the landed store, to land again for a variance run
 #               (default 1)
 #   CLEANUP=1   drop the databases and directories made, keeping the logs
+#   SETTLE_MAX  seconds a server may take to settle before the run fails
+#               (default 3600)
+#   GITHUB_STEP_SUMMARY  where the per-part table goes as well (CI)
+# Exits non-zero when an order is above 2x Git, `verify --full` is not
+# clean, or the order's expiry did not run (see `verdict`).
 set -euo pipefail
 
-BASE=89fb9ad
+BASE=89fb9ad87b4f8d0461ef244a2b4e545d887e0048
+BASE_COMMITS=231
 EDITS=2000
 STEP=5
 : "${CORPUS_GIT:?set CORPUS_GIT to a git clone holding $BASE with its history}"
@@ -259,8 +265,16 @@ corpus() {
     [ -f "$g/.edits-done" ] && return 0
     log "corpus: $BASE plus $EDITS one-file edits"
     rm -rf "$g"
-    git clone -q --no-local --no-checkout --single-branch --branch main "$CORPUS_GIT" "$g"
-    git -C "$g" checkout -q -B main "$BASE"
+    # Fetched by id: a CI checkout has no local main, and a shallow one
+    # lacks the history (the count fails it rather than measuring less).
+    local sha
+    sha=$(git -C "$CORPUS_GIT" rev-parse -q --verify "$BASE^{commit}") ||
+        die "$CORPUS_GIT does not hold $BASE (fetch-depth 0 needed)"
+    git init -q "$g"
+    git -C "$g" fetch -q --no-tags "$CORPUS_GIT" "$sha"
+    [ "$(git -C "$g" rev-list --count "$sha")" = "$BASE_COMMITS" ] ||
+        die "$BASE has $(git -C "$g" rev-list --count "$sha") commits in $CORPUS_GIT, not $BASE_COMMITS: a shallow clone?"
+    git -C "$g" checkout -q -B main "$sha"
     git -C "$g" config user.name "Dev"
     git -C "$g" config user.email "dev@example.org"
     git -C "$g" config commit.gpgsign false
@@ -319,11 +333,13 @@ git_baseline() {
         b=$WORK/git-$how.git
         rm -rf "$b"
         git clone -q --bare --no-local --single-branch --branch main "$WORK/git" "$b"
+        # One thread: a threaded delta search gives a few KB more or less
+        # from run to run on the same commits.
         if [ "$how" = repack ]; then
-            git -C "$b" repack -adf -q
+            git -C "$b" -c pack.threads=1 repack -adf -q
             git -C "$b" prune-packed
         else
-            git -C "$b" gc -q
+            git -C "$b" -c pack.threads=1 gc -q
         fi
         dir_bytes "$b/objects" >"$WORK/git-bytes-$how"
         rm -rf "$b"
@@ -373,6 +389,14 @@ land() {
         sha=$(sed -n "${i}p" "$WORK/git/.edits")
         before=$(metric "$warmed")
         # An import that fails is retried: it resumes where it stopped.
+        # This masks a probable bug in the importer, not noise: once, an
+        # import failed with "object could not be found" for a commit the
+        # unchanged corpus held, when it had two packs. The likely cause is
+        # gix-odb's lazy index loading under leep-git's concurrent prepare
+        # tasks on a freshly opened store: a standalone gix 0.89 loop of
+        # concurrent lookups on a fresh two-pack store fails the same way,
+        # if far more rarely. gc.auto 0 keeps the corpus at one pack, which
+        # may hide it too.
         local try
         for try in 1 2 3; do
             "$LEEP_BIN/leep-git" import --meta "$meta" --blobs "file://$dir/blobs" \
@@ -444,6 +468,12 @@ age() { # ORDER
     measure "$order" "$name" "$dir"
 }
 
+# The expiry evidence, in the order `result` records it.
+COUNTERS=('leep_derived_segment_expiries_total{family="content-v1",trigger="aged"}'
+    'leep_derived_segment_expiries_total{family="content-v1",trigger="dead"}'
+    'leep_derived_segment_filters_expired_total'
+    'leep_search_retention_rows_total{kind="tree-trigrams-v2",outcome="expired"}'
+    'leep_search_retention_rows_total{kind="blob-trigrams-v2",outcome="deleted"}')
 measure() { # ORDER NAME DIR
     local order=$1 name=$2 dir=$3 git db empty blobs out=$3/report.txt
     git=$(cat "$WORK/git-bytes")
@@ -457,7 +487,8 @@ measure() { # ORDER NAME DIR
             printf "database above empty %d, blob store %d, total %d = %.3fx git (repack -adf), %.3fx (gc)\n",
                 d, b, d + b, (d + b) / g, (d + b) / gg }'
         echo "--- blob store"
-        "$LEEP_BIN/examples/storage_breakdown" "$(meta_url "$name")" "file://$dir/blobs"
+        "$LEEP_BIN/examples/storage_breakdown" "$(meta_url "$name")" "file://$dir/blobs" |
+            tee "$dir/breakdown.tsv"
         echo "--- database tables (bytes with indexes and toast)"
         if [ "$BACKEND" = postgres ]; then
             sql "$name" "SELECT relname, pg_total_relation_size(c.oid) FROM pg_class c
@@ -472,12 +503,7 @@ measure() { # ORDER NAME DIR
             sql "$name" "SELECT kind, COUNT(*), SUM(LENGTH(key) + LENGTH(value)) FROM derived GROUP BY kind ORDER BY 3 DESC"
         fi
         echo "--- expiry ran (counters summed over the aging servers)"
-        for m in 'leep_derived_segment_expiries_total{family="content-v1",trigger="aged"}' \
-            'leep_derived_segment_expiries_total{family="content-v1",trigger="dead"}' \
-            'leep_derived_segment_filters_expired_total' \
-            'leep_search_retention_rows_total{kind="tree-trigrams-v2",outcome="expired"}' \
-            'leep_search_retention_rows_total{kind="blob-trigrams-v2",outcome="deleted"}' \
-            'leep_derived_segment_filter_rounds_aborted_total'; do
+        for m in "${COUNTERS[@]}" 'leep_derived_segment_filter_rounds_aborted_total'; do
             printf '%s %s\n' "$m" "$(awk -v m="$m" -v f=2 "$SUM_SERIES" "$dir/metrics")"
         done
         grep -E 'retired derived segment blobs (condemned|deleted)|^collect: .*deleted|condemned:' "$dir/gc.log" || true
@@ -490,6 +516,15 @@ measure() { # ORDER NAME DIR
         fi
     } >"$out"
     cat "$out"
+    local c=() m
+    for m in "${COUNTERS[@]}"; do c+=("$(awk -v m="$m" -v f=2 "$SUM_SERIES" "$dir/metrics")"); done
+    {
+        echo "git=$git db=$db blobs=$blobs total=$((db + blobs))"
+        echo "aged=${c[0]} dead=${c[1]} filters=${c[2]} expired=${c[3]} deleted=${c[4]}"
+        echo "collected=$(sed -n 's/^collect: retired derived segment blobs deleted: //p' "$dir/gc.log")"
+        echo "verify=$(grep -q '^verify --full: clean$' "$out" && echo clean || echo failed)"
+        echo "missed=$(cat "$WORK/landed-$BACKEND-$RUN/missed")"
+    } | tr ' ' '\n' >"$dir/result"
 }
 
 cleanup() {
@@ -500,9 +535,80 @@ cleanup() {
     rm -rf "$WORK/landed-$BACKEND-$RUN/blobs"
 }
 
+# ---- verdict --------------------------------------------------------------
+
+# Strict: every order at most 2x Git, verify clean, and its expiry evidence
+# above zero, or the run fails. A table to $GITHUB_STEP_SUMMARY when set.
+verdict() {
+    local o dir r k fails=0 why
+    local summary=${GITHUB_STEP_SUMMARY:-/dev/null}
+    local parts
+    parts=$(for o in "$@"; do
+        awk -F'\t' '!/^#/ && NF >= 2 && $1 != "blob store total" { print $1 }' \
+            "$WORK/order-$o-$BACKEND-$RUN/breakdown.tsv"
+    done | sort -u)
+    {
+        echo "### Aged storage at rest ($BACKEND)"
+        echo
+        echo "Git $(git --version | cut -d' ' -f3), \`repack -adf\`: $(cat "$WORK/git-bytes") bytes. Bar: at most 2.000x."
+        echo
+        printf '| part |'; for o in "$@"; do printf ' order %s |' "$o"; done; echo
+        printf '|---|'; for o in "$@"; do printf -- '---:|'; done; echo
+        while IFS= read -r part; do
+            printf '| %s |' "$part"
+            for o in "$@"; do
+                printf ' %s |' "$(awk -F'\t' -v p="$part" '$1 == p { print $2 }' \
+                    "$WORK/order-$o-$BACKEND-$RUN/breakdown.tsv")"
+            done
+            echo
+        done <<<"$parts"
+        for k in blobs db total; do
+            printf '| %s |' "$(case $k in blobs) echo "**blob store**" ;; db) echo "**database above empty**" ;; total) echo "**total**" ;; esac)"
+            for o in "$@"; do printf ' %s |' "$(sed -n "s/^$k=//p" "$WORK/order-$o-$BACKEND-$RUN/result")"; done
+            echo
+        done
+        printf '| heads not seen warmed |'
+        for o in "$@"; do printf ' %s |' "$(sed -n 's/^missed=//p' "$WORK/order-$o-$BACKEND-$RUN/result")"; done
+        echo
+        printf '| **x Git** |'
+        for o in "$@"; do
+            r=$WORK/order-$o-$BACKEND-$RUN/result
+            printf ' %s |' "$(awk -F= '{ v[$1] = $2 } END { printf "%.3f", v["total"] / v["git"] }' "$r")"
+        done
+        echo
+        echo
+    } >>"$summary"
+    for o in "$@"; do
+        dir=$WORK/order-$o-$BACKEND-$RUN
+        why=$(awk -F= -v o="$o" '{ v[$1] = $2 }
+            END {
+                if (v["total"] > 2 * v["git"])
+                    printf "%.3fx Git, above 2.000x; ", v["total"] / v["git"]
+                if (v["verify"] != "clean") printf "verify --full failed; "
+                if (v["missed"] != "0") printf "%s heads not seen warmed while landing; ", v["missed"]
+                if (o == "B" && v["aged"] + v["dead"] == 0) printf "no aged or dead segment expiry; "
+                if (o == "B" && v["filters"] + 0 == 0) printf "no directory filter expired; "
+                if (o == "B" && v["collected"] + 0 == 0) printf "gc deleted no derived segment blob; "
+                if (o == "A" && v["expired"] + 0 == 0) printf "retention expired no filter row; "
+                if (o == "A" && v["deleted"] + 0 == 0) printf "retention deleted no blob row; "
+            }' "$dir/result")
+        if [ -n "$why" ]; then
+            log "order $o: FAIL: ${why%; }"
+            echo "**Order $o failed:** ${why%; }" >>"$summary"
+            fails=$((fails + 1))
+        else
+            log "order $o: pass"
+        fi
+    done
+    [ "$fails" = 0 ]
+}
+
 corpus
 git_baseline
 empty_baseline
 land
 for o in "$@"; do age "$o"; done
+status=0
+verdict "$@" || status=1
 cleanup "$@"
+exit "$status"
