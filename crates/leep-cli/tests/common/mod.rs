@@ -105,6 +105,10 @@ pub struct Data {
     /// Review requests `GET /v1/review-requests` lists (by `changeset`
     /// only) and `GET /v1/review-requests/{id}` answers.
     pub review_requests: Vec<ReviewRequestEntry>,
+    /// Every `POST /v1/notes` body, in order; `GET /v1/notes` lists them.
+    pub notes: Vec<AddNoteRequest>,
+    /// The query of every `GET /v1/notes`, in order.
+    pub note_queries: Vec<HashMap<String, String>>,
 }
 
 pub type Shared = Arc<Mutex<Data>>;
@@ -289,7 +293,8 @@ impl Mock {
             .route("/v1/search/{id}", get(search))
             .route("/v1/land", post(land))
             .route("/v1/review-requests", get(list_review_requests))
-            .route("/v1/review-requests/{id}", get(get_review_request));
+            .route("/v1/review-requests/{id}", get(get_review_request))
+            .route("/v1/notes", get(list_notes).post(add_note));
         let app = match tokens {
             Some(t) => router.layer(axum::middleware::from_fn_with_state(t, gate)),
             None => router,
@@ -1650,4 +1655,66 @@ async fn get_review_request(
         .cloned()
         .map(Json)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such review request"))
+}
+
+/// A note as the server would answer it; only what the CLI shows matters.
+fn note_entry(id: u64, req: &AddNoteRequest) -> NoteEntry {
+    NoteEntry {
+        id,
+        kind: req.kind.clone(),
+        trust: "agent".into(),
+        endorsed_by: None,
+        endorsed_at: None,
+        endorsed: false,
+        stale: None,
+        state: "open".into(),
+        principal: "ada".into(),
+        anchor_type: req.anchor.kind.clone(),
+        at: req.at.as_deref().and_then(|a| a.parse().ok()),
+        lines: req.lines,
+        session: None,
+        created: 1,
+        expires: None,
+        superseded_by: None,
+        reported_by: None,
+        bytes: (req.title.len() + req.body.len()) as u64,
+        untrusted: NoteText {
+            title: req.title.clone(),
+            body: req.body.clone(),
+            anchor: req.anchor.value.clone(),
+            agent_model: req.agent_model.clone(),
+        },
+    }
+}
+
+/// Like the real server, takes only a full id as a changeset anchor.
+async fn add_note(State(s): State<Shared>, Json(req): Json<AddNoteRequest>) -> Resp<NoteEntry> {
+    if req.anchor.kind == "changeset"
+        && !(req.anchor.value.len() == 64 && req.anchor.value.parse::<ChangesetId>().is_ok())
+    {
+        let msg = format!("revision {:?}", req.anchor.value);
+        return Err(err(StatusCode::NOT_FOUND, &msg));
+    }
+    let mut d = s.lock().unwrap();
+    d.notes.push(req.clone());
+    Ok(Json(note_entry(d.notes.len() as u64, &req)))
+}
+
+async fn list_notes(
+    State(s): State<Shared>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<NotesResponse> {
+    let mut d = s.lock().unwrap();
+    d.note_queries.push(q.clone());
+    let notes = d
+        .notes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            q.get("changeset")
+                .is_none_or(|c| n.anchor.kind == "changeset" && *c == n.anchor.value)
+        })
+        .map(|(i, n)| note_entry(i as u64 + 1, n))
+        .collect();
+    Json(NotesResponse { notes, next: None })
 }
