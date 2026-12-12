@@ -7,12 +7,39 @@ pub fn short(id: impl std::fmt::Display) -> String {
     id.to_string().chars().take(12).collect()
 }
 
-/// `YYYY-MM-DD HH:MM:SS` in UTC for a unix timestamp.
+/// Text someone else wrote (a CI summary, a changeset title), made safe to
+/// print on one line: control characters and the bidirectional and line
+/// separator controls are shown escaped (`\n`, `\u{1b}`, `\u{202e}`), so
+/// the text cannot start a line of its own, reorder what follows or drive
+/// the terminal. Everything else prints as written, accents and emoji
+/// included. A backslash is kept too, so a literal `\n` typed in the text
+/// reads the same as an escaped newline: harmless, as neither breaks the line.
+pub fn one_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() || is_bidi_or_separator(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_bidi_or_separator(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// `1 file`, `2 files`.
 pub fn plural(n: usize, noun: &str) -> String {
     format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
+/// `YYYY-MM-DD HH:MM:SS` in UTC for a unix timestamp.
 pub fn utc_time(ts: i64) -> String {
     let days = ts.div_euclid(86_400);
     let secs = ts.rem_euclid(86_400);
