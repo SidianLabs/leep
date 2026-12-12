@@ -13,7 +13,7 @@
 //!   "signing_key_file": "signing.key",
 //!   "revoked": ["alice/worker-3", "jti:3f2a…"],
 //!   "human_ttl_days": 30,
-//!   "github": { "client_id": "Ov23…", "org": "SidianLabs", "role": "write" }
+//!   "github": { "client_id": "Ov23…", "repo": "SidianLabs/leep", "role": "write" }
 //! }
 //! ```
 //!
@@ -70,7 +70,15 @@ pub struct SignedFile {
 #[serde(deny_unknown_fields)]
 pub struct GithubFile {
     pub client_id: String,
-    pub org: String,
+    /// Who may log in: members of this organization, …
+    #[serde(default)]
+    pub org: Option<String>,
+    /// … people with write access to this repository (`owner/name`), …
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// … or these logins. At least one of the three.
+    #[serde(default)]
+    pub users: Vec<String>,
     #[serde(default)]
     pub role: Option<Role>,
     /// For tests; default `https://api.github.com`.
@@ -81,7 +89,10 @@ pub struct GithubFile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Github {
     pub client_id: String,
-    pub org: String,
+    pub org: Option<String>,
+    pub repo: Option<String>,
+    /// Lowercased.
+    pub users: Vec<String>,
     pub role: Role,
     pub api_url: String,
 }
@@ -188,12 +199,31 @@ impl Signed {
         let github = f
             .github
             .map(|g| {
-                if g.client_id.trim().is_empty() || g.org.trim().is_empty() {
-                    return Err("signed.github needs client_id and org".to_string());
+                let nonempty = |o: Option<String>| o.filter(|v| !v.trim().is_empty());
+                let (org, repo) = (nonempty(g.org), nonempty(g.repo));
+                if g.client_id.trim().is_empty() {
+                    return Err("signed.github needs client_id".to_string());
                 }
+                if org.is_none() && repo.is_none() && g.users.is_empty() {
+                    return Err(
+                        "signed.github needs org, repo or users: who may log in".to_string()
+                    );
+                }
+                if repo.as_ref().is_some_and(|r| r.split('/').count() != 2) {
+                    return Err("signed.github.repo is owner/name".to_string());
+                }
+                let mut users: Vec<String> = g
+                    .users
+                    .iter()
+                    .map(|u| u.trim().to_ascii_lowercase())
+                    .collect();
+                users.sort();
+                users.dedup();
                 Ok(Github {
                     client_id: g.client_id,
-                    org: g.org,
+                    org,
+                    repo,
+                    users,
                     role: g.role.unwrap_or(Role::Write),
                     api_url: g
                         .api_url
@@ -253,7 +283,9 @@ impl Signed {
         c.str(&self.human_ttl.as_secs().to_string());
         if let Some(g) = &self.github {
             c.str(&g.client_id)
-                .str(&g.org)
+                .opt_str(g.org.as_deref())
+                .opt_str(g.repo.as_deref())
+                .set("signed-github-users", &g.users)
                 .str(g.role.as_str())
                 .str(&g.api_url);
         }
@@ -480,6 +512,7 @@ pub async fn auth_config(cfg: Option<Extension<Arc<RuntimeConfig>>>) -> Json<Aut
             .map(|g| GithubLoginConfig {
                 client_id: g.client_id.clone(),
                 org: g.org.clone(),
+                repo: g.repo.clone(),
             }),
     })
 }
@@ -498,6 +531,20 @@ struct GhUser {
 #[derive(Deserialize)]
 struct GhMembership {
     state: String,
+}
+
+#[derive(Deserialize)]
+struct GhRepo {
+    #[serde(default)]
+    permissions: Option<GhPermissions>,
+}
+
+#[derive(Deserialize)]
+struct GhPermissions {
+    #[serde(default)]
+    admin: bool,
+    #[serde(default)]
+    push: bool,
 }
 
 async fn gh_get(api: &str, path: &str, token: &str) -> Result<(StatusCode, String), String> {
@@ -547,21 +594,52 @@ pub async fn auth_github(
         Ok((s, _)) => return denied(format!("GitHub refused the token ({s})")),
         Err(e) => return reject(StatusCode::BAD_GATEWAY, error_code::INTERNAL, &e),
     };
-    let path = format!("/user/memberships/orgs/{}", gh.org);
-    let member = match gh_get(&gh.api_url, &path, &req.access_token).await {
-        Ok((StatusCode::OK, body)) => serde_json::from_str::<GhMembership>(&body)
-            .map(|m| m.state == "active")
-            .unwrap_or(false),
-        Ok(_) => false,
-        Err(e) => return reject(StatusCode::BAD_GATEWAY, error_code::INTERNAL, &e),
-    };
-    if !member {
+    let login = user.login.to_ascii_lowercase();
+    let mut allowed = gh.users.contains(&login);
+    if !allowed {
+        if let Some(org) = &gh.org {
+            let path = format!("/user/memberships/orgs/{org}");
+            allowed = match gh_get(&gh.api_url, &path, &req.access_token).await {
+                Ok((StatusCode::OK, body)) => serde_json::from_str::<GhMembership>(&body)
+                    .map(|m| m.state == "active")
+                    .unwrap_or(false),
+                Ok(_) => false,
+                Err(e) => return reject(StatusCode::BAD_GATEWAY, error_code::INTERNAL, &e),
+            };
+        }
+    }
+    if !allowed {
+        if let Some(repo) = &gh.repo {
+            // The repository as this user sees it: `permissions` says what
+            // they may do there.
+            allowed = match gh_get(&gh.api_url, &format!("/repos/{repo}"), &req.access_token).await
+            {
+                Ok((StatusCode::OK, body)) => serde_json::from_str::<GhRepo>(&body)
+                    .map(|r| r.permissions.is_some_and(|p| p.push || p.admin))
+                    .unwrap_or(false),
+                Ok(_) => false,
+                Err(e) => return reject(StatusCode::BAD_GATEWAY, error_code::INTERNAL, &e),
+            };
+        }
+    }
+    if !allowed {
+        let mut who = Vec::new();
+        if let Some(o) = &gh.org {
+            who.push(format!("a member of the organization {o}"));
+        }
+        if let Some(r) = &gh.repo {
+            who.push(format!("a collaborator with write access to {r}"));
+        }
+        if !gh.users.is_empty() {
+            who.push("on the operator's list".to_string());
+        }
         return reject(
             StatusCode::FORBIDDEN,
             error_code::FORBIDDEN,
             &format!(
-                "{} is not an active member of the GitHub organization {}",
-                user.login, gh.org
+                "GitHub user {} may not log in here: not {}",
+                user.login,
+                who.join(", nor ")
             ),
         );
     }

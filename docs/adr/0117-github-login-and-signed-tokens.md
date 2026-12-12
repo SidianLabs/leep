@@ -26,15 +26,19 @@ The middleware tries the signature first for a `leep1.` token and falls
 back to the file's digests for any other, so file tokens keep working.
 
 **GitHub login.** `GET /v1/auth/config` (public) names the GitHub OAuth
-app's client id and organization. `leep auth login` runs GitHub's device
+app's client id and who may log in. `leep auth login` runs GitHub's device
 flow: it shows a one-time code and opens github.com/login/device, where the
 person approves with their own GitHub session (and its 2FA). The CLI sends
 the GitHub token once to `POST /v1/auth/github` (public), which reads
-`/user` and `/user/memberships/orgs/<org>`. An active member gets a human
-token named after their lowercased login, with role `github.role` (default
-`write`), for `human_ttl_days` (default 30). The GitHub token is discarded
-by both sides. `--with-token` and `--paste` remain, for CI and servers
-without a GitHub app.
+`/user` and admits the person if any configured rule holds: their login is
+in `github.users`, they are an active member of `github.org`, or they have
+write access to `github.repo` (`/repos/<owner>/<name>` as they see it). The
+repository rule suits an operator whose GitHub owner is a user account, not
+an organization: access follows the repository's collaborators. An admitted
+person gets a human token named after their lowercased login, with role
+`github.role` (default `write`), for `human_ttl_days` (default 30). The
+GitHub token is discarded by both sides. `--with-token` and `--paste`
+remain, for CI and servers without a GitHub app.
 
 **Agents.** `POST /v1/auth/agent` (`leep auth agent <name>`) issues a child
 token `<caller>/<name>` to any authenticated caller, signed tokens and file

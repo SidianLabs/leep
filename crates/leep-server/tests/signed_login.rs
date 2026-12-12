@@ -27,6 +27,9 @@ async fn fake_github() -> String {
             "Bearer gh-member" => Some("Octocat"),
             "Bearer gh-outsider" => Some("stranger"),
             "Bearer gh-ci" => Some("ci"),
+            "Bearer gh-collab" => Some("Collab"),
+            "Bearer gh-reader" => Some("reader"),
+            "Bearer gh-listed" => Some("Listed"),
             _ => None,
         }
     }
@@ -46,12 +49,31 @@ async fn fake_github() -> String {
             "/user/memberships/orgs/{org}",
             get(|h: HeaderMap, Path(org): Path<String>| async move {
                 match login(&h) {
-                    Some(l) if org == "SidianLabs" && l != "stranger" => {
+                    Some(l) if org == "SidianLabs" && ["Octocat", "ci"].contains(&l) => {
                         Ok(Json(serde_json::json!({ "state": "active" })))
                     }
                     _ => Err(StatusCode::NOT_FOUND),
                 }
             }),
+        )
+        .route(
+            "/repos/{owner}/{repo}",
+            get(
+                |h: HeaderMap, Path((owner, repo)): Path<(String, String)>| async move {
+                    let push = match login(&h) {
+                        Some("Collab") => true,
+                        Some(_) => false,
+                        None => return Err(StatusCode::UNAUTHORIZED),
+                    };
+                    if (owner.as_str(), repo.as_str()) != ("SidianLabs", "leep") {
+                        return Err(StatusCode::NOT_FOUND);
+                    }
+                    Ok(Json(serde_json::json!({
+                        "full_name": "SidianLabs/leep",
+                        "permissions": { "admin": false, "push": push, "pull": true }
+                    })))
+                },
+            ),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -341,4 +363,59 @@ async fn github_login_then_agents_work_on_every_server() {
     )
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+/// A user-owned repository has no organization: access by repository
+/// write permission or by an explicit list of logins.
+#[tokio::test]
+async fn repo_collaborators_and_listed_users_may_log_in() {
+    let api = fake_github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (secret, public) = generate_key().unwrap();
+    std::fs::write(dir.path().join("signing.key"), &secret).unwrap();
+    let file = serde_json::json!({
+        "signed": {
+            "keys": { "k1": public }, "key_id": "k1", "signing_key_file": "signing.key",
+            "github": { "client_id": "Ov23test", "repo": "SidianLabs/leep", "users": ["LISTED"], "api_url": api },
+        },
+    });
+    std::fs::write(dir.path().join("tokens.json"), file.to_string()).unwrap();
+    let issuer = app(Auth::from_file(&dir.path().join("tokens.json")).unwrap());
+    let (_, cfg) = call(
+        &issuer,
+        Method::GET,
+        "/v1/auth/config",
+        None,
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(cfg["github"]["repo"], "SidianLabs/leep");
+    assert!(cfg["github"].get("org").is_none());
+    for (gh, want, name) in [
+        ("gh-collab", StatusCode::OK, Some("collab")),
+        ("gh-listed", StatusCode::OK, Some("listed")),
+        ("gh-reader", StatusCode::FORBIDDEN, None),
+        ("gh-member", StatusCode::FORBIDDEN, None),
+    ] {
+        let (s, body) = call(
+            &issuer,
+            Method::POST,
+            "/v1/auth/github",
+            None,
+            serde_json::json!({ "access_token": gh }),
+        )
+        .await;
+        assert_eq!(s, want, "{gh}: {body}");
+        if let Some(n) = name {
+            assert_eq!(body["name"], n);
+        } else {
+            assert!(
+                body["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("write access to SidianLabs/leep"),
+                "{body}"
+            );
+        }
+    }
 }

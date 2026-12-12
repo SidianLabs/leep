@@ -536,7 +536,7 @@ pub struct AuthConfigResponse {
     /// Whether this server issues signed tokens at all.
     pub signed: bool,
     /// GitHub login, when configured: the OAuth app's client id (public)
-    /// and the organization whose members may log in.
+    /// and who may log in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GithubLoginConfig>,
 }
@@ -544,7 +544,12 @@ pub struct AuthConfigResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubLoginConfig {
     pub client_id: String,
-    pub org: String,
+    /// Members of this organization may log in, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    /// Collaborators with write access to this repository may log in, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 /// `POST /v1/auth/github`: a GitHub user access token from the device

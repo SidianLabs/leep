@@ -297,10 +297,7 @@ fn obtain_token(a: &LoginArgs, server: &str, json: bool) -> Result<String> {
                 // On stderr either way, so `--json` keeps stdout to the result.
                 let _ = json;
                 let mut say = |l: &str| eprintln!("{l}");
-                say(&format!(
-                    "Logging in to {server} with GitHub (organization {}).",
-                    gh.org
-                ));
+                say(&format!("Logging in to {server} with GitHub."));
                 let gh_token = super::auth_device::github_device_flow(
                     &super::auth_device::github_url(),
                     &gh.client_id,
