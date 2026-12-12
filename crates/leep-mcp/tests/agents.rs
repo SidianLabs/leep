@@ -50,7 +50,9 @@ fn lead_spawns_a_worker_that_sees_its_lineage_until_revoked() {
                 "env_file": env.to_str().unwrap() }),
     );
     let made = data(&r);
-    assert_eq!(made["name"], "lead/w1");
+    assert_eq!(made["agent"]["name"], "lead/w1");
+    assert_eq!(made["agent"]["grants"]["refs"], json!(["review/w1"]));
+    assert_eq!(made["lineage"], json!(["lead", "lead/w1"]));
     assert!(made.get("token").is_none(), "{made}");
     let body = std::fs::read_to_string(&env).unwrap();
     let token = body

@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use leep_cli::commands::agent::SpawnRequest;
+use leep_core::api::SpawnAgentRequest;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -18,7 +18,7 @@ use crate::Server;
 struct SpawnArgs {
     name: String,
     #[serde(default)]
-    ttl: Option<u64>,
+    ttl: Option<i64>,
     #[serde(default)]
     role: Option<String>,
     #[serde(default)]
@@ -89,24 +89,28 @@ impl Server {
                  names it `<your name>/<name>`",
             ));
         }
-        let req = SpawnRequest {
+        // Absent refs and paths inherit the parent's; absent checks,
+        // review and spawn grant nothing (ADR 0112).
+        let some = |v: Vec<String>| (!v.is_empty()).then_some(v);
+        let req = SpawnAgentRequest {
             name: name.to_string(),
             ttl: a.ttl,
             role: a.role.filter(|r| !r.is_empty()),
-            refs: a.refs,
-            paths: a.paths,
-            checks: a.checks,
-            review: a.review,
-            spawn: a.spawn,
+            refs: some(a.refs),
+            paths: some(a.paths),
+            checks: some(a.checks),
+            review: a.review.then_some(true),
+            spawn: a.spawn.then_some(true),
+            ..Default::default()
         };
         let spawned = self.client.spawn_agent(&req)?;
         if spawned.token.is_empty() {
             return Err(ToolError::new("the server's answer holds no token"));
         }
         let token = spawned.token;
-        let mut made =
-            serde_json::to_value(&spawned.agent).map_err(|e| ToolError(e.to_string()))?;
-        let full = made["name"].as_str().unwrap_or(name).to_string();
+        let full = spawned.agent.name.clone();
+        let expires = spawned.agent.expires;
+        let mut made = json!({ "agent": spawned.agent, "lineage": spawned.lineage });
         let mut written = Vec::new();
         if let Some(p) = a.token_file.as_deref().filter(|p| !p.is_empty()) {
             write_secret(p, &format!("{token}\n"))?;
@@ -116,11 +120,7 @@ impl Server {
             write_secret(p, &env_snippet(self.client.server(), &token, &full))?;
             written.push(json!({ "path": p, "holds": "env" }));
         }
-        let mut text = format!("Spawned {full}");
-        if let Some(e) = made.get("expires").and_then(Value::as_i64) {
-            text.push_str(&format!(", expires at unix time {e}"));
-        }
-        text.push('.');
+        let mut text = format!("Spawned {full}, expires at unix time {expires}.");
         if written.is_empty() {
             made["token"] = json!(token);
             text.push_str(
@@ -191,8 +191,8 @@ impl Server {
         };
         for a in &list {
             let mut line = format!("\n{}", a["name"].as_str().unwrap_or("?"));
-            if a.get("revoked").is_some_and(|r| !r.is_null()) {
-                line.push_str(" [revoked]");
+            if let Some(state) = a["state"].as_str() {
+                line.push_str(&format!(" [{state}]"));
             }
             if let Some(e) = a.get("expires").and_then(Value::as_i64) {
                 line.push_str(&format!(" expires {e}"));
@@ -207,7 +207,7 @@ impl Server {
     }
 
     pub(super) fn whoami(&self) -> ToolResult {
-        let me = self.client.identity()?;
+        let me = self.client.whoami()?;
         let v = serde_json::to_value(&me).map_err(|e| ToolError(e.to_string()))?;
         let name = v["name"]
             .as_str()

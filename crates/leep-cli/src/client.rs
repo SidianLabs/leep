@@ -1214,28 +1214,34 @@ impl Client {
         self.json(self.http.get(self.url("/v1/whoami")))
     }
 
-    /// `GET /v1/whoami`, read with the delegated-identity fields
-    /// (lineage, grants, expiry; ADR 0112) when the server sends them.
-    pub fn identity(&self) -> Result<crate::commands::agent::Identity> {
-        self.json(self.http.get(self.url("/v1/whoami")))
-    }
-
     /// `POST /v1/agents`: make a child identity; its token is in the
     /// answer, once (ADR 0112).
-    pub fn spawn_agent(
-        &self,
-        req: &crate::commands::agent::SpawnRequest,
-    ) -> Result<crate::commands::agent::Spawned> {
+    pub fn spawn_agent(&self, req: &SpawnAgentRequest) -> Result<SpawnAgentResponse> {
         self.json(self.http.post(self.url("/v1/agents")).json(req))
     }
 
-    /// `GET /v1/agents`: the caller's descendants.
-    pub fn agents(&self) -> Result<crate::commands::agent::AgentsResponse> {
-        self.json(self.http.get(self.url("/v1/agents")))
+    /// `GET /v1/agents`: the caller's descendants, every page.
+    pub fn agents(&self) -> Result<ListAgentsResponse> {
+        let mut all = ListAgentsResponse::default();
+        let mut after: Option<String> = None;
+        loop {
+            let mut req = self.http.get(self.url("/v1/agents"));
+            if let Some(a) = &after {
+                req = req.query(&[("after", a)]);
+            }
+            let page: ListAgentsResponse = self.json(req)?;
+            all.agents.extend(page.agents);
+            match page.next {
+                // A cursor that does not move would loop for ever.
+                Some(n) if after.as_deref() != Some(n.as_str()) => after = Some(n),
+                _ => return Ok(all),
+            }
+        }
     }
 
-    /// `DELETE /v1/agents/{name}`: revoke `name` and its descendants.
-    pub fn revoke_agent(&self, name: &str) -> Result<crate::commands::agent::Revoked> {
+    /// `DELETE /v1/agents/{name}`: revoke `name` (full, or relative to the
+    /// caller) and its descendants.
+    pub fn revoke_agent(&self, name: &str) -> Result<RevokeAgentResponse> {
         self.json(
             self.http
                 .delete(self.url(&format!("/v1/agents/{}", enc_segment(name)))),
@@ -1871,7 +1877,16 @@ fn classify_auth(status: StatusCode, resp: Response, has_token: bool) -> CliErro
         Some(c) => c == error_code::TOKEN_EXPIRED,
         None => said.as_deref().is_some_and(|e| e.contains("token expired")),
     };
-    let e = if expired {
+    // A delegated identity's token (ADR 0112): the server names who
+    // revoked it and when, which is what to tell the agent.
+    let revoked = code.as_deref() == Some(error_code::TOKEN_REVOKED);
+    let e = if revoked {
+        CliError::new(
+            ErrorKind::Auth,
+            said.unwrap_or_else(|| "authentication required: token revoked".into()),
+        )
+        .with_hint("a revoked identity stays revoked: ask the agent that spawned you for a new one")
+    } else if expired {
         CliError::new(
             ErrorKind::Auth,
             said.unwrap_or_else(|| "authentication required: token expired".into()),

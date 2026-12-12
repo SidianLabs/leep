@@ -10,17 +10,18 @@ use axum::routing::{delete, get};
 use axum::{Json, Router};
 use leep_cli::cache::Cache;
 use leep_cli::client::Client;
-use leep_cli::commands::agent::{
-    self, AgentCmd, AgentEntry, AgentsResponse, ListArgs, RevokeArgs, Revoked, SpawnArgs,
-    SpawnRequest, Spawned,
-};
+use leep_cli::commands::agent::{self, AgentCmd, ListArgs, RevokeArgs, SpawnArgs};
 use leep_cli::commands::Remote;
 use leep_cli::error::ErrorKind;
+use leep_core::agent::Grants;
+use leep_core::api::{
+    AgentInfo, ListAgentsResponse, RevokeAgentResponse, SpawnAgentRequest, SpawnAgentResponse,
+};
 
 #[derive(Default)]
 struct Data {
-    spawned: Vec<SpawnRequest>,
-    agents: Vec<AgentEntry>,
+    spawned: Vec<SpawnAgentRequest>,
+    agents: Vec<AgentInfo>,
     /// The `{name}` path segment of every revoke, as decoded by the server.
     revoked: Vec<String>,
 }
@@ -36,7 +37,7 @@ fn start(with_agents: bool) -> (String, Shared) {
             Json(serde_json::json!({
                 "name": "orch", "role": "write", "kind": "agent",
                 "lineage": ["orch"], "expires": null,
-                "grants": {"refs": [], "paths": [], "checks": [], "review": true, "spawn": true}
+                "grants": {"role": "write", "review": true, "spawn": true}
             }))
         }),
     );
@@ -64,56 +65,71 @@ fn start(with_agents: bool) -> (String, Shared) {
 
 async fn spawn(
     State(d): State<Shared>,
-    Json(req): Json<SpawnRequest>,
-) -> (StatusCode, Json<Spawned>) {
+    Json(req): Json<SpawnAgentRequest>,
+) -> (StatusCode, Json<SpawnAgentResponse>) {
     let mut d = d.lock().unwrap();
-    let agent = AgentEntry {
+    let agent = AgentInfo {
         name: format!("orch/{}", req.name),
-        parent: Some("orch".into()),
-        role: Some(req.role.clone().unwrap_or_else(|| "write".into())),
-        refs: req.refs.clone(),
-        paths: req.paths.clone(),
-        checks: req.checks.clone(),
-        review: req.review,
-        spawn: req.spawn,
-        created: Some(1),
-        expires: req.ttl.map(|t| 4_000_000_000 + t as i64),
+        parent: "orch".into(),
+        state: "live".into(),
+        grants: Grants {
+            role: req.role.clone().unwrap_or_else(|| "write".into()),
+            refs: req.refs.clone().unwrap_or_default(),
+            paths: req.paths.clone().unwrap_or_default(),
+            checks: req.checks.clone().unwrap_or_default(),
+            review: req.review.unwrap_or(false),
+            spawn: req.spawn.unwrap_or(false),
+            review_for: false,
+        },
+        created: 1,
+        expires: 4_000_000_000 + req.ttl.unwrap_or(3600),
         revoked: None,
+        revoked_by: None,
+        github: None,
     };
     d.spawned.push(req);
     d.agents.push(agent.clone());
     (
         StatusCode::CREATED,
-        Json(Spawned {
+        Json(SpawnAgentResponse {
             token: format!("tok-{}", d.agents.len()),
+            lineage: vec!["orch".into(), agent.name.clone()],
             agent,
         }),
     )
 }
 
-async fn list(State(d): State<Shared>) -> Json<AgentsResponse> {
-    Json(AgentsResponse {
+async fn list(State(d): State<Shared>) -> Json<ListAgentsResponse> {
+    Json(ListAgentsResponse {
         agents: d.lock().unwrap().agents.clone(),
+        next: None,
     })
 }
 
 async fn revoke(
     State(d): State<Shared>,
     Path(name): Path<String>,
-) -> Result<Json<Revoked>, StatusCode> {
+) -> Result<Json<RevokeAgentResponse>, StatusCode> {
     let mut d = d.lock().unwrap();
     d.revoked.push(name.clone());
+    // Like the server: a name relative to the caller is under `orch/`.
+    let name = if name.starts_with("orch/") {
+        name
+    } else {
+        format!("orch/{name}")
+    };
     let mut revoked = Vec::new();
     for a in d.agents.iter_mut() {
         if a.name == name || a.name.starts_with(&format!("{name}/")) {
             a.revoked = Some(2);
+            a.state = "revoked".into();
             revoked.push(a.name.clone());
         }
     }
     if revoked.is_empty() {
         return Err(StatusCode::NOT_FOUND);
     }
-    Ok(Json(Revoked { revoked }))
+    Ok(Json(RevokeAgentResponse { revoked }))
 }
 
 struct Env {
@@ -178,15 +194,16 @@ fn spawn_sends_the_grants_and_writes_the_token_file() {
     let sent = data.lock().unwrap().spawned[0].clone();
     assert_eq!(
         sent,
-        SpawnRequest {
+        SpawnAgentRequest {
             name: "w1".into(),
             ttl: Some(7_200),
             role: Some("read".into()),
-            refs: vec!["review/x/*".into()],
-            paths: vec!["crates/a".into(), "docs".into()],
-            checks: vec!["fmt".into()],
-            review: true,
-            spawn: false,
+            refs: Some(vec!["review/x/*".into()]),
+            paths: Some(vec!["crates/a".into(), "docs".into()]),
+            checks: Some(vec!["fmt".into()]),
+            review: Some(true),
+            spawn: None,
+            ..Default::default()
         }
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "tok-1\n");
@@ -210,7 +227,7 @@ fn spawn_sends_the_grants_and_writes_the_token_file() {
 }
 
 #[test]
-fn revoke_names_the_child_under_the_caller_and_encodes_the_slash() {
+fn revoke_sends_the_name_as_given_with_the_slash_encoded() {
     let (url, data) = start(true);
     let env = Env::new(&url);
     for name in ["w1", "w2"] {
@@ -218,7 +235,8 @@ fn revoke_names_the_child_under_the_caller_and_encodes_the_slash() {
     }
     agent::run(&env.remote(false), &AgentCmd::List(ListArgs { all: false })).unwrap();
 
-    // A bare name is the caller's child; a full one is sent as it is.
+    // A bare name is sent as it is (the server reads it under the
+    // caller's); a full one arrives whole, its `/` encoded.
     let bare = RevokeArgs { name: "w1".into() };
     agent::run(&env.remote(false), &AgentCmd::Revoke(bare)).unwrap();
     let full = RevokeArgs {
@@ -226,7 +244,7 @@ fn revoke_names_the_child_under_the_caller_and_encodes_the_slash() {
     };
     agent::run(&env.remote(false), &AgentCmd::Revoke(full)).unwrap();
     let d = data.lock().unwrap();
-    assert_eq!(d.revoked, ["orch/w1", "orch/w2"]);
+    assert_eq!(d.revoked, ["w1", "orch/w2"]);
     assert!(d.agents.iter().all(|a| a.revoked.is_some()));
     drop(d);
 
@@ -236,7 +254,7 @@ fn revoke_names_the_child_under_the_caller_and_encodes_the_slash() {
     let err = agent::run(&env.remote(false), &AgentCmd::Revoke(missing)).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::NotFound);
     assert!(
-        err.hint().unwrap_or_default().contains("orch/nope"),
+        err.hint().unwrap_or_default().contains("\"nope\""),
         "{:?}",
         err.hint()
     );
@@ -255,7 +273,7 @@ fn an_older_server_is_named_as_such() {
         assert!(err.message().contains("ADR 0112"), "{}", err.message());
     }
     // whoami still works, and reads the new fields when they are there.
-    let me = env.client.identity().unwrap();
+    let me = env.client.whoami().unwrap();
     assert_eq!(me.lineage, ["orch"]);
-    assert_eq!(me.grants.unwrap().spawn, Some(true));
+    assert!(me.grants.unwrap().spawn);
 }
