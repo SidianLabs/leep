@@ -670,6 +670,9 @@ print their normal JSON result and exit 5 rather than an error.
   a `--wait` found nothing yet, so wait again.
 - **Leep never prompts** and never reads stdin, so it is safe to run with a
   closed or redirected stdin.
+- **Check out only what you need.** `leep init` downloads every file, which
+  is slow on a slow link; `--prefix PATH` (repeatable) checks out only those
+  paths: `leep init --ref main --prefix docs --prefix crates/leep-cli .`.
 - **Environment:**
 
   | Variable | Effect |
