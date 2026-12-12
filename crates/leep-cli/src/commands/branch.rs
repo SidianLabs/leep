@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use clap::Args;
 use leep_core::api::CasRefRequest;
 use leep_core::outln;
+use leep_core::prefix::looks_like_prefix;
 use leep_core::refname::{self, is_tag, tag_ref, TAGS_PREFIX};
 use leep_core::ChangesetId;
 
@@ -79,8 +80,8 @@ pub fn branch(ctx: &Ctx, args: &BranchArgs) -> Result<i32> {
 
 pub fn switch(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
     let name = args.name.as_str();
-    ctx.require_clean()?;
     let head = if args.create {
+        ctx.require_clean()?;
         create_branch(ctx, name, args.rev.as_deref())?
     } else {
         if is_tag(name) {
@@ -88,13 +89,15 @@ pub fn switch(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
                 "{name} is a tag, not a branch; check it out with `leep checkout {name}`"
             )));
         }
-        ctx.client.get_ref(name)?.target.ok_or_else(|| {
-            CliError::not_found(format!(
-                "branch {name} does not exist; create it with `leep switch -c {name}`"
-            ))
-        })?
+        // A wrong name is worth saying before a dirty working copy.
+        let Some(head) = ctx.client.get_ref(name)?.target else {
+            return Err(missing_branch(ctx, name));
+        };
+        ctx.require_clean()?;
+        head
     };
     let left = ctx.wc.state.base;
+    let old_target = ctx.wc.config.target_ref.clone();
     let stats = materialize(ctx, head, false)?;
     ctx.wc.config.target_ref = name.to_string();
     ctx.wc.save_config()?;
@@ -111,18 +114,88 @@ pub fn switch(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
         stats.written,
         stats.removed
     );
-    if let Some(left) = left.filter(|l| *l != head) {
-        // A changeset nothing points at yet is easy to lose track of.
-        // A failed query only skips this note; the switch already happened.
-        if contained_in(ctx, left, head).is_ok_and(|merged| !merged) {
-            eprintln!(
-                "note: {} is not in {name}'s history; return to it with \
-                 `leep checkout {left}` or keep it with `leep branch <name> {left}`",
-                short(left)
-            );
-        }
+    if let Some(note) = left.and_then(|l| left_behind_note(ctx, l, head, name, &old_target)) {
+        eprintln!("{note}");
     }
     Ok(0)
+}
+
+/// The error for `leep switch NAME` when no branch NAME exists. A name that
+/// is a changeset id (a reviewer pasting the id of someone's change) gets
+/// pointed at `leep checkout` and the branches already at it, rather than at
+/// creating a branch named after the hash.
+fn missing_branch(ctx: &Ctx, name: &str) -> CliError {
+    let create = format!("branch {name} does not exist; create it with `leep switch -c {name}`");
+    if !looks_like_prefix(name) {
+        return CliError::not_found(create);
+    }
+    let Ok((id, _)) = ctx.client.resolve_rev(name) else {
+        return CliError::not_found(create);
+    };
+    let target = &ctx.wc.config.target_ref;
+    let mut msg = format!(
+        "{name} is a changeset, not a branch; look at it with `leep checkout {id}` \
+         (checkout keeps the target ref {target}, so a land would go to {target})"
+    );
+    let at: Vec<String> = ctx
+        .client
+        .refs()
+        .map(|r| {
+            r.refs
+                .into_iter()
+                .filter(|(n, h)| *h == id && !is_tag(n))
+                .map(|(n, _)| n)
+                .collect()
+        })
+        .unwrap_or_default();
+    match at.as_slice() {
+        [] => msg.push_str(&format!(
+            ", or start a branch there with `leep switch -c <name> {}`",
+            short(id)
+        )),
+        [one] => msg.push_str(&format!(", or work on its branch with `leep switch {one}`")),
+        many => {
+            let more = match many.len() - many.len().min(3) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            msg.push_str(&format!(
+                ", or work on a branch at it with `leep switch <branch>` ({}{more})",
+                many[..many.len().min(3)].join(", ")
+            ))
+        }
+    }
+    CliError::not_found(msg)
+}
+
+/// The note `leep switch` prints when it leaves `left`, the old base, behind:
+/// only when nothing still reaches it. Leaving the head (or history) of the
+/// ref we switched away from, or of any other branch, loses nothing. A failed
+/// query skips the note; the switch already happened.
+pub fn left_behind_note(
+    ctx: &Ctx,
+    left: ChangesetId,
+    head: ChangesetId,
+    name: &str,
+    old_target: &str,
+) -> Option<String> {
+    if left == head || contained_in(ctx, left, head).unwrap_or(true) {
+        return None;
+    }
+    let old_head = ctx.client.get_ref(old_target).ok()?.target;
+    if let Some(old_head) = old_head {
+        if contained_in(ctx, left, old_head).unwrap_or(true) {
+            return None;
+        }
+    }
+    if ctx.client.refs().ok()?.refs.values().any(|h| *h == left) {
+        return None;
+    }
+    Some(format!(
+        "note: {} is on no branch and not in {name}'s history; return to it with \
+         `leep checkout {left}` or keep it with `leep branch <name> {left}`",
+        short(left)
+    ))
 }
 
 pub fn tag(ctx: &Ctx, args: &TagArgs) -> Result<i32> {
