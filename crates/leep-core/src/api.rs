@@ -34,7 +34,7 @@
 //! | GET  | `/v1/changesets/{id}/reviews` | – | [`ReviewsResponse`] |
 //! | GET  | `/v1/changesets/{id}/review-status?ref=main` | – | [`ReviewStatusResponse`] (`ref` defaults to `main`) |
 //! | POST | `/v1/changesets/{id}/checks` | [`PostCheckRequest`] | [`PostCheckResponse`] (records a check result; the poster is the token's name; 403 unless the token's `checks` names the check, or if the token created the changeset (or the original of a rebased copy); 400 without authentication or when no ref's first-parent chain holds the changeset; 404 if the changeset is unknown; a pass that completes a ref's required checks promotes `green/<ref>`; ADR 0091) |
-//! | GET  | `/v1/changesets/{id}/checks` | – | [`ChecksResponse`] (the newest result of every check the server knows by name, and the green refs that hold the changeset) |
+//! | GET  | `/v1/changesets/{id}/checks?ref=r` | – | [`ChecksResponse`] (the newest result of every check the server knows by name, and the green refs that hold the changeset; with `ref`, also the checks the checks policy requires for that ref, by name or pattern, and the ones with no result on the changeset) |
 //! | GET  | `/v1/refs/{name}/checks` | – | [`RefChecksResponse`] (the ref's head, its known-good `green/<name>`, how far green is behind, and whether the head is red; 404 if the ref does not exist; a ref literally named `{name}/checks` is answered as that ref only when `name` does not exist; ADR 0091) |
 //! | GET  | `/v1/refs/{name}/culprits?bad=rev&good=rev&limit=n&before=seq` | – | [`CulpritsResponse`] (suspects: the lands in the range, the ref log entries of `name` above `good` up to the one that brought `bad`, newest first; `limit` defaults to 100, capped at 500, and `before` pages by the previous page's `next`; finding `bad`'s entry reads at most 1024 entries (`truncated`); `good` defaults to `green/<name>` and `bad` to the head; never a verdict: a land whose test fails only together with a later one shows that later one as a suspect too; 400 if `bad` is at or below green (without `good`), `good` is not below `bad`, or `bad` is not on the ref; a ref literally named `{name}/culprits` is answered as that ref only when `name` does not exist; ADR 0091) |
 //! | POST | `/v1/review-requests` | [`CreateReviewRequest`] | [`CreateReviewRequestResponse`] (ask for a review of `changeset` before it lands on `target_ref`; the requester is the token's name; `reviewers` must be tokens that may review, and default to the owners of the paths the changeset still needs approved; an open request of the same requester, changeset, ref and reviewers is answered instead of a second one; 400 without authentication; 404 if the changeset is unknown, or `target_ref` is missing and no land policy covers it; 400 `too_many_review_requests` when the requester already has `MAX_OPEN_REQUESTS` (100) open; ADR 0086) |
@@ -783,6 +783,19 @@ pub struct ChecksResponse {
     /// Refs whose `green/<ref>` holds the changeset, sorted.
     #[serde(default)]
     pub green_on: Vec<String>,
+    /// The ref asked for with `?ref=`, when the checks policy requires
+    /// checks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_for: Option<String>,
+    /// The policy pattern that named `required`, when no exact entry did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// The checks `required_for` requires, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<String>,
+    /// Those of `required` with no result on the changeset, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
 }
 
 /// Why a ref is red: the newest attested changeset on its first-parent
@@ -808,10 +821,18 @@ pub struct RefChecksResponse {
     pub green_ref: String,
     /// Its target; `None` before the first promotion.
     pub green: Option<ChangesetId>,
-    /// The checks the server requires before promoting; empty when the ref
-    /// has no known-good ref.
+    /// The checks the checks policy requires for the ref, by name (the
+    /// server then promotes `green/<name>`) or by `pattern`; empty when it
+    /// requires none.
     #[serde(default)]
     pub required: Vec<String>,
+    /// The policy pattern that named `required`, when no exact entry did.
+    /// Such a ref has no known-good ref: patterns only report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// Those of `required` with no result on the head, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
     /// Generations between green and the head (the number of lands for a
     /// linear ref); `None` without green or when green is off the head's
     /// history.

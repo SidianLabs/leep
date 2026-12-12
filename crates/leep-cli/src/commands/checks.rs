@@ -2,8 +2,11 @@
 //! `green/<ref>` stands, and list the suspects for a failure (ADR 0091).
 
 use clap::{Args, Subcommand, ValueEnum};
-use leep_core::api::{CulpritsResponse, Outcome, PostCheckRequest, RefChecksResponse};
+use leep_core::api::{
+    ChecksResponse, CulpritsResponse, Outcome, PostCheckRequest, RefChecksResponse,
+};
 use leep_core::outln;
+use leep_core::ChangesetId;
 
 use super::{print_json, Remote};
 use crate::error::Result;
@@ -16,7 +19,8 @@ pub enum ChecksCmd {
     /// changeset). A pass that completes a ref's required checks moves its
     /// `green/<ref>`.
     Post(PostArgs),
-    /// Show a changeset's check results and the refs whose green holds it.
+    /// Show a changeset's check results, the refs whose green holds it, and
+    /// which checks the target ref requires that have no result yet.
     Status(StatusArgs),
     /// Show a ref's head, its known-good `green/<ref>`, how far behind that
     /// is, and whether the head is red (exit 1 when red).
@@ -54,6 +58,10 @@ pub struct StatusArgs {
     /// Default: `@`, the working copy base.
     #[arg(default_value = "@")]
     pub rev: String,
+    /// The ref whose required checks to compare against (default: the
+    /// target ref).
+    #[arg(long = "ref", value_name = "REF")]
+    pub target_ref: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -128,12 +136,21 @@ fn post(r: &Remote, a: &PostArgs) -> Result<i32> {
 
 fn status(r: &Remote, a: &StatusArgs) -> Result<i32> {
     let id = r.resolve(&a.rev)?;
-    let resp = r.client.checks(&id)?;
+    let target = a.target_ref.as_deref().unwrap_or(r.target_ref);
+    let resp = r.client.checks_for(&id, Some(target))?;
     if r.json {
         return print_json(&resp).map(|_| 0);
     }
+    for line in status_lines(id, &resp) {
+        outln!("{line}");
+    }
+    Ok(0)
+}
+
+fn status_lines(id: ChangesetId, resp: &ChecksResponse) -> Vec<String> {
+    let mut out = Vec::new();
     if resp.checks.is_empty() {
-        outln!("{}: no check results", short(id));
+        out.push(format!("{}: no check results", short(id)));
     }
     for c in &resp.checks {
         let mut line = format!(
@@ -146,15 +163,31 @@ fn status(r: &Remote, a: &StatusArgs) -> Result<i32> {
         if !c.url.is_empty() {
             line.push_str(&format!("  {}", c.url));
         }
-        outln!("{line}");
+        out.push(line);
         if !c.summary.is_empty() {
-            outln!("      {}", c.summary);
+            out.push(format!("      {}", c.summary));
         }
     }
     for name in &resp.green_on {
-        outln!("known good on {name} (green/{name} holds it)");
+        out.push(format!("known good on {name} (green/{name} holds it)"));
     }
-    Ok(0)
+    if let Some(target) = &resp.required_for {
+        let by = match &resp.pattern {
+            Some(p) => format!(" (by pattern {p})"),
+            None => String::new(),
+        };
+        out.push(format!(
+            "required for {target}{by}: {}",
+            resp.required.join(", ")
+        ));
+        if !resp.missing.is_empty() {
+            out.push(format!(
+                "missing: {} (no result yet)",
+                resp.missing.join(", ")
+            ));
+        }
+    }
+    out
 }
 
 fn for_ref(r: &Remote, a: &RefArgs) -> Result<i32> {
@@ -174,6 +207,11 @@ fn for_ref(r: &Remote, a: &RefArgs) -> Result<i32> {
 fn ref_lines(s: &RefChecksResponse) -> Vec<String> {
     let mut out = vec![format!("{} at {}", s.name, short(s.head))];
     match (s.green, s.behind) {
+        (None, _) if s.pattern.is_some() => out.push(format!(
+            "{} has no known-good ref (checks required by pattern {})",
+            s.name,
+            s.pattern.as_deref().unwrap_or_default()
+        )),
         (None, _) if s.required.is_empty() => out.push(format!(
             "{} has no known-good ref (no required checks)",
             s.name
@@ -194,6 +232,12 @@ fn ref_lines(s: &RefChecksResponse) -> Vec<String> {
     }
     if !s.required.is_empty() {
         out.push(format!("required: {}", s.required.join(", ")));
+    }
+    if !s.missing.is_empty() {
+        out.push(format!(
+            "missing on the head: {} (no result yet)",
+            s.missing.join(", ")
+        ));
     }
     if let Some(red) = &s.red {
         out.push(format!(
@@ -299,6 +343,8 @@ mod tests {
             green_ref: "green/main".into(),
             green: Some(id(1)),
             required: vec!["test".into()],
+            pattern: None,
+            missing: Vec::new(),
             behind: Some(3),
             red: None,
         };
@@ -313,6 +359,55 @@ mod tests {
         let text = ref_lines(&s).join("\n");
         assert!(text.contains("red since"), "{text}");
         assert!(text.contains("leep checks culprits main"), "{text}");
+    }
+
+    #[test]
+    fn a_pattern_ref_says_what_is_missing_and_that_it_has_no_green() {
+        let s = RefChecksResponse {
+            name: "review/x".into(),
+            head: id(2),
+            green_ref: "green/review/x".into(),
+            green: None,
+            required: vec!["clippy".into(), "test".into()],
+            pattern: Some("review/*".into()),
+            missing: vec!["clippy".into()],
+            behind: None,
+            red: None,
+        };
+        let text = ref_lines(&s).join("\n");
+        assert!(
+            text.contains("no known-good ref (checks required by pattern review/*)"),
+            "{text}"
+        );
+        assert!(text.contains("required: clippy, test"), "{text}");
+        assert!(text.contains("missing on the head: clippy"), "{text}");
+        assert!(!text.contains("not promoted yet"), "{text}");
+
+        let resp = ChecksResponse {
+            checks: Vec::new(),
+            green_on: Vec::new(),
+            required_for: Some("review/x".into()),
+            pattern: Some("review/*".into()),
+            required: vec!["clippy".into(), "test".into()],
+            missing: vec!["clippy".into(), "test".into()],
+        };
+        let text = status_lines(id(2), &resp).join("\n");
+        assert!(text.contains("no check results"), "{text}");
+        assert!(
+            text.contains("required for review/x (by pattern review/*): clippy, test"),
+            "{text}"
+        );
+        assert!(text.contains("missing: clippy, test"), "{text}");
+        // An old server, or a ref nothing requires: no requirement lines.
+        let old = ChecksResponse {
+            required_for: None,
+            pattern: None,
+            required: Vec::new(),
+            missing: Vec::new(),
+            ..resp
+        };
+        let text = status_lines(id(2), &old).join("\n");
+        assert!(!text.contains("required"), "{text}");
     }
 
     #[test]

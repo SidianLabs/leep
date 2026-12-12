@@ -251,7 +251,8 @@ struct Args {
     review_policy_file: Option<std::path::PathBuf>,
     /// JSON checks policy: per ref, the checks (CI) that must all pass
     /// before the server moves the ref's known-good `green/<ref>` there
-    /// (ADR 0091). Needs --tokens-file, whose `checks` say which tokens may
+    /// (ADR 0091); `patterns` (such as `review/*`) only report missing
+    /// checks. Needs --tokens-file, whose `checks` say which tokens may
     /// post which results. Read at startup and on SIGHUP.
     #[arg(long, env = "LEEP_CHECKS_POLICY_FILE")]
     checks_policy_file: Option<std::path::PathBuf>,
@@ -3049,6 +3050,12 @@ fn log_config(c: &RuntimeConfig) {
     }
     if let Some(p) = &c.checks {
         tracing::info!(green = ?p.green_refs(), "known-good refs move on passing checks");
+        if !p.patterns.is_empty() {
+            tracing::info!(
+                patterns = ?p.patterns.keys().collect::<Vec<_>>(),
+                "refs matching these patterns report their missing required checks"
+            );
+        }
     }
 }
 

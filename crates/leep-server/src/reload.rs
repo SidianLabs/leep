@@ -279,6 +279,13 @@ impl ReloadSources {
             for (name, required) in &c.refs {
                 canon.str(name).set("required", required);
             }
+            // Only when set, so policies without patterns keep their fingerprint.
+            if !c.patterns.is_empty() {
+                canon.section("checks_patterns", c.patterns.len());
+                for (pattern, required) in &c.patterns {
+                    canon.str(pattern).set("required", required);
+                }
+            }
         }
         Ok(Loaded {
             config: RuntimeConfig {

@@ -846,10 +846,19 @@ impl Client {
     }
 
     pub fn checks(&self, id: &ChangesetId) -> Result<ChecksResponse> {
-        self.json(
-            self.http
-                .get(self.url(&format!("/v1/changesets/{id}/checks"))),
-        )
+        self.checks_for(id, None)
+    }
+
+    /// `GET /v1/changesets/{id}/checks?ref=r`: the results, and with `ref`
+    /// the checks the server requires for that ref and the missing ones.
+    pub fn checks_for(&self, id: &ChangesetId, target_ref: Option<&str>) -> Result<ChecksResponse> {
+        let mut req = self
+            .http
+            .get(self.url(&format!("/v1/changesets/{id}/checks")));
+        if let Some(r) = target_ref {
+            req = req.query(&[("ref", r)]);
+        }
+        self.json(req)
     }
 
     /// `GET /v1/refs/{name}/checks`: head, known-good ref and red state.

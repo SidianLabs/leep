@@ -986,6 +986,14 @@ persisted changed.
 - Error code `promotion_only` (422): a land, create or move of any
   `green/` ref, or a delete of one the checks policy names.
 
+Later (ADR 0091 amendment), optional and left out when empty: the checks
+policy file takes `"patterns": {"<prefix>*": {"required": [names]}}`
+(report-only: no `green/` ref, no protection), with a fingerprint section
+`checks_patterns` only when set. `RefChecksResponse` gains `pattern?` and
+`missing = []`; `GET /v1/changesets/{id}/checks` takes `?ref=` and
+`ChecksResponse` gains `required_for?`, `pattern?`, `required = []` and
+`missing = []`. Nothing persisted changed.
+
 ## Sessions (new tables, store trait, API and header, ADR 0095)
 
 No changeset, tree or hash changed. Sessions are coordination state:

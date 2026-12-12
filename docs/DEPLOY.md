@@ -564,11 +564,16 @@ changeset it created. Name the required checks per ref in a checks policy
 file, `--checks-policy-file` (`LEEP_CHECKS_POLICY_FILE`):
 
 ```json
-{ "refs": { "main": { "required": ["test", "lint"] } } }
+{ "refs": { "main": { "required": ["test", "lint"] } },
+  "patterns": { "review/*": { "required": ["test", "lint"] } } }
 ```
 
-Both reload on SIGHUP. Every ref in the policy becomes forward-only and
-undeletable, as a review ref is, so it cannot be a `rebase-onto` target. A
+`patterns` (optional) require checks of every ref whose name starts with
+the text before the trailing `*`; they only report what is missing (see
+[OPERATIONS.md](OPERATIONS.md#requiring-checks-on-review-refs)) and change
+nothing about landing. Both reload on SIGHUP. Every ref in `refs` becomes
+forward-only and undeletable, as a review ref is, so it cannot be a
+`rebase-onto` target. A
 git-primary mirror ref (`--primary git`) therefore cannot have a checks
 policy. CI setup, the recovery procedure and what to watch are in
 [OPERATIONS.md](OPERATIONS.md#ci-checks-and-known-good-refs).
@@ -604,7 +609,7 @@ What a reload covers:
 | Per-token limits (`rate`, `burst`, `concurrency`, `max_body`) | `--request-timeout`, the body limits (`--max-body-bytes`, `--max-blob-bytes`, `--max-json-body-bytes`, `--max-inflight-bytes`), and the server-wide limit defaults |
 | Trusted signing keys | `--require-signatures`, `--require-review` and `--protect-ref` refs |
 | Review policy: `refs`, auto-approval rules, docs globs | Which files are configured at all (a server started without `--tokens-file` stays open) |
-| Checks policy: refs and their required checks; tokens' `checks` | |
+| Checks policy: refs, patterns and their required checks; tokens' `checks` | |
 
 Write each file atomically (save beside it, then `mv` over it) so a reload never
 reads half a file; a half-written file fails safely, but nothing changes until
