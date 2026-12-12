@@ -158,6 +158,18 @@ fn check_new(new: &NewIdentity) -> Result<()> {
 
 #[async_trait::async_trait]
 impl IdentityStore for SqliteIdentityStore {
+    async fn live_reviewers(&self, now: i64, limit: usize) -> Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT name FROM agent_identities \
+             WHERE review = 1 AND revoked IS NULL AND expires > ? ORDER BY name LIMIT ?",
+        )
+        .bind(now)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)
+    }
+
     async fn create_identity(&self, new: &NewIdentity) -> Result<Identity> {
         check_new(new)?;
         let i = &new.identity;
@@ -273,6 +285,18 @@ impl IdentityStore for SqliteIdentityStore {
 
 #[async_trait::async_trait]
 impl IdentityStore for PgIdentityStore {
+    async fn live_reviewers(&self, now: i64, limit: usize) -> Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT name FROM agent_identities \
+             WHERE review AND revoked IS NULL AND expires > $1 ORDER BY name LIMIT $2",
+        )
+        .bind(now)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)
+    }
+
     async fn create_identity(&self, new: &NewIdentity) -> Result<Identity> {
         check_new(new)?;
         let i = &new.identity;

@@ -113,12 +113,81 @@ impl ReviewPolicy {
 pub struct ReviewService {
     rules: ReviewRules,
     reviewers: Vec<String>,
+    /// Tokens-file entries whose delegated descendants with the `review`
+    /// grant also review (ADR 0112), with when each expires.
+    roots: Vec<(String, Option<i64>)>,
 }
 
 impl ReviewService {
     /// `reviewers` are the principals whose reviews count (see `Auth::reviewers`).
     pub fn new(reviewers: Vec<String>, rules: ReviewRules) -> Self {
-        ReviewService { rules, reviewers }
+        ReviewService {
+            rules,
+            reviewers,
+            roots: Vec::new(),
+        }
+    }
+
+    /// Let live delegated identities with the `review` grant below `roots`
+    /// review too (ADR 0112; see `Auth::review_roots`).
+    pub fn with_delegated_roots(mut self, roots: Vec<(String, Option<i64>)>) -> Self {
+        self.roots = roots;
+        self
+    }
+
+    /// The tokens-file reviewers, then the live delegated identities with
+    /// the `review` grant whose root may still review and spawn. Read on
+    /// every call, so a revoke or an expiry counts at once.
+    pub async fn all_reviewers(&self, repo: &Repo) -> Result<Vec<String>> {
+        let mut out = self.reviewers.clone();
+        if self.roots.is_empty() {
+            return Ok(out);
+        }
+        let Some(store) = repo.meta().identity_store() else {
+            return Ok(out);
+        };
+        let now = leep_core::store::unix_now();
+        let live_roots: Vec<&str> = self
+            .roots
+            .iter()
+            .filter(|(_, exp)| exp.is_none_or(|e| now < e))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        for name in store
+            .live_reviewers(now, leep_core::agent::MAX_DELEGATED_REVIEWERS)
+            .await?
+        {
+            let root = name.split('/').next().unwrap_or_default();
+            if live_roots.contains(&root) {
+                out.push(name);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether `name` may review now: a tokens-file reviewer, or a live
+    /// delegated identity with the grant under a root that may.
+    pub async fn may_review(&self, repo: &Repo, name: &str) -> Result<bool> {
+        if self.reviewers.iter().any(|r| r == name) {
+            return Ok(true);
+        }
+        let root = name.split('/').next().unwrap_or_default();
+        let now = leep_core::store::unix_now();
+        if !name.contains('/')
+            || !self
+                .roots
+                .iter()
+                .any(|(n, exp)| n == root && exp.is_none_or(|e| now < e))
+        {
+            return Ok(false);
+        }
+        let Some(store) = repo.meta().identity_store() else {
+            return Ok(false);
+        };
+        Ok(store
+            .get_identity(name)
+            .await?
+            .is_some_and(|i| i.grants.review && i.live(now)))
     }
 
     /// The policy's auto rules, for closing review requests by content.
@@ -141,6 +210,16 @@ impl ReviewService {
                 Ok(Some(r)) if &r.reviewer == name => out.push(r),
                 Ok(_) | Err(Error::Encoding(_)) => {}
                 Err(e) => return Err(e),
+            }
+        }
+        if !self.roots.is_empty() {
+            // Delegated reviewers (ADR 0112), in batched lookups: there may
+            // be hundreds.
+            let all = self.all_reviewers(repo).await?;
+            let delegated = &all[self.reviewers.len()..];
+            if !delegated.is_empty() {
+                let mut found = repo.reviews_by(&[id], delegated).await?;
+                out.extend(found.remove(&id).unwrap_or_default());
             }
         }
         out.sort_by(|a, b| a.reviewer.cmp(&b.reviewer));

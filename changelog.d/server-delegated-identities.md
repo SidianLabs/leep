@@ -14,3 +14,8 @@
   `paths` (path scopes), enforced at land, ref moves and checks posts with
   403 `out_of_scope`. `GET /v1/whoami` adds `lineage`, `grants` and
   `expires`; error code `token_revoked` (401) is new.
+- **Added.** A live delegated identity with the `review` grant reviews
+  like a tokens-file reviewer: its verdicts count and it may be asked for
+  a review, until it is revoked or expires.
+- **Changed.** Tokens-file names may no longer contain `/`, reserved for
+  delegated identities.

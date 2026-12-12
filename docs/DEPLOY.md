@@ -353,6 +353,9 @@ What operators should know:
   ref moves and checks posts (403 `out_of_scope`). A path scope applies to
   changesets the identity or its descendants created, not to history it
   merely carries.
+- A child with `"review": true` (only if its parent may review) is a
+  reviewer while it lives, provided its root entry may write, review and
+  spawn. Tokens-file names may not contain `/`.
 - Spawns and revokes are `agent.spawned` and `agent.revoked` events; the
   rows are kept, revoked or expired, as the record, so a name is never
   reused.
