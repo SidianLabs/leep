@@ -152,7 +152,8 @@ names, as in `OWNERS` files.
 |---|---|
 | `leep review request REV [-m MSG]` | Ask for a review of `REV` before it lands on the target ref (`--ref` for another). With no `--to`, the server asks the owners of the paths still pending or rejected on that ref, or any reviewer when none is owned. Prints `Requested review of ID on REF from NAMES (#N)` and how to follow it up (`leep review status ID --ref REF --wait`, `leep review cancel N`); asking again for the same thing answers the open request (`Already requested ...`). `--wait[=SECS]` (or `--wait SECS`) then waits for the verdict as `leep review status --wait` does. |
 | `leep review request REV --to NAME [--to NAME]...` | Ask these reviewers instead. Each must be a token that may review, and not you; anything else is refused (exit 1). |
-| `leep review inbox` | Open requests that name you, or that any reviewer may take and someone else made, newest first: `#N STATE ID -> REF by REQUESTER (created by CREATOR), for REVIEWERS (TIME)` (`for any reviewer, no owner pending` when no pending path had an owner to ask), then the changeset's title, its files (`files: a.rs, b.rs (+3)`, from servers with ADR 0089) and the note. The header ends with who answered (`, approved by you, rhea`, `, rejected by bo`: verdicts on the changeset itself; carried ones are judged by `review status`). Requests you already approved or rejected are left out, with a count of them at the end (also left out of `--json`); withdrawing your verdict brings one back. `--mine` lists the requests you made, `--all` adds closed ones and the ones you answered, `-n N` caps the list (50, counted before your answered ones are left out). `--wait[=SECS]` asks again, with `review status --wait`'s backoff, until something is listed (exit 0) or SECS pass (exit 7, nothing yet; default 3600, 0 for no limit). |
+| `leep review inbox` | Open requests that name you, or that any reviewer may take and someone else made, newest first: `#N STATE ID -> REF by REQUESTER (created by CREATOR), for REVIEWERS (TIME)` (`for any reviewer, no owner pending` when no pending path had an owner to ask), then the changeset's title, its files (`files: a.rs, b.rs (+3)`, from servers with ADR 0089) and the note. The header ends with who answered (`, approved by you, rhea`, `, rejected by bo`: verdicts on the changeset itself; carried ones are judged by `review status`), and each rejecter's reason
+follows on its own line (`    rejected by bo: "needs a test"`). Requests you already approved or rejected are left out, with a count of them at the end (also left out of `--json`); withdrawing your verdict brings one back. `--mine` lists the requests you made, `--all` adds closed ones and the ones you answered, `-n N` caps the list (50, counted before your answered ones are left out). `--wait[=SECS]` asks again, with `review status --wait`'s backoff, until something is listed (exit 0) or SECS pass (exit 7, nothing yet; default 3600, 0 for no limit). |
 | `leep review cancel N` | Withdraw request `N`, which you made. |
 | `leep review show ID [--diff]` | One page for a reviewer: `ID` is a request (`#N`, or `N` when such a request exists) or a changeset. Prints the changeset's author (`(created by NAME)` when the server recorded the token), date and message; every request for it, as the inbox shows them; then each changed path with its review state, diff stat (`+A -R`, or `binary`), what it still needs or what satisfied it, the `OWNERS` files naming its owners (`(from src/OWNERS, OWNERS)`), where a verdict carried from, and `identical-only (SOURCE)` where only an identical change carries one (ADR 0092); then the origins as `review status` shows them and a total (`N files changed, A insertions(+), R deletions(-)`). `--diff` appends the whole diff; `--ref` judges against another ref (default: the request's ref, else the target ref). `--json` prints `{changeset, requests, status, stat: [{path, added, removed}], diff?}`, `added` and `removed` null for a binary file. |
 
@@ -395,9 +396,16 @@ identical-only (src/OWNERS)` where only identical changes carry, ADR
 holds the changeset (the server's `on_refs` names it,
 [ADR 0087](adr/0087-review-requests-close-by-content.md)), the first line
 says `landed on main` instead of `not approved` and the exit status is 0:
-nothing is left to wait for. `leep review approve` and `reject` then read
-the status on the target ref and print `now approved for main` or the
-paths still waiting. A verdict on a changeset already on a protected ref
+nothing is left to wait for. A path rejected with a reason is followed by
+`rejected by NAME: "REASON"` (in `review show` too), so the author need not
+ask `review list`.
+
+`leep review approve ID` and `leep review reject ID -m WHY` (and
+`withdraw`) take what `review show` takes: a request (`#N`, or `N` when
+such a request exists; digits that are also a different changeset's
+prefix are refused as ambiguous) or a changeset. They then read the
+status on the request's ref, else the target ref (`--ref REF` for
+another), and print `now approved for REF` or the paths still waiting. A verdict on a changeset already on a protected ref
 is stored all the same and prints `already on main: verdicts now only
 affect copies (cherry-picks, rebases)`; a reject or withdrawal that the
 server also wrote on originals whose approval carried here prints

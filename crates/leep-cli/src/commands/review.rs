@@ -46,19 +46,30 @@ pub enum ReviewCmd {
 
 #[derive(Args, Debug)]
 pub struct ApproveArgs {
-    /// Changeset id, ref name, or `@` for the working copy base.
+    /// A review request (`#N`, or `N` when such a request exists) or a
+    /// changeset: id, ref name, or `@` for the working copy base.
     pub rev: String,
     /// Optional comment.
     #[arg(short = 'm', long)]
     pub message: Option<String>,
+    /// Ref to report the review status on (default: the request's ref,
+    /// else the target ref). The verdict itself holds for every ref.
+    #[arg(long = "ref")]
+    pub target_ref: Option<String>,
 }
 
 #[derive(Args, Debug)]
 pub struct RejectArgs {
+    /// A review request (`#N`, or `N` when such a request exists) or a
+    /// changeset: id, ref name, or `@` for the working copy base.
     pub rev: String,
     /// Why it is rejected.
     #[arg(short = 'm', long)]
     pub message: String,
+    /// Ref to report the review status on (default: the request's ref,
+    /// else the target ref). The verdict itself holds for every ref.
+    #[arg(long = "ref")]
+    pub target_ref: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -88,9 +99,27 @@ pub struct ListArgs {
 
 pub fn run(r: &Remote, cmd: &ReviewCmd) -> Result<i32> {
     match cmd {
-        ReviewCmd::Approve(a) => verdict(r, &a.rev, Verdict::Approve, a.message.clone()),
-        ReviewCmd::Reject(a) => verdict(r, &a.rev, Verdict::Reject, Some(a.message.clone())),
-        ReviewCmd::Withdraw(a) => verdict(r, &a.rev, Verdict::Withdrawn, a.message.clone()),
+        ReviewCmd::Approve(a) => verdict(
+            r,
+            &a.rev,
+            a.target_ref.as_deref(),
+            Verdict::Approve,
+            a.message.clone(),
+        ),
+        ReviewCmd::Reject(a) => verdict(
+            r,
+            &a.rev,
+            a.target_ref.as_deref(),
+            Verdict::Reject,
+            Some(a.message.clone()),
+        ),
+        ReviewCmd::Withdraw(a) => verdict(
+            r,
+            &a.rev,
+            a.target_ref.as_deref(),
+            Verdict::Withdrawn,
+            a.message.clone(),
+        ),
         ReviewCmd::Status(a) => status(r, a),
         ReviewCmd::List(a) => list(r, a),
         ReviewCmd::Request(a) => super::review_request::request(r, a),
@@ -100,8 +129,20 @@ pub fn run(r: &Remote, cmd: &ReviewCmd) -> Result<i32> {
     }
 }
 
-fn verdict(r: &Remote, rev: &str, v: Verdict, comment: Option<String>) -> Result<i32> {
-    let id = r.resolve(rev)?;
+fn verdict(
+    r: &Remote,
+    rev: &str,
+    target: Option<&str>,
+    v: Verdict,
+    comment: Option<String>,
+) -> Result<i32> {
+    let (id, asked) = super::review_show::resolve_request_or_rev(r, rev)?;
+    // A request knows where its changeset is meant to land; the working
+    // copy's ref usually is not that.
+    let target = target
+        .map(str::to_string)
+        .or_else(|| asked.as_ref().map(|e| e.request.target_ref.clone()))
+        .unwrap_or_else(|| r.target_ref.to_string());
     let resp = r.client.add_review(
         &id,
         &AddReviewRequest {
@@ -125,19 +166,16 @@ fn verdict(r: &Remote, rev: &str, v: Verdict, comment: Option<String>) -> Result
         }
         // Only a hint: the verdict is recorded whatever this says. Where it
         // already landed, the land is past and the status says nothing new.
-        if resp.on_refs.iter().any(|x| x == r.target_ref) {
+        if resp.on_refs.contains(&target) {
             return Ok(0);
         }
-        match r.client.review_status(&id, r.target_ref) {
+        match r.client.review_status(&id, &target) {
             Ok(st) => {
                 for line in verdict_follow_up(&st) {
                     outln!("{line}");
                 }
             }
-            Err(e) => eprintln!(
-                "(could not read the review status on {}: {e})",
-                r.target_ref
-            ),
+            Err(e) => eprintln!("(could not read the review status on {target}: {e})"),
         }
     }
     Ok(0)
@@ -189,7 +227,8 @@ fn report(r: &Remote, resp: &ReviewStatusResponse) -> Result<()> {
             .then(|| r.cache.changeset(r.client, &resp.changeset).ok())
             .flatten()
             .and_then(|info| info.changeset.parents.first().copied());
-        for line in status_lines_onto(resp, onto) {
+        let reasons = reasons_if_rejected(r, resp);
+        for line in status_lines_with(resp, onto, &reasons) {
             outln!("{line}");
         }
     }
@@ -248,11 +287,7 @@ pub fn wait(r: &Remote, id: ChangesetId, target: &str, b: &Backoff) -> Result<i3
         if resp.approved || landed(&resp) || rejected(&resp) {
             report(r, &resp)?;
             if rejected(&resp) && !resp.approved && !landed(&resp) {
-                eprintln!(
-                    "stopped waiting: {} was rejected for {target};                      `leep review list {}` shows why",
-                    short(id),
-                    short(id)
-                );
+                eprintln!("stopped waiting: {} was rejected for {target}", short(id));
             }
             return Ok(status_exit(&resp));
         }
@@ -307,6 +342,16 @@ pub fn status_lines(resp: &ReviewStatusResponse) -> Vec<String> {
 /// [`status_lines`], naming `onto` (the changeset's parent) as the base a
 /// carried origin was rebased onto.
 pub fn status_lines_onto(resp: &ReviewStatusResponse, onto: Option<ChangesetId>) -> Vec<String> {
+    status_lines_with(resp, onto, &[])
+}
+
+/// [`status_lines_onto`] with the rejecters' reasons (reviewer, comment,
+/// as [`reject_reasons`] gives them) after the paths they reject.
+pub fn status_lines_with(
+    resp: &ReviewStatusResponse,
+    onto: Option<ChangesetId>,
+    reasons: &[(String, String)],
+) -> Vec<String> {
     let mut out = vec![format!(
         "changeset {} on {}: {}",
         short(resp.changeset),
@@ -333,6 +378,7 @@ pub fn status_lines_onto(resp: &ReviewStatusResponse, onto: Option<ChangesetId>)
     if resp.paths.is_empty() {
         out.push("  (no changed paths)".into());
     }
+    out.extend(reason_lines(resp, reasons));
     for o in &resp.origins {
         out.push(origin_line(resp.changeset, o));
         out.extend(rebase_note(resp, o, onto));
@@ -494,6 +540,58 @@ fn path_rule_state(p: &PathReview) -> (&'static str, String) {
         // A rule this client does not know: say it as the server does.
         rule => ("?", format!("rule {rule}")),
     }
+}
+
+/// Each current rejection's reviewer and comment, a reviewer's own verdict
+/// before one carried from another changeset. A rejection without a
+/// comment is left out: there is no reason to show.
+pub fn reject_reasons(resp: &ReviewsResponse) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut entries: Vec<_> = resp.reviews.iter().collect();
+    entries.sort_by_key(|e| e.carried_from.is_some());
+    for e in entries {
+        if e.verdict == Verdict::Reject
+            && !e.comment.trim().is_empty()
+            && !out.iter().any(|(who, _)| *who == e.reviewer)
+        {
+            out.push((e.reviewer.clone(), e.comment.clone()));
+        }
+    }
+    out
+}
+
+/// `rejected by dan: "too slow"` for each reviewer a REJECTED path names
+/// who gave a reason, in the order the paths name them.
+pub fn reason_lines(resp: &ReviewStatusResponse, reasons: &[(String, String)]) -> Vec<String> {
+    let mut named: Vec<&str> = Vec::new();
+    for p in resp.paths.iter().filter(|p| p.rule == "rejected") {
+        for who in &p.rejected_by {
+            if !named.contains(&who.as_str()) {
+                named.push(who);
+            }
+        }
+    }
+    named
+        .into_iter()
+        .filter_map(|who| {
+            reasons
+                .iter()
+                .find(|(r, _)| r == who)
+                .map(|(_, why)| format!("  rejected by {who}: {why:?}"))
+        })
+        .collect()
+}
+
+/// The reasons behind a status that rejects something; best effort, as
+/// the status is what was asked for.
+pub fn reasons_if_rejected(r: &Remote, resp: &ReviewStatusResponse) -> Vec<(String, String)> {
+    if !rejected(resp) {
+        return Vec::new();
+    }
+    r.client
+        .reviews(&resp.changeset)
+        .map(|x| reject_reasons(&x))
+        .unwrap_or_default()
 }
 
 /// After a verdict: whether the changeset may now land on `target_ref`, or
@@ -834,6 +932,63 @@ mod tests {
             status_lines_onto(&resp, Some(x2))[4],
             format!("  rebased from {sx} onto {sx2}: your changes are unchanged (a.rs rebased)")
         );
+    }
+
+    #[test]
+    fn rejections_say_why_once_per_reviewer() {
+        let entry = |who: &str, v, comment: &str, carried: bool| ReviewEntry {
+            source: None,
+            via: None,
+            review: Review {
+                reviewer: who.into(),
+                verdict: v,
+                comment: comment.into(),
+                timestamp: 0,
+            },
+            carried_from: carried.then(id),
+        };
+        let resp = ReviewsResponse {
+            reviews: vec![
+                entry("bo", Verdict::Reject, "old reason", true),
+                entry("al", Verdict::Approve, "fine", false),
+                entry("bo", Verdict::Reject, "needs a test", false),
+                entry("cy", Verdict::Reject, "  ", false),
+                entry("dee", Verdict::Reject, "slow", true),
+            ],
+            via: None,
+        };
+        let reasons = reject_reasons(&resp);
+        assert_eq!(
+            reasons,
+            [
+                ("bo".to_string(), "needs a test".to_string()),
+                ("dee".to_string(), "slow".to_string()),
+            ]
+        );
+        let st = ReviewStatusResponse {
+            changeset: id(),
+            target_ref: "main".into(),
+            approved: false,
+            paths: vec![
+                path("a.rs", "rejected", &[], &[], &["dee", "bo"]),
+                path("b.rs", "rejected", &[], &[], &["bo", "cy"]),
+                path("c.rs", "owner", &[], &["al"], &[]),
+            ],
+            on_refs: vec![],
+            refused: None,
+            origins: vec![],
+        };
+        assert_eq!(
+            reason_lines(&st, &reasons),
+            [
+                "  rejected by dee: \"slow\"",
+                "  rejected by bo: \"needs a test\"",
+            ]
+        );
+        let lines = status_lines_with(&st, None, &reasons);
+        assert_eq!(lines[4], "  rejected by dee: \"slow\"", "{lines:?}");
+        // Without reasons the status reads as before.
+        assert_eq!(status_lines(&st).len(), lines.len() - 2);
     }
 
     #[test]
