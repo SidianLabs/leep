@@ -27,6 +27,12 @@ pub struct Data {
     pub corrupt: HashSet<Hash>,
     /// Blobs the server answers 500 for, like a failing backend.
     pub fail_blobs: HashSet<Hash>,
+    /// Hold every blob download this long before answering, like a slow
+    /// link, so tests can see how many the client keeps in flight.
+    pub blob_delay: Option<std::time::Duration>,
+    /// Blob downloads being answered now, and the most there have been.
+    pub blob_gets_in_flight: usize,
+    pub max_blob_gets_in_flight: usize,
     /// Every hash received by `PUT /v1/blobs/{hash}`, in order.
     pub puts: Vec<Hash>,
     /// Answer 500 to every blob upload once this many have been stored, to
@@ -411,7 +417,17 @@ async fn get_blob(
     let h: Hash = hash
         .parse()
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad hash"))?;
-    let d = s.lock().unwrap();
+    let delay = {
+        let mut d = s.lock().unwrap();
+        d.blob_gets_in_flight += 1;
+        d.max_blob_gets_in_flight = d.max_blob_gets_in_flight.max(d.blob_gets_in_flight);
+        d.blob_delay
+    };
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
+    }
+    let mut d = s.lock().unwrap();
+    d.blob_gets_in_flight -= 1;
     if d.corrupt.contains(&h) {
         return Ok(b"definitely not the right bytes".to_vec());
     }

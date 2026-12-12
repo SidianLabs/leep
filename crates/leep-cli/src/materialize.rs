@@ -1,5 +1,6 @@
 //! Bring the working directory to a changeset: list files under the sparse
-//! prefixes, fetch missing blobs through the cache, write, and prune.
+//! prefixes, fetch missing blobs through the cache (in parallel), write, and
+//! prune.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -10,6 +11,7 @@ use leep_core::{ChangesetId, FileKind, Hash};
 
 use crate::commands::Ctx;
 use crate::error::{CliError, Result};
+use crate::snapshot::{for_each_parallel, jobs_from_env};
 use crate::state::FileState;
 use crate::status::{self, scan_file, Change};
 
@@ -98,11 +100,11 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
     }
     for (path, info) in &todo {
         let abs = ctx.wc.abs_for_write(path)?;
-        ctx.cache.fetch(&ctx.client, &info.content)?;
         if !force && !ctx.wc.state.files.contains_key(*path) {
             check_not_in_the_way(&abs, path, &info.content)?;
         }
     }
+    fetch_all(ctx, todo.iter().map(|(_, info)| info.content))?;
     if !stale.is_empty() || !todo.is_empty() {
         ctx.wc.state.materializing = Some(target);
         ctx.wc.save_state()?;
@@ -146,6 +148,22 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
     ctx.wc.state.materializing = None;
     ctx.wc.state.base = Some(target);
     Ok(stats)
+}
+
+/// Blob downloads in flight at once, unless `LEEP_DOWNLOAD_JOBS` says
+/// otherwise. Each download is one small request, so a sequential checkout
+/// of many files waits on round trips, not bandwidth.
+const DOWNLOAD_JOBS: usize = 16;
+
+/// Bring every blob of `hashes` into the cache, verified, downloading the
+/// missing ones up to `LEEP_DOWNLOAD_JOBS` at a time. Any failed download
+/// fails the call (the earliest, in order), and no new one starts after it.
+fn fetch_all(ctx: &Ctx, hashes: impl IntoIterator<Item = Hash>) -> Result<()> {
+    let mut seen = HashSet::new();
+    let unique: Vec<Hash> = hashes.into_iter().filter(|h| seen.insert(*h)).collect();
+    let (cache, client) = (&ctx.cache, &ctx.client);
+    let jobs = jobs_from_env("LEEP_DOWNLOAD_JOBS", DOWNLOAD_JOBS);
+    for_each_parallel(&unique, jobs, |h| cache.fetch(client, h).map(drop))
 }
 
 pub(crate) fn check_not_in_the_way(abs: &Path, path: &str, content: &Hash) -> Result<()> {
