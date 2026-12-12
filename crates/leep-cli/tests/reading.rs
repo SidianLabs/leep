@@ -684,6 +684,8 @@ fn review_show_puts_request_status_and_stat_together() {
             rejected_by: vec![],
             paths: vec![],
             changed: 0,
+            outcome: None,
+            verdicts: Vec::new(),
         });
     }
     let _ = root;

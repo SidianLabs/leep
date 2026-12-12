@@ -591,3 +591,72 @@ async fn landing_closes_the_request() {
         ["main"]
     );
 }
+
+/// A verdict is shown as the request's outcome, with a reject's reason, but
+/// does not close it: only a land or a withdrawal does (ADR 0109).
+#[tokio::test]
+async fn a_verdict_sets_the_outcome_and_leaves_the_request_open() {
+    let api = Api::new(true);
+    let head = api.seed_main(&[("OWNERS", "bob\n"), ("a", "1\n")]).await;
+    let c = api
+        .commit(Some("alice"), &[head], &[("a", "2\n")], "change a")
+        .await;
+    let r: CreateReviewRequestResponse = api.request("alice", c, &["bob"], "").await.ok();
+    let id = r.request.request.id;
+    assert_eq!(r.request.outcome, Some(ReviewOutcome::Pending));
+    assert!(r.request.verdicts.is_empty());
+    let review = |who: &'static str, verdict: Verdict, comment: &str| {
+        let api = &api;
+        let comment = comment.to_string();
+        async move {
+            let _: AddReviewResponse = api
+                .post(
+                    &format!("/v1/changesets/{c}/reviews"),
+                    Some(who),
+                    &AddReviewRequest {
+                        verdict,
+                        comment,
+                        reviewer: None,
+                        source: None,
+                    },
+                )
+                .await
+                .ok();
+        }
+    };
+    let get = || async {
+        let e: ReviewRequestEntry = api.get(&format!("/v1/review-requests/{id}")).await.ok();
+        e
+    };
+
+    review("bob", Verdict::Reject, "needs a test").await;
+    let e = get().await;
+    assert_eq!(e.request.state, ReviewRequestState::Open);
+    assert_eq!(e.outcome, Some(ReviewOutcome::Rejected));
+    assert_eq!(e.verdicts.len(), 1);
+    assert_eq!(
+        (e.verdicts[0].reviewer.as_str(), e.verdicts[0].verdict),
+        ("bob", Verdict::Reject)
+    );
+    assert_eq!(e.verdicts[0].comment, "needs a test");
+    assert!(e.verdicts[0].timestamp > 0);
+    // Still open, so the requester's own list and the open filter keep it.
+    assert_eq!(api.ids("requester=alice&open=true").await, [id]);
+
+    // Someone not asked approving does not make it approved; bob does.
+    review("bob", Verdict::Withdrawn, "").await;
+    review("carol", Verdict::Approve, "").await;
+    let e = get().await;
+    assert_eq!(e.outcome, Some(ReviewOutcome::Pending));
+    assert_eq!(e.verdicts.len(), 1, "withdrawn verdicts are not listed");
+    review("bob", Verdict::Approve, "ok").await;
+    let raw: serde_json::Value = api.get(&format!("/v1/review-requests/{id}")).await.json();
+    assert_eq!(raw["state"], "open");
+    assert_eq!(raw["outcome"], "approved");
+    assert_eq!(raw["verdicts"][0]["reviewer"], "bob");
+    assert_eq!(raw["verdicts"][0]["comment"], "ok");
+    assert_eq!(raw["verdicts"][1]["reviewer"], "carol");
+    assert!(raw["verdicts"][1].get("comment").is_none());
+    let listed = api.list("requester=alice").await;
+    assert_eq!(listed.requests[0].outcome, Some(ReviewOutcome::Approved));
+}

@@ -76,6 +76,8 @@ fn entry(r: &ReviewRequest) -> ReviewRequestEntry {
         rejected_by: Default::default(),
         paths: Default::default(),
         changed: 0,
+        outcome: None,
+        verdicts: Vec::new(),
     }
 }
 
@@ -374,7 +376,7 @@ fn the_inbox_hides_what_you_already_answered() {
 
     let all = text(leep(&url, &["review", "inbox", "--all"]));
     assert!(
-        all.contains("#1 open") && all.contains("approved by you, rhea"),
+        all.contains("#1 approved") && all.contains("approved by you, rhea"),
         "{all}"
     );
     let mine = text(leep(&url, &["review", "inbox", "--mine"]));

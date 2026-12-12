@@ -93,6 +93,51 @@ impl ReviewRequestState {
     }
 }
 
+/// What a request's reviewers have said about its changeset so far. Derived
+/// when the request is listed, never stored: verdicts can change or be
+/// withdrawn, and the request's [`ReviewRequestState`] stays `open` until
+/// it lands or is withdrawn (ADR 0109).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOutcome {
+    /// Waiting for a verdict from (some of) its reviewers.
+    Pending,
+    /// Every named reviewer approves, or, open to any reviewer, someone
+    /// does; and nobody rejects.
+    Approved,
+    /// Some reviewer rejects: the requester has to answer it.
+    Rejected,
+    /// A value a newer server sent that this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl ReviewOutcome {
+    /// The outcome of a request asking `reviewers` (empty: anyone), given
+    /// who currently approves and rejects its changeset. A reject wins: it
+    /// blocks the land until it is answered or withdrawn.
+    pub fn of(reviewers: &[String], approved_by: &[String], rejected_by: &[String]) -> Self {
+        if !rejected_by.is_empty() {
+            ReviewOutcome::Rejected
+        } else if approved_by.is_empty() {
+            ReviewOutcome::Pending
+        } else if reviewers.iter().all(|r| approved_by.contains(r)) {
+            ReviewOutcome::Approved
+        } else {
+            ReviewOutcome::Pending
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReviewOutcome::Pending => "pending",
+            ReviewOutcome::Approved => "approved",
+            ReviewOutcome::Rejected => "rejected",
+            ReviewOutcome::Unknown => "unknown",
+        }
+    }
+}
+
 /// One review request. JSON on the wire (`/v1/review-requests`) and SQL
 /// columns at rest; never hashed or encoded with postcard, so it may grow
 /// optional fields.
@@ -236,6 +281,35 @@ mod tests {
             );
         }
         assert!(ReviewRequestState::parse("closed").is_err());
+    }
+
+    #[test]
+    fn outcome_needs_every_named_reviewer_and_a_reject_wins() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let of = |rv: &[&str], a: &[&str], r: &[&str]| ReviewOutcome::of(&v(rv), &v(a), &v(r));
+        assert_eq!(of(&["rhea"], &[], &[]), ReviewOutcome::Pending);
+        assert_eq!(of(&["rhea"], &["rhea"], &[]), ReviewOutcome::Approved);
+        assert_eq!(of(&["rhea", "bo"], &["rhea"], &[]), ReviewOutcome::Pending);
+        assert_eq!(
+            of(&["rhea", "bo"], &["rhea", "bo"], &[]),
+            ReviewOutcome::Approved
+        );
+        assert_eq!(of(&["rhea"], &["rhea"], &["bo"]), ReviewOutcome::Rejected);
+        assert_eq!(of(&[], &[], &[]), ReviewOutcome::Pending);
+        assert_eq!(of(&[], &["zed"], &[]), ReviewOutcome::Approved);
+        // Wire names are fixed; an unknown one from a newer server decodes.
+        for o in [
+            ReviewOutcome::Pending,
+            ReviewOutcome::Approved,
+            ReviewOutcome::Rejected,
+        ] {
+            assert_eq!(
+                serde_json::to_value(o).unwrap(),
+                serde_json::json!(o.as_str())
+            );
+        }
+        let later: ReviewOutcome = serde_json::from_value(serde_json::json!("stale")).unwrap();
+        assert_eq!(later, ReviewOutcome::Unknown);
     }
 
     /// Golden bytes: a change to `CreatedBy` changes stored rows.

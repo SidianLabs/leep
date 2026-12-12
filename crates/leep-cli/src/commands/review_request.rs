@@ -6,9 +6,11 @@ use std::time::Instant;
 
 use clap::Args;
 use leep_core::api::{
-    CreateReviewRequest, ReviewRequestEntry, ReviewRequestState, ReviewRequestsResponse,
+    CreateReviewRequest, ReviewOutcome, ReviewRequestEntry, ReviewRequestState,
+    ReviewRequestsResponse,
 };
 use leep_core::outln;
+use leep_core::review::Verdict;
 
 use super::review::Backoff;
 use super::{print_json, Remote};
@@ -355,7 +357,7 @@ pub fn entry_lines(e: &ReviewRequestEntry, me: Option<&str>) -> Vec<String> {
     let mut head = format!(
         "#{} {} {} -> {} by {}",
         q.id,
-        q.state.as_str(),
+        state_word(e),
         short(q.changeset),
         q.target_ref,
         q.requester
@@ -392,15 +394,41 @@ pub fn entry_lines(e: &ReviewRequestEntry, me: Option<&str>) -> Vec<String> {
     if let Some(files) = files_line(&e.paths, e.changed) {
         out.push(format!("    files: {files}"));
     }
+    // A reject is something to answer: say why, where the request is.
+    for v in e.verdicts.iter().filter(|v| v.verdict == Verdict::Reject) {
+        let who = if Some(v.reviewer.as_str()) == me {
+            "you"
+        } else {
+            v.reviewer.as_str()
+        };
+        let mut lines = v.comment.lines().filter(|l| !l.trim().is_empty());
+        match lines.next() {
+            Some(first) => out.push(format!("    rejected by {who}: {first}")),
+            None => out.push(format!("    rejected by {who} (no reason given)")),
+        }
+        out.extend(lines.map(|l| format!("      {l}")));
+    }
     for line in q.message.lines() {
         out.push(format!("    > {line}"));
     }
     out
 }
 
+/// The word an entry leads with: a closed request's state (`landed`,
+/// `withdrawn`), else what its reviewers said (`approved`, `rejected`) or
+/// `open` while it waits. A verdict does not close a request (ADR 0109):
+/// `--json` still says `"state": "open"` with the `outcome` beside it.
+fn state_word(e: &ReviewRequestEntry) -> &'static str {
+    match (e.request.state, e.outcome()) {
+        (ReviewRequestState::Open, ReviewOutcome::Approved) => "approved",
+        (ReviewRequestState::Open, ReviewOutcome::Rejected) => "rejected",
+        (s, _) => s.as_str(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use leep_core::api::{CreatedBy, ReviewRequest};
+    use leep_core::api::{CreatedBy, RequestVerdict, ReviewRequest};
     use leep_core::{ChangesetId, Hash};
 
     use super::*;
@@ -430,6 +458,8 @@ mod tests {
             rejected_by: Default::default(),
             paths: vec![],
             changed: 0,
+            outcome: None,
+            verdicts: Vec::new(),
         };
         let lines = entry_lines(&e, Some("bo"));
         assert_eq!(
@@ -483,9 +513,13 @@ mod tests {
             rejected_by: vec!["bo".into()],
             paths: vec![],
             changed: 0,
+            outcome: None,
+            verdicts: Vec::new(),
         };
+        // A reject wins, even beside the asked reviewer's approval; an
+        // older server sent no outcome, so the client derives it.
         let base = format!(
-            "#3 open {} -> main by ada, for rhea ({})",
+            "#3 rejected {} -> main by ada, for rhea ({})",
             short(c),
             utc_time(0)
         );
@@ -501,6 +535,74 @@ mod tests {
         );
         assert!(answered_by(&e, "rhea") && answered_by(&e, "bo"));
         assert!(!answered_by(&e, "ada"));
+    }
+
+    #[test]
+    fn entries_lead_with_the_outcome_and_show_reject_reasons() {
+        let c = ChangesetId(Hash::of_blob(b"c"));
+        let mut e = ReviewRequestEntry {
+            request: ReviewRequest {
+                id: 4,
+                changeset: c,
+                target_ref: "main".into(),
+                requester: "ada".into(),
+                reviewers: vec!["bo".into(), "rhea".into()],
+                message: "please".into(),
+                created: 0,
+                state: ReviewRequestState::Open,
+                closed: None,
+                landed_as: None,
+            },
+            created_by: None,
+            title: None,
+            approved_by: vec!["rhea".into()],
+            rejected_by: vec![],
+            paths: vec![],
+            changed: 0,
+            outcome: Some(ReviewOutcome::Pending),
+            verdicts: vec![RequestVerdict {
+                reviewer: "rhea".into(),
+                verdict: Verdict::Approve,
+                comment: "fine by me".into(),
+                timestamp: 1,
+            }],
+        };
+        // One of two named reviewers approved: still open, no reason lines.
+        let lines = entry_lines(&e, Some("ada"));
+        assert!(lines[0].starts_with("#4 open "), "{lines:?}");
+        assert_eq!(lines[1..], ["    > please".to_string()]);
+        // The server's outcome is what counts when it sends one.
+        e.outcome = Some(ReviewOutcome::Approved);
+        assert!(entry_lines(&e, None)[0].starts_with("#4 approved "));
+        e.outcome = Some(ReviewOutcome::Rejected);
+        e.rejected_by = vec!["bo".into()];
+        e.verdicts.insert(
+            0,
+            RequestVerdict {
+                reviewer: "bo".into(),
+                verdict: Verdict::Reject,
+                comment: "tests missing\n\nadd one for the empty case".into(),
+                timestamp: 2,
+            },
+        );
+        let lines = entry_lines(&e, Some("bo"));
+        assert!(lines[0].starts_with("#4 rejected "), "{lines:?}");
+        assert_eq!(
+            lines[1..],
+            [
+                "    rejected by you: tests missing",
+                "      add one for the empty case",
+                "    > please",
+            ]
+        );
+        // Landed or withdrawn is said whatever the verdicts were.
+        e.request.state = ReviewRequestState::Landed;
+        assert!(entry_lines(&e, None)[0].starts_with("#4 landed "));
+        e.verdicts[0].comment.clear();
+        assert_eq!(
+            entry_lines(&e, None)[1],
+            "    rejected by bo (no reason given)"
+        );
     }
 
     #[test]
@@ -525,6 +627,8 @@ mod tests {
             rejected_by: vec![],
             paths: vec![],
             changed: 0,
+            outcome: None,
+            verdicts: Vec::new(),
         };
         let s = short(c);
         assert_eq!(
@@ -576,6 +680,8 @@ mod tests {
             rejected_by: vec![],
             paths: vec![p("a.rs"), p("b.rs")],
             changed: 5,
+            outcome: None,
+            verdicts: Vec::new(),
         };
         assert_eq!(
             entry_lines(&e, None)[1..],
