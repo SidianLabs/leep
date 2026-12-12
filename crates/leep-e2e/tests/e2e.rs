@@ -3154,8 +3154,10 @@ fn run_two_agents_sessions(stores: &Stores, root: &Path) {
     let shown = client.json(&a, &["session", "show"]);
     assert_eq!(shown["touched"], serde_json::json!(["src/auth/mod.rs"]));
 
-    // b lands: its session ends as landed and leaves the live list.
-    run_b(&["land"]);
+    // b lands: its session ends as landed and leaves the live list, and
+    // the land says so.
+    let said = run_b(&["land"]);
+    assert!(said.contains("This land ends session b-1"), "{said}");
     let mut live = Vec::new();
     for _ in 0..100 {
         let who = client.json(&a, &["who", "src/auth"]);
@@ -3179,6 +3181,29 @@ fn run_two_agents_sessions(stores: &Stores, root: &Path) {
         .find(|s| s["session"] == "b-1")
         .map(|s| s["state"].clone());
     assert_eq!(b_state, Some(serde_json::json!("landed")));
+
+    // a lands too; declared again with nothing but a title, its session
+    // keeps its scope and task, and starts from the land.
+    client.ok(&a, &["land"]);
+    let mut state = serde_json::Value::Null;
+    for _ in 0..100 {
+        state = client.json(&a, &["session", "show"])["state"].clone();
+        if state == "landed" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(state, "landed");
+    let again = client.json(&a, &["session", "start", "-t", "More auth"]);
+    let s = &again["session"];
+    assert_eq!(s["state"], "active", "{again}");
+    assert_eq!(s["scope"], serde_json::json!(["src/auth"]), "{again}");
+    assert_eq!(s["task_key"], "L-12", "{again}");
+    assert_eq!(
+        s["touched"],
+        serde_json::json!(["src/auth/mod.rs"]),
+        "{again}"
+    );
 
     // a ends its own session.
     let ended = client.json(&a, &["session", "end"]);

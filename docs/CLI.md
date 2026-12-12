@@ -423,6 +423,13 @@ changeset, from the server's message; `@` when it names none) and this.
 is the first land onto `main` of an empty repository. When a land creates a
 ref, `leep` prints `created ref NAME` on stderr.
 
+A land of a commit that records an agent session (`LEEP_AGENT_SESSION`,
+or the key `leep session start` made) ends that session as `landed`:
+others stop seeing its scope and claims. `leep land` then prints `This
+land ends session KEY ...`. To keep working, run `leep session start`
+again; flags you leave out keep their values, and the landed commit
+becomes the session's base ([ADR 0095](adr/0095-coordination-state.md)).
+
 ## The base against the target ref
 
 `leep status` says where the working copy's base stands against the head of

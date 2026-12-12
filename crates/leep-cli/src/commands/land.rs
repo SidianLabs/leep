@@ -7,6 +7,7 @@ use clap::Args;
 use leep_core::api::{
     error_code, Conflict, LandId, LandRequest, LandResponse, ReviewStatusResponse, FEATURE_LAND_ID,
 };
+use leep_core::changeset::EXTRA_AGENT_SESSION;
 use leep_core::outln;
 use leep_core::refname::MISSING_REF_MARKER;
 use leep_core::review::NEEDS_REVIEW_MARKER;
@@ -81,6 +82,9 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                     .and_then(|info| info.changeset.parents.first().copied());
                 for line in landed_lines(landed, base, rebased, &target_ref, attempts, onto) {
                     outln!("{line}");
+                }
+                if let Some(key) = landed_session(ctx, base) {
+                    outln!("{}", session_ended_line(&key));
                 }
             }
             Ok(0)
@@ -194,6 +198,26 @@ fn landed_lines(
         ));
     }
     out
+}
+
+/// The agent session the landed commit records: the server ends that
+/// session when its newest commit lands (ADR 0095), best effort.
+fn landed_session(ctx: &Ctx, base: ChangesetId) -> Option<String> {
+    let info = ctx.cache.changeset(&ctx.client, &base).ok()?;
+    info.changeset
+        .extra
+        .get(EXTRA_AGENT_SESSION)
+        .filter(|k| !k.is_empty())
+        .cloned()
+}
+
+/// Said after a land that ends the lander's session, which would
+/// otherwise end silently: its claims stop warning anyone.
+fn session_ended_line(key: &str) -> String {
+    format!(
+        "This land ends session {key}: others no longer see its scope or claims. \
+         Still working? Run `leep session start` again; what you leave out is kept"
+    )
 }
 
 /// The changeset a `needs review` refusal names (`changeset <id> needs
@@ -752,6 +776,13 @@ mod tests {
         );
         assert_eq!(refused_changeset("changeset abc needs review: x"), None);
         assert_eq!(refused_changeset(&format!("changeset {id} is fine")), None);
+    }
+
+    #[test]
+    fn a_land_that_ends_the_session_says_how_to_go_on() {
+        let l = session_ended_line("chrome-1-17");
+        assert!(l.contains("ends session chrome-1-17"), "{l}");
+        assert!(l.contains("`leep session start` again"), "{l}");
     }
 
     #[test]
