@@ -2579,6 +2579,24 @@ async fn request_ids_are_kept_or_made_and_echoed() {
     );
 }
 
+/// An unknown route answers Leep JSON naming it, so a client can tell
+/// leep-server (an older server) from a proxy's bare 404.
+#[tokio::test]
+async fn an_unknown_route_is_a_json_not_found_naming_it() {
+    let c = Client::new();
+    for path in ["/v1/no-such-endpoint", "/no-such-prefix/v1/refs", "/"] {
+        let r = c.get(path).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{path}");
+        let e = r.json::<ErrorResponse>();
+        assert_eq!(e.code.as_deref(), Some("not_found"), "{path}");
+        assert!(e.error.contains("no such endpoint: GET "), "{}", e.error);
+        assert!(e.error.contains(path), "{}", e.error);
+    }
+    // A known route with the wrong method is still a 405.
+    let r = c.raw(Method::DELETE, "/v1/land", vec![]).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
 /// Every read of unlanded changesets, a stack of them and a merge, answers
 /// byte for byte the same whether creates stored their trees or not (ADR
 /// 0069), as do lands of them.

@@ -369,7 +369,8 @@ pub fn router_with_read_classes(
         .route("/v1/git/style", get(git_style).post(set_git_style))
         .route("/v1/merge", post(merge))
         .route("/v1/rebase", post(rebase))
-        .route("/v1/land", post(land));
+        .route("/v1/land", post(land))
+        .fallback(no_such_endpoint);
     // Innermost: a request that reached its handler is a heartbeat of the
     // caller's session (ADR 0095); memory only.
     let router = router.layer(middleware::from_fn_with_state(
@@ -413,6 +414,19 @@ pub fn router_with_read_classes(
         // Outermost, so the log span, every handler and every answer see it.
         .layer(middleware::from_fn(observe::request_id))
         .with_state(repo)
+}
+
+/// An unknown route. Explicit, so a client can tell leep-server (a JSON
+/// `not_found` naming the route: most likely a server older than the client)
+/// from a proxy or edge in front of it, whose 404s are not Leep JSON. Inside
+/// the auth layers: without a token this is a 401, so routes do not leak.
+async fn no_such_endpoint(method: axum::http::Method, uri: axum::http::Uri) -> Response {
+    let body = ErrorResponse::new(format!(
+        "no such endpoint: {method} {}; the server may be older than the client",
+        uri.path()
+    ))
+    .with_code(error_code::NOT_FOUND);
+    (StatusCode::NOT_FOUND, Json(body)).into_response()
 }
 
 /// Check the ref names a land policy protects (`--protect-ref`,
