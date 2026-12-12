@@ -150,9 +150,22 @@ Examples:
   leep session start -t \"Split the auth module\" --scope src/auth --task L-12
   leep session update --claim src/auth/token.rs   # others are warned more loudly; never a lock
   leep session show
+  leep session list                     # your sessions: key, age, idle time
+  leep session list --all               # everyone's live sessions, by principal
   leep session end                      # landing the session's head ends it by itself
 The key is LEEP_AGENT_SESSION, else one `start` keeps in the working copy;
 commits record it as agent.session, and every request is a heartbeat.";
+
+pub const AGENT: &str = "\
+Examples:
+  leep whoami                           # name, lineage, role, grants, expiry
+  leep agent spawn w1 --ttl 2h --ref 'review/x/*' --path crates/a --token-file w1.tok
+  LEEP_TOKEN=$(cat w1.tok) leep whoami  # the worker: <you>/w1
+  leep agent list                       # live identities you made, and theirs
+  leep agent revoke w1                  # w1 and everything it made
+A child gets no more than its parent: role, refs, paths, checks, review,
+spawn and expiry. Its token is shown once (or written to a new 0600 file);
+the server keeps only a digest (ADR 0112).";
 
 pub const WHO: &str = "\
 Examples:
@@ -263,7 +276,9 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     ("Review", &["review", "reviews", "checks"]),
     (
         "Coordinate",
-        &["work", "session", "who", "note", "watch", "context"],
+        &[
+            "work", "session", "who", "note", "watch", "context", "whoami", "agent",
+        ],
     ),
     ("Admin", &["undo", "keygen", "config"]),
 ];
@@ -389,7 +404,7 @@ mod tests {
     fn examples_parse() {
         let all = [
             INIT, CHECKOUT, STATUS, DIFF, COMMIT, LAND, SYNC, BRANCH, SWITCH, LOG, SHOW, BISECT,
-            SEARCH, BLAME, UNDO, REVIEW, CONFIG, SESSION, WHO, CONTEXT, WORK,
+            SEARCH, BLAME, UNDO, REVIEW, CONFIG, SESSION, AGENT, WHO, CONTEXT, WORK,
         ];
         let mut checked = 0;
         for text in all {

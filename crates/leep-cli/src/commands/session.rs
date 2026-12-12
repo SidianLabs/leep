@@ -30,6 +30,22 @@ pub enum SessionCmd {
     End(EndArgs),
     /// Show your session, or session ID.
     Show(ShowArgs),
+    /// List your live sessions (with --all, everyone's): principal,
+    /// session key, age and idle time.
+    List(ListArgs),
+}
+
+#[derive(Args, Debug, Default)]
+pub struct ListArgs {
+    /// Everyone's sessions, not only your principal's.
+    #[arg(long)]
+    pub all: bool,
+    /// Ended sessions too (landed, abandoned, expired).
+    #[arg(long)]
+    pub ended: bool,
+    /// Show at most this many (default 50).
+    #[arg(short = 'n', long, value_name = "N")]
+    pub limit: Option<usize>,
 }
 
 #[derive(Args, Debug, Default)]
@@ -163,6 +179,7 @@ pub fn run(r: &Remote, cmd: &SessionCmd, wc: Option<&mut WorkCopy>) -> Result<i3
         SessionCmd::Update(a) => declare(r, a, wc, false),
         SessionCmd::End(a) => end(r, a, wc),
         SessionCmd::Show(a) => show(r, a, wc.as_deref()),
+        SessionCmd::List(a) => list(r, a, wc.as_deref()),
     }
 }
 
@@ -296,10 +313,10 @@ pub fn declared_lines(
         (true, false) => "already active,",
         (false, false) => "updated",
     };
-    let mut out = vec![format!(
-        "session {} {verb} as {} ({key})",
-        resp.session.id, resp.session.principal
-    )];
+    let mut out = vec![
+        format!("session {} {verb} with key {key}", resp.session.id),
+        format!("as principal {}", resp.session.principal),
+    ];
     out.extend(entry_lines(&resp.session, false));
     if start {
         out.push(format!(
@@ -417,6 +434,120 @@ fn show(r: &Remote, a: &ShowArgs, wc: Option<&WorkCopy>) -> Result<i32> {
     Ok(0)
 }
 
+fn list(r: &Remote, a: &ListArgs, wc: Option<&WorkCopy>) -> Result<i32> {
+    let mut q: Vec<(&str, String)> = Vec::new();
+    if !a.all {
+        q.push(("mine", "true".into()));
+    }
+    if a.ended {
+        q.push(("all", "true".into()));
+    }
+    if let Some(n) = a.limit {
+        q.push(("limit", n.to_string()));
+    }
+    let resp = r.client.sessions(&q).map_err(unsupported)?;
+    if r.json {
+        print_json(&resp)?;
+        return Ok(0);
+    }
+    if resp.sessions.is_empty() {
+        outln!(
+            "{}",
+            match (a.all, a.ended) {
+                (false, false) =>
+                    "you have no live sessions (`leep session list --ended` shows ended ones)",
+                (false, true) => "you have had no sessions",
+                (true, _) => "nobody has a session",
+            }
+        );
+        return Ok(0);
+    }
+    let me = session_key(None, wc);
+    for line in list_table(&resp.sessions, me.as_deref(), now_secs()) {
+        outln!("{line}");
+    }
+    if let Some(n) = resp.next {
+        outln!("(more: run again with -n larger, or use --json and `before={n}`)");
+    }
+    Ok(0)
+}
+
+/// `5m`, `2h 14m`, `3d 4h`: a coarse span of seconds.
+fn span(s: i64) -> String {
+    let s = s.max(0);
+    match s {
+        0..60 => format!("{s}s"),
+        60..3_600 => format!("{}m", s / 60),
+        3_600..86_400 => format!("{}h {}m", s / 3_600, s % 3_600 / 60),
+        _ => format!("{}d {}h", s / 86_400, s % 86_400 / 3_600),
+    }
+}
+
+/// The table `leep session list` prints: one row per session, with its
+/// number, principal, key, state, age and idle time, then its title.
+/// Principals and keys are names the server checked or agents chose: a
+/// key with anything but a plain word in it is quoted.
+pub fn list_table(sessions: &[SessionEntry], me: Option<&str>, now: i64) -> Vec<String> {
+    let key = |s: &SessionEntry| {
+        if s.session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':'))
+        {
+            s.session.clone()
+        } else {
+            format!("{:?}", s.session)
+        }
+    };
+    let rows: Vec<[String; 6]> = sessions
+        .iter()
+        .map(|s| {
+            let idle = if ENDED.contains(&s.state.as_str()) {
+                "-".to_string()
+            } else {
+                span(now - s.last_seen)
+            };
+            [
+                format!("#{}", s.id),
+                s.principal.clone(),
+                key(s),
+                s.state.clone(),
+                span(now - s.created),
+                idle,
+            ]
+        })
+        .collect();
+    let head = ["ID", "PRINCIPAL", "SESSION KEY", "STATE", "AGE", "IDLE"];
+    let mut w = head.map(str::len);
+    for r in &rows {
+        for (i, c) in r.iter().enumerate() {
+            w[i] = w[i].max(c.chars().count());
+        }
+    }
+    let fmt = |cells: [&str; 6]| {
+        let mut line = String::new();
+        for (i, c) in cells.iter().enumerate() {
+            if i + 1 == cells.len() {
+                line.push_str(c);
+            } else {
+                line.push_str(&format!("{c:<width$}  ", width = w[i]));
+            }
+        }
+        line
+    };
+    let mut out = vec![fmt(head)];
+    for (s, r) in sessions.iter().zip(&rows) {
+        let mut line = fmt([&r[0], &r[1], &r[2], &r[3], &r[4], &r[5]]);
+        if me == Some(s.session.as_str()) {
+            line.push_str("  (this session)");
+        }
+        out.push(line);
+        if !s.untrusted.title.is_empty() {
+            out.push(format!("    title: {:?}", s.untrusted.title));
+        }
+    }
+    out
+}
+
 pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
     if a.overlaps {
         return overlaps(r, a.own, wc);
@@ -531,20 +662,33 @@ pub fn ago(now: i64, then: i64) -> String {
 /// not one agent's, so none is called yours.
 const ANONYMOUS: &str = "anonymous";
 
-/// The mark on another live session of my own principal. Never a hint to
-/// end it: a principal is a token, not an agent, and another agent sharing
-/// the token runs under another session key (ADR 0113). A stale one is
-/// most likely left over and already warns nobody.
+/// The mark on another live session of my own principal, naming its key
+/// so it is never mistaken for mine, and never a hint to end it: a
+/// principal is a token, not an agent, and another agent sharing the token
+/// runs under another session key (ADR 0113). A stale one is most likely
+/// left over and already warns nobody.
 fn own_mark(s: &SessionEntry, my_principal: Option<&str>) -> Option<String> {
     let mine = my_principal.is_some_and(|p| p == s.principal && p != ANONYMOUS);
     if !mine || ENDED.contains(&s.state.as_str()) {
         return None;
     }
-    Some(if s.stale {
-        "  (your principal, another agent session, stale)".to_string()
+    Some(same_principal_mark(&s.principal, Some(&s.session), s.stale))
+}
+
+/// What is said of another session of my own `principal`, with key `key`
+/// when it is known. Never offered for ending (ADR 0113): idle may be an
+/// agent thinking, and a shared token is two agents, not one. A stale one
+/// (quiet past the server's `--session-stale-after`) raises no notices.
+pub fn same_principal_mark(principal: &str, key: Option<&str>, stale: bool) -> String {
+    let key = key.map_or_else(|| "another key".to_string(), |k| format!("key {k:?}"));
+    if stale {
+        format!("  (same principal {principal:?}, {key}, stale: most likely left over)")
     } else {
-        "  (your principal, another agent session)".to_string()
-    })
+        format!(
+            "  (same principal {principal:?}, {key}: likely another agent sharing your \
+             token; do not end it, coordinate)"
+        )
+    }
 }
 
 /// `leep who --overlaps`: everything overlapping your session now. With
@@ -578,9 +722,10 @@ fn overlaps(r: &Remote, own: bool, wc: Option<&WorkCopy>) -> Result<i32> {
             .collect::<Vec<_>>()
             .join(" ");
         outln!(
-            "hidden: {} with stale or ended sessions of your principal ({ids}), most \
-             likely left over from earlier runs: add --own to show them",
-            plural(hidden.len(), "overlap")
+            "hidden: {} with stale or ended sessions of your principal {:?} ({ids}), most \
+             likely left over from earlier runs: --own shows them",
+            plural(hidden.len(), "overlap"),
+            s.principal
         );
     }
     Ok(0)
@@ -623,13 +768,12 @@ pub fn overlap_lines(
                 hidden.push(id);
                 continue;
             }
-            match found.flatten() {
-                Some(x) if x.session != me.session => line.push_str(&format!(
-                    "  (your principal, another agent session {:?}: not yours to end)",
-                    x.session
-                )),
-                _ => line.push_str("  (your principal, another agent session)"),
-            }
+            let x = found.flatten();
+            line.push_str(&same_principal_mark(
+                &me.principal,
+                x.map(|x| x.session.as_str()),
+                x.is_some_and(|x| x.stale),
+            ));
         }
         lines.push(line);
     }
@@ -1128,12 +1272,13 @@ mod tests {
         assert!(!lines[0].contains("principal"), "{}", lines[0]);
         assert!(
             lines[1].ends_with(
-                r#"(your principal, another agent session "zen-2-other": not yours to end)"#
+                "(same principal \"zen-2\", key \"zen-2-other\": likely another agent \
+                 sharing your token; do not end it, coordinate)"
             ),
             "{}",
             lines[1]
         );
-        assert!(lines[2].contains(r#""zen-2-thinking""#), "{}", lines[2]);
+        assert!(lines[2].contains(r#"key "zen-2-thinking""#), "{}", lines[2]);
         for l in &lines {
             assert!(!l.contains("session end"), "{l}");
         }
@@ -1142,14 +1287,22 @@ mod tests {
         let (lines, hidden) = overlap_lines(&notices, &me, Some(&live), true);
         assert!(hidden.is_empty());
         assert_eq!(lines.len(), 5);
-        assert!(lines[1].contains(r#""zen-2-old""#), "{}", lines[1]);
+        assert!(
+            lines[1].contains(r#"key "zen-2-old", stale"#),
+            "{}",
+            lines[1]
+        );
         assert!(lines.iter().all(|l| !l.contains("session end")));
 
         // Without the live list nothing is hidden, only marked.
         let (lines, hidden) = overlap_lines(&notices, &me, None, false);
         assert!(hidden.is_empty());
         assert_eq!(lines.len(), 5);
-        assert!(lines[1].ends_with("(your principal, another agent session)"));
+        assert!(
+            lines[1].contains("(same principal \"zen-2\", another key: likely another agent"),
+            "{}",
+            lines[1]
+        );
     }
 
     /// Without a tokens file everyone is `anonymous`: no session is called
@@ -1172,14 +1325,52 @@ mod tests {
         assert!(lines[0].starts_with("[landed] "), "{}", lines[0]);
     }
 
-    /// `who` marks my principal's other live sessions, never with a hint
-    /// to end one: it may be another agent's under a shared token.
+    /// `session list`: one row per session with principal, key, state,
+    /// age and idle time, aligned; ended ones have no idle time.
+    #[test]
+    fn session_list_is_a_table_of_principals_and_keys() {
+        let mut a = entry(57, "helium-1", "helium-1-17", "active");
+        a.created = 1_000;
+        a.last_seen = 1_290;
+        a.untrusted.title = "cli: agents".into();
+        let mut b = entry(9, "orch/w1", "w1 key", "landed");
+        b.created = 1_000 - 7_200;
+        let lines = list_table(&[a, b], Some("helium-1-17"), 1_300);
+        assert_eq!(
+            lines,
+            [
+                "ID   PRINCIPAL  SESSION KEY  STATE   AGE    IDLE",
+                "#57  helium-1   helium-1-17  active  5m     10s  (this session)",
+                "    title: \"cli: agents\"",
+                "#9   orch/w1    \"w1 key\"     landed  2h 5m  -",
+            ]
+        );
+    }
+
+    /// `session start` says the principal on a line of its own.
+    #[test]
+    fn a_declared_session_names_its_principal_alone() {
+        let resp = leep_core::api::DeclareSessionResponse {
+            session: entry(5, "orch/w1", "k1", "active"),
+            created: true,
+            notices: vec![],
+        };
+        let lines = declared_lines("k1", &resp, true);
+        assert_eq!(lines[0], "session 5 started with key k1");
+        assert_eq!(lines[1], "as principal orch/w1");
+    }
+
+    /// `who` marks my principal's other live sessions with their key, never
+    /// with a hint to end one: it may be another agent's under a shared token.
     #[test]
     fn who_marks_my_other_sessions() {
         let quiet = entry(25, "zen-2", "old", "idle");
         assert_eq!(
             own_mark(&quiet, Some("zen-2")).as_deref(),
-            Some("  (your principal, another agent session)")
+            Some(
+                "  (same principal \"zen-2\", key \"old\": likely another agent sharing your \
+                 token; do not end it, coordinate)"
+            )
         );
         let stale = SessionEntry {
             stale: true,
@@ -1187,12 +1378,15 @@ mod tests {
         };
         assert_eq!(
             own_mark(&stale, Some("zen-2")).as_deref(),
-            Some("  (your principal, another agent session, stale)")
+            Some("  (same principal \"zen-2\", key \"old\", stale: most likely left over)")
         );
         let busy = entry(30, "zen-2", "other", "active");
         assert_eq!(
             own_mark(&busy, Some("zen-2")).as_deref(),
-            Some("  (your principal, another agent session)")
+            Some(
+                "  (same principal \"zen-2\", key \"other\": likely another agent sharing \
+                 your token; do not end it, coordinate)"
+            )
         );
         assert_eq!(own_mark(&quiet, Some("zen-1")), None);
         assert_eq!(own_mark(&quiet, None), None);

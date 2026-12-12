@@ -104,6 +104,19 @@ pub fn request(r: &Remote, args: &RequestArgs) -> Result<i32> {
         for line in requested_lines(&resp.request, resp.existing, args.wait.is_some()) {
             outln!("{line}");
         }
+        // Who will see it: a reviewer is a principal, and any of its
+        // sessions reads the same inbox. One with no live session may not
+        // look for a long time (ADR 0112).
+        for name in &q.reviewers {
+            let live = r
+                .client
+                .sessions(&[("principal", name.clone()), ("limit", "20".into())])
+                .ok()
+                .map(|resp| resp.sessions);
+            if let Some(live) = live {
+                outln!("{}", reviewer_line(name, &live));
+            }
+        }
     }
     match args.wait {
         Some(secs) => {
@@ -476,6 +489,35 @@ fn files_line(paths: &[leep_core::RepoPath], changed: usize) -> Option<String> {
         line.push_str(&format!(" (+{more})"));
     }
     Some(line)
+}
+
+/// One line on who a request to principal `name` reaches: its live
+/// sessions by number and key, or that it has none.
+pub fn reviewer_line(name: &str, live: &[leep_core::api::SessionEntry]) -> String {
+    let live: Vec<_> = live
+        .iter()
+        .filter(|s| s.principal == name && matches!(s.state.as_str(), "active" | "idle"))
+        .collect();
+    if live.is_empty() {
+        return format!(
+            "  principal {name:?} has no live session: the request waits in its inbox until an \
+             agent with that token looks (`leep who --principal {name} --all`)"
+        );
+    }
+    let shown: Vec<String> = live
+        .iter()
+        .take(3)
+        .map(|s| format!("#{} key {:?} [{}]", s.id, s.session, s.state))
+        .collect();
+    let more = if live.len() > 3 {
+        format!(" (+{} more)", live.len() - 3)
+    } else {
+        String::new()
+    };
+    format!(
+        "  principal {name:?} sees it in `leep review inbox` from any of its sessions: {}{more}",
+        shown.join(", ")
+    )
 }
 
 fn who_reviews(reviewers: &[String]) -> String {
@@ -985,6 +1027,50 @@ mod tests {
         assert_eq!(
             entry_lines(&e, None)[1..],
             ["    core: x", "    files: a.rs, b.rs (+3)"]
+        );
+    }
+
+    #[test]
+    fn a_reviewer_line_names_the_principal_and_its_session_keys() {
+        let entry = |id: u64, p: &str, key: &str, state: &str| leep_core::api::SessionEntry {
+            id,
+            principal: p.into(),
+            session: key.into(),
+            agent_model: None,
+            untrusted: Default::default(),
+            task_key: None,
+            target_ref: None,
+            base: None,
+            head: None,
+            origin: "declared".into(),
+            state: state.into(),
+            stale: false,
+            created: 0,
+            last_seen: 0,
+            expires: None,
+            ended: None,
+            landed_as: None,
+            scope: vec![],
+            claims: vec![],
+            touched: vec![],
+        };
+        let line = reviewer_line("chrome-1", &[]);
+        assert!(
+            line.contains("principal \"chrome-1\" has no live session"),
+            "{line}"
+        );
+        let line = reviewer_line(
+            "chrome-1",
+            &[
+                entry(44, "chrome-1", "c-1", "idle"),
+                entry(45, "chrome-1", "c-2", "landed"),
+                entry(46, "chrome-1/w1", "c-3", "active"),
+            ],
+        );
+        assert_eq!(
+            line,
+            "  principal \"chrome-1\" sees it in `leep review inbox` from any of its sessions: \
+             #44 key \"c-1\" [idle]"
         );
     }
 }

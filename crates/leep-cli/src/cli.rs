@@ -11,9 +11,9 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::cache::Cache;
 use crate::client::Client;
 use crate::commands::{
-    amend, bisect, branch, checkout, checks, commit, config, context, diff, history, init, keygen,
-    land, merge, note, pick, rebase, reflog, reset, resolve, restore, review, search, session,
-    stash, status, watch, Ctx, Remote,
+    agent, amend, bisect, branch, checkout, checks, commit, config, context, diff, history, init,
+    keygen, land, merge, note, pick, rebase, reflog, reset, resolve, restore, review, search,
+    session, stash, status, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -168,6 +168,11 @@ pub enum Command {
     /// Start work on a task: declare your session and show its context.
     #[command(subcommand, after_help = help::WORK)]
     Work(context::WorkCmd),
+    /// Show who this token is: name, lineage, role, grants and expiry.
+    Whoami,
+    /// Make, list and revoke the child identities of agents you start.
+    #[command(subcommand, after_help = help::AGENT)]
+    Agent(agent::AgentCmd),
 }
 
 /// The command line definition with the help text of [`help`].
@@ -450,6 +455,8 @@ fn run_with(
             | Command::Review(_)
             | Command::Reviews(_)
             | Command::Checks(_)
+            | Command::Whoami
+            | Command::Agent(_)
     );
     if read_only && wc.is_err() {
         let token = resolve_token(cli.token.as_deref(), env_token().as_deref(), None);
@@ -540,6 +547,8 @@ fn read_only_cmd(cmd: &Command, r: &Remote) -> Result<i32> {
         Command::Review(c) => review::run(r, c),
         Command::Reviews(a) => review::list(r, a),
         Command::Checks(c) => checks::run(r, c),
+        Command::Whoami => agent::whoami(r),
+        Command::Agent(c) => agent::run(r, c),
         _ => unreachable!("not a read-only command"),
     }
 }

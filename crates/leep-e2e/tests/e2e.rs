@@ -1273,7 +1273,8 @@ fn review_owners_and_auto_approval_gate_landing_on_a_protected_ref() {
     assert!(status.contains("auto:comment_only"), "{status}");
     assert!(bob.ok(&wc_b, &["land"]).contains("Landed"));
 
-    // A code change needs alice. Bob's own approval does not count.
+    // A code change needs alice. Bob may not approve his own change at
+    // all: the refusal names the rule (ADR 0113), and nothing is stored.
     write(
         &wc_b,
         "src/lib.rs",
@@ -1281,7 +1282,18 @@ fn review_owners_and_auto_approval_gate_landing_on_a_protected_ref() {
     );
     bob.ok(&wc_b, &["commit", "-m", "code"]);
     let code = bob.tip(&wc_b);
-    bob.ok(&wc_b, &["review", "approve", "@"]);
+    let out = bob.run(&wc_b, &["review", "approve", "@"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "\"bob\" may not review a changeset created by itself (review lineage rule: self)"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    let out = bob.run(&wc_b, &["--json", "review", "approve", "@"]);
+    let e: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(e["error"]["server_code"], "review_lineage", "{e}");
     let out = bob.run(&wc_b, &["land"]);
     assert_eq!(out.status.code(), Some(1));
     // Guidance, not an error report: each waiting path, whom it needs and
@@ -1347,7 +1359,6 @@ fn review_owners_and_auto_approval_gate_landing_on_a_protected_ref() {
     write(&wc_b, "OWNERS", "alice\nbob\n");
     bob.ok(&wc_b, &["commit", "-m", "add bob"]);
     let own = bob.tip(&wc_b);
-    bob.ok(&wc_b, &["review", "approve", "@"]);
     let out = bob.run(&wc_b, &["land"]);
     assert!(
         stderr(&out).contains("PENDING  OWNERS  needs one of: alice (from OWNERS)"),
