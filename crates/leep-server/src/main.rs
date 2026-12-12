@@ -1380,6 +1380,7 @@ async fn run_gc(
         outln!("kept (within grace): {}", r.kept_by_grace);
         outln!("kept (unknown age): {}", r.kept_unknown_mtime);
         outln!("kept (recently claimed): {}", r.kept_by_claim);
+        outln!("expired claims pruned: {}", r.claims_pruned);
         outln!("mark segments: {}", r.mark_segments);
         outln!("retired mark segments condemned: {}", r.segments_condemned);
         outln!("derived segments: {}", r.derived_segments);

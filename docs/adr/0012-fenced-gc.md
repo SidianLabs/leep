@@ -4,7 +4,8 @@ condemnation rows in batches, since ADR 0033. Amended 2026-10-22 (ADR 0059
 section 11): `gc` refuses, rather than warns about, a `--fence` the request
 and statement timeouts it is given do not cover, unless `--unsafe-fence`;
 and condemn and collect hold the store-wide `gc` lease, so "no two GC runs
-overlap" is enforced instead of assumed
+overlap" is enforced instead of assumed. Amended 2026-12-12: condemn
+prunes expired `blob-claim-v1` rows (see "Pruning claims")
 Date: 2026-10-15
 
 ## Context
@@ -29,13 +30,14 @@ meta.
 | `blob-rescue-v1` | the condemnation time the writer observed, 8 bytes big-endian | uploads of a condemned blob; collect, for blobs a changeset references |
 | `blob-doom-v1` | condemnation time (8 bytes big-endian), then one state byte: 0 deleting, 1 abandoned, 2 deleted | collect |
 | `blob-doom-seen-v1` | the condemnation time a `deleted` doom answers, then when a collect first saw it (8 bytes big-endian each; added 2026-11-25, see "Pruning") | collect |
-| `blob-claim-v1` | unchanged (ADR 0008); now also written by every upload | `missing_blobs`, `put_blob` |
+| `blob-claim-v1` | unchanged (ADR 0008); now also written by every upload; deleted by condemn once expired (2026-12-12, see "Pruning claims") | `missing_blobs`, `put_blob` |
 
 A blob is **condemned** iff its condemnation time is strictly greater than its
 rescue value (or it has no rescue row). A condemnation is **blocked** while it
 is condemned, or while its doom row names the current condemnation time with
 state *deleting*. Absent rows mean "not condemned". Rows cannot be deleted, so
-they accumulate harmlessly: a re-condemnation is written strictly later than
+they accumulate harmlessly (until the amendments under "Pruning" and
+"Pruning claims" below, which delete only rows no reader needs any more): a re-condemnation is written strictly later than
 the previous one (`max(now, previous + 1)`), which makes any older rescue
 stale by construction.
 
@@ -196,6 +198,43 @@ steps back.
   prune is simply new. A rescue row an upload writes during a prune, or
   for a blob that is never deleted again, stays: it is inert without its
   condemnation, but nothing prunes it (a known, small leak).
+- Pruning claims (amended 2026-12-12). Every upload and every "present"
+  answer writes a `blob-claim-v1` row, and nothing deleted them, so they
+  grew with every blob ever stored or checked: about 6,000 rows, 0.9 MB on
+  Postgres, on an aged store (ADR 0105's census). Condemn is the only pass
+  whose decisions read them (`verify` checks their structure), and a
+  claim keeps a blob only while it is at or after `started_at - grace`.
+  Condemn now ends, after its listing and outside a dry run, by deleting
+  every claim older than `started_at - grace - fence`: claims this run
+  already ignored, with the fence as a margin for a later run whose clock
+  reads earlier (a GC host's clock stepping back, or a second GC host).
+  That margin is a choice, not something the safety argument above
+  provides: the skew the fence covers there is between servers and the GC
+  host, for the request bound; and `--unsafe-no-fence` leaves no margin
+  at all. The delete is `delete_derived_values` with the value listed,
+  one statement on the SQL stores, so a claim an upload or a dedup check
+  rewrites between the listing and the delete has a newer time and stays;
+  rewriting the same bytes would take a server clock more than a grace
+  behind, whose claim had already expired. Rows that do not decode stay
+  (`claimed_since` treats them as protecting; `verify` reports them).
+  Condemn holds the `gc` lease and checks it before each delete; a crash
+  or a lost lease part way leaves claims the next run prunes. Steady
+  state is one claim per blob uploaded or checked within the last grace
+  plus fence. No encoding or trait changes: the conditional delete
+  already exists on every backend (`check_cas_derived_contract`). The
+  report's `claims_pruned` counts them.
+
+  Claims are outside the safety argument above, which rests on
+  condemnations, rescues, the fence and the doom handshake: a changeset
+  never references a condemned blob, so no pruned claim can lose a
+  referenced one. A claim pruned too early costs a re-upload. A run with
+  a shorter grace than the next prunes claims of blobs it keeps for
+  other reasons (referenced, modified within its grace, unknown age, a
+  possibly live derived segment, a live mark segment); if such a blob is
+  an orphan with an old modification time by the next, longer-grace
+  run, that run may condemn it although a client was told it exists
+  within its grace. The client's commit then gets "missing blob", it
+  uploads the blob again, and the upload rescues it.
 
 ## Consequences
 - ADR 0008's residual race is closed under the stated assumptions; its other

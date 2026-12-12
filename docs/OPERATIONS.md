@@ -2485,6 +2485,19 @@ upload, by a changeset that referenced them during the fence, or by a newer
 write) and deleted. After a collect, a clients' dedup check on a deleted blob
 answers "missing" and the client uploads it.
 
+Condemn also deletes the `blob-claim-v1` rows it no longer honours: every
+upload and every "present" answer writes one, so without pruning they
+grow with every blob ever stored. A claim older than `--grace` plus
+`--fence` is deleted (`expired claims pruned` in the report; none in a
+dry run), and the rows left are those of blobs uploaded or checked within
+that window. A claim an upload rewrites while the prune runs keeps its new
+time; rows that do not decode are kept and reported by `verify`. On
+Postgres the space comes back after autovacuum. A one-off run with a
+shorter `--grace` than the usual one prunes more, so the next normal run
+may condemn a blob a client was recently told exists; that client gets
+"missing blob" and uploads it again. Nothing a changeset references is
+ever lost (ADR 0012, "Pruning claims").
+
 Signals: a burst of 400 "missing blob" right after a condemn is normal (clients
 retry by re-uploading); 409 on `PUT /v1/blobs/{hash}` means a collect was
 killed mid-delete of that blob, so run `leep-server gc collect` again; 408

@@ -167,6 +167,23 @@ impl MetaStore for Meta {
     async fn delete_derived_kind(&self, kind: &str) -> Result<u64> {
         self.0.delete_derived_kind(kind).await
     }
+    // GC prunes claims (condemn) and fence rows (collect) through these.
+    async fn delete_derived_keys(&self, kinds: &[&str], keys: &[Hash]) -> Result<u64> {
+        timed!(
+            self.1,
+            "delete_derived_keys",
+            keys.len(),
+            self.0.delete_derived_keys(kinds, keys).await
+        )
+    }
+    async fn delete_derived_values(&self, kind: &str, rows: &[(Hash, Bytes)]) -> Result<u64> {
+        timed!(
+            self.1,
+            "delete_derived_values",
+            rows.len(),
+            self.0.delete_derived_values(kind, rows).await
+        )
+    }
     async fn get_derived(&self, kind: &str, key: &Hash) -> Result<Option<Bytes>> {
         timed!(
             self.1,

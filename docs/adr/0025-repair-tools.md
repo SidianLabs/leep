@@ -155,7 +155,7 @@ its node.
 |---|---|
 | `signature-v1`, `review-v1` | attestations clients and reviewers submitted; nothing in history contains them |
 | `rebased-origin-v1` | written by `rebase` to link a server-made copy to its original; the copy's `extra` does not say which changeset the server rebased (a client can forge `leep.rebased_from`), and `land`'s retry detection (ADR 0021) and signature `via` depend on it |
-| `blob-claim-v1`, `blob-condemned-v1`, `blob-rescue-v1`, `blob-doom-v1`, `blob-doom-seen-v1` | the GC fence (ADR 0012). Dropping a rescue or doom row, or a claim a client relied on, can let a collect delete a blob a client was just told it may reuse; dropping doom-seen rows would only delay pruning, but they are fence bookkeeping too |
+| `blob-claim-v1`, `blob-condemned-v1`, `blob-rescue-v1`, `blob-doom-v1`, `blob-doom-seen-v1` | the GC fence (ADR 0012). Dropping a rescue or doom row, or a claim a client relied on, can let a collect delete a blob a client was just told it may reuse; dropping doom-seen rows would only delay pruning, but they are fence bookkeeping too. Condemn itself prunes claims once they have expired (ADR 0012, "Pruning claims") |
 | `history-node-v1` alone | `history-tree-v1` rows point at these nodes; drop `history-tree-v1`, which removes both |
 | the ref log | not derived: the only record of how refs moved |
 | any other name | unknown to this version, possibly written by a newer one |
