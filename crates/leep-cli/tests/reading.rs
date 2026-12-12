@@ -732,3 +732,109 @@ fn review_show_puts_request_status_and_stat_together() {
         Some(4)
     );
 }
+
+/// `review show --checkout DIR` writes the change's tree into a fresh
+/// working copy of its own and leaves the reviewer's alone: same files,
+/// same base, same ref, nothing untracked.
+#[test]
+fn review_show_checkout_leaves_the_reviewers_working_copy_alone() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let root = mock.seed(
+        None,
+        &[
+            ("a.txt", "one\n", FileKind::Regular),
+            ("Cargo.toml", "[workspace]\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    // The author's change, on a review ref the reviewer never switches to.
+    let change = mock.seed_on(
+        "review/x",
+        Some(root),
+        &[
+            ("a.txt", "two\n", FileKind::Regular),
+            ("src/new.rs", "fn main() {}\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let wc = init(&leep, &mock);
+    std::fs::write(wc.path().join("a.txt"), "mine\n").unwrap();
+    let status_before = leep.ok(wc.path(), &["status"]);
+
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().join("r");
+    let d = dir.to_str().unwrap();
+    let out = leep.ok(wc.path(), &["review", "show", "review/x", "--checkout", d]);
+    assert!(out.contains("Checked out "), "{out}");
+    assert!(out.contains("(3 files); your working copy"), "{out}");
+    assert!(out.contains("\n  cargo test --workspace\n"), "{out}");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n");
+    assert!(dir.join("src/new.rs").is_file());
+    // The scratch copy is a working copy at the change, clean.
+    let st = leep.ok(&dir, &["--json", "status"]);
+    let v: serde_json::Value = serde_json::from_str(&st).unwrap();
+    assert_eq!(v["changes"], serde_json::json!([]), "{st}");
+    let log = leep.ok(&dir, &["log", "-n", "1"]);
+    assert!(log.contains(&change.to_string()[..12]), "{log}");
+
+    // The reviewer's copy: same edit, same base, ref untouched.
+    assert_eq!(
+        std::fs::read_to_string(wc.path().join("a.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(leep.ok(wc.path(), &["status"]), status_before);
+    assert_eq!(head(&mock), root);
+    assert_eq!(mock.data.lock().unwrap().refs["review/x"], change);
+
+    // Not into a directory with files, nor inside a working copy.
+    let again = leep.run(wc.path(), &["review", "show", "review/x", "--checkout", d]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(
+        text(&again.stderr).contains("is not empty"),
+        "{}",
+        text(&again.stderr)
+    );
+    let inside = wc.path().join("scratch");
+    let bad = leep.run(
+        wc.path(),
+        &[
+            "review",
+            "show",
+            "review/x",
+            "--checkout",
+            inside.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        text(&bad.stderr).contains("inside the working copy"),
+        "{}",
+        text(&bad.stderr)
+    );
+    assert!(
+        !inside.exists(),
+        "a refused checkout leaves no directory behind"
+    );
+
+    // `--json` carries where it went.
+    let dir2 = scratch.path().join("j");
+    let v: serde_json::Value = serde_json::from_str(&leep.ok(
+        wc.path(),
+        &[
+            "--json",
+            "review",
+            "show",
+            "review/x",
+            "--checkout",
+            dir2.to_str().unwrap(),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(v["checkout"]["base"], change.to_string());
+    assert_eq!(v["checkout"]["written"], 3);
+    assert_eq!(
+        v["checkout"]["test"],
+        serde_json::json!(["cargo test --workspace"])
+    );
+}

@@ -134,7 +134,7 @@ fn refuse_changeset_ref(client: &Client, target_ref: &str) -> Result<()> {
 /// Put the directory back as `init` found it after a failed checkout: remove
 /// the files it wrote and the `.leep` it made. Otherwise a retry is refused,
 /// because the ref may have moved and those files now look untracked.
-fn undo_checkout(ctx: &Ctx, root: &std::path::Path, existed: &HashSet<String>) {
+pub(crate) fn undo_checkout(ctx: &Ctx, root: &std::path::Path, existed: &HashSet<String>) {
     for path in ctx.wc.state.files.keys().filter(|p| !existed.contains(*p)) {
         if let Ok(abs) = ctx.wc.abs_for_write(path) {
             if fs::remove_file(&abs).is_ok() {
