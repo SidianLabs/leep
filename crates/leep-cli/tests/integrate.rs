@@ -830,6 +830,30 @@ fn cherry_pick_copies_one_change_onto_the_base() {
     assert_eq!(env.main(), id);
 }
 
+/// A pick whose parent already is the base is taken as is: the server
+/// answers with the same id, and the base moves to it without a copy.
+#[test]
+fn cherry_pick_onto_its_own_parent_fast_forwards() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    let f = env
+        .mock
+        .seed_as("feature", "add c", Some(cs1), &[("c.txt", "c\n", REG)], &[]);
+    assert_eq!(ctx.wc.state.base, Some(cs1));
+
+    assert_eq!(
+        pick::cherry_pick(&mut ctx, &pick_args("feature")).unwrap(),
+        0
+    );
+    assert_eq!(ctx.wc.state.base, Some(f), "same id, no copy");
+    assert!(!env.changeset(f).extra.contains_key(EXTRA_REBASED_FROM));
+    assert_eq!(env.mock.data.lock().unwrap().rebases, [(f, cs1)]);
+    assert_eq!(read(&ctx, "c.txt"), "c\n");
+    assert!(status(&ctx.wc).unwrap().is_clean());
+    assert_eq!(env.main(), cs1, "no ref moves");
+}
+
 #[test]
 fn cherry_pick_refuses_merges_and_what_the_base_already_has() {
     let mut env = Env::new();
