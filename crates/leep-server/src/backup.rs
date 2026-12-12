@@ -711,13 +711,7 @@ pub fn find_snapshot(from: &Path, name: Option<&str>) -> Result<(PathBuf, Manife
         from.to_path_buf()
     } else {
         let snaps = from.join(SNAPSHOTS_DIR);
-        let rd = std::fs::read_dir(&snaps).map_err(|e| {
-            Error::Invalid(format!(
-                "{} is not a backup directory (no {}): {e}",
-                from.display(),
-                snaps.display()
-            ))
-        })?;
+        let rd = std::fs::read_dir(&snaps).map_err(|e| not_a_backup_dir(from, &snaps, &e))?;
         let mut sealed: Vec<String> = rd
             .flatten()
             .filter(|e| e.path().join(MANIFEST_FILE).is_file())
@@ -754,6 +748,82 @@ pub fn find_snapshot(from: &Path, name: Option<&str>) -> Result<(PathBuf, Manife
         )));
     }
     Ok((dir, manifest))
+}
+
+/// How many backup runs the "not a backup directory" error names.
+const RUNS_LISTED: usize = 5;
+
+/// The error for a `--from` without `snapshots/`. `backup --out
+/// /backup/<stamp>` run nightly leaves one backup directory per run under
+/// `/backup`, and that root is the natural thing to pass; name the runs found
+/// there and suggest the newest rather than pick one, since which run to
+/// restore is the operator's call.
+fn not_a_backup_dir(from: &Path, snaps: &Path, e: &std::io::Error) -> Error {
+    let runs = backup_runs_under(from);
+    let Some((newest, newest_sealed)) = runs.first() else {
+        return Error::Invalid(format!(
+            "{} is not a backup directory (no {}): {e}",
+            from.display(),
+            snaps.display()
+        ));
+    };
+    // A run is named by its folder; its newest snapshot is shown only when
+    // that name says something the folder's does not.
+    let shown: Vec<String> = runs
+        .iter()
+        .take(RUNS_LISTED)
+        .map(|(dir, sealed)| match sealed {
+            Some(s) if s == dir => dir.clone(),
+            Some(s) => format!("{dir} (newest snapshot {s})"),
+            None => format!("{dir} (no sealed snapshot)"),
+        })
+        .collect();
+    let more = match runs.len().saturating_sub(RUNS_LISTED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    let hint = match newest_sealed {
+        Some(_) => format!(
+            "; pass --from {} for the newest",
+            from.join(newest).display()
+        ),
+        None => String::new(),
+    };
+    Error::Invalid(format!(
+        "{} is not a backup directory (no {}) but holds {} backup run{}, newest first: {}{more}{hint}",
+        from.display(),
+        snaps.display(),
+        runs.len(),
+        if runs.len() == 1 { "" } else { "s" },
+        shown.join(", "),
+    ))
+}
+
+/// Child directories of `from` that are backup directories (hold
+/// `snapshots/`), newest first, with each one's newest sealed snapshot.
+/// Ordered by that snapshot's name (a UTC stamp, so it sorts by time) and
+/// not by the run folder's name, which the operator chose; runs with no
+/// sealed snapshot (failed or interrupted) go last.
+fn backup_runs_under(from: &Path) -> Vec<(String, Option<String>)> {
+    let Ok(rd) = std::fs::read_dir(from) else {
+        return Vec::new();
+    };
+    let mut runs: Vec<(String, Option<String>)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let snaps = std::fs::read_dir(e.path().join(SNAPSHOTS_DIR)).ok()?;
+            let newest = snaps
+                .flatten()
+                .filter(|s| s.path().join(MANIFEST_FILE).is_file())
+                .filter_map(|s| s.file_name().into_string().ok())
+                .max();
+            Some((name, newest))
+        })
+        .collect();
+    // `None` sorts below any `Some`, so reversing puts sealed runs first.
+    runs.sort_by(|a, b| (&b.1, &b.0).cmp(&(&a.1, &a.0)));
+    runs
 }
 
 /// What a snapshot's manifest and file must satisfy before anything reads it.
@@ -1127,5 +1197,96 @@ mod tests {
         assert_eq!(percent_decode("/a%20b/c%2Fd"), "/a b/c/d");
         assert_eq!(percent_decode("100%"), "100%");
         assert_eq!(percent_decode("%zz"), "%zz");
+    }
+
+    /// `--from` given the folder that holds one backup directory per run.
+    #[test]
+    fn a_root_of_backup_runs_is_refused_naming_the_newest_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let seal = |run: &str, snap: &str| {
+            let d = root.path().join(run).join(SNAPSHOTS_DIR).join(snap);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(MANIFEST_FILE), b"{}").unwrap();
+        };
+        // Run folder names that sort differently from their snapshots: the
+        // snapshot stamp decides which run is newest.
+        seal("b-mon", "20261207T020000Z");
+        seal("a-tue", "20261208T020000Z");
+        seal("a-tue", "20261201T020000Z");
+        seal("z-wed", "20261209T020000Z");
+        seal("c-thu", "20261210T020000Z");
+        seal("d-fri", "20261211T020000Z");
+        seal("e-sat", "20261212T020000Z");
+        // Interrupted: a snapshot without a manifest.
+        std::fs::create_dir_all(root.path().join("f-sun/snapshots/20261213T020000Z")).unwrap();
+        // Not backup runs.
+        std::fs::create_dir_all(root.path().join("lost+found")).unwrap();
+        std::fs::write(root.path().join("README"), b"x").unwrap();
+
+        let Err(Error::Invalid(msg)) = find_snapshot(root.path(), None) else {
+            panic!("a root of runs must be refused, not resolved to one run");
+        };
+        assert!(msg.contains("is not a backup directory"), "{msg}");
+        assert!(msg.contains("holds 7 backup runs, newest first: e-sat (newest snapshot 20261212T020000Z), d-fri"), "{msg}");
+        let order = ["e-sat", "d-fri", "c-thu", "z-wed", "a-tue"];
+        let at: Vec<usize> = order.iter().map(|r| msg.find(r).unwrap()).collect();
+        assert!(at.windows(2).all(|w| w[0] < w[1]), "{msg}");
+        assert!(msg.contains(" and 2 more"), "{msg}");
+        assert!(!msg.contains("b-mon") && !msg.contains("f-sun"), "{msg}");
+        assert!(!msg.contains("lost+found"), "{msg}");
+        let want = format!(
+            "; pass --from {} for the newest",
+            root.path().join("e-sat").display()
+        );
+        assert!(msg.ends_with(&want), "{msg}");
+
+        // The same with --snapshot: still refused, still pointed at a run.
+        assert!(matches!(
+            find_snapshot(root.path(), Some("20261212T020000Z")),
+            Err(Error::Invalid(m)) if m.contains("e-sat")
+        ));
+        // The suggested folder resolves to its newest snapshot (whose
+        // placeholder manifest is then rejected as unreadable).
+        let e = find_snapshot(&root.path().join("e-sat"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("bad manifest") && e.contains("20261212T020000Z"),
+            "{e}"
+        );
+
+        // A run with only failed snapshots is listed, last, never suggested.
+        let lone = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(lone.path().join("only/snapshots/20261213T020000Z")).unwrap();
+        let Err(Error::Invalid(msg)) = find_snapshot(lone.path(), None) else {
+            panic!("refused");
+        };
+        assert!(
+            msg.contains("1 backup run, newest first: only (no sealed snapshot)"),
+            "{msg}"
+        );
+        assert!(!msg.contains("--from"), "{msg}");
+
+        // `backup --out /backup/<stamp> --name <stamp>`: the stamp once.
+        let s = "20261214T020000Z";
+        let d = lone.path().join(s).join(SNAPSHOTS_DIR).join(s);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(MANIFEST_FILE), b"{}").unwrap();
+        let Err(Error::Invalid(msg)) = find_snapshot(lone.path(), None) else {
+            panic!("refused");
+        };
+        let want = format!(
+            "holds 2 backup runs, newest first: {s}, only (no sealed snapshot); \
+             pass --from {} for the newest",
+            lone.path().join(s).display()
+        );
+        assert!(msg.ends_with(&want), "{msg}");
+
+        // A folder with no runs keeps the plain error.
+        let empty = tempfile::tempdir().unwrap();
+        let Err(Error::Invalid(msg)) = find_snapshot(empty.path(), None) else {
+            panic!("refused");
+        };
+        assert!(!msg.contains("backup run"), "{msg}");
     }
 }
