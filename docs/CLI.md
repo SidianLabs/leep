@@ -329,7 +329,7 @@ changeset the token created; reading needs any token.
 
 | Command | Effect |
 |---|---|
-| `leep checks post REV CHECK pass\|fail [--url URL] [-m SUMMARY]` | Record a result for `REV` (resolved to an id first: post for the changeset you tested). Prints `Recorded CHECK OUTCOME on ID`, and `green/REF moved to ID` for each known-good ref it promoted. A rerun replaces the earlier result. |
+| `leep checks post REV CHECK pass\|fail [--url URL] [-m SUMMARY]` | Record a result for `REV` (resolved to an id first: post for the changeset you tested). Prints `Recorded CHECK OUTCOME on ID`, and `green/REF moved to ID` for each known-good ref it promoted. A rerun replaces the earlier result. Needs a token whose tokens-file entry's `checks` lists `CHECK`, and never for a changeset that token created; the refusal (exit 1) names the checks the token may post. |
 | `leep checks status [REV]` | The results on `REV` (default `@`): `OUTCOME CHECK by TOKEN TIME URL`, then `known good on REF` for each green ref that holds it. |
 | `leep checks ref [REF]` | Where `REF` (default: the target ref) stands: its head, `green/REF` and how many changesets it is behind, the required checks, `REF is red since ID (CHECK)` when the head fails a required check, then the head's own results (`head:` and one `OUTCOME CHECK by TOKEN TIME URL` line each, or `head: no check results`), so a ref without a policy, such as a review ref CI runs on, shows its verdict too. Exit 1 when red; a failed result on a ref without required checks is shown, never red. |
 | `leep checks culprits [REF] [--bad REV] [--good REV] [-n N] [--before SEQ]` | The suspects for a failure: the lands in the range above `--good` (default `green/REF`) up to the one that brought `--bad` (default the head), newest first, with ref log `seq`, id, who created it (or landed it), title, agent model and the paths changed. `-n` caps the page (100, at most 500); a full page ends with `(more: add --before SEQ)`. |
@@ -679,6 +679,14 @@ print their normal JSON result and exit 5 rather than an error.
   wrong; 5 means resolve the conflicts (`leep status` lists them) and commit,
   or for a lost race, retry; 6 means the work is already recorded; 7 means
   a `--wait` found nothing yet, so wait again.
+- **Do not run `leep checks post` on your own work.** Posting a check needs
+  a token whose tokens-file entry lists that check (a CI token; agent tokens
+  list none), and no token may post for a changeset it created, so an agent
+  gets exit 1 with `token may not post check ...` naming what its token may
+  post. Ask CI to run the check, and record what you ran yourself with
+  `leep commit --agent-tests "<commands and results>"` (or
+  `LEEP_AGENT_TESTS`), or in a note: `leep note add --changeset @ --kind
+  finding -t "local checks" -b "..."`.
 - **Leep never prompts** and never reads stdin, so it is safe to run with a
   closed or redirected stdin.
 - **Check out only what you need.** `leep init` downloads every file, which

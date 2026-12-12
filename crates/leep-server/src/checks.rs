@@ -222,6 +222,35 @@ fn forbidden(why: &str) -> Response {
     auth::reject(StatusCode::FORBIDDEN, error_code::FORBIDDEN, why)
 }
 
+/// What to do instead of posting: the refusals below say it, because agents
+/// hit them by running `leep checks post` on their own work.
+const OTHERWISE: &str = "ask CI to run the check on the changeset (CI posts results with a \
+                         token whose \"checks\" lists it); record a local run with \
+                         `leep commit --agent-tests` (LEEP_AGENT_TESTS) or a note \
+                         (`leep note add --changeset ID`)";
+
+/// The refusal for a check name the token's allow-list lacks, naming what it
+/// may post so the caller does not have to ask an operator.
+fn not_allowed(check: &str, allowed: &[String]) -> String {
+    let may = if allowed.is_empty() {
+        "this token may post no checks (its tokens-file entry has no \"checks\")".to_string()
+    } else {
+        format!("this token may post only {}", quoted(allowed))
+    };
+    format!(
+        "token may not post check {check:?}: {may}; no token may post for a changeset it \
+         created. Instead, {OTHERWISE}"
+    )
+}
+
+fn quoted(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|n| format!("{n:?}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub(crate) async fn post(
     State(repo): S,
     Extension(config): Cfg,
@@ -236,10 +265,7 @@ pub(crate) async fn post(
     };
     // Before any read: who may say what is the tokens file's call.
     if !who.checks.contains(&req.check) {
-        return Ok(forbidden(&format!(
-            "token may not post check {:?}: its tokens-file entry's \"checks\" does not list it",
-            req.check
-        )));
+        return Ok(forbidden(&not_allowed(&req.check, &who.checks)));
     }
     let check = Check {
         check: req.check,
@@ -263,9 +289,9 @@ pub(crate) async fn post(
         .filter_map(|b| CreatedBy::decode(&b).ok())
         .any(|c| c.principal == who.name)
     {
-        return Ok(forbidden(
-            "a token may not post check results for a changeset it created",
-        ));
+        return Ok(forbidden(&format!(
+            "a token may not post check results for a changeset it created. Instead, {OTHERWISE}"
+        )));
     }
     // CI attests what is on a ref; a result for a changeset nowhere would
     // only pin it against GC. Policy refs first, the common case.
