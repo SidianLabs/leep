@@ -460,14 +460,7 @@ impl Walk {
             if !self.see(tree_id) {
                 continue;
             }
-            let base = match old_id {
-                o if o != NO_ID && o != tree_id => o,
-                _ => self.last_at.get(&path).copied().unwrap_or(NO_ID),
-            };
-            let base = match self.stored_base(base) {
-                b if b == tree_id => NO_ID,
-                b => b,
-            };
+            let previous = self.last_at.get(&path).copied().unwrap_or(NO_ID);
             let tree = *self.ids.hash(tree_id);
             self.last_at.insert(path.clone(), tree_id);
             if tree == empty {
@@ -478,13 +471,6 @@ impl Walk {
             let unstored = self.unstored.contains_key(&tree);
             if !want && !unstored && !descend(&tree) {
                 continue;
-            }
-            // A derived node `wanted` accepts was stored since (by a
-            // materialized tip that shares it, say): listed as any other.
-            if want {
-                self.objects.push((tree_id, base));
-            } else if unstored {
-                self.unstored_base.insert(tree_id, base);
             }
             // Shared: the parent's node read here is usually the node the
             // parent's own walk just read.
@@ -508,6 +494,25 @@ impl Walk {
                     }
                 }
             };
+            // A parent's node that could not be read is no base: the
+            // repack, and a consolidation measuring its gain, would fail to
+            // read it too.
+            let base = match old_id {
+                o if o != NO_ID && o != tree_id && old_node.is_some() => o,
+                o if o == previous => NO_ID,
+                _ => previous,
+            };
+            let base = match self.stored_base(base) {
+                b if b == tree_id => NO_ID,
+                b => b,
+            };
+            // A derived node `wanted` accepts was stored since (by a
+            // materialized tip that shares it, say): listed as any other.
+            if want {
+                self.objects.push((tree_id, base));
+            } else if unstored {
+                self.unstored_base.insert(tree_id, base);
+            }
             for item in node.entries() {
                 let (name, entry) = item?;
                 let child_path = if path.is_empty() {
@@ -963,8 +968,10 @@ mod tests {
     }
 
     /// The same for the root of a changeset at the boundary, whose child is
-    /// walked: it is only lost as a base, and the walk says it was cut
-    /// short (the gain it finds is an under-count).
+    /// walked: it is only lost as a base, for the child's files and for its
+    /// own node too (a repack, or a consolidation measuring its gain, could
+    /// not read it either), and the walk says it was cut short (the gain it
+    /// finds is an under-count).
     #[tokio::test]
     async fn a_failed_read_of_a_parent_root_loses_it_as_a_base() {
         let r = Repo::new(
@@ -977,13 +984,17 @@ mod tests {
         set_ref(&r, "main", tip).await;
         let loose: HashSet<Hash> = stored(&r).await.difference(&packed).copied().collect();
         let is_loose = |h: &Hash| loose.contains(h);
-        let cold = failing_copy(&r, r.root_tree(base).await.unwrap()).await;
+        let unreadable = r.root_tree(base).await.unwrap();
+        let cold = failing_copy(&r, unreadable).await;
         let order = pack_order_where(&cold, &is_loose, &is_loose, usize::MAX)
             .await
             .unwrap();
         assert_eq!((order.changesets, order.truncated), (1, true));
         let base_of: HashMap<Hash, Option<Hash>> = order.objects.iter().collect();
         assert_eq!(base_of[&Hash::of_blob(b"2")], None, "its base is lost");
+        let root = r.root_tree(tip).await.unwrap();
+        assert_eq!(base_of[&root], None, "the unreadable node is no base");
+        assert!(order.objects.iter().all(|(_, b)| b != Some(unreadable)));
         assert_eq!(base_of.len(), loose.len());
     }
 
