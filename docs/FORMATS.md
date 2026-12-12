@@ -139,7 +139,15 @@ an older server answers 400 to it. The API additions
 (`/v1/changesets/{id}/reviews`, `/v1/changesets/{id}/review-status`) only add
 endpoints and types. `POST .../reviews` gained optional `reviewer` and `source`
 (403 unless the token has `"review_for": true`), and each `GET .../reviews`
-entry gained optional `source` and `via`.
+entry gained optional `source` and `via`. An approve or reject by the
+changeset's recorded creator (`created-by-v1`, through rebases), its ancestor
+or its descendant identity (ADR 0112: a delegated identity is named
+`<parent>/<name>`), and by its sibling when the policy's `lineage.siblings`
+is set, is refused 403 `review_lineage` with a message ending
+`(review lineage rule: self|ancestor|descendant|sibling)`; nothing is
+stored. A withdrawal is never refused. `POST /v1/review-requests` refuses a
+`reviewers` entry of that lineage the same way, and leaves such owners out
+of its default reviewers.
 
 **`OWNERS` file** (any directory of the tree; a regular or executable file,
 symlinks are ignored; at most 1 MiB): one owner name per line, where a name is
@@ -173,7 +181,8 @@ rejected, every field optional):
 { "refs": ["main"],
   "auto_approve": ["comment_only", "whitespace_only", "docs_only"],
   "docs_globs": ["**/*.md", "docs/**"],
-  "identical_only_globs": ["**/Cargo.lock"] }
+  "identical_only_globs": ["**/Cargo.lock"],
+  "lineage": { "siblings": false } }
 ```
 `refs` are refs that require review (added to `--require-review`);
 `auto_approve` names the rules that approve a path without a human;
@@ -184,6 +193,10 @@ selected by file extension (case-insensitive).
 same kind naming paths whose verdicts carry only to identical changes; an
 older server refuses a file with the key (at startup, or keeps its old
 config on reload).
+`lineage.siblings` (ADR 0112, default false) also refuses verdicts from
+identities with the same parent as the changeset's creator; the creator, its
+ancestors and descendants are always refused. An older server refuses a file
+with the key.
 
 ## Code search index (new derived kinds, no other format change)
 
@@ -1070,13 +1083,17 @@ Added:
   `limit` → `SessionsResponse {sessions, next?}`), `GET /v1/sessions/{id}`
   and `DELETE /v1/sessions/{id}` (→ `SessionEntry`). An entry is `{id,
   principal, session, agent_model?, untrusted: {title, approach}, task_key?,
-  target_ref?, base?, head?, origin, state, created, last_seen, expires?,
-  ended?, landed_as?, scope, claims, touched}`: text another agent wrote is
+  target_ref?, base?, head?, origin, state, stale?, created, last_seen,
+  expires?, ended?, landed_as?, scope, claims, touched}`: text another agent wrote is
   under `untrusted`, and `state` and `origin` are strings a client shows as
   they are when it does not know them. Every field a client may omit has a
   default, and every optional answer field is omitted when absent. A server
   without sessions (`--sessions off`, or older) answers the routes 404.
 - Error code `too_many_sessions` (400).
+- `SessionEntry::stale` (ADR 0112, omitted when false): an `idle` session
+  quiet past the server's `--session-stale-after` (default 2h). It raises no
+  path notices (claims included) and `leep who` lists it apart; it lives
+  until it expires as before. Older servers never send it.
 
 ## Overlap notices (additive API, store trait method, ADR 0096)
 
@@ -2217,6 +2234,7 @@ client treats an unknown or absent code by its HTTP status.
 | 400 | `invalid` | any other bad request (also `405`) |
 | 401 | `unauthorized` | no token, or an unknown one |
 | 401 | `token_expired` | a known token past its `expires` (ADR 0007): fetch a new one; retrying will not help |
+| 403 | `review_lineage` | an approve or reject (or a review request naming a reviewer) from the changeset creator's own lineage: itself, an ancestor or a descendant, or a sibling when the policy says so; the message names the rule (ADR 0112) |
 | 403 | `forbidden` | a `read` token on a write, a `"review": false` token posting a review, or a session or note changed by a principal not its own |
 | 404 | `ref_missing` | a land onto a missing ref with `create: false` (ADR 0036) |
 | 404 | `not_found` | anything else that does not exist |

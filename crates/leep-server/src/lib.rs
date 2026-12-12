@@ -26,6 +26,7 @@ pub mod protect;
 pub mod read_limits;
 pub mod reload;
 pub mod review;
+mod review_lineage;
 mod review_requests;
 pub mod search_retention;
 pub mod sessions;
@@ -1190,6 +1191,15 @@ async fn add_review(
         None => who.name.clone(),
     };
     leep_core::review::check_source(req.source.as_deref().unwrap_or_default())?;
+    // A verdict from the creator's own lineage is refused, naming the rule
+    // (ADR 0113). Withdrawing one stays allowed: it only takes a verdict
+    // back.
+    if req.verdict != leep_core::review::Verdict::Withdrawn {
+        let siblings = review_lineage::siblings(&config);
+        if let Some(why) = review_lineage::check(&repo, id, &reviewer, siblings).await? {
+            return Ok(review_lineage::forbidden(&why));
+        }
+    }
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);

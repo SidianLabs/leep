@@ -643,6 +643,13 @@ struct Args {
     /// lands here (ADR 0096).
     #[arg(long, env = "LEEP_DEFAULT_REF", default_value = "main")]
     default_ref: String,
+    /// How long an idle session may stay quiet before it is stale: `leep
+    /// who` lists it as stale, and it raises no path notices (its claims
+    /// included), though it lives until it expires (24h). Sessions of agents
+    /// that died or moved on otherwise warn everyone near their claims for
+    /// a day. `off` keeps idle sessions warning until they expire.
+    #[arg(long, env = "LEEP_SESSION_STALE_AFTER", default_value = "2h", value_parser = parse_duration_or_off)]
+    session_stale_after: DurationOrOff,
     /// Leave a create's tree nodes out of the blob store and derive them
     /// when read (ADR 0069): a create then writes no tree node, and a land
     /// stores the tree of a changeset the ref moves to as it is. The answers
@@ -2521,6 +2528,10 @@ async fn run() -> anyhow::Result<()> {
     leep_core::refname::validate(&args.default_ref)
         .map_err(|e| anyhow::anyhow!("--default-ref: {e}"))?;
     repo = repo.with_default_ref(&args.default_ref);
+    repo = repo.with_session_stale_after(match args.session_stale_after {
+        DurationOrOff::Off => 0,
+        DurationOrOff::For(d) => d.as_secs().max(1) as i64,
+    });
     if repo.coord().is_some() {
         tracing::info!(
             notices = args.notices == Switch::On,

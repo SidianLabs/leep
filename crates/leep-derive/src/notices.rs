@@ -1031,6 +1031,17 @@ impl Repo {
         self.notices_on && self.coord.is_some()
     }
 
+    /// An idle session quiet for `secs` is stale: listed as such and
+    /// raising no path notices (`--session-stale-after`); 0 never.
+    pub fn with_session_stale_after(mut self, secs: i64) -> Self {
+        self.session_stale_after = secs.max(0);
+        self
+    }
+
+    pub fn session_stale_after(&self) -> i64 {
+        self.session_stale_after
+    }
+
     /// Take `name` as the ref work lands on when a session names none
     /// (`--default-ref`, default `main`).
     pub fn with_default_ref(mut self, name: &str) -> Self {
@@ -1125,7 +1136,10 @@ impl Repo {
         // at the highest level below `claimed` its sessions meet me at.
         let mut crowd: BTreeMap<&str, (usize, BTreeSet<u64>, NoticeLevel)> = BTreeMap::new();
         for r in &rows {
+            // A stale session is most likely left over: its claims and
+            // scope no longer warn anyone.
             if r.session.state_at(now) == SessionState::Expired
+                || r.session.is_stale_at(now, self.session_stale_after)
                 || same_agent_and_task(s, &r.session)
             {
                 continue;

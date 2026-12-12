@@ -283,20 +283,23 @@ pub fn join_wait_values(args: Vec<OsString>) -> Vec<OsString> {
     out
 }
 
-/// A `--wait` duration: seconds, or a number with `s`, `m` or `h`.
+/// A `--wait` duration: seconds, or a number with `s`, `m`, `h` or `d`.
 pub fn parse_secs(s: &str) -> std::result::Result<u64, String> {
     let (num, unit) = match s.char_indices().last() {
-        Some((i, c @ ('s' | 'm' | 'h'))) => (&s[..i], c),
+        Some((i, c @ ('s' | 'm' | 'h' | 'd'))) => (&s[..i], c),
         _ => (s, 's'),
     };
     let n: u64 = num
         .parse()
         .ok()
         .filter(|_| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or_else(|| format!("{s:?} is no duration: give seconds, or a number with s, m or h"))?;
+        .ok_or_else(|| {
+            format!("{s:?} is no duration: give seconds, or a number with s, m, h or d")
+        })?;
     let mul = match unit {
         'm' => 60,
         'h' => 3600,
+        'd' => 86_400,
         _ => 1,
     };
     n.checked_mul(mul)
@@ -648,13 +651,14 @@ mod tests {
     }
 
     #[test]
-    fn durations_take_seconds_minutes_and_hours() {
+    fn durations_take_seconds_minutes_hours_and_days() {
         assert_eq!(parse_secs("90"), Ok(90));
         assert_eq!(parse_secs("90s"), Ok(90));
         assert_eq!(parse_secs("2m"), Ok(120));
         assert_eq!(parse_secs("1h"), Ok(3600));
+        assert_eq!(parse_secs("5d"), Ok(5 * 86_400));
         assert_eq!(parse_secs("0"), Ok(0));
-        for bad in ["", "m", "-5", "+5", "1.5", "abc", "5d", "1 m"] {
+        for bad in ["", "m", "d", "-5", "+5", "1.5", "abc", "5w", "1 m"] {
             assert!(parse_secs(bad).is_err(), "{bad}");
         }
     }

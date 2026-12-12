@@ -105,9 +105,9 @@ fn who_hints_at_starting_and_ending_sessions() {
         .as_u64()
         .unwrap();
 
-    // zed's other session is marked with its principal and key; being
-    // active, it may be another agent on zed's token, so it is not
-    // offered for ending (ADR 0112). bo's is not marked.
+    // zed's other session is marked with its principal and key; it may be
+    // another agent on zed's token, so it is never offered for ending
+    // (ADR 0112, 0113). bo's is not marked.
     let text = ok(&zed_t, Some("zed-new"), &["who", "--overlaps"]);
     let line = |needle: &str| {
         text.lines()
@@ -117,8 +117,8 @@ fn who_hints_at_starting_and_ending_sessions() {
     };
     assert!(
         line("\"an earlier run\"").ends_with(
-            "(same principal \"zed\", key \"zed-old\", active: likely another agent sharing \
-             your token; do not end it, coordinate)"
+            "(same principal \"zed\", key \"zed-old\": likely another agent sharing your \
+             token; do not end it, coordinate)"
         ),
         "{text}"
     );
@@ -135,7 +135,7 @@ fn who_hints_at_starting_and_ending_sessions() {
             .to_string()
     };
     assert!(
-        header("zed-old").contains("(same principal \"zed\", key \"zed-old\", active"),
+        header("zed-old").contains("(same principal \"zed\", key \"zed-old\": likely"),
         "{who}"
     );
     assert!(header("zed-new").ends_with("(this session)"), "{who}");

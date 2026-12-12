@@ -361,6 +361,12 @@ pub mod error_code {
     /// cover what the request would land, move or attest; the message names
     /// the rule and the scope.
     pub const OUT_OF_SCOPE: &str = "out_of_scope";
+    /// 403: a verdict from the changeset's own creator, or from its
+    /// ancestor or descendant identity (and sibling, when the review policy
+    /// says so), or a review request asking one of them
+    /// ([`crate::lineage::REVIEW_LINEAGE_MARKER`], ADR 0113). The message
+    /// names the rule. Ask someone outside the author's lineage.
+    pub const REVIEW_LINEAGE: &str = "review_lineage";
     /// 404: a land onto a missing ref with `create: false`
     /// ([`crate::refname::MISSING_REF_MARKER`]).
     pub const REF_MISSING: &str = "ref_missing";
@@ -416,6 +422,7 @@ pub mod error_code {
         TOKEN_REVOKED,
         FORBIDDEN,
         OUT_OF_SCOPE,
+        REVIEW_LINEAGE,
         REF_MISSING,
         NOT_FOUND,
         TIMEOUT,
@@ -1383,6 +1390,11 @@ pub struct SessionEntry {
     /// `abandoned` or `expired`. A client shows a state it does not know as
     /// it is.
     pub state: String,
+    /// An `idle` session quiet past the server's `--session-stale-after`
+    /// (default 2 hours): most likely left over, it raises no path notices,
+    /// claims included. Absent (false) from older servers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
     /// Unix seconds.
     pub created: i64,
     pub last_seen: i64,

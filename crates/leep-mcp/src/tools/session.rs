@@ -468,6 +468,7 @@ mod tests {
             head: None,
             origin: "declared".into(),
             state: "active".into(),
+            stale: false,
             created: 1,
             last_seen: 1,
             expires: None,
