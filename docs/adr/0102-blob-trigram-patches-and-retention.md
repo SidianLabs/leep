@@ -271,8 +271,8 @@ safety net first: a current head whose filters are gone must get them back
 without waiting for a search. On a server that warms the search index
 (`--indexing local`, or `lease` with the search group among its
 `--index-kinds`; warming on; `--warm-search`), the backfill
-now asks, for the roots of the current heads it has not checked, whether
-their filters are stored (`derived_present`, keys only, segments
+now asks, every pass, for the root of every current head (checked
+before or not), whether their filters are stored (`derived_present`, keys only, segments
 included) and derives a missing one as the warmer does (`tree_row_after`
 the first parent's tree), which stores its subtree's missing filters and
 rows. A stored filter means its whole subtree is stored, so only roots are
@@ -295,7 +295,10 @@ checked is not enough:
 - Every pass asks about every current root's filter in one keys-only
   read, remembered or not, and a root whose filter is missing is checked
   again. A pass that would be skipped because nothing moved runs when one
-  is missing.
+  is missing. This brings back filters a drop that finished removed; a
+  drop stopped part way can leave a root's filter over missing
+  descendants, which a check of roots only does not notice, so the
+  operator runs the drop again to the end.
 - Below a root whose derivation failed, directories remembered as checked
   are asked again.
 - What the backfill remembers is forgotten once a day (when a pass is

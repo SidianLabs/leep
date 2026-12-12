@@ -2344,7 +2344,9 @@ Use index leases instead (ADR 0058):
   away for longer, restart the servers with `--search-retention off` (a
   pass stopped part way leaves the lease live for up to 60 s). No pass runs while the
   drop holds it, and the drop gives it back as soon as it ends, refused or
-  failed included.
+  failed included. Run the drop with a `leep-server` binary at least as
+  new as the servers': an older one does not take the search retention's
+  lease, so a pass could race it.
 
 ## Bulk loads and planner statistics (Postgres)
 
@@ -3828,9 +3830,11 @@ head's root directory filter is stored and derives a missing one, with its
 subtree's missing filters and rows, as the warmer would
 (`leep_search_retention_rows_total{kind="tree-trigrams-v2",outcome="backfilled"}`).
 Every current root is asked about every pass, so filters removed since
-(by `repair drop`, or by an expiry on another server) come back even for
-a head checked before; the nodes it remembers as checked are forgotten
-once a day, so blob rows removed under stored filters are found too. The
+(by a `repair drop` that finished, or by an expiry on another server) come
+back even for a head checked before. A drop stopped part way can leave a
+root's filter over missing descendants, which the backfill, asking only
+roots, does not notice: run the drop again to the end. The nodes it
+remembers as checked are forgotten once a day, so blob rows removed under stored filters are found too. The
 rows its filter derivations write count against the same 4,096; past
 them it leaves the rest to the next pass, and the pass still deletes. The
 4,096 is a soft bound: it is asked before each write batch, and a batch
