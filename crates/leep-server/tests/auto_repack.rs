@@ -1104,7 +1104,8 @@ async fn a_delta_run_reports_a_walk_cut_short() {
 }
 
 /// A consolidation walk stopped only by its changeset limit is exact for
-/// the newest history, and a walk again would cover the same: unlike one
+/// the changesets it took, and a walk again from the same refs takes the
+/// same ones: unlike one
 /// cut short by damage, it is remembered. Its figure stands past the
 /// back-off a walk cut short gets, and the pack a run writes from it is
 /// not walked again.

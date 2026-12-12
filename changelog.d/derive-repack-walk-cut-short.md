@@ -6,8 +6,9 @@
   A missing parent node now also marks the walk as cut short.
 - **Changed.** A walk stopped by `walk_limit` with history left says so
   (`PackOrder::limited`). Consolidation still remembers its figure, as a
-  walk again covers the same newest history, and logs once per largest
-  pack that frames past the limit wait for `leep-server repack --full`.
+  walk again from the same refs takes the same changesets, and logs once
+  per largest pack that frames past the limit wait for
+  `leep-server repack --full`.
 - **Added.** The automatic delta repack logs a walk cut short (by
   damage, the cap on derived nodes, or the limit) and counts it in
   `leep_repack_auto_walks_truncated_total` (consolidation in

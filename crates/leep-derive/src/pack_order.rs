@@ -41,9 +41,9 @@ pub struct PackOrder {
     /// node it could not read as a base. Not a figure to remember.
     pub truncated: bool,
     /// The walk reached its changeset limit with more history to walk.
-    /// What it found is exact for the newest `limit` changesets, and a
-    /// walk again finds no more, so unlike `truncated` its figures may be
-    /// remembered.
+    /// What it found is exact for the `limit` changesets it took, and a
+    /// walk again from the same refs takes the same ones, depth first, and
+    /// finds no more, so unlike `truncated` its figures may be remembered.
     pub limited: bool,
 }
 

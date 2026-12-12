@@ -120,9 +120,16 @@ down the nodes a derivation from the nearest stored tree builds:
 - A walk stopped by `walk_limit` with a changeset it would have taken
   left says so apart (`PackOrder::limited`). It is logged and counted
   like a walk cut short, but its figures are remembered: they are exact
-  for the newest `walk_limit` changesets, and a walk again would cover the
-  same ones. The server logs once per largest pack that whole frames past
-  the limit stay whole until a `leep-server repack --full`.
+  for the `walk_limit` changesets it took, and a walk again from the same
+  refs (depth first) takes the same ones. The server logs once per
+  largest pack that whole frames past the limit stay whole until a
+  `leep-server repack --full`.
+  In one narrow case a walk stopped only by the limit can still read as
+  truncated: with history past the limit, a lazy parent just past it
+  whose sub-node has been evicted from both the lazy node cache and
+  `node_origins` no longer derives, and is lost as a base. The walk then
+  backs off as a walk cut short does, until a later walk does not meet
+  that node; it is transient and bounded by the 6-hour back-off.
 
 The cost a walk adds is one read per root where it would have stopped,
 and one derivation per lazy head, which reads the stored directories on

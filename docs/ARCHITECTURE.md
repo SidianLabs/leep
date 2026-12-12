@@ -1404,7 +1404,7 @@ flagged (`PackOrder::truncated`), logged and counted: its figures are not
 remembered for the pack and stand only for a back-off (as a failed
 walk's). A walk stopped by `walk_limit` is flagged apart
 (`PackOrder::limited`), logged and counted, but remembered: a walk again
-covers the same newest history. The largest pack's own history (up to
+from the same refs takes the same changesets. The largest pack's own history (up to
 `walk_limit` changesets) is walked once per pack and process, or again
 after a back-off if cut short, which finds frames older
 merges left whole next to their bases, so upgraded stores need no manual
