@@ -11,9 +11,9 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::cache::Cache;
 use crate::client::Client;
 use crate::commands::{
-    amend, bisect, branch, checkout, checks, commit, config, context, diff, history, init, keygen,
-    land, merge, note, pick, rebase, reflog, reset, resolve, restore, review, search, session,
-    stash, status, watch, Ctx, Remote,
+    amend, auth, bisect, branch, checkout, checks, commit, config, context, diff, history, init,
+    keygen, land, merge, note, pick, rebase, reflog, reset, resolve, restore, review, search,
+    session, stash, status, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -74,6 +74,9 @@ pub enum Command {
     /// Read or set Leep's own settings (the author of new changesets).
     #[command(after_help = help::CONFIG)]
     Config(config::ConfigArgs),
+    /// Log in to a server once for this user, and see who you are.
+    #[command(subcommand, after_help = help::AUTH)]
+    Auth(auth::AuthCommand),
     /// Record local changes as a changeset.
     #[command(after_help = help::COMMIT)]
     Commit(commit::CommitArgs),
@@ -346,10 +349,26 @@ fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
     if let Command::Config(args) = &cli.command {
         return config::run(args, cli.json);
     }
+    if let Command::Auth(c) = &cli.command {
+        let wc = WorkCopy::discover(&std::env::current_dir()?).ok();
+        let env = env_token();
+        let ctx = auth::AuthCtx {
+            server: cli
+                .server
+                .clone()
+                .or_else(|| wc.as_ref().map(|w| w.config.server.clone())),
+            flag: cli.token.as_deref(),
+            env: env.as_deref(),
+            working_copy: wc.as_ref().and_then(|w| w.config.token.as_deref()),
+            json: cli.json,
+        };
+        return auth::run(c, &ctx);
+    }
     let cache = Cache::from_env()?;
     if let Command::Init(args) = &cli.command {
         let server = cli.server.as_deref().unwrap_or(DEFAULT_SERVER);
-        let token = resolve_token(cli.token.as_deref(), env_token().as_deref(), None);
+        let token = resolve_token(cli.token.as_deref(), env_token().as_deref(), None)
+            .or_else(|| auth::stored_token(server));
         // Only an explicit `--token` is persisted, never an ambient env var.
         let store = cli.token.as_deref().is_some_and(|t| !t.trim().is_empty());
         return init::run(args, server, token, store, cache, cli.json).map(|(_, code)| code);
@@ -378,7 +397,9 @@ fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
             env_token().as_deref(),
             wc.as_ref().and_then(|w| w.config.token.as_deref()),
         );
-        let client = Client::with_token(&server_for(wc.as_ref())?, token.as_deref())
+        let server = server_for(wc.as_ref())?;
+        let token = token.or_else(|| auth::stored_token(&server));
+        let client = Client::with_token(&server, token.as_deref())
             .with_session(session::session_key(None, wc.as_ref()).as_deref())
             .with_notice_sink(sink.clone());
         let target_ref = wc
@@ -421,8 +442,10 @@ fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
             | Command::Checks(_)
     );
     if read_only && wc.is_err() {
-        let token = resolve_token(cli.token.as_deref(), env_token().as_deref(), None);
-        let client = Client::with_token(&server_for(None)?, token.as_deref())
+        let server = server_for(None)?;
+        let token = resolve_token(cli.token.as_deref(), env_token().as_deref(), None)
+            .or_else(|| auth::stored_token(&server));
+        let client = Client::with_token(&server, token.as_deref())
             .with_session(session::session_key(None, None).as_deref())
             .with_notice_sink(sink.clone());
         let remote = Remote {
@@ -441,10 +464,12 @@ fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
         env_token().as_deref(),
         wc.config.token.as_deref(),
     );
+    let server = server_for(Some(&wc))?;
+    let token = token.or_else(|| auth::stored_token(&server));
     // Every request is a heartbeat of the agent's session (ADR 0095), and
     // a commit names where it is meant to land, so a session inferred from
     // it hears of lands there.
-    let client = Client::with_token(&server_for(Some(&wc))?, token.as_deref())
+    let client = Client::with_token(&server, token.as_deref())
         .with_session(session::session_key(None, Some(&wc)).as_deref())
         .with_target_ref(Some(&wc.config.target_ref))
         .with_notice_sink(sink.clone());
@@ -466,7 +491,7 @@ fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
         _ => {}
     }
     match &cli.command {
-        Command::Init(_) | Command::Keygen(_) | Command::Config(_) => {
+        Command::Init(_) | Command::Keygen(_) | Command::Config(_) | Command::Auth(_) => {
             unreachable!("handled above")
         }
         Command::Checkout(a) => checkout::checkout(&mut ctx, a),

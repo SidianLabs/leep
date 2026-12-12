@@ -109,6 +109,18 @@ Examples:
   leep undo                             # the target ref's last move
   leep reflog main -n 5 && leep undo main --to 41";
 
+pub const AUTH: &str = "\
+Examples:
+  leep auth login --server https://leep.sidian.dev/sidian-leep
+  echo \"$TOKEN\" | leep auth login --with-token --server https://leep.example
+  leep auth status
+  LEEP_TOKEN=$(leep auth token) some-script
+
+A login is stored for the server's host, so it covers every repository there
+(use --exact for one repository). Commands use, in order: --token, LEEP_TOKEN,
+the working copy's .leep/config.json, then the stored login.
+";
+
 pub const CONFIG: &str = "\
 Examples:
   leep config author \"Ada Lovelace <ada@example.com>\"   # this working copy
@@ -257,7 +269,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
         "Coordinate",
         &["work", "session", "who", "note", "watch", "context"],
     ),
-    ("Admin", &["undo", "keygen", "config"]),
+    ("Admin", &["undo", "auth", "keygen", "config"]),
 ];
 
 /// The global options, written out once for the top-level help. The flags

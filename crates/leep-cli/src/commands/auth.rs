@@ -1,0 +1,523 @@
+//! `leep auth`: log in to a server once per machine (ADR 0116, phase 1).
+//!
+//! Tokens are kept in `hosts.json` beside the user config file, owner-only,
+//! keyed by server URL. A command that has no `--token`, no `LEEP_TOKEN` and
+//! no token in its working copy takes the stored token whose key is the
+//! longest prefix of its server URL.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, IsTerminal};
+use std::path::{Path, PathBuf};
+
+use clap::{Args, Subcommand};
+use leep_core::outln;
+use serde::{Deserialize, Serialize};
+
+use super::print_json;
+use crate::client::Client;
+use crate::error::{CliError, Result};
+use crate::identity::user_config_path;
+use crate::state::atomic_write_mode;
+
+#[derive(Subcommand, Debug)]
+pub enum AuthCommand {
+    /// Check a token with the server and store it for this user.
+    Login(LoginArgs),
+    /// Show the stored logins and which token commands here use.
+    Status,
+    /// Forget the stored token for the server.
+    Logout,
+    /// Print the stored token for the server (for scripts).
+    Token,
+}
+
+#[derive(Args, Debug)]
+pub struct LoginArgs {
+    /// Read the token from stdin instead of prompting for it.
+    #[arg(long)]
+    pub with_token: bool,
+    /// Store the token for this exact server URL only, not for every
+    /// repository on its host.
+    #[arg(long)]
+    pub exact: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Hosts {
+    #[serde(default)]
+    pub hosts: BTreeMap<String, HostEntry>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HostEntry {
+    pub token: String,
+    /// The identity the server named at login, for `auth status` offline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The server URL the token was checked against at login: a host-wide
+    /// key has no API of its own, so `auth status` asks this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_with: Option<String>,
+}
+
+/// `hosts.json` beside the user config file.
+pub fn hosts_path() -> Option<PathBuf> {
+    user_config_path().map(|p| p.with_file_name("hosts.json"))
+}
+
+/// A server URL as a store key: trimmed, without a trailing slash.
+pub fn normalize(server: &str) -> String {
+    server.trim().trim_end_matches('/').to_string()
+}
+
+/// `scheme://host[:port]` of a URL; the URL itself when it has no path.
+pub fn origin(server: &str) -> String {
+    let s = normalize(server);
+    match s.find("://") {
+        Some(i) => match s[i + 3..].find('/') {
+            Some(j) => s[..i + 3 + j].to_string(),
+            None => s,
+        },
+        None => s,
+    }
+}
+
+impl Hosts {
+    pub fn load(path: &Path) -> Result<Hosts> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Hosts::default()),
+            Err(e) => {
+                return Err(CliError::user(format!(
+                    "cannot read {}: {e}",
+                    path.display()
+                )))
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(path)?.permissions().mode();
+            if mode & 0o077 != 0 {
+                return Err(CliError::user(format!(
+                    "{}: permissions {:o} are too open for stored tokens; run `chmod 600 {}`",
+                    path.display(),
+                    mode & 0o777,
+                    path.display()
+                )));
+            }
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|e| CliError::user(format!("bad {}: {e}", path.display())))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        atomic_write_mode(path, &serde_json::to_vec_pretty(self)?, true)
+    }
+
+    /// The key that serves `server`: the longest stored key that equals it
+    /// or is a prefix of it ending at a `/`.
+    pub fn key_for(&self, server: &str) -> Option<&str> {
+        let s = normalize(server);
+        self.hosts
+            .keys()
+            .filter(|k| {
+                s == **k
+                    || s.strip_prefix(k.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            })
+            .max_by_key(|k| k.len())
+            .map(String::as_str)
+    }
+
+    pub fn token_for(&self, server: &str) -> Option<&str> {
+        self.key_for(server)
+            .and_then(|k| self.hosts.get(k))
+            .map(|e| e.token.as_str())
+            .filter(|t| !t.trim().is_empty())
+    }
+}
+
+/// The stored token for `server`, if any. A store that cannot be read is
+/// reported once on stderr and treated as empty, so a broken file never
+/// stops a command that has another way to authenticate.
+pub fn stored_token(server: &str) -> Option<String> {
+    let path = hosts_path()?;
+    match Hosts::load(&path) {
+        Ok(h) => h.token_for(server).map(str::to_string),
+        Err(e) => {
+            eprintln!("warning: {e}");
+            None
+        }
+    }
+}
+
+fn store_path() -> Result<PathBuf> {
+    hosts_path().ok_or_else(|| {
+        CliError::user("cannot locate the user config directory; set XDG_CONFIG_HOME or HOME")
+    })
+}
+
+/// Where the token a command here would use comes from.
+#[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenSource {
+    Flag,
+    Env,
+    WorkingCopy,
+    Store,
+}
+
+impl TokenSource {
+    fn describe(self) -> &'static str {
+        match self {
+            TokenSource::Flag => "--token",
+            TokenSource::Env => "LEEP_TOKEN",
+            TokenSource::WorkingCopy => "this working copy's .leep/config.json",
+            TokenSource::Store => "the stored login",
+        }
+    }
+}
+
+/// What `run` needs from the command line around it.
+pub struct AuthCtx<'a> {
+    /// `--server`/`LEEP_SERVER`, else the working copy's server.
+    pub server: Option<String>,
+    pub flag: Option<&'a str>,
+    pub env: Option<&'a str>,
+    pub working_copy: Option<&'a str>,
+    pub json: bool,
+}
+
+pub fn run(cmd: &AuthCommand, ctx: &AuthCtx) -> Result<i32> {
+    match cmd {
+        AuthCommand::Login(a) => login(a, ctx),
+        AuthCommand::Status => status(ctx),
+        AuthCommand::Logout => logout(ctx),
+        AuthCommand::Token => token(ctx),
+    }
+}
+
+fn need_server(ctx: &AuthCtx) -> Result<String> {
+    ctx.server.clone().ok_or_else(|| {
+        CliError::user(
+            "no server given; pass --server URL or set LEEP_SERVER \
+             (for example https://leep.sidian.dev/<repo>)",
+        )
+    })
+}
+
+/// The server for `logout` and `token`: the one given, else the only
+/// stored one.
+fn server_or_only(ctx: &AuthCtx, hosts: &Hosts) -> Result<String> {
+    if let Some(s) = &ctx.server {
+        return Ok(s.clone());
+    }
+    let mut keys = hosts.hosts.keys();
+    match (keys.next(), keys.next()) {
+        (Some(k), None) => Ok(k.clone()),
+        (None, _) => Err(CliError::user(
+            "not logged in to any server; run `leep auth login`",
+        )),
+        _ => Err(CliError::user(
+            "logged in to several servers; pass --server URL to choose one",
+        )),
+    }
+}
+
+fn read_token(with_token: bool) -> Result<String> {
+    let stdin = std::io::stdin();
+    let line = if with_token || !stdin.is_terminal() {
+        let mut s = String::new();
+        stdin.lock().read_line(&mut s)?;
+        s
+    } else {
+        rpassword::prompt_password("Paste your Leep token (input is hidden): ")
+            .map_err(|e| CliError::user(format!("cannot read the token: {e}")))?
+    };
+    let t = line.trim().to_string();
+    if t.is_empty() {
+        return Err(CliError::user("no token given"));
+    }
+    if t.chars().any(char::is_whitespace) {
+        return Err(CliError::user("a token is one word without spaces"));
+    }
+    Ok(t)
+}
+
+#[derive(Serialize)]
+struct LoginOut {
+    server: String,
+    stored_for: String,
+    name: Option<String>,
+    role: Option<String>,
+    kind: Option<String>,
+}
+
+fn login(a: &LoginArgs, ctx: &AuthCtx) -> Result<i32> {
+    let server = need_server(ctx)?;
+    let tok = read_token(a.with_token)?;
+    let who = Client::with_token(&server, Some(&tok))
+        .whoami()
+        .map_err(|e| {
+            CliError::user(format!(
+                "{server} did not accept the token, so nothing was stored: {e}"
+            ))
+        })?;
+    if who.name.is_none() {
+        return Err(CliError::user(format!(
+            "{server} does not check tokens (authentication is off); nothing to store"
+        )));
+    }
+    let key = if a.exact {
+        normalize(&server)
+    } else {
+        origin(&server)
+    };
+    let path = store_path()?;
+    let mut hosts = Hosts::load(&path)?;
+    hosts.hosts.insert(
+        key.clone(),
+        HostEntry {
+            token: tok,
+            name: who.name.clone(),
+            checked_with: Some(normalize(&server)),
+        },
+    );
+    hosts.save(&path)?;
+    if ctx.json {
+        print_json(&LoginOut {
+            server,
+            stored_for: key,
+            name: who.name,
+            role: who.role,
+            kind: who.kind,
+        })?;
+    } else {
+        eprintln!(
+            "Logged in to {key} as {} ({}{}).",
+            who.name.as_deref().unwrap_or("?"),
+            who.role.as_deref().unwrap_or("?"),
+            who.kind
+                .as_deref()
+                .map(|k| format!(", {k}"))
+                .unwrap_or_default()
+        );
+        eprintln!("Token stored in {}", path.display());
+        if ctx.env.is_some_and(|t| !t.trim().is_empty()) {
+            eprintln!(
+                "note: LEEP_TOKEN is set and wins over the stored login; unset it to use this one"
+            );
+        }
+    }
+    Ok(0)
+}
+
+#[derive(Serialize)]
+struct HostStatus {
+    server: String,
+    name: Option<String>,
+    role: Option<String>,
+    kind: Option<String>,
+    /// `ok`, or the server's answer when the token is refused or the
+    /// server cannot be reached.
+    state: String,
+}
+
+#[derive(Serialize)]
+struct StatusOut {
+    store: String,
+    hosts: Vec<HostStatus>,
+    /// For the server of this directory, if one is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    token_source: Option<TokenSource>,
+}
+
+fn status(ctx: &AuthCtx) -> Result<i32> {
+    let path = store_path()?;
+    let hosts = Hosts::load(&path)?;
+    let mut out = Vec::new();
+    for (k, e) in &hosts.hosts {
+        let s = match Client::with_token(e.checked_with.as_deref().unwrap_or(k), Some(&e.token))
+            .whoami()
+        {
+            Ok(w) => HostStatus {
+                server: k.clone(),
+                name: w.name,
+                role: w.role,
+                kind: w.kind,
+                state: "ok".into(),
+            },
+            Err(err) => HostStatus {
+                server: k.clone(),
+                name: e.name.clone(),
+                role: None,
+                kind: None,
+                state: err.to_string(),
+            },
+        };
+        out.push(s);
+    }
+    let token_source = ctx.server.as_ref().and_then(|s| {
+        let set = |t: Option<&str>| t.is_some_and(|t| !t.trim().is_empty());
+        if set(ctx.flag) {
+            Some(TokenSource::Flag)
+        } else if set(ctx.env) {
+            Some(TokenSource::Env)
+        } else if set(ctx.working_copy) {
+            Some(TokenSource::WorkingCopy)
+        } else if hosts.token_for(s).is_some() {
+            Some(TokenSource::Store)
+        } else {
+            None
+        }
+    });
+    let mut failed = false;
+    if ctx.json {
+        failed = out.iter().any(|h| h.state != "ok");
+        print_json(&StatusOut {
+            store: path.display().to_string(),
+            hosts: out,
+            server: ctx.server.clone(),
+            token_source,
+        })?;
+    } else {
+        if out.is_empty() {
+            eprintln!("Not logged in to any server. Run `leep auth login --server URL`.");
+        }
+        for h in &out {
+            if h.state == "ok" {
+                outln!(
+                    "{}: logged in as {} ({}{})",
+                    h.server,
+                    h.name.as_deref().unwrap_or("?"),
+                    h.role.as_deref().unwrap_or("?"),
+                    h.kind
+                        .as_deref()
+                        .map(|k| format!(", {k}"))
+                        .unwrap_or_default()
+                );
+            } else {
+                failed = true;
+                outln!(
+                    "{}: stored token for {} does not work: {}",
+                    h.server,
+                    h.name.as_deref().unwrap_or("?"),
+                    h.state
+                );
+            }
+        }
+        if let Some(s) = &ctx.server {
+            match token_source {
+                Some(src) => eprintln!("Commands for {s} use the token from {}.", src.describe()),
+                None => eprintln!("Commands for {s} have no token."),
+            }
+        }
+    }
+    Ok(if failed { 1 } else { 0 })
+}
+
+fn logout(ctx: &AuthCtx) -> Result<i32> {
+    let path = store_path()?;
+    let mut hosts = Hosts::load(&path)?;
+    let server = server_or_only(ctx, &hosts)?;
+    let Some(key) = hosts.key_for(&server).map(str::to_string) else {
+        return Err(CliError::user(format!("not logged in to {server}")));
+    };
+    hosts.hosts.remove(&key);
+    hosts.save(&path)?;
+    if ctx.json {
+        print_json(&serde_json::json!({ "logged_out": key }))?;
+    } else {
+        eprintln!(
+            "Logged out of {key}. The token itself still works until the operator revokes it."
+        );
+    }
+    Ok(0)
+}
+
+fn token(ctx: &AuthCtx) -> Result<i32> {
+    let path = store_path()?;
+    let hosts = Hosts::load(&path)?;
+    let server = server_or_only(ctx, &hosts)?;
+    match hosts.token_for(&server) {
+        Some(t) => {
+            outln!("{t}");
+            Ok(0)
+        }
+        None => Err(CliError::user(format!(
+            "not logged in to {server}; run `leep auth login`"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store(keys: &[&str]) -> Hosts {
+        let mut h = Hosts::default();
+        for k in keys {
+            h.hosts.insert(
+                k.to_string(),
+                HostEntry {
+                    token: format!("t-{k}"),
+                    name: None,
+                    checked_with: None,
+                },
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn origin_and_normalize() {
+        assert_eq!(
+            origin("https://leep.sidian.dev/sidian-leep/"),
+            "https://leep.sidian.dev"
+        );
+        assert_eq!(origin("http://127.0.0.1:8080"), "http://127.0.0.1:8080");
+        assert_eq!(normalize(" https://h/r/ "), "https://h/r");
+    }
+
+    #[test]
+    fn the_longest_prefix_at_a_path_boundary_wins() {
+        let h = store(&["https://h", "https://h/a"]);
+        assert_eq!(h.key_for("https://h/a"), Some("https://h/a"));
+        assert_eq!(h.key_for("https://h/a/"), Some("https://h/a"));
+        assert_eq!(h.key_for("https://h/ab"), Some("https://h"));
+        assert_eq!(h.key_for("https://h/b"), Some("https://h"));
+        assert_eq!(h.key_for("https://h"), Some("https://h"));
+        // Another host that merely starts with the same text is not served.
+        assert_eq!(h.key_for("https://hx/a"), None);
+        assert_eq!(h.token_for("https://h/a/v1"), Some("t-https://h/a"));
+    }
+
+    #[test]
+    fn the_store_is_private_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("leep").join("hosts.json");
+        assert!(Hosts::load(&p).unwrap().hosts.is_empty());
+        store(&["https://h"]).save(&p).unwrap();
+        assert_eq!(
+            Hosts::load(&p).unwrap().token_for("https://h/r"),
+            Some("t-https://h")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(Hosts::load(&p).is_err());
+        }
+    }
+}
