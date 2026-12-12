@@ -233,10 +233,20 @@ fn for_ref(r: &Remote, a: &RefArgs) -> Result<i32> {
             outln!("{line}");
         }
         // A ref without a policy (a review ref CI runs on) has no green and
-        // is never red: the head's own results are the whole answer.
-        let head = r.client.checks(&s.head)?;
-        for line in head_lines(&head) {
-            outln!("{line}");
+        // is never red: the head's own results are the whole answer. When
+        // the ref is red the verdict is already printed, so a failed read
+        // must not turn exit 1 into a transport error.
+        match r.client.checks(&s.head) {
+            Ok(head) => {
+                for line in head_lines(&head) {
+                    outln!("{line}");
+                }
+            }
+            Err(e) if red => eprintln!(
+                "leep: could not read the head's check results: {}",
+                e.message()
+            ),
+            Err(e) => return Err(e),
         }
     }
     Ok(if red { 1 } else { 0 })
