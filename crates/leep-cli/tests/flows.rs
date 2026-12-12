@@ -1700,7 +1700,7 @@ fn a_checkout_downloads_missing_blobs_in_parallel() {
     }
     let d = mock.data.lock().unwrap();
     assert!(
-        (2..=16).contains(&d.max_blob_gets_in_flight),
+        (2..=32).contains(&d.max_blob_gets_in_flight),
         "downloads in flight at once: {}",
         d.max_blob_gets_in_flight
     );

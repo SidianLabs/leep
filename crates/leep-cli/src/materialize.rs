@@ -152,8 +152,10 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
 
 /// Blob downloads in flight at once, unless `LEEP_DOWNLOAD_JOBS` says
 /// otherwise. Each download is one small request, so a sequential checkout
-/// of many files waits on round trips, not bandwidth.
-const DOWNLOAD_JOBS: usize = 16;
+/// of many files waits on round trips, not bandwidth. 32 stays at or under a
+/// typical per-token concurrency cap; see "Checkout from a remote sandbox" in
+/// docs/PERFORMANCE.md.
+const DOWNLOAD_JOBS: usize = 32;
 
 /// Bring every blob of `hashes` into the cache, verified, downloading the
 /// missing ones up to `LEEP_DOWNLOAD_JOBS` at a time. Any failed download
