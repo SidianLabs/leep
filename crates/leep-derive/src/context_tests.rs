@@ -292,12 +292,23 @@ async fn packs_are_byte_identical_and_say_nothing() {
         .in_flight
         .iter()
         .all(|w| w.notice.principal.as_deref() != Some("dee")));
-    let n = r.notices_for("dee", "d-1", &NoticeAsk::default()).await;
-    assert_eq!(n.len(), 1, "{n:?}");
+    // cy's file lies in dee's scoped directory: `in_scope`, said only to
+    // an ask that wants it.
+    let wide = NoticeAsk {
+        min: leep_core::coord::NoticeLevel::InScope,
+        ..Default::default()
+    };
     assert!(r
         .notices_for("dee", "d-1", &NoticeAsk::default())
         .await
         .is_empty());
+    let n = r.notices_for("dee", "d-1", &wide).await;
+    assert_eq!(levels_of(&n), ["in_scope"], "{n:?}");
+    assert!(r.notices_for("dee", "d-1", &wide).await.is_empty());
+}
+
+fn levels_of(n: &[leep_core::api::Notice]) -> Vec<&str> {
+    n.iter().map(|n| n.level.as_str()).collect()
 }
 
 /// A pack is cut to its budget section by section, each section a ranked

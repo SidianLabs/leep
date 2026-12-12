@@ -242,8 +242,11 @@ notice: [possible_duplicate] session #9 of "ada" "Split the auth module" by task
 notice: [landed] 3f2a9c1d0b7e landed "auth: faster parser" at "src/auth/token.rs" (your "src/auth")
 ```
 
-Levels, lowest first: `near` (same directory), `same_file` (the same path,
-or a directory holding it), `claimed` (another session claimed it),
+Levels, lowest first: `near` (same directory), `in_scope` (one path only
+lies in a directory the other scoped, such as a session scoped to all of
+`changelog.d` and your fragment in it), `same_file` (the same path, or a
+directory you claimed holding it), `claimed` (another session claimed it,
+or a directory holding it),
 `possible_duplicate` (same task key, told to both sessions on their next
 answer, or a declared title and approach much like yours; also `N%
 alike`) and `landed` (a change touching your paths
@@ -253,7 +256,7 @@ check whether your work is still needed). A
 crowded path is one line with a count. `commit`, `land`, `session
 start|update`, `who` and `status` show them; `--json` output on stdout also
 carries them where the answer does. Titles, paths and names are quoted and
-escaped. `LEEP_NOTICE_LEVEL=near|same_file|claimed|possible_duplicate|landed|off`
+escaped. `LEEP_NOTICE_LEVEL=near|in_scope|same_file|claimed|possible_duplicate|landed|off`
 sets the lowest level shown (default `same_file`). Notices never change
 what a command does or its exit code.
 

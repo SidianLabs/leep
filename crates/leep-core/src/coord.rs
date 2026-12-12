@@ -670,7 +670,11 @@ impl SessionFilter {
 pub enum NoticeLevel {
     /// Two sessions work in the same directory on different paths.
     Near,
-    /// Two sessions name the same path, or one names a directory holding
+    /// One session's path lies in a directory the other only scoped (or
+    /// touched, folded): they may meet, but neither named the other's file.
+    /// A claim on such a directory is still [`NoticeLevel::Claimed`].
+    InScope,
+    /// Two sessions name the same path, or one claimed a directory holding
     /// the other's path.
     SameFile,
     /// The other session claimed a path that is, holds or lies in mine.
@@ -683,8 +687,9 @@ pub enum NoticeLevel {
 }
 
 impl NoticeLevel {
-    pub const ALL: [NoticeLevel; 5] = [
+    pub const ALL: [NoticeLevel; 6] = [
         NoticeLevel::Near,
+        NoticeLevel::InScope,
         NoticeLevel::SameFile,
         NoticeLevel::Claimed,
         NoticeLevel::PossibleDuplicate,
@@ -694,6 +699,7 @@ impl NoticeLevel {
     pub fn as_str(self) -> &'static str {
         match self {
             NoticeLevel::Near => "near",
+            NoticeLevel::InScope => "in_scope",
             NoticeLevel::SameFile => "same_file",
             NoticeLevel::Claimed => "claimed",
             NoticeLevel::PossibleDuplicate => "possible_duplicate",
@@ -707,8 +713,8 @@ impl NoticeLevel {
             .find(|v| v.as_str() == s)
             .ok_or_else(|| {
                 Error::Invalid(format!(
-                    "unknown notice level {s:?} (expected near, same_file, claimed, \
-                     possible_duplicate or landed)"
+                    "unknown notice level {s:?} (expected near, in_scope, same_file, \
+                     claimed, possible_duplicate or landed)"
                 ))
             })
     }

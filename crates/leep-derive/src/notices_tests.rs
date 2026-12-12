@@ -37,6 +37,14 @@ fn declare(key: &str, title: &str) -> DeclareSessionRequest {
     }
 }
 
+/// An ask down to `in_scope`: a path only in a directory another scoped.
+fn in_scope() -> NoticeAsk {
+    NoticeAsk {
+        min: NoticeLevel::InScope,
+        ..Default::default()
+    }
+}
+
 fn levels(n: &[Notice]) -> Vec<&str> {
     n.iter().map(|n| n.level.as_str()).collect()
 }
@@ -305,12 +313,20 @@ async fn at_most_three_ranked_and_the_rest_later() {
         }
         r.declare_session(who, d).await.unwrap();
     }
+    // By default only the claim on my file: the scoped directories meet
+    // it at `in_scope`.
     let (_, n) = commit(&r, "me", "m-1", &[], &["lib/x.rs"]).await;
-    assert_eq!(n.len(), MAX_NOTICES);
-    assert_eq!(levels(&n), ["claimed", "same_file", "same_file"]);
-    let rest = r.notices_for("me", "m-1", &NoticeAsk::default()).await;
-    assert_eq!(levels(&rest), ["same_file"; 2]);
-    let said: std::collections::BTreeSet<_> = n.iter().chain(&rest).map(|n| n.session).collect();
+    assert_eq!(levels(&n), ["claimed"]);
+    let some = r.notices_for("me", "m-1", &in_scope()).await;
+    assert_eq!(levels(&some), ["in_scope"; MAX_NOTICES]);
+    let rest = r.notices_for("me", "m-1", &in_scope()).await;
+    assert_eq!(levels(&rest), ["in_scope"]);
+    let said: std::collections::BTreeSet<_> = n
+        .iter()
+        .chain(&some)
+        .chain(&rest)
+        .map(|n| n.session)
+        .collect();
     assert_eq!(said.len(), 5, "each session once");
 }
 
@@ -352,6 +368,7 @@ async fn a_crowded_directory_is_one_count_for_all_my_files() {
     let hot: Vec<_> = all.iter().filter(|n| n.count.is_some()).collect();
     assert_eq!(hot.len(), 1, "{all:?}");
     assert_eq!(hot[0].count, Some(HOT_SESSIONS as u64 + 1));
+    assert_eq!(hot[0].level, "in_scope", "a scoped directory, not my file");
     assert_eq!(hot[0].untrusted.other_path.as_deref(), Some("crates"));
     let named: Vec<_> = all.iter().filter(|n| n.session.is_some()).collect();
     assert_eq!(named.len(), 1, "{all:?}");
@@ -360,13 +377,12 @@ async fn a_crowded_directory_is_one_count_for_all_my_files() {
         named[0].untrusted.other_path.as_deref(),
         Some("docs/guide.md")
     );
-    // Said once each, over any number of answers.
+    // Said once each, over any number of answers: the shared file by
+    // default, the crowd when asked for `in_scope`.
+    assert_eq!(levels(&first), ["same_file"]);
     let mut said = first.len();
     for _ in 0..5 {
-        said += r
-            .notices_for("me", "m-1", &NoticeAsk::default())
-            .await
-            .len();
+        said += r.notices_for("me", "m-1", &in_scope()).await.len();
     }
     assert_eq!(said, 2);
 }
@@ -948,9 +964,12 @@ async fn a_notice_names_the_shared_file_over_a_directory() {
         Some("src/auth/token.rs")
     );
     assert!(n[0].stops_land(&["src/auth/token.rs"]));
-    // cy edits another file of ada's directory: only the scope meets it.
+    // cy edits another file of ada's directory: only the scope meets it,
+    // at `in_scope`, which is not said by default.
     let (_, n) = commit(&r, "cy", "c-1", &[], &["src/auth/keys.rs"]).await;
-    assert_eq!(levels(&n), ["same_file"]);
+    assert!(n.is_empty(), "{n:?}");
+    let n = r.notices_for("cy", "c-1", &in_scope()).await;
+    assert_eq!(levels(&n), ["in_scope"]);
     assert_eq!(n[0].untrusted.other_path.as_deref(), Some("src/auth"));
     assert!(!n[0].stops_land(&["src/auth/keys.rs"]));
 }
@@ -1007,8 +1026,12 @@ async fn a_same_file_notice_is_said_again_when_it_comes_to_stop() {
     a.scope = Some(vec!["src".into()]);
     r.declare_session("ada", a).await.unwrap();
     commit(&r, "bo", "b-1", &[], &["src/b.rs"]).await;
-    let n = r.notices_for("ada", "a-1", &NoticeAsk::default()).await;
-    assert_eq!(levels(&n), ["same_file"]);
+    assert!(r
+        .notices_for("ada", "a-1", &NoticeAsk::default())
+        .await
+        .is_empty());
+    let n = r.notices_for("ada", "a-1", &in_scope()).await;
+    assert_eq!(levels(&n), ["in_scope"]);
     assert!(!n[0].stops_land(&["src/a.rs"]), "{n:?}");
     commit(&r, "bo", "b-1", &[], &["src/a.rs"]).await;
     let (_, n) = commit(&r, "ada", "a-1", &[], &["src/a.rs"]).await;
@@ -1031,8 +1054,9 @@ async fn a_claim_is_said_again_when_it_comes_to_stop() {
     let mut b = declare("b-1", "own b");
     b.claims = Some(vec!["src/b.rs".into()]);
     r.declare_session("bo", b.clone()).await.unwrap();
-    let n = r.notices_for("ada", "a-1", &NoticeAsk::default()).await;
-    assert_eq!(levels(&n), ["claimed"]);
+    // A claim of a file in ada's scoped directory is `in_scope` to her.
+    let n = r.notices_for("ada", "a-1", &in_scope()).await;
+    assert_eq!(levels(&n), ["in_scope"]);
     assert!(!n[0].stops_land(&["src/a.rs"]), "{n:?}");
     b.claims = Some(vec!["src/b.rs".into(), "src/a.rs".into()]);
     r.declare_session("bo", b).await.unwrap();
@@ -1117,4 +1141,71 @@ async fn every_notice_that_stops_comes_in_one_answer() {
     assert!(n.len() > MAX_NOTICES);
     let (_, n) = commit(&r, "ada", "a-1", &[], &["src/a.rs"]).await;
     assert!(n.is_empty(), "once: {n:?}");
+}
+
+/// Wave 3's noise (ADR 0096 amendment, `in_scope`): one session scoped
+/// the shared directories everyone adds to, and every session with a file
+/// in them met it at `same_file`. Now a real same-file overlap ranks first
+/// and is the only one said by default; the broad scope is `in_scope`,
+/// listed below it; and a claimed directory still stops a land.
+#[tokio::test]
+async fn a_broad_scope_ranks_below_a_real_same_file_overlap() {
+    let r = repo();
+    let mut wide = declare("w-1", "CI for every ref");
+    wide.scope = Some(vec!["changelog.d".into(), "crates/cli/src".into()]);
+    r.declare_session("wide", wide).await.unwrap();
+    for (who, file) in [("f1", "who.rs"), ("f2", "land.rs"), ("f3", "note.rs")] {
+        let mut d = declare(&format!("{who}-1"), &format!("work on {file}"));
+        d.claims = Some(vec![
+            format!("crates/cli/src/{file}"),
+            format!("changelog.d/{who}.md"),
+        ]);
+        r.declare_session(who, d).await.unwrap();
+    }
+    // bo really works on f1's file.
+    let mut b = declare("b-1", "who output");
+    b.scope = Some(vec!["crates/cli/src/who.rs".into()]);
+    r.declare_session("bo", b).await.unwrap();
+
+    let (_, n) = commit(
+        &r,
+        "f1",
+        "f1-1",
+        &[],
+        &["crates/cli/src/who.rs", "changelog.d/f1.md"],
+    )
+    .await;
+    assert_eq!(levels(&n), ["same_file"], "only bo, by default: {n:?}");
+    assert_eq!(n[0].principal.as_deref(), Some("bo"));
+    assert!(n[0].stops_land(&["crates/cli/src/who.rs"]));
+
+    let id = mine_id(&r, "f1").await;
+    let all = r.session_overlaps(id).await.unwrap().overlaps;
+    let order: Vec<(&str, &str)> = all
+        .iter()
+        .map(|n| (n.level.as_str(), n.principal.as_deref().unwrap_or("")))
+        .collect();
+    assert_eq!(order[0], ("same_file", "bo"), "{order:?}");
+    assert!(order.contains(&("in_scope", "wide")), "{order:?}");
+    let wide_at = order.iter().position(|o| o.1 == "wide").unwrap();
+    assert!(order[..wide_at].iter().all(|o| o.0 != "near"), "{order:?}");
+    let w = &all[wide_at];
+    assert!(!w.stops_land(&["crates/cli/src/who.rs", "changelog.d/f1.md"]));
+
+    // The broad session hears nothing by default: no file of anyone's is
+    // one it named. Asked for `in_scope`, it hears of claims in its scope.
+    let quiet = r.notices_for("wide", "w-1", &NoticeAsk::default()).await;
+    assert!(quiet.is_empty(), "{quiet:?}");
+    let wid = mine_id(&r, "wide").await;
+    let mine = r.session_overlaps(wid).await.unwrap().overlaps;
+    assert!(mine.iter().all(|n| n.level == "in_scope"), "{mine:?}");
+    assert_eq!(mine.len(), 4, "f1, f2, f3 and bo: {mine:?}");
+
+    // A claimed directory keeps its level and still stops a land in it.
+    let mut c = declare("c-1", "own the changelog");
+    c.claims = Some(vec!["changelog.d".into()]);
+    r.declare_session("cy", c).await.unwrap();
+    let (_, n) = commit(&r, "f2", "f2-1", &[], &["changelog.d/f2.md"]).await;
+    assert_eq!(levels(&n), ["claimed"], "{n:?}");
+    assert!(n[0].stops_land(&["changelog.d/f2.md"]));
 }

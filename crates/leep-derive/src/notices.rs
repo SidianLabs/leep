@@ -528,6 +528,8 @@ struct Probe {
     path: String,
     /// The session declared it (scope or claim).
     declared: bool,
+    /// The session claimed it.
+    claimed: bool,
     /// Only related to the task (a context pack's co-change or search
     /// file), not the session's or the request's own.
     related: bool,
@@ -559,6 +561,7 @@ fn probed(s: &Session, focus: &[String], related: &[String]) -> Vec<Probe> {
             out.push(Probe {
                 path: p.clone(),
                 declared: declared.contains(p.as_str()),
+                claimed: !related && s.claims.contains(p),
                 related,
             });
         }
@@ -572,10 +575,36 @@ pub(crate) fn rank(f: &Found) -> (bool, NoticeLevel) {
     (f.notice.via.is_none(), f.level)
 }
 
-/// The level of another session's path `theirs` (of `kind`) against mine.
-pub fn path_level(mine: &str, theirs: &str, kind: PathKind) -> Option<NoticeLevel> {
+/// The level of another session's path `theirs` (of `kind`) against mine
+/// (`mine_claimed` when I claimed it). Equal paths are `same_file` (or
+/// `claimed`). When one path only lies in a directory the other named,
+/// the overlap is `in_scope`, below `same_file`: a session that scoped a
+/// shared directory (`changelog.d`, `crates/leep-cli/src`) would otherwise
+/// meet every session working on any file in it at `same_file`, and real
+/// same-file overlaps drown. A claim on the directory keeps its level: their
+/// claim holding my path is `claimed`, my claim holding theirs `same_file`
+/// (or `claimed` when theirs is a claim too).
+pub fn path_level(
+    mine: &str,
+    mine_claimed: bool,
+    theirs: &str,
+    kind: PathKind,
+) -> Option<NoticeLevel> {
+    let claimed = kind == PathKind::Claim;
+    if mine == theirs {
+        return Some(if claimed {
+            NoticeLevel::Claimed
+        } else {
+            NoticeLevel::SameFile
+        });
+    }
     if paths_overlap(mine, theirs) {
-        return Some(if kind == PathKind::Claim {
+        // Not equal: one lies in a directory the other named.
+        let dir_is_theirs = mine.len() > theirs.len();
+        let dir_claimed = if dir_is_theirs { claimed } else { mine_claimed };
+        return Some(if !dir_claimed {
+            NoticeLevel::InScope
+        } else if claimed {
             NoticeLevel::Claimed
         } else {
             NoticeLevel::SameFile
@@ -802,9 +831,10 @@ impl Repo {
         let now = unix_now();
         // Each row with my first path it meets and how.
         let mut met: Vec<(&leep_core::coord::NearRow, NoticeLevel, usize)> = Vec::new();
-        // Sessions at `same_file` or above per path of theirs: a crowded
-        // path is one notice, whichever and however many of mine it holds.
-        let mut crowd: BTreeMap<&str, (usize, BTreeSet<u64>)> = BTreeMap::new();
+        // Sessions at `in_scope` or above per path of theirs: a crowded
+        // path is one notice, whichever and however many of mine it holds,
+        // at the highest level below `claimed` its sessions meet me at.
+        let mut crowd: BTreeMap<&str, (usize, BTreeSet<u64>, NoticeLevel)> = BTreeMap::new();
         for r in &rows {
             if r.session.state_at(now) == SessionState::Expired
                 || same_agent_and_task(s, &r.session)
@@ -815,7 +845,9 @@ impl Repo {
             let best = mine
                 .iter()
                 .enumerate()
-                .filter_map(|(i, p)| path_level(&p.path, &r.path, r.kind).map(|l| (l, i)))
+                .filter_map(|(i, p)| {
+                    path_level(&p.path, p.claimed, &r.path, r.kind).map(|l| (l, i))
+                })
                 .max_by_key(|(l, i)| {
                     (
                         !mine[*i].related,
@@ -825,23 +857,28 @@ impl Repo {
                     )
                 });
             let Some((level, i)) = best else { continue };
-            if level >= NoticeLevel::SameFile && !mine[i].related {
-                let e = crowd.entry(r.path.as_str()).or_insert((i, BTreeSet::new()));
+            if level >= NoticeLevel::InScope && !mine[i].related {
+                let e = crowd.entry(r.path.as_str()).or_insert((
+                    i,
+                    BTreeSet::new(),
+                    NoticeLevel::InScope,
+                ));
                 e.1.insert(r.session.id);
+                e.2 = e.2.max(level.min(NoticeLevel::SameFile));
             }
             met.push((r, level, i));
         }
         let mut out = Vec::new();
         let mut hot: BTreeSet<&str> = BTreeSet::new();
-        for (theirs, (i, ids)) in &crowd {
+        for (theirs, (i, ids, level)) in &crowd {
             if ids.len() > HOT_SESSIONS {
                 let p = &mine[*i];
-                let mut n = notice(NoticeLevel::SameFile, None);
+                let mut n = notice(*level, None);
                 n.count = Some(ids.len() as u64);
                 n.untrusted.path = Some(p.path.clone());
                 n.untrusted.other_path = Some(theirs.to_string());
                 out.push(Found {
-                    level: NoticeLevel::SameFile,
+                    level: *level,
                     key: format!("hot:{theirs}"),
                     notice: n,
                     mine: Some((p.path.clone(), p.declared)),
@@ -1269,18 +1306,30 @@ mod tests {
     #[test]
     fn levels_by_path() {
         use NoticeLevel::*;
-        let l = |a, b, k| path_level(a, b, k);
+        let l = |a, b, k| path_level(a, false, b, k);
         assert_eq!(l("src/a.rs", "src/a.rs", PathKind::Touched), Some(SameFile));
-        assert_eq!(l("src/a.rs", "src", PathKind::Scope), Some(SameFile));
-        assert_eq!(l("src", "src/x/y.rs", PathKind::Touched), Some(SameFile));
+        assert_eq!(l("src", "src", PathKind::Scope), Some(SameFile));
+        assert_eq!(l("src/a.rs", "src/a.rs", PathKind::Claim), Some(Claimed));
+        // A directory only scoped (or touched, folded) meets a path in it
+        // below `same_file`, whichever side named it.
+        assert_eq!(l("src/a.rs", "src", PathKind::Scope), Some(InScope));
+        assert_eq!(l("src/a.rs", "src", PathKind::Touched), Some(InScope));
+        assert_eq!(l("src", "src/x/y.rs", PathKind::Touched), Some(InScope));
+        assert_eq!(l("src", "src/x/y.rs", PathKind::Claim), Some(InScope));
+        // A claimed directory keeps the louder level.
         assert_eq!(l("src/a.rs", "src", PathKind::Claim), Some(Claimed));
+        let c = |a, b, k| path_level(a, true, b, k);
+        assert_eq!(c("src", "src/x/y.rs", PathKind::Touched), Some(SameFile));
+        assert_eq!(c("src", "src/x/y.rs", PathKind::Scope), Some(SameFile));
+        assert_eq!(c("src", "src/x/y.rs", PathKind::Claim), Some(Claimed));
+        assert_eq!(c("src/a.rs", "src", PathKind::Scope), Some(InScope));
         assert_eq!(l("src/a.rs", "src/b.rs", PathKind::Touched), Some(Near));
         assert_eq!(l("src/a.rs", "src/b.rs", PathKind::Claim), Some(Near));
         assert_eq!(l("src/a.rs", "src/x/b.rs", PathKind::Touched), None);
         assert_eq!(l("a.rs", "b.rs", PathKind::Touched), None, "top level");
         assert_eq!(l("src/a", "src/ab", PathKind::Touched), Some(Near));
         assert!(Landed > PossibleDuplicate && PossibleDuplicate > Claimed);
-        assert!(Claimed > SameFile && SameFile > Near);
+        assert!(Claimed > SameFile && SameFile > InScope && InScope > Near);
     }
 
     #[test]

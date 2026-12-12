@@ -1257,7 +1257,7 @@ pub struct SessionsResponse {
 }
 
 /// Request header choosing which notices a response carries (ADR 0096):
-/// the lowest level wanted (`near`, `same_file`, `claimed`,
+/// the lowest level wanted (`near`, `in_scope`, `same_file`, `claimed`,
 /// `possible_duplicate`, `landed`) or `off`. Default `same_file`; a value
 /// the server does not know is ignored.
 pub const NOTICES_HEADER: &str = "leep-notices";
@@ -1285,8 +1285,9 @@ pub struct NoticeText {
 /// no notice changes an answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
-    /// `near`, `same_file`, `claimed`, `possible_duplicate` or `landed`,
-    /// lowest first. A client shows a level it does not know as it is.
+    /// `near`, `in_scope`, `same_file`, `claimed`, `possible_duplicate` or
+    /// `landed`, lowest first. A client shows a level it does not know as it
+    /// is.
     pub level: String,
     /// The other session's id, when the notice is about one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1358,7 +1359,7 @@ impl Notice {
 /// the files `changes` ([`Notice::stops_land`]): `landed` and `same_file`
 /// when `theirs` is one of the files itself (a directory someone scoped
 /// does not stop), `claimed` when it is one of them or a directory holding
-/// one; `near` and levels not known here never.
+/// one; `near`, `in_scope` and levels not known here never.
 pub fn path_stops_land<S: AsRef<str>>(level: &str, theirs: &str, changes: &[S]) -> bool {
     let theirs = theirs.trim_end_matches('/');
     let is = |c: &S| c.as_ref() == theirs;

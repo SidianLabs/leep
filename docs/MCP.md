@@ -192,8 +192,9 @@ anchor, title, body and covered paths are fenced rows keyed by `note:N`.
 Every tool result, error results included, ends with the notices of other
 agents' work near this agent's session that the call's answers carried:
 at most three per answer, each said once, highest level first (`landed`,
-`possible_duplicate`, `claimed`, `same_file`; `near` only with
-`LEEP_NOTICE_LEVEL=near`). When the agent has a session, every tool call
+`possible_duplicate`, `claimed`, `same_file`; `in_scope`, a path only in
+a directory another session scoped, and `near` only with
+`LEEP_NOTICE_LEVEL=in_scope` or `near`). When the agent has a session, every tool call
 also reads the events after its cursor that bear on the session
 (`GET /v1/events?session=KEY&after=CURSOR&wait=0`, [ADR 0099](adr/0099-events.md)):
 another session's work on its paths or task, a land there. It asks the
@@ -283,7 +284,7 @@ place the rule lives; it reads the other side's path, `other_path`):
 | `landed` | its changeset changed one of the files, or it is a duplicate's land (`by task_key`) |
 | `claimed` | the claim is on one of the files or a directory holding it |
 | `same_file` | the other session names one of the files itself, not only a directory holding it (a scope) |
-| `near`, a level the client does not know, anything `via` a related file | never |
+| `near`, `in_scope`, a level the client does not know, anything `via` a related file | never |
 
 A stopped call has created the changeset but not landed it. Like a
 conflict report its result is not an error (`isError: false`; nothing
