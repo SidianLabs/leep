@@ -105,14 +105,22 @@ pub struct WhoArgs {
     /// Ended sessions too (landed, abandoned, expired).
     #[arg(long)]
     pub all: bool,
+    /// Only peers who went quiet: live sessions not heard from for 10
+    /// minutes or more (`idle`), with how long ago each was last seen.
+    #[arg(long, conflicts_with = "all")]
+    pub quiet: bool,
     /// Show at most this many (default 50).
     #[arg(short = 'n', long, value_name = "N")]
     pub limit: Option<usize>,
     /// The sessions overlapping yours instead, every level (ADR 0096):
     /// near, same file, claimed, possible duplicates, and lands touching
     /// your paths since your base.
-    #[arg(long, conflicts_with_all = ["path", "task_key", "principal", "mine", "all"])]
+    #[arg(long, conflicts_with_all = ["path", "task_key", "principal", "mine", "all", "quiet"])]
     pub overlaps: bool,
+    /// With --overlaps: also show overlaps with your own principal's idle
+    /// sessions (left over from earlier runs or tokens), hidden by default.
+    #[arg(long, requires = "overlaps")]
+    pub own: bool,
 }
 
 /// The session key in force: `flag`, else `LEEP_AGENT_SESSION`, else the
@@ -304,6 +312,13 @@ pub fn declared_lines(
 
 /// The caller's session of `key`, through `GET /v1/sessions?mine=true`.
 fn mine(r: &Remote, key: &str) -> Result<SessionEntry> {
+    find_mine(r, key)?.ok_or_else(|| {
+        CliError::not_found(format!("you have no session {key:?} on this server"))
+            .with_hint("`leep who --mine --all` lists the sessions you have had")
+    })
+}
+
+fn find_mine(r: &Remote, key: &str) -> Result<Option<SessionEntry>> {
     let resp = r
         .client
         .sessions(&[
@@ -313,11 +328,46 @@ fn mine(r: &Remote, key: &str) -> Result<SessionEntry> {
             ("limit", "1".into()),
         ])
         .map_err(unsupported)?;
-    resp.sessions
-        .into_iter()
-        .next()
-        .ok_or_else(|| CliError::not_found(format!("you have no session {key:?} on this server")))
+    Ok(resp.sessions.into_iter().next())
 }
+
+/// What to run to get a session, for the commands that need a live one.
+const START_HINT: &str = "start one: leep session start -t \"<what you are doing>\" --scope PATH \
+                          --claim PATH (`leep who --mine --all` lists the sessions you had)";
+
+/// The caller's live session, for `who --overlaps`: not found (exit 4)
+/// with a hint to start one when there is no key, no session of the key,
+/// or only an ended one, since nothing overlaps an ended session.
+fn live_session(r: &Remote, wc: Option<&WorkCopy>) -> Result<SessionEntry> {
+    let Some(key) = session_key(None, wc) else {
+        return Err(CliError::not_found(
+            "you have no session: LEEP_AGENT_SESSION is not set and this working copy keeps no \
+             session key",
+        )
+        .with_hint(START_HINT));
+    };
+    let Some(s) = find_mine(r, &key)? else {
+        return Err(
+            CliError::not_found(format!("you have no session {key:?} on this server"))
+                .with_hint(START_HINT),
+        );
+    };
+    if ENDED.contains(&s.state.as_str()) {
+        return Err(CliError::not_found(format!(
+            "your session {} ({key}) is {}, and nothing overlaps an ended session",
+            s.id, s.state
+        ))
+        .with_hint(if s.state == "landed" {
+            format!("{START_HINT}; your next commit with this key also starts it again")
+        } else {
+            START_HINT.to_string()
+        }));
+    }
+    Ok(s)
+}
+
+/// Session states that are over (ADR 0095).
+const ENDED: [&str; 3] = ["landed", "abandoned", "expired"];
 
 fn current(
     r: &Remote,
@@ -369,7 +419,7 @@ fn show(r: &Remote, a: &ShowArgs, wc: Option<&WorkCopy>) -> Result<i32> {
 
 pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
     if a.overlaps {
-        return overlaps(r, wc);
+        return overlaps(r, a.own, wc);
     }
     let mut q: Vec<(&str, String)> = Vec::new();
     if let Some(p) = a.path.as_deref().filter(|p| !p.is_empty() && *p != ".") {
@@ -387,51 +437,180 @@ pub fn who(r: &Remote, a: &WhoArgs, wc: Option<&WorkCopy>) -> Result<i32> {
     if a.all {
         q.push(("all", "true".into()));
     }
-    if let Some(n) = a.limit {
+    let shown = a.limit.unwrap_or(50);
+    if a.quiet {
+        // Idle is worked out from `last_seen`, not stored: look at the
+        // most live sessions one page holds and keep the quiet ones.
+        q.push(("limit", QUIET_PAGE.to_string()));
+    } else if let Some(n) = a.limit {
         q.push(("limit", n.to_string()));
     }
-    let resp = r.client.sessions(&q).map_err(unsupported)?;
+    let mut resp = r.client.sessions(&q).map_err(unsupported)?;
+    let looked_at_all = resp.next.is_none();
+    if a.quiet {
+        resp.sessions.retain(|s| s.state == "idle");
+        resp.sessions.truncate(shown);
+        resp.next = None;
+    }
     if r.json {
         print_json(&resp)?;
         return Ok(0);
     }
     if resp.sessions.is_empty() {
-        outln!("nobody is working there");
+        if a.quiet {
+            outln!("nobody went quiet there (no live session unheard from for 10 minutes)");
+        } else {
+            outln!("nobody is working there");
+        }
         return Ok(0);
     }
     let me = r.client.session();
+    // My principal, when the list shows it: the principal of my own
+    // session, or of every session with --mine.
+    let my_principal = resp
+        .sessions
+        .iter()
+        .find(|s| a.mine || me.as_deref() == Some(s.session.as_str()))
+        .map(|s| s.principal.clone());
+    let now = now_secs();
     for s in &resp.sessions {
         let you = me.as_deref() == Some(s.session.as_str());
-        let mut lines = entry_lines(s, false);
+        let mut lines = entry_lines_at(s, false, Some(now));
         if you {
             lines[0].push_str("  (this session)");
+        } else if let Some(mark) = own_mark(s, my_principal.as_deref()) {
+            lines[0].push_str(&mark);
         }
         for line in lines {
             outln!("{line}");
         }
     }
-    if let Some(n) = resp.next {
+    if a.quiet {
+        if !looked_at_all {
+            outln!("(only the newest {QUIET_PAGE} live sessions were looked at)");
+        }
+    } else if let Some(n) = resp.next {
         outln!("(more: run again with -n larger, or use --json and `before={n}`)");
     }
     Ok(0)
 }
 
-/// `leep who --overlaps`: everything overlapping your session now.
-fn overlaps(r: &Remote, wc: Option<&WorkCopy>) -> Result<i32> {
-    let s = current(r, None, None, wc)?;
+/// How many live sessions `who --quiet` looks at: the most one page of
+/// `GET /v1/sessions` holds.
+const QUIET_PAGE: usize = 500;
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// `5m ago`, `2h 14m ago`, `3d 4h ago`: how long ago `then` was, coarse.
+pub fn ago(now: i64, then: i64) -> String {
+    let s = (now - then).max(0);
+    match s {
+        0..60 => "just now".to_string(),
+        60..3_600 => format!("{}m ago", s / 60),
+        3_600..86_400 => format!("{}h {}m ago", s / 3_600, s % 3_600 / 60),
+        _ => format!("{}d {}h ago", s / 86_400, s % 86_400 / 3_600),
+    }
+}
+
+/// The principal everyone shares without a tokens file: its sessions are
+/// not one agent's, so none is called yours.
+const ANONYMOUS: &str = "anonymous";
+
+/// The mark on another live session of my own principal: one left over
+/// from an earlier run or token, most likely, when it went quiet.
+fn own_mark(s: &SessionEntry, my_principal: Option<&str>) -> Option<String> {
+    let mine = my_principal.is_some_and(|p| p == s.principal && p != ANONYMOUS);
+    if !mine || ENDED.contains(&s.state.as_str()) {
+        return None;
+    }
+    Some(if s.state == "idle" {
+        format!("  (yours, quiet: end it with `leep session end {}`)", s.id)
+    } else {
+        "  (another session of yours)".to_string()
+    })
+}
+
+/// `leep who --overlaps`: everything overlapping your session now. With
+/// a principal of your own, overlaps with your other sessions that went
+/// quiet are left out (`own` shows them), and the active ones are marked.
+fn overlaps(r: &Remote, own: bool, wc: Option<&WorkCopy>) -> Result<i32> {
+    let s = live_session(r, wc)?;
     let resp = r.client.session_overlaps(s.id).map_err(unsupported)?;
     if r.json {
         print_json(&resp)?;
         return Ok(0);
     }
-    if resp.overlaps.is_empty() {
+    // My principal's live sessions and their states; when they cannot be
+    // read, nothing is hidden, only marked.
+    let live = r
+        .client
+        .sessions(&[("mine", "true".into()), ("limit", QUIET_PAGE.to_string())])
+        .ok()
+        .map(|resp| resp.sessions);
+    let (lines, hidden) = overlap_lines(&resp.overlaps, &s, live.as_deref(), own);
+    if lines.is_empty() {
         outln!("nothing overlaps session {}", s.id);
-        return Ok(0);
     }
-    for line in notice_lines(&resp.overlaps) {
-        outln!("{}", line.trim_start_matches("notice: "));
+    for line in lines {
+        outln!("{line}");
+    }
+    if !hidden.is_empty() {
+        let ids = hidden
+            .iter()
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        outln!(
+            "hidden: {} with your own idle sessions ({ids}), most likely left over from \
+             earlier runs: end each with `leep session end N`, or add --own to show them",
+            plural(hidden.len(), "overlap")
+        );
     }
     Ok(0)
+}
+
+/// The lines `who --overlaps` prints for `notices`, and the ids of my own
+/// idle sessions left out. A notice about another session of `me`'s
+/// principal (not `anonymous`, which everyone shares) is marked; one whose
+/// session is not active in `live` (idle, or gone) is left out unless
+/// `own`. Landed changesets and crowded paths are always shown. Without
+/// `live`, nothing is left out.
+pub fn overlap_lines(
+    notices: &[leep_core::api::Notice],
+    me: &SessionEntry,
+    live: Option<&[SessionEntry]>,
+    own: bool,
+) -> (Vec<String>, Vec<u64>) {
+    let mut lines = Vec::new();
+    let mut hidden = Vec::new();
+    for n in notices {
+        let mut line = notice_lines(std::slice::from_ref(n))
+            .remove(0)
+            .trim_start_matches("notice: ")
+            .to_string();
+        let other = n.session.filter(|id| {
+            *id != me.id
+                && n.changeset.is_none()
+                && me.principal != ANONYMOUS
+                && n.principal.as_deref() == Some(me.principal.as_str())
+        });
+        if let Some(id) = other {
+            let active = live.map(|l| l.iter().any(|x| x.id == id && x.state == "active"));
+            if active == Some(false) && !own {
+                hidden.push(id);
+                continue;
+            }
+            line.push_str(&format!(
+                "  (another session of yours: `leep session end {id}` if it is left over)"
+            ));
+        }
+        lines.push(line);
+    }
+    (lines, hidden)
 }
 
 /// A server-written word (a level, a `by`) as it is when it is a plain
@@ -517,6 +696,12 @@ pub fn is_duplicate_land(n: &leep_core::api::Notice) -> bool {
 /// indented. The title and approach are what another agent wrote: shown
 /// quoted, as data. `full` adds ids and times.
 pub fn entry_lines(s: &SessionEntry, full: bool) -> Vec<String> {
+    entry_lines_at(s, full, None)
+}
+
+/// [`entry_lines`], with how long ago the session was last seen when
+/// `now` is given.
+pub fn entry_lines_at(s: &SessionEntry, full: bool, now: Option<i64>) -> Vec<String> {
     let mut head = format!(
         "#{} {} {} [{}] {}",
         s.id,
@@ -525,6 +710,9 @@ pub fn entry_lines(s: &SessionEntry, full: bool) -> Vec<String> {
         s.state,
         utc_time(s.last_seen)
     );
+    if let Some(now) = now {
+        head.push_str(&format!(" (seen {})", ago(now, s.last_seen)));
+    }
     if let Some(m) = &s.agent_model {
         head.push_str(&format!(" {m:?}"));
     }
@@ -799,6 +987,153 @@ mod tests {
         assert!(
             l.ends_with(r#"(a file related to your task: "src/auth/keys.rs")"#),
             "{l}"
+        );
+    }
+
+    fn entry(id: u64, principal: &str, key: &str, state: &str) -> SessionEntry {
+        SessionEntry {
+            id,
+            principal: principal.into(),
+            session: key.into(),
+            agent_model: None,
+            untrusted: SessionText::default(),
+            task_key: None,
+            target_ref: None,
+            base: None,
+            head: None,
+            origin: "declared".into(),
+            state: state.into(),
+            created: 1,
+            last_seen: 1,
+            expires: None,
+            ended: None,
+            landed_as: None,
+            scope: vec![],
+            claims: vec![],
+            touched: vec![],
+        }
+    }
+
+    fn overlap(id: u64, principal: &str) -> leep_core::api::Notice {
+        leep_core::api::Notice {
+            level: "same_file".into(),
+            session: Some(id),
+            principal: Some(principal.into()),
+            changeset: None,
+            count: None,
+            by: None,
+            similarity: None,
+            via: None,
+            landed_on: None,
+            untrusted: leep_core::api::NoticeText {
+                title: format!("work {id}"),
+                path: Some("src/a.rs".into()),
+                other_path: Some("src/a.rs".into()),
+                task_key: None,
+            },
+        }
+    }
+
+    /// My principal's other sessions: the idle (or gone) ones are left out
+    /// and counted, the active one is marked with how to end it, and other
+    /// principals' are shown as they are.
+    #[test]
+    fn own_idle_sessions_are_hidden_and_active_ones_marked() {
+        let me = entry(36, "zen-2", "zen-2-new", "active");
+        let live = [
+            me.clone(),
+            entry(25, "zen-2", "zen-2-old", "idle"),
+            entry(30, "zen-2", "zen-2-other", "active"),
+        ];
+        let notices = [
+            overlap(35, "zen-1"),
+            overlap(25, "zen-2"),
+            overlap(30, "zen-2"),
+            overlap(12, "zen-2"), // ended: not in the live list
+        ];
+        let (lines, hidden) = overlap_lines(&notices, &me, Some(&live), false);
+        assert_eq!(hidden, [25, 12]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with(r#"[same_file] session #35 of "zen-1""#));
+        assert!(!lines[0].contains("yours"), "{}", lines[0]);
+        assert!(
+            lines[1]
+                .ends_with("(another session of yours: `leep session end 30` if it is left over)"),
+            "{}",
+            lines[1]
+        );
+
+        // --own shows them all, marked.
+        let (lines, hidden) = overlap_lines(&notices, &me, Some(&live), true);
+        assert!(hidden.is_empty());
+        assert_eq!(lines.len(), 4);
+        assert!(lines[1].contains("`leep session end 25`"), "{}", lines[1]);
+
+        // Without the live list nothing is hidden, only marked.
+        let (lines, hidden) = overlap_lines(&notices, &me, None, false);
+        assert!(hidden.is_empty());
+        assert_eq!(lines.len(), 4);
+    }
+
+    /// Without a tokens file everyone is `anonymous`: no session is called
+    /// mine or hidden. A landed changeset by my old session still shows.
+    #[test]
+    fn anonymous_and_landed_overlaps_are_never_hidden() {
+        let me = entry(3, "anonymous", "k", "active");
+        let (lines, hidden) = overlap_lines(&[overlap(2, "anonymous")], &me, Some(&[]), false);
+        assert!(hidden.is_empty());
+        assert!(!lines[0].contains("yours"), "{}", lines[0]);
+
+        let me = entry(3, "zen-2", "k", "active");
+        let landed = leep_core::api::Notice {
+            level: "landed".into(),
+            changeset: Some(leep_core::ChangesetId(leep_core::Hash::of_blob(b"x"))),
+            ..overlap(2, "zen-2")
+        };
+        let (lines, hidden) = overlap_lines(&[landed], &me, Some(&[]), false);
+        assert!(hidden.is_empty());
+        assert!(lines[0].starts_with("[landed] "), "{}", lines[0]);
+    }
+
+    /// `who` marks my other live sessions; a quiet one says how to end it.
+    #[test]
+    fn who_marks_my_other_sessions() {
+        let quiet = entry(25, "zen-2", "old", "idle");
+        assert_eq!(
+            own_mark(&quiet, Some("zen-2")).as_deref(),
+            Some("  (yours, quiet: end it with `leep session end 25`)")
+        );
+        let busy = entry(30, "zen-2", "other", "active");
+        assert_eq!(
+            own_mark(&busy, Some("zen-2")).as_deref(),
+            Some("  (another session of yours)")
+        );
+        assert_eq!(own_mark(&quiet, Some("zen-1")), None);
+        assert_eq!(own_mark(&quiet, None), None);
+        assert_eq!(
+            own_mark(&entry(25, "zen-2", "old", "landed"), Some("zen-2")),
+            None
+        );
+        let anon = entry(25, "anonymous", "old", "idle");
+        assert_eq!(own_mark(&anon, Some("anonymous")), None);
+    }
+
+    /// How long ago, coarse, and never negative under clock skew.
+    #[test]
+    fn last_seen_reads_as_an_age() {
+        assert_eq!(ago(100, 130), "just now");
+        assert_eq!(ago(1_000, 1_000 - 59), "just now");
+        assert_eq!(ago(1_000, 1_000 - 5 * 60), "5m ago");
+        assert_eq!(ago(10_000, 10_000 - (2 * 3_600 + 14 * 60)), "2h 14m ago");
+        assert_eq!(
+            ago(400_000, 400_000 - (3 * 86_400 + 4 * 3_600)),
+            "3d 4h ago"
+        );
+        let s = entry(1, "bo", "k", "idle");
+        let head = &entry_lines_at(&s, false, Some(1 + 600))[0];
+        assert!(
+            head.ends_with("[idle] 1970-01-01 00:00:01 (seen 10m ago)"),
+            "{head}"
         );
     }
 }
