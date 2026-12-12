@@ -35,12 +35,16 @@ pub struct PackOrder {
     /// Objects in write order, each with the object to delta it against.
     pub objects: PackHints,
     pub changesets: u64,
-    /// The walk lists less than it should: it stopped at a tree it could
-    /// not go through (one it could not read or derive, or past
-    /// [`MAX_WALK_UNSTORED_BYTES`]), lost a parent's node it could not read
-    /// as a base, or reached its changeset limit with more to walk. Not a
-    /// figure to remember.
+    /// The walk lists less than it should within what it walked: it
+    /// stopped at a tree it could not go through (one it could not read or
+    /// derive, or past [`MAX_WALK_UNSTORED_BYTES`]), or lost a parent's
+    /// node it could not read as a base. Not a figure to remember.
     pub truncated: bool,
+    /// The walk reached its changeset limit with more history to walk.
+    /// What it found is exact for the newest `limit` changesets, and a
+    /// walk again finds no more, so unlike `truncated` its figures may be
+    /// remembered.
+    pub limited: bool,
 }
 
 /// Every stored changeset (not only those on refs), parents before children,
@@ -191,6 +195,7 @@ pub async fn pack_order(repo: &Repo) -> Result<PackOrder> {
         objects: walk.into_hints(),
         changesets: cs.order.len() as u64,
         truncated,
+        limited: false,
     })
 }
 
@@ -235,9 +240,9 @@ pub async fn pack_order_loose(
 /// warning per walk, so a corrupt node there does not fail every repack:
 /// a root it cannot check or derive where it would stop (the walk stops at
 /// that changeset), and a first parent's node it cannot read (lost as a
-/// base). Any other read error still fails the walk. The cap and `limit`
-/// set it too, when they stop the walk short of a changeset it would have
-/// taken.
+/// base). Any other read error still fails the walk. The cap sets it too;
+/// `limit` sets [`PackOrder::limited`] instead, when it stops the walk
+/// short of a changeset it would have taken.
 ///
 /// Cost, per walk: one read per root where the walk would stop, and one
 /// derivation per lazy head (a stack's members below it come with its
@@ -276,9 +281,9 @@ async fn walk_where(
         let root = repo.root_tree(id).await?;
         let accepted = root == empty || wanted(&root) || walk_through(&root);
         if found.len() >= limit {
-            // Cut short only by a changeset the walk would have taken.
+            // Limited only by a changeset the walk would have taken.
             if accepted || walk.unstored_at_limit(repo, root).await {
-                walk.truncated = true;
+                walk.limited = true;
                 break;
             }
             continue;
@@ -304,11 +309,12 @@ async fn walk_where(
             .await?;
     }
     walk.warn_stops();
-    let truncated = walk.truncated;
+    let (truncated, limited) = (walk.truncated, walk.limited);
     Ok(PackOrder {
         objects: walk.into_hints(),
         changesets: found.len() as u64,
         truncated,
+        limited,
     })
 }
 
@@ -334,6 +340,8 @@ struct Walk {
     capped: bool,
     /// The walk stopped at a tree it could not go through.
     truncated: bool,
+    /// The walk stopped at its changeset limit with more to walk.
+    limited: bool,
     /// Trees that could not be read or derived, and the first (where, and
     /// its error): one warning a walk, not one per tree.
     stops: u64,
@@ -406,14 +414,13 @@ impl Walk {
         true
     }
 
-    /// Past the walk's limit, whether the root tree `root`, which neither
-    /// callback accepts, would have cut the walk short: it is unstored (so
-    /// walked through, or a stop if it does not derive) or unreadable.
-    /// Without deriving it.
+    /// Past the walk's limit, whether the walk would have taken the
+    /// changeset with root tree `root`, which neither callback accepts: it
+    /// is unstored (walked through, or a stop if it does not derive) or
+    /// unreadable (a stop). Without deriving it.
     async fn unstored_at_limit(&self, repo: &Repo, root: Hash) -> bool {
-        self.truncated
-            || self.unstored.contains_key(&root)
-            || !matches!(repo.tree_stored(root).await, Ok(true))
+        self.unstored.contains_key(&root)
+            || (!self.capped && !matches!(repo.tree_stored(root).await, Ok(true)))
     }
 
     /// The walk could not read or derive a tree (`at` says where): it
@@ -497,15 +504,14 @@ impl Walk {
             let old_node = match old_id {
                 NO_ID => None,
                 o if *self.ids.hash(o) == empty => None,
-                // A parent outside the walk with an unstored tree that no
-                // longer derives only loses its nodes as bases; so does one
-                // that cannot be read (a corrupt node at the boundary, say),
-                // which fails no repack but makes the walk an under-count.
+                // A parent's node that is missing (an unstored tree that no
+                // longer derives) or cannot be read (a corrupt node at the
+                // boundary, say) is only lost as a base: that fails no
+                // repack, but makes the walk an under-count.
                 o => {
                     let old = *self.ids.hash(o);
                     match self.view(repo, old).await {
                         Ok(v) => Some(v),
-                        Err(Error::NotFound(_)) => None,
                         Err(e) => {
                             self.stop(|| format!("tree {old}, a parent's"), e);
                             None
@@ -1017,10 +1023,11 @@ mod tests {
         assert_eq!(base_of.len(), loose.len());
     }
 
-    /// A walk stopped by its changeset limit says it was cut short, but
-    /// only when a changeset it would have taken is left: one through a
-    /// stored tree, or an unstored one, which it would have walked through.
-    /// Reaching the limit at the last such changeset is no cut.
+    /// A walk stopped by its changeset limit says so (`limited`, not
+    /// `truncated`: what it walked is exact), but only when a changeset it
+    /// would have taken is left: one through a stored tree, or an unstored
+    /// one, which it would have walked through. Reaching the limit at the
+    /// last such changeset is no cut.
     #[tokio::test]
     async fn the_limit_cuts_the_walk_short_only_with_more_to_walk() {
         let r = lazy_repo();
@@ -1039,7 +1046,8 @@ mod tests {
                 let o = pack_order_where(&r, &is_loose, &is_loose, limit)
                     .await
                     .unwrap();
-                (o.changesets, o.truncated)
+                assert!(!o.truncated);
+                (o.changesets, o.limited)
             }
         };
         assert_eq!(walk(usize::MAX).await, (3, false));
@@ -1063,11 +1071,80 @@ mod tests {
             let all = all.clone();
             async move {
                 let o = pack_order_where(&all, &yes, &yes, limit).await.unwrap();
-                (o.changesets, o.truncated)
+                assert!(!o.truncated);
+                (o.changesets, o.limited)
             }
         };
         assert_eq!(at(2).await, (2, false));
         assert_eq!(at(1).await, (1, true));
+    }
+
+    /// A node whose parent's node cannot be read takes the last node the
+    /// walk met at its path instead, unless that is the unreadable node
+    /// itself (met, not read, as a node the walk does not enter).
+    #[tokio::test]
+    async fn an_unreadable_parent_node_falls_back_to_the_last_at_its_path() {
+        let r = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        );
+        let base = commit(&r, &[], &[("a", "1"), ("d/b", "1")]).await;
+        let parent = commit(&r, &[base], &[("a", "2")]).await;
+        let packed = stored(&r).await;
+        // Walked before `tip` (one generation lower), on another branch.
+        let side = commit(&r, &[base], &[("a", "3")]).await;
+        let tip = commit(&r, &[parent], &[("a", "4"), ("d/b", "4")]).await;
+        set_ref(&r, "main", tip).await;
+        set_ref(&r, "side", side).await;
+        let loose: HashSet<Hash> = stored(&r).await.difference(&packed).copied().collect();
+        let is_loose = |h: &Hash| loose.contains(h);
+        let dir = |root: Hash| {
+            let r = r.clone();
+            async move {
+                match r.read_tree(root).await.unwrap().entries["d"] {
+                    TreeEntry::Dir { tree } => tree,
+                    _ => unreachable!(),
+                }
+            }
+        };
+        let (rp, rs, rt) = (
+            r.root_tree(parent).await.unwrap(),
+            r.root_tree(side).await.unwrap(),
+            r.root_tree(tip).await.unwrap(),
+        );
+        let (dp, dt) = (dir(rp).await, dir(rt).await);
+        assert_eq!(dp, dir(rs).await, "`side` shares the parent's d/");
+
+        // The parent's root unreadable: the tip's root takes `side`'s.
+        let cold = failing_copy(&r, rp).await;
+        let order = pack_order_where(&cold, &is_loose, &is_loose, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!((order.changesets, order.truncated), (2, true));
+        let base_of: HashMap<Hash, Option<Hash>> = order.objects.iter().collect();
+        assert_eq!(base_of[&rt], Some(rs));
+
+        // The parent's d/ unreadable: `side` met it at d/ without reading
+        // it (packed, not entered), so it is the last there, and no base.
+        let cold = failing_copy(&r, dp).await;
+        let order = pack_order_where(&cold, &is_loose, &is_loose, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!((order.changesets, order.truncated), (2, true));
+        let base_of: HashMap<Hash, Option<Hash>> = order.objects.iter().collect();
+        assert_eq!(base_of[&dt], None);
+        assert_eq!(base_of[&rt], Some(rp), "a readable parent stays the base");
+        assert!(order.objects.iter().all(|(_, b)| b != Some(dp)));
+
+        // Missing rather than failing: the same, and an under-count too.
+        let cold = failing_copy(&r, Hash::of_blob(b"none")).await;
+        cold.blobs().delete(&dp).await.unwrap();
+        let order = pack_order_where(&cold, &is_loose, &is_loose, usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!((order.changesets, order.truncated), (2, true));
+        let base_of: HashMap<Hash, Option<Hash>> = order.objects.iter().collect();
+        assert_eq!(base_of[&dt], None);
     }
 
     /// The cap on derived nodes is hard: a tree whose nodes would pass it is

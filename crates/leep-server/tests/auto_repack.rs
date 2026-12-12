@@ -1103,34 +1103,58 @@ async fn a_delta_run_reports_a_walk_cut_short() {
     }
 }
 
-/// A consolidation walk cut short by its changeset limit is not remembered
-/// either: the pack it wrote is walked again at the next check, where a
-/// walk that reached all of history is remembered and not repeated.
-#[tokio::test]
-async fn a_consolidation_walk_cut_by_the_limit_is_not_remembered() {
-    for (limit, cut) in [(6, true), (usize::MAX, false)] {
-        let dir = tempfile::tempdir().unwrap();
-        let (store, meta, _) = heads_world(dir.path(), 2).await;
-        let mut bg = task(
-            &store,
-            &meta,
-            opts(AutoRepackOptions {
-                walk_limit: limit,
-                ..consolidating(u64::MAX)
-            }),
-        );
-        let tick = bg.tick().await.unwrap();
-        assert_eq!(tick.auto, AutoOutcome::Nothing);
-        consolidated(tick.consolidate);
-        bg.finish_all().await.unwrap();
-        let walked = match bg.tick().await.unwrap().consolidate {
-            ConsolidateOutcome::Below { walked, .. } => walked,
-            ConsolidateOutcome::Nothing => 0,
-            other => panic!("expected a judgement, got {other:?}"),
-        };
-        assert_eq!(walked > 0, cut, "limit {limit}: walked {walked}");
-        assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "limit").await;
+/// A consolidation walk stopped only by its changeset limit is exact for
+/// the newest history, and a walk again would cover the same: unlike one
+/// cut short by damage, it is remembered. Its figure stands past the
+/// back-off a walk cut short gets, and the pack a run writes from it is
+/// not walked again.
+#[tokio::test(start_paused = true)]
+async fn a_consolidation_walk_stopped_by_the_limit_is_remembered() {
+    // Below the ratio, an age rule (a day away) lets the walk judge.
+    let limited = |ratio| AutoRepackOptions {
+        walk_limit: 6,
+        consolidate: Some(ConsolidateOptions {
+            ratio,
+            age: Some(Duration::from_secs(86_400)),
+            min_gain: 1,
+            ..ConsolidateOptions::default()
+        }),
+        ..eager()
+    };
+    let walks = |o: ConsolidateOutcome| match o {
+        ConsolidateOutcome::Below { walked, .. } => walked,
+        ConsolidateOutcome::Nothing => 0,
+        other => panic!("expected a judgement, got {other:?}"),
+    };
+    // Below the ratio: the judgement stands, past a minute and longer.
+    let dir = tempfile::tempdir().unwrap();
+    let (store, meta, _) = heads_world(dir.path(), 2).await;
+    let copy = tempfile::tempdir().unwrap();
+    copy_dir(dir.path(), copy.path());
+    let mut bg = task(&store, &meta, opts(limited(1)));
+    let tick = bg.tick().await.unwrap();
+    let ConsolidateOutcome::Below { gain, walked } = tick.consolidate else {
+        panic!("{:?}", tick.consolidate)
+    };
+    assert!(gain > 0 && walked == 6, "{gain} {walked}");
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert_eq!(walks(bg.tick().await.unwrap().consolidate), 0);
     }
+
+    // Run: the pack it writes is not walked again either.
+    let store = fs_store(copy.path());
+    let mut bg = task(&store, &meta, opts(limited(u64::MAX)));
+    let tick = bg.tick().await.unwrap();
+    assert_eq!(tick.auto, AutoOutcome::Nothing);
+    let (_, _, walked) = consolidated(tick.consolidate);
+    assert!(walked > 0);
+    bg.finish_all().await.unwrap();
+    for _ in 0..3 {
+        assert_eq!(walks(bg.tick().await.unwrap().consolidate), 0);
+        tokio::time::advance(Duration::from_secs(600)).await;
+    }
+    assert_main_readable(Arc::new(FsBlobStore::new(copy.path())), &meta, "limit").await;
 }
 
 /// After each delta run the consolidation judges the packs again, but walks

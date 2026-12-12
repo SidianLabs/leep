@@ -176,7 +176,7 @@ pub async fn run_repack(meta: &str, blobs: &str, args: RepackArgs) -> anyhow::Re
         _ => leep_derive::pack_order::pack_order(&repo).await?,
     };
     let walked = started.elapsed();
-    if order.truncated {
+    if order.truncated || order.limited {
         tracing::warn!(
             changesets = order.changesets,
             "the walk for delta bases was cut short; the objects it missed are packed whole"
@@ -200,7 +200,7 @@ pub async fn run_repack(meta: &str, blobs: &str, args: RepackArgs) -> anyhow::Re
     };
     let walk = Walk {
         changesets: order.changesets,
-        truncated: order.truncated,
+        truncated: order.truncated || order.limited,
     };
     let published = target.publish(order.objects, opts).await?;
     let written = started.elapsed();
@@ -229,7 +229,7 @@ pub async fn run_repack(meta: &str, blobs: &str, args: RepackArgs) -> anyhow::Re
 /// What the walk for delta bases did.
 struct Walk {
     changesets: u64,
-    /// `PackOrder::truncated`: fewer objects got a base than should have.
+    /// `PackOrder::truncated` or `limited`: fewer objects got a base than could.
     truncated: bool,
 }
 
