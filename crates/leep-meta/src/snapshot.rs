@@ -844,6 +844,9 @@ impl Sink for SqliteSink {
             // never backed up. The sequence goes on, so a cursor from
             // before the restore is answered as expired.
             "events",
+            // Delegated identities (ADR 0112) are short-lived credentials:
+            // never backed up, so a restore ends every delegated token.
+            "agent_identities",
         ] {
             sqlx::query(AssertSqlSafe(format!("DELETE FROM {t}")))
                 .execute(&mut *self.0)
@@ -1235,6 +1238,9 @@ impl Sink for PgSink {
             // never backed up. The sequence goes on, so a cursor from
             // before the restore is answered as expired.
             "events",
+            // Delegated identities (ADR 0112) are short-lived credentials:
+            // never backed up, so a restore ends every delegated token.
+            "agent_identities",
         ] {
             sqlx::query(AssertSqlSafe(format!("DELETE FROM {t}")))
                 .execute(&mut *self.0)

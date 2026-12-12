@@ -345,6 +345,23 @@ pub(crate) async fn post(
     if !who.checks.contains(&req.check) {
         return Ok(forbidden(&not_allowed(&req.check, &who.checks)));
     }
+    // A ref-scoped identity (ADR 0112) attests only what its refs hold.
+    if !who.grants.refs.is_empty() {
+        let mine: Vec<String> = repo
+            .meta()
+            .list_refs()
+            .await?
+            .into_keys()
+            .filter(|n| !is_green(n) && who.grants.ref_allowed(n))
+            .collect();
+        if repo.refs_holding(id, &mine).await?.is_empty() {
+            return Ok(crate::agents::out_of_scope(format!(
+                "{:?} may not post results for {id}: no ref in its ref scope (\"refs\") {:?} \
+                 holds it",
+                who.name, who.grants.refs
+            )));
+        }
+    }
     let check = Check {
         check: req.check,
         outcome: req.outcome,
@@ -402,7 +419,7 @@ pub(crate) async fn post(
                 .actor(Some(who.name.as_str()))
                 .message(check.check.as_str());
             for (name, required) in &policy.refs {
-                if !required.contains(&check.check) {
+                if !required.contains(&check.check) || !who.grants.ref_allowed(name) {
                     continue;
                 }
                 if let Some(p) = repo.promote_green(name, id, required, &ctx).await? {

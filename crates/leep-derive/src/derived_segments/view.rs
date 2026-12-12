@@ -1202,6 +1202,10 @@ impl MetaStore for SegmentedMeta {
         self.inner.coord_store()
     }
 
+    fn identity_store(&self) -> Option<Arc<dyn leep_core::agent::IdentityStore>> {
+        self.inner.identity_store()
+    }
+
     fn supports_review_requests(&self) -> bool {
         self.inner.supports_review_requests()
     }
