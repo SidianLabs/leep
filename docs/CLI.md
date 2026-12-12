@@ -314,7 +314,9 @@ On a server with a checks policy, CI posts check results and the server keeps
 `green/<ref>`, the newest changeset on the ref that passed every required
 check ([ADR 0091](adr/0091-known-good-refs-and-check-attestations.md)).
 Posting needs a token whose `checks` lists the check, and never works on a
-changeset the token created; reading needs any token.
+changeset the token created; reading needs any token. To run the checks for
+many refs on one small machine (disk, which `leep-e2e` suites are quick),
+see [OPERATIONS.md](OPERATIONS.md#checking-many-refs-on-one-small-box).
 
 | Command | Effect |
 |---|---|
