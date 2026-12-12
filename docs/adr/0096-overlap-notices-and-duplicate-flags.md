@@ -352,3 +352,43 @@ Also in this change: `leep_task_start` asks once more for a context pack
 the server shed (`Leep-Refused`, ADR 0060) when its `Retry-After` is at
 most 2 s, so a task's first call carries its context on a briefly busy
 server; a longer pause, or a second shed, is reported as before.
+
+### A directory only scoped meets a file at `in_scope` (2026-12-12)
+`same_file` covered three shapes: equal paths, their directory holding my
+path, and their path below my directory. The last two made one session
+that scoped a shared directory (`changelog.d`, `crates/leep-cli/src`) a
+`same_file` overlap of every session with any file in it, and every
+session in it a `same_file` (or, for a claim, `claimed`) overlap of that
+one: in wave 3 of the agent trials `leep who --overlaps` and every
+command's notices were mostly that, and agents read the label as "the
+same file" when it named a sibling fragment.
+
+A new level, `in_scope`, sits between `near` and `same_file`: one path
+lies in a directory the other side named, and that directory is not a
+claim. So:
+
+| Their path | Mine | Level |
+|---|---|---|
+| equal | equal | `same_file`, or `claimed` when theirs is a claim |
+| a directory holding mine | | `claimed` when a claim, else `in_scope` |
+| below a directory of mine | a claim | `claimed` when theirs is a claim, else `same_file` |
+| below a directory of mine | a scope (or a folded touched path) | `in_scope`, a claim of theirs included |
+
+No true conflict is lost: two sessions on one file meet on that file at
+`same_file` or above once both name it (declare, claim or commit it),
+which each does before it lands, so the commit's notices and the MCP
+pre-flight check still see it; and a claimed directory still stops a land
+of any file in it. What moves
+down is the guess that a broad scope might reach my file. Since the
+default minimum is `same_file`, `in_scope` is not said in answers unless
+asked for (`LEEP_NOTICE_LEVEL=in_scope` or `near`); `GET
+/v1/sessions/{id}/overlaps` (`leep who --overlaps`, `leep_overlaps`)
+lists it, below every `same_file`. It never stops a land (`path_stops_land`
+did not stop on a scoped directory before either). A crowded path counts
+sessions at `in_scope` and up and is said at the highest level below
+`claimed` its sessions meet me at. Touched paths folded into a directory
+(past 256, ADR 0095) meet at `in_scope` too: the fold already made them a
+guess. On the wire `in_scope` is a new `level` value and a new
+`Leep-Notices` value; an older client shows it as it is and never stops
+on it, and an older server ignores the header value (it falls back to
+`same_file`).

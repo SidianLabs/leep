@@ -1055,8 +1055,8 @@ persisted. Added:
   sessions of that origin.
 - `Notice {level, session?, principal?, changeset?, count?, by?,
   similarity?, untrusted: {title?, path?, other_path?, task_key?}}`.
-  `level` is `near`, `same_file`, `claimed`, `possible_duplicate` or
-  `landed`, lowest first, and a client shows one it does not know as it
+  `level` is `near`, `in_scope`, `same_file`, `claimed`,
+  `possible_duplicate` or `landed`, lowest first, and a client shows one it does not know as it
   is; `by` is `task_key` or `similar`; `similarity` is a percentage.
   Agent-written text is only under `untrusted`. Absent fields are omitted.
 - Optional `notices: [Notice]` (omitted when empty, default empty) on
@@ -1069,7 +1069,7 @@ persisted. Added:
   named by `Leep-Session`; empty without it; 404 without sessions) and
   `GET /v1/sessions/{id}/overlaps` → `OverlapsResponse {session,
   overlaps}` (404 for an unknown session).
-- Request header `Leep-Notices: near | same_file | claimed |
+- Request header `Leep-Notices: near | in_scope | same_file | claimed |
   possible_duplicate | landed | off`: the lowest level an answer carries
   (default `same_file`); an unknown value counts as absent. Forwarded lands
   carry it and `Leep-Session` to the coordinating server.
