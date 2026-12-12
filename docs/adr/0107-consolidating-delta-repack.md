@@ -104,9 +104,12 @@ down the nodes a derivation from the nearest stored tree builds:
   ends the walk at that changeset, instead of failing every repack: the
   walk only orders the repack, which still packs what it misses, whole.
   The root of a first parent at the walk's boundary that cannot be read
-  is only lost as a base for its child's objects. One warning per walk
-  counts them.
-- A walk cut short any of these ways says so (`PackOrder::truncated`). The
+  is only lost as a base: for its child's objects, and for the child's
+  node itself, which a repack (or the gain's measure) could not read it
+  against either. One warning per walk counts them. Other read errors
+  still fail the walk.
+- A walk cut short any of these ways, or stopped by `walk_limit` with a
+  changeset it would have taken left, says so (`PackOrder::truncated`). The
   consolidation then remembers no figure for `L`, and a pack it writes
   from such a walk is not recorded as saving nothing, so its history is
   walked again. The walk's figures stand only for a back-off (a minute or

@@ -561,8 +561,8 @@ struct AutoState {
     /// Walks cut short in a row (`PackOrder::truncated`): the figure of
     /// one stands for a while, doubling per walk in a row as after a
     /// failure, so a walk that stops early every time (a tree that does
-    /// not derive) is not repeated, over up to `walk_limit` changesets, at
-    /// every check.
+    /// not derive, or history past `walk_limit`) is not repeated, over up
+    /// to `walk_limit` changesets, at every check.
     truncated_walks: u32,
     /// When this process first saw the gain reach the age rule's floor.
     gain_since: Option<Instant>,

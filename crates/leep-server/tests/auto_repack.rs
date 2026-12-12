@@ -1068,6 +1068,36 @@ async fn a_walk_cut_short_is_neither_remembered_nor_repeated_at_once() {
     assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "cut short").await;
 }
 
+/// A consolidation walk cut short by its changeset limit is not remembered
+/// either: the pack it wrote is walked again at the next check, where a
+/// walk that reached all of history is remembered and not repeated.
+#[tokio::test]
+async fn a_consolidation_walk_cut_by_the_limit_is_not_remembered() {
+    for (limit, cut) in [(6, true), (usize::MAX, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, meta, _) = heads_world(dir.path(), 2).await;
+        let mut bg = task(
+            &store,
+            &meta,
+            opts(AutoRepackOptions {
+                walk_limit: limit,
+                ..consolidating(u64::MAX)
+            }),
+        );
+        let tick = bg.tick().await.unwrap();
+        assert_eq!(tick.auto, AutoOutcome::Nothing);
+        consolidated(tick.consolidate);
+        bg.finish_all().await.unwrap();
+        let walked = match bg.tick().await.unwrap().consolidate {
+            ConsolidateOutcome::Below { walked, .. } => walked,
+            ConsolidateOutcome::Nothing => 0,
+            other => panic!("expected a judgement, got {other:?}"),
+        };
+        assert_eq!(walked > 0, cut, "limit {limit}: walked {walked}");
+        assert_main_readable(Arc::new(FsBlobStore::new(dir.path())), &meta, "limit").await;
+    }
+}
+
 /// After each delta run the consolidation judges the packs again, but walks
 /// only once the whole bytes written since its last walk reach an eighth of
 /// the ratio rule's floor: otherwise each run would walk all the history
