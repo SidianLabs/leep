@@ -718,9 +718,9 @@ print their normal JSON result and exit 5 rather than an error.
   | `LEEP_AUTHOR` | Author of new changesets; `--author` overrides it, and it overrides `leep config author` (see "Author of new changesets"). |
   | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION`, `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Provenance recorded by `commit` and `amend` (`agent.*` metadata). `LEEP_AGENT_SESSION` is also the session key every request sends as `Leep-Session` (see "Sessions"). |
   | `LEEP_SIGNING_KEY` | Key file that `commit`, `amend`, `merge`, `cherry-pick` and `revert` sign with. |
-  | `LEEP_CACHE_DIR` | Local blob cache. |
+  | `LEEP_CACHE_DIR` | Local blob cache, shared by every working copy (default `$XDG_CACHE_HOME/leep/objects`, else `~/.cache/leep/objects`). Point it at an empty directory to time a cold checkout. |
   | `LEEP_UPLOAD_JOBS` | Blob uploads in flight at once when `commit`, `amend`, `sync` or `stash` send new files (8). |
-  | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache (16). A download that gets no answer, stalls (30 s per try, plus 1 s per 32 KiB of the file, at most 300 s) or gets a 5xx is tried up to four times with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |
+  | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache (32). A download that gets no answer, stalls (30 s per try, plus 1 s per 32 KiB of the file, at most 300 s) or gets a 5xx is tried up to four times with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |
   | `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR` | Colour, as above; output to a pipe is plain unless `CLICOLOR_FORCE` is set. |
   | `LEEP_PAGER`, `PAGER` | Pager for `log`, `diff` and `show` on a terminal; never used for a pipe. |
 

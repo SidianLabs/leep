@@ -203,8 +203,10 @@ impl Drop for Progress {
 
 /// Blob downloads in flight at once, unless `LEEP_DOWNLOAD_JOBS` says
 /// otherwise. Each download is one small request, so a sequential checkout
-/// of many files waits on round trips, not bandwidth.
-const DOWNLOAD_JOBS: usize = 16;
+/// of many files waits on round trips, not bandwidth. 32 stays at or under a
+/// typical per-token concurrency cap; see "Checkout from a remote sandbox" in
+/// docs/PERFORMANCE.md.
+const DOWNLOAD_JOBS: usize = 32;
 
 /// Tries per blob before a transient failure fails the checkout. One lost
 /// connection among thousands of downloads should not throw away the rest.
