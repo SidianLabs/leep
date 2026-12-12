@@ -105,8 +105,9 @@ fn who_hints_at_starting_and_ending_sessions() {
         .as_u64()
         .unwrap();
 
-    // zed's earlier session is marked as zed's own, with how to end it;
-    // bo's is not.
+    // zed's other session is marked with its principal and key; being
+    // active, it may be another agent on zed's token, so it is not
+    // offered for ending (ADR 0112). bo's is not marked.
     let text = ok(&zed_t, Some("zed-new"), &["who", "--overlaps"]);
     let line = |needle: &str| {
         text.lines()
@@ -115,11 +116,13 @@ fn who_hints_at_starting_and_ending_sessions() {
             .to_string()
     };
     assert!(
-        line("\"an earlier run\"").ends_with(&format!(
-            "(another session of yours: `leep session end {old_id}` if it is left over)"
-        )),
+        line("\"an earlier run\"").ends_with(
+            "(same principal \"zed\", key \"zed-old\", active: likely another agent sharing \
+             your token; do not end it, coordinate)"
+        ),
         "{text}"
     );
+    assert!(!text.contains(&format!("session end {old_id}")), "{text}");
     assert!(!line("\"bo's work\"").contains("yours"), "{text}");
     assert!(!text.contains("hidden:"), "{text}");
 
@@ -132,7 +135,7 @@ fn who_hints_at_starting_and_ending_sessions() {
             .to_string()
     };
     assert!(
-        header("zed-old").ends_with("(another session of yours)"),
+        header("zed-old").contains("(same principal \"zed\", key \"zed-old\", active"),
         "{who}"
     );
     assert!(header("zed-new").ends_with("(this session)"), "{who}");

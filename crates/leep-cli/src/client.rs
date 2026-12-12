@@ -1214,6 +1214,34 @@ impl Client {
         self.json(self.http.get(self.url("/v1/whoami")))
     }
 
+    /// `GET /v1/whoami`, read with the delegated-identity fields
+    /// (lineage, grants, expiry; ADR 0112) when the server sends them.
+    pub fn identity(&self) -> Result<crate::commands::agent::Identity> {
+        self.json(self.http.get(self.url("/v1/whoami")))
+    }
+
+    /// `POST /v1/agents`: make a child identity; its token is in the
+    /// answer, once (ADR 0112).
+    pub fn spawn_agent(
+        &self,
+        req: &crate::commands::agent::SpawnRequest,
+    ) -> Result<crate::commands::agent::Spawned> {
+        self.json(self.http.post(self.url("/v1/agents")).json(req))
+    }
+
+    /// `GET /v1/agents`: the caller's descendants.
+    pub fn agents(&self) -> Result<crate::commands::agent::AgentsResponse> {
+        self.json(self.http.get(self.url("/v1/agents")))
+    }
+
+    /// `DELETE /v1/agents/{name}`: revoke `name` and its descendants.
+    pub fn revoke_agent(&self, name: &str) -> Result<crate::commands::agent::Revoked> {
+        self.json(
+            self.http
+                .delete(self.url(&format!("/v1/agents/{}", enc_segment(name)))),
+        )
+    }
+
     pub fn refs(&self) -> Result<RefsResponse> {
         self.json(self.http.get(self.url("/v1/refs")))
     }
