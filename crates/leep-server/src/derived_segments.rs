@@ -61,6 +61,13 @@ fn describe() {
             )
             .increment(0);
         }
+        for trigger in ["dead", "aged"] {
+            metrics::counter!(
+                "leep_derived_segment_expiries_total",
+                "family" => family, "trigger" => trigger
+            )
+            .increment(0);
+        }
         for what in ["manifest", "index", "segment", "missing"] {
             metrics::counter!(
                 "leep_derived_segment_errors_total",
@@ -101,6 +108,8 @@ fn record(r: &Option<PassReport>, took: Duration) {
                 sealed_segments = f.sealed_segments,
                 sealed_changesets = f.sealed_keys,
                 merges = f.merges,
+                expired = f.expired,
+                dead_bytes = f.dead_bytes,
                 retired_rows = f.retired_rows,
                 mismatched = f.mismatched,
                 dropped = f.dropped,

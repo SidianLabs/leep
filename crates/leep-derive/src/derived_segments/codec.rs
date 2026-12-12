@@ -1517,6 +1517,20 @@ pub fn row_value(
 /// parsed: a later column may frame its blocks otherwise; the index checked
 /// that they lie inside the data blob, past its header.
 pub fn read_all(idx: &SegmentIndex, data: &SegmentData) -> Result<Vec<(Hash, u8, Bytes)>> {
+    Ok(read_all_sized(idx, data)?
+        .into_iter()
+        .map(|(k, c, v, _)| (k, c, v))
+        .collect())
+}
+
+/// [`read_all`], each value with about the bytes of the data blob it takes:
+/// its encoding's share of its block's compressed bytes (the block's
+/// compression ratio applied to its raw bytes). The index alone cannot say
+/// it: blocks mix values of very different sizes.
+pub fn read_all_sized(
+    idx: &SegmentIndex,
+    data: &SegmentData,
+) -> Result<Vec<(Hash, u8, Bytes, u32)>> {
     let mut out = Vec::with_capacity(idx.len() * idx.columns.len());
     for (ci, c) in idx.columns.iter().enumerate() {
         if !known_column(idx.family, c.id) {
@@ -1532,7 +1546,14 @@ pub fn read_all(idx: &SegmentIndex, data: &SegmentData) -> Result<Vec<(Hash, u8,
                 }
                 let row = block.row(rank).ok_or_else(|| bad("block short"))?;
                 rank += 1;
-                out.push((idx.key_of(o), c.id, row_value(idx, data, c.id, o, row)?));
+                let b = c.blocks[bi];
+                let size = (row.len() as u64 + 1) * u64::from(b.len) / u64::from(b.raw.max(1));
+                out.push((
+                    idx.key_of(o),
+                    c.id,
+                    row_value(idx, data, c.id, o, row)?,
+                    size.min(u64::from(u32::MAX)) as u32,
+                ));
             }
         }
     }

@@ -148,6 +148,44 @@ async fn answers(r: &Repo, id: ChangesetId) -> Vec<String> {
     out
 }
 
+/// Each live segment of `m` with the bytes of its data blob the values
+/// `dead` picks take, about, as an expiry counts them.
+async fn dead_bytes(
+    r: &Repo,
+    m: &codec::Manifest,
+    dead: &dyn Fn(&Hash, u8) -> bool,
+) -> Vec<(SegmentRef, u64)> {
+    let mut out = Vec::new();
+    for s in &m.live {
+        let idx = view::load_index(&**r.blobs(), FAMILY_CONTENT, s)
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes = view::get_segment_blob(&**r.blobs(), &s.data)
+            .await
+            .unwrap()
+            .unwrap();
+        let data = codec::decode_data(&idx, &s.data, bytes).unwrap();
+        let n = compactor::Profile::of(&idx, &data)
+            .unwrap()
+            .values
+            .iter()
+            .filter(|(k, c, _)| dead(k, *c))
+            .map(|(_, _, n)| u64::from(*n))
+            .sum();
+        out.push((*s, n));
+    }
+    out
+}
+
+/// The family's manifest as stored.
+async fn manifest(r: &Repo) -> codec::Manifest {
+    let (_, view::ManifestRead::Read(m)) = read_manifest(r, FAMILY_CONTENT).await.unwrap() else {
+        panic!("no content-v1 manifest")
+    };
+    m
+}
+
 fn seal_rows(
     rows: &BTreeMap<(&'static str, Hash), Bytes>,
     order: &dyn Fn(&Hash) -> u64,
@@ -430,29 +468,12 @@ async fn merges_leave_dead_keys_out_and_rewrite_mostly_dead_segments() {
     let (_, view::ManifestRead::Read(m)) = read_manifest(&r, FAMILY_CONTENT).await.unwrap() else {
         panic!()
     };
-    for s in &m.live {
-        let idx = view::load_index(&**r.blobs(), FAMILY_CONTENT, s)
-            .await
-            .unwrap()
-            .unwrap();
-        let (mut total, mut dead) = (0, 0);
-        for col in [
-            COL_BLOB_TRIGRAMS,
-            COL_BLOB_KEYFRAME,
-            COL_TREE_TRIGRAMS,
-            COL_TREE_KEYFRAME,
-        ] {
-            for k in idx.keys_with(col) {
-                total += 1;
-                if col == COL_BLOB_TRIGRAMS && !l.live(k) {
-                    dead += 1;
-                }
-            }
-        }
+    for (s, dead) in dead_bytes(&r, &m, &|k, col| col == COL_BLOB_TRIGRAMS && !l.live(k)).await {
         assert!(
-            dead * 3 < total,
-            "segment {} is {dead} of {total} dead",
-            s.index
+            dead * 3 < u64::from(s.data_len),
+            "segment {} is {dead} of {} bytes dead",
+            s.index,
+            s.data_len
         );
     }
     let now_sealed = sealed(&r, COL_BLOB_TRIGRAMS).await;
@@ -464,6 +485,92 @@ async fn merges_leave_dead_keys_out_and_rewrite_mostly_dead_segments() {
     assert!(trees.iter().any(|k| !l.live(k)), "a directory filter died");
     assert!(trees.is_subset(&sealed(&r, COL_TREE_TRIGRAMS).await));
     assert_eq!(answers(&r, prev).await, want);
+}
+
+/// A segment whose dead values are under a third of its bytes is
+/// rewritten by the age rule only once they stayed over the floor for
+/// `content_expire_after`, never with the rule off, and the rewrite drops
+/// exactly the dead blob rows (ADR 0109).
+#[tokio::test]
+async fn the_age_rule_rewrites_a_segment_dead_for_long_enough() {
+    let r = repo();
+    let ids = chain(&r, 0).await;
+    let mut st = CompactState::default();
+    // The base's 26 keys fill more than half a segment, so no merge takes
+    // it: only an expiry rewrites it.
+    let o = CompactOptions {
+        content_max_rows: 32,
+        content_expire_after: None,
+        content_expire_floor: 1,
+        ..opts(Mode::Build)
+    };
+    settle(&r, &o, &mut st, None).await;
+    let before = manifest(&r).await;
+    // Four of the twenty files change: their whole rows go dead, a small
+    // share of the segment.
+    let mut files = Files::new();
+    for path in [
+        "src/d0/f0.rs",
+        "src/d1/f2.rs",
+        "src/d2/f3.rs",
+        "src/d3/f4.rs",
+    ] {
+        files.insert(path.to_string(), file("fn changed() {}\n".repeat(3)));
+    }
+    let id = commit_files(&r, &[ids[0]], &files).await;
+    r.meta()
+        .cas_ref("main", Some(ids[0]), Some(id))
+        .await
+        .unwrap();
+    r.derive_search(id).await.unwrap();
+    let want = answers(&r, id).await;
+    let o = CompactOptions {
+        content_now: Some(now() + 10),
+        ..o
+    };
+    let l = live(&r).await;
+    let shares = dead_bytes(&r, &before, &|k, col| {
+        col == COL_BLOB_TRIGRAMS && !l.live(k)
+    })
+    .await;
+    let (old, dead) = shares
+        .iter()
+        .copied()
+        .max_by_key(|(_, d)| *d)
+        .expect("a segment");
+    let len = u64::from(old.data_len);
+    assert!(
+        dead * 20 >= len && dead * 3 < len,
+        "the setup needs 5% to a third dead: {dead} of {len}"
+    );
+    // Off: the third rule alone, which this segment does not meet.
+    let p = settle(&r, &o, &mut st, None).await;
+    assert_eq!(p.expired, 0, "{p:?}");
+    assert!(p.dead_bytes >= dead, "{p:?}");
+    assert!(manifest(&r).await.live.contains(&old));
+    // On: the first pass starts the clock, a later one past the age
+    // rewrites it.
+    let o = CompactOptions {
+        content_expire_after: Some(Duration::from_millis(300)),
+        ..o
+    };
+    let p = pass(&r, &o, &mut st, None).await;
+    assert_eq!(p.expired, 0, "{p:?}");
+    assert!(manifest(&r).await.live.contains(&old));
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let p = pass(&r, &o, &mut st, None).await;
+    assert_eq!(p.expired, 1, "{p:?}");
+    let after = manifest(&r).await;
+    assert!(!after.live.contains(&old));
+    assert!(after.retired.contains(&old.data));
+    let l = live(&r).await;
+    for (_, dead) in dead_bytes(&r, &after, &|k, col| col == COL_BLOB_TRIGRAMS && !l.live(k)).await
+    {
+        assert_eq!(dead, 0);
+    }
+    let p = settle(&r, &o, &mut st, None).await;
+    assert_eq!((p.expired, p.dead_bytes), (0, 0), "{p:?}");
+    assert_eq!(answers(&r, id).await, want);
 }
 
 /// A row rewritten as another patch (here the whole set) of what its

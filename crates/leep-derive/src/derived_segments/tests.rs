@@ -549,6 +549,8 @@ pub(crate) async fn settle(
         total.merges += p.merges;
         total.retired_rows += p.retired_rows;
         total.mismatched += p.mismatched;
+        total.expired += p.expired;
+        total.dead_bytes = p.dead_bytes;
         total.live_segments = p.live_segments;
         if idle {
             return total;

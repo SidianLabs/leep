@@ -1,5 +1,7 @@
 # 0106. Code search rows as derived segments (family `content-v1`)
-Status: Accepted
+Status: Accepted; amended by [0109](0109-content-segments-expire-at-rest.md)
+(dead values weighed in bytes and expired by age; keyframes and
+directory filters expire too)
 Date: 2026-11-16
 
 Amends [0102](0102-blob-trigram-patches-and-retention.md) (retention of

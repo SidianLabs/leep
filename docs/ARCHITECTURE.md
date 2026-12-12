@@ -303,7 +303,9 @@ always; superseded directory filters, which retention never deletes, stay
 rows), leaves out at merge the blob rows retention no longer keeps (never
 a directory filter, so a stored filter still means its subtree's are; the
 ref log is read again before each such merge is stored), rewrites a
-segment once a third is dead, merges small
+segment alone once a third of its bytes are dead, or once its dead bytes
+stayed over 64 KiB and 5% of it for `--derived-segments-expire-after`
+(a day; [ADR 0109](adr/0109-content-segments-expire-at-rest.md)), merges small
 segments so their number stays near twice the family's bytes over the
 cap, and compares a row with its sealed value by the set or filter they
 stand for, patches resolved against their keyframes (never equal when a

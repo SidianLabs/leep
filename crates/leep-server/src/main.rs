@@ -590,6 +590,13 @@ struct Args {
     /// that (repair the store, or `repair drop` the family).
     #[arg(long, env = "LEEP_DERIVED_SEGMENTS_DROP_FAILING_AFTER", default_value = "1d", value_parser = parse_duration_or_off)]
     derived_segments_drop_failing_after: DurationOrOff,
+    /// A `content-v1` segment whose dead values (search rows retention no
+    /// longer keeps) are under a third of its bytes is rewritten without
+    /// them once they reach 64 KiB and 5% of it and stayed so this long
+    /// (a third or more is rewritten at once). At most a rewrite a day per
+    /// segment by default; `off` leaves only the third rule (ADR 0109).
+    #[arg(long, env = "LEEP_DERIVED_SEGMENTS_EXPIRE_AFTER", default_value = "1d", value_parser = parse_duration_or_off)]
+    derived_segments_expire_after: DurationOrOff,
     /// Testing only: when the first derived segments pass runs after start
     /// (default 2 minutes, plus up to 1 of jitter).
     #[arg(long, hide = true, value_parser = parse_interval)]
@@ -1466,6 +1473,10 @@ fn start_derived_segments(args: &Args, repo: &Repo) {
             DurationOrOff::Off => None,
         };
     }
+    pass.content_expire_after = match args.derived_segments_expire_after {
+        DurationOrOff::For(d) => Some(d),
+        DurationOrOff::Off => None,
+    };
     // A failing segment's streak survives about two missed passes.
     pass.failing_gap = args
         .derived_segments_interval
