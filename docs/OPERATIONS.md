@@ -3510,7 +3510,7 @@ shows how).
 
 The gap to know about: a deployment whose backups all use `--no-check` gets
 neither LeepBackupStale nor LeepBackupCheckFailed, yet `restore` refuses every
-one of those snapshots (`was skipped`) without `--accept-failed-check`.
+one of those snapshots (`this snapshot's closure check was skipped`) without `--accept-failed-check`.
 `leep_backup_last_checked_success_timestamp_seconds` moves only when the check
 ran and passed, so it is the age of the newest snapshot restore accepts by
 default; point LeepBackupStale at it if that is the recovery point you
