@@ -465,7 +465,11 @@ impl WorkCopy {
             }
         }
         Err(CliError::user(
-            "not a leep working copy (no .leep found); run `leep init`",
+            "not a leep working copy (no .leep found here or in any parent directory)",
+        )
+        .with_hint(
+            "cd into a working copy, or make one: `leep init --server URL --ref main DIR` \
+             (docs/QUICKSTART.md)",
         ))
     }
 

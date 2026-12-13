@@ -789,7 +789,7 @@ impl Client {
 
     fn error_from(&self, resp: Response) -> CliError {
         let sent = self.request_id();
-        error_from(resp, self.has_token, &sent)
+        next_step(error_from(resp, self.has_token, &sent), &self.base)
     }
 
     /// A request that never got an answer. A timeout may have taken effect;
@@ -836,11 +836,17 @@ impl Client {
         } else {
             ErrorKind::Unreachable
         };
+        let hint = if e.is_timeout() {
+            "the server took too long to answer; the request may or may not have taken \
+             effect, so run the command again. `leep whoami` shows which server is asked \
+             and where its URL comes from"
+        } else {
+            "check the URL and that leep-server runs there (`curl URL/v1/ready`); \
+             `leep whoami` shows which server is asked and where its URL comes from \
+             (--server, LEEP_SERVER or .leep/config.json)"
+        };
         CliError::new(kind, format!("cannot reach {}: {e}", self.base))
-            .with_hint(
-                "check that leep-server runs at that URL; it comes from --server, \
-                 LEEP_SERVER or .leep/config.json",
-            )
+            .with_hint(hint)
             .with_request_id(Some(self.request_id()))
     }
 
@@ -1886,6 +1892,47 @@ fn proxy_refusal(e: &(dyn std::error::Error + 'static)) -> Option<bool> {
     None
 }
 
+/// The next command to run, for a failed request whose error names none:
+/// how to get a token the server takes, what the token may do, and when
+/// running the command again is the answer.
+fn next_step(e: CliError, server: &str) -> CliError {
+    if e.hint().is_some() {
+        return e;
+    }
+    let hint = match e.kind() {
+        ErrorKind::Auth
+            if e.message().contains("token lacks")
+                || e.message().contains("may not")
+                || e.message().contains("not allowed")
+                || e.message().contains("write access")
+                || e.message().contains("reviewer") =>
+        {
+            "`leep whoami` shows this token's role, grants and where it comes from; use a \
+             token that may do this (`leep auth login`, or ask the server's operator)"
+                .to_string()
+        }
+        ErrorKind::Auth if e.message().contains("no token") => format!(
+            "log in once with `leep auth login --server {server}` (or set LEEP_TOKEN); \
+             `leep whoami` shows where commands look for a token"
+        ),
+        ErrorKind::Auth => format!(
+            "`leep whoami` shows which token was sent and where it comes from; log in \
+             again with `leep auth login --server {server}`"
+        ),
+        ErrorKind::Server => "the server failed; run the command again, and if it keeps \
+                              failing, report it with the request id below"
+            .to_string(),
+        ErrorKind::RateLimited => "the server is rate limiting this token; wait a minute and \
+                                   run the command again"
+            .to_string(),
+        ErrorKind::Conflict if e.is_retryable() => "someone else moved the ref at the same \
+                                                    time; run the command again"
+            .to_string(),
+        _ => return e,
+    };
+    e.with_hint(hint)
+}
+
 fn error_from(resp: Response, has_token: bool, sent: &str) -> CliError {
     let echoed = resp
         .headers()
@@ -1917,7 +1964,7 @@ fn classify_auth(status: StatusCode, resp: Response, has_token: bool) -> CliErro
     if !has_token {
         return CliError::new(
             ErrorKind::Auth,
-            "authentication required: set LEEP_TOKEN (or pass --token)",
+            "authentication required: no token was sent, and the server needs one",
         )
         .with_server_code(code);
     }
@@ -1931,13 +1978,13 @@ fn classify_auth(status: StatusCode, resp: Response, has_token: bool) -> CliErro
             said.unwrap_or_else(|| "authentication required: token expired".into()),
         )
         .with_hint(
-            "ask the server's operator for a new token, then set LEEP_TOKEN \
-             (or `leep init --token`)",
+            "log in again with `leep auth login` (or get a new token from the server's \
+             operator and set LEEP_TOKEN); `leep whoami` shows where the old one comes from",
         )
     } else {
         CliError::new(
             ErrorKind::Auth,
-            "authentication required: the server rejected the token; check LEEP_TOKEN",
+            "authentication required: the server rejected the token (unknown or revoked)",
         )
     };
     e.with_server_code(code)
@@ -1953,11 +2000,12 @@ fn foreign_not_found(has_token: bool) -> CliError {
         return CliError::new(
             ErrorKind::Auth,
             "authentication required: no token was sent and the server answered 404 \
-             without a Leep error; set LEEP_TOKEN (or pass --token)",
+             without a Leep error",
         )
         .with_hint(
             "a proxy in front of a server that needs a token hides it from requests \
-             without one; if a token is set, check the server URL",
+             without one: log in with `leep auth login --server URL` (or set LEEP_TOKEN); \
+             if a token is set, check the server URL with `leep whoami`",
         );
     }
     CliError::not_found("server returned 404 Not Found without a Leep error").with_hint(
@@ -2548,7 +2596,7 @@ mod tests {
         let e = Client::with_token(&url, Some("t")).refs().unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Auth);
         assert!(e.to_string().contains("expired at 2020-01-01"), "{e}");
-        assert!(e.hint().unwrap().contains("new token"), "{e:?}");
+        assert!(e.hint().unwrap().contains("leep auth login"), "{e:?}");
         // Any other 401 keeps the fixed text.
         let (url, _) = stub(&[EXPIRED.replace("token expired", "token unknown").leak()]);
         let e = Client::with_token(&url, Some("t")).refs().unwrap_err();
@@ -2564,7 +2612,8 @@ mod tests {
         let (url, _) = stub(&[BARE]);
         let e = Client::with_token(&url, None).refs().unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Auth);
-        assert!(e.to_string().contains("set LEEP_TOKEN"), "{e}");
+        assert!(e.to_string().contains("no token was sent"), "{e}");
+        assert!(e.hint().unwrap().contains("leep auth login"), "{e:?}");
         // With a token it stays "not found", but points at the URL.
         let (url, _) = stub(&[BARE]);
         let e = Client::with_token(&url, Some("t")).refs().unwrap_err();
@@ -2591,7 +2640,7 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Auth);
         assert_eq!(e.server_code(), Some("token_expired"));
         assert!(e.to_string().contains("past its expiry"), "{e}");
-        assert!(e.hint().unwrap().contains("new token"), "{e:?}");
+        assert!(e.hint().unwrap().contains("leep auth login"), "{e:?}");
         // A code other than token_expired wins over the message text.
         const UNKNOWN: &str = "HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Bearer\r\n\
             content-type: application/json\r\ncontent-length: 52\r\nconnection: close\r\n\r\n\
@@ -2599,7 +2648,8 @@ mod tests {
         let (url, _) = stub(&[UNKNOWN]);
         let e = Client::with_token(&url, Some("t")).refs().unwrap_err();
         assert!(e.to_string().contains("rejected the token"), "{e}");
-        assert!(e.hint().is_none(), "{e:?}");
+        // Not expired, so the next step is to see which token was sent.
+        assert!(e.hint().unwrap().contains("leep whoami"), "{e:?}");
     }
 
     #[test]

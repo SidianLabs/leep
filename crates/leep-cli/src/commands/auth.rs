@@ -196,19 +196,54 @@ fn store_path() -> Result<PathBuf> {
 pub enum TokenSource {
     Flag,
     Env,
+    /// The token file `.leep/agent.json` names (`leep env`).
+    AgentEnv,
     WorkingCopy,
     Store,
 }
 
 impl TokenSource {
-    fn describe(self) -> &'static str {
+    pub fn describe(self) -> &'static str {
         match self {
             TokenSource::Flag => "--token",
             TokenSource::Env => "LEEP_TOKEN",
+            TokenSource::AgentEnv => "the agent environment's token file (`leep env`)",
             TokenSource::WorkingCopy => "this working copy's .leep/config.json",
-            TokenSource::Store => "the stored login",
+            TokenSource::Store => "the stored login (`leep auth login`)",
         }
     }
+}
+
+/// The token a command for `server` uses and where it comes from, first
+/// found wins: `--token`, `LEEP_TOKEN`, the agent environment's token file
+/// (`leep env set --token-stdin`), the working copy's `.leep/config.json`,
+/// then the login stored for the server. Empty values count as unset.
+pub fn pick_token(
+    flag: Option<&str>,
+    env: Option<&str>,
+    working_copy: Option<&str>,
+    server: Option<&str>,
+) -> Option<(String, TokenSource)> {
+    let set = |t: Option<&str>| {
+        t.map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(t) = set(flag) {
+        return Some((t, TokenSource::Flag));
+    }
+    if let Some(t) = set(env) {
+        return Some((t, TokenSource::Env));
+    }
+    if let Some((t, _)) = crate::agent_env::token() {
+        return Some((t, TokenSource::AgentEnv));
+    }
+    if let Some(t) = set(working_copy) {
+        return Some((t, TokenSource::WorkingCopy));
+    }
+    server
+        .and_then(stored_token)
+        .map(|t| (t, TokenSource::Store))
 }
 
 /// What `run` needs from the command line around it.
@@ -321,16 +356,14 @@ fn obtain_token(a: &LoginArgs, server: &str, json: bool) -> Result<String> {
 
 fn agent(a: &AgentArgs, ctx: &AuthCtx) -> Result<i32> {
     let server = need_server(ctx)?;
-    let set = |t: Option<&str>| {
-        t.map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-    };
-    let parent = set(ctx.flag)
-        .or_else(|| set(ctx.env))
-        .or_else(|| set(ctx.working_copy))
-        .or_else(|| stored_token(&server))
-        .ok_or_else(|| CliError::user("not logged in; run `leep auth login` first"))?;
+    let (parent, _) =
+        pick_token(ctx.flag, ctx.env, ctx.working_copy, Some(&server)).ok_or_else(|| {
+            CliError::new(
+                crate::error::ErrorKind::Auth,
+                format!("no token for {server}, so there is nothing to derive an agent token from"),
+            )
+            .with_hint(format!("log in first: leep auth login --server {server}"))
+        })?;
     let issued = super::auth_device::delegate(
         &server,
         &parent,
@@ -348,7 +381,8 @@ fn agent(a: &AgentArgs, ctx: &AuthCtx) -> Result<i32> {
     } else {
         outln!("{}", issued.token);
         eprintln!(
-            "Issued {} ({}, {}) until {}. Give it to the agent as LEEP_TOKEN.",
+            "Issued {} ({}, {}) until {}. Give it to the agent as LEEP_TOKEN, or keep it \
+             for one working copy with `leep auth agent NAME | leep env set --token-stdin`.",
             issued.name, issued.role, issued.kind, issued.expires
         );
     }
@@ -461,20 +495,10 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
         };
         out.push(s);
     }
-    let token_source = ctx.server.as_ref().and_then(|s| {
-        let set = |t: Option<&str>| t.is_some_and(|t| !t.trim().is_empty());
-        if set(ctx.flag) {
-            Some(TokenSource::Flag)
-        } else if set(ctx.env) {
-            Some(TokenSource::Env)
-        } else if set(ctx.working_copy) {
-            Some(TokenSource::WorkingCopy)
-        } else if hosts.token_for(s).is_some() {
-            Some(TokenSource::Store)
-        } else {
-            None
-        }
-    });
+    let token_source = ctx
+        .server
+        .as_ref()
+        .and_then(|s| pick_token(ctx.flag, ctx.env, ctx.working_copy, Some(s)).map(|(_, src)| src));
     // Like `gh auth status`: exit 1 when nothing is logged in, or the server
     // asked about has no token, so scripts can test it.
     let mut failed = out.is_empty() || (ctx.server.is_some() && token_source.is_none());

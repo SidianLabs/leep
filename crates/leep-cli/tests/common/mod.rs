@@ -241,6 +241,9 @@ pub struct Tokens {
     pub read: &'static str,
 }
 
+/// The token the auth gate answers "token expired" for.
+pub const EXPIRED_TOKEN: &str = "expired-token";
+
 /// Mirrors the real server: 401 without a valid token, 403 for a read token
 /// on anything but GET and `POST /v1/blobs/missing`.
 async fn gate(
@@ -262,6 +265,12 @@ async fn gate(
         Some(g) if g == t.read => {
             err(StatusCode::FORBIDDEN, "token lacks write access").into_response()
         }
+        // A token past its expiry, as servers before error codes say it.
+        Some(EXPIRED_TOKEN) => err(
+            StatusCode::UNAUTHORIZED,
+            "authentication required: token expired",
+        )
+        .into_response(),
         _ => err(StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response(),
     }
 }
@@ -312,6 +321,7 @@ impl Mock {
             .route("/v1/review-requests/{id}", get(get_review_request))
             .route("/v1/notes", get(list_notes).post(add_note))
             .route("/v1/ready", get(ready))
+            .route("/v1/whoami", get(whoami))
             .route("/v1/blobs/batch", post(blob_batch));
         let app = match tokens {
             Some(t) => router.layer(axum::middleware::from_fn_with_state(t, gate)),
@@ -402,6 +412,11 @@ type Resp<T> = Result<Json<T>, (StatusCode, Json<ErrorResponse>)>;
 
 fn err(code: StatusCode, msg: &str) -> (StatusCode, Json<ErrorResponse>) {
     (code, Json(ErrorResponse::new(msg)))
+}
+
+/// One fixed identity: the mock checks tokens only at its gate.
+async fn whoami() -> Json<serde_json::Value> {
+    Json(serde_json::json!({"name": "mock", "role": "write", "kind": "user"}))
 }
 
 async fn missing(

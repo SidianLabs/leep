@@ -13,6 +13,7 @@ pub mod commit;
 pub mod config;
 pub mod context;
 pub mod diff;
+pub mod env;
 pub mod history;
 pub mod init;
 pub mod integrate;
@@ -43,6 +44,13 @@ use crate::cache::Cache;
 use crate::client::Client;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::state::WorkCopy;
+
+/// `@` in a working copy that has no changeset yet (an empty repository).
+fn no_base() -> CliError {
+    CliError::user("`@` names nothing yet: this working copy has no base changeset").with_hint(
+        "commit something first (`leep commit -m MSG`), or name a ref or id instead of `@`",
+    )
+}
 
 /// Everything a working-copy command needs.
 pub struct Ctx {
@@ -117,7 +125,11 @@ impl Ctx {
             Ok(())
         } else {
             Err(CliError::user(
-                "working copy has uncommitted changes (commit them, or use --force where supported)",
+                "working copy has uncommitted changes, and this command would overwrite them",
+            )
+            .with_hint(
+                "`leep status` lists them; `leep commit -m MSG` records them, `leep stash` \
+                 sets them aside, or pass --force where the command takes it to drop them",
             ))
         }
     }
@@ -163,9 +175,7 @@ impl Remote<'_> {
     pub fn resolve(&self, rev: &str) -> Result<ChangesetId> {
         let (base, suffix) = leep_core::revision::split(rev);
         if base == "@" {
-            let id = self
-                .base
-                .ok_or_else(|| CliError::user("working copy has no base changeset yet"))?;
+            let id = self.base.ok_or_else(no_base)?;
             if suffix.is_empty() {
                 return Ok(id);
             }
@@ -198,9 +208,7 @@ impl Remote<'_> {
         };
         let (base, suffix) = leep_core::revision::split(rev);
         if base == "@" {
-            let id = self
-                .base
-                .ok_or_else(|| CliError::user("working copy has no base changeset yet"))?;
+            let id = self.base.ok_or_else(no_base)?;
             if suffix.is_empty() {
                 return Ok(Head::Id(id));
             }

@@ -211,27 +211,101 @@ fn unsupported(e: CliError) -> CliError {
     e
 }
 
-pub fn whoami(r: &Remote) -> Result<i32> {
-    let me = r.client.identity()?;
+/// What `leep whoami` knows without asking the server: where the server
+/// and token come from, the working copy, and the agent environment.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Local {
+    pub server: Option<String>,
+    /// `--server`, `LEEP_SERVER` or the working copy's config.
+    pub server_source: Option<String>,
+    /// Where the token comes from; none when no token is sent.
+    pub token_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<String>,
+    pub working_copy: Option<String>,
+    pub target_ref: Option<String>,
+    pub base: Option<String>,
+    pub session: Option<super::env::InForce>,
+    pub model: Option<super::env::InForce>,
+}
+
+#[derive(Serialize)]
+struct WhoamiOut<'a> {
+    #[serde(flatten)]
+    identity: &'a Identity,
+    local: &'a Local,
+}
+
+pub fn whoami(r: &Remote, local: &Local) -> Result<i32> {
+    let me = match r.client.identity() {
+        Ok(me) => me,
+        Err(e) => {
+            // What is known here is what the next step needs: which server
+            // was asked and with which token.
+            if !r.json {
+                for line in local_lines(local) {
+                    eprintln!("{}", line.trim_start());
+                }
+            }
+            return Err(e);
+        }
+    };
     if r.json {
-        print_json(&me)?;
+        print_json(&WhoamiOut {
+            identity: &me,
+            local,
+        })?;
         return Ok(0);
     }
-    let session = super::session::session_key(None, None);
-    for line in whoami_lines(&me, session.as_deref(), now_secs()) {
+    for line in whoami_lines(&me, local, now_secs()) {
         outln!("{line}");
     }
     Ok(0)
 }
 
+/// The local half of `leep whoami`, one fact per line.
+pub fn local_lines(l: &Local) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(s) = &l.server {
+        out.push(match &l.server_source {
+            Some(src) => format!("    server: {s} (from {src})"),
+            None => format!("    server: {s}"),
+        });
+    }
+    out.push(match (&l.token_source, &l.token_file) {
+        (Some(src), Some(f)) => format!("    token: from {src}, {f}"),
+        (Some(src), None) => format!("    token: from {src}"),
+        _ => "    token: none (run `leep auth login`)".into(),
+    });
+    if let Some(w) = &l.working_copy {
+        let mut line = format!("    working copy: {w}");
+        if let Some(r) = &l.target_ref {
+            line.push_str(&format!(", ref {r}"));
+        }
+        if let Some(b) = &l.base {
+            line.push_str(&format!(", base {b}"));
+        }
+        out.push(line);
+    }
+    if let Some(s) = &l.session {
+        out.push(format!("    session key: {} (from {})", s.value, s.source));
+    }
+    if let Some(m) = &l.model {
+        out.push(format!("    model: {} (from {})", m.value, m.source));
+    }
+    out
+}
+
 /// What `leep whoami` prints: the name alone on the first line, so
 /// `leep whoami | head -1` is the principal, then one fact per line.
-pub fn whoami_lines(me: &Identity, session: Option<&str>, now: i64) -> Vec<String> {
+pub fn whoami_lines(me: &Identity, local: &Local, now: i64) -> Vec<String> {
     let Some(name) = &me.name else {
-        return vec![
+        let mut out = vec![
             "anonymous".into(),
             "    the server runs without authentication: everyone is anonymous".into(),
         ];
+        out.extend(local_lines(local));
+        return out;
     };
     let mut out = vec![name.clone()];
     if let Some(k) = &me.kind {
@@ -262,9 +336,7 @@ pub fn whoami_lines(me: &Identity, session: Option<&str>, now: i64) -> Vec<Strin
     if let Some(a) = &me.author {
         out.push(format!("    author: {a:?}"));
     }
-    if let Some(k) = session {
-        out.push(format!("    session key: {k}"));
-    }
+    out.extend(local_lines(local));
     out
 }
 
@@ -594,15 +666,34 @@ mod tests {
         let old: Identity =
             serde_json::from_str(r#"{"name":"ci","role":"write","kind":"agent"}"#).unwrap();
         assert_eq!(old.lineage, Vec::<String>::new());
+        let local = Local {
+            server: Some("https://h/r".into()),
+            server_source: Some("LEEP_SERVER".into()),
+            token_source: Some("LEEP_TOKEN".into()),
+            working_copy: Some("/w".into()),
+            target_ref: Some("main".into()),
+            session: Some(crate::commands::env::InForce {
+                value: "k1".into(),
+                source: "LEEP_AGENT_SESSION".into(),
+            }),
+            ..Local::default()
+        };
         assert_eq!(
-            whoami_lines(&old, Some("k1"), 0),
+            whoami_lines(&old, &local, 0),
             [
                 "ci",
                 "    kind: agent",
                 "    role: write",
                 "    expires: never",
-                "    session key: k1"
+                "    server: https://h/r (from LEEP_SERVER)",
+                "    token: from LEEP_TOKEN",
+                "    working copy: /w, ref main",
+                "    session key: k1 (from LEEP_AGENT_SESSION)",
             ]
+        );
+        assert_eq!(
+            local_lines(&Local::default()),
+            ["    token: none (run `leep auth login`)"]
         );
         let new: Identity = serde_json::from_str(
             r#"{"name":"orch/w1","role":"write","kind":"agent","lineage":["orch","orch/w1"],
@@ -611,7 +702,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            whoami_lines(&new, None, 60),
+            whoami_lines(&new, &Local::default(), 60)[..9],
             [
                 "orch/w1",
                 "    kind: agent",
@@ -625,7 +716,7 @@ mod tests {
             ]
         );
         let anon: Identity = serde_json::from_str(r#"{"name":null,"role":null}"#).unwrap();
-        assert_eq!(whoami_lines(&anon, None, 0)[0], "anonymous");
+        assert_eq!(whoami_lines(&anon, &Local::default(), 0)[0], "anonymous");
     }
 
     #[test]
