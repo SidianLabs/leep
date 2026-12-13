@@ -59,15 +59,21 @@ pub struct DeclareArgs {
     /// An exact key of the task, such as an issue id.
     #[arg(long = "task", value_name = "KEY")]
     pub task_key: Option<String>,
-    /// Files or directories you will work in (`--scope a b`, or repeat the
-    /// flag). Replaces the scope declared before.
-    #[arg(long = "scope", value_name = "PATH", num_args = 1..)]
+    /// Files or directories you will work in (`--scope a b`, `--scope a,b`,
+    /// or repeat the flag). `start` declares the scope; `update` adds to
+    /// the scope declared before (`--replace` to replace it).
+    #[arg(long = "scope", value_name = "PATH", num_args = 1.., value_delimiter = ',')]
     pub scope: Vec<String>,
     /// Files or directories you mean to own, so others are warned more
-    /// loudly (`--claim a b`, or repeat the flag). Never a lock. Replaces
-    /// earlier claims.
-    #[arg(long = "claim", value_name = "PATH", num_args = 1..)]
+    /// loudly (`--claim a b`, `--claim a,b`, or repeat the flag). Never a
+    /// lock. `start` declares the claims; `update` adds to the claims made
+    /// before (`--replace` to replace them).
+    #[arg(long = "claim", value_name = "PATH", num_args = 1.., value_delimiter = ',')]
     pub claims: Vec<String>,
+    /// With `update`: `--scope` and `--claim` replace the declared lists
+    /// instead of adding to them.
+    #[arg(long, conflicts_with_all = ["unscope", "unclaim", "clear_paths"])]
+    pub replace: bool,
     /// Drop these paths from your declared scope, keeping the rest.
     #[arg(long = "unscope", value_name = "PATH", num_args = 1.., conflicts_with = "scope")]
     pub unscope: Vec<String>,
@@ -153,7 +159,7 @@ pub fn session_key(flag: Option<&str>, wc: Option<&WorkCopy>) -> Option<String> 
 }
 
 /// A fresh session key, for `leep session start` when none is set.
-fn new_key() -> String {
+pub fn new_key() -> String {
     let mut b = [0u8; 8];
     getrandom::fill(&mut b).expect("the OS random source is available");
     format!("leep-{}", hex::encode(b))
@@ -204,20 +210,23 @@ pub fn declare_session(
     wc: Option<&mut WorkCopy>,
     start: bool,
 ) -> Result<(String, leep_core::api::DeclareSessionResponse)> {
-    let key =
-        match session_key(a.session.as_deref(), wc.as_deref()) {
-            Some(k) => k,
-            None if !start => return Err(CliError::user(
-                "no session to update: run `leep session start` first, or set LEEP_AGENT_SESSION",
-            )),
-            None if wc.is_none() => {
-                return Err(CliError::user(
-                    "no session key: set LEEP_AGENT_SESSION (or pass --session), or run this in a \
+    let key = match session_key(a.session.as_deref(), wc.as_deref()) {
+        Some(k) => k,
+        None if !start => return Err(CliError::user(
+            "no session to update: no key in LEEP_AGENT_SESSION, `leep env` or this working copy",
+        )
+        .with_hint(
+            "start one: `leep session start -t \"what you are doing\"`; to reuse a key in \
+                every shell, `leep env set --session KEY`",
+        )),
+        None if wc.is_none() => {
+            return Err(CliError::user(
+                "no session key: set LEEP_AGENT_SESSION (or pass --session), or run this in a \
                  working copy, where `leep session start` keeps one",
-                ))
-            }
-            None => new_key(),
-        };
+            ))
+        }
+        None => new_key(),
+    };
     let paths = |v: &Vec<String>| {
         if a.clear_paths {
             Some(Vec::new())
@@ -228,10 +237,15 @@ pub fn declare_session(
         }
     };
     let (mut scope, mut claims) = (paths(&a.scope), paths(&a.claims));
-    // The server only replaces whole lists, so dropping one path means
-    // sending back what is declared now, less that path.
-    if !a.unscope.is_empty() || !a.unclaim.is_empty() {
+    // The server only replaces whole lists, so adding or dropping one path
+    // means sending back what is declared now, plus or less that path.
+    let append = !start && !a.replace && !a.clear_paths && (scope.is_some() || claims.is_some());
+    if append || !a.unscope.is_empty() || !a.unclaim.is_empty() {
         let now = mine(r, &key)?;
+        if append {
+            scope = scope.map(|add| add_paths(&now.scope, &add));
+            claims = claims.map(|add| add_paths(&now.claims, &add));
+        }
         if !a.unscope.is_empty() {
             scope = Some(drop_paths("scope", &now.scope, &a.unscope)?);
         }
@@ -271,11 +285,27 @@ pub fn declare_session(
 /// `declared` without the paths in `drop`. A path that is not declared is
 /// an error naming what is, so a typo does not pass for a removal. Paths
 /// compare without a leading `./` or a trailing `/`.
+/// A declared path as compared: no leading `./`, no trailing `/`.
+fn norm_path(p: &str) -> String {
+    let p = p.strip_prefix("./").unwrap_or(p);
+    p.trim_end_matches('/').to_string()
+}
+
+/// `declared` followed by the paths of `add` it does not hold yet, in
+/// order, each once.
+fn add_paths(declared: &[String], add: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = declared.to_vec();
+    for p in add {
+        let n = norm_path(p);
+        if !n.is_empty() && !out.iter().any(|d| norm_path(d) == n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
 fn drop_paths(what: &str, declared: &[String], drop: &[String]) -> Result<Vec<String>> {
-    let norm = |p: &str| {
-        let p = p.strip_prefix("./").unwrap_or(p);
-        p.trim_end_matches('/').to_string()
-    };
+    let norm = |p: &str| norm_path(p);
     let gone: Vec<String> = drop.iter().map(|p| norm(p)).collect();
     if let Some(missing) = gone
         .iter()
@@ -968,6 +998,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn update_adds_paths_once_and_keeps_their_order() {
+        let have = vec!["src/a.rs".to_string(), "docs/".into()];
+        assert_eq!(
+            add_paths(
+                &have,
+                &["./docs".into(), "src/b.rs".into(), "src/b.rs/".into()]
+            ),
+            ["src/a.rs", "docs/", "src/b.rs"]
+        );
+        assert_eq!(add_paths(&[], &["x".into()]), ["x"]);
+    }
+
     /// `--scope` and `--claim` take several paths at once, and repeating
     /// them still adds more.
     #[test]
@@ -986,6 +1029,13 @@ mod tests {
         assert!(parse(&["update", "--claim", "a", "--unclaim", "b"]).is_err());
         assert!(parse(&["update", "--clear-paths", "--unscope", "b"]).is_err());
         assert!(parse(&["update", "--claim"]).is_err());
+        // Commas split values too; --replace cannot mix with dropping.
+        let a = parse(&["update", "--scope", "a,b", "--claim", "c", "--replace"]).unwrap();
+        assert_eq!(
+            (a.scope.as_slice(), a.replace),
+            (&["a".to_string(), "b".into()][..], true)
+        );
+        assert!(parse(&["update", "--replace", "--unscope", "a"]).is_err());
     }
 
     /// Dropping paths keeps the rest in order, matches `./a` and `a/` to

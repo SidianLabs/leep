@@ -7,6 +7,7 @@
 // reader of stdout has gone instead of panicking like `println!`.
 #![warn(clippy::print_stdout)]
 
+pub mod agent_env;
 pub mod bisect;
 pub mod cache;
 pub mod cli;

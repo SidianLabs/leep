@@ -179,11 +179,15 @@ fn window_text(secs: u64) -> String {
 }
 
 pub fn inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
-    let me = r
-        .client
-        .whoami()?
-        .name
-        .ok_or_else(|| CliError::user("review requests need a token: set LEEP_TOKEN"))?;
+    let me = r.client.whoami()?.name.ok_or_else(|| {
+        CliError::new(
+            crate::error::ErrorKind::Auth,
+            "review requests need a token, and none is set",
+        )
+        .with_hint(
+            "log in with `leep auth login` (or set LEEP_TOKEN); `leep whoami` shows what is used",
+        )
+    })?;
     let window = since_window(args);
     let cutoff = window.map(|w| now_secs().saturating_sub(w as i64));
     let (resp, hidden, code) = match args.wait {

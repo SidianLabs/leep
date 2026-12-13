@@ -47,13 +47,17 @@ pub enum ReviewCmd {
 #[derive(Args, Debug)]
 pub struct ApproveArgs {
     /// A review request (`#N`, or `N` when such a request exists) or a
-    /// changeset: id, ref name, or `@` for the working copy base.
-    pub rev: String,
+    /// changeset: id, ref name, or `@` for the working copy base. Without
+    /// it, the head of `--ref`.
+    #[arg(required_unless_present = "target_ref")]
+    pub rev: Option<String>,
     /// Optional comment; repeat for more paragraphs.
     #[arg(short = 'm', long, value_name = "MESSAGE")]
     pub message: Vec<String>,
-    /// Ref to report the review status on (default: the request's ref,
-    /// else the target ref). The verdict itself holds for every ref.
+    /// With a revision: the ref to report the review status on. Without
+    /// one: the ref whose head is reviewed. The default status ref is the
+    /// one the changeset's review request names, else the working copy's.
+    /// The verdict itself holds for every ref.
     #[arg(long = "ref")]
     pub target_ref: Option<String>,
 }
@@ -61,13 +65,15 @@ pub struct ApproveArgs {
 #[derive(Args, Debug)]
 pub struct RejectArgs {
     /// A review request (`#N`, or `N` when such a request exists) or a
-    /// changeset: id, ref name, or `@` for the working copy base.
-    pub rev: String,
+    /// changeset: id, ref name, or `@` for the working copy base. Without
+    /// it, the head of `--ref`.
+    #[arg(required_unless_present = "target_ref")]
+    pub rev: Option<String>,
     /// Why it is rejected; repeat for more paragraphs.
     #[arg(short = 'm', long, value_name = "MESSAGE", required = true)]
     pub message: Vec<String>,
-    /// Ref to report the review status on (default: the request's ref,
-    /// else the target ref). The verdict itself holds for every ref.
+    /// As for `approve`: the status ref with a revision, the reviewed ref
+    /// without one.
     #[arg(long = "ref")]
     pub target_ref: Option<String>,
 }
@@ -101,21 +107,21 @@ pub fn run(r: &Remote, cmd: &ReviewCmd) -> Result<i32> {
     match cmd {
         ReviewCmd::Approve(a) => verdict(
             r,
-            &a.rev,
+            a.rev.as_deref(),
             a.target_ref.as_deref(),
             Verdict::Approve,
             paragraphs(&a.message),
         ),
         ReviewCmd::Reject(a) => verdict(
             r,
-            &a.rev,
+            a.rev.as_deref(),
             a.target_ref.as_deref(),
             Verdict::Reject,
             paragraphs(&a.message),
         ),
         ReviewCmd::Withdraw(a) => verdict(
             r,
-            &a.rev,
+            a.rev.as_deref(),
             a.target_ref.as_deref(),
             Verdict::Withdrawn,
             paragraphs(&a.message),
@@ -131,18 +137,21 @@ pub fn run(r: &Remote, cmd: &ReviewCmd) -> Result<i32> {
 
 fn verdict(
     r: &Remote,
-    rev: &str,
+    rev: Option<&str>,
     target: Option<&str>,
     v: Verdict,
     comment: Option<String>,
 ) -> Result<i32> {
+    // Without a revision, `--ref` names what is reviewed, not where.
+    let (rev, target) = match rev {
+        Some(rev) => (rev, target),
+        None => (
+            target.expect("clap requires --ref without a revision"),
+            None,
+        ),
+    };
     let (id, asked) = super::review_show::resolve_request_or_rev(r, rev)?;
-    // A request knows where its changeset is meant to land; the working
-    // copy's ref usually is not that.
-    let target = target
-        .map(str::to_string)
-        .or_else(|| asked.as_ref().map(|e| e.request.target_ref.clone()))
-        .unwrap_or_else(|| r.target_ref.to_string());
+    let target = verdict_ref(r, id, target, asked.as_ref());
     let resp = r.client.add_review(
         &id,
         &AddReviewRequest {
@@ -179,6 +188,50 @@ fn verdict(
         }
     }
     Ok(0)
+}
+
+/// The ref a verdict's follow-up status is judged on: `--ref`, else the ref
+/// of the review request named or of one open for the changeset, else the
+/// working copy's. A request knows where its changeset is meant to land;
+/// the reviewer's own working copy usually tracks something else, and
+/// judging there named the wrong ref.
+fn verdict_ref(
+    r: &Remote,
+    id: ChangesetId,
+    given: Option<&str>,
+    asked: Option<&leep_core::api::ReviewRequestEntry>,
+) -> String {
+    if let Some(t) = given {
+        return t.to_string();
+    }
+    if let Some(e) = asked {
+        return e.request.target_ref.clone();
+    }
+    // Best effort: a server without requests has none.
+    r.client
+        .review_requests(&[("changeset", id.to_string())])
+        .ok()
+        .and_then(|all| pick_request_ref(&all.requests, r.target_ref))
+        .unwrap_or_else(|| r.target_ref.to_string())
+}
+
+/// Of the requests for one changeset, the ref to judge on: the working
+/// copy's own when a request names it, else the newest request's.
+pub fn pick_request_ref(
+    requests: &[leep_core::api::ReviewRequestEntry],
+    own: &str,
+) -> Option<String> {
+    use leep_core::review_request::ReviewRequestState;
+    let open: Vec<_> = requests
+        .iter()
+        .filter(|e| e.request.state == ReviewRequestState::Open)
+        .collect();
+    if open.iter().any(|e| e.request.target_ref == own) {
+        return Some(own.to_string());
+    }
+    open.iter()
+        .max_by_key(|e| e.request.id)
+        .map(|e| e.request.target_ref.clone())
 }
 
 /// What the verdict's answer adds: that the changeset already landed, and

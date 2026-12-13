@@ -466,7 +466,7 @@ mod auth {
         assert_eq!(e.exit_code(), 1);
         assert_eq!(
             e.to_string(),
-            "authentication required: set LEEP_TOKEN (or pass --token)"
+            "authentication required: no token was sent, and the server needs one"
         );
         assert!(
             !wc.path().join(".leep").exists(),

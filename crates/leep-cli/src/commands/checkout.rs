@@ -84,11 +84,10 @@ pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
     if args.no_rebase {
         ctx.require_clean()?;
     }
-    let head = ctx
-        .client
-        .get_ref(&name)?
-        .target
-        .ok_or_else(|| CliError::not_found(format!("ref {name} does not exist")))?;
+    let head = ctx.client.get_ref(&name)?.target.ok_or_else(|| {
+        CliError::not_found(format!("ref {name} does not exist"))
+            .with_hint("`leep refs` lists the refs there are")
+    })?;
     let st = status(&ctx.wc)?;
     st.refuse_conflicts()?;
     let base = match ctx.wc.state.base {

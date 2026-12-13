@@ -38,16 +38,19 @@ pub struct LandArgs {
 
 pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
     ctx.refuse_in_progress()?;
-    let base = ctx
-        .wc
-        .state
-        .base
-        .ok_or_else(|| CliError::user("nothing to land: no commits yet"))?;
+    let base = ctx.wc.state.base.ok_or_else(|| {
+        CliError::user("nothing to land: this working copy has no commits yet")
+            .with_hint("record your changes first: `leep commit -m \"what and why\"`")
+    })?;
     let st = status(&ctx.wc)?;
     if !st.is_clean() {
         st.refuse_conflicts()?;
         return Err(CliError::user(
-            "working copy has uncommitted changes; commit before landing",
+            "working copy has uncommitted changes; a land sends only commits",
+        )
+        .with_hint(
+            "`leep status` lists them; `leep commit -m \"what and why\"` records them (or \
+             `leep stash` sets them aside), then `leep land` again",
         ));
     }
     let target_ref = args

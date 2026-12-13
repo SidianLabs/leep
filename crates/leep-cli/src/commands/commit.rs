@@ -132,7 +132,10 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
                  `leep {} --abort` ends it",
                 if p.revert { "revert" } else { "cherry-pick" }
             )),
-            None => CliError::nothing_to_do("nothing to commit, working copy clean"),
+            None => CliError::nothing_to_do("nothing to commit, working copy clean").with_hint(
+                "edit, add or delete files first; `leep status` shows what changed, `leep land` \
+                 sends commits you already made",
+            ),
         });
     }
     let message = super::paragraphs(&args.message)
@@ -141,7 +144,10 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
         .or_else(|| {
             resolving(ctx, merge.is_none() && pick.is_none()).and_then(|r| r.message.clone())
         })
-        .ok_or_else(|| CliError::user("a commit message is required (-m)"))?;
+        .ok_or_else(|| {
+            CliError::user("a commit message is required")
+                .with_hint("say what changed and why: `leep commit -m \"area: what and why\"`")
+        })?;
     let message = with_trailers(&message, &trailers(ctx, args)?);
     if !args.allow_markers {
         for (path, line) in leftover_markers(ctx, &st) {

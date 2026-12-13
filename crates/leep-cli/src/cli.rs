@@ -11,14 +11,14 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::cache::Cache;
 use crate::client::Client;
 use crate::commands::{
-    agent, amend, auth, bisect, branch, checkout, checks, commit, config, context, diff, history,
-    init, keygen, land, merge, note, pick, rebase, reflog, reset, resolve, restore, review, search,
-    session, stash, status, watch, Ctx, Remote,
+    agent, amend, auth, bisect, branch, checkout, checks, commit, config, context, diff, env,
+    history, init, keygen, land, merge, note, pick, rebase, reflog, reset, resolve, restore,
+    review, search, session, stash, status, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
 use crate::notices::{self, Memory, NoticeFocus};
-use crate::state::{self, resolve_token, WorkCopy};
+use crate::state::{self, WorkCopy};
 use crate::term;
 
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8080";
@@ -171,8 +171,15 @@ pub enum Command {
     /// Start work on a task: declare your session and show its context.
     #[command(subcommand, after_help = help::WORK)]
     Work(context::WorkCmd),
-    /// Show who this token is: name, lineage, role, grants and expiry.
+    /// Show who you are here: principal, role, grants, token source and
+    /// expiry, server, working copy and ref, session key and model.
+    #[command(after_help = help::WHOAMI)]
     Whoami,
+    /// Show, set or clear the agent environment (session key, model, token)
+    /// that every later command here reads, so agents need not export it
+    /// in each shell.
+    #[command(after_help = help::ENV)]
+    Env(env::EnvArgs),
     /// Make, list and revoke the child identities of agents you start.
     #[command(subcommand, after_help = help::AGENT)]
     Agent(agent::AgentCmd),
@@ -184,6 +191,8 @@ pub fn command() -> clap::Command {
 }
 
 pub fn main() -> ExitCode {
+    // Before parsing: flags that read LEEP_AGENT_* see the file's values.
+    crate::agent_env::apply();
     let parsed = command()
         .try_get_matches_from(join_wait_values(std::env::args_os().collect()))
         .and_then(|m| Cli::from_arg_matches(&m));
@@ -339,6 +348,58 @@ fn env_token() -> Option<String> {
     std::env::var("LEEP_TOKEN").ok()
 }
 
+/// The token for `server` and where it comes from ([`auth::pick_token`]).
+fn token_for(
+    cli: &Cli,
+    wc: Option<&WorkCopy>,
+    server: &str,
+) -> (Option<String>, Option<auth::TokenSource>) {
+    let env = env_token();
+    match auth::pick_token(
+        cli.token.as_deref(),
+        env.as_deref(),
+        wc.and_then(|w| w.config.token.as_deref()),
+        Some(server),
+    ) {
+        Some((t, src)) => (Some(t), Some(src)),
+        None => (None, None),
+    }
+}
+
+/// Where `--server`/`LEEP_SERVER` or the working copy's server came from.
+fn server_source(cli: &Cli) -> &'static str {
+    match &cli.server {
+        Some(s) if std::env::var("LEEP_SERVER").ok().as_deref() == Some(s.as_str()) => {
+            "LEEP_SERVER"
+        }
+        Some(_) => "--server",
+        None => "this working copy's .leep/config.json",
+    }
+}
+
+/// The server-free half of `leep whoami`.
+fn whoami_local(
+    cli: &Cli,
+    wc: Option<&WorkCopy>,
+    server: &str,
+    source: Option<auth::TokenSource>,
+) -> agent::Local {
+    agent::Local {
+        server: Some(server.to_string()),
+        server_source: Some(server_source(cli).to_string()),
+        token_source: source.map(|s| s.describe().to_string()),
+        token_file: source
+            .filter(|s| *s == auth::TokenSource::AgentEnv)
+            .and(crate::agent_env::loaded().env.token_file.as_ref())
+            .map(|f| f.display().to_string()),
+        working_copy: wc.map(|w| w.root.display().to_string()),
+        target_ref: wc.map(|w| w.config.target_ref.clone()),
+        base: wc.and_then(|w| w.state.base).map(crate::fmt::short),
+        session: env::session_in_force(wc),
+        model: env::model_in_force(),
+    }
+}
+
 /// Run `cli`, then show on stderr the overlap notices its answers carried
 /// (ADR 0096), escaped: they name other agents' work. Only the ones this
 /// working copy has not shown, that the command did not list itself, and
@@ -384,6 +445,9 @@ fn run_with(
     if let Command::Config(args) = &cli.command {
         return config::run(args, cli.json);
     }
+    if let Command::Env(args) = &cli.command {
+        return env::run(args, cli.json);
+    }
     if let Command::Auth(c) = &cli.command {
         let wc = WorkCopy::discover(&std::env::current_dir()?).ok();
         let env = env_token();
@@ -402,8 +466,7 @@ fn run_with(
     let cache = Cache::from_env()?;
     if let Command::Init(args) = &cli.command {
         let server = cli.server.as_deref().unwrap_or(DEFAULT_SERVER);
-        let token = resolve_token(cli.token.as_deref(), env_token().as_deref(), None)
-            .or_else(|| auth::stored_token(server));
+        let (token, _) = token_for(&cli, None, server);
         // Only an explicit `--token` is persisted, never an ambient env var.
         let store = cli.token.as_deref().is_some_and(|t| !t.trim().is_empty());
         return init::run(args, server, token, store, cache, cli.json).map(|(_, code)| code);
@@ -414,8 +477,35 @@ fn run_with(
         cli.server
             .clone()
             .or_else(|| wc.map(|w| w.config.server.clone()))
-            .ok_or_else(|| CliError::user("no server configured; use --server or LEEP_SERVER"))
+            .ok_or_else(|| {
+                CliError::user(
+                    "no server given, and this is not a leep working copy that names one",
+                )
+                .with_hint(
+                    "pass --server URL or set LEEP_SERVER (for example \
+                         https://leep.sidian.dev/<repo>), or cd into a working copy made by \
+                         `leep init`",
+                )
+            })
     };
+
+    if let Command::Whoami = &cli.command {
+        let wc = wc.as_ref().ok();
+        let server = server_for(wc)?;
+        let (token, source) = token_for(&cli, wc, &server);
+        let client = Client::with_token(&server, token.as_deref())
+            .with_notice_sink(sink.clone())
+            .with_notice_focus(focus.clone());
+        let target_ref = wc.map_or("main", |w| w.config.target_ref.as_str());
+        let remote = Remote {
+            client: &client,
+            cache: &cache,
+            base: wc.and_then(|w| w.state.base),
+            target_ref,
+            json: cli.json,
+        };
+        return agent::whoami(&remote, &whoami_local(&cli, wc, &server, source));
+    }
 
     // Sessions work in a working copy or, with LEEP_AGENT_SESSION, outside
     // one; `start` keeps the key it makes in the working copy.
@@ -427,13 +517,8 @@ fn run_with(
     | Command::Work(_) = &cli.command
     {
         let mut wc = wc.ok();
-        let token = resolve_token(
-            cli.token.as_deref(),
-            env_token().as_deref(),
-            wc.as_ref().and_then(|w| w.config.token.as_deref()),
-        );
         let server = server_for(wc.as_ref())?;
-        let token = token.or_else(|| auth::stored_token(&server));
+        let (token, _) = token_for(&cli, wc.as_ref(), &server);
         let client = Client::with_token(&server, token.as_deref())
             .with_session(session::session_key(None, wc.as_ref()).as_deref())
             .with_notice_sink(sink.clone())
@@ -476,13 +561,11 @@ fn run_with(
             | Command::Review(_)
             | Command::Reviews(_)
             | Command::Checks(_)
-            | Command::Whoami
             | Command::Agent(_)
     );
     if read_only && wc.is_err() {
         let server = server_for(None)?;
-        let token = resolve_token(cli.token.as_deref(), env_token().as_deref(), None)
-            .or_else(|| auth::stored_token(&server));
+        let (token, _) = token_for(&cli, None, &server);
         let client = Client::with_token(&server, token.as_deref())
             .with_session(session::session_key(None, None).as_deref())
             .with_notice_sink(sink.clone())
@@ -498,13 +581,8 @@ fn run_with(
     }
 
     let wc = wc?;
-    let token = resolve_token(
-        cli.token.as_deref(),
-        env_token().as_deref(),
-        wc.config.token.as_deref(),
-    );
     let server = server_for(Some(&wc))?;
-    let token = token.or_else(|| auth::stored_token(&server));
+    let (token, _) = token_for(&cli, Some(&wc), &server);
     // Every request is a heartbeat of the agent's session (ADR 0095), and
     // a commit names where it is meant to land, so a session inferred from
     // it hears of lands there.
@@ -531,7 +609,12 @@ fn run_with(
         _ => {}
     }
     match &cli.command {
-        Command::Init(_) | Command::Keygen(_) | Command::Config(_) | Command::Auth(_) => {
+        Command::Init(_)
+        | Command::Keygen(_)
+        | Command::Config(_)
+        | Command::Auth(_)
+        | Command::Env(_)
+        | Command::Whoami => {
             unreachable!("handled above")
         }
         Command::Checkout(a) => checkout::checkout(&mut ctx, a),
@@ -572,7 +655,6 @@ fn read_only_cmd(cmd: &Command, r: &Remote) -> Result<i32> {
         Command::Review(c) => review::run(r, c),
         Command::Reviews(a) => review::list(r, a),
         Command::Checks(c) => checks::run(r, c),
-        Command::Whoami => agent::whoami(r),
         Command::Agent(c) => agent::run(r, c),
         _ => unreachable!("not a read-only command"),
     }

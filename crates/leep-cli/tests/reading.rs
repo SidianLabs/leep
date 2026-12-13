@@ -916,7 +916,25 @@ fn verdicts_take_a_request_number_and_its_ref() {
     assert!(!status.contains("needs a test"), "{status}");
     let out = leep.ok(wc.path(), &["review", "approve", "#7", "--ref", "next"]);
     assert!(out.ends_with("now approved for next\n"), "{out}");
-    // A changeset id still means the working copy's ref.
+    // A changeset id with a request open for it is judged on the
+    // request's ref too, not on the reviewer's own working copy's.
+    let out = leep.ok(wc.path(), &["review", "approve", short]);
+    assert!(out.ends_with("now approved for release\n"), "{out}");
+    // `--ref` alone names the ref whose head is approved.
+    mock.data.lock().unwrap().refs.insert("feature".into(), id);
+    let out = leep.ok(wc.path(), &["review", "approve", "--ref", "feature"]);
+    assert!(
+        out.starts_with(&format!("Approved {short} as mock\n"))
+            && out.ends_with("now approved for release\n"),
+        "{out}"
+    );
+    // Without a revision or --ref there is nothing to approve.
+    assert_eq!(
+        leep.run(wc.path(), &["review", "approve"]).status.code(),
+        Some(2)
+    );
+    // With no open request the working copy's ref is the one left.
+    mock.data.lock().unwrap().review_requests[0].request.state = ReviewRequestState::Landed;
     let out = leep.ok(wc.path(), &["review", "approve", short]);
     assert!(out.ends_with("now approved for main\n"), "{out}");
     // `#N` that names no request is not found, not a revision.

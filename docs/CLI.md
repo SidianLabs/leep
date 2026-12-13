@@ -2,7 +2,8 @@
 
 `leep` is the client for a Leep server. `leep --help` lists the commands and
 `leep COMMAND --help` explains one. This page holds what the help cannot: the
-exit codes and the contract scripts and agents can rely on.
+exit codes and the contract scripts and agents can rely on. New to Leep?
+Start with [QUICKSTART.md](QUICKSTART.md).
 
 ## Commands
 
@@ -15,15 +16,15 @@ command's options with examples for the common ones.
 | Branches | `branch`, `switch`, `tag`, `merge`, `rebase`, `cherry-pick`, `revert` |
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
-| Coordinate | `work` (`start`), `session` (`start`, `update`, `end`, `show`), `who`, `note` (`add`, `list`, `show`, `retract`, `report`, `endorse`), `watch`, `context` |
-| Admin | `undo`, `keygen`, `config` |
+| Coordinate | `work` (`start`), `session` (`start`, `update`, `end`, `show`), `who`, `note` (`add`, `list`, `show`, `retract`, `report`, `endorse`), `watch`, `context`, `whoami`, `env` (`show`, `set`, `unset`, `export`), `agent` |
+| Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config` |
 
 Global options, accepted by every command and listed only in `leep --help`:
 
 | Option | Effect |
 |---|---|
 | `--server URL` | Server URL; overrides `LEEP_SERVER`, which overrides `.leep/config.json`. |
-| `--token TOKEN` | Bearer token; overrides `LEEP_TOKEN` and `.leep/config.json`. Prefer `LEEP_TOKEN`: a flag is visible in process listings. |
+| `--token TOKEN` | Bearer token; overrides `LEEP_TOKEN`, the agent environment's token file, `.leep/config.json` and the stored login, in that order (see "Where the token comes from"). Prefer `LEEP_TOKEN`: a flag is visible in process listings. |
 | `--json` | Print results as JSON (usually the raw `/v1` response), and errors as one JSON document (below). |
 | `--color WHEN` | `auto` (default), `always` or `never`; see "Colour and paging". |
 
@@ -186,6 +187,21 @@ new one: request again, and cancel the old request. `--json` prints the
 server's answer. Against a server without review requests the commands say
 the server needs an upgrade.
 
+### Verdicts and the ref they are judged on
+
+`leep review approve REV`, `reject REV -m WHY` and `withdraw REV` record a
+verdict on a changeset; the verdict holds for every ref. `REV` is a
+request (`#N`, or `N` when such a request exists) or a changeset (id, ref
+name, `@`). Without `REV`, `--ref REF` names the ref whose head is
+reviewed: `leep review approve --ref review/x`. After the verdict the
+command says whether the changeset may now land, judged on: `--ref` when
+it is given with a revision; else the ref of the request named; else the
+ref of an open request for the changeset (the working copy's own ref when
+a request names it, else the newest request's); else the working copy's
+target ref. Before this, approving by changeset id judged on the
+reviewer's own working-copy ref, which usually was not where the change
+was meant to land.
+
 `leep show` prints `Created-by: NAME` after `Author:` when the server recorded which token
 created the changeset, so a reviewer can tell agents apart even when they
 share an author.
@@ -215,8 +231,8 @@ it kept in the working copy, so the next commit starts a new session.
 
 | Command | Effect |
 |---|---|
-| `leep session start [-t TITLE] [--approach TEXT] [--task KEY] [--scope PATH...] [--claim PATH...] [--ref REF]` | Declare (or update) your session; prints `session N started with key KEY`, then `as principal NAME` on a line of its own, then what it holds. `--scope` and `--claim` each take one or more paths (`--scope src docs`), and may be repeated. The working copy's base and target ref are recorded. |
-| `leep session update [...] [--unscope PATH...] [--unclaim PATH...]` | Change the title, approach, task, scope (`--scope` replaces it) or claims (`--claim` replaces them); `--unscope` / `--unclaim` drop just the paths named and keep the rest (a path that is not declared is an error, exit 1); `--clear-paths` empties both. |
+| `leep session start [-t TITLE] [--approach TEXT] [--task KEY] [--scope PATH...] [--claim PATH...] [--ref REF]` | Declare (or update) your session; prints `session N started with key KEY`, then `as principal NAME` on a line of its own, then what it holds. `--scope` and `--claim` each take one or more paths, as separate words or comma-separated (`--scope src docs`, `--scope src,docs`), and may be repeated; all of them are declared. The working copy's base and target ref are recorded. |
+| `leep session update [...] [--replace] [--unscope PATH...] [--unclaim PATH...]` | Change the title, approach, task, scope or claims. `--scope` and `--claim` **add** to what is declared (each path once, in the order given, `./a` and `a/` counting as `a`); with `--replace` they replace the list instead. `--unscope` / `--unclaim` drop just the paths named and keep the rest (a path that is not declared is an error, exit 1); `--clear-paths` empties both. The server keeps whole lists, so adding or dropping reads your session first and sends the result. |
 | `leep session show [N]` | Your session (or session `N`): title, approach, task, claims, scope, touched paths, origin, base, head. |
 | `leep session end [N]` | End your session as `abandoned`; only its principal may end one. |
 | `leep session list [--all] [--ended] [-n N]` | A table of your principal's live sessions (`--all`: everyone's; `--ended`: ended ones too): `ID PRINCIPAL SESSION-KEY STATE AGE IDLE`, the title under each, yours marked `(this session)`. Two agents sharing one token show as one principal with two keys. |
@@ -244,13 +260,51 @@ of the operator's and no server stores it
 
 | Command | Effect |
 |---|---|
-| `leep whoami` | The principal on the first line alone, then `kind`, `role`, `lineage` (root `>` ... `>` you, for a delegated identity), the grants (`refs`, `paths`: `any` when unrestricted; `checks`; `may review`, `may spawn`), `expires` (UTC and how long from now, or `never`), and the session key in `LEEP_AGENT_SESSION`. `--json` prints `GET /v1/whoami`. Works outside a working copy. |
+| `leep whoami` | The principal on the first line alone, then `kind`, `role`, `lineage` (root `>` ... `>` you, for a delegated identity), the grants (`refs`, `paths`: `any` when unrestricted; `checks`; `may review`, `may spawn`), `expires` (UTC and how long from now, or `never`), then what is known here: `server: URL (from --server \| LEEP_SERVER \| this working copy's .leep/config.json)`, `token: from SOURCE` (see below; `none` when no token is sent), `working copy: DIR, ref REF, base ID`, and the session key and model in force with where each comes from. When the server cannot be asked or refuses the token, it prints the local lines on stderr before the error, so the server asked and the token sent are always named. `--json` prints `GET /v1/whoami` plus `local: {server, server_source, token_source, token_file?, working_copy, target_ref, base, session, model}`. Works outside a working copy. |
 | `leep agent spawn NAME [--ttl D] [--role read\|write] [--ref P]... [--path P]... [--check C]... [--review] [--spawn] [--token-file F]` | Make `<you>/NAME` with at most your own grants (the server refuses wider ones). `--ttl` takes seconds or a number with `s`, `m`, `h` or `d`. Prints the grants and `token: ...` once; no server keeps it. The same identity works on every server that lists the operator's signing key. A server without the signing key spawns nothing (exit 1, `login_unavailable`). With `--token-file F` the token goes to a new file of mode 0600 instead (an existing file is refused before anything is made) and is printed nowhere. `--json` prints the answer, with `token` (or `token_file`). |
 | `leep agent list [--all]` | Since ADR 0119 no server stores identities, so the server refuses (exit 1) and says so; `leep whoami` with a child's token shows its grants. |
 | `leep agent revoke NAME` | Refused likewise (exit 1): the operator revokes a name, and everything under it, in the tokens file's `signed.revoked`. Tokens are short-lived (an hour by default). |
 
 Against a server older than ADR 0112, `agent` commands exit 1 saying so;
 `whoami` still prints what the server knows.
+
+### Where the token comes from
+
+Every command takes the first of: `--token`; `LEEP_TOKEN`; the token file
+the agent environment names (`leep env set --token-stdin` or
+`--token-file`, below); the `token` in the working copy's
+`.leep/config.json` (written by `leep init --token`); the login stored for
+the server by `leep auth login`. Empty values count as unset. `leep whoami`
+and `leep auth status --server URL` name the one in use.
+
+### The agent environment
+
+An agent's shell commands often each start with a fresh environment, so
+exported `LEEP_AGENT_SESSION`, `LEEP_AGENT_MODEL` and `LEEP_TOKEN` are lost
+between them. `leep env` keeps them for every later command in a working
+copy instead:
+
+| Command | Effect |
+|---|---|
+| `leep env` (or `leep env show`) | The session key, model and token in force, and where each comes from. |
+| `leep env set [--session KEY \| --new-session] [--model NAME] [--token-stdin \| --token-file PATH]` | Keep these. `--new-session` makes a fresh key. `--token-stdin` reads one token line from stdin (for example `leep auth agent w1 \| leep env set --token-stdin`) and writes it to a new owner-only file under the user config directory (`~/.config/leep/agent-tokens/`, `%APPDATA%\leep\agent-tokens\` on Windows); `--token-file` names a file you keep yourself, which must be owner-only and outside the working copy (exit 1 otherwise, with the fix). Setting another token deletes a file `--token-stdin` made. |
+| `leep env unset [--session] [--model] [--token-file]` | Forget those values (all of them without flags); a token file `--token-stdin` made is deleted, and an empty environment removes the file. |
+| `leep env export` | `export` lines for a POSIX shell: `eval "$(leep env export)"` sets `LEEP_SERVER`, `LEEP_AGENT_SESSION`, `LEEP_AGENT_MODEL`, and `LEEP_TOKEN` read from its file with `$(cat ...)`. The token itself is never printed. |
+
+What is stored where:
+
+| What | Where | Secret? |
+|---|---|---|
+| Session key, model, path of the token file | `.leep/agent.json` in the working copy, or the file `LEEP_AGENT_ENV` names (for one agent's own file, or outside a working copy) | No: the key and model are recorded on every commit anyway. `.leep/` is never committed. |
+| Agent token | an owner-only file (mode 0600, refused when wider) under the user config directory, or your own file | Yes, kept out of the working copy |
+| Your login | `hosts.json` beside the user config file, owner-only (`leep auth`) | Yes |
+
+Flags and environment variables still win: `--session`, `--agent-model`
+and `--token` over `LEEP_AGENT_SESSION`, `LEEP_AGENT_MODEL` and
+`LEEP_TOKEN`, and those over the file. A session key kept here also wins
+over the one `leep session start` keeps in `.leep/state.json`. A file that
+cannot be read, or a token file others can read, is reported on stderr and
+skipped, so the next source gets its turn.
 
 `leep review request --to NAME` prints, for each reviewer, the principal's
 live sessions with their keys (any of them reads the same inbox), or
@@ -756,6 +810,42 @@ running the same command again can succeed. Commands that finish with
 conflicts (`land`, `sync`, `merge`, `cherry-pick`, `revert`, `stash apply`)
 print their normal JSON result and exit 5 rather than an error.
 
+## When a command fails
+
+Every failure prints `leep: WHAT HAPPENED` and, on the next line, `hint:`
+with the command to run next (with `--json`, both are in the error
+document). These are the twenty a new user meets most; each is checked by
+`crates/leep-cli/tests/actionable_errors.rs`, so the next step cannot
+silently go missing.
+
+| # | Failure | Exit | Next step it names |
+|---|---|---|---|
+| 1 | No token sent to a server that needs one | 1 | `leep auth login --server URL` (or `LEEP_TOKEN`) |
+| 2 | Token unknown or revoked | 1 | `leep whoami` (which token, from where), `leep auth login` |
+| 3 | Token expired | 1 | `leep auth login` again |
+| 4 | Token may not do this (read-only, out of scope, not a reviewer) | 1 | `leep whoami` (role and grants) |
+| 5 | Server cannot be reached (refused, DNS, timeout) | 3 | check the URL (`curl URL/v1/ready`), `leep whoami` (where the URL comes from) |
+| 6 | `leep whoami` itself fails | 1 or 3 | prints the server and token source first, then 1-5 |
+| 7 | Not a working copy | 1 | `cd` into one, or `leep init --server URL --ref main DIR` |
+| 8 | No server given outside a working copy | 1 | `--server URL` or `LEEP_SERVER` |
+| 9 | Nothing to commit | 6 | `leep status`; `leep land` for commits already made |
+| 10 | No commit message | 1 | `leep commit -m "area: what and why"` |
+| 11 | Land with uncommitted changes | 1 | `leep commit -m ...` or `leep stash`, then `leep land` |
+| 12 | Land onto a ref that does not exist | 4 | `leep land --ref REF --create` |
+| 13 | Server error (5xx) | 3 | run the command again; report the request id if it persists |
+| 14 | Unknown revision | 4 | `leep refs`, `leep log` |
+| 15 | Unknown branch to switch to | 4 | `leep branch` / `leep switch -c NAME` |
+| 16 | Land conflict | 5 | resolve the markers, `leep resolve PATH`, `leep commit`, `leep land` |
+| 17 | Commit with unresolved conflicts | 5 | `leep resolve PATH` (or `leep restore PATH`) |
+| 18 | `session update` without a session | 1 | `leep session start -t ...`, or `leep env set --session KEY` |
+| 19 | Stored logins readable by others | 1 | `chmod 600 FILE` |
+| 20 | Agent token file readable by others | 1 | `chmod 600 FILE` |
+
+Also with a next step: a lost race (409, exit 5: run it again), rate
+limiting (exit 3: wait and run it again), an ambiguous short id (exit 1:
+the candidates, give more digits), and `@` in a working copy with no
+changeset yet (exit 1: commit first, or name a ref).
+
 ## For agents
 
 - **Use `--json`.** stdout then always holds exactly one JSON document, the
@@ -772,8 +862,15 @@ print their normal JSON result and exit 5 rather than an error.
   `leep commit --agent-tests "<commands and results>"` (or
   `LEEP_AGENT_TESTS`), or in a note: `leep note add --changeset @ --kind
   finding -t "local checks" -b "..."`.
-- **Leep never prompts** and never reads stdin, so it is safe to run with a
-  closed or redirected stdin.
+- **Keep your environment with `leep env`.** `leep env set --new-session
+  --model NAME` and `leep auth agent NAME | leep env set --token-stdin`
+  once, and every later command in the working copy uses them, whatever
+  your shell exports (see "The agent environment").
+- **Run `leep whoami` first** when anything says the token or the server is
+  wrong: it names both and where they come from.
+- **Leep never prompts** and reads stdin only where a command says so
+  (`leep auth login --with-token`, `leep env set --token-stdin`), so it is
+  safe to run with a closed or redirected stdin.
 - **Check out only what you need.** `leep init` downloads every file, which
   is slow on a slow link; `--prefix PATH` (repeatable) checks out only those
   paths: `leep init --ref main --prefix docs --prefix crates/leep-cli .`.
@@ -782,10 +879,11 @@ print their normal JSON result and exit 5 rather than an error.
   | Variable | Effect |
   |---|---|
   | `LEEP_SERVER` | Server URL; `--server` overrides it, and it overrides `.leep/config.json`. |
-  | `LEEP_TOKEN` | Bearer token; `--token` overrides it, and it overrides `.leep/config.json`. |
+  | `LEEP_TOKEN` | Bearer token; `--token` overrides it, and it overrides the agent environment's token file, `.leep/config.json` and the stored login. |
+  | `LEEP_AGENT_ENV` | The agent environment file to use instead of the working copy's `.leep/agent.json` (see "The agent environment"). |
   | `LEEP_EXTRA_HEADERS` | Extra headers sent on every request, one `Name: value` per line (for a server behind a gateway such as Cloudflare Access: `CF-Access-Client-Id` and `CF-Access-Client-Secret`). A malformed line fails every command with a user error naming the line; values are never printed. The token's `Authorization` wins over one given here. |
   | `LEEP_AUTHOR` | Author of new changesets; `--author` overrides it, and it overrides `leep config author` (see "Author of new changesets"). |
-  | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION`, `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Provenance recorded by `commit` and `amend` (`agent.*` metadata). `LEEP_AGENT_SESSION` is also the session key every request sends as `Leep-Session` (see "Sessions"). |
+  | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION`, `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Provenance recorded by `commit` and `amend` (`agent.*` metadata). `LEEP_AGENT_SESSION` is also the session key every request sends as `Leep-Session` (see "Sessions"). When `LEEP_AGENT_SESSION` or `LEEP_AGENT_MODEL` is unset, `leep env set` can keep a value for it. |
   | `LEEP_SIGNING_KEY` | Key file that `commit`, `amend`, `merge`, `cherry-pick` and `revert` sign with. |
   | `LEEP_CACHE_DIR` | Local blob cache, shared by every working copy (default `$XDG_CACHE_HOME/leep/objects`, else `~/.cache/leep/objects`). Point it at an empty directory to time a cold checkout. |
   | `LEEP_BLOB_BATCH` | `0` turns off batched blob downloads (`POST /v1/blobs/batch`, ADR 0111): a checkout then fetches each missing blob with its own request, as against a server without the `blob-batch` feature. |

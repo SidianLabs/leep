@@ -121,8 +121,30 @@ Examples:
 
 A login is stored for the server's host, so it covers every repository there
 (use --exact for one repository). Commands use, in order: --token, LEEP_TOKEN,
-the working copy's .leep/config.json, then the stored login.
+the agent environment's token file (`leep env`), the working copy's
+.leep/config.json, then the stored login. `leep whoami` says which one is used.
 ";
+
+pub const WHOAMI: &str = "\
+Examples:
+  leep whoami                           # principal, role, grants, expiry, token source, server, ref
+  leep whoami | head -1                 # the principal alone
+  leep --json whoami                    # the server's answer plus `local`
+Run it first when a command says the token was refused or the server cannot
+be reached: it names the server asked and where the token came from.";
+
+pub const ENV: &str = "\
+Examples:
+  leep env                              # what is in force, and where each value comes from
+  leep env set --new-session --model opus-5.5
+  leep auth agent w1 --ttl 12h | leep env set --token-stdin   # a token for this agent only
+  leep env set --token-file ~/.config/leep/w1.token
+  eval \"$(leep env export)\"             # the same values as LEEP_* variables in this shell
+  leep env unset --token-file
+Kept in .leep/agent.json (or the file LEEP_AGENT_ENV names). It holds the
+session key and model, and only the path of a token file: the token itself
+stays in an owner-only file outside the working copy. Flags and LEEP_AGENT_SESSION,
+LEEP_AGENT_MODEL and LEEP_TOKEN still win over it.";
 
 pub const CONFIG: &str = "\
 Examples:
@@ -146,7 +168,10 @@ Examples:
   leep review inbox                     # requests waiting for you (--mine: the ones you made)
   leep review inbox --wait 30m          # until one comes (0), or nothing yet (7)
   leep review show 4                    # request #4: message, files, status, stat (--diff)
-  leep review approve '#4'              # approve request #4's changeset, judged on its ref";
+  leep review approve '#4'              # approve request #4's changeset, judged on its ref
+  leep review approve --ref review/x    # approve the head of review/x
+The status after a verdict is judged on --ref, else the ref the changeset's
+review request names, else the working copy's ref.";
 pub const CHECKS: &str = "\
 Examples:
   leep checks post @ test pass --url https://ci.example/run/1   # CI, with a checks token
@@ -160,12 +185,17 @@ A suspect is a land in the range, never a verdict.";
 pub const SESSION: &str = "\
 Examples:
   leep session start -t \"Split the auth module\" --scope src/auth --task L-12
-  leep session update --claim src/auth/token.rs   # others are warned more loudly; never a lock
+  leep session update --claim src/auth/token.rs   # adds a claim; others are warned more loudly
+  leep session update --scope a.rs,b.rs --replace # replaces the scope instead of adding
+  leep session update --unclaim src/auth/token.rs
   leep session show
   leep session list                     # your sessions: key, age, idle time
   leep session list --all               # everyone's live sessions, by principal
   leep session end                      # landing the session's head ends it by itself
-The key is LEEP_AGENT_SESSION, else one `start` keeps in the working copy;
+`start` declares scope and claims; `update` adds to them (--replace replaces,
+--unscope/--unclaim drop, --clear-paths clears). Paths: `--scope a b`, `a,b` or
+repeated flags. The key is LEEP_AGENT_SESSION, else `leep env set --session`'s,
+else the one `start` keeps in the working copy;
 commits record it as agent.session, and every request is a heartbeat.";
 
 pub const AGENT: &str = "\
@@ -289,7 +319,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     (
         "Coordinate",
         &[
-            "work", "session", "who", "note", "watch", "context", "whoami", "agent",
+            "work", "session", "who", "note", "watch", "context", "whoami", "env", "agent",
         ],
     ),
     ("Admin", &["undo", "auth", "keygen", "config"]),
