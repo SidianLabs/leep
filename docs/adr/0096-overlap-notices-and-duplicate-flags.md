@@ -497,3 +497,62 @@ its line with ": maybe the same task; agree with "<principal>" who does
 it before you go on", in `session start`, `who --overlaps` and every
 other command that prints notices. It stays advisory: nothing is
 blocked, and a false pair costs one line.
+
+### Notices addressed to you (2026-12-13)
+In wave 8 of the agent trials review requests and notes reached nobody
+unless they went looking: chrome-1 found two review requests waiting for
+it 35 minutes late, by chance, and helium-1 found three notes on a file it
+had claimed 30 minutes late (its own work went unreviewed meanwhile). All
+six agents rated it the worst gap. Overlap notices already reach an agent
+on every answer it reads; these now do too.
+
+**Two levels outside the overlap ranking.** `review_request`: an open
+request that names the caller among its reviewers (not one open to anyone,
+which names nobody) and that the caller has not answered. `note`: an open
+path note another principal wrote at most a day ago (`NOTE_WINDOW_SECS`)
+on a path of the caller's session: equal to a claim, scope or touched
+path, or below one (a file in a scoped directory), never a directory
+above one, which is about more than the caller's work. `Notice` gains
+`item` (the request's or the note's id, absent otherwise); the request's
+requester or the note's writer is `principal`, the request message's first
+line or the note's title is `untrusted.title`, and a note's anchor and the
+path of mine it lies in are `untrusted.other_path` and `untrusted.path`.
+`Notice::is_addressed` tells them apart; they name no session, and
+`stops_land` never stops a land for one (no level it knows).
+
+**Only when asked, on `GET /v1/notices`.** With `addressed=true`
+(`ADDRESSED_PARAM`) the answer adds, after the overlap notices, at most 5
+requests (the first page `review inbox` would list: the listing that also
+closes requests that landed or expired, then the verdicts) and at most 5
+notes (one listing of the 200 newest open notes, filtered in memory
+against the session named by `Leep-Session`). Each part runs within
+`ADDRESSED_BOUND` (400 ms); one that fails or runs out of time is left out
+and counted in `leep_notices_omitted_total`, never an error. Without a
+session only requests come; `Leep-Notices: off`, an anonymous caller, or
+a server with notices off gets none. No other answer carries them, and an
+older client, which never sends the parameter, never sees a level it does
+not know. No endpoint, table or index is added.
+
+**Said once by the client, not the server.** The server keeps no memory
+of these: a request waits until it is answered, and an agent reads it from
+many working copies, sessions and servers. The CLI keys each as `[level,
+id]` in `.leep/notices.json` (the memory of "The CLI says each notice
+once"), shows at most three per command, addressed first, and leaves the
+rest for later commands with one line counting them. When no answer of the
+command carried notices, it asks once after the command, at most every 10
+seconds per working copy; a failed ask (3 s timeout) waits 5 minutes
+before the next, so commands that need no server stay fast offline.
+`--json` asks nothing. Commands that print requests or notes (`review
+inbox`, `review show`, `note list`, `note show`) mark them shown. The MCP
+server asks on the same calls it asks for overlap notices, and without an
+agent session at most every 30 s; it keeps the same memory for the
+process.
+
+**A listed row covers its subject.** Wave 8 still saw overlaps printed
+twice beside `who --overlaps` rows (helium-2): the row and the notice were
+one session at two levels (the listing ranks duplicates by wording, which
+notices on other answers leave out) or paired with another of its paths,
+so their keys differed. A notice whose other session, landed changeset or
+crowded path is the subject of a row the command listed is now taken as
+shown, at any level or path.
+

@@ -271,6 +271,19 @@ defaults to `main`). The tool uploads missing blobs, creates one changeset
 with `agent.*` provenance, and lands it. If `main` moved and the edits do not
 overlap, the server rebases automatically (`rebased: true`).
 
+**Notices addressed to the agent** (ADR 0096 amendment, "Notices
+addressed to you"). The same asks bring, under "Notices for you, and about
+other agents' work near yours", a `[review_request]` line for each open
+review request naming the agent that it has not answered (`review request
+#N from NAME waits for your review (leep_review_inbox lists it)`) and a
+`[note]` line for each note another principal wrote in the last day on a
+path of its session (`note #N from NAME on a path of yours`); the message
+or title and the paths are in the fence. Without a session the server is
+asked for requests at most every 30 seconds. Each is given once per MCP
+server process, at most three per result (a last line counts the rest),
+never one the call itself listed (`leep_review_inbox`, `leep_notes`).
+They never stop a land.
+
 **Pre-flight check** ([ADR 0096](adr/0096-overlap-notices-and-duplicate-flags.md),
 amendment). The create's answer already carries the notices for the
 agent's session, so before landing the tool reads them, and lands only

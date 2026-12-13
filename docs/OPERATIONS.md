@@ -1600,7 +1600,10 @@ a restore starts with no sessions.
 
 **Overlap notices (ADR 0096)** need no migration: they read the session
 tables of migration 9 and the refs. `--notices off` (`LEEP_NOTICES=off`)
-leaves them out of every answer and changes nothing else;
+leaves them out of every answer, including the review requests and notes
+`GET /v1/notices?addressed=true` adds (ADR 0096 amendment; each part
+within 400 ms, else counted in `leep_notices_omitted_total`), and changes
+nothing else;
 `GET /v1/sessions/{id}/overlaps` still answers. `--default-ref`
 (`LEEP_DEFAULT_REF`, default `main`) is the ref a session that never named
 its target is taken to land on, for its `landed` notices.

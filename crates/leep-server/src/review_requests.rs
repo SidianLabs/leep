@@ -23,6 +23,7 @@ use leep_core::review_request::{
 };
 use leep_core::store::unix_now;
 use leep_core::{ChangesetId, Error};
+use leep_derive::addressed::MAX_ADDRESSED;
 use leep_derive::Repo;
 use serde::Deserialize;
 
@@ -275,6 +276,36 @@ pub fn answered(e: &ReviewRequestEntry, reviewer: &str) -> bool {
     } else {
         by.any(|n| n == reviewer)
     }
+}
+
+/// The open review requests that name `me` and that `me` has not
+/// answered, newest first, at most [`MAX_ADDRESSED`]: what `review inbox`
+/// lists first, for the notices addressed to `me` (ADR 0096 amendment).
+/// Like a listing, it closes requests that landed or expired.
+pub(crate) async fn waiting_for(
+    repo: &Repo,
+    config: &crate::reload::RuntimeConfig,
+    me: &str,
+) -> ApiResult<Vec<leep_core::review_request::ReviewRequest>> {
+    let filter = ReviewRequestFilter {
+        reviewer: Some(me.to_string()),
+        states: vec![ReviewRequestState::Open],
+        limit: 4 * MAX_ADDRESSED,
+        ..Default::default()
+    };
+    let rules = config.review.as_ref().map(|s| s.rules());
+    let (reqs, _) = repo.review_requests(&filter, rules).await?;
+    let named: Vec<_> = reqs
+        .into_iter()
+        .filter(|r| r.state == ReviewRequestState::Open && r.reviewers.iter().any(|n| n == me))
+        .collect();
+    let mut waiting = entries(repo, config, named).await?;
+    waiting.retain(|e| !answered(e, me));
+    Ok(waiting
+        .into_iter()
+        .take(MAX_ADDRESSED)
+        .map(|e| e.request)
+        .collect())
 }
 
 /// `GET /v1/review-requests`. With `wait`, a page that lists nothing is

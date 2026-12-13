@@ -1198,6 +1198,7 @@ mod tests {
         let w = work(
             "session:1".into(),
             Notice {
+                item: None,
                 level: "near".into(),
                 session: Some(1),
                 principal: None,

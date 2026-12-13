@@ -68,6 +68,9 @@ pub struct Server {
     /// Where this server is in the events it reads to decide when to ask
     /// for notices (ADR 0096, ADR 0099).
     pub(crate) notice_poll: Mutex<tools::NoticeWatch>,
+    /// The notices addressed to the agent (review requests, notes) shown
+    /// so far, so each is said once (ADR 0096 amendment).
+    pub(crate) addressed: Mutex<leep_cli::notices::Memory>,
 }
 
 impl Server {
@@ -87,6 +90,7 @@ impl Server {
             stopped: Mutex::default(),
             principal: std::sync::OnceLock::new(),
             notice_poll: Mutex::default(),
+            addressed: Mutex::default(),
         }
     }
 

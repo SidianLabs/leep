@@ -85,6 +85,8 @@ pub struct Client {
     /// What the command's notices are about, for the CLI to choose which
     /// to show; shared by clones.
     focus: Arc<Mutex<NoticeFocus>>,
+    /// Whether `GET /v1/notices` was asked this command; shared by clones.
+    notices_asked: Arc<std::sync::atomic::AtomicBool>,
     /// Sent as `Leep-Notices` when set: the lowest level wanted, or `off`.
     notice_level: Option<String>,
     /// Sent as `Leep-Target-Ref` on changeset creates: the working copy's
@@ -488,6 +490,7 @@ impl Client {
             session: Arc::default(),
             notices: Arc::default(),
             focus: Arc::default(),
+            notices_asked: Arc::default(),
             notice_level: std::env::var(NOTICE_LEVEL_ENV)
                 .ok()
                 .map(|v| v.trim().to_string())
@@ -656,9 +659,32 @@ impl Client {
         self
     }
 
+    /// What the calls so far listed, taken (left empty): for a long-running
+    /// caller that shows notices after each of its calls.
+    pub fn take_notice_focus(&self) -> NoticeFocus {
+        std::mem::take(&mut *self.focus.lock().unwrap())
+    }
+
     /// Narrow the notices the command shows to `paths`.
     pub fn notices_about(&self, paths: impl IntoIterator<Item = String>) {
         self.focus.lock().unwrap().about(paths);
+    }
+
+    /// Whether [`Client::notices_now`] was called on this client or a clone.
+    pub fn notices_asked(&self) -> bool {
+        self.notices_asked
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether this client asks for no notices (`LEEP_NOTICE_LEVEL=off`).
+    pub fn notices_off(&self) -> bool {
+        self.notice_level.as_deref() == Some("off")
+    }
+
+    /// Mark the review requests or notes (`level`, ids) a command prints
+    /// as listed: no notice repeats them.
+    fn list_items(&self, level: &str, ids: impl IntoIterator<Item = u64>) {
+        self.focus.lock().unwrap().list_items(level, ids);
     }
 
     /// Gather notices into `sink`, shared with other clients of one command.
@@ -1078,15 +1104,23 @@ impl Client {
 
     /// `GET /v1/review-requests` with `query` as its filters.
     pub fn review_requests(&self, query: &[(&str, String)]) -> Result<ReviewRequestsResponse> {
-        self.json(self.http.get(self.url("/v1/review-requests")).query(query))
+        let r: ReviewRequestsResponse =
+            self.json(self.http.get(self.url("/v1/review-requests")).query(query))?;
+        self.list_items(
+            leep_core::api::REVIEW_REQUEST_NOTICE,
+            r.requests.iter().map(|e| e.request.id),
+        );
+        Ok(r)
     }
 
     /// `GET /v1/review-requests/{id}`.
     pub fn review_request(&self, id: u64) -> Result<ReviewRequestEntry> {
-        self.json(
+        let r: ReviewRequestEntry = self.json(
             self.http
                 .get(self.url(&format!("/v1/review-requests/{id}"))),
-        )
+        )?;
+        self.list_items(leep_core::api::REVIEW_REQUEST_NOTICE, [id]);
+        Ok(r)
     }
 
     pub fn withdraw_review_request(&self, id: u64) -> Result<ReviewRequestEntry> {
@@ -1115,10 +1149,16 @@ impl Client {
 
     /// `GET /v1/notices`: the notices for this client's session now
     /// (ADR 0096), also gathered for [`Client::take_notices`].
+    /// Asks for the notices addressed to the caller too (review requests
+    /// naming it, notes on its session's paths); an older server ignores
+    /// the parameter.
     pub fn notices_now(&self) -> Result<NoticesResponse> {
+        self.notices_asked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let req = self
             .http
             .get(self.url("/v1/notices"))
+            .query(&[(leep_core::api::ADDRESSED_PARAM, "true")])
             .timeout(NOTICE_TIMEOUT);
         let r: NoticesResponse = self.json(req)?;
         self.gather(r.notices.clone());
@@ -1179,12 +1219,16 @@ impl Client {
 
     /// `GET /v1/notes` with `query` as its filters.
     pub fn notes(&self, query: &[(&str, String)]) -> Result<NotesResponse> {
-        self.json(self.http.get(self.url("/v1/notes")).query(query))
+        let r: NotesResponse = self.json(self.http.get(self.url("/v1/notes")).query(query))?;
+        self.list_items(leep_core::api::NOTE_NOTICE, r.notes.iter().map(|n| n.id));
+        Ok(r)
     }
 
     /// `GET /v1/notes/{id}`.
     pub fn note(&self, id: u64) -> Result<NoteEntry> {
-        self.json(self.http.get(self.url(&format!("/v1/notes/{id}"))))
+        let r: NoteEntry = self.json(self.http.get(self.url(&format!("/v1/notes/{id}"))))?;
+        self.list_items(leep_core::api::NOTE_NOTICE, [id]);
+        Ok(r)
     }
 
     /// `DELETE /v1/notes/{id}`: retract it.

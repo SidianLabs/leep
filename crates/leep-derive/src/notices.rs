@@ -609,6 +609,7 @@ pub(crate) fn cut(s: &str, max: usize) -> String {
 
 fn notice(level: NoticeLevel, other: Option<&Session>) -> Notice {
     Notice {
+        item: None,
         level: level.as_str().to_string(),
         session: other.map(|o| o.id),
         principal: other.map(|o| o.principal.clone()),

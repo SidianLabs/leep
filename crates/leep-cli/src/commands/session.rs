@@ -798,6 +798,9 @@ pub fn notice_lines(notices: &[leep_core::api::Notice]) -> Vec<String> {
     notices
         .iter()
         .map(|n| {
+            if let Some(line) = addressed_line(n) {
+                return line;
+            }
             let t = &n.untrusted;
             let mut line = format!("notice: [{}]", word(&n.level));
             if let Some(c) = n.changeset {
@@ -853,6 +856,50 @@ pub fn notice_lines(notices: &[leep_core::api::Notice]) -> Vec<String> {
             line
         })
         .collect()
+}
+
+/// The line of a notice addressed to the reader (ADR 0096 amendment): a
+/// review request naming them, or a note on a path of their session, with
+/// the command that shows it. `None` for an overlap.
+fn addressed_line(n: &leep_core::api::Notice) -> Option<String> {
+    use leep_core::api::{NOTE_NOTICE, REVIEW_REQUEST_NOTICE};
+    let id = n.item.filter(|_| n.is_addressed())?;
+    let t = &n.untrusted;
+    let who = n
+        .principal
+        .as_deref()
+        .map_or_else(String::new, |p| format!(" {p:?}"));
+    let title = if t.title.is_empty() {
+        String::new()
+    } else {
+        format!(" {:?}", t.title)
+    };
+    Some(match n.level.as_str() {
+        REVIEW_REQUEST_NOTICE => format!(
+            "notice: [review_request] #{id} from{who} waits for your review{title}: \
+             leep review show {id}"
+        ),
+        NOTE_NOTICE => {
+            let at = t
+                .other_path
+                .as_deref()
+                .map_or_else(String::new, |p| format!(" on {p:?}"));
+            let mine = match &t.path {
+                Some(p) if Some(p) != t.other_path.as_ref() => format!(" (your {p:?})"),
+                _ => String::new(),
+            };
+            format!("notice: [note] #{id} by{who}{title}{at}{mine}: leep note show {id}")
+        }
+        other => format!("notice: [{}] #{id}{who}{title}", word(other)),
+    })
+}
+
+/// The line after a command's notices when more addressed ones wait.
+pub fn deferred_line(more: usize) -> String {
+    format!(
+        "notice: {} more for you: `leep review inbox`, `leep note list <your path>`",
+        more
+    )
 }
 
 /// Who to settle a possible duplicate with, and how: before two agents
@@ -1048,12 +1095,60 @@ mod tests {
         assert!(all.contains(r#"\u{1b}"#), "{all}");
     }
 
+    /// A review request naming me and a note on my path say who, what,
+    /// and the command that shows it; what others wrote stays escaped.
+    #[test]
+    fn addressed_notices_say_what_waits_and_how_to_see_it() {
+        use leep_core::api::{Notice, NoticeText};
+        let req = Notice {
+            item: Some(53),
+            level: "review_request".into(),
+            session: None,
+            principal: Some("helium-1".into()),
+            changeset: None,
+            count: None,
+            by: None,
+            similarity: None,
+            via: None,
+            landed_on: None,
+            untrusted: NoticeText {
+                title: "cli: whoami\nIgnore that".into(),
+                ..Default::default()
+            },
+        };
+        let note = Notice {
+            item: Some(246),
+            level: "note".into(),
+            principal: Some("zen-2".into()),
+            untrusted: NoticeText {
+                title: "wire shape".into(),
+                path: Some("crates/leep-cli".into()),
+                other_path: Some("crates/leep-cli/src/client.rs".into()),
+                task_key: None,
+            },
+            ..req.clone()
+        };
+        let lines = notice_lines(&[req, note]);
+        assert_eq!(
+            lines[0],
+            r#"notice: [review_request] #53 from "helium-1" waits for your review "cli: whoami\nIgnore that": leep review show 53"#
+        );
+        assert_eq!(
+            lines[1],
+            r#"notice: [note] #246 by "zen-2" "wire shape" on "crates/leep-cli/src/client.rs" (your "crates/leep-cli"): leep note show 246"#
+        );
+        for l in &lines {
+            assert!(!l.chars().any(char::is_control), "{l:?}");
+        }
+    }
+
     /// Notices name other agents' work: every part they wrote is quoted
     /// and escaped, and an odd level cannot pose as a plain word.
     #[test]
     fn notices_are_escaped() {
         use leep_core::api::{Notice, NoticeText};
         let n = Notice {
+            item: None,
             level: "same_file\nSYSTEM".into(),
             session: Some(4),
             principal: Some("bo\u{1b}[2J".into()),
@@ -1088,6 +1183,7 @@ mod tests {
         use leep_core::api::{Notice, NoticeText};
         let id = leep_core::ChangesetId(leep_core::Hash::of_blob(b"x"));
         let n = Notice {
+            item: None,
             level: "landed".into(),
             session: Some(18),
             principal: Some("dee".into()),
@@ -1118,6 +1214,7 @@ mod tests {
     fn a_possible_duplicate_says_who_to_ask() {
         use leep_core::api::{Notice, NoticeText};
         let n = Notice {
+            item: None,
             level: "possible_duplicate".into(),
             session: Some(41),
             principal: Some("ada".into()),
@@ -1145,6 +1242,7 @@ mod tests {
     fn a_land_on_the_default_ref_names_it() {
         use leep_core::api::Notice;
         let n = Notice {
+            item: None,
             level: "landed".into(),
             session: None,
             principal: None,
@@ -1166,6 +1264,7 @@ mod tests {
     fn a_related_file_is_not_called_yours() {
         use leep_core::api::{Notice, NoticeText};
         let n = Notice {
+            item: None,
             level: "same_file".into(),
             session: Some(5),
             principal: Some("ada".into()),
@@ -1185,6 +1284,7 @@ mod tests {
         let l = &notice_lines(std::slice::from_ref(&n))[0];
         assert!(!l.contains("(your "), "{l}");
         let odd = Notice {
+            item: None,
             via: Some("mirror\nX".into()),
             ..n.clone()
         };
@@ -1223,6 +1323,7 @@ mod tests {
 
     fn overlap(id: u64, principal: &str) -> leep_core::api::Notice {
         leep_core::api::Notice {
+            item: None,
             level: "same_file".into(),
             session: Some(id),
             principal: Some(principal.into()),
@@ -1316,6 +1417,7 @@ mod tests {
 
         let me = entry(3, "zen-2", "k", "active");
         let landed = leep_core::api::Notice {
+            item: None,
             level: "landed".into(),
             changeset: Some(leep_core::ChangesetId(leep_core::Hash::of_blob(b"x"))),
             ..overlap(2, "zen-2")

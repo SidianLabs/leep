@@ -428,6 +428,7 @@ mod tests {
                 id: "session:1".into(),
                 bytes: 1,
                 notice: Notice {
+                    item: None,
                     level: "same_file".into(),
                     session: Some(1),
                     principal: Some("bo".into()),
