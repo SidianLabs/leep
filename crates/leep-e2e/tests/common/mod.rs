@@ -271,6 +271,11 @@ impl Server {
         assert!(status.success(), "kill -HUP {pid} failed");
     }
 
+    /// The running server's process id (`None` once killed).
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
     /// SIGKILL, so durability does not depend on a clean shutdown.
     pub fn kill(&mut self) {
         if let Some(mut c) = self.child.take() {
@@ -634,3 +639,65 @@ pub fn count_objects(dir: &Path) -> usize {
 /// when `LEEP_TEST_POSTGRES_URL` is unset.
 #[allow(unused_imports)]
 pub use leep_meta::pg_test::TestDb as PgDb;
+
+/// Let the leases a SIGKILLed process (`pid`) left lapse now rather than
+/// after their TTL (60 s for the gc lease and the derived-segments lease,
+/// a wait the crash tests used to pay about forty times per run). The rows
+/// are put in the state an expiry (or a release) leaves, so the next holder
+/// takes them through the same path as after a real lapse. Only that dead
+/// process's gc and maintenance leases are touched (holder names carry the
+/// pid), never one a live server or gc holds. The lapse itself is covered
+/// by the lease tests in leep-derive and leep-meta. With
+/// `LEEP_CRASH_REAL_LEASE=1` this does nothing and the tests wait the TTLs
+/// out, as the nightly soak can afford to. Returns the rows changed.
+pub fn lapse_leases_of(stores: &Stores, pid: u32) -> u64 {
+    use sqlx::Connection;
+    if std::env::var_os("LEEP_CRASH_REAL_LEASE").is_some() {
+        return 0;
+    }
+    let sql = format!(
+        "UPDATE leases SET renewed_at = 0, expires_at = 0 \
+         WHERE scope IN ('{}', 'maintenance') AND holder LIKE '%-{pid}-%'",
+        leep_core::GC_LEASE_SCOPE
+    );
+    let meta = stores.meta.clone();
+    // A thread of its own: callers may be inside a runtime already.
+    std::thread::spawn(move || {
+        let sql = sqlx::AssertSqlSafe(sql);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                if meta.starts_with("sqlite:") {
+                    let mut c = sqlx::SqliteConnection::connect(&meta).await.unwrap();
+                    sqlx::query(sql)
+                        .execute(&mut c)
+                        .await
+                        .unwrap()
+                        .rows_affected()
+                } else {
+                    let mut c = sqlx::PgConnection::connect(&meta).await.unwrap();
+                    sqlx::query(sql)
+                        .execute(&mut c)
+                        .await
+                        .unwrap()
+                        .rows_affected()
+                }
+            })
+    })
+    .join()
+    .unwrap()
+}
+
+impl Server {
+    /// SIGKILL the server, then let the leases it held lapse at once
+    /// ([`lapse_leases_of`]), so the next server on these stores need not
+    /// wait out their TTL.
+    pub fn kill_and_lapse(mut self, stores: &Stores) {
+        if let Some(pid) = self.pid() {
+            self.kill();
+            lapse_leases_of(stores, pid);
+        }
+    }
+}

@@ -9,7 +9,10 @@
 //! (default fixed), `LEEP_CRASH_AGENTS` (HTTP agents, default 6). The kill
 //! schedule and the workload derive from the seed, which every failure
 //! prints; thread scheduling stays up to the OS, so a seed replays the plan,
-//! not the interleaving. Run `cargo build --workspace` first.
+//! not the interleaving. `LEEP_CRASH_REAL_LEASE=1` waits out the 60 s
+//! lease each killed gc or server leaves instead of marking it expired (see
+//! `lapse_leases_of`); the nightly soak sets it. Run `cargo build
+//! --workspace` first.
 
 mod common;
 
@@ -437,6 +440,16 @@ fn check_store_live_new(tag: &str, stores: &Stores, shared: &Shared) {
 fn check_store_with(tag: &str, stores: &Stores, shared: &Shared, live: bool, only_new: bool) {
     let started = Instant::now();
     let repo = open_repo(stores);
+    // The lands clients were told succeeded, taken before any ref is read:
+    // under live traffic a land confirmed after `main` was read need not
+    // be in what was read, but one confirmed before must be.
+    let landed: Vec<ChangesetId> = shared
+        .confirmed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|c| c.landed)
+        .collect();
     common_block_on(async {
         let meta = repo.meta();
         let refs = meta.list_refs().await.unwrap();
@@ -543,13 +556,6 @@ fn check_store_with(tag: &str, stores: &Stores, shared: &Shared, live: bool, onl
 
         // Every land a client was told succeeded is in history.
         if let Some(head) = refs.get("main") {
-            let landed: Vec<ChangesetId> = shared
-                .confirmed
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|c| c.landed)
-                .collect();
             for id in landed {
                 assert!(
                     repo.is_ancestor(id, *head).await.unwrap(),
@@ -609,7 +615,7 @@ fn kill_collect_midway(
     root: &Path,
     rng: &mut Rng,
     round: u64,
-) -> Vec<Vec<u8>> {
+) -> (Vec<Vec<u8>>, u32) {
     let blobs_dir = root.join("data/blobs");
     let planted: Vec<Vec<u8>> = (0..PLANTED)
         .map(|i| format!("planted orphan {round} {i}").into_bytes())
@@ -628,6 +634,7 @@ fn kill_collect_midway(
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn gc collect");
+    let pid = child.id();
     // Kill once a seeded number of blobs are gone, so the kill lands inside
     // the delete loop however long the mark phase takes on a long history.
     let target = 1 + rng.below(PLANTED - 5);
@@ -654,7 +661,7 @@ fn kill_collect_midway(
         PLANTED - gone(),
         PLANTED
     );
-    planted
+    (planted, pid)
 }
 
 fn planted_path(blobs_dir: &Path, data: &[u8]) -> std::path::PathBuf {
@@ -811,6 +818,8 @@ fn crash_rounds(
     let shared = Shared::default();
     let mut rng = Rng::new(seed);
     let mut planted: Vec<Vec<u8>> = Vec::new();
+    // The killed collect, whose gc lease the recovery lets lapse.
+    let mut killed_gc = 0u32;
 
     std::thread::scope(|s| {
         // A failed check unwinds out of this closure; the agents must stop
@@ -868,7 +877,7 @@ fn crash_rounds(
                     check_store(&format!("{tag}, after offline gc"), stores, &shared, false);
                 }
                 1 => {
-                    planted = kill_collect_midway(&tag, stores, root, &mut rng, round);
+                    (planted, killed_gc) = kill_collect_midway(&tag, stores, root, &mut rng, round);
                     check_store(
                         &format!("{tag}, after killed collect"),
                         stores,
@@ -891,7 +900,7 @@ fn crash_rounds(
                 // pause meanwhile, so later rounds see the history they
                 // would have without the wait.
                 shared.pause.store(true, Ordering::Relaxed);
-                recover_planted(&tag, stores, addr, &planted);
+                recover_planted(&tag, stores, addr, &planted, killed_gc);
                 planted.clear();
                 check_store(&format!("{tag}, after recovery"), stores, &shared, true);
                 shared.pause.store(false, Ordering::Relaxed);
@@ -943,8 +952,15 @@ fn crash_rounds(
 /// lapsed), then every planted blob must be
 /// gone, and uploading the same bytes again must work (after at most one more
 /// collect for a blob caught between "deleting" and "deleted", ADR 0012).
-fn recover_planted(tag: &str, stores: &Stores, addr: SocketAddr, planted: &[Vec<u8>]) {
+fn recover_planted(
+    tag: &str,
+    stores: &Stores,
+    addr: SocketAddr,
+    planted: &[Vec<u8>],
+    killed_gc: u32,
+) {
     let t = Instant::now();
+    lapse_leases_of_logged(tag, stores, killed_gc);
     let done = gc_after_lease(
         tag,
         stores,
@@ -1813,7 +1829,9 @@ fn run_segments_kill(backend: &str, meta_url: Option<String>, mode: &str, point:
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+    let pid = server.pid().unwrap();
     server.kill();
+    lapse_leases_of_logged(&tag, &stores, pid);
     let (held, rows) = segment_coverage(&stores, &made);
     progress!("[{tag}] SIGKILLed: {held} changesets sealed, {rows} rows left");
     verify_clean(&format!("{tag}, after SIGKILL"), &stores, &["--full"]);
@@ -2292,7 +2310,7 @@ const SWEEP: &[&str] = &[
 
 /// Start a collect that stops for good at `pause`, wait until it says so,
 /// and SIGKILL it there.
-fn kill_sweep_at(tag: &str, stores: &Stores, pause: &str) {
+fn kill_sweep_at(tag: &str, stores: &Stores, pause: &str) -> u32 {
     use std::io::BufRead;
     let mut child = Command::new(bin("leep-server"))
         .args(["--meta", &stores.meta, "--blobs", &stores.blobs, "gc"])
@@ -2304,6 +2322,7 @@ fn kill_sweep_at(tag: &str, stores: &Stores, pause: &str) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn gc --unreachable");
+    let pid = child.id();
     let err = child.stderr.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -2318,6 +2337,13 @@ fn kill_sweep_at(tag: &str, stores: &Stores, pause: &str) {
     let _ = child.wait();
     let line = line.unwrap_or_else(|_| panic!("[{tag}] collect never reached {pause}"));
     progress!("[{tag}] SIGKILLed gc --unreachable: {line}");
+    pid
+}
+
+/// [`lapse_leases_of`], saying so in the test's progress.
+fn lapse_leases_of_logged(tag: &str, stores: &Stores, pid: u32) {
+    let n = lapse_leases_of(stores, pid);
+    progress!("[{tag}] let the leases of killed process {pid} lapse ({n} rows)");
 }
 
 /// [`gc_ok`] once the gc lease a killed run left has lapsed.
@@ -2369,7 +2395,7 @@ fn run_sweep_crash(backend: &str, meta_url: Option<String>) {
         let tag = format!("{backend}, sweep killed at {pause}");
         let garbage = plant_garbage(&repo, round, 8);
         gc_ok(&tag, &stores, &[SWEEP, &["--condemn-only"]].concat());
-        kill_sweep_at(&tag, &stores, pause);
+        let killed_gc = kill_sweep_at(&tag, &stores, pause);
         verify_clean(&format!("{tag}, after SIGKILL"), &stores, &["--full"]);
         let repo = open_repo(&stores);
         common_block_on(async {
@@ -2379,8 +2405,9 @@ fn run_sweep_crash(backend: &str, meta_url: Option<String>) {
             }
         });
         // A rerun finishes: everything planted is gone, nothing announced.
-        // The killed run's gc lease lapses first (60 s), as for a cron job
-        // after a crash.
+        // The killed run's gc lease lapses first, as for a cron job after
+        // a crash.
+        lapse_leases_of_logged(&tag, &stores, killed_gc);
         let out = gc_after_lease(&tag, &stores, &[SWEEP, &["--collect-only"]].concat());
         assert!(
             out.contains("collect: fence flag cleared: true"),
