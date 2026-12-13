@@ -243,6 +243,7 @@ fn checkout_into(r: &Remote, id: ChangesetId, target: &str, dir: &Path) -> Resul
             commit: Default::default(),
         },
     )?;
+    r.cache.register(&root);
     let mut ctx = Ctx {
         wc,
         client: r.client.clone(),

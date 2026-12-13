@@ -4,6 +4,7 @@ pub mod agent;
 pub mod amend;
 pub mod bisect;
 pub mod branch;
+pub mod cache;
 pub mod checkout;
 pub mod checks;
 pub mod commit;

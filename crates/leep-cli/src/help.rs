@@ -122,6 +122,17 @@ The author of a new changeset is the first of: --author, LEEP_AUTHOR, this
 working copy's setting, the --global one, git's user.name and user.email,
 the login name, the server's name for the token.";
 
+pub const CACHE: &str = "\
+Examples:
+  leep cache status                     # where it is, its size, the working copies it serves
+  leep cache prune --dry-run            # what a prune would remove
+  leep cache prune                      # objects no working copy needs, unused for 14 days
+  leep cache prune --older-than 2d --max-size 5G
+  leep cache prune --all                # everything; working copies keep their files
+The cache is shared by every working copy on the machine (LEEP_CACHE_DIR, else
+$XDG_CACHE_HOME/leep/objects, else ~/.cache/leep/objects). Prune keeps what any
+known working copy has checked out and waits for running leep commands.";
+
 pub const REVIEW: &str = "\
 Examples:
   leep review status @                  # who still has to approve (exit 1 if not approved)
@@ -280,7 +291,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "work", "session", "who", "note", "watch", "context", "whoami", "agent",
         ],
     ),
-    ("Admin", &["undo", "keygen", "config"]),
+    ("Admin", &["undo", "keygen", "config", "cache"]),
 ];
 
 /// The global options, written out once for the top-level help. The flags

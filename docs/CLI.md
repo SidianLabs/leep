@@ -16,7 +16,7 @@ command's options with examples for the common ones.
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
 | Coordinate | `work` (`start`), `session` (`start`, `update`, `end`, `show`), `who`, `note` (`add`, `list`, `show`, `retract`, `report`, `endorse`), `watch`, `context` |
-| Admin | `undo`, `keygen`, `config` |
+| Admin | `undo`, `keygen`, `config`, `cache` (`status`, `prune`) |
 
 Global options, accepted by every command and listed only in `leep --help`:
 
@@ -684,6 +684,60 @@ more than 100,000 candidates or 1,000,000 log entries read; mark a newer good
 changeset. Up to 2,048 candidates every one is weighed exactly; above that,
 the 256 nearest the middle of the generation order.
 
+## The object cache
+
+Every working copy on a machine shares one content-addressed cache of the
+file versions it has downloaded or committed (`LEEP_CACHE_DIR`, else
+`$XDG_CACHE_HOME/leep/objects`, else `~/.cache/leep/objects`), and changesets
+`show` and `log` have read. Nothing removes entries on its own, so it grows
+with every version fetched. `leep cache` needs no working copy and no server:
+
+| Command | Effect |
+|---|---|
+| `leep cache status` | The cache's location, size, blob and changeset counts, and the working copies it knows, with how many objects (and bytes) they need. `--json`: `{dir, blobs, changesets, temporary, bytes, needed, needed_bytes, working_copies: [{root, status, files}]}`, `status` being `present`, `missing` or `unreadable`. |
+| `leep cache prune` | Remove the objects no known working copy has checked out that were last used at least 14 days ago. |
+| `--older-than AGE` | That age instead: seconds, or a number with `s`, `m`, `h` or `d` (`0` = any age). |
+| `--max-size SIZE` | Then, while the cache is larger than `SIZE` (bytes, or with `K`, `M`, `G`, `T`: `500M`, `10G`), remove the least recently used objects no working copy needs, whatever their age. Objects working copies need are never removed for the cap: if they alone exceed it, prune says so. |
+| `--all` | Remove every object, needed or not. Working copies keep their files; commands download what they need again. Not with `--older-than` or `--max-size`. |
+| `--dry-run` | Report what would be removed; remove nothing. |
+| `--wait SECS` | How long to wait for other `leep` commands using the cache (default `60s`). |
+
+Prune prints what it removed and what is left; `--json` gives `{dry_run,
+removed, removed_bytes, failed, remaining, remaining_bytes, needed,
+needed_bytes, forgotten, unreadable, over_max_size}`.
+
+**Known working copies.** `init`, `review show --checkout` and every command
+that reads or moves a working copy's files (`status`, `diff`, `checkout`,
+`commit`, `sync`, `land` and the rest of "Work" and "Branches") record its root in `worktrees/` inside the cache, one
+small file each. What a working copy needs is the content of every file in
+its `.leep/state.json` (what is checked out) and its base changeset. A
+recorded root that no longer has a `.leep` shows as `missing` and protects
+nothing; its entry is dropped once it has not been used for the
+`--older-than` age, so a copy on a disk that is only unmounted is not
+forgotten at once. A working copy whose state cannot be read is reported,
+and its objects are not protected. One made by a `leep` older than this
+command is recorded the first time a command runs in it.
+
+**Last use.** An object's modification time is its last use: reading one
+refreshes it at most once an hour, so ages are accurate to the hour.
+
+**Safety.** Every `leep` command holds a shared lock on the cache
+(`.lock`) from its first use of it until it exits; prune takes it exclusive,
+waiting up to `--wait`, and fails with exit 5 ("in use by another leep
+command") if it cannot. So no command loses an object between fetching it
+and reading it, and commands started during a prune wait for it to finish.
+Prune deletes only files it recognizes as cache entries inside the cache
+directory (never through a symbolic link, never a directory), so a working
+copy's files are never touched. Temporary files younger than an hour are left
+alone: the MCP server and `leep` binaries from before this command take no
+lock, and may be writing them. The MCP server reads and writes each object in
+one step, so a prune cannot cut its use in two; an older `leep` mid-checkout
+can fail with "vanished from the cache" and succeed when run again.
+
+**Agents and CI.** Run `leep cache prune` when an agent's work ends, or
+from cron (`leep cache prune --max-size 10G`). Give a throwaway sandbox its
+own `LEEP_CACHE_DIR` inside the sandbox and delete the directory with it.
+
 ## Exit codes
 
 Decided in [ADR 0034](adr/0034-cli-exit-codes-and-json-errors.md).
@@ -784,7 +838,7 @@ print their normal JSON result and exit 5 rather than an error.
   | `LEEP_AUTHOR` | Author of new changesets; `--author` overrides it, and it overrides `leep config author` (see "Author of new changesets"). |
   | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION`, `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Provenance recorded by `commit` and `amend` (`agent.*` metadata). `LEEP_AGENT_SESSION` is also the session key every request sends as `Leep-Session` (see "Sessions"). |
   | `LEEP_SIGNING_KEY` | Key file that `commit`, `amend`, `merge`, `cherry-pick` and `revert` sign with. |
-  | `LEEP_CACHE_DIR` | Local blob cache, shared by every working copy (default `$XDG_CACHE_HOME/leep/objects`, else `~/.cache/leep/objects`). Point it at an empty directory to time a cold checkout. |
+  | `LEEP_CACHE_DIR` | Local blob cache, shared by every working copy (default `$XDG_CACHE_HOME/leep/objects`, else `~/.cache/leep/objects`). Point it at an empty directory to time a cold checkout. `leep cache` shows and prunes it (see "The object cache"). |
   | `LEEP_BLOB_BATCH` | `0` turns off batched blob downloads (`POST /v1/blobs/batch`, ADR 0111): a checkout then fetches each missing blob with its own request, as against a server without the `blob-batch` feature. |
   | `LEEP_UPLOAD_JOBS` | Blob uploads in flight at once when `commit`, `amend`, `sync` or `stash` send new files (8). |
   | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache (32). A download that gets no answer, stalls (30 s per try, plus 1 s per 32 KiB of the file, at most 300 s) or gets a 5xx is tried up to four times with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |

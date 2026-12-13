@@ -1724,6 +1724,17 @@ The CLI's machine-wide cache (`$LEEP_CACHE_DIR`, default
 `ChangesetInfo` as the server answered it, read only when its changeset
 hashes to the file's id. Older clients ignore the directory.
 
+## CLI cache lock and working copy registry (additive, `leep cache`)
+
+The CLI's cache directory gains two entries. `.lock`, an empty file every
+command locks shared (`flock`, `LockFileEx` on Windows) from its first use
+of the cache until it exits, and `leep cache prune` locks exclusive.
+`worktrees/<64 hex>`, one file per working copy: its root path as UTF-8, no
+newline, the name being the blob hash of that text; its mtime is the last
+command run there. Object and changeset files keep their layout; their mtime
+now means "last used" (refreshed at most hourly on read). Older clients
+ignore both entries and take no lock.
+
 ## Explicit ref creation on land (additive API field, ADR 0036)
 
 `LandRequest` gains the optional `create` (`true`, `false` or absent; omitted

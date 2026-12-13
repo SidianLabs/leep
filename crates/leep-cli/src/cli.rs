@@ -11,9 +11,9 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::cache::Cache;
 use crate::client::Client;
 use crate::commands::{
-    agent, amend, bisect, branch, checkout, checks, commit, config, context, diff, history, init,
-    keygen, land, merge, note, pick, rebase, reflog, reset, resolve, restore, review, search,
-    session, stash, status, watch, Ctx, Remote,
+    agent, amend, bisect, branch, cache as cache_cmd, checkout, checks, commit, config, context,
+    diff, history, init, keygen, land, merge, note, pick, rebase, reflog, reset, resolve, restore,
+    review, search, session, stash, status, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -173,6 +173,10 @@ pub enum Command {
     /// Make, list and revoke the child identities of agents you start.
     #[command(subcommand, after_help = help::AGENT)]
     Agent(agent::AgentCmd),
+    /// Show the size of the local object cache and remove what no working
+    /// copy needs.
+    #[command(subcommand, after_help = help::CACHE)]
+    Cache(cache_cmd::CacheCmd),
 }
 
 /// The command line definition with the help text of [`help`].
@@ -382,6 +386,12 @@ fn run_with(
         return config::run(args, cli.json);
     }
     let cache = Cache::from_env()?;
+    if let Command::Cache(c) = &cli.command {
+        return cache_cmd::run(c, &cache, cli.json);
+    }
+    // Held from first use to exit, so `leep cache prune` never removes an
+    // object between this command fetching it and reading it.
+    let cache = cache.holding();
     if let Command::Init(args) = &cli.command {
         let server = cli.server.as_deref().unwrap_or(DEFAULT_SERVER);
         let token = resolve_token(cli.token.as_deref(), env_token().as_deref(), None);
@@ -475,6 +485,7 @@ fn run_with(
     }
 
     let wc = wc?;
+    cache.register(&wc.root);
     let token = resolve_token(
         cli.token.as_deref(),
         env_token().as_deref(),
