@@ -85,6 +85,7 @@ pub enum Command {
     /// Discard uncommitted changes to files, or restore them from a revision.
     Restore(restore::RestoreArgs),
     /// Mark conflicted files as resolved so they can be committed.
+    #[command(after_help = help::RESOLVE)]
     Resolve(resolve::ResolveArgs),
     /// Move the base (default: undo the last commit, keeping its changes).
     Reset(reset::ResetArgs),

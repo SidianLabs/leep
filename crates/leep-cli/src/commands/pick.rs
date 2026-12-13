@@ -283,7 +283,7 @@ fn finish(
                     &Labels::new("yours", format!("{} ({verb})", short(pick.from))),
                 );
                 outln!(
-                    "Resolve them (`leep resolve PATH` once chosen), then `leep commit` to record \
+                    "Resolve them (`leep resolve PATH` once chosen, or `--ours|--theirs PATH` for one side whole), then `leep commit` to record \
                      the {verb}, or `leep {verb} --abort`."
                 );
             }

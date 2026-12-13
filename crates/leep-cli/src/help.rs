@@ -45,6 +45,16 @@ Examples:
 Exit 5 means conflicts: resolve them, `leep commit`, then `leep land` again.
 That commit records the changesets it replaces in `leep.rebased_from`.";
 
+pub const RESOLVE: &str = "\
+Examples:
+  leep resolve src/a.rs                 # markers fixed by hand
+  leep resolve --theirs src/a.rs        # after land/sync: keep yours whole
+  leep resolve --ours src/a.rs docs/    # after land/sync: take the landed version
+--ours is the <<<<<<< side of the markers, --theirs the >>>>>>> side: after
+land or sync, the target ref (landed) and yours; after merge, cherry-pick or
+revert, yours and the other revision; after stash apply, the working copy and
+the stash.";
+
 pub const SYNC: &str = "\
 Examples:
   leep sync                             # carry uncommitted work and local commits along

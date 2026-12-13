@@ -73,3 +73,32 @@ Option 3.
 - The API shape is unchanged; `GET /v1/merge-base` still answers one base.
 - A criss-cross merge where the shortcut fails pays a paint-down walk and
   one tree diff per extra base, plus reads at the disputed paths.
+
+## Amendment: a virtual base settles a side that only holds a base's file
+Date: 2026-12-13
+
+Wave-8 agents saw "no text merge" conflicts on files they never edited:
+both lines had merged the same outside work, at different points, so the
+merge bases were that work's older tip and a changeset from before it. One
+base says "take theirs" (ours still has that base's file), the other sees
+both sides changed, and under option 3 the path conflicts though one side
+added nothing of its own.
+
+Before such a path becomes a conflict, the two bases are merged with each
+other (a virtual base, option 2, but per path and only as a tie-breaker).
+The path is taken from one side, with no conflict, when the bases merge
+cleanly there and the other side's file is both the virtual base's file and
+one of the bases' files: that side holds only what the bases already
+settled, so nothing of its own is lost. Every other disputed path is a
+conflict as before. In particular, bases that conflict with each other at
+the path (issue #160's disagreeing resolutions) still conflict, and so does
+a later edit on either side, so no deliberate resolution is overridden.
+
+- Only with exactly two bases; three or more keep option 3. The virtual
+  merge is `merge_changesets` of the two bases, recursively, at most four
+  levels deep (`MAX_VIRTUAL_DEPTH`), made once per merge and only when a
+  disputed path needs it.
+- The randomized test's oracle computes the same rule by brute force, and
+  checks that the losing side's version is a base's version.
+- The review checks (`MergeParent`, dropped side changes) still read every
+  base as before; they are stricter than the merge, never looser.

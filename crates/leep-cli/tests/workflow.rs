@@ -978,7 +978,94 @@ fn resolve_args(paths: &[&str], force: bool) -> ResolveArgs {
     ResolveArgs {
         paths: paths.iter().map(|s| s.to_string()).collect(),
         force,
+        ours: false,
+        theirs: false,
     }
+}
+
+fn side_args(paths: &[&str], ours: bool) -> ResolveArgs {
+    ResolveArgs {
+        paths: paths.iter().map(|s| s.to_string()).collect(),
+        force: false,
+        ours,
+        theirs: !ours,
+    }
+}
+
+/// After a sync, `--ours` is the target ref's version (the `<<<<<<<` side)
+/// and `--theirs` yours, for a marker file and for a binary one alike.
+#[test]
+fn resolve_takes_a_whole_side_after_a_sync() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "a mine\n");
+    write(&ctx, "b.txt", "b mine\n");
+    env.mock.seed(
+        Some(cs1),
+        &[
+            ("a.txt", "a theirs\n", FileKind::Regular),
+            ("b.txt", "b theirs\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    assert_eq!(sync(&mut ctx, &SyncArgs::default()).unwrap(), 5);
+    assert!(read(&ctx, "a.txt").contains("<<<<<<< main (landed)"));
+    assert_eq!(ctx.wc.state.sides["a.txt"].ours.label, "main (landed)");
+    assert_eq!(ctx.wc.state.sides["a.txt"].theirs.label, "yours");
+
+    resolve::run(&mut ctx, &side_args(&["a.txt"], true)).unwrap();
+    assert_eq!(read(&ctx, "a.txt"), "a theirs\n");
+    resolve::run(&mut ctx, &side_args(&["b.txt"], false)).unwrap();
+    assert_eq!(read(&ctx, "b.txt"), "b mine\n");
+    assert!(ctx.wc.state.conflicts.is_empty());
+    assert!(ctx.wc.state.sides.is_empty(), "settled sides are dropped");
+    // a.txt is now the head's version: only b.txt is a change.
+    assert_eq!(changes(&ctx), [("b.txt".to_string(), Change::Modified)]);
+    commit::run(&mut ctx, &commit_args("kept my b")).unwrap();
+
+    // A binary conflict, kept without markers.
+    let mut env = Env::new();
+    let mut ctx = binary_conflict(&mut env);
+    assert_eq!(sync(&mut ctx, &SyncArgs::default()).unwrap(), 5);
+    assert_eq!(read(&ctx, "img.bin"), "mine\0");
+    resolve::run(&mut ctx, &side_args(&["img.bin"], true)).unwrap();
+    assert_eq!(read(&ctx, "img.bin"), "theirs\0");
+    assert!(ctx.wc.state.unresolved.is_empty());
+    assert_eq!(changes(&ctx), [("a.txt".to_string(), Change::Modified)]);
+}
+
+/// After a land conflict, `--theirs` keeps yours; a conflict recorded
+/// without its sides (an older client) is refused and nothing is written.
+#[test]
+fn resolve_takes_a_whole_side_after_a_land() {
+    let mut env = Env::new();
+    let cs1 = env
+        .mock
+        .seed(None, &[("a.txt", "base\n", FileKind::Regular)], &[]);
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "mine\n");
+    commit::run(&mut ctx, &commit_args("mine")).unwrap();
+    env.mock
+        .seed(Some(cs1), &[("a.txt", "theirs\n", FileKind::Regular)], &[]);
+    let land_args = LandArgs {
+        target_ref: None,
+        create: false,
+    };
+    assert_eq!(land::run(&mut ctx, &land_args).unwrap(), 5);
+    let marked = read(&ctx, "a.txt");
+    assert!(marked.contains(">>>>>>> yours"), "{marked}");
+
+    let mut old = env.reopen(&ctx);
+    old.wc.state.sides.clear();
+    let m = user_err(resolve::run(&mut old, &side_args(&["a.txt"], false)).unwrap_err());
+    assert!(m.contains("no record of the two sides of a.txt"), "{m}");
+    assert_eq!(read(&old, "a.txt"), marked, "nothing written");
+
+    resolve::run(&mut ctx, &side_args(&["a.txt"], false)).unwrap();
+    assert_eq!(read(&ctx, "a.txt"), "mine\n");
+    commit::run(&mut ctx, &commit_args("mine again")).unwrap();
+    assert_eq!(land::run(&mut ctx, &land_args).unwrap(), 0);
 }
 
 /// A working copy whose edit of a binary file conflicts with the head's.

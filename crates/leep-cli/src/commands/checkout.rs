@@ -250,8 +250,8 @@ fn finish(
     }
     if code == exit::CONFLICT {
         outln!(
-            "Resolve the conflicts (`leep resolve PATH` when you have chosen, or \
-             `leep restore PATH`), then `leep commit`."
+            "Resolve the conflicts (`leep resolve PATH` when you have chosen, \
+             `leep resolve --ours|--theirs PATH` for one side whole, or `leep restore PATH`), then `leep commit`."
         );
     }
     Ok(code)
