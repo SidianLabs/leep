@@ -3725,7 +3725,7 @@ the binaries built first, and runs the Postgres variant when
 
 ```sh
 cargo build --workspace
-cargo test -p leep-e2e --test crash -- --nocapture                    # about a minute
+cargo test -p leep-e2e --test crash -- --nocapture                    # about 20 minutes
 LEEP_CRASH_ROUNDS=40 cargo test -p leep-e2e --test crash -- --nocapture   # long run
 LEEP_CRASH_SEED=12345 LEEP_CRASH_ROUNDS=9 cargo test -p leep-e2e --test crash
 ```
@@ -3735,6 +3735,7 @@ LEEP_CRASH_SEED=12345 LEEP_CRASH_ROUNDS=9 cargo test -p leep-e2e --test crash
 | `LEEP_CRASH_ROUNDS` | 3 | SIGKILLs of the server per backend. Rounds cycle through three scenarios (offline GC, `gc collect` killed mid-run, a fenced GC beside live traffic), so use a multiple of 3. Roughly 7 to 10 seconds per round, longer as history grows. |
 | `LEEP_CRASH_SEED` | fixed | Seeds the kill delays, each agent's workload and which requests hang up. |
 | `LEEP_CRASH_AGENTS` | 6 | HTTP agents; two `leep` CLI agents always run too. |
+| `LEEP_CRASH_REAL_LEASE` | unset | Set to `1` to wait out the 60 s lease a killed `gc` or server leaves (gc, derived segments) before the next run takes it, as a cron job after a crash would. Unset, the tests mark that dead process's lease expired at once, which the next run handles the same way; the wait adds about 40 minutes to the crash tests. For the nightly soak job. |
 
 Besides the default rounds it runs them with the automatic delta repack
 and the automatic changeset compaction (ADR 0100, ADR 0101) set to run all
