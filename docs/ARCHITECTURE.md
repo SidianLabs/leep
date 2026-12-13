@@ -1880,7 +1880,7 @@ batch per page, and the changeset's first 16 `paths` and how many it
 `changed` (ADR 0089). From the same verdicts each entry derives its
 `outcome` (`pending`, `approved`, `rejected`) and lists the `verdicts` with
 their comments; a verdict never closes a request, which stays `open` until
-it lands or is withdrawn ([ADR 0109](adr/0109-review-request-outcome.md)).
+it lands or is withdrawn ([ADR 0121](adr/0121-review-request-outcome.md)).
 An authenticated `POST /v1/changesets` writes a `created-by-v1` row only
 in the store write that inserts the changeset
 (`put_changeset_with_derived_if_new`), and `GET /v1/changesets/{id}` answers it as `created_by`, so

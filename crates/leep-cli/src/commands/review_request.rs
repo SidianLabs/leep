@@ -611,7 +611,7 @@ pub fn entry_lines(e: &ReviewRequestEntry, me: Option<&str>) -> Vec<String> {
 /// The word an entry leads with: a closed request's state (`landed`,
 /// `withdrawn`), else what its reviewers said (`approved`, `rejected`) or
 /// `open` while it waits; `superseded` or `expired` for a request closed
-/// that way. A verdict does not close a request (ADR 0109):
+/// that way. A verdict does not close a request (ADR 0121):
 /// `--json` still says `"state": "open"` with the `outcome` beside it.
 fn state_word(e: &ReviewRequestEntry) -> &'static str {
     match (e.request.state, e.outcome()) {

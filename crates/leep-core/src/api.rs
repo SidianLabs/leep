@@ -1328,7 +1328,7 @@ pub struct ReviewRequestEntry {
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub changed: usize,
     /// What the reviewers have said, from `reviewers`, `approved_by` and
-    /// `rejected_by` ([`ReviewOutcome::of`], ADR 0109). Set by servers that
+    /// `rejected_by` ([`ReviewOutcome::of`], ADR 0121). Set by servers that
     /// read verdicts; `state` stays `open` until a land or a withdrawal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<ReviewOutcome>,

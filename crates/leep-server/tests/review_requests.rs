@@ -593,7 +593,7 @@ async fn landing_closes_the_request() {
 }
 
 /// A verdict is shown as the request's outcome, with a reject's reason, but
-/// does not close it: only a land or a withdrawal does (ADR 0109).
+/// does not close it: only a land or a withdrawal does (ADR 0121).
 #[tokio::test]
 async fn a_verdict_sets_the_outcome_and_leaves_the_request_open() {
     let api = Api::new(true);

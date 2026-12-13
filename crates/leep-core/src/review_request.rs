@@ -96,7 +96,7 @@ impl ReviewRequestState {
 /// What a request's reviewers have said about its changeset so far. Derived
 /// when the request is listed, never stored: verdicts can change or be
 /// withdrawn, and the request's [`ReviewRequestState`] stays `open` until
-/// it lands or is withdrawn (ADR 0109).
+/// it lands or is withdrawn (ADR 0121).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewOutcome {

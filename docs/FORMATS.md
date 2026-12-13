@@ -945,7 +945,7 @@ omitted when empty:
 
 Nothing persisted changed.
 
-Later (ADR 0109), optional, `#[serde(default)]` and omitted when absent:
+Later (ADR 0121), optional, `#[serde(default)]` and omitted when absent:
 `ReviewRequestEntry` gains `outcome` (`pending`, `approved` or `rejected`,
 derived on every listing from `reviewers`, `approved_by` and `rejected_by`;
 a client decodes a value it does not know as `unknown`) and `verdicts`

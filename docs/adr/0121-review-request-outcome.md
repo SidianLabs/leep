@@ -1,4 +1,4 @@
-# 0109. A review request shows its outcome; a verdict does not close it
+# 0121. A review request shows its outcome; a verdict does not close it
 Status: Accepted
 Date: 2026-12-12
 

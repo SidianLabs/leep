@@ -419,7 +419,7 @@ fn request_line(e: &ReviewRequestEntry) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    // A verdict leaves the request open (ADR 0109); say what it was.
+    // A verdict leaves the request open (ADR 0121); say what it was.
     let state = match (q.state, e.outcome()) {
         (ReviewRequestState::Open, o @ (ReviewOutcome::Approved | ReviewOutcome::Rejected)) => {
             format!("open, {}", o.as_str())

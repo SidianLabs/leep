@@ -213,7 +213,7 @@ async fn entries(
         e.rejected_by.sort();
         e.verdicts.sort_by(|a, b| a.reviewer.cmp(&b.reviewer));
         // Derived, not stored: a verdict does not close the request, which
-        // stays open until it lands or is withdrawn (ADR 0109).
+        // stays open until it lands or is withdrawn (ADR 0121).
         e.outcome = Some(ReviewOutcome::of(
             &e.request.reviewers,
             &e.approved_by,
