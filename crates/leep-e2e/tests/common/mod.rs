@@ -470,6 +470,26 @@ pub fn count_files(dir: &Path) -> usize {
         .sum()
 }
 
+/// Count the objects in a CLI cache (`LEEP_CACHE_DIR`): every file except
+/// the cache's own bookkeeping, the `.lock` file and the `worktrees/`
+/// registry of working copies that `leep cache prune` reads.
+pub fn count_cache_objects(cache: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(cache) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| !matches!(e.file_name().to_str(), Some(".lock" | "worktrees")))
+        .map(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                count_files(&p)
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
 /// Loose garbage collection mark segments under a filesystem blob store
 /// (ADR 0103): bookkeeping `gc` writes, not content.
 pub fn mark_segment_files(dir: &Path) -> Vec<PathBuf> {

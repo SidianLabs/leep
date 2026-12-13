@@ -613,7 +613,11 @@ fn sparse_checkout_and_cache_sharing() {
             "{absent} should not be materialized in wc1"
         );
     }
-    assert_eq!(count_files(&cache), 2, "one.txt and the shared blob");
+    assert_eq!(
+        count_cache_objects(&cache),
+        2,
+        "one.txt and the shared blob"
+    );
 
     reader.ok(root, &["init", "--prefix", "b", wc2.to_str().unwrap()]);
     assert_eq!(fs::read_to_string(wc2.join("b/two.txt")).unwrap(), "two\n");
@@ -625,14 +629,14 @@ fn sparse_checkout_and_cache_sharing() {
         );
     }
     assert_eq!(
-        count_files(&cache),
+        count_cache_objects(&cache),
         3,
         "the identical blob came from the shared cache; only two.txt was new"
     );
 
     reader.ok(root, &["init", "--prefix", "a", wc3.to_str().unwrap()]);
     assert_eq!(
-        count_files(&cache),
+        count_cache_objects(&cache),
         3,
         "re-checkout of a/ downloads nothing"
     );
