@@ -17,13 +17,49 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection};
 /// The variable naming the server tests may create schemas and databases on.
 pub const URL_VAR: &str = "LEEP_TEST_POSTGRES_URL";
 
-/// The admin URL, or `None` after printing a note when it is unset.
+/// Set (to anything) to make a missing [`URL_VAR`] fail the tests that
+/// need it instead of skipping them: `scripts/test-all.sh` sets it, so a
+/// run meant to cover Postgres cannot pass without it.
+pub const REQUIRE_VAR: &str = "LEEP_TEST_REQUIRE_POSTGRES";
+
+/// The admin URL, or `None` when it is unset (after [`note_skipped`]).
+/// Panics when it is unset but [`REQUIRE_VAR`] is set.
 pub fn admin_url() -> Option<String> {
-    let url = std::env::var(URL_VAR).ok();
+    let url = std::env::var(URL_VAR).ok().filter(|u| !u.is_empty());
     if url.is_none() {
-        eprintln!("skipping: {URL_VAR} not set");
+        assert!(
+            std::env::var_os(REQUIRE_VAR).is_none(),
+            "{REQUIRE_VAR} is set but {URL_VAR} is not: start a Postgres \
+             (scripts/test-postgres.sh) and export its URL"
+        );
+        note_skipped();
     }
     url
+}
+
+/// Say once per test binary, on the real stderr, that its Postgres tests
+/// are passing without running. `eprintln!` inside a test is captured and
+/// shown only when the test fails, so the skips used to be silent: every
+/// Postgres test reported `ok`.
+pub fn note_skipped() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        use std::io::Write;
+        // `target/debug/deps/leep_meta-0123abcd` -> `leep_meta`.
+        let exe = std::env::current_exe().ok();
+        let name = exe
+            .as_deref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = name.rsplit_once('-').map_or(name.as_str(), |(n, _)| n);
+        // Writing to the handle, not through `eprintln!`, gets past the
+        // test harness's capture.
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "SKIPPED: postgres (set {URL_VAR}) in {name}"
+        );
+    });
 }
 
 /// `{prefix}_{pid}_{n}`: unique among the guards of this process, so two

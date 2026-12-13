@@ -27,7 +27,6 @@ async fn sqlite_file_passes_the_coord_contract() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_passes_the_coord_contract() {
     let Some((s, _schema)) = crate::tests::pg_store("coord").await else {
-        eprintln!("skipping: LEEP_TEST_POSTGRES_URL is not set");
         return;
     };
     check_coord_contract(&*s.coord_store().unwrap()).await;

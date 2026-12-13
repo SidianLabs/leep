@@ -16,21 +16,127 @@ pub fn serial() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Locate a workspace binary next to the test executable's profile directory.
+/// A workspace binary for the tests to run: in `LEEP_E2E_BIN_DIR` when that
+/// is set (binaries built beforehand, e.g. by CI), else in the test
+/// executable's profile directory (`target/<profile>/<name>`).
+///
+/// In the second case the workspace is built first, once per test process,
+/// with the `cargo` running the tests: `cargo test` builds only the
+/// binaries of the packages it tests, so under `cargo test -p leep-e2e`
+/// they were missing (or left from an older build and silently stale).
+/// The build is `cargo test --workspace --no-run`, not `cargo build` of the
+/// binaries: that resolves features as a workspace test run does, so under
+/// `cargo test --workspace` it is a no-op, where a `cargo build -p ...`
+/// rebuilt the binaries with other features and the next workspace build
+/// rebuilt them back.
 pub fn bin(name: &str) -> PathBuf {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    if let Some(dir) = std::env::var_os("LEEP_E2E_BIN_DIR") {
+        let path = PathBuf::from(dir).join(&file);
+        assert!(
+            path.is_file(),
+            "binary `{name}` not found at {} (from LEEP_E2E_BIN_DIR)",
+            path.display()
+        );
+        return path;
+    }
     let exe = std::env::current_exe().expect("current_exe");
     // target/<profile>/deps/<test-exe>  ->  target/<profile>/<name>
     let profile_dir = exe
         .parent()
         .and_then(Path::parent)
         .expect("test executable has no profile directory");
-    let path = profile_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    if let Err(e) = build_workspace(profile_dir) {
+        panic!("binary `{name}`: {e}");
+    }
+    let path = profile_dir.join(&file);
     assert!(
         path.is_file(),
-        "binary `{name}` not found at {}; run `cargo build --workspace` first",
+        "binary `{name}` not found at {} after building the workspace",
         path.display()
     );
     path
+}
+
+/// `cargo test --workspace --no-run` into `profile_dir`, once per process.
+/// Without `cargo` (a test binary run by hand) the binaries must already be
+/// there.
+fn build_workspace(profile_dir: &Path) -> Result<(), String> {
+    static BUILT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let Some(cargo) = std::env::var_os("CARGO") else {
+                return Ok(());
+            };
+            // target/<profile> or target/<triple>/<profile>.
+            let profile = profile_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let mut target_dir = profile_dir.parent().unwrap();
+            let mut triple = None;
+            if !target_dir.join("CACHEDIR.TAG").exists() {
+                if let (Some(t), Some(up)) = (target_dir.file_name(), target_dir.parent()) {
+                    if up.join("CACHEDIR.TAG").exists() {
+                        triple = Some(t.to_string_lossy().into_owned());
+                        target_dir = up;
+                    }
+                }
+            }
+            let mut cmd = Command::new(cargo);
+            cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(["test", "--workspace", "--no-run", "--quiet"])
+                .env("CARGO_TARGET_DIR", target_dir);
+            // What cargo set for running this test, not what the user set:
+            // build scripts track some of it (`ring` reruns when
+            // CARGO_MANIFEST_DIR changes), so passing it on made this
+            // build, and the next ordinary one, recompile a dozen crates.
+            for (k, _) in std::env::vars_os() {
+                let k = k.to_string_lossy();
+                if k.starts_with("CARGO_PKG_")
+                    || k.starts_with("CARGO_BIN_EXE_")
+                    || [
+                        "CARGO_MANIFEST_DIR",
+                        "CARGO_MANIFEST_PATH",
+                        "CARGO_MANIFEST_LINKS",
+                        "CARGO_CRATE_NAME",
+                        "CARGO_BIN_NAME",
+                        "CARGO_PRIMARY_PACKAGE",
+                        "CARGO_TARGET_TMPDIR",
+                        "CARGO_RUSTC_CURRENT_DIR",
+                        "OUT_DIR",
+                    ]
+                    .contains(&k.as_ref())
+                {
+                    cmd.env_remove(k.as_ref());
+                }
+            }
+            match profile.as_str() {
+                "debug" => {}
+                "release" => {
+                    cmd.arg("--release");
+                }
+                other => {
+                    cmd.args(["--profile", other]);
+                }
+            }
+            if let Some(t) = triple {
+                cmd.args(["--target", &t]);
+            }
+            let out = cmd
+                .output()
+                .map_err(|e| format!("running `cargo test --no-run`: {e}"))?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "`cargo test --workspace --no-run` failed:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                ))
+            }
+        })
+        .clone()
 }
 
 pub fn free_port() -> u16 {

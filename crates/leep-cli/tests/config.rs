@@ -216,7 +216,12 @@ fn author_falls_back_to_git_below_the_leep_settings() {
     let wc = home.init(&mock);
     let wc = wc.path();
     if !home.git(wc, &["init", "-q"]) {
-        eprintln!("skipping: git is not installed");
+        // On the real stderr: `eprintln!` is captured and the test reads `ok`.
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "SKIPPED: git (install git) in author_falls_back_to_git_below_the_leep_settings"
+        );
         return;
     }
     assert!(home.git(wc, &["config", "user.name", "Git Name"]));

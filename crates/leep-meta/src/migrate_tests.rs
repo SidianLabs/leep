@@ -202,9 +202,17 @@ impl Db {
             Db::Pg { url, schema, .. } => {
                 let opts = sqlx::postgres::PgConnectOptions::from_str(url).unwrap();
                 let pool = sqlx::PgPool::connect_with(opts).await.unwrap();
+                // Indexes Postgres builds for a constraint (a primary key, a
+                // UNIQUE column) are left out, as SQLite's autoindexes are:
+                // they are part of the table, not objects a migration names.
                 let rows = sqlx::query(
                     "SELECT tablename::text FROM pg_tables WHERE schemaname = $1 \
-                     UNION ALL SELECT indexname::text FROM pg_indexes WHERE schemaname = $1",
+                     UNION ALL SELECT i.indexname::text FROM pg_indexes i \
+                     WHERE i.schemaname = $1 AND NOT EXISTS ( \
+                       SELECT 1 FROM pg_constraint c \
+                       JOIN pg_class ic ON ic.oid = c.conindid \
+                       JOIN pg_namespace n ON n.oid = ic.relnamespace \
+                       WHERE ic.relname = i.indexname AND n.nspname = i.schemaname)",
                 )
                 .bind(schema)
                 .fetch_all(&pool)
