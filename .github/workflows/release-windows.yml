@@ -1,0 +1,78 @@
+name: Release (Windows)
+
+# Builds the Windows archive of a Leep release (ADR 0120, docs/RELEASING.md)
+# and tests install.ps1 against it. Runs when the mirror pushes a
+# review/release-windows* ref, or by hand once this file is on main. The
+# archive is uploaded as an artifact; publishing it is a separate, manual step.
+on:
+  push:
+    branches: ["review/release-windows*"]
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "Source label for --version (default: the commit)"
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  # The Leep changeset this ref releases: binaries name it in --version and
+  # `leep upgrade` compares it, so it must match the other targets' label.
+  LEEP_RELEASE_SOURCE: cfbfa69bc99a
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        shell: bash
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Build the release archive
+        shell: bash
+        run: |
+          src="${{ github.event.inputs.source }}"
+          src="${src:-$LEEP_RELEASE_SOURCE}"
+          scripts/release.sh --source "$src" --target x86_64-pc-windows-msvc
+          ls -la dist dist/*/
+
+      - name: Smoke test the binaries
+        shell: bash
+        run: |
+          target/x86_64-pc-windows-msvc/release/leep.exe --version
+          target/x86_64-pc-windows-msvc/release/leep-mcp.exe --version
+          (cd dist/0.0.1 && sha256sum -c SHA256SUMS)
+
+      - name: Test install.ps1 against the built release
+        shell: pwsh
+        run: |
+          $dist = Join-Path $PWD 'dist'
+          $server = Start-Process python -ArgumentList '-m','http.server','8765','--bind','127.0.0.1','--directory',$dist -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 3
+          try {
+            $env:LEEP_RELEASES_URL = 'http://127.0.0.1:8765'
+            $env:LEEP_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'leep-install'
+            & "$dist/install.ps1"
+            if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "install.ps1 exited $LASTEXITCODE" }
+            $leep = Join-Path $env:LEEP_INSTALL_DIR 'leep.exe'
+            & $leep --version
+            if ($LASTEXITCODE -ne 0) { throw 'installed leep did not run' }
+            & (Join-Path $env:LEEP_INSTALL_DIR 'leep-mcp.exe') --version
+            & $leep upgrade --check --from $env:LEEP_RELEASES_URL --dir $env:LEEP_INSTALL_DIR
+            if ($LASTEXITCODE -ne 0) { throw 'leep upgrade --check failed' }
+          } finally {
+            Stop-Process -Id $server.Id -Force
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: leep-x86_64-pc-windows-msvc
+          path: dist/*/leep-*.tar.gz
+          if-no-files-found: error
