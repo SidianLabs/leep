@@ -6,12 +6,22 @@
 //! id, so `leep show` of a changeset seen before makes no request for it.
 //! Only display paths read them; nothing takes a cached changeset as proof
 //! that a server has it.
+//!
+//! `leep cache prune` ([`crate::cache_gc`]) empties it. Two things beside
+//! the objects make that safe: `.lock`, which every `leep` command holds
+//! shared from its first use of the cache to its exit ([`Cache::holding`])
+//! and prune takes exclusive, so nothing is removed between a command
+//! fetching an object and reading it; and `worktrees/`, one file per
+//! working copy naming its root ([`Cache::register`]), so prune can keep
+//! what working copies have checked out. An entry's mtime is its last use:
+//! reads refresh it at most once per [`TOUCH_EVERY`].
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use leep_core::api::{ChangesetInfo, FEATURE_BLOB_BATCH, MAX_BLOB_BATCH};
 use leep_core::{blob_batch, ChangesetId, Hash};
@@ -31,14 +41,101 @@ fn batch_enabled() -> bool {
     std::env::var("LEEP_BLOB_BATCH").map_or(true, |v| v.trim() != "0")
 }
 
+/// The lock file in the cache directory (see the module docs).
+pub const LOCK_FILE: &str = ".lock";
+/// The directory of working copy entries (see [`Cache::register`]).
+pub const WORKTREES: &str = "worktrees";
+/// How stale an entry's mtime may get before a use refreshes it: the
+/// precision of "last used" that `leep cache prune --older-than` goes by.
+pub const TOUCH_EVERY: Duration = Duration::from_secs(3600);
+
 #[derive(Clone, Debug)]
 pub struct Cache {
     dir: PathBuf,
+    /// With [`Cache::holding`]: the shared lock, taken at first use and
+    /// released when the last clone drops. `None` inside means it could
+    /// not be taken (no lock support, read-only directory); the cache then
+    /// works unlocked, as before locks existed.
+    hold: Option<Arc<OnceLock<Option<File>>>>,
 }
 
 impl Cache {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Cache { dir: dir.into() }
+        Cache {
+            dir: dir.into(),
+            hold: None,
+        }
+    }
+
+    /// This cache, taking a shared lock on it at its first use and keeping
+    /// it until the last clone is dropped, so `leep cache prune` (which
+    /// takes it exclusive) waits for the command, and the command for a
+    /// prune that is running. For commands, which end; a long-lived process
+    /// such as the MCP server goes without, and reads and writes each
+    /// object in one call, which a prune cannot cut in two.
+    pub fn holding(mut self) -> Self {
+        self.hold = Some(Arc::default());
+        self
+    }
+
+    fn in_use(&self) {
+        if let Some(hold) = &self.hold {
+            hold.get_or_init(|| {
+                let f = open_lock(&self.dir).ok()?;
+                f.lock_shared().ok()?;
+                Some(f)
+            });
+        }
+    }
+
+    /// The exclusive lock `leep cache prune` holds while it works, waiting
+    /// up to `wait` for commands holding the shared one to finish.
+    pub fn lock_exclusive(&self, wait: Duration) -> Result<File> {
+        let f = open_lock(&self.dir)?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(f),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(CliError::conflict(format!(
+                        "the cache {} is in use by another leep command",
+                        self.dir.display()
+                    ))
+                    .with_hint(
+                        "run it again when other leep commands have finished, or give a longer --wait",
+                    )
+                    .retryable(true));
+                }
+                Err(fs::TryLockError::Error(e)) => {
+                    return Err(CliError::user(format!(
+                        "cannot lock the cache {}: {e}",
+                        self.dir.display()
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Record `root` as a working copy using this cache, so `leep cache
+    /// prune` keeps the objects it has checked out; a known one only has
+    /// its entry's mtime refreshed. Best effort: a root that is not UTF-8,
+    /// or a cache that cannot be written, only loses that protection.
+    pub fn register(&self, root: &Path) {
+        let Some(text) = root.to_str() else {
+            return;
+        };
+        let path = self
+            .dir
+            .join(WORKTREES)
+            .join(Hash::of_blob(text.as_bytes()).to_hex());
+        if path.exists() {
+            touch(&path);
+        } else {
+            let _ = self.write_atomic(&path, text.as_bytes());
+        }
     }
 
     /// `$LEEP_CACHE_DIR`, else `$XDG_CACHE_HOME/leep/objects`, else
@@ -73,19 +170,22 @@ impl Cache {
 
     /// Whether `h` has a cache entry, without reading or verifying it.
     pub fn has(&self, h: &Hash) -> bool {
+        self.in_use();
         self.path(h).exists()
     }
 
-    fn path(&self, h: &Hash) -> PathBuf {
+    pub(crate) fn path(&self, h: &Hash) -> PathBuf {
         let hex = h.to_hex();
         self.dir.join(&hex[..2]).join(&hex[2..])
     }
 
     /// Cached bytes, re-verified; a corrupt entry is dropped and reads as a miss.
     pub fn get(&self, h: &Hash) -> Option<Vec<u8>> {
+        self.in_use();
         let p = self.path(h);
         let data = fs::read(&p).ok()?;
         if Hash::of_blob(&data) == *h {
+            touch(&p);
             Some(data)
         } else {
             let _ = fs::remove_file(&p);
@@ -101,14 +201,16 @@ impl Cache {
             ))
             .retryable(false));
         }
+        self.in_use();
         let path = self.path(h);
         if path.exists() {
+            touch(&path);
             return Ok(());
         }
         self.write_atomic(&path, data)
     }
 
-    fn changeset_path(&self, id: &ChangesetId) -> PathBuf {
+    pub(crate) fn changeset_path(&self, id: &ChangesetId) -> PathBuf {
         let hex = id.to_string();
         self.dir.join("changesets").join(&hex[..2]).join(&hex[2..])
     }
@@ -117,10 +219,14 @@ impl Cache {
     /// must decode and its changeset hash to `id`; anything else is dropped
     /// and reads as a miss.
     pub fn get_changeset(&self, id: &ChangesetId) -> Option<ChangesetInfo> {
+        self.in_use();
         let p = self.changeset_path(id);
         let data = fs::read(&p).ok()?;
         match serde_json::from_slice::<ChangesetInfo>(&data) {
-            Ok(info) if info.id == *id && info.changeset.id() == *id => Some(info),
+            Ok(info) if info.id == *id && info.changeset.id() == *id => {
+                touch(&p);
+                Some(info)
+            }
             _ => {
                 let _ = fs::remove_file(&p);
                 None
@@ -135,6 +241,7 @@ impl Cache {
         if info.changeset.id() != info.id || info.path_at.is_some() || info.renamed.is_some() {
             return;
         }
+        self.in_use();
         let path = self.changeset_path(&info.id);
         if path.exists() {
             return;
@@ -185,6 +292,7 @@ impl Cache {
         hashes: impl IntoIterator<Item = Hash>,
         stored: &(dyn Fn() + Sync),
     ) -> usize {
+        self.in_use();
         let mut seen = HashSet::new();
         let todo: Vec<Hash> = hashes
             .into_iter()
@@ -273,6 +381,31 @@ impl Cache {
         let data = client.get_blob_within(h, timeout)?;
         self.put(h, &data)?;
         Ok(data)
+    }
+}
+
+fn open_lock(dir: &Path) -> std::io::Result<File> {
+    fs::create_dir_all(dir)?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILE))
+}
+
+/// Set `path`'s mtime to now if it is older than [`TOUCH_EVERY`]: the entry
+/// was just used. Best effort (a read-only cache keeps its old times).
+fn touch(path: &Path) {
+    let stale = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age >= TOUCH_EVERY);
+    if stale {
+        if let Ok(f) = OpenOptions::new().write(true).open(path) {
+            let _ = f.set_modified(SystemTime::now());
+        }
     }
 }
 

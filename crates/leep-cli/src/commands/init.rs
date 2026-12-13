@@ -65,6 +65,7 @@ pub fn run(
             commit: Default::default(),
         },
     )?;
+    cache.register(&root);
     let mut ctx = Ctx {
         wc,
         client,

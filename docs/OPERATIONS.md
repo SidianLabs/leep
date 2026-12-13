@@ -860,51 +860,82 @@ An agent acting as CI for a swarm, or one small runner, often has to run
 the checks for a dozen review refs on a machine with a few cores and a
 limited disk. The disk fills first: with cargo's defaults, 15 refs used
 about 58 GB in 40 minutes and the builds died with `No space left on device
-(os error 28)` or `rustc-LLVM ERROR: IO failure on output stream`. This
-recipe keeps one build directory small and reuses it for every ref:
+(os error 28)` or `rustc-LLVM ERROR: IO failure on output stream`. Sharing
+one target directory between checkouts does not fix it: cargo still builds
+every workspace crate once per checkout path, two agents on one target dir
+wait on each other's lock, and the e2e tests run the binaries in
+`$CARGO_TARGET_DIR`, so a shared one tests another checkout's build and
+posts results that are not this ref's. The one recipe: **each agent, or
+each ref an agent checks, gets its own checkout and its own
+`CARGO_TARGET_DIR`, and deletes both when it is done.**
 
 ```sh
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-export CARGO_TARGET_DIR="$HOME/leep-ci-target"   # one target dir, outside the checkout
-mkdir -p ~/ci && cd ~/ci && leep init --ref leep-main .   # one checkout, reused
+# Optional: compiled dependencies shared across refs and agents (see below).
+# export RUSTC_WRAPPER=sccache SCCACHE_DIR="$HOME/.cache/sccache" SCCACHE_CACHE_SIZE=10G
 
-scripts/check-adr-numbers.sh --refs leep-main    # once: it reads every review ref
 for ref in review/a review/b; do
-  leep switch "$ref" || continue                 # the ref's tip; rebuilds only what changed
-  head=$(leep --json status | jq -r .base)       # post results for this id, not the name
-  cargo fmt --all -- --check &&
-    scripts/check-version.sh && scripts/check-runbooks.sh && scripts/check-adr-numbers.sh &&
-    cargo clippy --workspace --all-targets -- -D warnings &&
-    cargo build --workspace &&
-    cargo test --workspace --exclude leep-e2e &&
-    cargo test -p leep-e2e --test e2e --test events --test admission --test ready \
-      --test reload --test verify --test mirror
-  echo "$ref $head exit=$?"
+  (
+    work=$(mktemp -d "${TMPDIR:-/tmp}/leep-ci.XXXXXX")
+    trap 'rm -rf "$work"' EXIT                   # checkout and build output go with this ref
+    export CARGO_TARGET_DIR="$work/target"       # this ref's alone
+    leep init --ref "$ref" "$work/src" && cd "$work/src" || exit 1
+    head=$(leep --json status | jq -r .base)     # post results for this id, not the name
+    cargo fmt --all -- --check &&
+      scripts/check-version.sh && scripts/check-runbooks.sh && scripts/check-adr-numbers.sh &&
+      cargo clippy --workspace --all-targets -- -D warnings &&
+      cargo build --workspace &&
+      cargo test --workspace --exclude leep-e2e &&
+      cargo test -p leep-e2e --test e2e --test events --test admission --test ready \
+        --test reload --test verify --test mirror
+    echo "$ref $head exit=$?"
+  )
 done
+leep cache prune                                 # Leep's own object cache (docs/CLI.md)
 ```
 
+Run `scripts/check-adr-numbers.sh --refs leep-main` once, in any of the
+checkouts, to compare ADR numbers across all the review refs. Refs may be
+checked in parallel, one subshell each, as far as the disk allows: each
+holds one target dir (a few GB with the settings below) only while it runs.
+
+- **Delete it when done.** The `trap` removes the checkout and the target
+  dir however the checks end, a failure or Ctrl-C included. An agent that
+  builds outside such a loop does the same: `export
+  CARGO_TARGET_DIR=$(mktemp -d)/target` when it starts, `rm -rf` of that
+  directory when it finishes, and never a directory another agent uses.
 - **`CARGO_INCREMENTAL=0`.** Incremental caches only pay off when the same
   crate is rebuilt in small steps; CI builds each version once, and the
-  caches are most of the growth. If one was on, `rm -rf
-  "$CARGO_TARGET_DIR"/debug/incremental` between refs.
+  caches are most of the growth.
 - **`CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`.** The test
   binaries with debug info are most of `target/`. GitHub CI keeps
   `line-tables-only` for file:line in backtraces; on a small box, rerun a
   single failing test with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`
   when you need them.
-- **One checkout, one target dir.** Cargo's package id includes the
-  checkout's path, so N checkouts sharing a target dir still build every
-  workspace crate N times. `leep switch` in one checkout keeps the path,
-  and cargo rebuilds only the crates whose files the ref changed.
+- **Speed without sharing: sccache.** With `RUSTC_WRAPPER=sccache` (and
+  incremental off, as above), the compiled dependencies, which are most of
+  a cold build, come from sccache's cache instead of being rebuilt per
+  ref. sccache only serves finished compiler outputs, so separate target
+  dirs stay separate; cap it with `SCCACHE_CACHE_SIZE` and let one
+  directory serve every agent on the box.
+- **Or a read-only warm seed.** Without sccache, build the base ref once
+  into a seed directory with the same toolchain and environment, leave it
+  read-only, and start each ref's target dir as a copy: `cp -a
+  --reflink=auto ~/ci-seed/target "$work/target"` (a reflink is free on
+  btrfs and XFS; elsewhere it is a full copy). Cargo reuses the
+  dependencies from it; the workspace crates are rebuilt anyway, since the
+  checkout's path differs. Refresh the seed when `Cargo.lock` or the
+  toolchain changes. Never build into the seed itself.
 - **The quick e2e set.** `cargo test --workspace` includes `leep-e2e`, so
   exclude it and name the quick suites: `e2e`, `events`, `admission`,
   `ready`, `reload`, `verify` and `mirror` take about 70 seconds together
-  once built. The SIGKILL crash test (`--test crash`, "Crash and fault
-  tests" below) runs its rounds several times over, and takes 20 minutes or
-  more on a small shared box: run it only for refs that touch `land`, GC, a
-  store backend or the ref log, one at a time. The other `leep-e2e` suites
-  (backup, repack, compaction, indexing, migration, soak smoke) belong to
-  the change that touches their area.
+  once built (`cargo build --workspace` first: they run the binaries). The
+  SIGKILL crash test (`--test crash`, "Crash and fault tests" below) runs
+  its rounds several times over, and takes 20 minutes or more on a small
+  shared box: run it only for refs that touch `land`, GC, a store backend
+  or the ref log, one at a time. The other `leep-e2e` suites (backup,
+  repack, compaction, indexing, migration, soak smoke) belong to the change
+  that touches their area.
 - **A full disk is not a failed test.** Treat `os error 28` and the LLVM
   IO failure as an infrastructure error: free space and rerun, and post
   nothing for that changeset rather than `fail`.
@@ -912,6 +943,12 @@ done
   id you checked out, never the ref name, which may have moved meanwhile
   (see "Setting up CI" above). Only a token whose `checks` names the check
   may post; agent tokens normally cannot.
+- **Leep's object cache.** Every checkout shares one object cache
+  (`~/.cache/leep/objects`), which grows with every file version fetched.
+  `leep cache prune` at the end removes what no remaining working copy
+  needs and has not been used for 14 days; `--max-size 10G` also caps it,
+  least recently used first. A throwaway sandbox can instead set
+  `LEEP_CACHE_DIR` inside `$work` and lose it with the rest.
 
 ## Git mirror
 
