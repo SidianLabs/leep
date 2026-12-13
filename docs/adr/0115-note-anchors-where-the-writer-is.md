@@ -25,11 +25,21 @@ agent trials hit three gaps:
 ## Decision
 
 ### 1. The writer's position first
-A CLI sends its working copy's base first, then its target ref, as
-`at_candidates`. The base is exactly the tree the agent has; the ref may
-have moved on. The MCP server, which has no working copy, keeps the
-changeset it last landed and the ref it landed on, and sends those. An
-explicit `at` is still the only revision tried.
+A CLI sends its working copy's target ref, then its base, as
+`at_candidates`; the server anchors at the first that holds the path. The
+ref comes first: a working copy is often behind (another agent landed the
+file since its base), and a note anchored at the base's older copy would be
+stale at the ref at once, and an owner could not endorse it. The base
+catches what only the working copy's own work has, such as a file landed
+on a review ref while the working copy still targets `main`. The MCP
+server, which has no working copy, keeps the ref it last landed on and the
+changeset it landed, and sends those in that order. An explicit `at` is
+still the only revision tried.
+
+A first cut sent the base first. The integrated coordination demo showed
+why that is wrong: an agent behind `main` wrote a note on a file another
+agent had just landed, the note was anchored at the old copy, and the
+owner's endorsement was refused as stale (409).
 
 ### 2. Staleness where the reader is
 `GET /v1/notes?ref=` and `GET /v1/notes/{id}?ref=` take any revision, not

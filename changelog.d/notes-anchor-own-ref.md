@@ -1,7 +1,7 @@
 ### Notes anchor where the writer is
-- **Fixed.** `leep note add PATH` tries the working copy's base before its
-  ref, and the MCP `leep_note_add` now sends the changeset it last landed and
-  that ref, so a note on a file that exists only on the writer's review ref
+- **Fixed.** `leep note add PATH` falls back to the working copy's base
+  when its ref lacks the path, and the MCP `leep_note_add` now sends the
+  ref it last landed on and that changeset, so a note on a file that exists only on the writer's review ref
   no longer gets 400 "note anchor is not a file or directory" (wave 8)
   (ADR 0115).
 - **Fixed.** `leep note list` and `leep note show` judge staleness at the
@@ -19,5 +19,6 @@
   types: older servers refuse the migrated database, and an unmigrated one
   refuses the new types.
 - **Tests.** The wave-8 400 and STALE reproduced over HTTP and through the
-  MCP tools; planned, ref and review anchors; the store contract on memory,
+  MCP tools; a writer behind `main` anchors at `main`'s copy, so its owner
+  may endorse the note; planned, ref and review anchors; the store contract on memory,
   SQLite and Postgres; the CLI's candidates, flags and older-server fallback.

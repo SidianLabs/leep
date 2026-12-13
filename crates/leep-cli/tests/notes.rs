@@ -164,9 +164,9 @@ fn on_path(path: &str, planned: bool) -> NoteCmd {
     NoteCmd::Add(a)
 }
 
-/// ADR 0115: a path note from a working copy names its base first, then
-/// its ref, so it anchors where the working copy is (wave 8: after a land
-/// on a review ref the note went to the default ref); `--planned`,
+/// ADR 0115: a path note from a working copy names its ref, then its base,
+/// so it anchors where the working copy is (wave 8: after a land on a
+/// review ref the note went to the default ref, or was refused); `--planned`,
 /// `--on-ref` and `--review` send their anchor kinds; a listing judges
 /// staleness at the working copy's base (wave 8: at main, so a fresh note
 /// on a review-ref file was STALE at once), and falls back to the
@@ -213,7 +213,7 @@ fn notes_anchor_and_judge_where_the_working_copy_is() {
             )
         })
         .collect();
-    let wc = vec![c2.to_string(), "review/wave8-integration".to_string()];
+    let wc = vec!["review/wave8-integration".to_string(), c2.to_string()];
     assert_eq!(
         sent,
         [

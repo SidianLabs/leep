@@ -1045,8 +1045,8 @@ async fn endorsement_is_for_human_owners() {
 /// Wave 8, reproduced: an agent lands a new file on its own review ref
 /// (the land ends its session) and writes a note on it. Sent as the MCP
 /// server sent it (no `at`, no `at_candidates`) it is 400, since only the
-/// default ref is tried; sent with where the writer is (the changeset it
-/// landed, then that ref, ADR 0115) it anchors there. Judged at the
+/// default ref is tried; sent with where the writer is (the ref it landed
+/// on, then that changeset, ADR 0115) it anchors there. Judged at the
 /// default ref, where the file is missing, the fresh note showed STALE at
 /// once; judged at the writer's changeset (`ref=<id>`, as a working copy
 /// now asks) it is fresh.
@@ -1067,7 +1067,7 @@ async fn wave8_note_on_a_file_only_on_the_writers_review_ref() {
     assert!(wave8.text().contains("planned"), "{}", wave8.text());
 
     let mut req = note("src/only_here.rs", "on my new file");
-    req["at_candidates"] = json!([landed.to_string(), "review/w8"]);
+    req["at_candidates"] = json!(["review/w8", landed.to_string()]);
     let n: NoteEntry = api.add("alice", req).await.ok();
     assert_eq!((n.at, n.anchor_type.as_str()), (Some(landed), "path"));
 
@@ -1103,6 +1103,58 @@ async fn wave8_note_on_a_file_only_on_the_writers_review_ref() {
         )
         .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+}
+
+/// The coordination demo, reproduced: a writer's working copy is behind
+/// `main` (another agent landed `token.rs` since its base) and it writes a
+/// note on that file. Sent as a working copy sends it (its ref, then its
+/// base, ADR 0115) the note is anchored at `main`'s copy, fresh there, and
+/// the owner may endorse it. Anchored at the base's older copy instead (as
+/// a first cut sent it) it was stale at `main` at once and the endorsement
+/// was refused (409).
+#[tokio::test]
+async fn a_writer_behind_main_anchors_at_mains_copy_and_its_owner_may_endorse() {
+    let api = Api::new(true).await;
+    let behind = land_files(
+        &api.repo,
+        &[("src/OWNERS", "hugo\n"), ("src/auth/token.rs", "v1\n")],
+    )
+    .await;
+    let head = land_files(&api.repo, &[("src/auth/token.rs", "v2\n")]).await;
+    let endorse = |id: u64| {
+        let api = &api;
+        async move {
+            api.call(
+                Method::POST,
+                &format!("/v1/notes/{id}/endorse"),
+                Some(&token("hugo")),
+                None,
+                b"{}".to_vec(),
+            )
+            .await
+        }
+    };
+
+    let mut req = note("src/auth/token.rs", "check expiry before audience");
+    req["at_candidates"] = json!(["main", behind.to_string()]);
+    let n: NoteEntry = api.add("bob", req).await.ok();
+    assert_eq!(n.at, Some(head), "anchored at main's copy");
+    let listed = api.list("?path=src/auth/token.rs").await;
+    assert_eq!(listed.notes[0].stale, Some(false));
+    let e: NoteEntry = endorse(n.id).await.ok();
+    assert_eq!(
+        (e.endorsed_by.as_deref(), e.stale),
+        (Some("hugo"), Some(false))
+    );
+
+    // The base first anchors the older copy: stale at main, not endorsable.
+    let mut req = note("src/auth/token.rs", "anchored behind");
+    req["at_candidates"] = json!([behind.to_string(), "main"]);
+    let old: NoteEntry = api.add("bob", req).await.ok();
+    assert_eq!(old.at, Some(behind));
+    let r = endorse(old.id).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert!(r.text().contains("stale"), "{}", r.text());
 }
 
 /// A planned path need not exist: anchored at the first revision tried,

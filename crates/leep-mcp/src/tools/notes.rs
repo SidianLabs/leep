@@ -151,12 +151,14 @@ pub(crate) fn notes_text(heading: &str, notes: &[NoteEntry]) -> String {
     text
 }
 
-/// Where a path note is anchored when `at` is not given: the changeset
-/// this server last landed, then the ref it landed on (ADR 0115); before
-/// any land, nothing (the session's target ref and `main` apply).
+/// Where a path note is anchored when `at` is not given: the ref this
+/// server last landed on, then the changeset it landed (ADR 0115), so a
+/// file another agent changed on that ref since is anchored as the ref has
+/// it; before any land, nothing (the session's target ref and `main`
+/// apply).
 fn at_candidates(position: Option<&(leep_core::ChangesetId, String)>) -> Vec<String> {
     match position {
-        Some((landed, r)) => vec![landed.to_string(), r.clone()],
+        Some((landed, r)) => vec![r.clone(), landed.to_string()],
         None => Vec::new(),
     }
 }

@@ -1329,9 +1329,9 @@ and `endorsed_at` existed since 0010 and are now written. Added:
 - `GET /v1/notes` gains `anchor_ref=` and `review=`; `path=` also matches
   planned notes. `ref=` on `GET /v1/notes` and `GET /v1/notes/{id}` takes
   any revision (a ref is read as its head first).
-- `leep note add` sends its base before its target ref in
-  `at_candidates`; the MCP server sends the changeset it last landed, then
-  that ref.
+- `leep note add` sends its target ref, then its base, in
+  `at_candidates`; the MCP server sends the ref it last landed on, then
+  that changeset.
 - Migration 0013 (`note_anchors`): `CREATE INDEX notes_planned ON notes
   (repo_id, anchor, id) WHERE anchor_type = 'planned'`, on SQLite and
   Postgres. A server older than v13 refuses the database; a v13 server on

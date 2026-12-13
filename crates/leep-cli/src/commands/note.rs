@@ -1,7 +1,7 @@
 //! `leep note add|list|show|retract|report|endorse`: shared memory between
 //! agents, anchored to a path or a changeset (ADR 0098), or to a planned
 //! path, a ref or a review request (ADR 0115). A note is written, and its
-//! staleness judged, where the working copy is: at its base, then its ref.
+//! staleness judged, where the working copy is: at its ref, then its base.
 //!
 //! A note's title, body and anchor are what an agent wrote: they are shown
 //! quoted and escaped (`{:?}`), so no newline, escape sequence or
@@ -317,19 +317,23 @@ fn missing_path_hint(e: CliError, a: &AddArgs) -> CliError {
 }
 
 /// Where a path note is anchored when `--at` is not given: the working
-/// copy's base (exactly what it holds), then its target ref (ADR 0115).
-/// The server tries these before the session's target ref and its default
-/// ref, so a note written after a land (which ends the session, and may
-/// have gone to another ref) anchors where the author is, not on main.
+/// copy's target ref, then its base (ADR 0115). The server takes the first
+/// that holds the path, before the session's target ref and its default
+/// ref. The ref comes first so a note from a working copy that is behind
+/// (another agent landed the file since its base) is anchored at the
+/// file as the ref has it, not stale there at once, and an owner may
+/// endorse it; the base catches a file only the working copy's own work
+/// has, such as one landed on a review ref (which ends the session).
 /// Outside a working copy there is no base and nothing is sent.
 fn at_candidates(base: Option<ChangesetId>, target_ref: &str) -> Vec<String> {
     let Some(base) = base else {
         return Vec::new();
     };
-    let mut v = vec![base.to_string()];
+    let mut v = Vec::new();
     if !target_ref.is_empty() {
         v.push(target_ref.to_string());
     }
+    v.push(base.to_string());
     v
 }
 
@@ -526,14 +530,14 @@ mod tests {
         }
     }
 
-    /// Without `--at`, a note in a working copy names its base, then its
-    /// target ref; outside one, nothing (the server's defaults apply).
+    /// Without `--at`, a note in a working copy names its target ref, then
+    /// its base; outside one, nothing (the server's defaults apply).
     #[test]
     fn at_candidates_name_the_working_copys_ref_then_base() {
         let base = ChangesetId(leep_core::Hash::of_blob(b"x"));
         assert_eq!(
             at_candidates(Some(base), "review/x"),
-            [base.to_string(), "review/x".to_string()]
+            ["review/x".to_string(), base.to_string()]
         );
         assert_eq!(at_candidates(Some(base), ""), [base.to_string()]);
         assert!(at_candidates(None, "main").is_empty());
