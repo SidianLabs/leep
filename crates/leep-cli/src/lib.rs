@@ -21,6 +21,7 @@ pub mod markers;
 pub mod materialize;
 pub mod notices;
 pub mod overlay;
+pub mod paths;
 pub mod sign;
 pub mod snapshot;
 pub mod state;

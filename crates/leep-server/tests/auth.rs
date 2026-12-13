@@ -159,6 +159,26 @@ async fn bad_token_is_401() {
 }
 
 #[tokio::test]
+async fn blob_batch_is_refused_without_a_token_like_a_single_get() {
+    let app = app(true);
+    let h = Hash::of_blob(b"x");
+    let q = BlobBatchRequest {
+        hashes: vec![h],
+        max_bytes: None,
+    };
+    for t in [None, Some("nope"), Some("")] {
+        let single = call(&app, Method::GET, &format!("/v1/blobs/{h}"), t, vec![]).await;
+        let batch = call(&app, Method::POST, "/v1/blobs/batch", t, json(&q)).await;
+        assert_eq!(single.status, StatusCode::UNAUTHORIZED, "token {t:?}");
+        assert_eq!(batch.status, single.status, "token {t:?}");
+        assert!(
+            batch.body.is_empty() || !batch.body.starts_with(&[1]),
+            "no blob bytes"
+        );
+    }
+}
+
+#[tokio::test]
 async fn read_token_reads_but_cannot_mutate() {
     let app = app(true);
     let t = Some(READ);

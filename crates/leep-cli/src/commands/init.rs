@@ -11,7 +11,7 @@ use crate::cache::Cache;
 use crate::client::Client;
 use crate::error::{CliError, Result};
 use crate::fmt::{plural, short};
-use crate::materialize::{list_files, materialize, prune_empty_dirs};
+use crate::materialize::{list_files, materialize_listed, prune_empty_dirs};
 use crate::state::{normalize_prefix, Config, WorkCopy};
 use leep_core::outln;
 
@@ -48,7 +48,7 @@ pub fn run(
     }
     let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
     fs::create_dir_all(&dir)?;
-    let root = fs::canonicalize(&dir)?;
+    let root = crate::paths::canonical(&dir)?;
     let prefixes = args
         .prefixes
         .iter()
@@ -75,11 +75,8 @@ pub fn run(
         Some(id) => {
             // Files already present before init, which a failed checkout must
             // leave alone even when it rewrote them with the same content.
-            let existed: HashSet<String> = match list_files(&ctx, &id) {
-                Ok(files) => files
-                    .into_keys()
-                    .filter(|p| fs::symlink_metadata(root.join(p)).is_ok())
-                    .collect(),
+            let listing = match list_files(&ctx, &id) {
+                Ok(files) => files,
                 // Nothing written yet, but the `.leep` made above would
                 // refuse the retry.
                 Err(e) => {
@@ -87,7 +84,12 @@ pub fn run(
                     return Err(e);
                 }
             };
-            let stats = match materialize(&mut ctx, id, false) {
+            let existed: HashSet<String> = listing
+                .keys()
+                .filter(|p| fs::symlink_metadata(root.join(p)).is_ok())
+                .cloned()
+                .collect();
+            let stats = match materialize_listed(&mut ctx, id, listing, false) {
                 Ok(stats) => stats,
                 Err(e) => {
                     undo_checkout(&ctx, &root, &existed);

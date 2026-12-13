@@ -684,6 +684,48 @@ more than 100,000 candidates or 1,000,000 log entries read; mark a newer good
 changeset. Up to 2,048 candidates every one is weighed exactly; above that,
 the 256 nearest the middle of the generation order.
 
+## Large checkouts and slow links
+
+`init`, `checkout`, `switch`, `sync` and every other command that moves the
+working copy list the target's files once, skip every blob already in the
+object cache, and download the rest:
+
+- from a server whose `GET /v1/ready` lists the `blob-batch` feature, up to
+  1024 blobs (8 MiB) to a request, four requests in flight (ADR 0111): a
+  cold checkout of 1,500 files is a handful of requests;
+- from an older server, one request per blob, `LEEP_DOWNLOAD_JOBS` (32) at a
+  time.
+
+Either way every blob is checked against its hash before it is used, and on
+a terminal a `downloading N/M files` line shows progress for checkouts of
+more than 200 files. To see which path a server takes, look for
+`blob-batch` in the `features` of
+`curl -s -H "Authorization: Bearer $LEEP_TOKEN" "$LEEP_SERVER/v1/ready"`.
+Measured over a link adding 100 ms to each request, a cold `leep init` of
+1,500 files (14 MB) takes 0.5 s and 7 requests batched, 5 s from an older
+server, and 152 s one blob at a time as CLIs before parallel downloads did.
+
+## Windows and macOS file systems
+
+- **Paths.** `leep` shows working-copy paths as you would type them
+  (`C:\work\repo`, `\\server\share\repo`), never in the `\\?\` form
+  Windows uses internally, in messages, errors and `--json` alike. Paths
+  longer than 260 characters still work. Path arguments may use `\` or `/`
+  and may be absolute (`leep diff C:\work\repo\src\main.rs`).
+- **Line endings.** `leep` stores and writes file bytes exactly; it never
+  converts line endings, so a checkout never shows up as changed because of
+  them. A file is changed when its bytes are, such as after an editor or a
+  `git` set to `core.autocrlf` rewrites its endings.
+- **Case.** On a file system that ignores case (Windows and macOS by
+  default), two repository files whose paths differ only in case
+  (`README.md` and `readme.md`) share one file: the checkout warns, and
+  `leep status` shows the one it could not keep as changed, as git does.
+  Directories that differ only in case (`Docs/a.md` and `docs/b.md`) end up
+  as one directory; `leep status` recognizes such files and shows nothing.
+  A file renamed only in case (`readme.md` to `README.md`) is a change.
+- **Executable bit.** Windows cannot store it, so each file keeps its
+  stored kind there and no executable-bit change is ever reported.
+
 ## Exit codes
 
 Decided in [ADR 0034](adr/0034-cli-exit-codes-and-json-errors.md).
