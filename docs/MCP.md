@@ -7,9 +7,17 @@ working copy. It speaks MCP `2025-06-18` over stdio and talks to
 
 ## Install
 
+`install.sh` / `install.ps1` install `leep-mcp` together with `leep` from a
+prebuilt release (see the README), and `leep upgrade` keeps both current.
+From source:
+
 ```sh
 cargo install --path crates/leep-mcp   # or use the leep-mcp binary from the Docker image
 ```
+
+When the server is newer than this `leep-mcp` (ADR 0120), a tool result
+ends, at most once a day, with a note naming `leep upgrade`; nothing fails
+over it. `LEEP_NO_VERSION_CHECK=1` in the server's environment silences it.
 
 ## Configure
 

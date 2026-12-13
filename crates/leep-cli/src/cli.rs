@@ -13,7 +13,7 @@ use crate::client::Client;
 use crate::commands::{
     agent, amend, bisect, branch, checkout, checks, commit, config, context, diff, history, init,
     keygen, land, merge, note, pick, rebase, reflog, reset, resolve, restore, review, search,
-    session, stash, status, watch, Ctx, Remote,
+    session, stash, status, upgrade, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -173,6 +173,9 @@ pub enum Command {
     /// Make, list and revoke the child identities of agents you start.
     #[command(subcommand, after_help = help::AGENT)]
     Agent(agent::AgentCmd),
+    /// Install the latest prebuilt leep and leep-mcp, checksum-verified.
+    #[command(after_help = help::UPGRADE)]
+    Upgrade(upgrade::UpgradeArgs),
 }
 
 /// The command line definition with the help text of [`help`].
@@ -367,6 +370,10 @@ pub fn run(cli: Cli) -> Result<i32> {
     for line in session::notice_lines(&shown) {
         eprintln!("{line}");
     }
+    // Last, and never instead of the command's own result (ADR 0120).
+    if let Some(note) = crate::skew::notice("leep") {
+        eprintln!("{note}");
+    }
     out
 }
 
@@ -380,6 +387,21 @@ fn run_with(
     }
     if let Command::Config(args) = &cli.command {
         return config::run(args, cli.json);
+    }
+    if let Command::Upgrade(args) = &cli.command {
+        // Anywhere: a working copy only lends its server and token, sent
+        // with downloads from that server's own origin.
+        let wc = WorkCopy::discover(&std::env::current_dir()?).ok();
+        let server = cli
+            .server
+            .clone()
+            .or_else(|| wc.as_ref().map(|w| w.config.server.clone()));
+        let token = resolve_token(
+            cli.token.as_deref(),
+            env_token().as_deref(),
+            wc.as_ref().and_then(|w| w.config.token.as_deref()),
+        );
+        return upgrade::run(args, server.as_deref(), token.as_deref(), cli.json);
     }
     let cache = Cache::from_env()?;
     if let Command::Init(args) = &cli.command {
@@ -506,7 +528,7 @@ fn run_with(
         _ => {}
     }
     match &cli.command {
-        Command::Init(_) | Command::Keygen(_) | Command::Config(_) => {
+        Command::Init(_) | Command::Keygen(_) | Command::Config(_) | Command::Upgrade(_) => {
             unreachable!("handled above")
         }
         Command::Checkout(a) => checkout::checkout(&mut ctx, a),

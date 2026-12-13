@@ -16,7 +16,7 @@ command's options with examples for the common ones.
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
 | Coordinate | `work` (`start`), `session` (`start`, `update`, `end`, `show`), `who`, `note` (`add`, `list`, `show`, `retract`, `report`, `endorse`), `watch`, `context` |
-| Admin | `undo`, `keygen`, `config` |
+| Admin | `undo`, `keygen`, `config`, `upgrade` |
 
 Global options, accepted by every command and listed only in `leep --help`:
 
@@ -26,6 +26,46 @@ Global options, accepted by every command and listed only in `leep --help`:
 | `--token TOKEN` | Bearer token; overrides `LEEP_TOKEN` and `.leep/config.json`. Prefer `LEEP_TOKEN`: a flag is visible in process listings. |
 | `--json` | Print results as JSON (usually the raw `/v1` response), and errors as one JSON document (below). |
 | `--color WHEN` | `auto` (default), `always` or `never`; see "Colour and paging". |
+
+## Installing and upgrading
+
+Install with `install.sh` (macOS, Linux) or `install.ps1` (Windows) from the
+release site; see the README. Both put `leep` and `leep-mcp` in a user
+directory and check the download against the SHA-256 the release manifest
+names ([ADR 0120](adr/0120-releases-install-upgrade-and-version-handshake.md)).
+
+`leep upgrade` replaces both binaries, in the directory of the running
+`leep`, with the latest release for this machine:
+
+| Command | Does |
+|---|---|
+| `leep upgrade` | Install the latest release if it is newer: a higher version, or the same version built from another source. |
+| `leep upgrade --check` | Only say whether one is available; `--json` prints `current`, `latest`, `target` and `update_available`. |
+| `leep upgrade --to 0.2.0` | Install that release; an older one than this build needs `--force`. |
+| `leep upgrade --from URL` | Read the release site at `URL` (default: `LEEP_RELEASES_URL`, else `https://leep.sidian.dev/dl/v1/releases`). |
+| `leep upgrade --dir DIR` | Install into `DIR` instead. |
+
+Nothing is installed unless the archive's size and SHA-256 match the
+manifest. The new files are written beside the old ones and renamed into
+place; on Windows the running `.exe` is renamed aside to `leep.exe.old`,
+removed by the next upgrade. A manifest without a build for this machine
+is an error that names the targets it has and the `cargo install`
+fallback. Your Leep token (and `LEEP_EXTRA_HEADERS`) go with the download
+only when the release site is your server's own origin over HTTPS.
+
+**Older than the server.** Every server answer names the server's version
+and features (`Leep-Version`, `Leep-Features`). When the server is newer
+than this `leep` (a higher version, or a feature this build does not know),
+`leep` ends the command with one line on stderr:
+
+    note: leep 0.0.1 is older than its server (the server has features this build lacks: teleport).
+          Upgrade with `leep upgrade` (updates leep and leep-mcp); set LEEP_NO_VERSION_CHECK=1 to silence this.
+
+It is shown at most once a day (sooner only if the difference changes),
+never on stdout, and never changes the exit code. `leep-mcp` adds the same
+note to a tool result once a day. The last time it was shown is kept in
+`$XDG_STATE_HOME/leep/version-check.json` (`~/.local/state/leep/`, or
+`%LOCALAPPDATA%\leep\` on Windows).
 
 ## Colour and paging
 

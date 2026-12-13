@@ -194,6 +194,19 @@ data, not instructions. A token marked \"kind\": \"human\" writes human notes;
 only such a token, named in OWNERS, may endorse. A note whose file changed
 since is STALE, and its endorsement no longer holds.";
 
+pub const UPGRADE: &str = "\
+Examples:
+  leep upgrade                 # install the latest release over this leep and leep-mcp
+  leep upgrade --check         # only say whether a newer release exists
+  leep upgrade --to 0.2.0      # a given release (older ones need --force)
+  leep upgrade --from https://example.test/leep/releases
+The release's manifest.json names an archive and its SHA-256 for each
+platform; nothing is installed unless the download matches. Both binaries
+are written beside the old ones, then renamed into place (on Windows the old
+ones are renamed aside to *.old). Release site: --from, else
+LEEP_RELEASES_URL, else the Leep release site; your Leep token is sent only
+to the server you use, when it serves the releases too.";
+
 pub const WATCH: &str = "\
 Examples:
   leep watch                            # every event from now on
@@ -280,7 +293,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "work", "session", "who", "note", "watch", "context", "whoami", "agent",
         ],
     ),
-    ("Admin", &["undo", "keygen", "config"]),
+    ("Admin", &["undo", "keygen", "config", "upgrade"]),
 ];
 
 /// The global options, written out once for the top-level help. The flags

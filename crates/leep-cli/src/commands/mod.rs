@@ -30,6 +30,7 @@ pub mod search;
 pub mod session;
 pub mod stash;
 pub mod status;
+pub mod upgrade;
 pub mod watch;
 
 use leep_core::outln;

@@ -25,6 +25,9 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 similar = "3"
+sha2 = "0.10"
+flate2 = "1"
+tar = "0.4"
 
 [dev-dependencies]
 axum = "0.8"

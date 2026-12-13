@@ -32,6 +32,7 @@ pub mod signature;
 pub mod stdout;
 pub mod store;
 pub mod tree;
+pub mod version;
 
 pub use changeset::{Changeset, ChangesetId, FileChange, FileKind};
 pub use error::{Error, Result};
