@@ -9,9 +9,9 @@ use clap::Args;
 use super::{print_json, Ctx};
 use crate::cache::Cache;
 use crate::client::Client;
-use crate::error::Result;
+use crate::error::{CliError, Result};
 use crate::fmt::{plural, short};
-use crate::materialize::{list_files, materialize, prune_empty_dirs};
+use crate::materialize::{list_files, materialize_listed, prune_empty_dirs};
 use crate::state::{normalize_prefix, Config, WorkCopy};
 use leep_core::outln;
 
@@ -20,7 +20,8 @@ pub struct InitArgs {
     /// Target ref that `land` and `sync` use.
     #[arg(long = "ref", default_value = "main")]
     pub target_ref: String,
-    /// Sparse-checkout prefix (repeatable); default is the whole repository.
+    /// Check out only this path (repeatable), e.g. `--prefix docs`; default is
+    /// the whole repository. Faster on slow links, since init downloads every file.
     #[arg(long = "prefix")]
     pub prefixes: Vec<String>,
     /// Directory to initialize (default: current directory).
@@ -42,9 +43,12 @@ pub fn run(
     let client = Client::with_token(server, token.as_deref());
     // Ask first so an unreachable server does not leave a half-made `.leep`.
     let head = client.get_ref(&args.target_ref)?.target;
+    if head.is_none() {
+        refuse_changeset_ref(&client, &args.target_ref)?;
+    }
     let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
     fs::create_dir_all(&dir)?;
-    let root = fs::canonicalize(&dir)?;
+    let root = crate::paths::canonical(&dir)?;
     let prefixes = args
         .prefixes
         .iter()
@@ -61,6 +65,7 @@ pub fn run(
             commit: Default::default(),
         },
     )?;
+    cache.register(&root);
     let mut ctx = Ctx {
         wc,
         client,
@@ -71,11 +76,8 @@ pub fn run(
         Some(id) => {
             // Files already present before init, which a failed checkout must
             // leave alone even when it rewrote them with the same content.
-            let existed: HashSet<String> = match list_files(&ctx, &id) {
-                Ok(files) => files
-                    .into_keys()
-                    .filter(|p| fs::symlink_metadata(root.join(p)).is_ok())
-                    .collect(),
+            let listing = match list_files(&ctx, &id) {
+                Ok(files) => files,
                 // Nothing written yet, but the `.leep` made above would
                 // refuse the retry.
                 Err(e) => {
@@ -83,7 +85,12 @@ pub fn run(
                     return Err(e);
                 }
             };
-            let stats = match materialize(&mut ctx, id, false) {
+            let existed: HashSet<String> = listing
+                .keys()
+                .filter(|p| fs::symlink_metadata(root.join(p)).is_ok())
+                .cloned()
+                .collect();
+            let stats = match materialize_listed(&mut ctx, id, listing, false) {
                 Ok(stats) => stats,
                 Err(e) => {
                     undo_checkout(&ctx, &root, &existed);
@@ -111,10 +118,26 @@ pub fn run(
     Ok((ctx, 0))
 }
 
+/// `--ref` names the ref `land` moves, so a changeset id there would give an
+/// empty checkout whose first land creates a ref named after the hash. A ref
+/// that exists wins, so only a missing one is checked.
+fn refuse_changeset_ref(client: &Client, target_ref: &str) -> Result<()> {
+    if !leep_core::prefix::looks_like_prefix(target_ref) {
+        return Ok(());
+    }
+    match client.resolve_rev(target_ref) {
+        Ok((id, _)) => Err(CliError::user(format!(
+            "--ref {target_ref} is a changeset, not a ref; init with the ref \
+             to land on (e.g. `leep init --ref main`), then `leep checkout {id}`"
+        ))),
+        Err(_) => Ok(()),
+    }
+}
+
 /// Put the directory back as `init` found it after a failed checkout: remove
 /// the files it wrote and the `.leep` it made. Otherwise a retry is refused,
 /// because the ref may have moved and those files now look untracked.
-fn undo_checkout(ctx: &Ctx, root: &std::path::Path, existed: &HashSet<String>) {
+pub(crate) fn undo_checkout(ctx: &Ctx, root: &std::path::Path, existed: &HashSet<String>) {
     for path in ctx.wc.state.files.keys().filter(|p| !existed.contains(*p)) {
         if let Ok(abs) = ctx.wc.abs_for_write(path) {
             if fs::remove_file(&abs).is_ok() {

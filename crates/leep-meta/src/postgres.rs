@@ -94,6 +94,18 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/postgres/0011_events.sql"),
         satisfied_by: &[],
     },
+    Migration {
+        version: 12,
+        name: "agent_identities",
+        sql: include_str!("../migrations/postgres/0012_agent_identities.sql"),
+        satisfied_by: &[],
+    },
+    Migration {
+        version: 13,
+        name: "note_anchors",
+        sql: include_str!("../migrations/postgres/0013_note_anchors.sql"),
+        satisfied_by: &[],
+    },
 ];
 
 /// Every table a bulk load fills, for [`PostgresMetaStore::analyze`].
@@ -156,6 +168,8 @@ pub struct PostgresMetaStore {
     pub(crate) has_review_requests: bool,
     /// Sessions (ADR 0095), when the schema has their tables.
     pub(crate) coord: Option<std::sync::Arc<dyn leep_core::coord::CoordStore>>,
+    /// Delegated identities (ADR 0112), from migration 0012.
+    pub(crate) identities: Option<std::sync::Arc<dyn leep_core::agent::IdentityStore>>,
     /// Whether the schema has `store_features` (ADR 0055).
     pub(crate) has_features: bool,
     /// Tops the pools up to their warm floor (ADR 0084); `None` without
@@ -866,7 +880,17 @@ impl PostgresMetaStore {
                     events: migrations
                         .iter()
                         .any(|m| m.version >= crate::coord::EVENTS_SCHEMA_VERSION),
+                    note_anchors: migrations
+                        .iter()
+                        .any(|m| m.version >= crate::coord::NOTE_ANCHORS_SCHEMA_VERSION),
                 }) as std::sync::Arc<dyn leep_core::coord::CoordStore>
+            });
+        let identities = migrations
+            .iter()
+            .any(|m| m.version >= crate::agents::IDENTITIES_SCHEMA_VERSION)
+            .then(|| {
+                std::sync::Arc::new(crate::agents::PgIdentityStore { pool: pool.clone() })
+                    as std::sync::Arc<dyn leep_core::agent::IdentityStore>
             });
         Self {
             pool,
@@ -887,6 +911,7 @@ impl PostgresMetaStore {
                 .iter()
                 .any(|m| m.version >= crate::review_requests::REVIEW_REQUESTS_SCHEMA_VERSION),
             coord,
+            identities,
             keeper: None,
             data_label: "data",
             compact_lock: tokio::sync::Mutex::new(None),
@@ -1308,6 +1333,10 @@ impl MetaStore for PostgresMetaStore {
 
     fn coord_store(&self) -> Option<std::sync::Arc<dyn leep_core::coord::CoordStore>> {
         self.coord.clone()
+    }
+
+    fn identity_store(&self) -> Option<std::sync::Arc<dyn leep_core::agent::IdentityStore>> {
+        self.identities.clone()
     }
 
     fn supports_review_requests(&self) -> bool {

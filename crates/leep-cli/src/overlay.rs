@@ -17,7 +17,7 @@ use crate::commands::Ctx;
 use crate::error::{CliError, Result};
 use crate::markers::{relabel, Labels};
 use crate::materialize::{check_not_in_the_way, list_files, remove_file, write_file, Stats};
-use crate::state::{FileState, MergeState, PickState};
+use crate::state::{ConflictSide, ConflictSides, FileState, MergeState, PickState, SideFile};
 use crate::status::{self, mtime_ns, read_content, scan_file, Change};
 
 /// What a path should contain once the overlay is applied.
@@ -86,6 +86,25 @@ pub struct Plan {
     /// Recorded in the state with the rest, so a half-done merge, pick or
     /// revert is never saved without its files.
     pub pending: Option<Pending>,
+    /// Both sides of every conflicting path, for `leep resolve --ours/--theirs`.
+    pub sides: BTreeMap<String, ConflictSides>,
+}
+
+/// The two sides of the server's conflict `c`, named as the markers name
+/// them: `ours` is the `<<<<<<<` side (the server's `ours`).
+pub fn sides_of(c: &Conflict, labels: &Labels) -> ConflictSides {
+    let side = |label: &str, f: &Option<FileInfo>| ConflictSide {
+        label: label.to_string(),
+        file: f.as_ref().map(|i| SideFile {
+            content: i.content,
+            kind: i.kind,
+            size: i.size,
+        }),
+    };
+    ConflictSides {
+        ours: side(&labels.ours, &c.ours),
+        theirs: side(&labels.theirs, &c.theirs),
+    }
 }
 
 /// Ask the server to rebase `change` (a snapshot) onto `onto` and turn the
@@ -110,6 +129,7 @@ pub fn plan(ctx: &Ctx, change: ChangesetId, onto: ChangesetId, labels: &Labels) 
                 conflicts: Vec::new(),
                 unmerged: Vec::new(),
                 pending: None,
+                sides: BTreeMap::new(),
             })
         }
         RebaseResponse::Conflicts {
@@ -169,8 +189,10 @@ pub fn plan_conflicts(
     }
     let mut conflicts = Vec::new();
     let mut unmerged = Vec::new();
+    let mut sides = BTreeMap::new();
     for c in found {
         let path = c.path.to_string();
+        sides.insert(path.clone(), sides_of(&c, labels));
         let (mine, other) = match keep {
             Keep::Theirs => (&c.theirs, &c.ours),
             Keep::Ours => (&c.ours, &c.theirs),
@@ -207,6 +229,7 @@ pub fn plan_conflicts(
         conflicts,
         unmerged,
         pending: None,
+        sides,
     })
 }
 
@@ -335,12 +358,7 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
                 },
                 // Differs from the base on disk: an impossible mtime makes
                 // status rehash it instead of trusting size and time.
-                (false, _) => FileState {
-                    content: nb.content,
-                    kind: nb.kind,
-                    size: nb.size,
-                    mtime_ns: 0,
-                },
+                (false, _) => FileState::unverified(nb.content, nb.kind, nb.size),
             };
             files.insert(p.clone(), state);
         }
@@ -348,6 +366,7 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
         ctx.wc.state.base = Some(plan.new_base);
         ctx.wc.state.conflicts = plan.conflicts.clone();
         ctx.wc.state.unresolved = plan.unmerged.clone();
+        ctx.wc.state.sides = plan.sides.clone();
         match &plan.pending {
             Some(Pending::Merge(m)) => ctx.wc.state.merge_in_progress = Some(m.clone()),
             Some(Pending::Pick(p)) => ctx.wc.state.pick_in_progress = Some(p.clone()),
@@ -502,6 +521,7 @@ pub fn move_to(ctx: &mut Ctx, id: ChangesetId) -> Result<Stats> {
             conflicts: Vec::new(),
             unmerged: Vec::new(),
             pending: None,
+            sides: BTreeMap::new(),
         },
     )
 }

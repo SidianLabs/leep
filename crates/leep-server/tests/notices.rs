@@ -495,3 +495,127 @@ async fn a_create_names_the_inferred_sessions_target_ref() {
         .ok();
     assert!(n.notices.iter().any(|n| n.level == "landed"), "{n:?}");
 }
+
+/// Notices addressed to the caller (ADR 0096 amendment): with
+/// `addressed=true`, `GET /v1/notices` adds the open review requests that
+/// name it and new notes by others on its session's paths, on every ask
+/// (the client remembers what it showed); never without the parameter,
+/// with `Leep-Notices: off`, or for requests and notes of its own.
+#[tokio::test]
+async fn addressed_notices_come_when_asked() {
+    use leep_core::coord::{
+        AnchorType, NewNote, NoteKind, NoteTrust, MAX_NOTES_PER_DAY, MAX_NOTES_PER_HOUR,
+        MAX_OPEN_NOTES_PER_PRINCIPAL,
+    };
+    use leep_core::review_request::NewReviewRequest;
+    use leep_core::store::unix_now;
+
+    let api = Api::over(repo());
+    // alice works on src/auth; bob's change waits for review.
+    api.commit("alice", "a-1", &[], &["src/auth/token.rs"], &[])
+        .await;
+    let b = api.commit("bob", "b-1", &[], &["docs/b.md"], &[]).await;
+    let now = unix_now();
+    let request = |reviewers: &[&str], message: &str| NewReviewRequest {
+        changeset: b.id,
+        target_ref: "main".into(),
+        requester: "bob".into(),
+        reviewers: reviewers.iter().map(|r| r.to_string()).collect(),
+        message: message.into(),
+        created: now,
+    };
+    let meta = api.repo.meta();
+    let to_alice = meta
+        .put_review_request(&request(&["alice"], "docs: b\nwhy"))
+        .await
+        .unwrap();
+    meta.put_review_request(&request(&["carol"], "for carol"))
+        .await
+        .unwrap();
+    meta.put_review_request(&request(&[], "anyone"))
+        .await
+        .unwrap();
+    let coord = api.repo.coord().unwrap().clone();
+    let note = |by: &str, anchor: &str, title: &str| NewNote {
+        kind: NoteKind::Finding,
+        anchor_type: AnchorType::Path,
+        anchor: anchor.into(),
+        at_changeset: None,
+        at_blob: None,
+        lines: None,
+        title: title.into(),
+        body: String::new(),
+        principal: by.into(),
+        agent_model: None,
+        session_id: None,
+        trust: NoteTrust::Agent,
+        supersedes: None,
+        created: now,
+        expires: None,
+        max_open: MAX_OPEN_NOTES_PER_PRINCIPAL,
+        max_per_hour: MAX_NOTES_PER_HOUR,
+        max_per_day: MAX_NOTES_PER_DAY,
+    };
+    let on_mine = coord
+        .add_note(&note("bob", "src/auth/token.rs", "keep parse pure"))
+        .await
+        .unwrap();
+    coord
+        .add_note(&note("bob", "docs/b.md", "elsewhere"))
+        .await
+        .unwrap();
+    coord
+        .add_note(&note("alice", "src/auth/token.rs", "her own"))
+        .await
+        .unwrap();
+
+    let ask = |who: &'static str, uri: &'static str, headers: Vec<(&'static str, &'static str)>| {
+        let api = &api;
+        async move {
+            let r: NoticesResponse = api.call(Method::GET, uri, who, &headers, vec![]).await.ok();
+            r.notices
+                .into_iter()
+                .filter(Notice::is_addressed)
+                .collect::<Vec<_>>()
+        }
+    };
+    let addressed = "/v1/notices?addressed=true";
+    let got = ask("alice", addressed, vec![(SESSION_HEADER, "a-1")]).await;
+    let items: Vec<_> = got.iter().map(|n| (n.level.as_str(), n.item)).collect();
+    assert_eq!(
+        items,
+        [
+            ("review_request", Some(to_alice.id)),
+            ("note", Some(on_mine.id))
+        ],
+        "{got:?}"
+    );
+    assert_eq!(got[0].principal.as_deref(), Some("bob"));
+    assert_eq!(got[0].untrusted.title, "docs: b");
+    assert_eq!(got[1].untrusted.title, "keep parse pure");
+    assert_eq!(
+        got[1].untrusted.other_path.as_deref(),
+        Some("src/auth/token.rs")
+    );
+    assert!(got.iter().all(|n| !n.stops_land(&["src/auth/token.rs"])));
+    // Not remembered as said: the client does that.
+    let again = ask("alice", addressed, vec![(SESSION_HEADER, "a-1")]).await;
+    assert_eq!(again, got);
+    // Without a session, the request only; without the parameter or with
+    // notices off, nothing addressed; bob made them, so none is his.
+    let no_session = ask("alice", addressed, vec![]).await;
+    assert_eq!(no_session, got[..1]);
+    assert!(ask("alice", "/v1/notices", vec![(SESSION_HEADER, "a-1")])
+        .await
+        .is_empty());
+    assert!(ask(
+        "alice",
+        addressed,
+        vec![(SESSION_HEADER, "a-1"), (NOTICES_HEADER, "off")]
+    )
+    .await
+    .is_empty());
+    assert!(ask("bob", addressed, vec![(SESSION_HEADER, "b-1")])
+        .await
+        .is_empty());
+}

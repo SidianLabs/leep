@@ -40,6 +40,7 @@ targets! {
     history_node => objects::history_node,
     signature => objects::signature,
     review => objects::review,
+    blob_batch => objects::blob_batch,
     blob_trigrams_row => rows::blob_trigrams_row,
     tree_trigrams_row => rows::tree_trigrams_row,
     trigram_codec => rows::trigram_codec,

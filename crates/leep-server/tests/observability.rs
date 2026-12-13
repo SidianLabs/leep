@@ -214,8 +214,9 @@ async fn metrics_listener_serves_text_exposition() {
     assert!(body.contains("# TYPE leep_build_info gauge"), "{body}");
     assert!(
         body.contains(&format!(
-            r#"leep_build_info{{version="{}"}} 1"#,
-            env!("CARGO_PKG_VERSION")
+            r#"leep_build_info{{version="{}",source="{}"}} 1"#,
+            env!("CARGO_PKG_VERSION"),
+            leep_core::build_source!()
         )),
         "{body}"
     );

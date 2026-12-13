@@ -458,7 +458,9 @@ pub fn blame(r: &Remote, args: &BlameArgs) -> Result<i32> {
     };
     let id = r.resolve_default(rev)?;
     let client = r.client.clone().with_stale_ok(args.stale_ok);
-    let resp = client.blame(&id, path)?;
+    let resp = client
+        .blame(&id, path)
+        .map_err(|e| missing_blame_path(e, &id))?;
     note_stale(resp.answered_at, resp.behind);
     if r.json {
         print_json(&resp)?;
@@ -468,6 +470,22 @@ pub fn blame(r: &Remote, args: &BlameArgs) -> Result<i32> {
         outln!("{line}");
     }
     Ok(0)
+}
+
+/// A path the server has no file for at `id`: its message names the full
+/// 64-hex id, which people and agents cannot read or retype. Say it with the
+/// short id, and say where blame looks.
+fn missing_blame_path(e: CliError, id: &leep_core::ChangesetId) -> CliError {
+    let full = id.to_string();
+    if e.kind() != crate::error::ErrorKind::NotFound || !e.message().contains(&full) {
+        return e;
+    }
+    let at = short(id);
+    e.map_message(|m| m.replace(&full, &at)).with_hint(format!(
+        "blame reads the file as {at} has it on the server, not your working copy: \
+         give PATH relative to the repository root, and a revision that has it \
+         (`leep log` lists them; commit a new file before blaming it)"
+    ))
 }
 
 /// Blame output rows; with `who`, author and `agent.model` (`-` for humans)
@@ -866,6 +884,25 @@ mod tests {
 
     fn cid(n: u8) -> ChangesetId {
         ChangesetId(Hash::of_blob(&[n]))
+    }
+
+    #[test]
+    fn blame_of_a_missing_path_names_the_short_id_and_hints() {
+        let id = cid(7);
+        let server = CliError::not_found(format!(
+            "server: not found: file no/such.rs at {id} (404 Not Found)"
+        ));
+        let e = missing_blame_path(server, &id);
+        assert_eq!(e.exit_code(), 4);
+        assert!(!e.message().contains(&id.to_string()), "{}", e.message());
+        assert!(e.message().contains(&short(id)), "{}", e.message());
+        assert!(e
+            .hint()
+            .unwrap()
+            .contains("relative to the repository root"));
+        // Other errors pass untouched.
+        let other = missing_blame_path(CliError::user("x"), &id);
+        assert_eq!((other.message(), other.hint()), ("x", None));
     }
 
     #[test]

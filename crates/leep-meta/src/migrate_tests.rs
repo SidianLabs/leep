@@ -202,9 +202,17 @@ impl Db {
             Db::Pg { url, schema, .. } => {
                 let opts = sqlx::postgres::PgConnectOptions::from_str(url).unwrap();
                 let pool = sqlx::PgPool::connect_with(opts).await.unwrap();
+                // Indexes Postgres builds for a constraint (a primary key, a
+                // UNIQUE column) are left out, as SQLite's autoindexes are:
+                // they are part of the table, not objects a migration names.
                 let rows = sqlx::query(
                     "SELECT tablename::text FROM pg_tables WHERE schemaname = $1 \
-                     UNION ALL SELECT indexname::text FROM pg_indexes WHERE schemaname = $1",
+                     UNION ALL SELECT i.indexname::text FROM pg_indexes i \
+                     WHERE i.schemaname = $1 AND NOT EXISTS ( \
+                       SELECT 1 FROM pg_constraint c \
+                       JOIN pg_class ic ON ic.oid = c.conindid \
+                       JOIN pg_namespace n ON n.oid = ic.relnamespace \
+                       WHERE ic.relname = i.indexname AND n.nspname = i.schemaname)",
                 )
                 .bind(schema)
                 .fetch_all(&pool)
@@ -621,6 +629,9 @@ fn full_schema() -> BTreeSet<String> {
         "notes_open",
         "events",
         "events_epoch",
+        "agent_identities",
+        "agent_identities_parent",
+        "notes_planned",
     ]
     .map(String::from)
     .into()
@@ -1021,7 +1032,9 @@ async fn upgrade_from_v4_adds_land_ids() {
                 "review_requests",
                 "sessions",
                 "notes",
-                "events"
+                "events",
+                "agent_identities",
+                "note_anchors"
             ],
             "{kind}"
         );
@@ -1083,7 +1096,9 @@ async fn upgrade_from_v6_adds_stored_at() {
                 "review_requests",
                 "sessions",
                 "notes",
-                "events"
+                "events",
+                "agent_identities",
+                "note_anchors"
             ],
             "{kind}"
         );
@@ -1165,7 +1180,14 @@ async fn upgrade_from_v7_adds_review_requests() {
         assert_eq!(plan.from, 7, "{kind}");
         assert_eq!(
             plan.pending.iter().map(|m| m.name).collect::<Vec<_>>(),
-            ["review_requests", "sessions", "notes", "events"],
+            [
+                "review_requests",
+                "sessions",
+                "notes",
+                "events",
+                "agent_identities",
+                "note_anchors"
+            ],
             "{kind}"
         );
         db.migrate(db.compiled(), false).await.unwrap();
@@ -1253,7 +1275,13 @@ async fn upgrade_from_v8_adds_sessions() {
         assert_eq!(plan.from, 8, "{kind}");
         assert_eq!(
             plan.pending.iter().map(|m| m.name).collect::<Vec<_>>(),
-            ["sessions", "notes", "events"],
+            [
+                "sessions",
+                "notes",
+                "events",
+                "agent_identities",
+                "note_anchors"
+            ],
             "{kind}"
         );
         db.migrate(db.compiled(), false).await.unwrap();
@@ -1344,7 +1372,7 @@ async fn upgrade_from_v9_adds_notes() {
         assert_eq!(plan.from, 9, "{kind}");
         assert_eq!(
             plan.pending.iter().map(|m| m.name).collect::<Vec<_>>(),
-            ["notes", "events"],
+            ["notes", "events", "agent_identities", "note_anchors"],
             "{kind}"
         );
         db.migrate(db.compiled(), false).await.unwrap();
@@ -1475,7 +1503,7 @@ async fn upgrade_from_v10_adds_events() {
         assert_eq!(plan.from, 10, "{kind}");
         assert_eq!(
             plan.pending.iter().map(|m| m.name).collect::<Vec<_>>(),
-            ["events"],
+            ["events", "agent_identities", "note_anchors"],
             "{kind}"
         );
         db.migrate(db.compiled(), false).await.unwrap();

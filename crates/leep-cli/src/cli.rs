@@ -11,13 +11,14 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::cache::Cache;
 use crate::client::Client;
 use crate::commands::{
-    amend, bisect, branch, checkout, checks, commit, config, context, diff, history, init, keygen,
-    land, merge, note, pick, rebase, reflog, reset, resolve, restore, review, search, session,
-    stash, status, watch, Ctx, Remote,
+    agent, amend, auth, bisect, branch, cache as cache_cmd, checkout, checks, commit, config,
+    context, diff, env, history, init, keygen, land, merge, note, pick, rebase, reflog, reset,
+    resolve, restore, review, search, session, stash, status, upgrade, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
-use crate::state::{resolve_token, WorkCopy};
+use crate::notices::{self, Memory, NoticeFocus};
+use crate::state::{self, WorkCopy};
 use crate::term;
 
 const DEFAULT_SERVER: &str = "http://127.0.0.1:8080";
@@ -25,7 +26,7 @@ const DEFAULT_SERVER: &str = "http://127.0.0.1:8080";
 #[derive(Parser, Debug)]
 #[command(
     name = "leep",
-    version,
+    version = leep_core::build_version!(),
     about = "Client for the Leep version control server",
     after_help = help::EXIT_CODES
 )]
@@ -74,6 +75,9 @@ pub enum Command {
     /// Read or set Leep's own settings (the author of new changesets).
     #[command(after_help = help::CONFIG)]
     Config(config::ConfigArgs),
+    /// Log in to a server once for this user, and see who you are.
+    #[command(subcommand, after_help = help::AUTH)]
+    Auth(auth::AuthCommand),
     /// Record local changes as a changeset.
     #[command(after_help = help::COMMIT)]
     Commit(commit::CommitArgs),
@@ -84,6 +88,7 @@ pub enum Command {
     /// Discard uncommitted changes to files, or restore them from a revision.
     Restore(restore::RestoreArgs),
     /// Mark conflicted files as resolved so they can be committed.
+    #[command(after_help = help::RESOLVE)]
     Resolve(resolve::ResolveArgs),
     /// Move the base (default: undo the last commit, keeping its changes).
     Reset(reset::ResetArgs),
@@ -167,6 +172,25 @@ pub enum Command {
     /// Start work on a task: declare your session and show its context.
     #[command(subcommand, after_help = help::WORK)]
     Work(context::WorkCmd),
+    /// Show who you are here: principal, role, grants, token source and
+    /// expiry, server, working copy and ref, session key and model.
+    #[command(after_help = help::WHOAMI)]
+    Whoami,
+    /// Show, set or clear the agent environment (session key, model, token)
+    /// that every later command here reads, so agents need not export it
+    /// in each shell.
+    #[command(after_help = help::ENV)]
+    Env(env::EnvArgs),
+    /// Make, list and revoke the child identities of agents you start.
+    #[command(subcommand, after_help = help::AGENT)]
+    Agent(agent::AgentCmd),
+    /// Show the size of the local object cache and remove what no working
+    /// copy needs.
+    #[command(subcommand, after_help = help::CACHE)]
+    Cache(cache_cmd::CacheCmd),
+    /// Install the latest prebuilt leep and leep-mcp, checksum-verified.
+    #[command(after_help = help::UPGRADE)]
+    Upgrade(upgrade::UpgradeArgs),
 }
 
 /// The command line definition with the help text of [`help`].
@@ -175,6 +199,8 @@ pub fn command() -> clap::Command {
 }
 
 pub fn main() -> ExitCode {
+    // Before parsing: flags that read LEEP_AGENT_* see the file's values.
+    crate::agent_env::apply();
     let parsed = command()
         .try_get_matches_from(join_wait_values(std::env::args_os().collect()))
         .and_then(|m| Cli::from_arg_matches(&m));
@@ -277,20 +303,23 @@ pub fn join_wait_values(args: Vec<OsString>) -> Vec<OsString> {
     out
 }
 
-/// A `--wait` duration: seconds, or a number with `s`, `m` or `h`.
+/// A `--wait` duration: seconds, or a number with `s`, `m`, `h` or `d`.
 pub fn parse_secs(s: &str) -> std::result::Result<u64, String> {
     let (num, unit) = match s.char_indices().last() {
-        Some((i, c @ ('s' | 'm' | 'h'))) => (&s[..i], c),
+        Some((i, c @ ('s' | 'm' | 'h' | 'd'))) => (&s[..i], c),
         _ => (s, 's'),
     };
     let n: u64 = num
         .parse()
         .ok()
         .filter(|_| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or_else(|| format!("{s:?} is no duration: give seconds, or a number with s, m or h"))?;
+        .ok_or_else(|| {
+            format!("{s:?} is no duration: give seconds, or a number with s, m, h or d")
+        })?;
     let mul = match unit {
         'm' => 60,
         'h' => 3600,
+        'd' => 86_400,
         _ => 1,
     };
     n.checked_mul(mul)
@@ -327,29 +356,178 @@ fn env_token() -> Option<String> {
     std::env::var("LEEP_TOKEN").ok()
 }
 
+/// The token for `server` and where it comes from ([`auth::pick_token`]).
+fn token_for(
+    cli: &Cli,
+    wc: Option<&WorkCopy>,
+    server: &str,
+) -> (Option<String>, Option<auth::TokenSource>) {
+    let env = env_token();
+    match auth::pick_token(
+        cli.token.as_deref(),
+        env.as_deref(),
+        wc.and_then(|w| w.config.token.as_deref()),
+        Some(server),
+    ) {
+        Some((t, src)) => (Some(t), Some(src)),
+        None => (None, None),
+    }
+}
+
+/// Where `--server`/`LEEP_SERVER` or the working copy's server came from.
+fn server_source(cli: &Cli) -> &'static str {
+    match &cli.server {
+        Some(s) if std::env::var("LEEP_SERVER").ok().as_deref() == Some(s.as_str()) => {
+            "LEEP_SERVER"
+        }
+        Some(_) => "--server",
+        None => "this working copy's .leep/config.json",
+    }
+}
+
+/// The server-free half of `leep whoami`.
+fn whoami_local(
+    cli: &Cli,
+    wc: Option<&WorkCopy>,
+    server: &str,
+    source: Option<auth::TokenSource>,
+) -> agent::Local {
+    agent::Local {
+        server: Some(server.to_string()),
+        server_source: Some(server_source(cli).to_string()),
+        token_source: source.map(|s| s.describe().to_string()),
+        token_file: source
+            .filter(|s| *s == auth::TokenSource::AgentEnv)
+            .and(crate::agent_env::loaded().env.token_file.as_ref())
+            .map(|f| f.display().to_string()),
+        working_copy: wc.map(|w| w.root.display().to_string()),
+        target_ref: wc.map(|w| w.config.target_ref.clone()),
+        base: wc.and_then(|w| w.state.base).map(crate::fmt::short),
+        session: env::session_in_force(wc),
+        model: env::model_in_force(),
+    }
+}
+
 /// Run `cli`, then show on stderr the overlap notices its answers carried
-/// (ADR 0096), escaped: they name other agents' work.
+/// (ADR 0096), escaped: they name other agents' work. Only the ones this
+/// working copy has not shown, that the command did not list itself, and
+/// that are about the paths it is about ([`notices`]). Unless an answer
+/// already did, one `GET /v1/notices` (at most every
+/// [`notices::POLL_EVERY_SECS`], never with `--json`) adds the notices
+/// addressed to the user: review requests naming them, new notes on their
+/// session's paths. A failed ask is ignored; it never fails the command.
 pub fn run(cli: Cli) -> Result<i32> {
     let sink: Arc<Mutex<Vec<Notice>>> = Arc::default();
-    let out = run_with(cli, &sink);
+    let focus: Arc<Mutex<NoticeFocus>> = Arc::default();
+    let used: Arc<Mutex<Option<Client>>> = Arc::default();
+    let ask = !cli.json
+        && !matches!(
+            cli.command,
+            Command::Init(_) | Command::Keygen(_) | Command::Config(_)
+        );
+    if let Command::Who(session::WhoArgs {
+        path: Some(p),
+        overlaps: false,
+        ..
+    }) = &cli.command
+    {
+        focus.lock().unwrap().about([p.clone()]);
+    }
+    let out = run_with(cli, &sink, &focus, &used);
+    let dir = std::env::current_dir()
+        .ok()
+        .and_then(|d| WorkCopy::discover(&d).ok())
+        .map(|w| w.root.join(state::DIR));
+    let mut memory = dir.as_deref().map(Memory::load).unwrap_or_default();
+    let now = notices::now();
+    let mut polled = false;
+    if let Some(client) = used.lock().unwrap().take().filter(|_| ask) {
+        if client.notices_asked() {
+            memory.polled(now, true);
+            polled = true;
+        } else if !client.notices_off() && memory.poll_due(now) {
+            let ok = client.notices_now().is_ok();
+            memory.polled(now, ok);
+            polled = true;
+        }
+    }
     let notices = std::mem::take(&mut *sink.lock().unwrap());
-    for line in session::notice_lines(&notices) {
+    let focus = std::mem::take(&mut *focus.lock().unwrap());
+    let changes = polled
+        || !notices.is_empty()
+        || !focus.listed.is_empty()
+        || !focus.items.is_empty()
+        || memory.holds();
+    let shown = memory.select(notices, &focus, now);
+    if let Some(dir) = dir.filter(|_| changes) {
+        memory.save(&dir);
+    }
+    for line in session::notice_lines(&shown) {
         eprintln!("{line}");
+    }
+    if memory.deferred() > 0 {
+        eprintln!("{}", session::deferred_line(memory.deferred()));
+    }
+    // Last, and never instead of the command's own result (ADR 0120).
+    if let Some(note) = crate::skew::notice("leep") {
+        eprintln!("{note}");
     }
     out
 }
 
-fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
+fn run_with(
+    cli: Cli,
+    sink: &Arc<Mutex<Vec<Notice>>>,
+    focus: &Arc<Mutex<NoticeFocus>>,
+    used: &Arc<Mutex<Option<Client>>>,
+) -> Result<i32> {
     if let Command::Keygen(args) = &cli.command {
         return keygen::run(args);
     }
     if let Command::Config(args) = &cli.command {
         return config::run(args, cli.json);
     }
+    if let Command::Env(args) = &cli.command {
+        return env::run(args, cli.json);
+    }
+    if let Command::Auth(c) = &cli.command {
+        let wc = WorkCopy::discover(&std::env::current_dir()?).ok();
+        let env = env_token();
+        let ctx = auth::AuthCtx {
+            server: cli
+                .server
+                .clone()
+                .or_else(|| wc.as_ref().map(|w| w.config.server.clone())),
+            flag: cli.token.as_deref(),
+            env: env.as_deref(),
+            working_copy: wc.as_ref().and_then(|w| w.config.token.as_deref()),
+            json: cli.json,
+        };
+        return auth::run(c, &ctx);
+    }
+    if let Command::Upgrade(args) = &cli.command {
+        // Anywhere: a working copy only lends its server and token, sent
+        // with downloads from that server's own origin.
+        let wc = WorkCopy::discover(&std::env::current_dir()?).ok();
+        let server = cli
+            .server
+            .clone()
+            .or_else(|| wc.as_ref().map(|w| w.config.server.clone()));
+        let token = server
+            .as_deref()
+            .and_then(|s| token_for(&cli, wc.as_ref(), s).0);
+        return upgrade::run(args, server.as_deref(), token.as_deref(), cli.json);
+    }
     let cache = Cache::from_env()?;
+    if let Command::Cache(c) = &cli.command {
+        return cache_cmd::run(c, &cache, cli.json);
+    }
+    // Held from first use to exit, so `leep cache prune` never removes an
+    // object between this command fetching it and reading it.
+    let cache = cache.holding();
     if let Command::Init(args) = &cli.command {
         let server = cli.server.as_deref().unwrap_or(DEFAULT_SERVER);
-        let token = resolve_token(cli.token.as_deref(), env_token().as_deref(), None);
+        let (token, _) = token_for(&cli, None, server);
         // Only an explicit `--token` is persisted, never an ambient env var.
         let store = cli.token.as_deref().is_some_and(|t| !t.trim().is_empty());
         return init::run(args, server, token, store, cache, cli.json).map(|(_, code)| code);
@@ -360,8 +538,35 @@ fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
         cli.server
             .clone()
             .or_else(|| wc.map(|w| w.config.server.clone()))
-            .ok_or_else(|| CliError::user("no server configured; use --server or LEEP_SERVER"))
+            .ok_or_else(|| {
+                CliError::user(
+                    "no server given, and this is not a leep working copy that names one",
+                )
+                .with_hint(
+                    "pass --server URL or set LEEP_SERVER (for example \
+                         https://leep.sidian.dev/<repo>), or cd into a working copy made by \
+                         `leep init`",
+                )
+            })
     };
+
+    if let Command::Whoami = &cli.command {
+        let wc = wc.as_ref().ok();
+        let server = server_for(wc)?;
+        let (token, source) = token_for(&cli, wc, &server);
+        let client = Client::with_token(&server, token.as_deref())
+            .with_notice_sink(sink.clone())
+            .with_notice_focus(focus.clone());
+        let target_ref = wc.map_or("main", |w| w.config.target_ref.as_str());
+        let remote = Remote {
+            client: &client,
+            cache: &cache,
+            base: wc.and_then(|w| w.state.base),
+            target_ref,
+            json: cli.json,
+        };
+        return agent::whoami(&remote, &whoami_local(&cli, wc, &server, source));
+    }
 
     // Sessions work in a working copy or, with LEEP_AGENT_SESSION, outside
     // one; `start` keeps the key it makes in the working copy.
@@ -373,14 +578,13 @@ fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
     | Command::Work(_) = &cli.command
     {
         let mut wc = wc.ok();
-        let token = resolve_token(
-            cli.token.as_deref(),
-            env_token().as_deref(),
-            wc.as_ref().and_then(|w| w.config.token.as_deref()),
-        );
-        let client = Client::with_token(&server_for(wc.as_ref())?, token.as_deref())
+        let server = server_for(wc.as_ref())?;
+        let (token, _) = token_for(&cli, wc.as_ref(), &server);
+        let client = Client::with_token(&server, token.as_deref())
             .with_session(session::session_key(None, wc.as_ref()).as_deref())
-            .with_notice_sink(sink.clone());
+            .with_notice_sink(sink.clone())
+            .with_notice_focus(focus.clone());
+        *used.lock().unwrap() = Some(client.clone());
         let target_ref = wc
             .as_ref()
             .map_or_else(|| "main".to_string(), |w| w.config.target_ref.clone());
@@ -419,12 +623,16 @@ fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
             | Command::Review(_)
             | Command::Reviews(_)
             | Command::Checks(_)
+            | Command::Agent(_)
     );
     if read_only && wc.is_err() {
-        let token = resolve_token(cli.token.as_deref(), env_token().as_deref(), None);
-        let client = Client::with_token(&server_for(None)?, token.as_deref())
+        let server = server_for(None)?;
+        let (token, _) = token_for(&cli, None, &server);
+        let client = Client::with_token(&server, token.as_deref())
             .with_session(session::session_key(None, None).as_deref())
-            .with_notice_sink(sink.clone());
+            .with_notice_sink(sink.clone())
+            .with_notice_focus(focus.clone());
+        *used.lock().unwrap() = Some(client.clone());
         let remote = Remote {
             client: &client,
             cache: &cache,
@@ -436,18 +644,18 @@ fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
     }
 
     let wc = wc?;
-    let token = resolve_token(
-        cli.token.as_deref(),
-        env_token().as_deref(),
-        wc.config.token.as_deref(),
-    );
+    cache.register(&wc.root);
+    let server = server_for(Some(&wc))?;
+    let (token, _) = token_for(&cli, Some(&wc), &server);
     // Every request is a heartbeat of the agent's session (ADR 0095), and
     // a commit names where it is meant to land, so a session inferred from
     // it hears of lands there.
-    let client = Client::with_token(&server_for(Some(&wc))?, token.as_deref())
+    let client = Client::with_token(&server, token.as_deref())
         .with_session(session::session_key(None, Some(&wc)).as_deref())
         .with_target_ref(Some(&wc.config.target_ref))
-        .with_notice_sink(sink.clone());
+        .with_notice_sink(sink.clone())
+        .with_notice_focus(focus.clone());
+    *used.lock().unwrap() = Some(client.clone());
     let mut ctx = Ctx {
         wc,
         client,
@@ -466,7 +674,13 @@ fn run_with(cli: Cli, sink: &Arc<Mutex<Vec<Notice>>>) -> Result<i32> {
         _ => {}
     }
     match &cli.command {
-        Command::Init(_) | Command::Keygen(_) | Command::Config(_) => {
+        Command::Init(_)
+        | Command::Keygen(_)
+        | Command::Config(_)
+        | Command::Auth(_)
+        | Command::Env(_)
+        | Command::Whoami
+        | Command::Upgrade(_) => {
             unreachable!("handled above")
         }
         Command::Checkout(a) => checkout::checkout(&mut ctx, a),
@@ -507,6 +721,7 @@ fn read_only_cmd(cmd: &Command, r: &Remote) -> Result<i32> {
         Command::Review(c) => review::run(r, c),
         Command::Reviews(a) => review::list(r, a),
         Command::Checks(c) => checks::run(r, c),
+        Command::Agent(c) => agent::run(r, c),
         _ => unreachable!("not a read-only command"),
     }
 }
@@ -587,13 +802,14 @@ mod tests {
     }
 
     #[test]
-    fn durations_take_seconds_minutes_and_hours() {
+    fn durations_take_seconds_minutes_hours_and_days() {
         assert_eq!(parse_secs("90"), Ok(90));
         assert_eq!(parse_secs("90s"), Ok(90));
         assert_eq!(parse_secs("2m"), Ok(120));
         assert_eq!(parse_secs("1h"), Ok(3600));
+        assert_eq!(parse_secs("5d"), Ok(5 * 86_400));
         assert_eq!(parse_secs("0"), Ok(0));
-        for bad in ["", "m", "-5", "+5", "1.5", "abc", "5d", "1 m"] {
+        for bad in ["", "m", "d", "-5", "+5", "1.5", "abc", "5w", "1 m"] {
             assert!(parse_secs(bad).is_err(), "{bad}");
         }
     }

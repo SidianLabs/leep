@@ -191,6 +191,12 @@ fn a_verdict_says_where_it_leaves_the_changeset() {
         rejected.contains("not yet approved for main:\n  REJECTED a.txt  rejected by mock"),
         "{rejected}"
     );
+    let status = leep.run(wc.path(), &["review", "status", &id]);
+    assert!(
+        text(&status.stdout).contains("\n  rejected by mock: \"no\"\n"),
+        "{}",
+        text(&status.stdout)
+    );
     let approved = leep.ok(wc.path(), &["review", "approve", &id]);
     assert!(
         approved.ends_with("as mock\nnow approved for main\n"),
@@ -686,6 +692,10 @@ fn review_show_puts_request_status_and_stat_together() {
             rejected_by: vec![],
             paths: vec![],
             changed: 0,
+            outcome: None,
+            verdicts: Vec::new(),
+            closed_reason: None,
+            superseded_by: None,
         });
     }
     let _ = root;
@@ -729,6 +739,211 @@ fn review_show_puts_request_status_and_stat_together() {
     // `#N` that does not exist is not found; plain digits fall back to a revision.
     assert_eq!(
         leep.run(wc.path(), &["review", "show", "#9"]).status.code(),
+        Some(4)
+    );
+}
+
+/// `review show --checkout DIR` writes the change's tree into a fresh
+/// working copy of its own and leaves the reviewer's alone: same files,
+/// same base, same ref, nothing untracked.
+#[test]
+fn review_show_checkout_leaves_the_reviewers_working_copy_alone() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let root = mock.seed(
+        None,
+        &[
+            ("a.txt", "one\n", FileKind::Regular),
+            ("Cargo.toml", "[workspace]\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    // The author's change, on a review ref the reviewer never switches to.
+    let change = mock.seed_on(
+        "review/x",
+        Some(root),
+        &[
+            ("a.txt", "two\n", FileKind::Regular),
+            ("src/new.rs", "fn main() {}\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let wc = init(&leep, &mock);
+    std::fs::write(wc.path().join("a.txt"), "mine\n").unwrap();
+    let status_before = leep.ok(wc.path(), &["status"]);
+
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path().join("r");
+    let d = dir.to_str().unwrap();
+    let out = leep.ok(wc.path(), &["review", "show", "review/x", "--checkout", d]);
+    assert!(out.contains("Checked out "), "{out}");
+    assert!(out.contains("(3 files); your working copy"), "{out}");
+    assert!(out.contains("\n  cargo test --workspace\n"), "{out}");
+    assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "two\n");
+    assert!(dir.join("src/new.rs").is_file());
+    // The scratch copy is a working copy at the change, clean.
+    let st = leep.ok(&dir, &["--json", "status"]);
+    let v: serde_json::Value = serde_json::from_str(&st).unwrap();
+    assert_eq!(v["changes"], serde_json::json!([]), "{st}");
+    let log = leep.ok(&dir, &["log", "-n", "1"]);
+    assert!(log.contains(&change.to_string()[..12]), "{log}");
+
+    // The reviewer's copy: same edit, same base, ref untouched.
+    assert_eq!(
+        std::fs::read_to_string(wc.path().join("a.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(leep.ok(wc.path(), &["status"]), status_before);
+    assert_eq!(head(&mock), root);
+    assert_eq!(mock.data.lock().unwrap().refs["review/x"], change);
+
+    // Not into a directory with files, nor inside a working copy.
+    let again = leep.run(wc.path(), &["review", "show", "review/x", "--checkout", d]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(
+        text(&again.stderr).contains("is not empty"),
+        "{}",
+        text(&again.stderr)
+    );
+    let inside = wc.path().join("scratch");
+    let bad = leep.run(
+        wc.path(),
+        &[
+            "review",
+            "show",
+            "review/x",
+            "--checkout",
+            inside.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        text(&bad.stderr).contains("inside the working copy"),
+        "{}",
+        text(&bad.stderr)
+    );
+    assert!(
+        !inside.exists(),
+        "a refused checkout leaves no directory behind"
+    );
+
+    // `--json` carries where it went.
+    let dir2 = scratch.path().join("j");
+    let v: serde_json::Value = serde_json::from_str(&leep.ok(
+        wc.path(),
+        &[
+            "--json",
+            "review",
+            "show",
+            "review/x",
+            "--checkout",
+            dir2.to_str().unwrap(),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(v["checkout"]["base"], change.to_string());
+    assert_eq!(v["checkout"]["written"], 3);
+    assert_eq!(
+        v["checkout"]["test"],
+        serde_json::json!(["cargo test --workspace"])
+    );
+}
+
+/// `review approve` and `reject` take a request number as `review show`
+/// does, judge against the request's ref (or `--ref`), and a rejection's
+/// reason shows in `review status` and `review show`.
+#[test]
+fn verdicts_take_a_request_number_and_its_ref() {
+    use leep_core::api::{ReviewRequest, ReviewRequestEntry, ReviewRequestState};
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "one\n", FileKind::Regular)], &[]);
+    let wc = init(&leep, &mock);
+    std::fs::write(wc.path().join("a.txt"), "two\n").unwrap();
+    leep.ok(wc.path(), &["commit", "-m", "cli: change a"]);
+    let id = head_of(&leep, wc.path());
+    let short = &id.to_string()[..12];
+    mock.data
+        .lock()
+        .unwrap()
+        .review_requests
+        .push(ReviewRequestEntry {
+            request: ReviewRequest {
+                id: 7,
+                changeset: id,
+                target_ref: "release".into(),
+                requester: "ada".into(),
+                reviewers: vec!["mock".into()],
+                message: String::new(),
+                created: 0,
+                state: ReviewRequestState::Open,
+                closed: None,
+                landed_as: None,
+            },
+            created_by: None,
+            title: None,
+            approved_by: vec![],
+            rejected_by: vec![],
+            paths: vec![],
+            changed: 0,
+            outcome: None,
+            verdicts: vec![],
+            closed_reason: None,
+            superseded_by: None,
+        });
+
+    let out = leep.ok(wc.path(), &["review", "reject", "7", "-m", "needs a test"]);
+    assert!(
+        out.starts_with(&format!("Rejected {short} as mock\n")),
+        "{out}"
+    );
+    assert!(out.contains("not yet approved for release:\n"), "{out}");
+    let status = leep.run(wc.path(), &["review", "status", short]);
+    assert_eq!(status.status.code(), Some(1));
+    let status = text(&status.stdout);
+    assert!(
+        status
+            .contains("  REJECTED a.txt  rejected by mock\n  rejected by mock: \"needs a test\"\n"),
+        "{status}"
+    );
+    let show = leep.ok(wc.path(), &["review", "show", "#7"]);
+    assert!(
+        show.contains("rejected by mock\n  rejected by mock: \"needs a test\"\n"),
+        "{show}"
+    );
+
+    let out = leep.ok(wc.path(), &["review", "approve", "#7"]);
+    assert!(out.ends_with("now approved for release\n"), "{out}");
+    let status = leep.ok(wc.path(), &["review", "status", short]);
+    assert!(!status.contains("needs a test"), "{status}");
+    let out = leep.ok(wc.path(), &["review", "approve", "#7", "--ref", "next"]);
+    assert!(out.ends_with("now approved for next\n"), "{out}");
+    // A changeset id with a request open for it is judged on the
+    // request's ref too, not on the reviewer's own working copy's.
+    let out = leep.ok(wc.path(), &["review", "approve", short]);
+    assert!(out.ends_with("now approved for release\n"), "{out}");
+    // `--ref` alone names the ref whose head is approved.
+    mock.data.lock().unwrap().refs.insert("feature".into(), id);
+    let out = leep.ok(wc.path(), &["review", "approve", "--ref", "feature"]);
+    assert!(
+        out.starts_with(&format!("Approved {short} as mock\n"))
+            && out.ends_with("now approved for release\n"),
+        "{out}"
+    );
+    // Without a revision or --ref there is nothing to approve.
+    assert_eq!(
+        leep.run(wc.path(), &["review", "approve"]).status.code(),
+        Some(2)
+    );
+    // With no open request the working copy's ref is the one left.
+    mock.data.lock().unwrap().review_requests[0].request.state = ReviewRequestState::Landed;
+    let out = leep.ok(wc.path(), &["review", "approve", short]);
+    assert!(out.ends_with("now approved for main\n"), "{out}");
+    // `#N` that names no request is not found, not a revision.
+    assert_eq!(
+        leep.run(wc.path(), &["review", "approve", "#9"])
+            .status
+            .code(),
         Some(4)
     );
 }

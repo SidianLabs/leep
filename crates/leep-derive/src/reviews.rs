@@ -11,7 +11,8 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use leep_core::review::{
-    check_comment, check_source, Review, ReviewSource, REVIEW_KIND, REVIEW_SOURCE_KIND,
+    check_comment, check_source, delegated_reviewer_key, DelegatedReviewer, Review, ReviewSource,
+    DELEGATED_REVIEWER_KIND, REVIEW_KIND, REVIEW_SOURCE_KIND,
 };
 use leep_core::{ChangesetId, Hash, Result};
 
@@ -81,6 +82,47 @@ impl Repo {
             Some(b) => Ok(Some(Review::decode(&b)?)),
             None => Ok(None),
         }
+    }
+
+    /// Record that delegated identity `r.name` reviewed here (ADR 0119),
+    /// keeping the later-expiring of this and any earlier record.
+    pub async fn note_delegated_reviewer(&self, r: &DelegatedReviewer) -> Result<()> {
+        let key = delegated_reviewer_key(&r.name);
+        let meta = self.meta();
+        if let Some(old) = meta.get_derived(DELEGATED_REVIEWER_KIND, &key).await? {
+            if DelegatedReviewer::decode(&old).is_ok_and(|o| o.expires >= r.expires) {
+                return Ok(());
+            }
+        }
+        meta.put_derived(DELEGATED_REVIEWER_KIND, &key, Bytes::from(r.encode()))
+            .await
+    }
+
+    /// Up to `limit` delegated identities that have reviewed here, in key
+    /// order. Rows that do not decode are skipped.
+    pub async fn delegated_reviewers(&self, limit: usize) -> Result<Vec<DelegatedReviewer>> {
+        let mut out = Vec::new();
+        let mut after = None;
+        while out.len() < limit {
+            let page = self
+                .meta()
+                .list_derived(DELEGATED_REVIEWER_KIND, after, 1000.min(limit))
+                .await?;
+            let Some((last, _)) = page.last() else {
+                break;
+            };
+            after = Some(*last);
+            let short = page.len() < 1000.min(limit);
+            out.extend(
+                page.into_iter()
+                    .filter_map(|(_, v)| DelegatedReviewer::decode(&v).ok()),
+            );
+            if short {
+                break;
+            }
+        }
+        out.truncate(limit);
+        Ok(out)
     }
 
     /// The stored reviews of each of `ids` by each of `reviewers`, read in

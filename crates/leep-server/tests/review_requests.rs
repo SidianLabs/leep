@@ -591,3 +591,249 @@ async fn landing_closes_the_request() {
         ["main"]
     );
 }
+
+/// A verdict is shown as the request's outcome, with a reject's reason, but
+/// does not close it: only a land or a withdrawal does (ADR 0109).
+#[tokio::test]
+async fn a_verdict_sets_the_outcome_and_leaves_the_request_open() {
+    let api = Api::new(true);
+    let head = api.seed_main(&[("OWNERS", "bob\n"), ("a", "1\n")]).await;
+    let c = api
+        .commit(Some("alice"), &[head], &[("a", "2\n")], "change a")
+        .await;
+    let r: CreateReviewRequestResponse = api.request("alice", c, &["bob"], "").await.ok();
+    let id = r.request.request.id;
+    assert_eq!(r.request.outcome, Some(ReviewOutcome::Pending));
+    assert!(r.request.verdicts.is_empty());
+    let review = |who: &'static str, verdict: Verdict, comment: &str| {
+        let api = &api;
+        let comment = comment.to_string();
+        async move {
+            let _: AddReviewResponse = api
+                .post(
+                    &format!("/v1/changesets/{c}/reviews"),
+                    Some(who),
+                    &AddReviewRequest {
+                        verdict,
+                        comment,
+                        reviewer: None,
+                        source: None,
+                    },
+                )
+                .await
+                .ok();
+        }
+    };
+    let get = || async {
+        let e: ReviewRequestEntry = api.get(&format!("/v1/review-requests/{id}")).await.ok();
+        e
+    };
+
+    review("bob", Verdict::Reject, "needs a test").await;
+    let e = get().await;
+    assert_eq!(e.request.state, ReviewRequestState::Open);
+    assert_eq!(e.outcome, Some(ReviewOutcome::Rejected));
+    assert_eq!(e.verdicts.len(), 1);
+    assert_eq!(
+        (e.verdicts[0].reviewer.as_str(), e.verdicts[0].verdict),
+        ("bob", Verdict::Reject)
+    );
+    assert_eq!(e.verdicts[0].comment, "needs a test");
+    assert!(e.verdicts[0].timestamp > 0);
+    // Still open, so the requester's own list and the open filter keep it.
+    assert_eq!(api.ids("requester=alice&open=true").await, [id]);
+
+    // Someone not asked approving does not make it approved; bob does.
+    review("bob", Verdict::Withdrawn, "").await;
+    review("carol", Verdict::Approve, "").await;
+    let e = get().await;
+    assert_eq!(e.outcome, Some(ReviewOutcome::Pending));
+    assert_eq!(e.verdicts.len(), 1, "withdrawn verdicts are not listed");
+    review("bob", Verdict::Approve, "ok").await;
+    let raw: serde_json::Value = api.get(&format!("/v1/review-requests/{id}")).await.json();
+    assert_eq!(raw["state"], "open");
+    assert_eq!(raw["outcome"], "approved");
+    assert_eq!(raw["verdicts"][0]["reviewer"], "bob");
+    assert_eq!(raw["verdicts"][0]["comment"], "ok");
+    assert_eq!(raw["verdicts"][1]["reviewer"], "carol");
+    assert!(raw["verdicts"][1].get("comment").is_none());
+    let listed = api.list("requester=alice").await;
+    assert_eq!(listed.requests[0].outcome, Some(ReviewOutcome::Approved));
+}
+
+impl Api {
+    async fn verdict(&self, x: ChangesetId, who: &str, verdict: Verdict) {
+        let _: AddReviewResponse = self
+            .post(
+                &format!("/v1/changesets/{x}/reviews"),
+                Some(who),
+                &AddReviewRequest {
+                    verdict,
+                    comment: String::new(),
+                    reviewer: None,
+                    source: None,
+                },
+            )
+            .await
+            .ok();
+    }
+}
+
+/// A request asking about work its requester changed since: superseded by
+/// the newer request, out of the inbox, and listed with why.
+#[tokio::test]
+async fn asking_again_after_more_work_supersedes_the_request() {
+    let api = Api::new(true);
+    let head = api.seed_main(&[("a", "0\n")]).await;
+    let c1 = api
+        .commit(Some("alice"), &[head], &[("a", "1\n")], "one")
+        .await;
+    let first: CreateReviewRequestResponse = api.request("alice", c1, &["bob"], "").await.ok();
+    // A creation time strictly after the request's, in whole seconds.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let c2 = api
+        .commit(Some("alice"), &[c1], &[("a", "2\n")], "two")
+        .await;
+    let second: CreateReviewRequestResponse = api.request("alice", c2, &["bob"], "").await.ok();
+    assert_eq!(
+        api.ids("reviewer=bob&open=true").await,
+        [second.request.request.id]
+    );
+    let all = api.list("requester=alice").await;
+    let old = all
+        .requests
+        .iter()
+        .find(|e| e.request.id == first.request.request.id)
+        .unwrap();
+    assert_eq!(old.request.state, ReviewRequestState::Withdrawn);
+    assert_eq!(old.closed_reason, Some(CloseReason::Superseded));
+    assert_eq!(old.superseded_by, Some(c2));
+    assert_eq!(old.request.landed_as, None);
+    let raw: serde_json::Value = api
+        .get(&format!("/v1/review-requests/{}", first.request.request.id))
+        .await
+        .json();
+    assert_eq!(raw["state"], "withdrawn", "what older clients read");
+    assert_eq!(raw["closed_reason"], "superseded");
+    assert_eq!(raw["superseded_by"], c2.to_string());
+}
+
+/// `unanswered` leaves out what the reviewer answered, and a request open
+/// to anyone once anyone answered it.
+#[tokio::test]
+async fn unanswered_leaves_out_answered_requests() {
+    let api = Api::new(true);
+    let head = api.seed_main(&[("a", "0\n"), ("b", "0\n")]).await;
+    let named = api
+        .commit(Some("alice"), &[head], &[("a", "1\n")], "named")
+        .await;
+    let anyone = api
+        .commit(Some("alice"), &[head], &[("b", "1\n")], "anyone")
+        .await;
+    let n: CreateReviewRequestResponse = api
+        .request("alice", named, &["bob", "carol"], "")
+        .await
+        .ok();
+    let a: CreateReviewRequestResponse = api.request("alice", anyone, &[], "").await.ok();
+    assert!(a.request.request.reviewers.is_empty());
+    let (n, a) = (n.request.request.id, a.request.request.id);
+    api.verdict(named, "bob", Verdict::Approve).await;
+    api.verdict(anyone, "bob", Verdict::Reject).await;
+    assert_eq!(api.ids("reviewer=carol&open=true").await, [a, n]);
+    assert_eq!(
+        api.ids("reviewer=carol&open=true&unanswered=true").await,
+        [n]
+    );
+    assert!(api
+        .ids("reviewer=bob&open=true&unanswered=true")
+        .await
+        .is_empty());
+    // A withdrawn verdict is no answer.
+    api.verdict(named, "bob", Verdict::Withdrawn).await;
+    assert_eq!(api.ids("reviewer=bob&unanswered=true").await, [n]);
+    let r = api.get("/v1/review-requests?unanswered=true").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+/// A waiting listing answers as soon as a request for the reviewer
+/// arrives, and with an empty page when the wait is over.
+#[tokio::test]
+async fn a_waiting_inbox_answers_when_a_request_arrives() {
+    let api = Arc::new(Api::new(true));
+    let head = api.seed_main(&[("a", "0\n")]).await;
+    let c = api
+        .commit(Some("alice"), &[head], &[("a", "1\n")], "c")
+        .await;
+    let started = std::time::Instant::now();
+    let empty = api.list("reviewer=bob&open=true&wait=1").await;
+    assert!(empty.requests.is_empty());
+    assert!(started.elapsed() >= Duration::from_millis(900));
+
+    let waiting = {
+        let api = api.clone();
+        tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let page = api
+                .list("reviewer=bob&open=true&unanswered=true&wait=20")
+                .await;
+            (page, started.elapsed())
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let made: CreateReviewRequestResponse = api.request("alice", c, &["bob"], "").await.ok();
+    let (page, took) = waiting.await.unwrap();
+    assert_eq!(page.requests.len(), 1);
+    assert_eq!(page.requests[0].request.id, made.request.request.id);
+    assert!(
+        took < Duration::from_secs(4),
+        "woken, not rechecked: {took:?}"
+    );
+
+    // Something listed already: no wait.
+    let started = std::time::Instant::now();
+    assert_eq!(api.ids("reviewer=bob&open=true&wait=20").await.len(), 1);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let r = api.get("/v1/review-requests?wait=-1").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+/// Past the server's expiry a request closes as expired and leaves the
+/// inbox; its requester may ask again.
+#[tokio::test]
+async fn an_unanswered_request_expires() {
+    use leep_core::review_request::NewReviewRequest;
+    let api = Api::new(true);
+    let _ = api.repo.clone().with_review_request_expiry(Some(3600));
+    let head = api.seed_main(&[("a", "0\n")]).await;
+    let c = api
+        .commit(Some("alice"), &[head], &[("a", "1\n")], "c")
+        .await;
+    let old = api
+        .repo
+        .meta()
+        .put_review_request(&NewReviewRequest {
+            changeset: c,
+            target_ref: "main".into(),
+            requester: "alice".into(),
+            reviewers: vec!["bob".into()],
+            message: String::new(),
+            created: leep_core::store::unix_now() - 3601,
+        })
+        .await
+        .unwrap();
+    assert!(api.ids("reviewer=bob&open=true").await.is_empty());
+    let e: ReviewRequestEntry = api
+        .get(&format!("/v1/review-requests/{}", old.id))
+        .await
+        .ok();
+    assert_eq!(e.request.state, ReviewRequestState::Withdrawn);
+    assert_eq!(e.closed_reason, Some(CloseReason::Expired));
+    assert_eq!((e.request.landed_as, e.superseded_by), (None, None));
+    assert_eq!(api.ids("state=withdrawn").await, [old.id]);
+    let again: CreateReviewRequestResponse = api.request("alice", c, &["bob"], "").await.ok();
+    assert!(!again.existing);
+    assert_eq!(
+        api.ids("reviewer=bob&open=true").await,
+        [again.request.request.id]
+    );
+}

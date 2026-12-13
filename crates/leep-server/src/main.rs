@@ -26,7 +26,7 @@ mod sweep_cli;
 mod upgrade_cli;
 
 #[derive(Parser)]
-#[command(version, about = "Leep HTTP server")]
+#[command(version = leep_core::build_version!(), about = "Leep HTTP server")]
 struct Args {
     /// Address to listen on.
     #[arg(long, env = "LEEP_LISTEN", default_value = "127.0.0.1:7070")]
@@ -251,7 +251,8 @@ struct Args {
     review_policy_file: Option<std::path::PathBuf>,
     /// JSON checks policy: per ref, the checks (CI) that must all pass
     /// before the server moves the ref's known-good `green/<ref>` there
-    /// (ADR 0091). Needs --tokens-file, whose `checks` say which tokens may
+    /// (ADR 0091); `patterns` (such as `review/*`) only report missing
+    /// checks. Needs --tokens-file, whose `checks` say which tokens may
     /// post which results. Read at startup and on SIGHUP.
     #[arg(long, env = "LEEP_CHECKS_POLICY_FILE")]
     checks_policy_file: Option<std::path::PathBuf>,
@@ -653,11 +654,25 @@ struct Args {
     /// 410 and resyncs from state.
     #[arg(long, env = "LEEP_EVENTS_RETENTION", default_value = "24h", value_parser = parse_grace)]
     events_retention: std::time::Duration,
+    /// How long a review request stays open before it is closed as
+    /// expired (shown as withdrawn, reason expired) and leaves every inbox:
+    /// requests nobody answers otherwise wait forever and count toward their
+    /// requester's open limit. `off` keeps them open until they land or are
+    /// withdrawn.
+    #[arg(long, env = "LEEP_REVIEW_REQUEST_EXPIRY", default_value = "3d", value_parser = parse_duration_or_off)]
+    review_request_expiry: DurationOrOff,
     /// The ref work lands on when it names none: a session that never said
     /// its target ref (an inferred session from an older client) hears of
     /// lands here (ADR 0096).
     #[arg(long, env = "LEEP_DEFAULT_REF", default_value = "main")]
     default_ref: String,
+    /// How long an idle session may stay quiet before it is stale: `leep
+    /// who` lists it as stale, and it raises no path notices (its claims
+    /// included), though it lives until it expires (24h). Sessions of agents
+    /// that died or moved on otherwise warn everyone near their claims for
+    /// a day. `off` keeps idle sessions warning until they expire.
+    #[arg(long, env = "LEEP_SESSION_STALE_AFTER", default_value = "2h", value_parser = parse_duration_or_off)]
+    session_stale_after: DurationOrOff,
     /// Leave a create's tree nodes out of the blob store and derive them
     /// when read (ADR 0069): a create then writes no tree node, and a land
     /// stores the tree of a changeset the ref moves to as it is. The answers
@@ -761,6 +776,13 @@ enum NotesCmd {
 enum Cmd {
     /// Read a token from stdin and print its `blake3:` digest.
     HashToken,
+    /// Create the key pair that signs login tokens (ADR 0117): writes the
+    /// private key to FILE (owner-only, never overwritten) and prints the
+    /// public key for the tokens file's `signed.keys`.
+    GenSigningKey {
+        /// Where to write the private key, e.g. beside the tokens file.
+        file: std::path::PathBuf,
+    },
     /// Print a fresh random token (once) and its tokens-file entry.
     GenToken {
         /// Name recorded in the file and in logs.
@@ -1913,6 +1935,23 @@ fn run_command(cmd: Cmd) -> anyhow::Result<()> {
         | Cmd::UpgradeIndex(_) => {
             unreachable!("handled in main")
         }
+        Cmd::GenSigningKey { file } => {
+            let (secret, public) =
+                leep_server::signed::generate_key().map_err(anyhow::Error::msg)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            let mut f = opts
+                .open(&file)
+                .with_context(|| format!("creating {} (it must not exist)", file.display()))?;
+            std::io::Write::write_all(&mut f, format!("{secret}\n").as_bytes())?;
+            outln!("{public}");
+            eprintln!(
+                "Wrote the private key to {}. Add the public key above to `signed.keys` in the tokens file of every server.",
+                file.display()
+            );
+        }
         Cmd::GenToken {
             name,
             role,
@@ -2559,10 +2598,18 @@ async fn run() -> anyhow::Result<()> {
     check_events_retention(args.events_retention).map_err(anyhow::Error::msg)?;
     repo = repo
         .with_notices(args.notices == Switch::On)
-        .with_events_retention(args.events_retention.as_secs() as i64);
+        .with_events_retention(args.events_retention.as_secs() as i64)
+        .with_review_request_expiry(match args.review_request_expiry {
+            DurationOrOff::Off => None,
+            DurationOrOff::For(d) => Some(d.as_secs().max(1) as i64),
+        });
     leep_core::refname::validate(&args.default_ref)
         .map_err(|e| anyhow::anyhow!("--default-ref: {e}"))?;
     repo = repo.with_default_ref(&args.default_ref);
+    repo = repo.with_session_stale_after(match args.session_stale_after {
+        DurationOrOff::Off => 0,
+        DurationOrOff::For(d) => d.as_secs().max(1) as i64,
+    });
     if repo.coord().is_some() {
         tracing::info!(
             notices = args.notices == Switch::On,
@@ -3161,6 +3208,12 @@ fn log_config(c: &RuntimeConfig) {
     }
     if let Some(p) = &c.checks {
         tracing::info!(green = ?p.green_refs(), "known-good refs move on passing checks");
+        if !p.patterns.is_empty() {
+            tracing::info!(
+                patterns = ?p.patterns.keys().collect::<Vec<_>>(),
+                "refs matching these patterns report their missing required checks"
+            );
+        }
     }
 }
 

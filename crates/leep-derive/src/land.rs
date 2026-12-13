@@ -2242,6 +2242,26 @@ impl Repo {
         policy: ConflictPolicy,
         deadline: ReplayDeadline<'_>,
     ) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, LandResponse>> {
+        // Strict judges a stack as a whole: a member that made the head's
+        // own change passes alone, and a later member could then change the
+        // path again on top of it.
+        if policy == ConflictPolicy::Strict && stack.len() > 1 {
+            let m = self
+                .merge_trees_as(
+                    self.tree_or_empty(fork).await?,
+                    self.root_tree(head).await?,
+                    self.root_tree(cs).await?,
+                    policy,
+                )
+                .await?;
+            if !m.conflicts.is_empty() {
+                return Ok(Err(LandResponse::Conflicts {
+                    onto: head,
+                    conflicts: m.conflicts,
+                    clean: m.changes,
+                }));
+            }
+        }
         let mut onto = head;
         let mut pairs = Vec::with_capacity(stack.len());
         for &id in stack.iter().rev() {

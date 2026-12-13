@@ -27,6 +27,17 @@ pub struct Data {
     pub corrupt: HashSet<Hash>,
     /// Blobs the server answers 500 for, like a failing backend.
     pub fail_blobs: HashSet<Hash>,
+    /// Blobs the server answers 500 for this many more times before it
+    /// answers their bytes, like a transient fault.
+    pub flaky_blobs: HashMap<Hash, usize>,
+    /// The hash of every blob download asked for, in order.
+    pub blob_gets: Vec<Hash>,
+    /// Hold every blob download this long before answering, like a slow
+    /// link, so tests can see how many the client keeps in flight.
+    pub blob_delay: Option<std::time::Duration>,
+    /// Blob downloads being answered now, and the most there have been.
+    pub blob_gets_in_flight: usize,
+    pub max_blob_gets_in_flight: usize,
     /// Every hash received by `PUT /v1/blobs/{hash}`, in order.
     pub puts: Vec<Hash>,
     /// Answer 500 to every blob upload once this many have been stored, to
@@ -73,6 +84,9 @@ pub struct Data {
     pub log_heads: Vec<String>,
     /// `(changeset, verdict)` of every review posted, by reviewer `mock`.
     pub reviews: Vec<(ChangesetId, leep_core::review::Verdict)>,
+    /// The comment of each entry of `reviews`, in the same order, for
+    /// `GET /v1/changesets/{id}/reviews`.
+    pub review_comments: Vec<String>,
     /// Write land conflicts diff3 style, with the base between the sides as
     /// `||||||| original`, as the real server does.
     pub diff3: bool,
@@ -94,6 +108,20 @@ pub struct Data {
     /// Review requests `GET /v1/review-requests` lists (by `changeset`
     /// only) and `GET /v1/review-requests/{id}` answers.
     pub review_requests: Vec<ReviewRequestEntry>,
+    /// Every `POST /v1/notes` body, in order; `GET /v1/notes` lists them.
+    pub notes: Vec<AddNoteRequest>,
+    /// The query of every `GET /v1/notes`, in order.
+    pub note_queries: Vec<HashMap<String, String>>,
+    /// Judge note staleness only at refs, as a server before ADR 0115: a
+    /// `ref=` that is a changeset id is 404.
+    pub notes_refs_only: bool,
+    /// Advertise `blob-batch` in `GET /v1/ready` and answer `POST
+    /// /v1/blobs/batch` (ADR 0111). Off, the mock is an older server.
+    pub batch: bool,
+    /// Most blobs one batch answer carries, to make the client ask again.
+    pub batch_cap: Option<usize>,
+    /// The hashes of every batch request received.
+    pub batches: Vec<Vec<Hash>>,
 }
 
 pub type Shared = Arc<Mutex<Data>>;
@@ -213,6 +241,9 @@ pub struct Tokens {
     pub read: &'static str,
 }
 
+/// The token the auth gate answers "token expired" for.
+pub const EXPIRED_TOKEN: &str = "expired-token";
+
 /// Mirrors the real server: 401 without a valid token, 403 for a read token
 /// on anything but GET and `POST /v1/blobs/missing`.
 async fn gate(
@@ -234,6 +265,12 @@ async fn gate(
         Some(g) if g == t.read => {
             err(StatusCode::FORBIDDEN, "token lacks write access").into_response()
         }
+        // A token past its expiry, as servers before error codes say it.
+        Some(EXPIRED_TOKEN) => err(
+            StatusCode::UNAUTHORIZED,
+            "authentication required: token expired",
+        )
+        .into_response(),
         _ => err(StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response(),
     }
 }
@@ -260,7 +297,10 @@ impl Mock {
                 "/v1/changesets/{id}/signatures",
                 post(add_signature).get(list_signatures),
             )
-            .route("/v1/changesets/{id}/reviews", post(add_review))
+            .route(
+                "/v1/changesets/{id}/reviews",
+                post(add_review).get(list_reviews),
+            )
             .route("/v1/changesets/{id}/review-status", get(review_status))
             .route("/v1/refs", get(list_refs))
             .route("/v1/refs/{*name}", get(get_ref).post(cas_ref))
@@ -278,7 +318,11 @@ impl Mock {
             .route("/v1/search/{id}", get(search))
             .route("/v1/land", post(land))
             .route("/v1/review-requests", get(list_review_requests))
-            .route("/v1/review-requests/{id}", get(get_review_request));
+            .route("/v1/review-requests/{id}", get(get_review_request))
+            .route("/v1/notes", get(list_notes).post(add_note))
+            .route("/v1/ready", get(ready))
+            .route("/v1/whoami", get(whoami))
+            .route("/v1/blobs/batch", post(blob_batch));
         let app = match tokens {
             Some(t) => router.layer(axum::middleware::from_fn_with_state(t, gate)),
             None => router,
@@ -370,6 +414,11 @@ fn err(code: StatusCode, msg: &str) -> (StatusCode, Json<ErrorResponse>) {
     (code, Json(ErrorResponse::new(msg)))
 }
 
+/// One fixed identity: the mock checks tokens only at its gate.
+async fn whoami() -> Json<serde_json::Value> {
+    Json(serde_json::json!({"name": "mock", "role": "write", "kind": "user"}))
+}
+
 async fn missing(
     State(s): State<Shared>,
     Json(r): Json<MissingBlobsRequest>,
@@ -411,7 +460,22 @@ async fn get_blob(
     let h: Hash = hash
         .parse()
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad hash"))?;
-    let d = s.lock().unwrap();
+    let delay = {
+        let mut d = s.lock().unwrap();
+        d.blob_gets_in_flight += 1;
+        d.max_blob_gets_in_flight = d.max_blob_gets_in_flight.max(d.blob_gets_in_flight);
+        d.blob_delay
+    };
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
+    }
+    let mut d = s.lock().unwrap();
+    d.blob_gets_in_flight -= 1;
+    d.blob_gets.push(h);
+    if let Some(n) = d.flaky_blobs.get_mut(&h).filter(|n| **n > 0) {
+        *n -= 1;
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "blob store hiccup"));
+    }
     if d.corrupt.contains(&h) {
         return Ok(b"definitely not the right bytes".to_vec());
     }
@@ -461,7 +525,11 @@ async fn add_review(
     if !d.changesets.contains_key(&id) {
         return Err(err(StatusCode::NOT_FOUND, "no such changeset"));
     }
+    // Tests may push to `reviews` alone; keep the comments in step.
+    let n = d.reviews.len();
+    d.review_comments.resize(n, String::new());
     d.reviews.push((id, req.verdict));
+    d.review_comments.push(req.comment.clone());
     let taken_back = if req.verdict == leep_core::review::Verdict::Approve {
         vec![]
     } else {
@@ -473,6 +541,31 @@ async fn add_review(
         on_refs: on_refs(&d, id),
         taken_back,
     }))
+}
+
+/// The newest verdict reviewer `mock` posted on the changeset, if any.
+async fn list_reviews(State(s): State<Shared>, Path(id): Path<String>) -> Resp<ReviewsResponse> {
+    let id: ChangesetId = id
+        .parse()
+        .map_err(|_| err(StatusCode::BAD_REQUEST, "bad id"))?;
+    let d = s.lock().unwrap();
+    let reviews = d
+        .reviews
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, (c, _))| *c == id)
+        .map(|(i, (_, verdict))| {
+            ReviewEntry::from(leep_core::review::Review {
+                reviewer: "mock".into(),
+                verdict: *verdict,
+                comment: d.review_comments.get(i).cloned().unwrap_or_default(),
+                timestamp: 0,
+            })
+        })
+        .into_iter()
+        .collect();
+    Ok(Json(ReviewsResponse { reviews, via: None }))
 }
 
 fn on_refs(d: &Data, id: ChangesetId) -> Vec<String> {
@@ -1624,4 +1717,111 @@ async fn get_review_request(
         .cloned()
         .map(Json)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such review request"))
+}
+
+/// A note as the server would answer it; only what the CLI shows matters.
+fn note_entry(id: u64, req: &AddNoteRequest) -> NoteEntry {
+    NoteEntry {
+        id,
+        kind: req.kind.clone(),
+        trust: "agent".into(),
+        endorsed_by: None,
+        endorsed_at: None,
+        endorsed: false,
+        stale: None,
+        state: "open".into(),
+        principal: "ada".into(),
+        anchor_type: req.anchor.kind.clone(),
+        at: req.at.as_deref().and_then(|a| a.parse().ok()),
+        lines: req.lines,
+        session: None,
+        created: 1,
+        expires: None,
+        superseded_by: None,
+        reported_by: None,
+        bytes: (req.title.len() + req.body.len()) as u64,
+        untrusted: NoteText {
+            title: req.title.clone(),
+            body: req.body.clone(),
+            anchor: req.anchor.value.clone(),
+            agent_model: req.agent_model.clone(),
+        },
+    }
+}
+
+/// Like the real server, takes only a full id as a changeset anchor.
+async fn add_note(State(s): State<Shared>, Json(req): Json<AddNoteRequest>) -> Resp<NoteEntry> {
+    if req.anchor.kind == "changeset"
+        && !(req.anchor.value.len() == 64 && req.anchor.value.parse::<ChangesetId>().is_ok())
+    {
+        let msg = format!("revision {:?}", req.anchor.value);
+        return Err(err(StatusCode::NOT_FOUND, &msg));
+    }
+    let mut d = s.lock().unwrap();
+    d.notes.push(req.clone());
+    Ok(Json(note_entry(d.notes.len() as u64, &req)))
+}
+
+async fn list_notes(
+    State(s): State<Shared>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Resp<NotesResponse> {
+    let mut d = s.lock().unwrap();
+    d.note_queries.push(q.clone());
+    if d.notes_refs_only
+        && q.get("ref")
+            .is_some_and(|r| r.parse::<ChangesetId>().is_ok())
+    {
+        let msg = format!("ref {:?}", q["ref"]);
+        return Err(err(StatusCode::NOT_FOUND, &msg));
+    }
+    let notes = d
+        .notes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            q.get("changeset")
+                .is_none_or(|c| n.anchor.kind == "changeset" && *c == n.anchor.value)
+        })
+        .map(|(i, n)| note_entry(i as u64 + 1, n))
+        .collect();
+    Ok(Json(NotesResponse { notes, next: None }))
+}
+
+/// 404 unless `batch` is on, like a server from before `/v1/ready` named
+/// features; with it, ready and naming `blob-batch`.
+async fn ready(State(s): State<Shared>) -> Resp<ReadyResponse> {
+    if !s.lock().unwrap().batch {
+        return Err(err(StatusCode::NOT_FOUND, "no such route"));
+    }
+    Ok(Json(ReadyResponse {
+        status: "ready".into(),
+        failed: vec![],
+        features: vec![FEATURE_BLOB_BATCH.into()],
+    }))
+}
+
+/// `POST /v1/blobs/batch`: corrupt blobs get garbage, `fail_blobs` are
+/// answered (only per-blob GETs fail), at most `batch_cap` blobs.
+async fn blob_batch(
+    State(s): State<Shared>,
+    Json(req): Json<BlobBatchRequest>,
+) -> Result<Vec<u8>, (StatusCode, Json<ErrorResponse>)> {
+    let mut d = s.lock().unwrap();
+    if !d.batch {
+        return Err(err(StatusCode::NOT_FOUND, "no such route"));
+    }
+    d.batches.push(req.hashes.clone());
+    let mut out = leep_core::blob_batch::Encoder::new();
+    for (sent, h) in req.hashes.iter().enumerate() {
+        if d.batch_cap.is_some_and(|c| sent >= c) {
+            break;
+        }
+        match d.blobs.get(h) {
+            None => out.missing(h),
+            Some(_) if d.corrupt.contains(h) => out.blob(h, b"definitely not the right bytes"),
+            Some(b) => out.blob(h, b),
+        }
+    }
+    Ok(out.finish())
 }

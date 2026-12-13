@@ -7,8 +7,10 @@
 // reader of stdout has gone instead of panicking like `println!`.
 #![warn(clippy::print_stdout)]
 
+pub mod agent_env;
 pub mod bisect;
 pub mod cache;
+pub mod cache_gc;
 pub mod cli;
 pub mod client;
 pub mod commands;
@@ -19,8 +21,12 @@ pub mod help;
 pub mod identity;
 pub mod markers;
 pub mod materialize;
+pub mod notices;
 pub mod overlay;
+pub mod paths;
+pub mod release;
 pub mod sign;
+pub mod skew;
 pub mod snapshot;
 pub mod state;
 pub mod status;

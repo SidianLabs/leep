@@ -1,14 +1,19 @@
 //! One module per command family. Commands return the process exit code.
 
+pub mod agent;
 pub mod amend;
+pub mod auth;
+pub mod auth_device;
 pub mod bisect;
 pub mod branch;
+pub mod cache;
 pub mod checkout;
 pub mod checks;
 pub mod commit;
 pub mod config;
 pub mod context;
 pub mod diff;
+pub mod env;
 pub mod history;
 pub mod init;
 pub mod integrate;
@@ -29,6 +34,7 @@ pub mod search;
 pub mod session;
 pub mod stash;
 pub mod status;
+pub mod upgrade;
 pub mod watch;
 
 use leep_core::outln;
@@ -39,6 +45,13 @@ use crate::cache::Cache;
 use crate::client::Client;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::state::WorkCopy;
+
+/// `@` in a working copy that has no changeset yet (an empty repository).
+fn no_base() -> CliError {
+    CliError::user("`@` names nothing yet: this working copy has no base changeset").with_hint(
+        "commit something first (`leep commit -m MSG`), or name a ref or id instead of `@`",
+    )
+}
 
 /// Everything a working-copy command needs.
 pub struct Ctx {
@@ -113,7 +126,11 @@ impl Ctx {
             Ok(())
         } else {
             Err(CliError::user(
-                "working copy has uncommitted changes (commit them, or use --force where supported)",
+                "working copy has uncommitted changes, and this command would overwrite them",
+            )
+            .with_hint(
+                "`leep status` lists them; `leep commit -m MSG` records them, `leep stash` \
+                 sets them aside, or pass --force where the command takes it to drop them",
             ))
         }
     }
@@ -159,9 +176,7 @@ impl Remote<'_> {
     pub fn resolve(&self, rev: &str) -> Result<ChangesetId> {
         let (base, suffix) = leep_core::revision::split(rev);
         if base == "@" {
-            let id = self
-                .base
-                .ok_or_else(|| CliError::user("working copy has no base changeset yet"))?;
+            let id = self.base.ok_or_else(no_base)?;
             if suffix.is_empty() {
                 return Ok(id);
             }
@@ -194,9 +209,7 @@ impl Remote<'_> {
         };
         let (base, suffix) = leep_core::revision::split(rev);
         if base == "@" {
-            let id = self
-                .base
-                .ok_or_else(|| CliError::user("working copy has no base changeset yet"))?;
+            let id = self.base.ok_or_else(no_base)?;
             if suffix.is_empty() {
                 return Ok(Head::Id(id));
             }
@@ -247,4 +260,45 @@ impl Remote<'_> {
 pub fn print_json<T: Serialize>(v: &T) -> Result<()> {
     outln!("{}", serde_json::to_string_pretty(v)?);
     Ok(())
+}
+
+/// The message from repeated `-m`, joined as git does: each value is a
+/// paragraph, separated by a blank line, so `-m SUBJECT -m BODY` works.
+/// One value is kept as given; with several, trailing whitespace of each is
+/// trimmed and empty ones are dropped, so no paragraph break doubles up.
+/// `None` when no `-m` was given.
+pub fn paragraphs(parts: &[String]) -> Option<String> {
+    match parts {
+        [] => None,
+        [one] => Some(one.clone()),
+        _ => Some(
+            parts
+                .iter()
+                .map(|p| p.trim_end())
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paragraphs;
+
+    fn p(parts: &[&str]) -> Option<String> {
+        paragraphs(&parts.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn repeated_messages_become_paragraphs() {
+        assert_eq!(p(&[]), None);
+        assert_eq!(p(&["only\n"]), Some("only\n".into()));
+        assert_eq!(p(&[""]), Some(String::new()));
+        assert_eq!(p(&["cli: x", "why"]), Some("cli: x\n\nwhy".into()));
+        assert_eq!(
+            p(&["cli: x\n", "", "a\nb\n\n", "c"]),
+            Some("cli: x\n\na\nb\n\nc".into())
+        );
+    }
 }

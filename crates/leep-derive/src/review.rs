@@ -631,8 +631,8 @@ impl Repo {
     ///   byte for byte what was reviewed and the base did not move under it;
     /// - with `merges`, **rebased**: the base moved, and `id`'s new content
     ///   is exactly what the server's rebase of `from`'s change onto `id`'s
-    ///   first parent makes (`diffy::merge(from's old, id's old, from's
-    ///   new)`, clean); or **union**: that merge conflicts only where both
+    ///   first parent makes (the shared three-way text merge of from's old,
+    ///   id's old and from's new, clean); or **union**: that merge conflicts only where both
     ///   sides inserted lines at one place, and `id` keeps both insertions,
     ///   one side's first in every region. Text files on both sides with
     ///   one kind throughout (no symlinks, no kind change), each at most

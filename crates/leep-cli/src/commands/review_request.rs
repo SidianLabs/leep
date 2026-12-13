@@ -2,13 +2,15 @@
 //! ask for a review through the server and see what waits for you
 //! (ADR 0086).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::Args;
 use leep_core::api::{
-    CreateReviewRequest, ReviewRequestEntry, ReviewRequestState, ReviewRequestsResponse,
+    CloseReason, CreateReviewRequest, ReviewOutcome, ReviewRequestEntry, ReviewRequestState,
+    ReviewRequestsResponse,
 };
 use leep_core::outln;
+use leep_core::review::Verdict;
 
 use super::review::Backoff;
 use super::{print_json, Remote};
@@ -23,9 +25,9 @@ pub struct RequestArgs {
     /// of the paths still waiting for approval, else anyone who may review.
     #[arg(long = "to", value_name = "NAME")]
     pub to: Vec<String>,
-    /// A note for the reviewers.
-    #[arg(short = 'm', long)]
-    pub message: Option<String>,
+    /// A note for the reviewers; repeat for more paragraphs.
+    #[arg(short = 'm', long, value_name = "MESSAGE")]
+    pub message: Vec<String>,
     /// Ref the changeset is meant to land on (default: the target ref).
     #[arg(long = "ref")]
     pub target_ref: Option<String>,
@@ -46,16 +48,23 @@ pub struct InboxArgs {
     /// Requests you made, instead of the ones waiting for you.
     #[arg(long)]
     pub mine: bool,
-    /// Include closed requests (landed or withdrawn) and, without --mine,
-    /// the ones you already approved or rejected.
+    /// Include closed requests (landed, withdrawn, superseded or expired)
+    /// and, without --mine, the ones already answered.
     #[arg(long)]
     pub all: bool,
     /// Show at most this many (default 50).
     #[arg(short = 'n', long, value_name = "N")]
     pub limit: Option<usize>,
-    /// Wait until something is listed, up to SECS (default 3600; 0 means
+    /// Only requests made within this long (`90m`, `24h`, `7d`; 0: any
+    /// age). Default with --mine: 24h, so old asks you forgot do not bury
+    /// today's; --all lifts it. Without --mine: any age, since what waits
+    /// for you waits however old it is.
+    #[arg(long, value_name = "AGE", value_parser = crate::cli::parse_secs)]
+    pub since: Option<u64>,
+    /// Block until something is listed, up to SECS (default 3600; 0 means
     /// no limit): exit 0 with the list, or 7 (nothing yet) when the time
-    /// runs out. `--wait SECS` works too.
+    /// runs out. The server holds each ask until a request arrives, so this
+    /// does not poll. `--wait SECS` works too.
     #[arg(
         long,
         value_name = "SECS",
@@ -82,7 +91,7 @@ pub fn request(r: &Remote, args: &RequestArgs) -> Result<i32> {
             changeset: id,
             target_ref: target.to_string(),
             reviewers: args.to.clone(),
-            message: args.message.clone().unwrap_or_default(),
+            message: super::paragraphs(&args.message).unwrap_or_default(),
         })
         .map_err(unsupported)?;
     let q = &resp.request.request;
@@ -94,6 +103,19 @@ pub fn request(r: &Remote, args: &RequestArgs) -> Result<i32> {
     } else {
         for line in requested_lines(&resp.request, resp.existing, args.wait.is_some()) {
             outln!("{line}");
+        }
+        // Who will see it: a reviewer is a principal, and any of its
+        // sessions reads the same inbox. One with no live session may not
+        // look for a long time (ADR 0112).
+        for name in &q.reviewers {
+            let live = r
+                .client
+                .sessions(&[("principal", name.clone()), ("limit", "20".into())])
+                .ok()
+                .map(|resp| resp.sessions);
+            if let Some(live) = live {
+                outln!("{}", reviewer_line(name, &live));
+            }
         }
     }
     match args.wait {
@@ -132,37 +154,81 @@ pub fn requested_lines(e: &ReviewRequestEntry, existing: bool, waiting: bool) ->
     out
 }
 
+/// How far back `review inbox --mine` looks unless told otherwise.
+pub const MINE_SINCE_SECS: u64 = 24 * 60 * 60;
+
+/// The `--since` window in seconds, if any: given, else [`MINE_SINCE_SECS`]
+/// for `--mine` without `--all`; 0 means none.
+pub fn since_window(args: &InboxArgs) -> Option<u64> {
+    let window = match args.since {
+        Some(s) => s,
+        None if args.mine && !args.all => MINE_SINCE_SECS,
+        None => 0,
+    };
+    (window > 0).then_some(window)
+}
+
+/// `30m`, `24h`, `7d`: a window as said back to the user.
+fn window_text(secs: u64) -> String {
+    match secs {
+        s if s % 86_400 == 0 => format!("{}d", s / 86_400),
+        s if s % 3_600 == 0 => format!("{}h", s / 3_600),
+        s if s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
 pub fn inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
-    let me = r
-        .client
-        .whoami()?
-        .name
-        .ok_or_else(|| CliError::user("review requests need a token: set LEEP_TOKEN"))?;
+    let me = r.client.whoami()?.name.ok_or_else(|| {
+        CliError::new(
+            crate::error::ErrorKind::Auth,
+            "review requests need a token, and none is set",
+        )
+        .with_hint(
+            "log in with `leep auth login` (or set LEEP_TOKEN); `leep whoami` shows what is used",
+        )
+    })?;
+    let window = since_window(args);
+    let cutoff = window.map(|w| now_secs().saturating_sub(w as i64));
     let (resp, hidden, code) = match args.wait {
         None => {
-            let (resp, hidden) = inbox_page(r, args, &me)?;
+            let (resp, hidden) = inbox_page(r, args, &me, cutoff)?;
             (resp, hidden, exit::OK)
         }
-        Some(secs) => wait_for_inbox(r, args, &me, &Backoff::waiting(secs))?,
+        Some(secs) => wait_for_inbox(r, args, &me, cutoff, &Backoff::waiting(secs))?,
     };
+    let (hidden, older) = hidden;
     if r.json {
         print_json(&resp)?;
         return Ok(code);
     }
     if resp.requests.is_empty() {
+        let within = window.map_or(String::new(), |w| {
+            format!(" from the last {}", window_text(w))
+        });
         outln!(
             "{}",
             match (args.mine, args.all) {
-                (true, false) => "You have no open review requests.",
-                (true, true) => "You have made no review requests.",
-                (false, false) => "No review requests are waiting for you.",
-                (false, true) => "No review requests name you.",
+                (true, false) => format!("You have no open review requests{within}."),
+                (true, true) => format!("You have made no review requests{within}."),
+                (false, false) => format!("No review requests{within} are waiting for you."),
+                (false, true) => format!("No review requests{within} name you."),
             }
         );
     }
     for e in &resp.requests {
         for line in entry_lines(e, Some(&me)) {
             outln!("{line}");
+        }
+        // Why it was rejected, so the author need not ask `review list`.
+        // entry_lines already says so from the entry's verdicts; a server
+        // too old to send them gets one more call, only for rejected rows.
+        if !e.rejected_by.is_empty() && !e.verdicts.iter().any(|v| v.verdict == Verdict::Reject) {
+            if let Ok(reviews) = r.client.reviews(&e.request.changeset) {
+                for line in rejection_lines(e, &super::review::reject_reasons(&reviews)) {
+                    outln!("{line}");
+                }
+            }
         }
     }
     if hidden > 0 {
@@ -171,23 +237,54 @@ pub fn inbox(r: &Remote, args: &InboxArgs) -> Result<i32> {
             plural(hidden, "request")
         );
     }
+    if older {
+        let w = window.map_or(String::new(), window_text);
+        outln!("(requests older than {w} not shown; `--since 7d`, or --all, shows them)");
+    }
     if resp.next.is_some() {
         outln!("(more requests follow; run again with -n larger)");
     }
     Ok(code)
 }
 
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 /// One page of the inbox, without the requests `me` already answered
-/// (unless `--mine` or `--all`), and how many those were.
-fn inbox_page(r: &Remote, args: &InboxArgs, me: &str) -> Result<(ReviewRequestsResponse, usize)> {
-    waiting_requests(
+/// (unless `--mine` or `--all`) or made before `cutoff`: how many answered
+/// ones were left out, and whether older ones were.
+fn inbox_page(
+    r: &Remote,
+    args: &InboxArgs,
+    me: &str,
+    cutoff: Option<i64>,
+) -> Result<(ReviewRequestsResponse, (usize, bool))> {
+    let (resp, hidden, older) = recent_requests(
         r.client,
         me,
         args.mine,
         args.all,
         args.limit.unwrap_or(DEFAULT_INBOX),
+        cutoff,
     )
-    .map_err(unsupported)
+    .map_err(unsupported)?;
+    Ok((resp, (hidden, older)))
+}
+
+/// [`waiting_requests`] without those made before `cutoff` (unix seconds),
+/// and whether any such were met.
+pub fn recent_requests(
+    client: &crate::client::Client,
+    me: &str,
+    mine: bool,
+    all: bool,
+    limit: usize,
+    cutoff: Option<i64>,
+) -> Result<(ReviewRequestsResponse, usize, bool)> {
+    listed_requests(client, me, mine, all, limit, None, cutoff)
 }
 
 /// Requests listed per inbox when no limit is given.
@@ -208,6 +305,25 @@ pub fn waiting_requests(
     all: bool,
     limit: usize,
 ) -> Result<(ReviewRequestsResponse, usize)> {
+    let (resp, hidden, _) = listed_requests(client, me, mine, all, limit, None, None)?;
+    Ok((resp, hidden))
+}
+
+/// [`waiting_requests`], asking the server to hold the first page up to
+/// `wait` until it lists something and, for the inbox, to leave out what
+/// `me` answered (`unanswered`). A server from before that answers at once
+/// with every open request, and this filters them as before. Requests made
+/// before `cutoff` (unix seconds) are left out; listings are newest first,
+/// so the first one ends the listing, and the third value says one was met.
+fn listed_requests(
+    client: &crate::client::Client,
+    me: &str,
+    mine: bool,
+    all: bool,
+    limit: usize,
+    wait: Option<Duration>,
+    cutoff: Option<i64>,
+) -> Result<(ReviewRequestsResponse, usize, bool)> {
     let limit = limit.max(1);
     let mut base = vec![(if mine { "requester" } else { "reviewer" }, me.to_string())];
     if !all {
@@ -215,6 +331,12 @@ pub fn waiting_requests(
     }
     base.push(("limit", limit.to_string()));
     let filter = !mine && !all;
+    if let Some(w) = wait {
+        base.push(("wait", (w.as_secs_f64().ceil() as u64).max(1).to_string()));
+        if filter {
+            base.push(("unanswered", "true".into()));
+        }
+    }
     let mut out = ReviewRequestsResponse {
         requests: Vec::new(),
         next: None,
@@ -227,7 +349,13 @@ pub fn waiting_requests(
             query.push(("before", b.to_string()));
         }
         let page = client.review_requests(&query)?;
+        // Only the first page waits.
+        query_wait_done(&mut base);
         for e in page.requests {
+            if cutoff.is_some_and(|c| e.request.created < c) {
+                out.next = None;
+                return Ok((out, hidden, true));
+            }
             // What waits for you is what you have not answered yet. A
             // withdrawn verdict is no answer, so the request comes back.
             if filter && answered_by(&e, me) {
@@ -237,7 +365,7 @@ pub fn waiting_requests(
             } else {
                 // A whole page was not needed: more may follow from here.
                 out.next = out.requests.last().map(|e| e.request.id);
-                return Ok((out, hidden));
+                return Ok((out, hidden, false));
             }
         }
         out.next = page.next;
@@ -249,26 +377,51 @@ pub fn waiting_requests(
             None => break,
         }
     }
-    Ok((out, hidden))
+    Ok((out, hidden, false))
 }
 
+fn query_wait_done(q: &mut Vec<(&str, String)>) {
+    q.retain(|(k, _)| *k != "wait");
+}
+
+/// Longest one waiting listing asks the server to hold; servers cap it at
+/// their long-poll bound (30 s by default) anyway.
+const LONG_POLL: Duration = Duration::from_secs(30);
+
 /// `--wait`: ask until a page lists something (exit 0) or the limit passes
-/// (exit 7, nothing yet, with the last, empty, page), backing off as `review status
-/// --wait` does.
+/// (exit 7, nothing yet, with the last, empty, page). Each ask waits on the
+/// server until a request arrives (long-poll); a server that answers at
+/// once (one from before `wait`) is asked again with the backoff of
+/// `review status --wait`.
 fn wait_for_inbox(
     r: &Remote,
     args: &InboxArgs,
     me: &str,
+    cutoff: Option<i64>,
     b: &Backoff,
-) -> Result<(ReviewRequestsResponse, usize, i32)> {
+) -> Result<(ReviewRequestsResponse, (usize, bool), i32)> {
     let start = Instant::now();
     let mut delay = b.first;
     let mut said = false;
     loop {
-        let (resp, hidden) = inbox_page(r, args, me)?;
+        let left = b.limit.map(|l| l.saturating_sub(start.elapsed()));
+        let ask = left.map_or(LONG_POLL, |l| l.min(LONG_POLL));
+        let asked = Instant::now();
+        let (resp, hidden, older) = listed_requests(
+            r.client,
+            me,
+            args.mine,
+            args.all,
+            args.limit.unwrap_or(DEFAULT_INBOX),
+            Some(ask),
+            cutoff,
+        )
+        .map_err(unsupported)?;
+        let hidden = (hidden, older);
         if !resp.requests.is_empty() {
             return Ok((resp, hidden, exit::OK));
         }
+        let held = asked.elapsed() >= ask / 2;
         let left = b.limit.map(|l| l.saturating_sub(start.elapsed()));
         if left == Some(std::time::Duration::ZERO) {
             eprintln!(
@@ -287,14 +440,25 @@ fn wait_for_inbox(
                 }
             );
         }
+        if held {
+            delay = b.first;
+            continue;
+        }
         std::thread::sleep(left.map_or(delay, |l| l.min(delay)));
         delay = (delay * 2).min(b.max);
     }
 }
 
-/// Whether `me` has approved or rejected the request's changeset.
+/// Whether `me` needs to do nothing more about the request: it approved or
+/// rejected the changeset, or the request was open to any reviewer and
+/// someone did. The server's `unanswered` filter is the same rule.
 pub fn answered_by(e: &ReviewRequestEntry, me: &str) -> bool {
-    e.approved_by.iter().chain(&e.rejected_by).any(|n| n == me)
+    let mut by = e.approved_by.iter().chain(&e.rejected_by);
+    if e.request.reviewers.is_empty() {
+        by.next().is_some()
+    } else {
+        by.any(|n| n == me)
+    }
 }
 
 pub fn cancel(r: &Remote, args: &CancelArgs) -> Result<i32> {
@@ -331,6 +495,35 @@ fn files_line(paths: &[leep_core::RepoPath], changed: usize) -> Option<String> {
     Some(line)
 }
 
+/// One line on who a request to principal `name` reaches: its live
+/// sessions by number and key, or that it has none.
+pub fn reviewer_line(name: &str, live: &[leep_core::api::SessionEntry]) -> String {
+    let live: Vec<_> = live
+        .iter()
+        .filter(|s| s.principal == name && matches!(s.state.as_str(), "active" | "idle"))
+        .collect();
+    if live.is_empty() {
+        return format!(
+            "  principal {name:?} has no live session: the request waits in its inbox until an \
+             agent with that token looks (`leep who --principal {name} --all`)"
+        );
+    }
+    let shown: Vec<String> = live
+        .iter()
+        .take(3)
+        .map(|s| format!("#{} key {:?} [{}]", s.id, s.session, s.state))
+        .collect();
+    let more = if live.len() > 3 {
+        format!(" (+{} more)", live.len() - 3)
+    } else {
+        String::new()
+    };
+    format!(
+        "  principal {name:?} sees it in `leep review inbox` from any of its sessions: {}{more}",
+        shown.join(", ")
+    )
+}
+
 fn who_reviews(reviewers: &[String]) -> String {
     if reviewers.is_empty() {
         "any reviewer".into()
@@ -355,7 +548,7 @@ pub fn entry_lines(e: &ReviewRequestEntry, me: Option<&str>) -> Vec<String> {
     let mut head = format!(
         "#{} {} {} -> {} by {}",
         q.id,
-        q.state.as_str(),
+        state_word(e),
         short(q.changeset),
         q.target_ref,
         q.requester
@@ -373,6 +566,9 @@ pub fn entry_lines(e: &ReviewRequestEntry, me: Option<&str>) -> Vec<String> {
     head.push_str(&format!(", for {whom} ({})", utc_time(q.created)));
     if let Some(at) = q.landed_as.filter(|l| *l != q.changeset) {
         head.push_str(&format!(", landed as {}", short(at)));
+    }
+    if let Some(by) = e.superseded_by {
+        head.push_str(&format!(", superseded by {}", short(by)));
     }
     let names = |list: &[String]| {
         list.iter()
@@ -392,18 +588,94 @@ pub fn entry_lines(e: &ReviewRequestEntry, me: Option<&str>) -> Vec<String> {
     if let Some(files) = files_line(&e.paths, e.changed) {
         out.push(format!("    files: {files}"));
     }
+    // A reject is something to answer: say why, where the request is.
+    for v in e.verdicts.iter().filter(|v| v.verdict == Verdict::Reject) {
+        let who = if Some(v.reviewer.as_str()) == me {
+            "you"
+        } else {
+            v.reviewer.as_str()
+        };
+        let mut lines = v.comment.lines().filter(|l| !l.trim().is_empty());
+        match lines.next() {
+            Some(first) => out.push(format!("    rejected by {who}: {first}")),
+            None => out.push(format!("    rejected by {who} (no reason given)")),
+        }
+        out.extend(lines.map(|l| format!("      {l}")));
+    }
     for line in q.message.lines() {
         out.push(format!("    > {line}"));
     }
     out
 }
 
+/// The word an entry leads with: a closed request's state (`landed`,
+/// `withdrawn`), else what its reviewers said (`approved`, `rejected`) or
+/// `open` while it waits; `superseded` or `expired` for a request closed
+/// that way. A verdict does not close a request (ADR 0109):
+/// `--json` still says `"state": "open"` with the `outcome` beside it.
+fn state_word(e: &ReviewRequestEntry) -> &'static str {
+    match (e.request.state, e.outcome()) {
+        (ReviewRequestState::Open, ReviewOutcome::Approved) => "approved",
+        (ReviewRequestState::Open, ReviewOutcome::Rejected) => "rejected",
+        // A superseded or expired request is stored as withdrawn; say which
+        // (ADR 0110).
+        (_, _) => match e.closed_reason {
+            Some(c @ (CloseReason::Superseded | CloseReason::Expired)) => c.as_str(),
+            _ => e.request.state.as_str(),
+        },
+    }
+}
+
+/// `    rejected by bo: "why"` for each of a request's rejecters who gave a
+/// reason (reviewer, comment, as `review::reject_reasons` gives them).
+pub fn rejection_lines(e: &ReviewRequestEntry, reasons: &[(String, String)]) -> Vec<String> {
+    e.rejected_by
+        .iter()
+        .filter_map(|who| {
+            reasons
+                .iter()
+                .find(|(r, _)| r == who)
+                .map(|(_, why)| format!("    rejected by {who}: {why:?}"))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use leep_core::api::{CreatedBy, ReviewRequest};
+    use leep_core::api::{CreatedBy, RequestVerdict, ReviewRequest};
     use leep_core::{ChangesetId, Hash};
 
     use super::*;
+
+    fn args(mine: bool, all: bool, since: Option<u64>) -> InboxArgs {
+        InboxArgs {
+            mine,
+            all,
+            limit: None,
+            since,
+            wait: None,
+        }
+    }
+
+    /// `--mine` looks back a day unless told otherwise; `--all` and the
+    /// inbox of what waits for you look back for ever; `--since 0` too.
+    #[test]
+    fn the_since_window() {
+        assert_eq!(
+            since_window(&args(true, false, None)),
+            Some(MINE_SINCE_SECS)
+        );
+        assert_eq!(since_window(&args(true, true, None)), None);
+        assert_eq!(since_window(&args(false, false, None)), None);
+        assert_eq!(since_window(&args(false, false, Some(3600))), Some(3600));
+        assert_eq!(since_window(&args(true, false, Some(0))), None);
+        assert_eq!(since_window(&args(true, true, Some(60))), Some(60));
+        assert_eq!(window_text(86_400), "1d");
+        assert_eq!(window_text(7_200), "2h");
+        assert_eq!(window_text(90 * 60), "90m");
+        assert_eq!(window_text(61), "61s");
+        assert_eq!(crate::cli::parse_secs("7d"), Ok(7 * 86_400));
+    }
 
     #[test]
     fn entries_show_requester_creator_reviewers_and_note() {
@@ -430,6 +702,10 @@ mod tests {
             rejected_by: Default::default(),
             paths: vec![],
             changed: 0,
+            outcome: None,
+            verdicts: Vec::new(),
+            closed_reason: None,
+            superseded_by: None,
         };
         let lines = entry_lines(&e, Some("bo"));
         assert_eq!(
@@ -483,9 +759,15 @@ mod tests {
             rejected_by: vec!["bo".into()],
             paths: vec![],
             changed: 0,
+            outcome: None,
+            verdicts: Vec::new(),
+            closed_reason: None,
+            superseded_by: None,
         };
+        // A reject wins, even beside the asked reviewer's approval; an
+        // older server sent no outcome, so the client derives it.
         let base = format!(
-            "#3 open {} -> main by ada, for rhea ({})",
+            "#3 rejected {} -> main by ada, for rhea ({})",
             short(c),
             utc_time(0)
         );
@@ -501,6 +783,167 @@ mod tests {
         );
         assert!(answered_by(&e, "rhea") && answered_by(&e, "bo"));
         assert!(!answered_by(&e, "ada"));
+        // Open to anyone: one answer answers it for everyone.
+        let mut anyone = e.clone();
+        anyone.request.reviewers.clear();
+        assert!(answered_by(&anyone, "ada"));
+        anyone.approved_by.clear();
+        anyone.rejected_by.clear();
+        assert!(!answered_by(&anyone, "ada"));
+    }
+
+    /// A superseded or expired request, stored as withdrawn, says which,
+    /// and what replaced it.
+    #[test]
+    fn closed_entries_say_why() {
+        let c = ChangesetId(Hash::of_blob(b"c"));
+        let newer = ChangesetId(Hash::of_blob(b"newer"));
+        let mut e = ReviewRequestEntry {
+            request: ReviewRequest {
+                id: 4,
+                changeset: c,
+                target_ref: "main".into(),
+                requester: "ada".into(),
+                reviewers: vec!["rhea".into()],
+                message: String::new(),
+                created: 0,
+                state: ReviewRequestState::Withdrawn,
+                closed: Some(5),
+                landed_as: None,
+            },
+            created_by: None,
+            title: None,
+            approved_by: vec![],
+            rejected_by: vec![],
+            paths: vec![],
+            changed: 0,
+            outcome: None,
+            verdicts: Vec::new(),
+            closed_reason: Some(CloseReason::Superseded),
+            superseded_by: Some(newer),
+        };
+        assert_eq!(
+            entry_lines(&e, None)[0],
+            format!(
+                "#4 superseded {} -> main by ada, for rhea ({}), superseded by {}",
+                short(c),
+                utc_time(0),
+                short(newer)
+            )
+        );
+        e.closed_reason = Some(CloseReason::Expired);
+        e.superseded_by = None;
+        assert!(entry_lines(&e, None)[0].starts_with("#4 expired "));
+        // From an older server, or a plain withdrawal.
+        e.closed_reason = None;
+        assert!(entry_lines(&e, None)[0].starts_with("#4 withdrawn "));
+        e.closed_reason = Some(CloseReason::Unknown);
+        assert!(entry_lines(&e, None)[0].starts_with("#4 withdrawn "));
+    }
+
+    #[test]
+    fn entries_lead_with_the_outcome_and_show_reject_reasons() {
+        let c = ChangesetId(Hash::of_blob(b"c"));
+        let mut e = ReviewRequestEntry {
+            request: ReviewRequest {
+                id: 4,
+                changeset: c,
+                target_ref: "main".into(),
+                requester: "ada".into(),
+                reviewers: vec!["bo".into(), "rhea".into()],
+                message: "please".into(),
+                created: 0,
+                state: ReviewRequestState::Open,
+                closed: None,
+                landed_as: None,
+            },
+            created_by: None,
+            title: None,
+            approved_by: vec!["rhea".into()],
+            rejected_by: vec![],
+            paths: vec![],
+            changed: 0,
+            outcome: Some(ReviewOutcome::Pending),
+            verdicts: vec![RequestVerdict {
+                reviewer: "rhea".into(),
+                verdict: Verdict::Approve,
+                comment: "fine by me".into(),
+                timestamp: 1,
+            }],
+            closed_reason: None,
+            superseded_by: None,
+        };
+        // One of two named reviewers approved: still open, no reason lines.
+        let lines = entry_lines(&e, Some("ada"));
+        assert!(lines[0].starts_with("#4 open "), "{lines:?}");
+        assert_eq!(lines[1..], ["    > please".to_string()]);
+        // The server's outcome is what counts when it sends one.
+        e.outcome = Some(ReviewOutcome::Approved);
+        assert!(entry_lines(&e, None)[0].starts_with("#4 approved "));
+        e.outcome = Some(ReviewOutcome::Rejected);
+        e.rejected_by = vec!["bo".into()];
+        e.verdicts.insert(
+            0,
+            RequestVerdict {
+                reviewer: "bo".into(),
+                verdict: Verdict::Reject,
+                comment: "tests missing\n\nadd one for the empty case".into(),
+                timestamp: 2,
+            },
+        );
+        let lines = entry_lines(&e, Some("bo"));
+        assert!(lines[0].starts_with("#4 rejected "), "{lines:?}");
+        assert_eq!(
+            lines[1..],
+            [
+                "    rejected by you: tests missing",
+                "      add one for the empty case",
+                "    > please",
+            ]
+        );
+        // Landed or withdrawn is said whatever the verdicts were.
+        e.request.state = ReviewRequestState::Landed;
+        assert!(entry_lines(&e, None)[0].starts_with("#4 landed "));
+        e.verdicts[0].comment.clear();
+        assert_eq!(
+            entry_lines(&e, None)[1],
+            "    rejected by bo (no reason given)"
+        );
+    }
+
+    #[test]
+    fn rejected_rows_give_the_reason_when_there_is_one() {
+        let mut e = ReviewRequestEntry {
+            request: ReviewRequest {
+                id: 3,
+                changeset: ChangesetId(Hash::of_blob(b"c")),
+                target_ref: "main".into(),
+                requester: "ada".into(),
+                reviewers: vec![],
+                message: String::new(),
+                created: 0,
+                state: ReviewRequestState::Open,
+                closed: None,
+                landed_as: None,
+            },
+            created_by: None,
+            title: None,
+            approved_by: vec![],
+            rejected_by: vec!["bo".into(), "cy".into()],
+            paths: vec![],
+            changed: 0,
+            outcome: None,
+            verdicts: vec![],
+            closed_reason: None,
+            superseded_by: None,
+        };
+        let reasons = [("bo".to_string(), "needs a test".to_string())];
+        assert_eq!(
+            rejection_lines(&e, &reasons),
+            ["    rejected by bo: \"needs a test\""]
+        );
+        e.rejected_by.clear();
+        assert!(rejection_lines(&e, &reasons).is_empty());
     }
 
     #[test]
@@ -525,6 +968,10 @@ mod tests {
             rejected_by: vec![],
             paths: vec![],
             changed: 0,
+            outcome: None,
+            verdicts: Vec::new(),
+            closed_reason: None,
+            superseded_by: None,
         };
         let s = short(c);
         assert_eq!(
@@ -576,10 +1023,58 @@ mod tests {
             rejected_by: vec![],
             paths: vec![p("a.rs"), p("b.rs")],
             changed: 5,
+            outcome: None,
+            verdicts: Vec::new(),
+            closed_reason: None,
+            superseded_by: None,
         };
         assert_eq!(
             entry_lines(&e, None)[1..],
             ["    core: x", "    files: a.rs, b.rs (+3)"]
+        );
+    }
+
+    #[test]
+    fn a_reviewer_line_names_the_principal_and_its_session_keys() {
+        let entry = |id: u64, p: &str, key: &str, state: &str| leep_core::api::SessionEntry {
+            id,
+            principal: p.into(),
+            session: key.into(),
+            agent_model: None,
+            untrusted: Default::default(),
+            task_key: None,
+            target_ref: None,
+            base: None,
+            head: None,
+            origin: "declared".into(),
+            state: state.into(),
+            stale: false,
+            created: 0,
+            last_seen: 0,
+            expires: None,
+            ended: None,
+            landed_as: None,
+            scope: vec![],
+            claims: vec![],
+            touched: vec![],
+        };
+        let line = reviewer_line("chrome-1", &[]);
+        assert!(
+            line.contains("principal \"chrome-1\" has no live session"),
+            "{line}"
+        );
+        let line = reviewer_line(
+            "chrome-1",
+            &[
+                entry(44, "chrome-1", "c-1", "idle"),
+                entry(45, "chrome-1", "c-2", "landed"),
+                entry(46, "chrome-1/w1", "c-3", "active"),
+            ],
+        );
+        assert_eq!(
+            line,
+            "  principal \"chrome-1\" sees it in `leep review inbox` from any of its sessions: \
+             #44 key \"c-1\" [idle]"
         );
     }
 }

@@ -14,8 +14,8 @@
 use std::time::Duration;
 
 use leep_core::api::{
-    ContextPack, ContextRequest, ContextText, ContextWork, CreateReviewRequest,
-    DeclareSessionRequest, ReviewRequestEntry,
+    CloseReason, ContextPack, ContextRequest, ContextText, ContextWork, CreateReviewRequest,
+    DeclareSessionRequest, ReviewOutcome, ReviewRequestEntry, ReviewRequestState,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -419,6 +419,17 @@ fn request_line(e: &ReviewRequestEntry) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    // A verdict leaves the request open (ADR 0109); say what it was.
+    let state = match (q.state, e.outcome()) {
+        (ReviewRequestState::Open, o @ (ReviewOutcome::Approved | ReviewOutcome::Rejected)) => {
+            format!("open, {}", o.as_str())
+        }
+        // Stored as withdrawn; say which (ADR 0110).
+        (_, _) => match e.closed_reason {
+            Some(c @ (CloseReason::Superseded | CloseReason::Expired)) => c.as_str().to_string(),
+            _ => q.state.as_str().to_string(),
+        },
+    };
     let mut line = format!(
         "#{} changeset {} onto {} from {} to {} [{}]",
         q.id,
@@ -426,7 +437,7 @@ fn request_line(e: &ReviewRequestEntry) -> String {
         name(&q.target_ref),
         word(&q.requester),
         reviewers,
-        q.state.as_str()
+        state
     );
     if e.changed > 0 {
         line.push_str(&format!(", {} changed path(s)", e.changed));
@@ -772,6 +783,7 @@ mod tests {
                 id: "session:4".into(),
                 bytes: 1,
                 notice: Notice {
+                    item: None,
                     level: "same_file".into(),
                     session: Some(4),
                     principal: Some("cy".into()),
@@ -905,6 +917,7 @@ mod tests {
             },
         };
         let dup = Notice {
+            item: None,
             level: "possible_duplicate".into(),
             session: Some(18),
             principal: Some("dee".into()),
@@ -955,11 +968,13 @@ mod tests {
         );
         assert!(p.shows(&dup));
         let higher = Notice {
+            item: None,
             level: "landed".into(),
             ..dup.clone()
         };
         assert!(!p.shows(&higher), "a different level is news");
         let other = Notice {
+            item: None,
             session: Some(19),
             ..dup
         };

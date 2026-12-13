@@ -54,29 +54,56 @@ pub fn within(path: &str, spec: &str) -> bool {
 /// A user-supplied path as a repository path: relative to the current
 /// directory when that is inside the working copy, else to its root.
 pub fn repo_spec(ctx: &Ctx, raw: &str) -> Result<String> {
-    let root = fs::canonicalize(&ctx.wc.root).unwrap_or_else(|_| ctx.wc.root.clone());
+    let root = crate::paths::canonical(&ctx.wc.root).unwrap_or_else(|_| ctx.wc.root.clone());
     let cwd_rel = std::env::current_dir()
         .ok()
-        .and_then(|c| fs::canonicalize(c).ok())
+        .and_then(|c| crate::paths::canonical(&c).ok())
         .and_then(|c| {
             c.strip_prefix(&root)
                 .ok()
-                .map(|p| p.to_string_lossy().into_owned())
+                .map(|p| slashed(&p.to_string_lossy()))
         })
         .unwrap_or_default();
     let joined = match std::path::Path::new(raw).strip_prefix(&root) {
-        Ok(rel) => rel.to_string_lossy().into_owned(),
-        Err(_) if raw.starts_with('/') => {
+        Ok(rel) => slashed(&rel.to_string_lossy()),
+        Err(_) if raw.starts_with('/') || std::path::Path::new(raw).is_absolute() => {
             return Err(CliError::user(format!("{raw} is outside the working copy")))
         }
-        Err(_) if cwd_rel.is_empty() => raw.to_string(),
-        Err(_) => format!("{cwd_rel}/{raw}"),
+        Err(_) if cwd_rel.is_empty() => slashed(raw),
+        Err(_) => format!("{cwd_rel}/{}", slashed(raw)),
     };
-    let parts: Vec<&str> = joined
-        .split('/')
-        .filter(|c| !c.is_empty() && *c != ".")
-        .collect();
-    normalize_prefix(&parts.join("/"))
+    normalize_prefix(
+        &join_parts(&joined)
+            .ok_or_else(|| CliError::user(format!("{raw} is outside the working copy")))?,
+    )
+}
+
+/// A local relative path with `/` between components, as repository paths
+/// have: on Windows `\` separates them too (`src\main.rs`), and no
+/// file name there can hold one.
+fn slashed(p: &str) -> String {
+    if cfg!(windows) {
+        p.replace('\\', "/")
+    } else {
+        p.to_string()
+    }
+}
+
+/// `joined` without empty, `.` and `..` components, a `..` taking off the
+/// one before it (`src/../docs` is `docs`); `None` if one climbs above the
+/// root.
+fn join_parts(joined: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in joined.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            c => parts.push(c),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 fn check_scope(ctx: &Ctx, spec: &str) -> Result<()> {
@@ -320,5 +347,15 @@ mod tests {
         assert!(within("a/b.txt", "a/b.txt"));
         assert!(!within("ab/c.txt", "a"));
         assert!(!within("a", "a/b"));
+    }
+
+    #[test]
+    fn dot_dot_climbs_but_never_above_the_root() {
+        assert_eq!(
+            join_parts("crates/cli/../core/./x").as_deref(),
+            Some("crates/core/x")
+        );
+        assert_eq!(join_parts("a/..").as_deref(), Some(""));
+        assert_eq!(join_parts("a/../../etc"), None);
     }
 }

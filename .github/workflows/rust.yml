@@ -50,6 +50,8 @@ jobs:
       - run: ./scripts/check-version.sh
       # Every alert in docs/OPERATIONS.md has a runbook in docs/RUNBOOKS.md and the other way round.
       - run: ./scripts/check-runbooks.sh
+      # No two ADRs share a number (docs/adr/README.md).
+      - run: ./scripts/check-adr-numbers.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace --exclude leep-e2e
       # The e2e tests drive the built binaries. The crash target runs in the

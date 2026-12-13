@@ -3,12 +3,16 @@
 //!
 //! | Method | Path | Request | Response |
 //! |---|---|---|---|
-//! | GET  | `/v1/health` | – | `"ok"` (liveness: the process is up and serving HTTP; checks nothing else) |
-//! | GET  | `/v1/whoami` | – | [`WhoAmIResponse`] (the calling token's name, role and optional `author`; null when authentication is off) |
+//! | GET  | `/v1/health` | – | `"ok"` (liveness: the process is up and serving HTTP; checks nothing else). Like every answer, it carries `Leep-Version` and `Leep-Features` ([`crate::version`], ADR 0120) |
+//! | GET  | `/v1/whoami` | – | [`WhoAmIResponse`] (the calling token's name, role, optional `author`, and the checks it may post; null when authentication is off; with `lineage`, `grants` and `expires`, ADR 0112) |
+//! | POST | `/v1/agents` | [`SpawnAgentRequest`] | [`SpawnAgentResponse`] (create the child identity `<caller>/<name>` and return its token, once; needs the `spawn` grant; 422 `forbidden`-free policy refusal naming the rule when a grant would be wider than the caller's; 409 when the name was ever used; ADR 0112) |
+//! | GET  | `/v1/agents` | `?after=NAME&limit=N` | [`ListAgentsResponse`] (the caller's descendants, revoked and expired ones too, by name; ADR 0112) |
+//! | DELETE | `/v1/agents/{name}` | – | [`RevokeAgentResponse`] (revoke a descendant, named in full or relative to the caller, and every descendant of it; 404 for a name that is not the caller's descendant; ADR 0112) |
 //! | GET  | `/v1/ready` | – | [`ReadyResponse`] (readiness: 200 `{"status":"ready","features":[...]}` when the metadata and blob stores each answered a cheap read within the server's ready timeout, else 503 with `failed` naming the stores; `features` lists optional behaviours such as `land-id`, ADR 0057) |
 //! | PUT  | `/v1/blobs/{hash}` | raw bytes | 204; 400 if `Hash::of_blob(body) != hash` |
 //! | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
 //! | POST | `/v1/blobs/missing` | [`MissingBlobsRequest`] | [`MissingBlobsResponse`]; 400 if over [`MAX_MISSING_BLOBS`] hashes |
+//! | POST | `/v1/blobs/batch` | [`BlobBatchRequest`] | many blobs in one `application/octet-stream` answer, framed as [`crate::blob_batch`] says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap [`MAX_BLOB_BATCH_BYTES`]) unless it is the first; 400 if over [`MAX_BLOB_BATCH`] hashes; advertised as [`FEATURE_BLOB_BATCH`]; a query, so a read token may call it (ADR 0111) |
 //! | POST | `/v1/changesets` | [`Changeset`] | [`CreateChangesetResponse`] (with `notices` for the creator's session, ADR 0096) |
 //! | GET  | `/v1/changesets/{id}` | – | [`ChangesetInfo`] (`id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`; the answer then carries [`RESOLVED_HEADER`]; ADR 0082) |
 //! | GET  | `/v1/refs` | – | [`RefsResponse`] |
@@ -34,7 +38,7 @@
 //! | GET  | `/v1/changesets/{id}/reviews` | – | [`ReviewsResponse`] |
 //! | GET  | `/v1/changesets/{id}/review-status?ref=main` | – | [`ReviewStatusResponse`] (`ref` defaults to `main`) |
 //! | POST | `/v1/changesets/{id}/checks` | [`PostCheckRequest`] | [`PostCheckResponse`] (records a check result; the poster is the token's name; 403 unless the token's `checks` names the check, or if the token created the changeset (or the original of a rebased copy); 400 without authentication or when no ref's first-parent chain holds the changeset; 404 if the changeset is unknown; a pass that completes a ref's required checks promotes `green/<ref>`; ADR 0091) |
-//! | GET  | `/v1/changesets/{id}/checks` | – | [`ChecksResponse`] (the newest result of every check the server knows by name, and the green refs that hold the changeset) |
+//! | GET  | `/v1/changesets/{id}/checks?ref=r` | – | [`ChecksResponse`] (the newest result of every check the server knows by name, and the green refs that hold the changeset; with `ref`, also the checks the checks policy requires for that ref, by name or pattern, and the ones with no result on the changeset) |
 //! | GET  | `/v1/refs/{name}/checks` | – | [`RefChecksResponse`] (the ref's head, its known-good `green/<name>`, how far green is behind, and whether the head is red; 404 if the ref does not exist; a ref literally named `{name}/checks` is answered as that ref only when `name` does not exist; ADR 0091) |
 //! | GET  | `/v1/refs/{name}/culprits?bad=rev&good=rev&limit=n&before=seq` | – | [`CulpritsResponse`] (suspects: the lands in the range, the ref log entries of `name` above `good` up to the one that brought `bad`, newest first; `limit` defaults to 100, capped at 500, and `before` pages by the previous page's `next`; finding `bad`'s entry reads at most 1024 entries (`truncated`); `good` defaults to `green/<name>` and `bad` to the head; never a verdict: a land whose test fails only together with a later one shows that later one as a suspect too; 400 if `bad` is at or below green (without `good`), `good` is not below `bad`, or `bad` is not on the ref; a ref literally named `{name}/culprits` is answered as that ref only when `name` does not exist; ADR 0091) |
 //! | POST | `/v1/review-requests` | [`CreateReviewRequest`] | [`CreateReviewRequestResponse`] (ask for a review of `changeset` before it lands on `target_ref`; the requester is the token's name; `reviewers` must be tokens that may review, and default to the owners of the paths the changeset still needs approved; an open request of the same requester, changeset, ref and reviewers is answered instead of a second one; 400 without authentication; 404 if the changeset is unknown, or `target_ref` is missing and no land policy covers it; 400 `too_many_review_requests` when the requester already has `MAX_OPEN_REQUESTS` (100) open; ADR 0086) |
@@ -49,7 +53,7 @@
 //! | GET  | `/v1/notices` | – | [`NoticesResponse`] (notices for the caller's session named by `Leep-Session`, at most 3, each said once; empty without the header; ADR 0096) |
 //! | POST | `/v1/context` | [`ContextRequest`] | [`ContextPack`] (what the server knows that bears on a task, assembled without a model: files (the request's paths, files where the task's identifiers occur, files that changed with the paths), owners and `carry` directives, the newest change to each file and who made it, live work overlapping them, the ref's known-good state and suspects touching them, possible duplicates of the task, notes on the files and the directories above them (ADR 0098: endorsed, then human, then agent; stale agent notes left out; agent notes as titles only); deterministic; cut to `budget_bytes` by per-section quotas, `cut` saying what was left out; a part that fails or runs out of time is listed in `omitted` and the rest still comes; a read: a read token may call it, and it marks no notice said; 404 if `ref` does not exist; ADR 0097) |
 //! | POST | `/v1/notes` | [`AddNoteRequest`] | [`NoteEntry`] (a note on a path or changeset, written by the caller's token: `trust` is `human` for a `"kind": "human"` token, else `agent`; a path anchor is resolved at `at` (default the caller's session's target ref, else the default ref) and must exist there; 400 `too_many_notes` past 200 open notes of the principal, 429 `rate_limited` past 30 in an hour; `supersedes` replaces an open note of the caller's (403 another's, 409 one not open); needs a write token; 404 if notes are off; ADR 0098) |
-//! | GET  | `/v1/notes?path=p&changeset=id&principal=n&mine=bool&state=s&all=bool&before=id&limit=n&ref=r` | – | [`NotesResponse`] (newest first; `path` matches notes on `p` and on directories above it; `state` one state, default `open`; `all=true` every state; `limit` 50, at most 100; title, body and anchor only under `untrusted`; `stale` and `endorsed` judged at `ref`'s head (default the server's default ref; 404 if a named ref does not exist), by the same function as the context pack's notes; ADR 0098) |
+//! | GET  | `/v1/notes?path=p&changeset=id&anchor_ref=r&review=n&principal=n&mine=bool&state=s&all=bool&before=id&limit=n&ref=r` | – | [`NotesResponse`] (newest first; `path` matches notes on `p` and on directories above it, planned ones (`anchor_type: planned`, ADR 0115) included; `anchor_ref` notes on a ref, `review` notes on a review request; `state` one state, default `open`; `all=true` every state; `limit` 50, at most 100; title, body and anchor only under `untrusted`; `stale` and `endorsed` judged at `ref`'s head, or at the revision `ref` names when it is no ref (a working copy sends its base's id; ADR 0115) (default the server's default ref; 404 if `ref` names nothing); a planned note is never stale, a ref note is stale once its ref is gone and a review note once its request closed, by the same function as the context pack's notes; ADR 0098) |
 //! | GET  | `/v1/notes/{id}?ref=r` | – | [`NoteEntry`] (404 if unknown; `stale` judged at `ref`'s head as for the listing; the answers of `POST /v1/notes` and `DELETE /v1/notes/{id}` carry no `stale`) |
 //! | DELETE | `/v1/notes/{id}` | – | [`NoteEntry`] (retracts it; only its principal may, 403 otherwise; a closed note is answered as it is) |
 //! | POST | `/v1/notes/{id}/report` | `{}` | [`ReportNoteResponse`] (an open agent note nobody endorsed is hidden at once; a human or endorsed note is hidden only when the reporter is a human owner of its path (as for endorsing), otherwise only counted) |
@@ -188,7 +192,8 @@
 //! <token>` on every endpoint except `GET /v1/health` and `GET /v1/ready`,
 //! which stay public for load balancers and orchestrator probes. A missing or unknown token is 401 with
 //! `WWW-Authenticate: Bearer`. A `read` token may call every `GET` endpoint and
-//! `POST /v1/blobs/missing` (a query); any other request with it is 403. A
+//! `POST /v1/blobs/missing` and `POST /v1/blobs/batch` (queries); any other
+//! request with it is 403. A
 //! `write` token may call everything. A server without a tokens file accepts
 //! all requests and ignores the header. Both failures use [`ErrorResponse`].
 //! This adds behavior only; no type or path changed (FORMATS.md, rule 4).
@@ -220,7 +225,9 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::check::Outcome;
 use crate::review::{Review, Verdict};
-pub use crate::review_request::{CreatedBy, ReviewRequest, ReviewRequestState};
+pub use crate::review_request::{
+    CloseReason, CreatedBy, ReviewOutcome, ReviewRequest, ReviewRequestState,
+};
 pub use crate::store::{LandId, RefLogEntry};
 use crate::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath, TreeEntry};
 
@@ -343,9 +350,26 @@ pub mod error_code {
     /// 401: the token is known but past its `expires` (ADR 0007). Fetch a
     /// new token; retrying with this one will not help.
     pub const TOKEN_EXPIRED: &str = "token_expired";
+    /// 401: a signed token (ADR 0117, 0119) the operator revoked, by name
+    /// (which revokes everything delegated under it) or by id, or a
+    /// delegated one whose tokens-file root is gone, expired or may no
+    /// longer spawn. Ask for a new one.
+    pub const TOKEN_REVOKED: &str = "token_revoked";
+    /// Signed login is not configured on this server (ADR 0117).
+    pub const LOGIN_UNAVAILABLE: &str = "login_unavailable";
     /// 403: a `read` token on a write, or a `"review": false` token posting
     /// a review (ADR 0011).
     pub const FORBIDDEN: &str = "forbidden";
+    /// 403: a verdict from the changeset's own creator, or from its
+    /// ancestor or descendant identity (and sibling, when the review policy
+    /// says so), or a review request asking one of them
+    /// ([`crate::lineage::REVIEW_LINEAGE_MARKER`], ADR 0113). The message
+    /// names the rule. Ask someone outside the author's lineage.
+    pub const REVIEW_LINEAGE: &str = "review_lineage";
+    /// 403: the identity's ref patterns or path scopes (ADR 0112) do not
+    /// cover what the request would land, move or attest; the message names
+    /// the rule and the scope.
+    pub const OUT_OF_SCOPE: &str = "out_of_scope";
     /// 404: a land onto a missing ref with `create: false`
     /// ([`crate::refname::MISSING_REF_MARKER`]).
     pub const REF_MISSING: &str = "ref_missing";
@@ -398,7 +422,10 @@ pub mod error_code {
         INVALID,
         UNAUTHORIZED,
         TOKEN_EXPIRED,
+        TOKEN_REVOKED,
         FORBIDDEN,
+        REVIEW_LINEAGE,
+        OUT_OF_SCOPE,
         REF_MISSING,
         NOT_FOUND,
         TIMEOUT,
@@ -526,6 +553,78 @@ pub const REFUSED_NOTE_LOCK: &str = "note-lock";
 /// had as many waiting as it allows (ADR 0099).
 pub const REFUSED_EVENTS: &str = "events";
 
+/// `GET /v1/auth/config` (ADR 0117), public: how a client may log in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthConfigResponse {
+    /// Whether this server issues signed tokens at all.
+    pub signed: bool,
+    /// GitHub login, when configured: the OAuth app's client id (public)
+    /// and who may log in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GithubLoginConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubLoginConfig {
+    pub client_id: String,
+    /// Members of this organization may log in, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
+    /// Collaborators with write access to this repository may log in, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+}
+
+/// `POST /v1/auth/github`: a GitHub user access token from the device
+/// flow, exchanged once for a Leep token and then discarded.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GithubLoginRequest {
+    pub access_token: String,
+}
+
+/// `POST /v1/auth/agent`: a narrower, shorter-lived child of the caller.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentTokenRequest {
+    /// One segment, `[a-z0-9][a-z0-9-]{0,47}`; the child is `<caller>/<name>`.
+    pub name: String,
+    /// Seconds; default a day, never past the caller's own expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    /// `read` or `write`; default the caller's, never wider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Whether the child may review; needs the caller to.
+    #[serde(default)]
+    pub review: bool,
+    /// Ref patterns (ADR 0112) the child may land on, move and attest;
+    /// absent inherits the caller's, and never wider (ADR 0119).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs: Option<Vec<String>>,
+    /// Path scopes the child's changesets may change; absent inherits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    /// Checks it may post, a subset of the caller's; absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<String>>,
+    /// Whether it may delegate in turn; absent: whatever the caller may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<bool>,
+    /// Whether it may review for a named principal (ADR 0063); absent: no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_for: Option<bool>,
+}
+
+/// A token a login or delegation issued. Shown once; the server keeps no copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuedToken {
+    pub token: String,
+    pub name: String,
+    pub role: String,
+    pub kind: String,
+    /// RFC 3339.
+    pub expires: String,
+}
+
 /// Body of `GET /v1/whoami`. Lets a client name the author of its changesets
 /// after the token when nothing local names one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -542,6 +641,103 @@ pub struct WhoAmIResponse {
     /// absent when authentication is off or the server is older (ADR 0098).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// Check names the token may post results for (ADR 0091), sorted;
+    /// empty for a token that posts none, and from older servers. Lets a
+    /// CI client ask `leep checks pending` what is left to run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<String>,
+    /// The identity's lineage, root (a tokens-file entry) first and the
+    /// caller last (ADR 0112); absent from older servers and without
+    /// authentication.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lineage: Vec<String>,
+    /// Everything the identity may do (ADR 0112).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grants: Option<crate::agent::Grants>,
+    /// When the token stops working, unix seconds; absent when it never
+    /// does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
+}
+
+/// Body of `POST /v1/agents` (ADR 0112). Absent `role`, `refs` and
+/// `paths` inherit the caller's; absent `checks`, `review` and `spawn`
+/// grant nothing; absent `ttl` is an hour or the caller's remaining life.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnAgentRequest {
+    /// One name segment: lowercase letters, digits and `-`.
+    pub name: String,
+    /// Seconds the identity lives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<bool>,
+    /// May review for a principal it names (ADR 0063); only if the caller
+    /// may.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_for: Option<bool>,
+    /// The GitHub login the identity stands for, for the git mirror to
+    /// map logins to identities (ADR 0114). Not a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
+}
+
+/// One delegated identity, as `GET /v1/agents` lists it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    /// The full name, `root/.../self`.
+    pub name: String,
+    /// Who spawned it.
+    pub parent: String,
+    /// `live`, `expired` or `revoked`.
+    pub state: String,
+    pub grants: crate::agent::Grants,
+    /// Unix seconds.
+    pub created: i64,
+    pub expires: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
+}
+
+/// Body of a `POST /v1/agents` answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnAgentResponse {
+    pub agent: AgentInfo,
+    /// The bearer token, shown this once: only its digest is stored.
+    pub token: String,
+    /// Root first, the new identity last.
+    pub lineage: Vec<String>,
+}
+
+/// Body of `GET /v1/agents`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListAgentsResponse {
+    pub agents: Vec<AgentInfo>,
+    /// Pass as `after` for the next page; absent on the last.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// Body of a `DELETE /v1/agents/{name}` answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeAgentResponse {
+    /// Every identity this revoked, sorted: the one named and its live
+    /// descendants. Empty when all of them already were.
+    pub revoked: Vec<String>,
 }
 
 /// Body of `GET /v1/ready`. `status` is `ready` (HTTP 200) or `not ready`
@@ -577,6 +773,11 @@ pub const FEATURE_CHANGESET_RESCUE: &str = "changeset-rescue";
 /// never stored.
 pub const FEATURE_LAND_CLEAN_BLOBS: &str = "land-clean-blobs";
 
+/// In [`ReadyResponse::features`]: the server answers `POST
+/// /v1/blobs/batch` (ADR 0111). A client asks only a server that names it,
+/// and fetches blob by blob from any other.
+pub const FEATURE_BLOB_BATCH: &str = "blob-batch";
+
 /// One store that failed its readiness check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadyFailure {
@@ -607,6 +808,26 @@ pub struct MissingBlobsRequest {
 pub struct MissingBlobsResponse {
     /// The subset of requested hashes the server does not have.
     pub missing: Vec<Hash>,
+}
+
+/// Most hashes one `POST /v1/blobs/batch` may ask for (ADR 0111). Each is
+/// a blob read, so the list is bounded like the bytes.
+pub const MAX_BLOB_BATCH: usize = 1024;
+
+/// Most blob bytes one `POST /v1/blobs/batch` answer carries, and its
+/// default: enough that a checkout of small files needs few round trips,
+/// small enough that the server holds little per request. A single blob
+/// larger than this still comes, alone, when it is first in the list.
+pub const MAX_BLOB_BATCH_BYTES: u64 = 8 << 20;
+
+/// Body of `POST /v1/blobs/batch` (ADR 0111).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobBatchRequest {
+    pub hashes: Vec<Hash>,
+    /// The client's own byte budget for the answer; the server takes the
+    /// smaller of this and [`MAX_BLOB_BATCH_BYTES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -783,6 +1004,19 @@ pub struct ChecksResponse {
     /// Refs whose `green/<ref>` holds the changeset, sorted.
     #[serde(default)]
     pub green_on: Vec<String>,
+    /// The ref asked for with `?ref=`, when the checks policy requires
+    /// checks for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_for: Option<String>,
+    /// The policy pattern that named `required`, when no exact entry did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// The checks `required_for` requires, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<String>,
+    /// Those of `required` with no result on the changeset, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
 }
 
 /// Why a ref is red: the newest attested changeset on its first-parent
@@ -808,10 +1042,18 @@ pub struct RefChecksResponse {
     pub green_ref: String,
     /// Its target; `None` before the first promotion.
     pub green: Option<ChangesetId>,
-    /// The checks the server requires before promoting; empty when the ref
-    /// has no known-good ref.
+    /// The checks the checks policy requires for the ref, by name (the
+    /// server then promotes `green/<name>`) or by `pattern`; empty when it
+    /// requires none.
     #[serde(default)]
     pub required: Vec<String>,
+    /// The policy pattern that named `required`, when no exact entry did.
+    /// Such a ref has no known-good ref: patterns only report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// Those of `required` with no result on the head, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
     /// Generations between green and the head (the number of lands for a
     /// linear ref); `None` without green or when green is off the head's
     /// history.
@@ -1085,6 +1327,53 @@ pub struct ReviewRequestEntry {
     pub paths: Vec<RepoPath>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub changed: usize,
+    /// What the reviewers have said, from `reviewers`, `approved_by` and
+    /// `rejected_by` ([`ReviewOutcome::of`], ADR 0109). Set by servers that
+    /// read verdicts; `state` stays `open` until a land or a withdrawal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ReviewOutcome>,
+    /// The verdicts behind `approved_by` and `rejected_by`, with their
+    /// comments (a reject's reason), by reviewer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verdicts: Vec<RequestVerdict>,
+    /// Why a closed request closed: `landed`, `withdrawn`, `superseded` or
+    /// `expired`. A superseded or expired request's `state` is `withdrawn`,
+    /// which is all an older client sees. Absent while open, and from older
+    /// servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_reason: Option<CloseReason>,
+    /// For a superseded request, the changeset of the request that replaced
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<ChangesetId>,
+}
+
+impl ReviewRequestEntry {
+    /// `outcome` as sent, or, from a server that sends none, derived from
+    /// the same fields it would be.
+    pub fn outcome(&self) -> ReviewOutcome {
+        self.outcome.unwrap_or_else(|| {
+            ReviewOutcome::of(
+                &self.request.reviewers,
+                &self.approved_by,
+                &self.rejected_by,
+            )
+        })
+    }
+}
+
+/// One reviewer's current verdict on a requested changeset, in a
+/// [`ReviewRequestEntry`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestVerdict {
+    pub reviewer: String,
+    /// `approve` or `reject`; withdrawn verdicts are not listed.
+    pub verdict: Verdict,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    /// Unix seconds when the server stored it.
+    #[serde(default)]
+    pub timestamp: i64,
 }
 
 /// Most paths a [`ReviewRequestEntry`] lists.
@@ -1176,6 +1465,11 @@ pub struct SessionEntry {
     /// `abandoned` or `expired`. A client shows a state it does not know as
     /// it is.
     pub state: String,
+    /// An `idle` session quiet past the server's `--session-stale-after`
+    /// (default 2 hours): most likely left over, it raises no path notices,
+    /// claims included. Absent (false) from older servers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale: bool,
     /// Unix seconds.
     pub created: i64,
     pub last_seen: i64,
@@ -1220,7 +1514,7 @@ pub struct SessionsResponse {
 }
 
 /// Request header choosing which notices a response carries (ADR 0096):
-/// the lowest level wanted (`near`, `same_file`, `claimed`,
+/// the lowest level wanted (`near`, `in_scope`, `same_file`, `claimed`,
 /// `possible_duplicate`, `landed`) or `off`. Default `same_file`; a value
 /// the server does not know is ignored.
 pub const NOTICES_HEADER: &str = "leep-notices";
@@ -1248,8 +1542,9 @@ pub struct NoticeText {
 /// no notice changes an answer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Notice {
-    /// `near`, `same_file`, `claimed`, `possible_duplicate` or `landed`,
-    /// lowest first. A client shows a level it does not know as it is.
+    /// `near`, `in_scope`, `same_file`, `claimed`, `possible_duplicate` or
+    /// `landed`, lowest first. A client shows a level it does not know as it
+    /// is.
     pub level: String,
     /// The other session's id, when the notice is about one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1282,11 +1577,32 @@ pub struct Notice {
     /// said is its own. Absent when the session named its target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_on: Option<String>,
+    /// `review_request` and `note` (ADR 0096 amendment, "Notices addressed
+    /// to you"): the review request's or the note's id. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<u64>,
     #[serde(default)]
     pub untrusted: NoticeText,
 }
 
+/// The level of a notice about an open review request that names you.
+pub const REVIEW_REQUEST_NOTICE: &str = "review_request";
+/// The level of a notice about a new note on a path of your session.
+pub const NOTE_NOTICE: &str = "note";
+
+/// Asks `GET /v1/notices` to add the notices addressed to the caller
+/// (review requests and notes) to its overlap notices; older servers
+/// ignore it, and clients that do not send it never get them.
+pub const ADDRESSED_PARAM: &str = "addressed";
+
 impl Notice {
+    /// Whether this notice is addressed to its reader (a review request
+    /// naming them, a note on their paths) rather than an overlap with
+    /// other work. It names no other session and never stops a land.
+    pub fn is_addressed(&self) -> bool {
+        self.item.is_some() && (self.level == REVIEW_REQUEST_NOTICE || self.level == NOTE_NOTICE)
+    }
+
     /// Whether this notice stops an agent's land before it happens (the
     /// pre-flight check, ADR 0096 amendment), for a change of the files
     /// `changes`. The one place the rule lives:
@@ -1321,7 +1637,7 @@ impl Notice {
 /// the files `changes` ([`Notice::stops_land`]): `landed` and `same_file`
 /// when `theirs` is one of the files itself (a directory someone scoped
 /// does not stop), `claimed` when it is one of them or a directory holding
-/// one; `near` and levels not known here never.
+/// one; `near`, `in_scope` and levels not known here never.
 pub fn path_stops_land<S: AsRef<str>>(level: &str, theirs: &str, changes: &[S]) -> bool {
     let theirs = theirs.trim_end_matches('/');
     let is = |c: &S| c.as_ref() == theirs;
@@ -1348,7 +1664,9 @@ pub struct NoticesResponse {
 }
 
 /// What a note is attached to (ADR 0098): `type` is `path` (a file or
-/// directory) or `changeset` (a full id, or anything that resolves to one).
+/// directory) or `changeset` (a full id, or anything that resolves to one);
+/// since ADR 0115 also `planned` (a path that need not exist yet), `ref` (a
+/// ref name) or `review` (a review request id).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteAnchor {
     #[serde(rename = "type")]
@@ -1362,10 +1680,21 @@ pub struct AddNoteRequest {
     /// `finding`, `gotcha`, `decision` or `howto`.
     pub kind: String,
     pub anchor: NoteAnchor,
-    /// For a path anchor, the revision it is resolved at; default the
-    /// caller's session's target ref, else the server's default ref.
+    /// For a path (or planned) anchor, the revision it is resolved at, and
+    /// the only one tried. Absent: the first of `at_candidates`, the
+    /// caller's session's target ref and the server's default ref that
+    /// holds the path. A `planned` anchor that no revision tried holds is
+    /// anchored at the first one that names a changeset; one that exists
+    /// is written as a `path` note (ADR 0115).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    /// Revisions tried first, in order, when `at` is absent: a CLI sends its
+    /// working copy's target ref, then its base, and the MCP server the ref
+    /// it last landed on, then that changeset (ADR 0115), so a note
+    /// written after a land (which ends the session) still anchors where
+    /// its author is. One that names nothing is skipped. At most 4.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub at_candidates: Vec<String>,
     /// Lines `[start, end]` of a file anchor, from 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lines: Option<[u32; 2]>,
@@ -2584,6 +2913,7 @@ mod tests {
     #[test]
     fn which_notices_stop_a_land() {
         let n = |level: &str, mine: &str, theirs: &str| Notice {
+            item: None,
             level: level.into(),
             session: Some(1),
             principal: None,
@@ -2676,6 +3006,8 @@ mod tests {
             role: Some("write".into()),
             author: None,
             kind: None,
+            checks: vec![],
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(v, serde_json::json!({ "name": "ci", "role": "write" }));
@@ -2684,10 +3016,25 @@ mod tests {
             role: Some("write".into()),
             author: Some("Bo <bo@example.com>".into()),
             kind: Some("human".into()),
+            checks: vec!["clippy".into(), "test".into()],
+            lineage: vec!["bo".into()],
+            grants: Some(crate::agent::Grants {
+                role: "write".into(),
+                spawn: true,
+                ..Default::default()
+            }),
+            expires: Some(1_900_000_000),
         })
         .unwrap();
+        assert_eq!(v["lineage"], serde_json::json!(["bo"]));
+        assert_eq!(
+            v["grants"],
+            serde_json::json!({ "role": "write", "review": false, "spawn": true })
+        );
+        assert_eq!(v["expires"], 1_900_000_000);
         assert_eq!(v["author"], "Bo <bo@example.com>");
         assert_eq!(v["kind"], "human");
+        assert_eq!(v["checks"], serde_json::json!(["clippy", "test"]));
         let open: WhoAmIResponse =
             serde_json::from_value(serde_json::json!({ "name": null, "role": null })).unwrap();
         assert_eq!(open, WhoAmIResponse::default());
@@ -3000,6 +3347,7 @@ mod tests {
         assert_eq!(v["requester"], "ada");
         assert!(v.get("request").is_none() && v.get("created_by").is_none());
         assert!(v.get("approved_by").is_none() && v.get("rejected_by").is_none());
+        assert!(v.get("closed_reason").is_none() && v.get("superseded_by").is_none());
         let with = ReviewRequestEntry {
             created_by: Some(CreatedBy {
                 principal: "ada".into(),
@@ -3008,9 +3356,30 @@ mod tests {
             title: Some("t".into()),
             approved_by: vec!["rhea".into()],
             rejected_by: vec!["bo".into()],
+            closed_reason: Some(CloseReason::Superseded),
+            superseded_by: Some(id),
             ..entry
         };
+        assert!(v.get("outcome").is_none() && v.get("verdicts").is_none());
+        // An older server sends no outcome: it is derived the same way.
+        assert_eq!(with.outcome(), ReviewOutcome::Rejected);
+        let with = ReviewRequestEntry {
+            outcome: Some(ReviewOutcome::Rejected),
+            verdicts: vec![RequestVerdict {
+                reviewer: "bo".into(),
+                verdict: Verdict::Reject,
+                comment: "why".into(),
+                timestamp: 5,
+            }],
+            ..with
+        };
         let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["outcome"], "rejected");
+        assert_eq!(
+            v["verdicts"][0],
+            serde_json::json!({"reviewer": "bo", "verdict": "reject", "comment": "why", "timestamp": 5})
+        );
+        assert_eq!(v["closed_reason"], "superseded");
         assert_eq!(v["created_by"]["principal"], "ada");
         assert_eq!(v["approved_by"][0], "rhea");
         assert_eq!(
@@ -3925,6 +4294,7 @@ mod tests {
             assert!(c.notices.is_empty());
             assert_eq!(serde_json::to_value(&c).unwrap(), json!({ "id": id }));
             let n = Notice {
+                item: None,
                 level: "same_file".into(),
                 session: Some(4),
                 principal: Some("bo".into()),
@@ -4087,6 +4457,7 @@ mod tests {
                     id: "session:3".into(),
                     bytes: 10,
                     notice: Notice {
+                        item: None,
                         level: "same_file".into(),
                         session: Some(3),
                         principal: Some("bo".into()),

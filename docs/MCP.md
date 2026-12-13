@@ -7,9 +7,17 @@ working copy. It speaks MCP `2025-06-18` over stdio and talks to
 
 ## Install
 
+`install.sh` / `install.ps1` install `leep-mcp` together with `leep` from a
+prebuilt release (see the README), and `leep upgrade` keeps both current.
+From source:
+
 ```sh
 cargo install --path crates/leep-mcp   # or use the leep-mcp binary from the Docker image
 ```
+
+When the server is newer than this `leep-mcp` (ADR 0120), a tool result
+ends, at most once a day, with a note naming `leep upgrade`; nothing fails
+over it. `LEEP_NO_VERSION_CHECK=1` in the server's environment silences it.
 
 ## Configure
 
@@ -55,6 +63,59 @@ printf '%s\n' \
   | LEEP_SERVER=http://127.0.0.1:7070 LEEP_TOKEN=<token> leep-mcp
 ```
 
+The `initialize` answer carries `instructions` that many clients put in
+the agent's system prompt: the order of calls below, that every ref
+defaults to `main` (only `leep_note_add`'s `at` defaults to where the agent
+last landed, then the session's target ref), and that other agents' words come fenced as data.
+
+## A session, start to finish
+
+The calls an agent makes for one change on its own review ref (every
+ref defaults to `main`, so the ref goes on each call):
+
+1. `leep_task_start` with `task` (first line the title), `paths` and
+   `ref: "review/<area>-<desc>"`. It declares the session other agents
+   see and answers the context pack: owners, history, other agents' live
+   work on those files, possible duplicates and notes. Read it before
+   editing. Its `paths` replace the session's scope; it keeps the
+   claims. (`leep_session_start` declares a session without the pack;
+   use it to change `claims`, which `leep_task_start` does not take.)
+2. Read with `leep_list_files`, `leep_read_file`, `leep_search`,
+   `leep_log` and `leep_blame`, each with `rev` set to the review ref.
+3. `leep_commit_and_land` with the whole new content of each file,
+   `target_ref` the review ref, `base` the id the files were read at,
+   a fresh `request_id`, and `create_ref: true` the first time.
+   `conflict` → `leep_resolve_and_land`; `stopped` → read the notices,
+   then `force: true` or change the work (below).
+4. `leep_overlaps` and `leep_notes` while working; `leep_note_add` for a
+   trap or a decision the next agent on the file should know.
+5. `leep_checks_status` with `ref` and `rev` the review ref, then
+   `leep_review_request` with `rev` the landed id, `ref` the ref it is
+   meant for and `reviewers`; `leep_review_inbox` shows requests waiting
+   for this agent.
+
+**A land ends the session.** Once a land puts the session's newest
+commit on its ref, the session is `landed`: other agents stop seeing its
+scope and claims, and `leep_overlaps` has nothing to say. An agent that
+lands in steps (a first commit, then answers to review) declares the
+session again after each land it means to follow up. That makes the same
+session `active` again, but revival forgets its `target_ref`, `base`,
+`task_key` and touched paths, so the call must say them again:
+
+- `leep_task_start` with the same `paths` and `ref` (recommended): it
+  sets the target ref, keeps the claims, and records the ref's head (now
+  holding the land) as the new base, so a later land by someone else on
+  those files is a `landed` notice again.
+- `leep_session_start` replaces every field it is given and sends all of
+  them: a bare `{title}` leaves the session with no scope, no claims and
+  `target_ref` `main`, so its overlaps go quiet. Pass `title`, `scope`,
+  `claims` and `target_ref` again, and `base` the landed id.
+
+There is no tool
+to approve a review, post a check result or end a session early: use
+`leep review approve`, `leep checks post` (a CI token only) and
+`leep session end` from the CLI.
+
 ## Tools
 
 `rev` is a branch name (default `main`), a tag (`tags/v1`, or `v1` when no branch has that name), a full 64-hex changeset id, or a unique prefix of one of at least 4 hex digits (ADR 0035; a ref wins over a prefix that spells the same). Any of them may end in git-style steps, applied left to right: `~N` is the Nth first-parent ancestor, `^N` the Nth parent (`main~2`, `main^2`, `main~1^2~3`; ADR 0064).
@@ -78,15 +139,15 @@ printf '%s\n' \
 | `leep_provenance` | `rev?`, `path?`, `limit?` (changesets scanned, default 1000, max 10000), `top?` (rows per group, default 10, max 100) | per agent model and session, and per human author: changesets, distinct files touched, first and last timestamps; `agent_changesets` / `human_changesets` totals, `*_omitted` counts past `top`, `scanned` and `truncated` |
 | `leep_commit_and_land` | `message`, `changes[]`, `base?`, `target_ref?`, `create_ref?`, `prompt?`, `tests?`, `request_id?`, `force?`; or `changeset` (with `force?`) alone | landed id, a conflict report, or `stopped` by the pre-flight check (below) |
 | `leep_resolve_and_land` | `conflict_id` (or `onto`), `resolutions[]` (`{path, content}` or `{path, delete: true}`, `executable?`), `message?`, `force?` | finishes a conflict report sending only the conflicting files; same result shape as `leep_commit_and_land`, pre-flight check included |
-| `leep_session_start` | `title`, `approach?`, `task_key?`, `scope?[]`, `claims?[]`, `target_ref?` (default `main`), `base?` | declares (or updates) this agent's session (ADR 0095): `session`, `created`, `agent_session` (the key; one is made when `LEEP_AGENT_SESSION` is unset, and later commits record it) and `others_nearby`, the other live sessions on or near the scope and claims |
+| `leep_session_start` | `title`, `approach?`, `task_key?`, `scope?[]`, `claims?[]`, `target_ref?`, `base?` | declares (or updates) this agent's session (ADR 0095); a field left out keeps its declared value (`target_ref` is `main` for a new session), so calling it again after a land revives the session as it was: `session`, `created`, `agent_session` (the key; one is made when `LEEP_AGENT_SESSION` is unset, and later commits record it) and `others_nearby`, the other live sessions on or near the scope and claims |
 | `leep_who` | `path?`, `task_key?`, `principal?`, `all?`, `limit?` (default 20, max 200) | the sessions working on, above or below `path` (or of a task key or principal), newest first, each with principal, agent session, state (`active`, `idle`; with `all` also `landed`, `abandoned`, `expired`), scope, claims and touched paths |
 | `leep_overlaps` | – | everything overlapping this agent's session now, highest level first (ADR 0096): `{session, overlaps: [Notice]}`; an error before `leep_session_start` or a commit |
 | `leep_task_start` | `task`, `task_key?`, `paths?[]`, `ref?` (default `main`), `budget_bytes?` (default 32768, 1024 to 262144) | the first call of a task (ADR 0097): declares or resumes this agent's session (the task's first line its title, the rest its approach, `paths` its scope; a key is made when `LEEP_AGENT_SESSION` is unset; a session without a base takes the head the pack describes, so a later land on its files is a `landed` notice) and answers the context pack for it: `{session, created, agent_session, context: ContextPack}`. A pack the server shed (`Leep-Refused`, ADR 0060) with a `Retry-After` of at most 2 s is asked once more after that pause; otherwise, or when shed again, the result says "Context unavailable" with `retry_after` |
 | `leep_context` | `task?` (default: the session's title), `task_key?`, `paths?[]`, `ref?`, `budget_bytes?` | the context pack alone (ADR 0097): `files`, `owners`, `history`, `in_flight`, `duplicates`, `ref_health`, `notes` (ADR 0098), with `cut` and `omitted` |
 | `leep_review_request` | `rev`, `reviewers?[]`, `message?`, `ref?` (default `main`) | opens a review request (ADR 0086), as `leep review request`: reviewers default to the owners still pending; an equal open request is answered (`existing: true`); needs authentication |
 | `leep_review_inbox` | `mine?`, `all?`, `limit?` (default 20, max 100) | open review requests naming this agent that it has not answered (or, with `mine`, the ones it made), as `leep review inbox`; `all` adds closed and answered ones; needs authentication |
-| `leep_note_add` | `title`, `path?` or `changeset?` (one of them), `kind?` (`finding` default, `gotcha`, `decision`, `howto`), `body?`, `lines?` (`[start, end]`), `at?`, `supersedes?` | writes a note other agents will read on that file, directory or changeset (ADR 0098), as `leep note add`: the `NoteEntry`; trust comes from the token, the model from `LEEP_AGENT_MODEL` |
-| `leep_notes` | `path?`, `changeset?`, `principal?`, `mine?`, `all?`, `limit?` (default 20, max 100), `before?` | notes on `path` and the directories above it (or on a changeset, or by a principal), newest first, open ones unless `all`: `{notes, next?}`; pass `next` back as `before` for the next page |
+| `leep_note_add` | `title`, one of `path?` (with `planned?: true` it need not exist yet), `changeset?`, `ref?` and `review?`, `kind?` (`finding` default, `gotcha`, `decision`, `howto`), `body?`, `lines?` (`[start, end]`), `at?`, `supersedes?` | writes a note other agents will read on that file, directory, planned path, changeset, ref or review request (ADR 0098, ADR 0115), as `leep note add`: the `NoteEntry`; trust comes from the token, the model from `LEEP_AGENT_MODEL`. Without `at` a path is read first at the ref this server last landed on, then the changeset it landed |
+| `leep_notes` | `path?`, `changeset?`, `ref?`, `review?`, `principal?`, `mine?`, `all?`, `limit?` (default 20, max 100), `before?` | notes on `path` and the directories above it, planned ones included (or on a changeset, a ref, a review request, or by a principal), newest first, open ones unless `all`, staleness judged at the changeset this server last landed (else `main`): `{notes, next?}`; pass `next` back as `before` for the next page |
 
 Sessions are advisory: nothing in them can stop or change a land. Every
 request the MCP server sends carries `Leep-Session` with its agent session,
@@ -139,8 +200,9 @@ anchor, title, body and covered paths are fenced rows keyed by `note:N`.
 Every tool result, error results included, ends with the notices of other
 agents' work near this agent's session that the call's answers carried:
 at most three per answer, each said once, highest level first (`landed`,
-`possible_duplicate`, `claimed`, `same_file`; `near` only with
-`LEEP_NOTICE_LEVEL=near`). When the agent has a session, every tool call
+`possible_duplicate`, `claimed`, `same_file`; `in_scope`, a path only in
+a directory another session scoped, and `near` only with
+`LEEP_NOTICE_LEVEL=in_scope` or `near`). When the agent has a session, every tool call
 also reads the events after its cursor that bear on the session
 (`GET /v1/events?session=KEY&after=CURSOR&wait=0`, [ADR 0099](adr/0099-events.md)):
 another session's work on its paths or task, a land there. It asks the
@@ -217,6 +279,19 @@ defaults to `main`). The tool uploads missing blobs, creates one changeset
 with `agent.*` provenance, and lands it. If `main` moved and the edits do not
 overlap, the server rebases automatically (`rebased: true`).
 
+**Notices addressed to the agent** (ADR 0096 amendment, "Notices
+addressed to you"). The same asks bring, under "Notices for you, and about
+other agents' work near yours", a `[review_request]` line for each open
+review request naming the agent that it has not answered (`review request
+#N from NAME waits for your review (leep_review_inbox lists it)`) and a
+`[note]` line for each note another principal wrote in the last day on a
+path of its session (`note #N from NAME on a path of yours`); the message
+or title and the paths are in the fence. Without a session the server is
+asked for requests at most every 30 seconds. Each is given once per MCP
+server process, at most three per result (a last line counts the rest),
+never one the call itself listed (`leep_review_inbox`, `leep_notes`).
+They never stop a land.
+
 **Pre-flight check** ([ADR 0096](adr/0096-overlap-notices-and-duplicate-flags.md),
 amendment). The create's answer already carries the notices for the
 agent's session, so before landing the tool reads them, and lands only
@@ -230,7 +305,7 @@ place the rule lives; it reads the other side's path, `other_path`):
 | `landed` | its changeset changed one of the files, or it is a duplicate's land (`by task_key`) |
 | `claimed` | the claim is on one of the files or a directory holding it |
 | `same_file` | the other session names one of the files itself, not only a directory holding it (a scope) |
-| `near`, a level the client does not know, anything `via` a related file | never |
+| `near`, `in_scope`, a level the client does not know, anything `via` a related file | never |
 
 A stopped call has created the changeset but not landed it. Like a
 conflict report its result is not an error (`isError: false`; nothing

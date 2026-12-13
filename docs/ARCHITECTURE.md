@@ -226,6 +226,7 @@ way.
 | `signature-v1` / `rebased-origin-v1` | attestations and server rebase links, keyed per (changeset, key) and per copy; not pure functions of the changeset, so written by `put_signature` and `rebase` rather than derived | signed-changeset listing and the land policy |
 | `review-v1` | review verdicts, keyed per (changeset, reviewer name) (`Hash::of_object("review", id‖name)`); attestations written by `put_review`, last write wins, listed with one lookup per reviewer (write tokens without `"review": false`) | review listing and the review land policy |
 | `review-source-v1` | which token posted a review for a named principal and the `source` it gave (`ReviewSource { via, source, timestamp }`), keyed as `review-v1` is; written by `put_review_source` beside the review (ADR 0063) | `source` and `via` in review listing, the audit trail |
+| `delegated-reviewer-v1` | a delegated identity that posted a review here (`DelegatedReviewer { name, expires, jti }`), keyed by a hash of its name; written by `note_delegated_reviewer` when its verdict is stored, keeping the later expiry (ADR 0119) | the review service's list of delegated reviewers whose verdicts it reads |
 | `created-by-v1` | the token that first stored a changeset (`CreatedBy { principal, timestamp }`), keyed by changeset id; written in the changeset's own store write by an authenticated `POST /v1/changesets`, never replaced (ADR 0086) | `created_by` in `GET /v1/changesets/{id}`, `leep show` and review request listings |
 | `check-v1` | the newest result of one CI check on a changeset (`Check { check, outcome, by, url, summary, timestamp }`), keyed per (changeset, check name) (`Hash::of_object("check", id‖name)`); attestations written by `put_check`, last write wins, never carried across rebases, listed with one lookup per known check name (the checks policy's and every token's allow-list) (ADR 0091) | check listing, promotion of `green/<ref>`, red state and catch-up |
 | `last_merge-v1` | generation of the nearest merge on the first-parent chain (0 if none); a row, or a value in a derived segment (ADR 0105) | lets `merge_base` answer from skiplists when no merge sits above the first-parent common ancestor |
@@ -1056,7 +1057,20 @@ branch head the way `sync` does.
 **Working copy** ([ADR 0017](adr/0017-working-copy-workflow.md)).
 `.leep/state.json` records the base, the files as materialized (content, kind,
 size, mtime) so `status` rehashes only files whose size or mtime changed, the
-paths where conflict markers were written, and the local stash list. Uncommitted
+paths where conflict markers were written, and the local stash list. As git does
+with "racily clean" index entries, saving the state first stamps
+`.leep/clock` to read the filesystem's own "now" and records any file whose
+mtime is not older than it with mtime `i64::MIN`, so the next `status`
+rehashes it: a same-size edit in the same timestamp tick (a jiffy on ext4,
+seconds on some filesystems) would otherwise leave size and mtime unchanged
+and go unseen. The marks go into the state in memory as well, so a later
+save in the same command (`land` saves after the checkout it runs, and
+again after writing conflict markers) keeps them instead of writing the
+real mtimes back, and a scan in the same process rehashes too. Entries
+whose bytes on disk are not known to match (`reset --soft`, files `land`
+and `sync` rewrite after recording them) get the same mark
+(`FileState::unverified`), never mtime 0, which a real file can have.
+`WorkCopy::save_state` is the only writer of `state.json`. Uncommitted
 work is whatever differs from that record. A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
 `materializing` until the base is recorded, so a run cut off part-way blocks
@@ -1145,7 +1159,13 @@ unbounded; every entry's targets are roots of the changeset sweep (ADR
 
 **Checkout** (`leep checkout`): the client resolves a rev to an id and lists
 files under the requested prefixes (`GET /v1/files`, in pages of 10,000). It then fetches the
-missing blobs through its local content-addressed cache and writes them. Only
+missing blobs through its local content-addressed cache and writes them. A
+server that lists the `blob-batch` feature is asked for many blobs per
+request (`POST /v1/blobs/batch`, up to 1024 blobs or 8 MiB an answer, a few
+requests in flight; ADR 0111), so a cold checkout is a handful of round trips
+rather than one per file; the client verifies each blob against its hash and
+leaves anything a batch did not bring to one `GET /v1/blobs/{hash}` per blob,
+which is also the only path against older servers. Only
 requested prefixes are materialized; other files are fetched on demand with
 `leep cat`.
 
@@ -1738,6 +1758,21 @@ front of the server; bearer tokens are otherwise visible on the wire.
 The CLI reads the token from `--token`, `LEEP_TOKEN`, or `.leep/config.json`.
 The CLI retries a rate-limited `GET` (429) a few times, honoring `Retry-After`.
 
+**Delegated identities** ([ADR 0112](adr/0112-delegated-agent-identities.md)).
+A token with `"spawn": true` creates child identities, `<parent>/<name>`,
+with `POST /v1/agents` or `POST /v1/auth/agent`. Since
+[ADR 0119](adr/0119-agent-identities-as-signed-tokens.md) the child is a
+signed `leep1.` token (ADR 0117) whose claims carry its grants (role, ref
+patterns, path scopes, checks, review, spawn, review_for, expiry), so no
+server stores it and every server with the public key accepts it. A
+child's grants are never wider than its parent's, and a child of a
+tokens-file entry (claim `fr`) is narrowed again by that entry on every
+request and stops when the entry is gone, expired or loses `spawn`.
+Revocation is the tokens file's `signed.revoked` list; the
+`agent_identities` table of migration 0012 is no longer used. Ref patterns are enforced at land, ref CAS and checks post; path
+scopes at land and ref CAS, over the changesets the caller's lineage
+created. Spawns and revokes are `agent.*` events.
+
 **Signed changesets** ([ADR 0010](adr/0010-signed-changesets.md)). A changeset's
 id covers its whole encoding, so a signature cannot live inside it. Ed25519
 signatures over `b"leep-changeset-signature-v1\0" ‖ id` are stored as
@@ -1842,12 +1877,33 @@ for requests on the page, by a first-parent check against the ref's head
 and the content rule over the newest 64 changesets there. Entries carry
 `approved_by` and `rejected_by`, the reviewers' own verdicts, read in one
 batch per page, and the changeset's first 16 `paths` and how many it
-`changed` (ADR 0089).
+`changed` (ADR 0089). From the same verdicts each entry derives its
+`outcome` (`pending`, `approved`, `rejected`) and lists the `verdicts` with
+their comments; a verdict never closes a request, which stays `open` until
+it lands or is withdrawn ([ADR 0109](adr/0109-review-request-outcome.md)).
 An authenticated `POST /v1/changesets` writes a `created-by-v1` row only
 in the store write that inserts the changeset
 (`put_changeset_with_derived_if_new`), and `GET /v1/changesets/{id}` answers it as `created_by`, so
 reviewers see which token made a change even when every agent uses the
 same author. `leep review request|inbox|cancel` are the clients.
+Requests also leave the inbox without landing
+([ADR 0110](adr/0110-review-request-expiry-and-supersede.md)): a new
+request closes its requester's open ones for the same ref whose changeset
+is on the new one's first-parent chain and that predate the new
+changeset's creation (superseded); a listing or read closes one open past
+`--review-request-expiry` (3 days; expired). Both are stored as
+withdrawals with `landed_as` naming why, so no column changed, and
+entries say `closed_reason`. `unanswered=true` leaves out what the
+reviewer answered, and `wait=SECS` holds an empty listing until a request
+arrives (woken by this process's opens and closes, rechecked every 5 s),
+admitted by the events waiter class.
+No identity approves or rejects a changeset created by itself, its
+ancestor or its descendant identity, nor is asked to review one
+([ADR 0113](adr/0113-review-lineage-and-stale-sessions.md)): lineage is
+read from delegated names (`<parent>/<name>`, ADR 0112) and the creator from
+`created-by-v1`; the review policy's `lineage.siblings` adds siblings.
+Refusals are 403 `review_lineage` and name the rule. An idle session quiet
+past `--session-stale-after` (2 h) is stale and raises no path notices.
 
 **Check results and known-good refs** ([ADR 0091](adr/0091-known-good-refs-and-check-attestations.md)).
 CI posts results to `POST /v1/changesets/{id}/checks` through a token whose
@@ -1866,8 +1922,10 @@ ref is protected like a review ref, so it cannot be rewound below green.
 Red is derived at read time. `GET /v1/refs/{name}/culprits` walks the ref
 log, a page at a time (`limit`, `before`; at most 1,024 entries read to
 find `bad`'s land), to list the suspects, the lands in the range
-from `good` (default: green) to `bad`. It is never a verdict. Nothing here
-is on the land path.
+from `good` (default: green) to `bad`. It is never a verdict. Policy
+`patterns` (such as `review/*`) give matching refs required checks that
+`checks ref` and `checks status` report as missing, without a green ref or
+protection. Nothing here is on the land path.
 
 **Request path and limits** ([ADR 0020](adr/0020-request-limits.md)). A
 request passes, outermost first, through metrics, tracing, the request timeout,
@@ -2040,8 +2098,12 @@ a second kind of mutable state beside refs, behind its own trait,
   ref since its base, found by walking at most 64 first parents; `by
   task_key` when a session with the same task key landed it),
   `possible_duplicate` (same task key, looked for on every answer, or a
-  declared title and approach at least 60% alike by trigrams, compared on
-  declarations), `claimed`, `same_file` and `near` (one
+  declared title and approach at least 60% alike by trigrams, or sharing
+  at least 3 telling words that are half of the smaller set (`by words`;
+  not when each names its own part of the tree, a word matching a
+  directory or file of its own paths, that the other never mentions),
+  compared on declarations), `claimed`, `same_file`, `in_scope` (one path
+  only in a directory the other scoped) and `near` (one
   `CoordStore::near_paths` call: exact probes plus capped range scans on
   `(repo_id, path)`, claims and exact rows first). Each other session is
   one notice at its highest level, said once per session for 30 minutes
@@ -2052,7 +2114,9 @@ a second kind of mutable state beside refs, behind its own trait,
   `LandAnswer`, the same object with `notices` beside it. `GET
   /v1/notices` answers only the notices, `GET /v1/sessions/{id}/overlaps`
   everything overlapping a session. The CLI prints them on stderr,
-  escaped; MCP appends them, fenced, to every tool result and adds
+  escaped, each once per working copy (`.leep/notices.json`), never beside
+  the rows a command lists, and only those about the command's paths
+  (ADR 0096 amendment); MCP appends them, fenced, to every tool result and adds
   `leep_overlaps`. `--notices off` leaves them out of answers. Before
   landing, `leep_commit_and_land` and `leep_resolve_and_land` read the
   notices their create got and stop, unlanded, on one not shown before

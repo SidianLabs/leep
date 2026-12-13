@@ -80,12 +80,7 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
         for (p, f) in &listing {
             let state = match ctx.wc.state.files.get(p) {
                 Some(o) if o.content == f.content && o.kind == f.kind => o.clone(),
-                _ => FileState {
-                    content: f.content,
-                    kind: f.kind,
-                    size: f.size,
-                    mtime_ns: 0,
-                },
+                _ => FileState::unverified(f.content, f.kind, f.size),
             };
             files.insert(p.clone(), state);
         }

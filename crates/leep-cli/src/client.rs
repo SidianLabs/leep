@@ -9,11 +9,14 @@
 //! A 429 from the server's request limits (ADR 0020) is retried for GET
 //! requests only, honoring `Retry-After`; anything else fails at once, since a
 //! blind retry of a write could repeat it. So is a 503 that carries
-//! `Leep-Refused` (an expensive read refused before any work, ADR 0060),
-//! with up to 50% random jitter added to each wait so refused clients do not
-//! return together. The one write sent again after such a 503 is a land
-//! ([`Client::land_resending`]): the header says it was not admitted, so
-//! even a land without a land id may be resent.
+//! `Leep-Refused` (an expensive read refused before any work, ADR 0060).
+//! Both waits get up to 50% random jitter so clients refused together, such
+//! as the parallel downloads of one checkout, do not return together. A
+//! stated `Retry-After` stays on the error (`retry_after_ms`) when it is
+//! reported, so a caller that retries does not come back sooner. The one
+//! write sent again after such a 503 is a land ([`Client::land_resending`]):
+//! the header says it was not admitted, so even a land without a land id
+//! may be resent.
 //!
 //! Index-backed queries (log, last-change, blame, search) send
 //! `Leep-Indexing: retry` (ADR 0058): a server whose index lags answers 503
@@ -28,11 +31,14 @@ use std::time::Duration;
 use leep_core::api::*;
 use leep_core::{Changeset, ChangesetId, FileKind, Hash};
 use reqwest::blocking::{Client as Http, RequestBuilder, Response};
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER,
+};
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 
 use crate::error::{CliError, ErrorKind, Result};
+use crate::notices::NoticeFocus;
 
 /// Tries per GET before a 429, or a 503 with `Leep-Refused`, is reported.
 const MAX_ATTEMPTS: u32 = 4;
@@ -76,16 +82,61 @@ pub struct Client {
     /// Overlap notices answers carried (ADR 0096), gathered until the
     /// command or tool call shows them; shared by clones.
     notices: Arc<Mutex<Vec<Notice>>>,
+    /// What the command's notices are about, for the CLI to choose which
+    /// to show; shared by clones.
+    focus: Arc<Mutex<NoticeFocus>>,
+    /// Whether `GET /v1/notices` was asked this command; shared by clones.
+    notices_asked: Arc<std::sync::atomic::AtomicBool>,
     /// Sent as `Leep-Notices` when set: the lowest level wanted, or `off`.
     notice_level: Option<String>,
     /// Sent as `Leep-Target-Ref` on changeset creates: the working copy's
     /// target ref.
     target_ref: Option<String>,
+    /// Why [`EXTRA_HEADERS_ENV`] could not be used, if it could not: every
+    /// request then fails with it as a user error instead of being sent
+    /// without the headers the server's gateway needs.
+    bad_extra_headers: Option<Arc<str>>,
 }
 
 /// The environment variable a client sends as `Leep-Notices` (ADR 0096):
 /// the lowest notice level wanted (`near`, `same_file`, ...) or `off`.
 pub const NOTICE_LEVEL_ENV: &str = "LEEP_NOTICE_LEVEL";
+
+/// The environment variable holding extra headers sent on every request,
+/// one `Name: value` per line: for a server behind a gateway such as
+/// Cloudflare Access, which wants a service token in headers of its own.
+pub const EXTRA_HEADERS_ENV: &str = "LEEP_EXTRA_HEADERS";
+
+/// Parse [`EXTRA_HEADERS_ENV`]: one `Name: value` per line, blank lines
+/// skipped, a name given twice sent twice. Values are marked sensitive, and
+/// errors name the line, never its text, so no value reaches a log.
+pub fn parse_extra_headers(text: &str) -> Result<HeaderMap> {
+    let mut out = HeaderMap::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |why: &str| {
+            CliError::user(format!(
+                "{EXTRA_HEADERS_ENV} line {}: {why}; expected `Name: value`",
+                i + 1
+            ))
+        };
+        let (name, value) = line.split_once(':').ok_or_else(|| bad("no `:`"))?;
+        let name = HeaderName::from_bytes(name.trim().as_bytes())
+            .map_err(|_| bad("not a valid header name"))?;
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(bad("empty value"));
+        }
+        let mut value =
+            HeaderValue::from_str(value).map_err(|_| bad("not a valid header value"))?;
+        value.set_sensitive(true);
+        out.append(name, value);
+    }
+    Ok(out)
+}
 
 /// How long asking for notices alone may take: they are advisory, so a
 /// slow server costs them, not the command.
@@ -397,19 +448,38 @@ impl Client {
 
     /// Send `Authorization: Bearer <token>` on every request. The header is
     /// marked sensitive so it is redacted from debug output.
+    ///
+    /// Also sends the headers [`EXTRA_HEADERS_ENV`] names; if it cannot be
+    /// parsed, every request fails with a user error saying which line.
     pub fn with_token(server: &str, token: Option<&str>) -> Self {
+        Self::with_headers(
+            server,
+            token,
+            std::env::var(EXTRA_HEADERS_ENV).ok().as_deref(),
+        )
+    }
+
+    /// [`Client::with_token`] with `extra` in place of [`EXTRA_HEADERS_ENV`].
+    fn with_headers(server: &str, token: Option<&str>, extra: Option<&str>) -> Self {
         let mut builder = Http::builder()
             .timeout(Duration::from_secs(300))
             .pool_idle_timeout(POOL_IDLE_TIMEOUT);
+        let (mut h, bad_extra_headers) = match extra.map(parse_extra_headers) {
+            None => (HeaderMap::new(), None),
+            Some(Ok(h)) => (h, None),
+            Some(Err(e)) => (HeaderMap::new(), Some(Arc::from(e.to_string()))),
+        };
         if let Some(t) = token {
             if let Ok(mut v) = HeaderValue::from_str(&format!("Bearer {t}")) {
                 v.set_sensitive(true);
-                let mut h = HeaderMap::new();
                 h.insert(AUTHORIZATION, v);
-                builder = builder.default_headers(h);
             }
         }
+        if !h.is_empty() {
+            builder = builder.default_headers(h);
+        }
         Client {
+            bad_extra_headers,
             base: server.trim_end_matches('/').to_string(),
             http: builder.build().expect("http client builds"),
             has_token: token.is_some(),
@@ -419,6 +489,8 @@ impl Client {
             refusal_retries: true,
             session: Arc::default(),
             notices: Arc::default(),
+            focus: Arc::default(),
+            notices_asked: Arc::default(),
             notice_level: std::env::var(NOTICE_LEVEL_ENV)
                 .ok()
                 .map(|v| v.trim().to_string())
@@ -570,7 +642,49 @@ impl Client {
     /// Forget the gathered notices `shown` says were already shown (in a
     /// context pack printed with them), so none is said twice.
     pub fn forget_notices(&self, shown: impl Fn(&Notice) -> bool) {
-        self.notices.lock().unwrap().retain(|n| !shown(n));
+        let gone: Vec<Notice> = {
+            let mut all = self.notices.lock().unwrap();
+            let (gone, kept) = std::mem::take(&mut *all).into_iter().partition(&shown);
+            *all = kept;
+            gone
+        };
+        self.focus.lock().unwrap().listed.extend(gone);
+    }
+
+    /// Share `focus`, filled in as the command runs: the files a create
+    /// changes and the overlaps a command lists (ADR 0096, "The CLI says
+    /// each notice once").
+    pub fn with_notice_focus(mut self, focus: Arc<Mutex<NoticeFocus>>) -> Self {
+        self.focus = focus;
+        self
+    }
+
+    /// What the calls so far listed, taken (left empty): for a long-running
+    /// caller that shows notices after each of its calls.
+    pub fn take_notice_focus(&self) -> NoticeFocus {
+        std::mem::take(&mut *self.focus.lock().unwrap())
+    }
+
+    /// Narrow the notices the command shows to `paths`.
+    pub fn notices_about(&self, paths: impl IntoIterator<Item = String>) {
+        self.focus.lock().unwrap().about(paths);
+    }
+
+    /// Whether [`Client::notices_now`] was called on this client or a clone.
+    pub fn notices_asked(&self) -> bool {
+        self.notices_asked
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether this client asks for no notices (`LEEP_NOTICE_LEVEL=off`).
+    pub fn notices_off(&self) -> bool {
+        self.notice_level.as_deref() == Some("off")
+    }
+
+    /// Mark the review requests or notes (`level`, ids) a command prints
+    /// as listed: no notice repeats them.
+    fn list_items(&self, level: &str, ids: impl IntoIterator<Item = u64>) {
+        self.focus.lock().unwrap().list_items(level, ids);
     }
 
     /// Gather notices into `sink`, shared with other clients of one command.
@@ -583,7 +697,16 @@ impl Client {
         format!("{}{}", self.base, path)
     }
 
+    /// A user error if [`EXTRA_HEADERS_ENV`] was malformed.
+    fn usable(&self) -> Result<()> {
+        match &self.bad_extra_headers {
+            Some(why) => Err(CliError::user(why.to_string())),
+            None => Ok(()),
+        }
+    }
+
     fn send(&self, req: RequestBuilder) -> Result<Response> {
+        self.usable()?;
         let (http, built) = self.named(req).build_split();
         let built = built.map_err(|e| CliError::user(format!("bad request: {e}")))?;
         // `POST /v1/context` is a query (ADR 0097): sent again on a shed
@@ -603,14 +726,19 @@ impl Client {
                 None
             };
             let resp = http.execute(current).map_err(|e| self.unreachable(e))?;
+            // The server's version and features ride on every answer (ADR 0120).
+            crate::skew::observe(resp.headers());
             let status = resp.status();
             if status.is_success() {
                 return Ok(resp);
             }
             if status == StatusCode::TOO_MANY_REQUESTS && idempotent && attempt < MAX_ATTEMPTS {
-                if let (Some(next), Some(wait)) =
-                    (spare, retry_after(&resp).filter(|w| *w <= MAX_RETRY_WAIT))
-                {
+                if let (Some(next), Some(wait)) = (
+                    spare,
+                    retry_after(&resp)
+                        .filter(|w| *w <= MAX_RETRY_WAIT)
+                        .map(|w| jittered(w).min(MAX_RETRY_WAIT)),
+                ) {
                     std::thread::sleep(wait);
                     attempt += 1;
                     current = next;
@@ -663,22 +791,64 @@ impl Client {
 
     fn error_from(&self, resp: Response) -> CliError {
         let sent = self.request_id();
-        error_from(resp, self.has_token, &sent)
+        next_step(error_from(resp, self.has_token, &sent), &self.base)
     }
 
     /// A request that never got an answer. A timeout may have taken effect;
     /// a refused connection did not.
     fn unreachable(&self, e: reqwest::Error) -> CliError {
+        if let Some(auth) = proxy_refusal(&e) {
+            let host = e
+                .url()
+                .and_then(|u| u.host_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| self.base.clone());
+            // hyper-util keeps no status for a non-407 refusal: a 403 from an
+            // allow-list is the common case, but a 502/503 from a proxy whose
+            // upstream is down reads the same, so the hint names both.
+            let (what, hint) = if auth {
+                (
+                    format!("asked for proxy authentication (407) instead of connecting to {host}"),
+                    format!(
+                        "the proxy in HTTPS_PROXY wants credentials: put them in its URL \
+                         (http://USER:PASS@HOST:PORT), or have {host} allowed without them"
+                    ),
+                )
+            } else {
+                (
+                    format!("refused to connect to {host} (its CONNECT answer was not 200)"),
+                    format!(
+                        "most likely the network allow-list in front of this machine \
+                         (HTTPS_PROXY) does not include {host}, and running the command \
+                         again will not help: add {host} to it, or point --server / \
+                         LEEP_SERVER at a host it allows. If {host} is allowed, the proxy \
+                         or the server may be down"
+                    ),
+                )
+            };
+            // No request id: the request never left the proxy.
+            return CliError::user(format!(
+                "cannot reach {}: the HTTPS proxy {what}",
+                self.base
+            ))
+            .with_hint(hint);
+        }
         let kind = if e.is_timeout() {
             ErrorKind::Timeout
         } else {
             ErrorKind::Unreachable
         };
+        let hint = if e.is_timeout() {
+            "the server took too long to answer; the request may or may not have taken \
+             effect, so run the command again. `leep whoami` shows which server is asked \
+             and where its URL comes from"
+        } else {
+            "check the URL and that leep-server runs there (`curl URL/v1/ready`); \
+             `leep whoami` shows which server is asked and where its URL comes from \
+             (--server, LEEP_SERVER or .leep/config.json)"
+        };
         CliError::new(kind, format!("cannot reach {}: {e}", self.base))
-            .with_hint(
-                "check that leep-server runs at that URL; it comes from --server, \
-                 LEEP_SERVER or .leep/config.json",
-            )
+            .with_hint(hint)
             .with_request_id(Some(self.request_id()))
     }
 
@@ -692,10 +862,12 @@ impl Client {
     /// `/v1/ready`). A server that cannot be asked is an error, so a client
     /// never mistakes an outage for an old server.
     pub fn server_features(&self) -> Result<Vec<String>> {
+        self.usable()?;
         let resp = self
             .named(self.http.get(self.url("/v1/ready")))
             .send()
             .map_err(|e| self.unreachable(e))?;
+        crate::skew::observe(resp.headers());
         match resp.status() {
             StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE => Ok(resp
                 .json::<ReadyResponse>()
@@ -720,10 +892,44 @@ impl Client {
     }
 
     pub fn get_blob(&self, hash: &Hash) -> Result<Vec<u8>> {
-        let resp = self.send(self.http.get(self.url(&format!("/v1/blobs/{hash}"))))?;
+        self.download_blob(hash, None)
+    }
+
+    /// [`get_blob`](Self::get_blob) that gives up after `timeout`, body
+    /// included, instead of the client's 300 s: a checkout that retries a
+    /// stalled download should find out it stalled in seconds.
+    pub fn get_blob_within(&self, hash: &Hash, timeout: Duration) -> Result<Vec<u8>> {
+        self.download_blob(hash, Some(timeout))
+    }
+
+    fn download_blob(&self, hash: &Hash, timeout: Option<Duration>) -> Result<Vec<u8>> {
+        let mut req = self.http.get(self.url(&format!("/v1/blobs/{hash}")));
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let resp = self.send(req)?;
+        resp.bytes().map(|b| b.to_vec()).map_err(|e| {
+            let kind = if e.is_timeout() {
+                ErrorKind::Timeout
+            } else {
+                ErrorKind::Server
+            };
+            CliError::new(kind, format!("download of blob {hash} failed: {e}"))
+        })
+    }
+
+    /// One `POST /v1/blobs/batch` (ADR 0111): the answer's bytes, framed as
+    /// [`leep_core::blob_batch`] says and not yet verified. Only for a
+    /// server whose features name [`FEATURE_BLOB_BATCH`].
+    pub fn get_blobs(&self, hashes: &[Hash], max_bytes: Option<u64>) -> Result<Vec<u8>> {
+        let req = BlobBatchRequest {
+            hashes: hashes.to_vec(),
+            max_bytes,
+        };
+        let resp = self.send(self.http.post(self.url("/v1/blobs/batch")).json(&req))?;
         resp.bytes()
             .map(|b| b.to_vec())
-            .map_err(|e| CliError::server(format!("download of blob {hash} failed: {e}")))
+            .map_err(|e| CliError::server(format!("download of a blob batch failed: {e}")))
     }
 
     /// Asks in requests of [`MISSING_BLOBS_CHUNK`] hashes, well under the
@@ -762,6 +968,7 @@ impl Client {
             req = req.header(TARGET_REF_HEADER, t);
         }
         let r: CreateChangesetResponse = self.json(req)?;
+        self.notices_about(cs.changes.keys().map(|p| p.as_str().to_string()));
         self.gather(r.notices);
         Ok(r.id)
     }
@@ -846,10 +1053,19 @@ impl Client {
     }
 
     pub fn checks(&self, id: &ChangesetId) -> Result<ChecksResponse> {
-        self.json(
-            self.http
-                .get(self.url(&format!("/v1/changesets/{id}/checks"))),
-        )
+        self.checks_for(id, None)
+    }
+
+    /// `GET /v1/changesets/{id}/checks?ref=r`: the results, and with `ref`
+    /// the checks the server requires for that ref and the missing ones.
+    pub fn checks_for(&self, id: &ChangesetId, target_ref: Option<&str>) -> Result<ChecksResponse> {
+        let mut req = self
+            .http
+            .get(self.url(&format!("/v1/changesets/{id}/checks")));
+        if let Some(r) = target_ref {
+            req = req.query(&[("ref", r)]);
+        }
+        self.json(req)
     }
 
     /// `GET /v1/refs/{name}/checks`: head, known-good ref and red state.
@@ -897,15 +1113,23 @@ impl Client {
 
     /// `GET /v1/review-requests` with `query` as its filters.
     pub fn review_requests(&self, query: &[(&str, String)]) -> Result<ReviewRequestsResponse> {
-        self.json(self.http.get(self.url("/v1/review-requests")).query(query))
+        let r: ReviewRequestsResponse =
+            self.json(self.http.get(self.url("/v1/review-requests")).query(query))?;
+        self.list_items(
+            leep_core::api::REVIEW_REQUEST_NOTICE,
+            r.requests.iter().map(|e| e.request.id),
+        );
+        Ok(r)
     }
 
     /// `GET /v1/review-requests/{id}`.
     pub fn review_request(&self, id: u64) -> Result<ReviewRequestEntry> {
-        self.json(
+        let r: ReviewRequestEntry = self.json(
             self.http
                 .get(self.url(&format!("/v1/review-requests/{id}"))),
-        )
+        )?;
+        self.list_items(leep_core::api::REVIEW_REQUEST_NOTICE, [id]);
+        Ok(r)
     }
 
     pub fn withdraw_review_request(&self, id: u64) -> Result<ReviewRequestEntry> {
@@ -934,10 +1158,16 @@ impl Client {
 
     /// `GET /v1/notices`: the notices for this client's session now
     /// (ADR 0096), also gathered for [`Client::take_notices`].
+    /// Asks for the notices addressed to the caller too (review requests
+    /// naming it, notes on its session's paths); an older server ignores
+    /// the parameter.
     pub fn notices_now(&self) -> Result<NoticesResponse> {
+        self.notices_asked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         let req = self
             .http
             .get(self.url("/v1/notices"))
+            .query(&[(leep_core::api::ADDRESSED_PARAM, "true")])
             .timeout(NOTICE_TIMEOUT);
         let r: NoticesResponse = self.json(req)?;
         self.gather(r.notices.clone());
@@ -948,6 +1178,7 @@ impl Client {
     /// `paths`, `kinds`), waiting up to `wait` on the server. A 410 is an
     /// answer, not an error: the cursor expired and the caller resyncs.
     pub fn events(&self, query: &[(&str, String)], wait: Duration) -> Result<EventsRead> {
+        self.usable()?;
         let mut query = query.to_vec();
         if !wait.is_zero() {
             query.push(("wait", wait_param(wait)));
@@ -970,10 +1201,14 @@ impl Client {
 
     /// `GET /v1/sessions/{id}/overlaps`.
     pub fn session_overlaps(&self, id: u64) -> Result<OverlapsResponse> {
-        self.json(
+        let r: OverlapsResponse = self.json(
             self.http
                 .get(self.url(&format!("/v1/sessions/{id}/overlaps"))),
-        )
+        )?;
+        // Listed in full by the caller: no notice repeats one of them.
+        let mut focus = self.focus.lock().unwrap();
+        focus.listed.extend(r.overlaps.iter().cloned());
+        Ok(r)
     }
 
     /// `GET /v1/sessions/{id}`.
@@ -993,12 +1228,26 @@ impl Client {
 
     /// `GET /v1/notes` with `query` as its filters.
     pub fn notes(&self, query: &[(&str, String)]) -> Result<NotesResponse> {
-        self.json(self.http.get(self.url("/v1/notes")).query(query))
+        let r: NotesResponse = self.json(self.http.get(self.url("/v1/notes")).query(query))?;
+        self.list_items(leep_core::api::NOTE_NOTICE, r.notes.iter().map(|n| n.id));
+        Ok(r)
     }
 
     /// `GET /v1/notes/{id}`.
     pub fn note(&self, id: u64) -> Result<NoteEntry> {
-        self.json(self.http.get(self.url(&format!("/v1/notes/{id}"))))
+        let r: NoteEntry = self.json(self.http.get(self.url(&format!("/v1/notes/{id}"))))?;
+        self.list_items(leep_core::api::NOTE_NOTICE, [id]);
+        Ok(r)
+    }
+
+    /// `GET /v1/notes/{id}?ref=`: staleness judged at `judged` (a ref, or
+    /// a changeset id since ADR 0115).
+    pub fn note_at(&self, id: u64, judged: &str) -> Result<NoteEntry> {
+        self.json(
+            self.http
+                .get(self.url(&format!("/v1/notes/{id}")))
+                .query(&[("ref", judged)]),
+        )
     }
 
     /// `DELETE /v1/notes/{id}`: retract it.
@@ -1026,6 +1275,34 @@ impl Client {
 
     pub fn whoami(&self) -> Result<WhoAmIResponse> {
         self.json(self.http.get(self.url("/v1/whoami")))
+    }
+
+    /// `GET /v1/whoami`, read with the delegated-identity fields
+    /// (lineage, grants, expiry; ADR 0112) when the server sends them.
+    pub fn identity(&self) -> Result<crate::commands::agent::Identity> {
+        self.json(self.http.get(self.url("/v1/whoami")))
+    }
+
+    /// `POST /v1/agents`: make a child identity; its token is in the
+    /// answer, once (ADR 0112).
+    pub fn spawn_agent(
+        &self,
+        req: &crate::commands::agent::SpawnRequest,
+    ) -> Result<crate::commands::agent::Spawned> {
+        self.json(self.http.post(self.url("/v1/agents")).json(req))
+    }
+
+    /// `GET /v1/agents`: the caller's descendants.
+    pub fn agents(&self) -> Result<crate::commands::agent::AgentsResponse> {
+        self.json(self.http.get(self.url("/v1/agents")))
+    }
+
+    /// `DELETE /v1/agents/{name}`: revoke `name` and its descendants.
+    pub fn revoke_agent(&self, name: &str) -> Result<crate::commands::agent::Revoked> {
+        self.json(
+            self.http
+                .delete(self.url(&format!("/v1/agents/{}", enc_segment(name)))),
+        )
     }
 
     pub fn refs(&self) -> Result<RefsResponse> {
@@ -1072,6 +1349,7 @@ impl Client {
 
     /// Compare-and-swap a ref. A lost race (409) is `ok: false`, not an error.
     pub fn cas_ref(&self, name: &str, req: &CasRefRequest) -> Result<CasRefResponse> {
+        self.usable()?;
         let resp = self
             .named(
                 self.http
@@ -1580,7 +1858,7 @@ fn retry_after(resp: &Response) -> Option<Duration> {
 
 /// `wait` plus up to half of it again, at random, so clients refused at the
 /// same moment do not all come back at the same moment.
-fn jittered(wait: Duration) -> Duration {
+pub(crate) fn jittered(wait: Duration) -> Duration {
     let mut b = [0u8; 4];
     let r = match getrandom::fill(&mut b) {
         Ok(()) => f64::from(u32::from_le_bytes(b)) / f64::from(u32::MAX),
@@ -1597,6 +1875,67 @@ fn bad_response(e: reqwest::Error) -> CliError {
 
 /// The error a non-success answer means, naming the request: by the id
 /// the server echoed, else the one `sent`.
+/// Whether an HTTPS proxy declined to open the tunnel (its CONNECT answered
+/// something other than 2xx), and how. That is a policy answer, usually a
+/// sandbox allow-list, not an outage: retrying cannot help. reqwest keeps
+/// the proxy's status only as hyper-util's `TunnelError` text, so the error
+/// chain is matched by message. `Some(true)` is a 407.
+fn proxy_refusal(e: &(dyn std::error::Error + 'static)) -> Option<bool> {
+    let mut cur = Some(e);
+    while let Some(err) = cur {
+        let text = err.to_string();
+        if text.contains("tunnel error: proxy authorization required") {
+            return Some(true);
+        }
+        if text.contains("tunnel error: unsuccessful") {
+            return Some(false);
+        }
+        cur = err.source();
+    }
+    None
+}
+
+/// The next command to run, for a failed request whose error names none:
+/// how to get a token the server takes, what the token may do, and when
+/// running the command again is the answer.
+fn next_step(e: CliError, server: &str) -> CliError {
+    if e.hint().is_some() {
+        return e;
+    }
+    let hint = match e.kind() {
+        ErrorKind::Auth
+            if e.message().contains("token lacks")
+                || e.message().contains("may not")
+                || e.message().contains("not allowed")
+                || e.message().contains("write access")
+                || e.message().contains("reviewer") =>
+        {
+            "`leep whoami` shows this token's role, grants and where it comes from; use a \
+             token that may do this (`leep auth login`, or ask the server's operator)"
+                .to_string()
+        }
+        ErrorKind::Auth if e.message().contains("no token") => format!(
+            "log in once with `leep auth login --server {server}` (or set LEEP_TOKEN); \
+             `leep whoami` shows where commands look for a token"
+        ),
+        ErrorKind::Auth => format!(
+            "`leep whoami` shows which token was sent and where it comes from; log in \
+             again with `leep auth login --server {server}`"
+        ),
+        ErrorKind::Server => "the server failed; run the command again, and if it keeps \
+                              failing, report it with the request id below"
+            .to_string(),
+        ErrorKind::RateLimited => "the server is rate limiting this token; wait a minute and \
+                                   run the command again"
+            .to_string(),
+        ErrorKind::Conflict if e.is_retryable() => "someone else moved the ref at the same \
+                                                    time; run the command again"
+            .to_string(),
+        _ => return e,
+    };
+    e.with_hint(hint)
+}
+
 fn error_from(resp: Response, has_token: bool, sent: &str) -> CliError {
     let echoed = resp
         .headers()
@@ -1628,7 +1967,7 @@ fn classify_auth(status: StatusCode, resp: Response, has_token: bool) -> CliErro
     if !has_token {
         return CliError::new(
             ErrorKind::Auth,
-            "authentication required: set LEEP_TOKEN (or pass --token)",
+            "authentication required: no token was sent, and the server needs one",
         )
         .with_server_code(code);
     }
@@ -1642,16 +1981,40 @@ fn classify_auth(status: StatusCode, resp: Response, has_token: bool) -> CliErro
             said.unwrap_or_else(|| "authentication required: token expired".into()),
         )
         .with_hint(
-            "ask the server's operator for a new token, then set LEEP_TOKEN \
-             (or `leep init --token`)",
+            "log in again with `leep auth login` (or get a new token from the server's \
+             operator and set LEEP_TOKEN); `leep whoami` shows where the old one comes from",
         )
     } else {
         CliError::new(
             ErrorKind::Auth,
-            "authentication required: the server rejected the token; check LEEP_TOKEN",
+            "authentication required: the server rejected the token (unknown or revoked)",
         )
     };
     e.with_server_code(code)
+}
+
+/// A 404 without leep-server's JSON error body came from something in front
+/// of it (or from no Leep server at all), so it says nothing about the
+/// revision or path asked for. Proxies that hide a server from anonymous
+/// clients answer exactly this way, so without a token it is an auth error;
+/// calling it "not found" sent agents hunting for a ref that exists.
+fn foreign_not_found(has_token: bool) -> CliError {
+    if !has_token {
+        return CliError::new(
+            ErrorKind::Auth,
+            "authentication required: no token was sent and the server answered 404 \
+             without a Leep error",
+        )
+        .with_hint(
+            "a proxy in front of a server that needs a token hides it from requests \
+             without one: log in with `leep auth login --server URL` (or set LEEP_TOKEN); \
+             if a token is set, check the server URL with `leep whoami`",
+        );
+    }
+    CliError::not_found("server returned 404 Not Found without a Leep error").with_hint(
+        "check the server URL, including any path prefix (it comes from --server, \
+         LEEP_SERVER or .leep/config.json); a server too old for this command answers so too",
+    )
 }
 
 fn classify(resp: Response, has_token: bool) -> CliError {
@@ -1669,6 +2032,13 @@ fn classify(resp: Response, has_token: bool) -> CliError {
         .as_ref()
         .and_then(|_| retry_after(&resp))
         .map(|w| w.as_millis() as u64);
+    // A pause the server stated on a 429, kept so a caller that tries
+    // again waits at least that long.
+    let stated_wait = (status == StatusCode::TOO_MANY_REQUESTS
+        && resp.headers().contains_key(RETRY_AFTER))
+    .then(|| retry_after(&resp))
+    .flatten()
+    .map(|w| w.as_millis() as u64);
     let body = resp.text().unwrap_or_default();
     if status == StatusCode::BAD_REQUEST {
         if let Ok(amb) = serde_json::from_str::<AmbiguousPrefixResponse>(&body) {
@@ -1684,6 +2054,9 @@ fn classify(resp: Response, has_token: bool) -> CliError {
         }
     }
     let mut parsed = serde_json::from_str::<ErrorResponse>(&body).ok();
+    if status == StatusCode::NOT_FOUND && parsed.is_none() {
+        return foreign_not_found(has_token);
+    }
     let code = parsed.as_ref().and_then(|e| e.code.clone());
     let land = parsed.as_mut().and_then(|e| e.land.take());
     if let Some(info) = parsed.as_ref().and_then(|e| e.indexing.clone()) {
@@ -1718,7 +2091,13 @@ fn classify(resp: Response, has_token: bool) -> CliError {
                 "{msg}; the request may or may not have taken effect, so run the command again"
             ),
         ),
-        StatusCode::TOO_MANY_REQUESTS => CliError::new(ErrorKind::RateLimited, msg),
+        StatusCode::TOO_MANY_REQUESTS => {
+            let e = CliError::new(ErrorKind::RateLimited, msg);
+            match stated_wait {
+                Some(ms) => e.with_retry_after_ms(ms),
+                None => e,
+            }
+        }
         // A server cap, not a passing condition: the same request fails again.
         StatusCode::PAYLOAD_TOO_LARGE => CliError::user(msg).with_hint(
             "the server caps request bodies (--max-blob-bytes for a file's contents, \
@@ -2037,6 +2416,59 @@ mod tests {
         let e = Client::new(&url).refs().unwrap_err();
         assert!(e.to_string().contains("retry after 60s"), "{e}");
         assert_eq!(seen.load(Ordering::SeqCst), 1);
+        // Kept, so a caller that tries again waits at least that long.
+        assert_eq!(e.retry_after_ms(), Some(60_000));
+        assert_eq!(e.to_json()["error"]["retry_after_ms"], 60_000);
+    }
+
+    #[test]
+    fn a_limited_get_waits_the_retry_after_plus_some_jitter() {
+        const LIMITED_1S: &str = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\n\
+            content-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
+        let (url, seen) = stub(&[LIMITED_1S, OK]);
+        let started = std::time::Instant::now();
+        Client::new(&url).refs().unwrap();
+        let took = started.elapsed();
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        assert!(took >= Duration::from_secs(1), "{took:?}");
+        assert!(took < Duration::from_millis(1500 + 500), "{took:?}");
+    }
+
+    /// A server that reads each request, sends `head` (maybe nothing) and
+    /// then holds the connection open without another byte.
+    fn stalling_stub(head: &'static str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in listener.incoming() {
+                let mut conn = conn.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(head.as_bytes());
+                held.push(conn);
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_stalled_blob_download_times_out_within_its_own_limit() {
+        let h = Hash::of_blob(b"x");
+        for head in [
+            "", // no answer at all
+            "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
+             content-length: 100\r\n\r\npartial",
+        ] {
+            let url = stalling_stub(head);
+            let started = std::time::Instant::now();
+            let e = Client::new(&url)
+                .get_blob_within(&h, Duration::from_millis(300))
+                .unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Timeout, "{head:?}: {e}");
+            assert!(e.is_retryable());
+            assert!(started.elapsed() < Duration::from_secs(5), "{head:?}");
+        }
     }
 
     #[test]
@@ -2094,6 +2526,71 @@ mod tests {
     }
 
     #[test]
+    fn extra_headers_parse_and_reject_without_quoting() {
+        let h = parse_extra_headers(
+            "CF-Access-Client-Id: id.access\r\n\n  CF-Access-Client-Secret :s3cr:et\nX-A: 1\nX-A: 2\n",
+        )
+        .unwrap();
+        assert_eq!(h["cf-access-client-id"], "id.access");
+        assert_eq!(h["cf-access-client-secret"], "s3cr:et");
+        assert!(h["cf-access-client-secret"].is_sensitive());
+        assert_eq!(h.get_all("x-a").iter().count(), 2);
+        assert!(parse_extra_headers("").unwrap().is_empty());
+        for (text, line) in [
+            ("X-Ok: 1\nsecretvalue", 2),
+            ("Bad Name: secretvalue", 1),
+            ("X-Empty:  ", 1),
+            ("X-Ctl: secret\u{7f}value", 1),
+        ] {
+            let e = parse_extra_headers(text).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::User);
+            let msg = e.to_string();
+            assert!(
+                msg.contains(&format!("LEEP_EXTRA_HEADERS line {line}")),
+                "{msg}"
+            );
+            assert!(!msg.contains("secret"), "{msg}");
+        }
+    }
+
+    /// Extra headers go out on every request beside the token; malformed
+    /// ones fail every request as a user error, sending nothing.
+    #[test]
+    fn extra_headers_are_sent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = conn.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let _ = conn.write_all(
+                b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            );
+            let _ = tx.send(String::from_utf8_lossy(&got).to_lowercase());
+        });
+        let c = Client::with_headers(&url, Some("t"), Some("CF-Access-Client-Id: abc\nX-Two: 2"));
+        let _ = c.refs();
+        let req = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(req.contains("\r\ncf-access-client-id: abc\r\n"), "{req}");
+        assert!(req.contains("\r\nx-two: 2\r\n"), "{req}");
+        assert!(req.contains("\r\nauthorization: bearer t\r\n"), "{req}");
+
+        let e = Client::with_headers(&url, None, Some("nonsense"))
+            .refs()
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::User);
+        assert!(e.to_string().contains("LEEP_EXTRA_HEADERS line 1"), "{e}");
+    }
+
+    #[test]
     fn an_expired_token_is_named_as_such() {
         const EXPIRED: &str = "HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Bearer\r\n\
             content-type: application/json\r\ncontent-length: 93\r\nconnection: close\r\n\r\n\
@@ -2102,11 +2599,38 @@ mod tests {
         let e = Client::with_token(&url, Some("t")).refs().unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Auth);
         assert!(e.to_string().contains("expired at 2020-01-01"), "{e}");
-        assert!(e.hint().unwrap().contains("new token"), "{e:?}");
+        assert!(e.hint().unwrap().contains("leep auth login"), "{e:?}");
         // Any other 401 keeps the fixed text.
         let (url, _) = stub(&[EXPIRED.replace("token expired", "token unknown").leak()]);
         let e = Client::with_token(&url, Some("t")).refs().unwrap_err();
         assert!(e.to_string().contains("rejected the token"), "{e}");
+    }
+
+    /// An edge proxy answers anonymous requests with an empty 404; that is
+    /// a missing token, not a missing revision.
+    #[test]
+    fn a_bare_404_without_a_token_is_an_auth_error() {
+        const BARE: &str =
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let (url, _) = stub(&[BARE]);
+        let e = Client::with_token(&url, None).refs().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Auth);
+        assert!(e.to_string().contains("no token was sent"), "{e}");
+        assert!(e.hint().unwrap().contains("leep auth login"), "{e:?}");
+        // With a token it stays "not found", but points at the URL.
+        let (url, _) = stub(&[BARE]);
+        let e = Client::with_token(&url, Some("t")).refs().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
+        assert!(e.hint().unwrap().contains("server URL"), "{e:?}");
+        // leep-server's own 404 is untouched, token or not.
+        const OWN: &str = "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\n\
+            content-length: 48\r\nconnection: close\r\n\r\n\
+            {\"error\":\"ref x not found\",\"code\":\"not_found\"}  ";
+        let (url, _) = stub(&[OWN]);
+        let e = Client::with_token(&url, None).refs().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound);
+        assert!(e.to_string().contains("ref x not found"), "{e}");
+        assert!(e.hint().is_none(), "{e:?}");
     }
 
     #[test]
@@ -2119,7 +2643,7 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Auth);
         assert_eq!(e.server_code(), Some("token_expired"));
         assert!(e.to_string().contains("past its expiry"), "{e}");
-        assert!(e.hint().unwrap().contains("new token"), "{e:?}");
+        assert!(e.hint().unwrap().contains("leep auth login"), "{e:?}");
         // A code other than token_expired wins over the message text.
         const UNKNOWN: &str = "HTTP/1.1 401 Unauthorized\r\nwww-authenticate: Bearer\r\n\
             content-type: application/json\r\ncontent-length: 52\r\nconnection: close\r\n\r\n\
@@ -2127,7 +2651,8 @@ mod tests {
         let (url, _) = stub(&[UNKNOWN]);
         let e = Client::with_token(&url, Some("t")).refs().unwrap_err();
         assert!(e.to_string().contains("rejected the token"), "{e}");
-        assert!(e.hint().is_none(), "{e:?}");
+        // Not expired, so the next step is to see which token was sent.
+        assert!(e.hint().unwrap().contains("leep whoami"), "{e:?}");
     }
 
     #[test]
@@ -2543,6 +3068,51 @@ mod tests {
         let (url, seen) = body_stub(vec![not_admitted(0), landed(land_request(false).changeset)]);
         Client::new(&url).land(&land_request(true)).unwrap_err();
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// A client for `https://leep.test` whose HTTPS goes through a proxy
+    /// stub answering every CONNECT with `status`.
+    fn proxied_client(status: &str) -> Client {
+        let (proxy, _) = recording_stub(vec![format!(
+            "HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        )]);
+        let mut c = Client::new("https://leep.test");
+        c.http = Http::builder()
+            .proxy(reqwest::Proxy::https(&proxy).unwrap())
+            .build()
+            .unwrap();
+        c
+    }
+
+    #[test]
+    fn a_proxy_refusing_connect_is_a_user_error_not_unreachable() {
+        for (status, said) in [
+            ("403 Forbidden", "refused to connect to leep.test"),
+            (
+                "407 Proxy Authentication Required",
+                "asked for proxy authentication (407)",
+            ),
+        ] {
+            let e = proxied_client(status).server_features().unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::User, "{status}: {e}");
+            assert_eq!(e.exit_code(), 1);
+            assert!(!e.is_retryable());
+            let text = e.to_string();
+            assert!(text.contains(said) && text.contains("leep.test"), "{text}");
+            let hint = e.hint().unwrap_or_default();
+            assert!(hint.contains("allow"), "{hint}");
+            assert!(!hint.contains("leep-server runs"), "{hint}");
+        }
+    }
+
+    #[test]
+    fn a_refused_connection_stays_unreachable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let e = Client::new(&url).server_features().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unreachable, "{e}");
+        assert!(e.hint().unwrap_or_default().contains("leep-server"));
     }
 
     #[test]

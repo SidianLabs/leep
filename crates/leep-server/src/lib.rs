@@ -5,6 +5,7 @@
 // reader of stdout has gone instead of panicking like `println!`.
 #![warn(clippy::print_stdout)]
 
+mod agents;
 pub mod auth;
 pub mod auto_compact;
 pub mod background_repack;
@@ -25,9 +26,11 @@ pub mod protect;
 pub mod read_limits;
 pub mod reload;
 pub mod review;
+mod review_lineage;
 mod review_requests;
 pub mod search_retention;
 pub mod sessions;
+pub mod signed;
 pub mod signing;
 pub mod timing;
 
@@ -311,7 +314,13 @@ pub fn router_with_read_classes(
         .route("/v1/health", get(health))
         .route("/v1/ready", get(ready).with_state(ready_state))
         .route("/v1/whoami", get(whoami))
+        .route("/v1/agents", get(agents::list).post(agents::spawn))
+        .route("/v1/agents/{*name}", axum::routing::delete(agents::revoke))
+        .route("/v1/auth/config", get(signed::auth_config))
+        .route("/v1/auth/github", post(signed::auth_github))
+        .route("/v1/auth/agent", post(signed::auth_agent))
         .route("/v1/blobs/missing", post(missing_blobs))
+        .route("/v1/blobs/batch", post(blob_batch))
         .route("/v1/blobs/{hash}", get(get_blob).put(put_blob))
         .route("/v1/changesets", post(create_changeset))
         .route("/v1/changesets/{id}", get(get_changeset))
@@ -369,7 +378,8 @@ pub fn router_with_read_classes(
         .route("/v1/git/style", get(git_style).post(set_git_style))
         .route("/v1/merge", post(merge))
         .route("/v1/rebase", post(rebase))
-        .route("/v1/land", post(land));
+        .route("/v1/land", post(land))
+        .fallback(no_such_endpoint);
     // Innermost: a request that reached its handler is a heartbeat of the
     // caller's session (ADR 0095); memory only.
     let router = router.layer(middleware::from_fn_with_state(
@@ -412,7 +422,21 @@ pub fn router_with_read_classes(
         .layer(middleware::from_fn(observe::track_metrics))
         // Outermost, so the log span, every handler and every answer see it.
         .layer(middleware::from_fn(observe::request_id))
+        .layer(middleware::from_fn(version_headers))
         .with_state(repo)
+}
+
+/// An unknown route. Explicit, so a client can tell leep-server (a JSON
+/// `not_found` naming the route: most likely a server older than the client)
+/// from a proxy or edge in front of it, whose 404s are not Leep JSON. Inside
+/// the auth layers: without a token this is a 401, so routes do not leak.
+async fn no_such_endpoint(method: axum::http::Method, uri: axum::http::Uri) -> Response {
+    let body = ErrorResponse::new(format!(
+        "no such endpoint: {method} {}; the server may be older than the client",
+        uri.path()
+    ))
+    .with_code(error_code::NOT_FOUND);
+    (StatusCode::NOT_FOUND, Json(body)).into_response()
 }
 
 /// Check the ref names a land policy protects (`--protect-ref`,
@@ -446,13 +470,36 @@ type S = State<Arc<Repo>>;
 type ApiResult<T> = Result<T, ApiError>;
 
 /// What `GET /v1/ready` advertises.
+/// The list lives in `leep_core::version::FEATURES`, which clients read as
+/// what they know about (ADR 0120).
 fn features() -> Vec<String> {
-    vec![
-        leep_core::api::FEATURE_LAND_ID.into(),
-        leep_core::api::FEATURE_INDEXING_RETRY.into(),
-        leep_core::api::FEATURE_CHANGESET_RESCUE.into(),
-        leep_core::api::FEATURE_LAND_CLEAN_BLOBS.into(),
-    ]
+    leep_core::version::FEATURES
+        .iter()
+        .map(|f| f.to_string())
+        .collect()
+}
+
+/// Outermost: every answer, refusals and errors included, names the
+/// server's version and features, so a client can tell it is older than its
+/// server from any answer it already gets (ADR 0120).
+async fn version_headers(req: axum::extract::Request, next: middleware::Next) -> Response {
+    static FEATURES: std::sync::OnceLock<HeaderValue> = std::sync::OnceLock::new();
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        leep_core::version::VERSION_HEADER,
+        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+    h.insert(
+        leep_core::version::FEATURES_HEADER,
+        FEATURES
+            .get_or_init(|| {
+                HeaderValue::from_str(&leep_core::version::features_header())
+                    .expect("feature names are header-safe")
+            })
+            .clone(),
+    );
+    resp
 }
 
 /// The request's `Leep-Indexing` (ADR 0058).
@@ -723,6 +770,10 @@ async fn whoami(auth::MaybePrincipal(who): auth::MaybePrincipal) -> Json<WhoAmIR
             name: Some(p.name),
             author: p.author,
             kind: Some(p.kind.as_str().to_string()),
+            checks: p.checks,
+            lineage: p.lineage,
+            grants: Some(p.grants),
+            expires: p.expires,
         },
         None => WhoAmIResponse::default(),
     })
@@ -731,6 +782,12 @@ async fn whoami(auth::MaybePrincipal(who): auth::MaybePrincipal) -> Json<WhoAmIR
 /// Whether a request is a public probe: no token, no per-token limits.
 pub(crate) fn is_probe(method: &axum::http::Method, path: &str) -> bool {
     method == axum::http::Method::GET && matches!(path, "/v1/health" | "/v1/ready")
+}
+
+/// The login endpoints a client calls before it has a token (ADR 0117).
+pub(crate) fn is_public_auth(method: &axum::http::Method, path: &str) -> bool {
+    (method == axum::http::Method::GET && path == "/v1/auth/config")
+        || (method == axum::http::Method::POST && path == "/v1/auth/github")
 }
 
 fn register_ready_metrics() {
@@ -942,6 +999,58 @@ async fn missing_blobs(State(repo): S, body: Bytes) -> ApiResult<Json<MissingBlo
     Ok(Json(MissingBlobsResponse { missing }))
 }
 
+/// Many blobs in one answer (ADR 0111), so a cold checkout is not one
+/// round trip per file. Blobs are read [`leep_core::store::GET_IN_FLIGHT`]
+/// at a time, and reading stops once the answer's byte budget is spent, so
+/// the server holds at most the budget plus one read's worth per request.
+/// A hash left out was not reached; the client asks for it again.
+async fn blob_batch(State(repo): S, body: Bytes) -> ApiResult<Response> {
+    let req: BlobBatchRequest = parse_json(&body)?;
+    if req.hashes.len() > MAX_BLOB_BATCH {
+        return Err(Error::Invalid(format!(
+            "at most {MAX_BLOB_BATCH} hashes per batch, got {}; split the list",
+            req.hashes.len()
+        ))
+        .into());
+    }
+    let budget = req
+        .max_bytes
+        .map_or(MAX_BLOB_BATCH_BYTES, |b| b.min(MAX_BLOB_BATCH_BYTES));
+    let mut seen = std::collections::HashSet::new();
+    let hashes: Vec<Hash> = req.hashes.into_iter().filter(|h| seen.insert(*h)).collect();
+    let answer = blob_batch_answer(&repo, &hashes, budget).await?;
+    Ok(octet_stream(Bytes::from(answer), []))
+}
+
+/// The framed answer for `hashes` (distinct), stopping before the blob that
+/// would take the blob bytes past `budget`, unless it is the first blob.
+async fn blob_batch_answer(repo: &Repo, hashes: &[Hash], budget: u64) -> ApiResult<Vec<u8>> {
+    let mut out = leep_core::blob_batch::Encoder::new();
+    let mut spent = 0u64;
+    let mut any_blob = false;
+    for chunk in hashes.chunks(leep_core::store::GET_IN_FLIGHT) {
+        let found = repo.read_contents(chunk).await?;
+        for (h, data) in chunk.iter().zip(found) {
+            match data {
+                None => out.missing(h),
+                Some(d) => {
+                    let size = d.len() as u64;
+                    if any_blob && spent.saturating_add(size) > budget {
+                        return Ok(out.finish());
+                    }
+                    out.blob(h, &d);
+                    spent += size;
+                    any_blob = true;
+                }
+            }
+        }
+        if spent >= budget {
+            break;
+        }
+    }
+    Ok(out.finish())
+}
+
 /// The creating token is recorded with the changeset (ADR 0086).
 async fn create_changeset(
     State(repo): S,
@@ -1112,6 +1221,15 @@ async fn add_review(
         None => who.name.clone(),
     };
     leep_core::review::check_source(req.source.as_deref().unwrap_or_default())?;
+    // A verdict from the creator's own lineage is refused, naming the rule
+    // (ADR 0113). Withdrawing one stays allowed: it only takes a verdict
+    // back.
+    if req.verdict != leep_core::review::Verdict::Withdrawn {
+        let siblings = review_lineage::siblings(&config);
+        if let Some(why) = review_lineage::check(&repo, id, &reviewer, siblings).await? {
+            return Ok(review_lineage::forbidden(&why));
+        }
+    }
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
@@ -1130,6 +1248,21 @@ async fn add_review(
             },
         )
         .await?;
+    }
+    // A delegated identity's own verdict (ADR 0119): it is stored nowhere
+    // else, so record that it reviewed here, for the judge to find.
+    if who.delegated()
+        && reviewer == who.name
+        && req.verdict != leep_core::review::Verdict::Withdrawn
+    {
+        if let (Some(expires), Some(jti)) = (who.expires, who.jti.clone()) {
+            repo.note_delegated_reviewer(&leep_core::review::DelegatedReviewer {
+                name: who.name.clone(),
+                expires,
+                jti,
+            })
+            .await?;
+        }
     }
     let review = leep_core::review::Review {
         reviewer: reviewer.clone(),
@@ -1298,6 +1431,10 @@ async fn post_ref(
     Path(name): Path<String>,
     body: Bytes,
 ) -> ApiResult<Response> {
+    let target = name.strip_suffix(REBASE_ONTO_SUFFIX).unwrap_or(&name);
+    if let Some(refused) = agents::ref_scope(who.0.as_ref(), target, "move") {
+        return Ok(refused);
+    }
     match name.strip_suffix(REBASE_ONTO_SUFFIX) {
         Some(name) => {
             rebase_onto(
@@ -1373,6 +1510,11 @@ async fn cas_ref(
     body: Bytes,
 ) -> ApiResult<Response> {
     let req: CasRefRequest = parse_json(&body)?;
+    if let Some(new) = req.new {
+        if let Some(refused) = agents::path_scope(&repo, who.as_ref(), new).await? {
+            return Ok(refused);
+        }
+    }
     let ctx = ref_context(who.as_ref(), &req)?;
     // One policy snapshot for the whole move: protection, forward-only, checks.
     let repo = repo.with_land_policy_replaced(config.land_policy.clone());
@@ -1831,6 +1973,13 @@ async fn land(
     body: Bytes,
 ) -> ApiResult<Response> {
     let req: LandRequest = parse_json(&body)?;
+    // Scopes (ADR 0112) before any work, on whichever server takes it.
+    if let Some(refused) = agents::ref_scope(who.as_ref(), &req.target_ref, "land on") {
+        return Ok(refused);
+    }
+    if let Some(refused) = agents::path_scope(&repo, who.as_ref(), req.changeset).await? {
+        return Ok(refused);
+    }
     // The policy the request arrived under, even if the body took a while or
     // a reload happened since; `land` keeps it across its retries.
     let repo = repo.with_land_policy_replaced(config.land_policy.clone());

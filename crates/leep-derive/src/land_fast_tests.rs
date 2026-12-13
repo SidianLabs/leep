@@ -738,8 +738,9 @@ pub(crate) async fn differential(seed: u64, strict: bool) -> (usize, usize, usiz
 }
 
 /// Under the strict policy a land conflicts exactly when it changes a path
-/// the ref changed since its base (or clashes as a file against a
-/// directory, which conflicts under either policy).
+/// the ref changed since its base, to something else than the ref did (or
+/// clashes as a file against a directory, which conflicts under either
+/// policy).
 async fn check_strict(
     r: &Repo,
     fork: ChangesetId,
@@ -753,21 +754,22 @@ async fn check_strict(
         tree(head).await.unwrap(),
         tree(cs).await.unwrap(),
     );
-    let ours: BTreeSet<RepoPath> = r
-        .diff_trees(f, h, "")
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|e| e.path)
+    let changed = |from, to| async move {
+        r.diff_trees(from, to, "")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.path, e.new.map(|i| (i.content, i.kind))))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let (ours_new, theirs_new) = (changed(f, h).await, changed(f, c).await);
+    let ours: BTreeSet<RepoPath> = ours_new.keys().cloned().collect();
+    // The same change on both sides is no conflict, strict or not.
+    let overlap: Vec<&RepoPath> = ours_new
+        .iter()
+        .filter(|(p, new)| theirs_new.get(*p).is_some_and(|t| t != *new))
+        .map(|(p, _)| p)
         .collect();
-    let theirs: BTreeSet<RepoPath> = r
-        .diff_trees(f, c, "")
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|e| e.path)
-        .collect();
-    let overlap: Vec<&RepoPath> = ours.intersection(&theirs).collect();
     if overlap.is_empty() {
         if answer.starts_with("Conflicts") {
             // Only file/directory clashes, never a path both sides changed.

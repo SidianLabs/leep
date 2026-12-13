@@ -213,6 +213,12 @@ async fn a_pack_holds_files_owners_history_live_work_and_duplicates() {
     // listed once, as a duplicate, with the path it works on.
     let mut a = a.clone();
     a.req.task_key = None;
+    // Without the key, the same task in other words is still one.
+    let reworded = r.context_pack(&a).await.unwrap();
+    assert!(reworded.in_flight.is_empty(), "{:?}", reworded.in_flight);
+    assert_eq!(reworded.duplicates[0].notice.by.as_deref(), Some("words"));
+    // Other work on the file is live work, not a duplicate.
+    a.req.task = "Log `parse_token` failures in the auth module".into();
     let other = r.context_pack(&a).await.unwrap();
     assert_eq!(other.in_flight.len(), 1, "{:?}", other.in_flight);
     let w = &other.in_flight[0];
@@ -292,12 +298,23 @@ async fn packs_are_byte_identical_and_say_nothing() {
         .in_flight
         .iter()
         .all(|w| w.notice.principal.as_deref() != Some("dee")));
-    let n = r.notices_for("dee", "d-1", &NoticeAsk::default()).await;
-    assert_eq!(n.len(), 1, "{n:?}");
+    // cy's file lies in dee's scoped directory: `in_scope`, said only to
+    // an ask that wants it.
+    let wide = NoticeAsk {
+        min: leep_core::coord::NoticeLevel::InScope,
+        ..Default::default()
+    };
     assert!(r
         .notices_for("dee", "d-1", &NoticeAsk::default())
         .await
         .is_empty());
+    let n = r.notices_for("dee", "d-1", &wide).await;
+    assert_eq!(levels_of(&n), ["in_scope"], "{n:?}");
+    assert!(r.notices_for("dee", "d-1", &wide).await.is_empty());
+}
+
+fn levels_of(n: &[leep_core::api::Notice]) -> Vec<&str> {
+    n.iter().map(|n| n.level.as_str()).collect()
 }
 
 /// A pack is cut to its budget section by section, each section a ranked

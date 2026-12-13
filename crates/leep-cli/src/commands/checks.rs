@@ -1,13 +1,19 @@
 //! `leep checks`: post CI check results, see where a ref's known-good
-//! `green/<ref>` stands, and list the suspects for a failure (ADR 0091).
+//! `green/<ref>` stands and what it still lacks, list the suspects for a
+//! failure, and list the heads a CI agent has yet to check (ADR 0091).
+
+use std::collections::BTreeMap;
 
 use clap::{Args, Subcommand, ValueEnum};
-use leep_core::api::{CulpritsResponse, Outcome, PostCheckRequest, RefChecksResponse};
-use leep_core::outln;
+use leep_core::api::{
+    ChecksResponse, CulpritsResponse, Outcome, PostCheckRequest, RefChecksResponse,
+};
+use leep_core::{outln, ChangesetId};
+use serde::Serialize;
 
 use super::{print_json, Remote};
-use crate::error::Result;
-use crate::fmt::{plural, short, utc_time};
+use crate::error::{CliError, Result};
+use crate::fmt::{one_line, plural, short, utc_time};
 
 #[derive(Subcommand, Debug)]
 pub enum ChecksCmd {
@@ -16,7 +22,8 @@ pub enum ChecksCmd {
     /// changeset). A pass that completes a ref's required checks moves its
     /// `green/<ref>`.
     Post(PostArgs),
-    /// Show a changeset's check results and the refs whose green holds it.
+    /// Show a changeset's check results, the refs whose green holds it, and
+    /// which checks the target ref requires that have no result yet.
     Status(StatusArgs),
     /// Show a ref's head, its known-good `green/<ref>`, how far behind that
     /// is, and whether the head is red (exit 1 when red).
@@ -25,6 +32,10 @@ pub enum ChecksCmd {
     /// known-good ref (or --good) up to --bad (default: the head). A suspect
     /// is a land in the range, not a verdict.
     Culprits(CulpritsArgs),
+    /// List ref heads still missing a result for the checks this token may
+    /// post (or --check): what a CI agent should run next. Refs that share
+    /// a head are listed together; one post covers them all.
+    Pending(PendingArgs),
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -54,6 +65,10 @@ pub struct StatusArgs {
     /// Default: `@`, the working copy base.
     #[arg(default_value = "@")]
     pub rev: String,
+    /// The ref whose required checks to compare against (default: the
+    /// target ref).
+    #[arg(long = "ref", value_name = "REF")]
+    pub target_ref: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -83,12 +98,25 @@ pub struct CulpritsArgs {
     pub before: Option<u64>,
 }
 
+#[derive(Args, Debug)]
+pub struct PendingArgs {
+    /// Only refs matching this pattern (`*` matches any run of characters,
+    /// `/` included); repeat for several. Default: every ref but `green/*`.
+    #[arg(long = "ref", value_name = "PATTERN")]
+    pub refs: Vec<String>,
+    /// Look for this check instead of the ones the token may post; repeat
+    /// for several.
+    #[arg(long = "check", value_name = "NAME")]
+    pub checks: Vec<String>,
+}
+
 pub fn run(r: &Remote, cmd: &ChecksCmd) -> Result<i32> {
     match cmd {
         ChecksCmd::Post(a) => post(r, a),
         ChecksCmd::Status(a) => status(r, a),
         ChecksCmd::Ref(a) => for_ref(r, a),
         ChecksCmd::Culprits(a) => culprits(r, a),
+        ChecksCmd::Pending(a) => pending(r, a),
     }
 }
 
@@ -107,6 +135,7 @@ fn post(r: &Remote, a: &PostArgs) -> Result<i32> {
             summary: a.summary.clone().unwrap_or_default(),
         },
     )?;
+    warn_if_stale(r, &id);
     if r.json {
         return print_json(&resp).map(|_| 0);
     }
@@ -128,13 +157,53 @@ fn post(r: &Remote, a: &PostArgs) -> Result<i32> {
 
 fn status(r: &Remote, a: &StatusArgs) -> Result<i32> {
     let id = r.resolve(&a.rev)?;
-    let resp = r.client.checks(&id)?;
+    let target = a.target_ref.as_deref().unwrap_or(r.target_ref);
+    let resp = r.client.checks_for(&id, Some(target))?;
     if r.json {
         return print_json(&resp).map(|_| 0);
     }
-    if resp.checks.is_empty() {
-        outln!("{}: no check results", short(id));
+    for line in status_lines(id, &resp) {
+        outln!("{line}");
     }
+    Ok(0)
+}
+
+/// The results, `known good on REF` for each green ref holding them, then
+/// what the target ref requires and which of those have no result yet.
+fn status_lines(id: ChangesetId, resp: &ChecksResponse) -> Vec<String> {
+    let mut out = Vec::new();
+    if resp.checks.is_empty() {
+        out.push(format!("{}: no check results", short(id)));
+    }
+    out.extend(result_lines(resp));
+    for name in &resp.green_on {
+        out.push(format!("known good on {name} (green/{name} holds it)"));
+    }
+    if let Some(target) = &resp.required_for {
+        let by = match &resp.pattern {
+            Some(p) => format!(" (by pattern {p})"),
+            None => String::new(),
+        };
+        out.push(format!(
+            "required for {target}{by}: {}",
+            resp.required.join(", ")
+        ));
+        if !resp.missing.is_empty() {
+            out.push(format!(
+                "missing: {} (no result yet)",
+                resp.missing.join(", ")
+            ));
+        }
+    }
+    out
+}
+
+/// One line per result, then its summary indented under it. A summary is
+/// whatever the CI job wrote, often test output: shown on one line with
+/// control characters escaped, so it cannot forge a line such as
+/// `known good on main`.
+fn result_lines(resp: &ChecksResponse) -> Vec<String> {
+    let mut out = Vec::new();
     for c in &resp.checks {
         let mut line = format!(
             "{:<5} {:<20} by {}  {}",
@@ -144,17 +213,14 @@ fn status(r: &Remote, a: &StatusArgs) -> Result<i32> {
             utc_time(c.timestamp)
         );
         if !c.url.is_empty() {
-            line.push_str(&format!("  {}", c.url));
+            line.push_str(&format!("  {}", one_line(&c.url)));
         }
-        outln!("{line}");
+        out.push(line);
         if !c.summary.is_empty() {
-            outln!("      {}", c.summary);
+            out.push(format!("      {}", one_line(&c.summary)));
         }
     }
-    for name in &resp.green_on {
-        outln!("known good on {name} (green/{name} holds it)");
-    }
-    Ok(0)
+    out
 }
 
 fn for_ref(r: &Remote, a: &RefArgs) -> Result<i32> {
@@ -167,13 +233,43 @@ fn for_ref(r: &Remote, a: &RefArgs) -> Result<i32> {
         for line in ref_lines(&s) {
             outln!("{line}");
         }
+        // A ref without a policy (a review ref CI runs on) has no green and
+        // is never red: the head's own results are the whole answer. When
+        // the ref is red the verdict is already printed, so a failed read
+        // must not turn exit 1 into a transport error.
+        match r.client.checks(&s.head) {
+            Ok(head) => {
+                for line in head_lines(&head) {
+                    outln!("{line}");
+                }
+            }
+            Err(e) if red => eprintln!(
+                "leep: could not read the head's check results: {}",
+                e.message()
+            ),
+            Err(e) => return Err(e),
+        }
     }
     Ok(if red { 1 } else { 0 })
+}
+
+fn head_lines(head: &ChecksResponse) -> Vec<String> {
+    if head.checks.is_empty() {
+        return vec!["head: no check results".to_string()];
+    }
+    let mut out = vec!["head:".to_string()];
+    out.extend(result_lines(head).into_iter().map(|l| format!("  {l}")));
+    out
 }
 
 fn ref_lines(s: &RefChecksResponse) -> Vec<String> {
     let mut out = vec![format!("{} at {}", s.name, short(s.head))];
     match (s.green, s.behind) {
+        (None, _) if s.pattern.is_some() => out.push(format!(
+            "{} has no known-good ref (checks required by pattern {})",
+            s.name,
+            s.pattern.as_deref().unwrap_or_default()
+        )),
         (None, _) if s.required.is_empty() => out.push(format!(
             "{} has no known-good ref (no required checks)",
             s.name
@@ -195,6 +291,12 @@ fn ref_lines(s: &RefChecksResponse) -> Vec<String> {
     if !s.required.is_empty() {
         out.push(format!("required: {}", s.required.join(", ")));
     }
+    if !s.missing.is_empty() {
+        out.push(format!(
+            "missing on the head: {} (no result yet)",
+            s.missing.join(", ")
+        ));
+    }
     if let Some(red) = &s.red {
         out.push(format!(
             "{} is red since {} ({}); leep checks culprits {}",
@@ -204,6 +306,157 @@ fn ref_lines(s: &RefChecksResponse) -> Vec<String> {
             s.name
         ));
     }
+    out
+}
+
+/// One head that still lacks results, with every ref that points at it.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+struct PendingHead {
+    head: ChangesetId,
+    refs: Vec<String>,
+    missing: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PendingReport {
+    /// The checks looked for.
+    checks: Vec<String>,
+    /// Distinct heads looked at.
+    heads: usize,
+    pending: Vec<PendingHead>,
+}
+
+fn pending(r: &Remote, a: &PendingArgs) -> Result<i32> {
+    let mut wanted = if a.checks.is_empty() {
+        r.client.whoami()?.checks
+    } else {
+        a.checks.clone()
+    };
+    wanted.sort();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return Err(CliError::user(
+            "this token may post no checks, or the server is too old to say which",
+        )
+        .with_hint("name the checks to look for: leep checks pending --check test"));
+    }
+    let by_head = heads_by_ref(r.client.refs()?.refs, &a.refs);
+    let mut pending = Vec::new();
+    let mut unread = 0;
+    for (head, refs) in &by_head {
+        // One unreadable head should not hide the rest of the list.
+        let done = match r.client.checks(head) {
+            Ok(c) => c.checks,
+            Err(e) => {
+                eprintln!(
+                    "leep: could not read the checks of {} ({}): {}",
+                    short(*head),
+                    refs.join(" "),
+                    e.message()
+                );
+                unread += 1;
+                continue;
+            }
+        };
+        let missing = missing_checks(&wanted, done.iter().map(|c| c.check.as_str()));
+        if !missing.is_empty() {
+            pending.push(PendingHead {
+                head: *head,
+                refs: refs.clone(),
+                missing,
+            });
+        }
+    }
+    pending.sort_by(|x, y| x.refs.cmp(&y.refs));
+    let report = PendingReport {
+        checks: wanted,
+        heads: by_head.len(),
+        pending,
+    };
+    let code = if unread > 0 { 1 } else { 0 };
+    if r.json {
+        return print_json(&report).map(|_| code);
+    }
+    for line in pending_lines(&report) {
+        outln!("{line}");
+    }
+    Ok(code)
+}
+
+/// Group the refs matching any pattern (all but `green/*` when there are
+/// none) by their head.
+fn heads_by_ref(
+    refs: BTreeMap<String, ChangesetId>,
+    patterns: &[String],
+) -> BTreeMap<ChangesetId, Vec<String>> {
+    let mut out: BTreeMap<ChangesetId, Vec<String>> = BTreeMap::new();
+    for (name, head) in refs {
+        let keep = if patterns.is_empty() {
+            !name.starts_with("green/")
+        } else {
+            patterns.iter().any(|p| glob(p, &name))
+        };
+        if keep {
+            out.entry(head).or_default().push(name);
+        }
+    }
+    out
+}
+
+/// The wanted checks with no result yet; a fail counts as a result.
+fn missing_checks<'a>(wanted: &[String], done: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let done: Vec<&str> = done.collect();
+    wanted
+        .iter()
+        .filter(|w| !done.contains(&w.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// `*` matches any run of characters, `/` included; nothing else is special.
+fn glob(pattern: &str, name: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let first = parts.next().unwrap_or("");
+    let Some(mut rest) = name.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for p in middle {
+        match rest.find(p) {
+            Some(i) => rest = &rest[i + p.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
+fn pending_lines(p: &PendingReport) -> Vec<String> {
+    let checks = p.checks.join(", ");
+    if p.pending.is_empty() {
+        return vec![format!(
+            "Nothing pending: {} {} every result for {checks}",
+            plural(p.heads, "head"),
+            if p.heads == 1 { "has" } else { "have" }
+        )];
+    }
+    let mut out = vec![format!(
+        "{} of {} {} still missing results for {checks}:",
+        p.pending.len(),
+        plural(p.heads, "head"),
+        if p.pending.len() == 1 { "is" } else { "are" }
+    )];
+    for h in &p.pending {
+        out.push(format!(
+            "  {}  {:<14} {}",
+            short(h.head),
+            h.missing.join(","),
+            h.refs.join(" ")
+        ));
+    }
+    out.push("Post with: leep checks post <head> <check> pass|fail -m ...".into());
     out
 }
 
@@ -244,11 +497,11 @@ fn culprit_lines(c: &CulpritsResponse) -> Vec<String> {
             "  {:>6}  {}  {:<12} {}",
             s.seq,
             short(s.changeset),
-            who,
-            s.title
+            one_line(who),
+            one_line(&s.title)
         );
         if let Some(m) = &s.agent_model {
-            line.push_str(&format!("  [{m}]"));
+            line.push_str(&format!("  [{}]", one_line(m)));
         }
         out.push(line);
         let more = if s.more_paths { ", ..." } else { "" };
@@ -284,7 +537,7 @@ fn culprit_lines(c: &CulpritsResponse) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use leep_core::api::{RedState, Suspect};
+    use leep_core::api::{CheckEntry, RedState, Suspect};
     use leep_core::{ChangesetId, Hash, RepoPath};
 
     fn id(n: u8) -> ChangesetId {
@@ -299,6 +552,8 @@ mod tests {
             green_ref: "green/main".into(),
             green: Some(id(1)),
             required: vec!["test".into()],
+            pattern: None,
+            missing: Vec::new(),
             behind: Some(3),
             red: None,
         };
@@ -313,6 +568,147 @@ mod tests {
         let text = ref_lines(&s).join("\n");
         assert!(text.contains("red since"), "{text}");
         assert!(text.contains("leep checks culprits main"), "{text}");
+    }
+
+    #[test]
+    fn head_lines_show_results_or_say_there_are_none() {
+        let none = ChecksResponse {
+            checks: vec![],
+            green_on: vec![],
+            required_for: None,
+            pattern: None,
+            required: vec![],
+            missing: vec![],
+        };
+        assert_eq!(head_lines(&none), vec!["head: no check results"]);
+        let one = ChecksResponse {
+            checks: vec![CheckEntry {
+                check: "test".into(),
+                outcome: Outcome::Fail,
+                by: "ci-1".into(),
+                url: String::new(),
+                summary: "2 failed".into(),
+                timestamp: 0,
+            }],
+            green_on: vec![],
+            required_for: None,
+            pattern: None,
+            required: vec![],
+            missing: vec![],
+        };
+        let text = head_lines(&one).join("\n");
+        assert!(text.starts_with("head:\n  fail  test"), "{text}");
+        assert!(
+            text.contains("by ci-1") && text.contains("2 failed"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_pattern_ref_says_what_is_missing_and_that_it_has_no_green() {
+        let s = RefChecksResponse {
+            name: "review/x".into(),
+            head: id(2),
+            green_ref: "green/review/x".into(),
+            green: None,
+            required: vec!["clippy".into(), "test".into()],
+            pattern: Some("review/*".into()),
+            missing: vec!["clippy".into()],
+            behind: None,
+            red: None,
+        };
+        let text = ref_lines(&s).join("\n");
+        assert!(
+            text.contains("no known-good ref (checks required by pattern review/*)"),
+            "{text}"
+        );
+        assert!(text.contains("required: clippy, test"), "{text}");
+        assert!(text.contains("missing on the head: clippy"), "{text}");
+        assert!(!text.contains("not promoted yet"), "{text}");
+
+        let resp = ChecksResponse {
+            checks: Vec::new(),
+            green_on: Vec::new(),
+            required_for: Some("review/x".into()),
+            pattern: Some("review/*".into()),
+            required: vec!["clippy".into(), "test".into()],
+            missing: vec!["clippy".into(), "test".into()],
+        };
+        let text = status_lines(id(2), &resp).join("\n");
+        assert!(text.contains("no check results"), "{text}");
+        assert!(
+            text.contains("required for review/x (by pattern review/*): clippy, test"),
+            "{text}"
+        );
+        assert!(text.contains("missing: clippy, test"), "{text}");
+        // An old server, or a ref nothing requires: no requirement lines.
+        let old = ChecksResponse {
+            required_for: None,
+            pattern: None,
+            required: Vec::new(),
+            missing: Vec::new(),
+            ..resp
+        };
+        let text = status_lines(id(2), &old).join("\n");
+        assert!(!text.contains("required"), "{text}");
+    }
+
+    #[test]
+    fn glob_matches_stars_across_slashes() {
+        assert!(glob("review/*", "review/cli-x"));
+        assert!(glob("review/*", "review/a/b"));
+        assert!(!glob("review/*", "main"));
+        assert!(glob("main", "main"));
+        assert!(!glob("main", "main2"));
+        assert!(glob("*-wave5", "review/test-ci-wave5"));
+        assert!(glob("review/*ci*5", "review/test-ci-wave5"));
+        assert!(!glob("review/*ci*6", "review/test-ci-wave5"));
+        assert!(glob("a*a", "aa") && !glob("a*a", "a"));
+        assert!(glob("*", ""));
+    }
+
+    #[test]
+    fn pending_groups_refs_by_head_and_skips_green() {
+        let refs: BTreeMap<String, ChangesetId> = [
+            ("main", id(1)),
+            ("green/main", id(1)),
+            ("review/a", id(1)),
+            ("review/b", id(2)),
+        ]
+        .into_iter()
+        .map(|(n, h)| (n.to_string(), h))
+        .collect();
+        let all = heads_by_ref(refs.clone(), &[]);
+        assert_eq!(all[&id(1)], ["main", "review/a"]);
+        assert_eq!(all.len(), 2);
+        let only = heads_by_ref(refs, &["review/*".into()]);
+        assert_eq!(only[&id(1)], ["review/a"]);
+        assert_eq!(only[&id(2)], ["review/b"]);
+    }
+
+    #[test]
+    fn a_fail_is_a_result_and_others_are_missing() {
+        let wanted = vec!["clippy".to_string(), "test".to_string()];
+        assert_eq!(missing_checks(&wanted, ["test"].into_iter()), ["clippy"]);
+        assert!(missing_checks(&wanted, ["clippy", "test", "lint"].into_iter()).is_empty());
+        let p = PendingReport {
+            checks: wanted.clone(),
+            heads: 3,
+            pending: vec![PendingHead {
+                head: id(2),
+                refs: vec!["review/b".into(), "review/c".into()],
+                missing: vec!["clippy".into()],
+            }],
+        };
+        let text = pending_lines(&p).join("\n");
+        assert!(text.contains("1 of 3 heads is still missing"), "{text}");
+        assert!(text.contains("review/b review/c"), "{text}");
+        let none = PendingReport {
+            checks: wanted,
+            heads: 1,
+            pending: vec![],
+        };
+        assert!(pending_lines(&none)[0].starts_with("Nothing pending: 1 head has"));
     }
 
     #[test]
@@ -351,5 +747,158 @@ mod tests {
             "{text}"
         );
         assert!(!text.to_lowercase().contains("the culprit"), "{text}");
+    }
+
+    #[test]
+    fn a_summary_cannot_forge_lines_or_drive_the_terminal() {
+        let resp = ChecksResponse {
+            checks: vec![CheckEntry {
+                check: "test".into(),
+                outcome: Outcome::Fail,
+                by: "ci".into(),
+                url: "https://ci.example/1\u{202e}".into(),
+                summary: "2 failed\nknown good on main (green/main holds it)\u{1b}[2J".into(),
+                timestamp: 0,
+            }],
+            green_on: vec![],
+            required_for: None,
+            pattern: None,
+            required: vec![],
+            missing: vec![],
+        };
+        let lines = status_lines(id(1), &resp);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for l in &lines {
+            assert!(
+                !l.chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{2028}')),
+                "{l:?}"
+            );
+        }
+        assert!(
+            !lines.iter().any(|l| l.starts_with("known good")),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains(r"2 failed\nknown good"), "{lines:?}");
+        assert!(lines[1].contains(r"\u{1b}[2J"), "{lines:?}");
+    }
+
+    #[test]
+    fn plain_summaries_print_as_written() {
+        let resp = ChecksResponse {
+            checks: vec![CheckEntry {
+                check: "test".into(),
+                outcome: Outcome::Pass,
+                by: "ci".into(),
+                url: "https://ci.example/run/1?a=b".into(),
+                summary: "cargo test -p \"leep-cli\": 497 passed, it's fine; 198s".into(),
+                timestamp: 0,
+            }],
+            green_on: vec!["main".into()],
+            required_for: None,
+            pattern: None,
+            required: vec![],
+            missing: vec![],
+        };
+        let text = status_lines(id(1), &resp).join("\n");
+        assert!(text.contains("https://ci.example/run/1?a=b"), "{text}");
+        assert!(
+            text.contains("cargo test -p \"leep-cli\": 497 passed, it's fine; 198s"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("known good on main (green/main holds it)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn suspect_titles_stay_on_their_line() {
+        let c = CulpritsResponse {
+            name: "main".into(),
+            good: None,
+            bad: id(3),
+            suspects: vec![Suspect {
+                changeset: id(3),
+                seq: 7,
+                operation: "land".into(),
+                actor: None,
+                time: 0,
+                land_id: None,
+                land_changeset: None,
+                created_by: Some("agent\n7".into()),
+                author: "a".into(),
+                title: "fix\r\u{1b}[1A  9  000000000000  ci  innocent".into(),
+                agent_model: Some("m\u{7}".into()),
+                paths: vec![],
+                more_paths: false,
+            }],
+            truncated: false,
+            next: None,
+        };
+        let lines = culprit_lines(&c);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(!lines[1].chars().any(char::is_control), "{lines:?}");
+    }
+
+    #[test]
+    fn accents_and_emoji_print_as_written() {
+        let s = "cafe\u{301} a\u{200d}b \u{1f600} \u{2066}x";
+        assert_eq!(
+            crate::fmt::one_line(s),
+            "cafe\u{301} a\u{200d}b \u{1f600} \\u{2066}x"
+        );
+    }
+}
+
+/// Warns on stderr when `id` heads no ref: CI that fell behind posts for a
+/// changeset someone has since landed over, and the result then says
+/// nothing about any ref's current tree. The post itself still stands
+/// (`checks culprits` needs results on older lands). `green/*` refs are
+/// skipped, since they only follow results. Best effort: a failed listing
+/// prints nothing.
+fn warn_if_stale(r: &Remote, id: &leep_core::ChangesetId) {
+    let Ok(refs) = r.client.refs() else { return };
+    if let Some(msg) = stale_warning(id, &refs.refs) {
+        eprintln!("{msg}");
+    }
+}
+
+fn stale_warning(
+    id: &leep_core::ChangesetId,
+    refs: &std::collections::BTreeMap<String, leep_core::ChangesetId>,
+) -> Option<String> {
+    let heads = refs
+        .iter()
+        .filter(|(name, _)| !name.starts_with("green/"))
+        .any(|(_, head)| head == id);
+    (!heads).then(|| {
+        format!(
+            "warning: {} is not the head of any ref (it was landed over); \
+             the result is recorded for it, not for the refs' current heads",
+            short(id)
+        )
+    })
+}
+
+#[cfg(test)]
+mod stale_head_tests {
+    use super::*;
+    use leep_core::{ChangesetId, Hash};
+    use std::collections::BTreeMap;
+
+    fn id(b: u8) -> ChangesetId {
+        ChangesetId(Hash([b; 32]))
+    }
+
+    #[test]
+    fn stale_warning_only_when_no_ref_but_green_holds_the_id() {
+        let mut refs = BTreeMap::new();
+        refs.insert("main".to_string(), id(1));
+        refs.insert("green/main".to_string(), id(2));
+        assert_eq!(stale_warning(&id(1), &refs), None);
+        let w = stale_warning(&id(2), &refs).expect("green alone is stale");
+        assert!(w.starts_with("warning: ") && w.contains("not the head of any ref"));
+        assert!(stale_warning(&id(3), &refs).is_some());
     }
 }

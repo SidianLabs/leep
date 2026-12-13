@@ -69,8 +69,9 @@ pub struct RuntimeConfig {
     /// and protected delete rules and `land` all read the same refs.
     pub land_policy: Option<Arc<dyn LandPolicy>>,
     protected_refs: Vec<String>,
-    /// Auto rules, docs globs and identical-only globs, as written.
-    review_rules: (Vec<String>, Vec<String>, Vec<String>),
+    /// Auto rules, docs globs, identical-only globs and the lineage
+    /// siblings switch, as written.
+    review_rules: (Vec<String>, Vec<String>, Vec<String>, bool),
 }
 
 impl RuntimeConfig {
@@ -86,10 +87,11 @@ impl RuntimeConfig {
     ) -> RuntimeConfig {
         let review = review.or_else(|| {
             auth.as_ref().map(|a| {
-                Arc::new(ReviewService::new(
-                    a.reviewers(),
-                    leep_derive::review::ReviewRules::default(),
-                ))
+                Arc::new(
+                    ReviewService::new(a.reviewers(), leep_derive::review::ReviewRules::default())
+                        .with_delegated_roots(a.review_roots())
+                        .with_revoked(a.signed_revoked()),
+                )
             })
         });
         // A fixed config knows only the parts it was handed, so its fingerprint
@@ -208,7 +210,12 @@ impl ReloadSources {
         crate::check_protected_refs("--require-signatures", &self.require_signatures)?;
         crate::check_protected_refs("--require-review or the review policy", &review_refs)?;
         let review = match &auth {
-            Some(a) => Some(Arc::new(ReviewService::new(a.reviewers(), policy.rules))),
+            Some(a) => Some(Arc::new(
+                ReviewService::new(a.reviewers(), policy.rules)
+                    .with_lineage_siblings(policy.lineage_siblings)
+                    .with_delegated_roots(a.review_roots())
+                    .with_revoked(a.signed_revoked()),
+            )),
             None if !review_refs.is_empty() || self.review_policy_file.is_some() => {
                 return Err("--require-review and --review-policy-file need --tokens-file".into())
             }
@@ -274,10 +281,20 @@ impl ReloadSources {
         if !policy.identical_only_globs.is_empty() {
             canon.set("identical_only_globs", &policy.identical_only_globs);
         }
+        if policy.lineage_siblings {
+            canon.section("lineage_siblings", 1);
+        }
         if let Some(c) = &checks {
             canon.section("checks_policy", c.refs.len());
             for (name, required) in &c.refs {
                 canon.str(name).set("required", required);
+            }
+            // Only when set, so policies without patterns keep their fingerprint.
+            if !c.patterns.is_empty() {
+                canon.section("checks_patterns", c.patterns.len());
+                for (pattern, required) in &c.patterns {
+                    canon.str(pattern).set("required", required);
+                }
             }
         }
         Ok(Loaded {
@@ -301,6 +318,7 @@ impl ReloadSources {
                     policy.auto_approve,
                     policy.docs_globs,
                     policy.identical_only_globs,
+                    policy.lineage_siblings,
                 ),
             },
             limiter: limiter_change,
@@ -385,6 +403,7 @@ impl ReloadReport {
                 review_changed = ?t.review_changed,
                 checks_changed = ?t.checks_changed,
                 kind_changed = ?t.kind_changed,
+                grants_changed = ?t.grants_changed,
                 "tokens changed"
             );
         }

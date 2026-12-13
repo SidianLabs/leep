@@ -44,6 +44,23 @@ pub(crate) const NOTES_SCHEMA_VERSION: i64 = 10;
 /// The schema version that added `events` (ADR 0099).
 pub(crate) const EVENTS_SCHEMA_VERSION: i64 = 11;
 
+/// The schema version that allowed the note anchors `planned`, `ref` and
+/// `review` (ADR 0115).
+pub(crate) const NOTE_ANCHORS_SCHEMA_VERSION: i64 = 13;
+
+/// Refuse a note whose anchor type a database before migration 0013 may
+/// not hold: an older server sharing it could not read the row.
+fn check_anchor_schema(n: &NewNote, note_anchors: bool) -> Result<()> {
+    if note_anchors || matches!(n.anchor_type, AnchorType::Path | AnchorType::Changeset) {
+        return Ok(());
+    }
+    Err(Error::Invalid(
+        "this server's database predates notes on planned paths, refs and review requests \
+         (migration 0013); run `leep-server migrate`"
+            .into(),
+    ))
+}
+
 /// The first key of the Postgres advisory lock an events append takes
 /// (exclusive) and a bounds read waits on (shared), with the repository
 /// id as the second: appends commit one at a time, in `seq` order.
@@ -400,7 +417,7 @@ macro_rules! list_notes {
             "SELECT {NOTE_COLUMNS} FROM notes WHERE repo_id = 1"
         ));
         if let Some(p) = &f.path {
-            q.push(" AND anchor_type = 'path' AND anchor IN (");
+            q.push(" AND anchor_type IN ('path', 'planned') AND anchor IN (");
             let mut sep = q.separated(", ");
             sep.push_bind(p.clone());
             for a in ancestors(p) {
@@ -411,6 +428,14 @@ macro_rules! list_notes {
         if let Some(c) = &f.changeset {
             q.push(" AND anchor_type = 'changeset' AND anchor = ")
                 .push_bind(c.clone());
+        }
+        if let Some(r) = &f.anchor_ref {
+            q.push(" AND anchor_type = 'ref' AND anchor = ")
+                .push_bind(r.clone());
+        }
+        if let Some(id) = f.review {
+            q.push(" AND anchor_type = 'review' AND anchor = ")
+                .push_bind(id.to_string());
         }
         if let Some(p) = &f.principal {
             q.push(" AND principal = ").push_bind(p.clone());
@@ -435,8 +460,8 @@ macro_rules! list_notes {
 macro_rules! notes_at {
     ($db:ty, $anchors:expr, $cap:expr) => {{
         let mut q = QueryBuilder::<$db>::new(format!(
-            "SELECT {NOTE_COLUMNS} FROM notes WHERE repo_id = 1 AND anchor_type = 'path' \
-             AND state = 'open' AND anchor IN ("
+            "SELECT {NOTE_COLUMNS} FROM notes WHERE repo_id = 1 \
+             AND anchor_type IN ('path', 'planned') AND state = 'open' AND anchor IN ("
         ));
         let mut sep = q.separated(", ");
         for a in $anchors {
@@ -517,6 +542,8 @@ pub struct PgCoordStore {
     pub(crate) notes: bool,
     /// Whether the schema has `events` (migration 0011).
     pub(crate) events: bool,
+    /// Whether the schema allows the note anchors of migration 0013.
+    pub(crate) note_anchors: bool,
 }
 
 impl PgCoordStore {
@@ -982,6 +1009,7 @@ impl CoordStore for PgCoordStore {
             return Err(no_notes());
         }
         n.check()?;
+        check_anchor_schema(n, self.note_anchors)?;
         let mut tx = self.pool("note_add").begin().await.map_err(storage)?;
         note_lock(&mut tx, &n.principal).await?;
         if let Some(old) = n.supersedes {
@@ -1341,6 +1369,8 @@ pub struct SqliteCoordStore {
     pub(crate) notes: bool,
     /// Whether the schema has `events` (migration 0011).
     pub(crate) events: bool,
+    /// Whether the schema allows the note anchors of migration 0013.
+    pub(crate) note_anchors: bool,
 }
 
 impl SqliteCoordStore {
@@ -1805,6 +1835,7 @@ impl CoordStore for SqliteCoordStore {
             return Err(no_notes());
         }
         n.check()?;
+        check_anchor_schema(n, self.note_anchors)?;
         // IMMEDIATE takes the write lock first: the counts below are exact.
         let mut tx = self
             .pool("note_add")

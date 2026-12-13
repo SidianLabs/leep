@@ -91,6 +91,47 @@ pub struct FileState {
     pub mtime_ns: i64,
 }
 
+impl FileState {
+    /// An entry for a file whose bytes on disk are not known to match
+    /// `content` (they are rehashed at the next scan): mtime
+    /// [`RACY_MTIME_NS`].
+    pub fn unverified(content: Hash, kind: FileKind, size: u64) -> Self {
+        FileState {
+            content,
+            kind,
+            size,
+            mtime_ns: RACY_MTIME_NS,
+        }
+    }
+}
+
+/// One side of a conflicted path, kept so `leep resolve --ours/--theirs`
+/// can put it back whole: `file` is `None` where that side deleted it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictSide {
+    /// The side's name in the conflict markers (`main (landed)`, `yours`,
+    /// `ID (merging)`, ...).
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<SideFile>,
+}
+
+/// See [`ConflictSide`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideFile {
+    pub content: Hash,
+    pub kind: FileKind,
+    pub size: u64,
+}
+
+/// Both sides of a conflicted path: `ours` is the `<<<<<<<` side of the
+/// markers, `theirs` the `>>>>>>>` side.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictSides {
+    pub ours: ConflictSide,
+    pub theirs: ConflictSide,
+}
+
 /// A stash entry. The content lives on the server as an ordinary changeset
 /// (`leep.snapshot = "stash"`); only this list is local.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +183,11 @@ pub struct State {
     /// or `leep restore` clears them.
     #[serde(default)]
     pub unresolved: Vec<String>,
+    /// The two sides of each path in `conflicts` and `unresolved`, for
+    /// `leep resolve --ours/--theirs`. Absent for conflicts recorded by
+    /// older clients; entries for settled paths are dropped on save.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sides: BTreeMap<String, ConflictSides>,
     /// Newest first. Kept in `state.json` so it is saved with the base it
     /// refers to.
     #[serde(default)]
@@ -253,6 +299,79 @@ pub fn atomic_write_mode(path: &Path, bytes: &[u8], private: bool) -> Result<()>
     Ok(())
 }
 
+/// The `mtime_ns` of an entry whose cached hash must not be trusted: no
+/// file has it, so the next scan reads and hashes the file again.
+pub const RACY_MTIME_NS: i64 = i64::MIN;
+
+thread_local! {
+    /// See [`pin_fs_clock`].
+    static PINNED_NOW: std::cell::RefCell<Vec<i64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Restores the real filesystem clock on drop; see [`pin_fs_clock`].
+#[doc(hidden)]
+pub struct PinnedFsClock(());
+
+impl Drop for PinnedFsClock {
+    fn drop(&mut self) {
+        PINNED_NOW.with(|p| p.borrow_mut().clear());
+    }
+}
+
+/// For tests, on this thread: the "now" each [`WorkCopy::save_state`] reads,
+/// in order, the last one repeating, instead of stamping `.leep/clock`.
+/// Which side of a timestamp tick a save falls on depends on the
+/// filesystem's granularity (multigrain kernels hand out fine timestamps
+/// after a stat), so tests pin it to fail the same way everywhere:
+/// `i64::MIN + 1` puts every recorded file in the save's tick, `i64::MAX`
+/// puts the save long after all of them.
+#[doc(hidden)]
+pub fn pin_fs_clock(nows: &[i64]) -> PinnedFsClock {
+    PINNED_NOW.with(|p| *p.borrow_mut() = nows.iter().rev().copied().collect());
+    PinnedFsClock(())
+}
+
+fn pinned_now() -> Option<i64> {
+    PINNED_NOW.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.len() > 1 {
+            p.pop()
+        } else {
+            p.last().copied()
+        }
+    })
+}
+
+/// The filesystem's current time, as the mtime of a file written now in
+/// `dir`. `None` if it cannot be written or read; callers then trust nothing
+/// less than they did before.
+fn fs_now_ns(dir: &Path) -> Option<i64> {
+    if let Some(now) = pinned_now() {
+        return Some(now);
+    }
+    let stamp = dir.join("clock");
+    fs::write(&stamp, b"").ok()?;
+    let md = fs::metadata(&stamp).ok()?;
+    let ns = crate::status::mtime_ns(&md);
+    (ns != 0).then_some(ns)
+}
+
+/// An entry recorded in the same timestamp tick as `now` (or later, with a
+/// clock set ahead): an edit after this point could leave mtime and size
+/// unchanged.
+fn is_racy(f: &FileState, now: i64) -> bool {
+    f.mtime_ns != RACY_MTIME_NS && f.mtime_ns >= now
+}
+
+/// Mark racily clean entries ([`is_racy`]) so they are rehashed next time.
+fn smudge_racy(files: &mut BTreeMap<String, FileState>, now: i64) {
+    for f in files.values_mut() {
+        if is_racy(f, now) {
+            f.mtime_ns = RACY_MTIME_NS;
+        }
+    }
+}
+
 /// Whether a path component names a control directory once the filesystem
 /// has normalized it: case-insensitively, ignoring the code points HFS+
 /// drops and the trailing dots and spaces Windows drops, and including the
@@ -278,7 +397,7 @@ fn reserved_name(component: &str) -> bool {
 }
 
 /// Names Windows maps to devices whatever the extension.
-fn windows_device(component: &str) -> bool {
+pub(crate) fn windows_device(component: &str) -> bool {
     let stem = component.split('.').next().unwrap_or("").trim_end();
     let stem = stem.to_ascii_lowercase();
     matches!(
@@ -327,7 +446,7 @@ impl WorkCopy {
             )));
         }
         fs::create_dir_all(&dir)?;
-        let wc = WorkCopy {
+        let mut wc = WorkCopy {
             root: root.to_path_buf(),
             config,
             state: State::default(),
@@ -339,14 +458,18 @@ impl WorkCopy {
 
     /// Find the working copy containing `start` by walking up to a `.leep`.
     pub fn discover(start: &Path) -> Result<Self> {
-        let start = fs::canonicalize(start)?;
+        let start = crate::paths::canonical(start)?;
         for dir in start.ancestors() {
             if dir.join(DIR).is_dir() {
                 return Self::open(dir);
             }
         }
         Err(CliError::user(
-            "not a leep working copy (no .leep found); run `leep init`",
+            "not a leep working copy (no .leep found here or in any parent directory)",
+        )
+        .with_hint(
+            "cd into a working copy, or make one: `leep init --server URL --ref main DIR` \
+             (docs/QUICKSTART.md)",
         ))
     }
 
@@ -376,9 +499,30 @@ impl WorkCopy {
         )
     }
 
-    pub fn save_state(&self) -> Result<()> {
-        let b = serde_json::to_vec(&self.state)?;
-        atomic_write(&self.root.join(DIR).join("state.json"), &b)
+    /// Save the state, first marking "racily clean" entries so the next
+    /// status rehashes them (as git does with its index). A file whose
+    /// recorded mtime is not older than this save can still be rewritten
+    /// within the same timestamp tick, with the same size, and nothing on
+    /// disk would tell the two versions apart. "Now" is read from the
+    /// filesystem itself, by stamping a file in `.leep`, so the comparison
+    /// uses the same clock and granularity as the files' own mtimes.
+    ///
+    /// The marks go into the state in memory too, not only into the saved
+    /// copy. A command that writes files saves more than once (`land` saves
+    /// after the checkout it runs, `rebase_locally` after its marker files);
+    /// a later save, past the tick, would otherwise write the real mtimes
+    /// back and drop the marks, and anything that scans in the same process
+    /// would trust them. Every save of the state goes through here.
+    pub fn save_state(&mut self) -> Result<()> {
+        let state = &mut self.state;
+        let open: std::collections::HashSet<&String> =
+            state.conflicts.iter().chain(&state.unresolved).collect();
+        state.sides.retain(|p, _| open.contains(p));
+        let dir = self.root.join(DIR);
+        if let Some(now) = fs_now_ns(&dir) {
+            smudge_racy(&mut self.state.files, now);
+        }
+        atomic_write(&dir.join("state.json"), &serde_json::to_vec(&self.state)?)
     }
 
     pub fn abs(&self, path: &str) -> PathBuf {

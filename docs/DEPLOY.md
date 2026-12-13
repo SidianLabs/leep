@@ -20,13 +20,26 @@ the git mirror with `--entrypoint leep-git` and the arguments
 docker build -t leep:dev .
 ```
 
+To tell builds of the same version apart, label the build; every binary's
+`--version` and the server's `leep_build_info{source}` then show it. Both are
+optional, taken verbatim, and never computed by the build itself:
+
+```sh
+docker build -t leep:dev \
+  --build-arg LEEP_BUILD_SOURCE="$(leep --json log -n 1 | jq -r '.entries[0].id')" \
+  --build-arg LEEP_BUILD_DATE="$(date -u +%F)" .
+docker run --rm leep:dev --version   # leep-server 0.0.1 (source f47f7c6806b9, built 2026-12-12)
+```
+
+Outside Docker, set the same variables for `cargo build`.
+
 ## Single container (SQLite + files)
 
 ```sh
 docker run -d --name leep -p 127.0.0.1:7070:7070 \
   -e LEEP_INSECURE_NO_AUTH=1 -v leep-data:/var/lib/leep leep:dev
 curl -s localhost:7070/v1/health      # "ok": the process is up
-curl -s localhost:7070/v1/ready       # {"status":"ready","features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs"]}: it can reach its stores
+curl -s localhost:7070/v1/ready       # {"status":"ready","features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs","blob-batch"]}: it can reach its stores
 ```
 
 Drive it with the CLI from the host or from the same image:
@@ -216,7 +229,7 @@ file says):
 | Endpoint | Question | Checks | Answer |
 |---|---|---|---|
 | `GET /v1/health` | Is the process alive? (liveness) | nothing but that HTTP is served | 200 `"ok"` |
-| `GET /v1/ready` | Can it serve right now? (readiness) | reads one ref from the metadata store and asks the blob store about one fixed hash, concurrently, each under `--ready-timeout` (default 2 s) | 200 `{"status":"ready","features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs"]}`, or 503 `{"status":"not ready","failed":[{"store":"meta","reason":"unavailable"}],"features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs"]}` (`features`: optional behaviours clients may check for, ADR 0057) |
+| `GET /v1/ready` | Can it serve right now? (readiness) | reads one ref from the metadata store and asks the blob store about one fixed hash, concurrently, each under `--ready-timeout` (default 2 s) | 200 `{"status":"ready","features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs","blob-batch"]}`, or 503 `{"status":"not ready","failed":[{"store":"meta","reason":"unavailable"}],"features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs","blob-batch"]}` (`features`: optional behaviours clients may check for, ADR 0057) |
 
 `store` is `meta` or `blobs`; `reason` is `unavailable`, `loading` (the blob
 store's pack index is still loading after a start; no probe is made until it
@@ -304,6 +317,56 @@ Clients pass the token with `LEEP_TOKEN`, `leep --token` or
 `leep init --token`. `GET /v1/health` and `GET /v1/ready` stay public for probes. The file is
 re-read on SIGHUP, so tokens can be rotated and revoked without a restart
 ([Reloading config](#reloading-config)).
+
+### Delegated agent identities
+
+An orchestrator that starts many agents should not share its token with
+them. Give it `"spawn": true` instead (role `write`; ADR 0112), and,
+usually, a scope:
+
+```json
+{ "name": "orch", "role": "write", "hash": "blake3:...", "spawn": true,
+  "expires": "2027-01-31T00:00:00Z",
+  "refs": ["review/*"], "paths": ["crates", "docs"] }
+```
+
+It then makes one identity per worker with `POST /v1/agents`
+(`{"name": "w17", "ttl": 7200, "paths": ["crates/leep-cli"]}`), which
+returns the token of `orch/w17` once: a signed `leep1.` token (ADR 0119)
+whose claims carry its grants, so the tokens file needs a `signed` section
+with the signing key on the server that spawns, and the public key on every
+server that should accept it. Workers authenticate with it like any token,
+on every such server; nothing is written anywhere and nothing is reloaded. A
+child never gets more than its parent: same or narrower role, ref patterns
+(`refs`, exact names or a prefix ending in `*`) and path scopes (`paths`),
+only checks the parent may post, review or spawn only if the parent may,
+and an expiry no later than the parent's (default one hour). A request for
+more is refused with the rule it broke. `GET /v1/whoami` shows `lineage`,
+`grants` and `expires`. Nothing is stored, so `GET /v1/agents` and `DELETE
+/v1/agents/{name}` answer 410: revoke by listing the name (it revokes
+everything under it) or `jti:<id>` in `signed.revoked` and reloading.
+
+What operators should know:
+
+- The identities live in their tokens only (ADR 0119): every server with
+  the public key accepts them, and a revocation in `signed.revoked` takes
+  effect on each server when it reloads its tokens file.
+- Removing the root entry from the tokens file, letting it expire, or
+  taking away its `spawn` ends every identity below it on the next request
+  (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.
+- `refs` and `paths` on any entry, delegated or not, are enforced at land,
+  ref moves and checks posts (403 `out_of_scope`). A path scope applies to
+  changesets the identity or its descendants created, not to history it
+  merely carries.
+- A child with `"review": true` (only if its parent may review) is a
+  reviewer while it lives, provided its root entry may write, review and
+  spawn. Tokens-file names may not contain `/`.
+- Spawns are `agent.spawned` events on the repository asked. A name may
+  be issued again; each token has its own `jti`.
+- A tokens-file entry delegates only with `"spawn": true`, through either
+  `POST /v1/agents` or `POST /v1/auth/agent`.
+- Upgrade every server before a tokens file uses `spawn`, `refs` or
+  `paths`: older servers refuse fields they do not know.
 
 **Without a tokens file** the server serves only requests that look local:
 their host (the `Host` header, or the HTTP/2 authority) must be `localhost`
@@ -506,7 +569,9 @@ docker run -d -p 127.0.0.1:7070:7070 -v leep-data:/var/lib/leep \
 `--review-policy-file` sets the auto-approval rules, optional
 `identical_only_globs` (paths whose verdicts carry only to identical
 changes, ADR 0092; an `OWNERS` line `carry identical` does the same per
-directory), and lists `refs` that require review; `--require-review REF` (repeatable; the environment variable is
+directory), optional `"lineage": {"siblings": true}` (ADR 0112: also refuse
+verdicts from siblings of a changeset's creator; the creator, its ancestors
+and its descendants are always refused), and lists `refs` that require review; `--require-review REF` (repeatable; the environment variable is
 comma-separated) adds more refs with the same rules. Both need the tokens file.
 The policy file is re-read on SIGHUP, so its `refs` and rules change without a
 restart; `--require-review` refs are flags and need one. `land` onto a protected ref fails with 400 unless
@@ -564,11 +629,16 @@ changeset it created. Name the required checks per ref in a checks policy
 file, `--checks-policy-file` (`LEEP_CHECKS_POLICY_FILE`):
 
 ```json
-{ "refs": { "main": { "required": ["test", "lint"] } } }
+{ "refs": { "main": { "required": ["test", "lint"] } },
+  "patterns": { "review/*": { "required": ["test", "lint"] } } }
 ```
 
-Both reload on SIGHUP. Every ref in the policy becomes forward-only and
-undeletable, as a review ref is, so it cannot be a `rebase-onto` target. A
+`patterns` (optional) require checks of every ref whose name starts with
+the text before the trailing `*`; they only report what is missing (see
+[OPERATIONS.md](OPERATIONS.md#requiring-checks-on-review-refs)) and change
+nothing about landing. Both reload on SIGHUP. Every ref in `refs` becomes
+forward-only and undeletable, as a review ref is, so it cannot be a
+`rebase-onto` target. A
 git-primary mirror ref (`--primary git`) therefore cannot have a checks
 policy. CI setup, the recovery procedure and what to watch are in
 [OPERATIONS.md](OPERATIONS.md#ci-checks-and-known-good-refs).
@@ -604,7 +674,7 @@ What a reload covers:
 | Per-token limits (`rate`, `burst`, `concurrency`, `max_body`) | `--request-timeout`, the body limits (`--max-body-bytes`, `--max-blob-bytes`, `--max-json-body-bytes`, `--max-inflight-bytes`), and the server-wide limit defaults |
 | Trusted signing keys | `--require-signatures`, `--require-review` and `--protect-ref` refs |
 | Review policy: `refs`, auto-approval rules, docs globs | Which files are configured at all (a server started without `--tokens-file` stays open) |
-| Checks policy: refs and their required checks; tokens' `checks` | |
+| Checks policy: refs, patterns and their required checks; tokens' `checks` | |
 
 Write each file atomically (save beside it, then `mv` over it) so a reload never
 reads half a file; a half-written file fails safely, but nothing changes until

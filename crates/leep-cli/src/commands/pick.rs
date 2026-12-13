@@ -228,21 +228,14 @@ fn finish(
                 print_json(&serde_json::json!({
                     "status": "picked", "operation": verb, "base": id, "previous": base,
                     "from": pick.from, "changeset": pick.temp,
+                    "fast_forward": id == pick.from,
                     "written": stats.written, "removed": stats.removed,
                     "signed": signed.is_some(),
                 }))?;
             } else {
                 outln!(
-                    "{} {} as {} ({} written, {} removed)",
-                    if pick.revert {
-                        "Reverted"
-                    } else {
-                        "Cherry-picked"
-                    },
-                    short(pick.from),
-                    short(id),
-                    stats.written,
-                    stats.removed
+                    "{}",
+                    picked_line(pick.revert, pick.from, id, stats.written, stats.removed)
                 );
                 if let Some(s) = signed {
                     outln!("signed as {} (key {})", s.name, s.key_id);
@@ -290,12 +283,35 @@ fn finish(
                     &Labels::new("yours", format!("{} ({verb})", short(pick.from))),
                 );
                 outln!(
-                    "Resolve them (`leep resolve PATH` once chosen), then `leep commit` to record \
+                    "Resolve them (`leep resolve PATH` once chosen, or `--ours|--theirs PATH` for one side whole), then `leep commit` to record \
                      the {verb}, or `leep {verb} --abort`."
                 );
             }
             Ok(exit::CONFLICT)
         }
+    }
+}
+
+/// The line a clean cherry-pick or revert prints. When the server answers
+/// with the picked id itself (its parent already is the base), nothing was
+/// copied: the base just moves to it, and the line must not read as a copy.
+fn picked_line(
+    revert: bool,
+    from: ChangesetId,
+    id: ChangesetId,
+    written: usize,
+    removed: usize,
+) -> String {
+    let files = format!("{written} written, {removed} removed");
+    if !revert && id == from {
+        format!(
+            "Cherry-picked {} as is (fast-forward, same id): its parent is already \
+             the base, so no copy was made ({files})",
+            short(from)
+        )
+    } else {
+        let done = if revert { "Reverted" } else { "Cherry-picked" };
+        format!("{done} {} as {} ({files})", short(from), short(id))
     }
 }
 
@@ -309,5 +325,40 @@ fn abort_pick(ctx: &mut Ctx, revert: bool) -> Result<i32> {
             if p.revert { "revert" } else { "cherry-pick" },
         ))),
         None => Err(CliError::user(format!("no {what} is in progress"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leep_core::Hash;
+
+    fn id(n: u8) -> ChangesetId {
+        ChangesetId(Hash([n; 32]))
+    }
+
+    #[test]
+    fn picked_line_says_when_the_pick_is_a_fast_forward() {
+        let line = picked_line(false, id(1), id(1), 2, 0);
+        assert!(line.starts_with(&format!("Cherry-picked {} as is", short(id(1)))));
+        assert!(line.contains("fast-forward, same id"), "{line}");
+        assert!(!line.contains(" as 0"), "no copy id: {line}");
+        assert!(line.ends_with("(2 written, 0 removed)"), "{line}");
+    }
+
+    #[test]
+    fn picked_line_names_the_copy_otherwise() {
+        let line = picked_line(false, id(1), id(2), 1, 3);
+        assert_eq!(
+            line,
+            format!(
+                "Cherry-picked {} as {} (1 written, 3 removed)",
+                short(id(1)),
+                short(id(2))
+            )
+        );
+        let line = picked_line(true, id(1), id(2), 1, 0);
+        assert!(line.starts_with("Reverted"), "{line}");
+        assert!(!line.contains("fast-forward"), "{line}");
     }
 }

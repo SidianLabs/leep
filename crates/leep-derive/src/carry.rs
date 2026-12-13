@@ -6,8 +6,8 @@
 //! client's result is
 //!
 //! - **rebased**: exactly what the server's own rebase of the reviewed
-//!   change makes there, `diffy::merge(x_old, y_old, x_new)` with the
-//!   server's options, which a clean server replay already trusts
+//!   change makes there, `text_merge::merge3(x_old, y_old, x_new)` with
+//!   the server's options, which a clean server replay already trusts
 //!   (ADR 0011); or
 //! - **union**: the merge conflicts only where both sides inserted lines at
 //!   the same place and deleted or edited nothing there, and the result
@@ -23,10 +23,11 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use diffy::{ConflictStyle, MergeOptions};
 use leep_core::hash::is_object_preimage;
 use leep_core::{Error, Hash, Result};
 use tokio::sync::{OnceCell, Semaphore};
+
+use crate::text_merge::{longest_marker_run, merge3};
 
 /// How the judged changeset reproduces a reviewed path's change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -103,30 +104,21 @@ pub(crate) fn merge_outcome(base: &str, ours: &str, theirs: &str) -> Merged {
     }
 }
 
-/// One diff3 merge, with markers longer than any run of marker characters
-/// in the texts. A clean result is the server's rebase result byte for
-/// byte: diffy's default options differ only in marker length, which shows
-/// only in conflicts. A conflicted one is parsed for the unions.
+/// One diff3 merge ([`merge3`], the server's own), with markers longer than
+/// any run of marker characters in the texts. A clean result is the
+/// server's rebase result byte for byte: the marker length shows only in
+/// conflicts. A conflicted one is parsed for the unions.
 fn merge_texts(base: &str, ours: &str, theirs: &str) -> Texts {
     let texts = [base, ours, theirs];
     let lines = |t: &str| t.bytes().filter(|&b| b == b'\n').count() + 1;
     if texts.iter().any(|t| lines(t) > MAX_CARRY_LINES) {
         return Texts::Neither;
     }
-    let mut run = 0;
-    for line in texts.iter().flat_map(|t| t.lines()) {
-        for c in ['<', '|', '=', '>'] {
-            run = run.max(line.chars().take_while(|&x| x == c).count());
-        }
-    }
+    let run = longest_marker_run(&texts);
     // An incomplete last line would put a marker on the same line.
     let union_ok = run <= MAX_MARKER_RUN && texts.iter().all(|t| t.is_empty() || t.ends_with('\n'));
     let len = if union_ok { (run + 1).max(7) } else { 7 };
-    match MergeOptions::new()
-        .set_conflict_style(ConflictStyle::Diff3)
-        .set_conflict_marker_length(len)
-        .merge(base, ours, theirs)
-    {
+    match merge3(base, ours, theirs, len) {
         // The blob store refuses these (ADR 0041); the server's rebase
         // leaves them to the client.
         Ok(m) if is_object_preimage(m.as_bytes()) => Texts::Neither,

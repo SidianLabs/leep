@@ -22,10 +22,11 @@ use crate::status::status;
 
 #[derive(Args, Debug, Default, Clone)]
 pub struct CommitArgs {
-    /// Commit message. Optional only when finishing a merge, cherry-pick or
-    /// revert, which supply their own.
-    #[arg(short, long)]
-    pub message: Option<String>,
+    /// Commit message; repeat for more paragraphs (`-m SUBJECT -m BODY`),
+    /// joined with a blank line. Optional only when finishing a merge,
+    /// cherry-pick or revert, which supply their own.
+    #[arg(short, long, value_name = "MESSAGE")]
+    pub message: Vec<String>,
     /// Author (default: $LEEP_AUTHOR, else `leep config author`, else git's
     /// user.name and user.email, else the login name, else the token's name
     /// on the server).
@@ -131,18 +132,22 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
                  `leep {} --abort` ends it",
                 if p.revert { "revert" } else { "cherry-pick" }
             )),
-            None => CliError::nothing_to_do("nothing to commit, working copy clean"),
+            None => CliError::nothing_to_do("nothing to commit, working copy clean").with_hint(
+                "edit, add or delete files first; `leep status` shows what changed, `leep land` \
+                 sends commits you already made",
+            ),
         });
     }
-    let message = args
-        .message
-        .clone()
+    let message = super::paragraphs(&args.message)
         .or_else(|| merge.as_ref().map(|m| m.message.clone()))
         .or_else(|| pick.as_ref().map(|p| p.message.clone()))
         .or_else(|| {
             resolving(ctx, merge.is_none() && pick.is_none()).and_then(|r| r.message.clone())
         })
-        .ok_or_else(|| CliError::user("a commit message is required (-m)"))?;
+        .ok_or_else(|| {
+            CliError::user("a commit message is required")
+                .with_hint("say what changed and why: `leep commit -m \"area: what and why\"`")
+        })?;
     let message = with_trailers(&message, &trailers(ctx, args)?);
     if !args.allow_markers {
         for (path, line) in leftover_markers(ctx, &st) {
@@ -341,7 +346,11 @@ pub fn with_trailers(message: &str, trailers: &[String]) -> String {
 /// What `leep commit` prints to stdout and to stderr. On a terminal one
 /// line says it all; piped, stdout is the full id alone, for scripts
 /// (`id=$(leep commit -m ...)`), and the summary goes to stderr.
-fn commit_lines(id: ChangesetId, summary: String, tty: bool) -> (Vec<String>, Vec<String>) {
+pub(super) fn commit_lines(
+    id: ChangesetId,
+    summary: String,
+    tty: bool,
+) -> (Vec<String>, Vec<String>) {
     if tty {
         (vec![summary], vec![])
     } else {

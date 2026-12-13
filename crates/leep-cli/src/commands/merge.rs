@@ -27,9 +27,10 @@ pub struct MergeArgs {
     /// Revision to merge in: branch, tag, changeset id or `@`.
     #[arg(required_unless_present = "abort")]
     pub rev: Option<String>,
-    /// Message for the merge commit (default: `Merge REV into <target ref>`).
-    #[arg(short, long, conflicts_with = "abort")]
-    pub message: Option<String>,
+    /// Message for the merge commit (default: `Merge REV into <target ref>`);
+    /// repeat for more paragraphs, joined with a blank line.
+    #[arg(short, long, value_name = "MESSAGE", conflicts_with = "abort")]
+    pub message: Vec<String>,
     /// Always create a merge commit, even when the base could fast-forward.
     #[arg(long, conflicts_with = "abort")]
     pub no_ff: bool,
@@ -95,9 +96,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
         return Ok(0);
     }
 
-    let message = args
-        .message
-        .clone()
+    let message = super::paragraphs(&args.message)
         .unwrap_or_else(|| default_message(name, other, &ctx.wc.config.target_ref));
     let resp = ctx.client.merge(&MergeRequest {
         parents: [base, other],
@@ -169,7 +168,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                     &Labels::new("yours", format!("{} (merging)", short(other))),
                 );
                 outln!(
-                    "Resolve them (`leep resolve PATH` once chosen), then `leep commit` to finish the \
+                    "Resolve them (`leep resolve PATH` once chosen, or `--ours|--theirs PATH` for one side whole), then `leep commit` to finish the \
                      merge, or `leep merge --abort`."
                 );
             }

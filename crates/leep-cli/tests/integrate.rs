@@ -99,7 +99,7 @@ fn exists(ctx: &Ctx, rel: &str) -> bool {
 
 fn commit_args(msg: &str) -> CommitArgs {
     CommitArgs {
-        message: Some(msg.into()),
+        message: vec![msg.into()],
         author: Some("tester".into()),
         ..Default::default()
     }
@@ -252,7 +252,7 @@ fn merge_takes_a_message_and_prints_json() {
     let mut ctx = env.wc();
     ctx.json = true;
     let mut args = merge_args("feature");
-    args.message = Some("bring in c".into());
+    args.message = vec!["bring in c".into()];
     assert_eq!(merge::run(&mut ctx, &args).unwrap(), 0);
     assert_eq!(
         env.changeset(ctx.wc.state.base.unwrap()).message,
@@ -475,6 +475,52 @@ fn a_commit_without_a_message_is_refused_outside_a_merge() {
     assert!(m.contains("message is required"), "{m}");
 }
 
+/// After a merge, `--theirs` takes the merged revision's file whole and
+/// `--ours` keeps yours, and the merge then commits with both parents.
+#[test]
+fn merge_conflict_resolves_to_a_whole_side() {
+    let mut env = Env::new();
+    let cs1 = env.mock.seed(
+        None,
+        &[("img.bin", "base\0", REG), ("a.txt", "a\n", REG)],
+        &[],
+    );
+    let feat = env.mock.seed_as(
+        "feature",
+        "feature",
+        Some(cs1),
+        &[("img.bin", "theirs\0", REG), ("a.txt", "a feature\n", REG)],
+        &[],
+    );
+    let main = env.mock.seed(
+        Some(cs1),
+        &[("img.bin", "ours\0", REG), ("a.txt", "a main\n", REG)],
+        &[],
+    );
+    let mut ctx = env.wc();
+    assert_eq!(merge::run(&mut ctx, &merge_args("feature")).unwrap(), 5);
+    let sides = &ctx.wc.state.sides["a.txt"];
+    assert_eq!(sides.ours.label, "yours");
+    assert!(sides.theirs.label.ends_with(" (merging)"), "{sides:?}");
+    for (path, ours) in [("img.bin", false), ("a.txt", true)] {
+        resolve::run(
+            &mut ctx,
+            &ResolveArgs {
+                paths: vec![path.into()],
+                force: false,
+                ours,
+                theirs: !ours,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(read(&ctx, "img.bin"), "theirs\0");
+    assert_eq!(read(&ctx, "a.txt"), "a main\n");
+    assert_eq!(commit::run(&mut ctx, &finish_args()).unwrap(), 0);
+    let cs = env.changeset(ctx.wc.state.base.unwrap());
+    assert_eq!(cs.parents, [main, feat]);
+}
+
 #[test]
 fn merge_binary_conflict_keeps_our_file_and_blocks_until_resolved() {
     let mut env = Env::new();
@@ -524,6 +570,8 @@ fn merge_binary_conflict_keeps_our_file_and_blocks_until_resolved() {
         &ResolveArgs {
             paths: vec!["img.bin".into()],
             force: false,
+            ours: false,
+            theirs: false,
         },
     )
     .unwrap();
@@ -830,6 +878,30 @@ fn cherry_pick_copies_one_change_onto_the_base() {
     assert_eq!(env.main(), id);
 }
 
+/// A pick whose parent already is the base is taken as is: the server
+/// answers with the same id, and the base moves to it without a copy.
+#[test]
+fn cherry_pick_onto_its_own_parent_fast_forwards() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    let f = env
+        .mock
+        .seed_as("feature", "add c", Some(cs1), &[("c.txt", "c\n", REG)], &[]);
+    assert_eq!(ctx.wc.state.base, Some(cs1));
+
+    assert_eq!(
+        pick::cherry_pick(&mut ctx, &pick_args("feature")).unwrap(),
+        0
+    );
+    assert_eq!(ctx.wc.state.base, Some(f), "same id, no copy");
+    assert!(!env.changeset(f).extra.contains_key(EXTRA_REBASED_FROM));
+    assert_eq!(env.mock.data.lock().unwrap().rebases, [(f, cs1)]);
+    assert_eq!(read(&ctx, "c.txt"), "c\n");
+    assert!(status(&ctx.wc).unwrap().is_clean());
+    assert_eq!(env.main(), cs1, "no ref moves");
+}
+
 #[test]
 fn cherry_pick_refuses_merges_and_what_the_base_already_has() {
     let mut env = Env::new();
@@ -1123,6 +1195,8 @@ fn revert_binary_conflict_keeps_our_file_and_needs_resolve() {
         &ResolveArgs {
             paths: vec!["img.bin".into()],
             force: false,
+            ours: false,
+            theirs: false,
         },
     )
     .unwrap();
@@ -1254,6 +1328,8 @@ fn conflict_markers_name_the_sides_and_old_labels_still_count() {
             &ResolveArgs {
                 paths: vec!["a.txt".into()],
                 force: false,
+                ours: false,
+                theirs: false,
             },
         )
     };

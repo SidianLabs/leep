@@ -63,6 +63,7 @@ fn req(kind: &str, anchor: &str, title: &str) -> AddNoteRequest {
             value: anchor.into(),
         },
         at: None,
+        at_candidates: vec![],
         lines: None,
         title: title.into(),
         body: String::new(),

@@ -257,6 +257,16 @@ fn objects(out: &mut Out) {
         };
         out.add("review", name, r.encode());
     }
+    out.add(
+        "blob_batch",
+        "empty",
+        leep_core::blob_batch::Encoder::new().finish(),
+    );
+    let mut batch = leep_core::blob_batch::Encoder::new();
+    batch.blob(&Hash::of_blob(b"hello\n"), b"hello\n");
+    batch.missing(&Hash::of_blob(b"gone"));
+    batch.blob(&Hash::of_blob(b""), b"");
+    out.add("blob_batch", "blobs-and-missing", batch.finish());
 }
 
 fn rows(out: &mut Out) {
@@ -525,6 +535,10 @@ fn api(out: &mut Out) {
 
     let bodies = [
         ("MissingBlobsRequest", json!({ "hashes": [blob] })),
+        (
+            "BlobBatchRequest",
+            json!({ "hashes": [blob], "max_bytes": 1024 }),
+        ),
         ("Changeset", serde_json::to_value(&f.tip).unwrap()),
         (
             "AddSignatureRequest",
@@ -585,6 +599,7 @@ fn api(out: &mut Out) {
     // One seed per route with default values and a plausible body.
     let bodies: BTreeMap<&str, serde_json::Value> = BTreeMap::from([
         ("/v1/blobs/missing", json!({ "hashes": [blob] })),
+        ("/v1/blobs/batch", json!({ "hashes": [blob] })),
         ("/v1/changesets", serde_json::to_value(&f.tip).unwrap()),
         (
             "/v1/changesets/{}/signatures",
@@ -608,6 +623,7 @@ fn api(out: &mut Out) {
     let routes = [
         ("GET", "/v1/health"),
         ("POST", "/v1/blobs/missing"),
+        ("POST", "/v1/blobs/batch"),
         ("GET", "/v1/blobs/{}"),
         ("PUT", "/v1/blobs/{}"),
         ("POST", "/v1/changesets"),

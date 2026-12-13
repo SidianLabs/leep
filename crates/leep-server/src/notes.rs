@@ -80,6 +80,8 @@ pub(crate) struct ListQuery {
     limit: Option<String>,
     #[serde(rename = "ref")]
     target_ref: Option<String>,
+    anchor_ref: Option<String>,
+    review: Option<String>,
 }
 
 fn flag(name: &str, v: Option<&str>) -> ApiResult<bool> {
@@ -112,6 +114,8 @@ pub(crate) async fn list(
     let query = NoteQuery {
         path: q.path.filter(|p| !p.is_empty()),
         changeset: q.changeset.filter(|c| !c.is_empty()),
+        anchor_ref: q.anchor_ref.filter(|r| !r.is_empty()),
+        review: number("review", q.review.as_deref().filter(|r| !r.is_empty()))?,
         principal: if mine {
             Some(principal(&who))
         } else {
@@ -137,8 +141,8 @@ pub(crate) struct OneQuery {
     target_ref: Option<String>,
 }
 
-/// `GET /v1/notes/{id}?ref=`: staleness judged at `ref`'s head (default
-/// the default ref's).
+/// `GET /v1/notes/{id}?ref=`: staleness judged at `ref`'s head, or at the
+/// revision it names (default the default ref's head).
 pub(crate) async fn get_one(
     State(repo): S,
     Path(id): Path<String>,

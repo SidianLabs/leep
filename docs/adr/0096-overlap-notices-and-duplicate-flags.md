@@ -279,6 +279,37 @@ needed", the MCP tools say the same outside the fence and keep the task
 key in the fenced row. A context pack tags its `landed` items the same way
 and keeps them as lands (`landed:` ids), never folded into the duplicate.
 
+### The CLI says each notice once (2026-12-12)
+(Placed here, not last, so it does not touch the lines other amendments
+append.) In the wave 4 agent trials every command reprinted the same 5-8
+notices: the server says a notice once per session and server for 30
+minutes, but an agent starts a new session after every land, its commands
+reach several servers, and an overlap that lasts is said again every 30
+minutes. `leep who --overlaps` printed each overlap twice (its row on
+stdout, the same notice on stderr), and `leep who PATH` printed notices
+about the caller's other paths. The CLI now chooses what it prints
+(`leep-cli` `notices.rs`); nothing on the server or the wire changes:
+- **Once per working copy.** `.leep/notices.json` keeps the key of each
+  notice shown: level, other session or landed changeset, `by`, `via`,
+  `landed_on`, the other side's path and task key; for a crowd, my path.
+  Not the path of mine the server paired it with (a create probes its own
+  files first, so that changes between answers), the count or the title.
+  A shown key is kept for a day after it was last met, so an overlap that
+  lasts is said once; a higher level is a new key and is said. At most
+  1,024 keys, oldest dropped. Outside a working copy nothing is kept.
+- **Never beside its row.** Overlaps a command lists itself (`who
+  --overlaps`, a context pack's notices) are marked shown and not printed
+  as notices.
+- **About the command's paths.** `who PATH` (the path) and `commit` (the
+  files its creates change) print only notices whose other path (for a
+  crowd, my path) equals, holds or lies below one of them, not the path of
+  mine it was paired with, often a scope directory holding everything; a
+  notice naming no path (a duplicate) is about every command. The rest are held, at most 64 for an
+  hour, and printed by the next command they are about, so a notice the
+  server marked said is not lost.
+A lost or unreadable file only prints notices again. The MCP server is
+unchanged: each tool result is its own answer and keeps its notices.
+
 ### The MCP land waits for what it should read first (2026-11-10)
 `leep_commit_and_land` created and landed in one call, so an MCP agent
 heard of overlaps on its commit only after it had landed (dee heard eli
@@ -352,3 +383,176 @@ Also in this change: `leep_task_start` asks once more for a context pack
 the server shed (`Leep-Refused`, ADR 0060) when its `Retry-After` is at
 most 2 s, so a task's first call carries its context on a briefly busy
 server; a longer pause, or a second shed, is reported as before.
+
+### A directory only scoped meets a file at `in_scope` (2026-12-12)
+`same_file` covered three shapes: equal paths, their directory holding my
+path, and their path below my directory. The last two made one session
+that scoped a shared directory (`changelog.d`, `crates/leep-cli/src`) a
+`same_file` overlap of every session with any file in it, and every
+session in it a `same_file` (or, for a claim, `claimed`) overlap of that
+one: in wave 3 of the agent trials `leep who --overlaps` and every
+command's notices were mostly that, and agents read the label as "the
+same file" when it named a sibling fragment.
+
+A new level, `in_scope`, sits between `near` and `same_file`: one path
+lies in a directory the other side named, and that directory is not a
+claim. So:
+
+| Their path | Mine | Level |
+|---|---|---|
+| equal | equal | `same_file`, or `claimed` when theirs is a claim |
+| a directory holding mine | | `claimed` when a claim, else `in_scope` |
+| below a directory of mine | a claim | `claimed` when theirs is a claim, else `same_file` |
+| below a directory of mine | a scope (or a folded touched path) | `in_scope`, a claim of theirs included |
+
+No true conflict is lost: two sessions on one file meet on that file at
+`same_file` or above once both name it (declare, claim or commit it),
+which each does before it lands, so the commit's notices and the MCP
+pre-flight check still see it; and a claimed directory still stops a land
+of any file in it. What moves
+down is the guess that a broad scope might reach my file. Since the
+default minimum is `same_file`, `in_scope` is not said in answers unless
+asked for (`LEEP_NOTICE_LEVEL=in_scope` or `near`); `GET
+/v1/sessions/{id}/overlaps` (`leep who --overlaps`, `leep_overlaps`)
+lists it, below every `same_file`. It never stops a land (`path_stops_land`
+did not stop on a scoped directory before either). A crowded path counts
+sessions at `in_scope` and up and is said at the highest level below
+`claimed` its sessions meet me at. Touched paths folded into a directory
+(past 256, ADR 0095) meet at `in_scope` too: the fold already made them a
+guess. On the wire `in_scope` is a new `level` value and a new
+`Leep-Notices` value; an older client shows it as it is and never stops
+on it, and an older server ignores the header value (it falls back to
+`same_file`).
+
+### Duplicates in other words (2026-12-12)
+Trigram similarity of 60% finds a paraphrase and little else. In wave 4
+two agents wrote one fix (reject reasons) in different files under
+titles that shared the telling words but not the phrasing, and nobody
+noticed until review. A declared session is now also flagged against a
+live one when their **telling words** overlap: title, approach and the
+words of the task key (`BILL-7-reject-reasons` gives `reject`,
+`reason`), lowercased, split on anything not a letter or digit, stemmed
+by stripping one of `ions`, `ion`, `ings`, `ing`, `ed`, `s`, without
+words under three letters, numbers, paths (compared on their own, as
+before) and a fixed list of plain words: function words, the verbs every
+change uses (`fix`, `add`, `update` ...), Leep's areas (`cli`,
+`server` ...) and the nouns of any change (`test`, `module`, `error`
+...). Two intents are flagged when they share at least 3 such words and
+those are at least 50% of the smaller intent's; intents that both name
+paths and share none are still other work. Such a notice says `by:
+words` (a new value of the existing free-form `by`; no field is added)
+with the overlap percent in `similarity`, and
+`leep_duplicate_sessions_flagged_total` gains `by = "words"`. Trigrams are
+tried first, so a paraphrase still says `by: similar`.
+
+The cost is the same 200 sessions already read for trigrams: a word set
+each, no index and no model. It runs only where trigrams did (a
+declaration, `GET /v1/sessions/{id}/overlaps`, the context pack). The
+plain-word list is what keeps the near miss of section 1 ("Fix the flaky
+login test in the auth module" against "... logout test in the billing
+module") apart; tests fix it, last wave's pair, a pair sharing one word
+(`duplicate`) and pairs sharing only area and plain words.
+
+### Subjects keep areas apart (2026-12-12)
+Wording alone paired tasks that share how but not what. In the
+coordination demo "Retry failed jobs with backoff" (`JOB-7`, scoped to
+`src/jobs/mod.rs`) and "Retry failed notification sends with backoff"
+(`NOT-6`, `src/notify/mod.rs`) share `retry`, `fail` and `backoff`, three
+of the first's four telling words, and whichever of the two started
+second while the other was live heard `possible_duplicate` (3 runs in 8).
+Weighting words by how rare they are among live sessions does not help:
+a word two sessions share is in at least two of them, and `retry` and
+`backoff` were in exactly two, like the words of any true pair. A higher
+threshold or more shared words would also drop true pairs of the same
+shape ("return reject reasons in the land response" and "print the
+reject reasons a land gets"). What tells the near miss apart is that
+each task names its own part of the tree.
+
+So an intent now has **subjects**: the parts of its session's own paths
+(scope, claims and touched; each directory name and the file stem,
+reduced like telling words, without entry names `mod`, `lib`, `main`,
+`index`, `init`) that its words name. A word names a part when one
+starts the other (`job`, `jobs`; `exp`, `export`) or they share their
+first five letters (`notification`, `notify`). The words of a title's
+leading area tag (`api:`, `fix(web):`) are where, not what, and never
+make a subject, so two halves of one fix in two areas still pair. Two
+intents are not flagged by words when **each has subjects and mentions
+none of the other's**; when one names the other's part ("Retry failed
+notification jobs" against "Retry failed jobs"), or either names no part
+of its paths, the rule of the previous section stands. It is the
+named-paths rule of section 1 carried over to the session's own paths.
+
+It costs nothing more for most pairs: the 200 recent sessions are still
+listed without paths, and the other session is read whole
+(`CoordStore::get_session`) only for a pair the words already flag, and
+only when the asking session has subjects. Trigrams are untouched: two
+near-identical titles stay `by: similar` whatever their paths. A context
+pack's stand-in session has no paths of its own, so a pack's duplicates
+by words are as before. The limit is the one of any word rule: a task
+whose words name no part of its paths ("email" in `src/mail`) has no
+subject and still pairs on shared words alone.
+
+Clients now say what to do about a `possible_duplicate`: the CLI ends
+its line with ": maybe the same task; agree with "<principal>" who does
+it before you go on", in `session start`, `who --overlaps` and every
+other command that prints notices. It stays advisory: nothing is
+blocked, and a false pair costs one line.
+
+### Notices addressed to you (2026-12-13)
+In wave 8 of the agent trials review requests and notes reached nobody
+unless they went looking: chrome-1 found two review requests waiting for
+it 35 minutes late, by chance, and helium-1 found three notes on a file it
+had claimed 30 minutes late (its own work went unreviewed meanwhile). All
+six agents rated it the worst gap. Overlap notices already reach an agent
+on every answer it reads; these now do too.
+
+**Two levels outside the overlap ranking.** `review_request`: an open
+request that names the caller among its reviewers (not one open to anyone,
+which names nobody) and that the caller has not answered. `note`: an open
+path note another principal wrote at most a day ago (`NOTE_WINDOW_SECS`)
+on a path of the caller's session: equal to a claim, scope or touched
+path, or below one (a file in a scoped directory), never a directory
+above one, which is about more than the caller's work. `Notice` gains
+`item` (the request's or the note's id, absent otherwise); the request's
+requester or the note's writer is `principal`, the request message's first
+line or the note's title is `untrusted.title`, and a note's anchor and the
+path of mine it lies in are `untrusted.other_path` and `untrusted.path`.
+`Notice::is_addressed` tells them apart; they name no session, and
+`stops_land` never stops a land for one (no level it knows).
+
+**Only when asked, on `GET /v1/notices`.** With `addressed=true`
+(`ADDRESSED_PARAM`) the answer adds, after the overlap notices, at most 5
+requests (the first page `review inbox` would list: the listing that also
+closes requests that landed or expired, then the verdicts) and at most 5
+notes (one listing of the 200 newest open notes, filtered in memory
+against the session named by `Leep-Session`). Each part runs within
+`ADDRESSED_BOUND` (400 ms); one that fails or runs out of time is left out
+and counted in `leep_notices_omitted_total`, never an error. Without a
+session only requests come; `Leep-Notices: off`, an anonymous caller, or
+a server with notices off gets none. No other answer carries them, and an
+older client, which never sends the parameter, never sees a level it does
+not know. No endpoint, table or index is added.
+
+**Said once by the client, not the server.** The server keeps no memory
+of these: a request waits until it is answered, and an agent reads it from
+many working copies, sessions and servers. The CLI keys each as `[level,
+id]` in `.leep/notices.json` (the memory of "The CLI says each notice
+once"), shows at most three per command, addressed first, and leaves the
+rest for later commands with one line counting them. When no answer of the
+command carried notices, it asks once after the command, at most every 10
+seconds per working copy; a failed ask (3 s timeout) waits 5 minutes
+before the next, so commands that need no server stay fast offline.
+`--json` asks nothing. Commands that print requests or notes (`review
+inbox`, `review show`, `note list`, `note show`) mark them shown. The MCP
+server asks on the same calls it asks for overlap notices, and without an
+agent session at most every 30 s; it keeps the same memory for the
+process.
+
+**A listed row covers its subject.** Wave 8 still saw overlaps printed
+twice beside `who --overlaps` rows (helium-2): the row and the notice were
+one session at two levels (the listing ranks duplicates by wording, which
+notices on other answers leave out) or paired with another of its paths,
+so their keys differed. A notice whose other session, landed changeset or
+crowded path is the subject of a row the command listed is now taken as
+shown, at any level or path.
+

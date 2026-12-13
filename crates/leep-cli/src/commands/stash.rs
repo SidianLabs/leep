@@ -27,9 +27,9 @@ pub struct StashArgs {
 
 #[derive(Args, Debug, Default)]
 pub struct PushArgs {
-    /// Message shown by `stash list`.
-    #[arg(short, long)]
-    pub message: Option<String>,
+    /// Message shown by `stash list`; repeat for more paragraphs.
+    #[arg(short, long, value_name = "MESSAGE")]
+    pub message: Vec<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -103,9 +103,7 @@ fn push(ctx: &mut Ctx, args: &PushArgs) -> Result<i32> {
             "nothing to stash against: the working copy has no base yet; commit first",
         ));
     };
-    let message = args
-        .message
-        .clone()
+    let message = super::paragraphs(&args.message)
         .unwrap_or_else(|| format!("WIP on {}: {}", ctx.wc.config.target_ref, short(base)));
     let id = snapshot::create(ctx, &st, message.clone(), "stash")?;
     ctx.wc.state.stashes.insert(

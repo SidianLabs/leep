@@ -3,6 +3,12 @@
 //! Needed for conflicts without a text merge, where the local version was
 //! kept and there are no markers to delete. Marker files are checked first, so
 //! a stray `<<<<<<<` is not committed by accident.
+//!
+//! `--ours` and `--theirs` settle a file by taking one side whole: the
+//! `<<<<<<<` side of its markers or the `>>>>>>>` side (which is which
+//! depends on the command; see `docs/CLI.md`), as the conflict recorded it.
+
+use std::fs;
 
 use clap::Args;
 
@@ -10,6 +16,8 @@ use super::restore::{repo_spec, within};
 use super::{print_json, Ctx};
 use crate::error::{CliError, Result};
 use crate::fmt::plural;
+use crate::materialize::write_file;
+use crate::state::{ConflictSide, RACY_MTIME_NS};
 use crate::status::still_conflicted;
 use leep_core::outln;
 
@@ -19,8 +27,20 @@ pub struct ResolveArgs {
     #[arg(required = true)]
     pub paths: Vec<String>,
     /// Mark files resolved even if conflict markers are still in them.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["ours", "theirs"])]
     pub force: bool,
+    /// Take the whole file from the `<<<<<<<` side of the conflict (after
+    /// `land` or `sync`, the target ref's landed version; after `merge`,
+    /// `cherry-pick` or `revert`, yours; after `stash apply`, the working
+    /// copy's), replacing what is on disk, and mark it resolved.
+    #[arg(long, conflicts_with = "theirs")]
+    pub ours: bool,
+    /// Take the whole file from the `>>>>>>>` side (after `land` or `sync`,
+    /// yours; after `merge`, the revision being merged; after `cherry-pick`
+    /// or `revert`, the picked or reverted change; after `stash apply`, the
+    /// stash), replacing what is on disk, and mark it resolved.
+    #[arg(long)]
+    pub theirs: bool,
 }
 
 pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
@@ -41,6 +61,9 @@ pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
         .collect();
     if picked.is_empty() {
         return Err(CliError::user("no conflicted file matches"));
+    }
+    if args.ours || args.theirs {
+        return take_side(ctx, &picked, args.ours);
     }
     if !args.force {
         let marked: Vec<&String> = picked
@@ -66,6 +89,84 @@ pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
     }
     for p in &picked {
         outln!("resolved {p}");
+    }
+    outln!("Marked {} resolved", plural(picked.len(), "file"));
+    Ok(0)
+}
+
+/// `--ours` / `--theirs`: write the chosen side of each of `picked` and mark
+/// it resolved. Every path's side is checked before any file is written.
+fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
+    let flag = if ours { "--ours" } else { "--theirs" };
+    let mut chosen: Vec<(&String, ConflictSide)> = Vec::new();
+    let mut unknown = Vec::new();
+    for p in picked {
+        match ctx.wc.state.sides.get(p) {
+            Some(s) => chosen.push((
+                p,
+                if ours {
+                    s.ours.clone()
+                } else {
+                    s.theirs.clone()
+                },
+            )),
+            None => unknown.push(p.as_str()),
+        }
+    }
+    if !unknown.is_empty() {
+        return Err(CliError::user(format!(
+            "no record of the two sides of {} (the conflict was recorded by an older leep); \
+             edit the file and run `leep resolve PATH` without {flag}",
+            unknown.join(", ")
+        )));
+    }
+    // Fetch everything first, so a failed download writes nothing.
+    let mut data = Vec::with_capacity(chosen.len());
+    for (_, side) in &chosen {
+        data.push(match &side.file {
+            Some(f) => Some(ctx.cache.fetch(&ctx.client, &f.content)?),
+            None => None,
+        });
+    }
+    for ((path, side), bytes) in chosen.iter().zip(&data) {
+        let abs = ctx.wc.abs_for_write(path)?;
+        match (&side.file, bytes) {
+            (Some(f), Some(b)) => write_file(&abs, b, f.kind)?,
+            _ => match fs::remove_file(&abs) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            },
+        }
+        // The file's size and mtime may match what the state recorded:
+        // make status hash it again.
+        if let Some(f) = ctx.wc.state.files.get_mut(path.as_str()) {
+            f.mtime_ns = RACY_MTIME_NS;
+        }
+    }
+    ctx.wc.state.conflicts.retain(|p| !picked.contains(p));
+    ctx.wc.state.unresolved.retain(|p| !picked.contains(p));
+    ctx.wc.save_state()?;
+    if ctx.json {
+        let took: Vec<_> = chosen
+            .iter()
+            .map(|(p, s)| {
+                serde_json::json!({
+                    "path": p,
+                    "side": if ours { "ours" } else { "theirs" },
+                    "label": s.label,
+                    "deleted": s.file.is_none(),
+                })
+            })
+            .collect();
+        return print_json(&serde_json::json!({ "resolved": picked, "took": took })).map(|()| 0);
+    }
+    for (p, s) in &chosen {
+        if s.file.is_some() {
+            outln!("resolved {p}: took {}", s.label);
+        } else {
+            outln!("resolved {p}: took {} (deleted)", s.label);
+        }
     }
     outln!("Marked {} resolved", plural(picked.len(), "file"));
     Ok(0)

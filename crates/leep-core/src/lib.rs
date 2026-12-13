@@ -6,7 +6,10 @@
 //! advisory and expiring, and never changes a land. See
 //! `docs/ARCHITECTURE.md`.
 
+pub mod agent;
 pub mod api;
+pub mod blob_batch;
+pub mod build;
 pub mod changeset;
 pub mod check;
 pub mod coord;
@@ -16,6 +19,7 @@ pub mod fsync;
 pub mod hash;
 pub mod intern;
 pub mod lane;
+pub mod lineage;
 pub mod memory;
 pub mod path;
 pub mod prefix;
@@ -28,6 +32,7 @@ pub mod signature;
 pub mod stdout;
 pub mod store;
 pub mod tree;
+pub mod version;
 
 pub use changeset::{Changeset, ChangesetId, FileChange, FileKind};
 pub use error::{Error, Result};

@@ -74,6 +74,40 @@ impl ReviewSource {
     }
 }
 
+/// Derived-data kind naming each delegated identity (ADR 0119) that has
+/// posted a review on this repository, one row per name keyed by
+/// [`delegated_reviewer_key`]. Signed identities are stored by no server,
+/// so this is how the review service finds whose verdicts to read.
+pub const DELEGATED_REVIEWER_KIND: &str = "delegated-reviewer-v1";
+
+/// A delegated identity that posted a review with a token holding the
+/// `review` grant: the newest such token's expiry and id. Persisted with
+/// postcard (field order is part of the format, see FORMATS.md).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedReviewer {
+    /// The full name, `root/.../self`.
+    pub name: String,
+    /// When the token it reviewed with expires, unix seconds.
+    pub expires: i64,
+    /// That token's `jti`, so revoking it by id ends its verdicts too.
+    pub jti: String,
+}
+
+impl DelegatedReviewer {
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("delegated reviewer encoding cannot fail")
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}
+
+/// The [`DELEGATED_REVIEWER_KIND`] key of `name`.
+pub fn delegated_reviewer_key(name: &str) -> crate::Hash {
+    crate::Hash::of_object("delegated-reviewer", name.as_bytes())
+}
+
 /// Reject a `source` too long to be a short origin string.
 pub fn check_source(source: &str) -> Result<()> {
     if source.len() > MAX_SOURCE_BYTES {

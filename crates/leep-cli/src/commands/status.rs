@@ -253,7 +253,8 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     if st.has_conflicts() {
         outln!(
             "unresolved conflicts: fix the markers, or `leep resolve PATH` once you have \
-             chosen; `leep cat @ PATH` shows the other side"
+             chosen, or take one side whole with `leep resolve --ours PATH` (the `<<<<<<<` \
+             side) or `--theirs PATH` (the `>>>>>>>` side); `leep cat @ PATH` shows the other side"
         );
     }
     Ok(0)

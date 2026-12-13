@@ -649,6 +649,73 @@ async fn session_and_anchor_resolution() {
     );
 }
 
+/// Commit `files` over `parent` and move `to` there (created if absent).
+async fn commit_on(
+    repo: &Repo,
+    parent: ChangesetId,
+    files: &[(&str, &str)],
+    to: &str,
+) -> ChangesetId {
+    let mut changes = BTreeMap::new();
+    for (p, body) in files {
+        changes.insert(
+            RepoPath::new(*p).unwrap(),
+            FileChange::Modify {
+                content: repo.put_blob(Bytes::from(body.to_string())).await.unwrap(),
+                kind: FileKind::Regular,
+                size: body.len() as u64,
+            },
+        );
+    }
+    let cs = Changeset {
+        parents: vec![parent],
+        author: "alice".into(),
+        timestamp: 1_700_000_002,
+        message: "side".into(),
+        changes,
+        extra: Default::default(),
+    };
+    let id = repo.create_changeset(cs).await.unwrap();
+    let old = repo.meta().get_ref(to).await.unwrap();
+    assert!(repo.meta().cas_ref(to, old, Some(id)).await.unwrap());
+    id
+}
+
+/// `at_candidates` (sent by a CLI in a working copy) anchors a note on the
+/// author's ref with no session, as after a land: a file only there is
+/// accepted, the note goes stale against the author's later change there,
+/// and a path that is nowhere is 400 naming the revisions tried.
+#[tokio::test]
+async fn at_candidates_anchor_on_the_authors_ref() {
+    let api = Api::new(true).await;
+    let side = commit_on(&api.repo, api.main, &[("src/new.rs", "1\n")], "review/x").await;
+    let mut req = note("src/new.rs", "only on review/x");
+    req["at_candidates"] = json!(["review/x", api.main.to_string()]);
+    let n: NoteEntry = api.add("alice", req.clone()).await.ok();
+    assert_eq!(n.at, Some(side));
+    let fresh = api.list("?path=src/new.rs&ref=review/x").await;
+    assert_eq!(fresh.notes[0].stale, Some(false));
+    commit_on(&api.repo, side, &[("src/new.rs", "2\n")], "review/x").await;
+    let after = api.list("?path=src/new.rs&ref=review/x").await;
+    assert_eq!(
+        after.notes[0].stale,
+        Some(true),
+        "stale against the author's change"
+    );
+    // Without candidates it is not on main: refused as before.
+    let r = api.add("alice", note("src/new.rs", "x")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // Nowhere at all: 400, the revisions tried named.
+    req["anchor"]["value"] = json!("src/gone.rs");
+    let r = api.add("alice", req).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let t = r.text();
+    assert!(
+        t.contains("any revision tried") && t.contains(&api.main.to_string()),
+        "{t}"
+    );
+}
+
 /// Without a tokens file every note is `anonymous`'s and an agent's;
 /// without a coordination store the routes answer 404.
 #[tokio::test]
@@ -973,4 +1040,239 @@ async fn endorsement_is_for_human_owners() {
         )
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+}
+
+/// Wave 8, reproduced: an agent lands a new file on its own review ref
+/// (the land ends its session) and writes a note on it. Sent as the MCP
+/// server sent it (no `at`, no `at_candidates`) it is 400, since only the
+/// default ref is tried; sent with where the writer is (the ref it landed
+/// on, then that changeset, ADR 0115) it anchors there. Judged at the
+/// default ref, where the file is missing, the fresh note showed STALE at
+/// once; judged at the writer's changeset (`ref=<id>`, as a working copy
+/// now asks) it is fresh.
+#[tokio::test]
+async fn wave8_note_on_a_file_only_on_the_writers_review_ref() {
+    let api = Api::new(true).await;
+    let landed = commit_on(
+        &api.repo,
+        api.main,
+        &[("src/only_here.rs", "1\n")],
+        "review/w8",
+    )
+    .await;
+    let wave8 = api
+        .add("alice", note("src/only_here.rs", "on my new file"))
+        .await;
+    assert_eq!(wave8.status, StatusCode::BAD_REQUEST, "{}", wave8.text());
+    assert!(wave8.text().contains("planned"), "{}", wave8.text());
+
+    let mut req = note("src/only_here.rs", "on my new file");
+    req["at_candidates"] = json!(["review/w8", landed.to_string()]);
+    let n: NoteEntry = api.add("alice", req).await.ok();
+    assert_eq!((n.at, n.anchor_type.as_str()), (Some(landed), "path"));
+
+    let at_main = api.list("?path=src/only_here.rs").await;
+    assert_eq!(at_main.notes[0].stale, Some(true), "judged at main");
+    let at_writer = api
+        .list(&format!("?path=src/only_here.rs&ref={landed}"))
+        .await;
+    assert_eq!(
+        at_writer.notes[0].stale,
+        Some(false),
+        "judged where written"
+    );
+    let one: NoteEntry = api
+        .call(
+            Method::GET,
+            &format!("/v1/notes/{}?ref={landed}", n.id),
+            Some(VIEWER),
+            None,
+            vec![],
+        )
+        .await
+        .ok();
+    assert_eq!(one.stale, Some(false));
+    // A revision that names nothing is 404, as a missing ref was.
+    let r = api
+        .call(
+            Method::GET,
+            "/v1/notes?ref=no-such-ref",
+            Some(VIEWER),
+            None,
+            vec![],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+}
+
+/// The coordination demo, reproduced: a writer's working copy is behind
+/// `main` (another agent landed `token.rs` since its base) and it writes a
+/// note on that file. Sent as a working copy sends it (its ref, then its
+/// base, ADR 0115) the note is anchored at `main`'s copy, fresh there, and
+/// the owner may endorse it. Anchored at the base's older copy instead (as
+/// a first cut sent it) it was stale at `main` at once and the endorsement
+/// was refused (409).
+#[tokio::test]
+async fn a_writer_behind_main_anchors_at_mains_copy_and_its_owner_may_endorse() {
+    let api = Api::new(true).await;
+    let behind = land_files(
+        &api.repo,
+        &[("src/OWNERS", "hugo\n"), ("src/auth/token.rs", "v1\n")],
+    )
+    .await;
+    let head = land_files(&api.repo, &[("src/auth/token.rs", "v2\n")]).await;
+    let endorse = |id: u64| {
+        let api = &api;
+        async move {
+            api.call(
+                Method::POST,
+                &format!("/v1/notes/{id}/endorse"),
+                Some(&token("hugo")),
+                None,
+                b"{}".to_vec(),
+            )
+            .await
+        }
+    };
+
+    let mut req = note("src/auth/token.rs", "check expiry before audience");
+    req["at_candidates"] = json!(["main", behind.to_string()]);
+    let n: NoteEntry = api.add("bob", req).await.ok();
+    assert_eq!(n.at, Some(head), "anchored at main's copy");
+    let listed = api.list("?path=src/auth/token.rs").await;
+    assert_eq!(listed.notes[0].stale, Some(false));
+    let e: NoteEntry = endorse(n.id).await.ok();
+    assert_eq!(
+        (e.endorsed_by.as_deref(), e.stale),
+        (Some("hugo"), Some(false))
+    );
+
+    // The base first anchors the older copy: stale at main, not endorsable.
+    let mut req = note("src/auth/token.rs", "anchored behind");
+    req["at_candidates"] = json!([behind.to_string(), "main"]);
+    let old: NoteEntry = api.add("bob", req).await.ok();
+    assert_eq!(old.at, Some(behind));
+    let r = endorse(old.id).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert!(r.text().contains("stale"), "{}", r.text());
+}
+
+/// A planned path need not exist: anchored at the first revision tried,
+/// listed with the path's notes (and the directories above it), never
+/// stale, no lines. A planned path that exists is written as a path note.
+#[tokio::test]
+async fn planned_paths_anchor_before_they_exist() {
+    let api = Api::new(true).await;
+    let mut req = note("src/auth/session.rs", "will hold the session cache");
+    req["anchor"]["type"] = json!("planned");
+    let n: NoteEntry = api.add("alice", req.clone()).await.ok();
+    assert_eq!((n.anchor_type.as_str(), n.at), ("planned", Some(api.main)));
+    let side = commit_on(&api.repo, api.main, &[("x.txt", "1\n")], "review/p").await;
+    let mut at = req.clone();
+    at["at_candidates"] = json!([side.to_string()]);
+    let m: NoteEntry = api.add("bob", at).await.ok();
+    assert_eq!(m.at, Some(side), "the writer's revision first");
+    for q in ["?path=src/auth/session.rs", "?path=src/auth/session.rs/x"] {
+        let l = api.list(q).await;
+        let ids: Vec<_> = l.notes.iter().map(|e| (e.id, e.stale)).collect();
+        assert_eq!(ids, [(m.id, Some(false)), (n.id, Some(false))], "{q}");
+    }
+    // Once the file exists, the plan is not stale either.
+    commit_on(
+        &api.repo,
+        api.main,
+        &[("src/auth/session.rs", "x\n")],
+        "main",
+    )
+    .await;
+    let l = api.list("?path=src/auth/session.rs").await;
+    assert!(l.notes.iter().all(|e| e.stale == Some(false)));
+    // Lines need a file.
+    let mut lines = req.clone();
+    lines["anchor"]["value"] = json!("src/later.rs");
+    lines["lines"] = json!([1, 2]);
+    assert_eq!(
+        api.add("alice", lines).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    // A planned path that exists is an ordinary path note.
+    let mut exists = req.clone();
+    exists["anchor"]["value"] = json!("docs/a.md");
+    let e: NoteEntry = api.add("alice", exists).await.ok();
+    assert_eq!(e.anchor_type, "path");
+    // A plain path note on a missing path is still refused.
+    let r = api.add("alice", note("src/typo.rs", "x")).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+/// A ref note follows the ref by name, `at` its head when written; it is
+/// stale once the ref is gone. A review note names a request; stale once
+/// the request is closed. Unknown ones are 400; each lists by its anchor.
+#[tokio::test]
+async fn notes_on_refs_and_review_requests() {
+    let api = Api::new(true).await;
+    let side = commit_on(&api.repo, api.main, &[("x.txt", "1\n")], "review/r").await;
+    let on_ref = json!({ "kind": "decision", "anchor": { "type": "ref", "value": "review/r" },
+                         "title": "rebase before landing" });
+    let n: NoteEntry = api.add("alice", on_ref.clone()).await.ok();
+    assert_eq!((n.anchor_type.as_str(), n.at), ("ref", Some(side)));
+    let l = api.list("?anchor_ref=review/r").await;
+    assert_eq!(l.notes.len(), 1);
+    assert_eq!(l.notes[0].stale, Some(false));
+    assert!(api.list("?path=x.txt").await.notes.is_empty());
+    let mut missing = on_ref.clone();
+    missing["anchor"]["value"] = json!("review/none");
+    assert_eq!(
+        api.add("alice", missing).await.status,
+        StatusCode::BAD_REQUEST
+    );
+    let mut bad = on_ref.clone();
+    bad["anchor"]["value"] = json!("bad..ref");
+    assert_eq!(api.add("alice", bad).await.status, StatusCode::BAD_REQUEST);
+
+    let (rr, _) = api
+        .repo
+        .request_review(
+            leep_core::review_request::NewReviewRequest {
+                changeset: side,
+                target_ref: "main".into(),
+                requester: "alice".into(),
+                reviewers: vec!["bob".into()],
+                message: "please".into(),
+                created: leep_core::store::unix_now(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let on_review = json!({ "anchor": { "type": "review", "value": rr.id.to_string() },
+                            "kind": "finding", "title": "tests pass here" });
+    let r: NoteEntry = api.add("bob", on_review).await.ok();
+    assert_eq!((r.anchor_type.as_str(), r.at), ("review", Some(side)));
+    let l = api.list(&format!("?review={}", rr.id)).await;
+    assert_eq!(
+        l.notes.iter().map(|e| (e.id, e.stale)).collect::<Vec<_>>(),
+        [(r.id, Some(false))]
+    );
+    for v in ["999", "0", "x"] {
+        let req = json!({ "anchor": { "type": "review", "value": v }, "title": "t" });
+        assert_eq!(
+            api.add("bob", req).await.status,
+            StatusCode::BAD_REQUEST,
+            "{v}"
+        );
+    }
+
+    // Closed request, deleted ref: both stale.
+    api.repo.withdraw_review_request(rr.id).await.unwrap();
+    let l = api.list(&format!("?review={}", rr.id)).await;
+    assert_eq!(l.notes[0].stale, Some(true));
+    assert!(api
+        .repo
+        .meta()
+        .cas_ref("review/r", Some(side), None)
+        .await
+        .unwrap());
+    let l = api.list("?anchor_ref=review/r").await;
+    assert_eq!(l.notes[0].stale, Some(true));
 }
