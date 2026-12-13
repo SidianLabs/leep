@@ -1319,6 +1319,24 @@ and `endorsed_at` existed since 0010 and are now written. Added:
   ref`, `the default ref`), never the path. A server older than this
   change ignores the field and keeps its old default.
 
+## Notes: anchors where the writer is (schema v13, ADR 0115)
+
+- `NoteAnchor.type` may be `planned`, `ref` or `review` besides `path` and
+  `changeset`; `notes.anchor_type` stores the same words. A planned note
+  has `at_changeset` and no `at_blob`; a ref note stores the ref name, `at`
+  its head when written; a review note the request id in decimal, `at` the
+  changeset it asks about. `NoteEntry` is unchanged.
+- `GET /v1/notes` gains `anchor_ref=` and `review=`; `path=` also matches
+  planned notes. `ref=` on `GET /v1/notes` and `GET /v1/notes/{id}` takes
+  any revision (a ref is read as its head first).
+- `leep note add` sends its base before its target ref in
+  `at_candidates`; the MCP server sends the changeset it last landed, then
+  that ref.
+- Migration 0013 (`note_anchors`): `CREATE INDEX notes_planned ON notes
+  (repo_id, anchor, id) WHERE anchor_type = 'planned'`, on SQLite and
+  Postgres. A server older than v13 refuses the database; a v13 server on
+  an unmigrated database refuses to write the new anchor types.
+
 ## Events (new table, store trait, API, ADR 0099)
 
 No changeset, tree or hash changed. Events are coordination state, never

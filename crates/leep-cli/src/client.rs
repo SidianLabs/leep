@@ -1187,6 +1187,16 @@ impl Client {
         self.json(self.http.get(self.url(&format!("/v1/notes/{id}"))))
     }
 
+    /// `GET /v1/notes/{id}?ref=`: staleness judged at `judged` (a ref, or
+    /// a changeset id since ADR 0115).
+    pub fn note_at(&self, id: u64, judged: &str) -> Result<NoteEntry> {
+        self.json(
+            self.http
+                .get(self.url(&format!("/v1/notes/{id}")))
+                .query(&[("ref", judged)]),
+        )
+    }
+
     /// `DELETE /v1/notes/{id}`: retract it.
     pub fn retract_note(&self, id: u64) -> Result<NoteEntry> {
         self.json(self.http.delete(self.url(&format!("/v1/notes/{id}"))))

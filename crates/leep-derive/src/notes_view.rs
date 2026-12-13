@@ -239,7 +239,7 @@ impl Repo {
                 let mut rows: Vec<Note> = found
                     .into_iter()
                     .filter(|n| {
-                        n.anchor_type == AnchorType::Path
+                        n.anchor_type.on_path()
                             && n.state == NoteState::Open
                             && n.expires.is_none_or(|e| e > now)
                     })
@@ -281,15 +281,38 @@ impl Repo {
             ..Default::default()
         };
         let mut todo: Vec<(usize, Note)> = Vec::new();
+        let mut held: Vec<(usize, &Note)> = Vec::new();
         for (i, n) in notes.iter().enumerate() {
-            if n.anchor_type == AnchorType::Changeset {
+            if matches!(n.anchor_type, AnchorType::Changeset | AnchorType::Planned) {
+                // A changeset never changes; a planned path is a plan
+                // until it is superseded, retracted or expires (ADR 0115).
                 out.stale[i] = Some(false);
+            } else if matches!(n.anchor_type, AnchorType::Ref | AnchorType::Review) {
+                if n.state == NoteState::Open {
+                    if todo.len() + held.len() < budget.checked {
+                        held.push((i, n));
+                    } else {
+                        out.unchecked += 1;
+                    }
+                }
             } else if n.state == NoteState::Open {
-                if todo.len() < budget.checked {
+                if todo.len() + held.len() < budget.checked {
                     todo.push((i, n.clone()));
                 } else {
                     out.unchecked += 1;
                 }
+            }
+        }
+        // A ref note is stale once the ref is gone, a review note once its
+        // request closed: neither depends on the head judged at.
+        for (i, n) in held {
+            if Instant::now() >= budget.until {
+                out.timed_out += 1;
+                continue;
+            }
+            match tokio::time::timeout_at(budget.until, self.held_stale(n)).await {
+                Ok(v) => out.stale[i] = v,
+                Err(_) => out.timed_out += 1,
             }
         }
         if todo.is_empty() {
@@ -340,9 +363,29 @@ impl Repo {
     /// directory is gone. A path note without `at_blob` is told apart by
     /// its `at_changeset`; when that is missing (it is no GC root), or a
     /// tree cannot be read, the answer is unknown, never an error.
+    /// Whether a ref or review note is stale: its ref no longer exists,
+    /// or its review request is no longer open. `None` when that cannot
+    /// be told (a store error, or no review requests here).
+    async fn held_stale(&self, n: &Note) -> Option<bool> {
+        match n.anchor_type {
+            AnchorType::Ref => Some(self.meta().get_ref(&n.anchor).await.ok()?.is_none()),
+            AnchorType::Review => {
+                let id: u64 = n.anchor.parse().ok()?;
+                match self.review_request(id).await {
+                    Ok(r) => Some(r.state != leep_core::review_request::ReviewRequestState::Open),
+                    Err(leep_core::Error::NotFound(_)) => Some(true),
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) async fn stale_of(&self, root: Option<Hash>, n: &Note) -> Option<bool> {
-        if n.anchor_type == AnchorType::Changeset {
-            return Some(false);
+        match n.anchor_type {
+            AnchorType::Changeset | AnchorType::Planned => return Some(false),
+            AnchorType::Ref | AnchorType::Review => return self.held_stale(n).await,
+            AnchorType::Path => {}
         }
         let now = self.entry_at(root?, &n.anchor).await.ok()?;
         if let Some(blob) = n.at_blob {

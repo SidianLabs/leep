@@ -26,6 +26,12 @@ struct AddArgs {
     path: Option<String>,
     #[serde(default)]
     changeset: Option<String>,
+    #[serde(default)]
+    planned: bool,
+    #[serde(default, rename = "ref")]
+    on_ref: Option<String>,
+    #[serde(default)]
+    review: Option<u64>,
     title: String,
     #[serde(default)]
     body: Option<String>,
@@ -44,6 +50,10 @@ struct ListArgs {
     path: Option<String>,
     #[serde(default)]
     changeset: Option<String>,
+    #[serde(default, rename = "ref")]
+    on_ref: Option<String>,
+    #[serde(default)]
+    review: Option<u64>,
     #[serde(default)]
     principal: Option<String>,
     #[serde(default)]
@@ -84,8 +94,18 @@ fn summary(n: &NoteEntry) -> String {
         (Some(by), false) => s.push_str(&format!(", endorsed by {} (not in force)", word(by))),
         (None, _) => {}
     }
+    match n.anchor_type.as_str() {
+        "planned" => s.push_str(", on a planned path (not in the tree when written)"),
+        "ref" => s.push_str(", on a ref"),
+        "review" => s.push_str(", on a review request"),
+        _ => {}
+    }
     if n.stale == Some(true) {
-        s.push_str(", stale: its file changed since it was written");
+        s.push_str(match n.anchor_type.as_str() {
+            "ref" => ", stale: the ref is gone",
+            "review" => ", stale: the review request is closed",
+            _ => ", stale: its file changed since it was written",
+        });
     }
     if let Some(next) = n.superseded_by {
         s.push_str(&format!(", superseded by #{next}"));
@@ -131,24 +151,49 @@ pub(crate) fn notes_text(heading: &str, notes: &[NoteEntry]) -> String {
     text
 }
 
+/// Where a path note is anchored when `at` is not given: the changeset
+/// this server last landed, then the ref it landed on (ADR 0115); before
+/// any land, nothing (the session's target ref and `main` apply).
+fn at_candidates(position: Option<&(leep_core::ChangesetId, String)>) -> Vec<String> {
+    match position {
+        Some((landed, r)) => vec![landed.to_string(), r.clone()],
+        None => Vec::new(),
+    }
+}
+
 impl Server {
     pub(super) fn note_add(&self, args: Value) -> ToolResult {
         let a: AddArgs = parse_args(args)?;
-        let anchor = match (non_empty(a.path), non_empty(a.changeset)) {
-            (Some(p), None) => NoteAnchor {
-                kind: "path".into(),
+        let anchor = match (
+            non_empty(a.path),
+            non_empty(a.changeset),
+            non_empty(a.on_ref),
+            a.review,
+        ) {
+            (Some(p), None, None, None) => NoteAnchor {
+                kind: if a.planned { "planned" } else { "path" }.into(),
                 value: p,
             },
-            (None, Some(rev)) => NoteAnchor {
+            (None, Some(rev), None, None) if !a.planned => NoteAnchor {
                 kind: "changeset".into(),
                 value: self.resolve_rev(Some(&rev))?.to_string(),
             },
+            (None, None, Some(name), None) if !a.planned => NoteAnchor {
+                kind: "ref".into(),
+                value: name,
+            },
+            (None, None, None, Some(id)) if !a.planned => NoteAnchor {
+                kind: "review".into(),
+                value: id.to_string(),
+            },
             _ => {
                 return Err(ToolError::new(
-                    "give exactly one of `path` (a file or directory) and `changeset`",
+                    "give exactly one of `path` (a file or directory; with `planned: true` it \
+                     need not exist yet), `changeset`, `ref` and `review`",
                 ))
             }
         };
+        let position = self.position.lock().unwrap().clone();
         let req = AddNoteRequest {
             kind: non_empty(a.kind).unwrap_or_else(|| "finding".into()),
             anchor,
@@ -156,7 +201,7 @@ impl Server {
                 Some(rev) => Some(self.resolve_rev(Some(&rev))?.to_string()),
                 None => None,
             },
-            at_candidates: vec![],
+            at_candidates: at_candidates(position.as_ref()),
             lines: a.lines,
             title: a.title,
             body: a.body.unwrap_or_default(),
@@ -192,6 +237,12 @@ impl Server {
         if let Some(c) = non_empty(a.changeset) {
             q.push(("changeset", self.resolve_rev(Some(&c))?.to_string()));
         }
+        if let Some(name) = non_empty(a.on_ref) {
+            q.push(("anchor_ref", name));
+        }
+        if let Some(id) = a.review {
+            q.push(("review", id.to_string()));
+        }
         if let Some(p) = non_empty(a.principal) {
             q.push(("principal", p));
         }
@@ -205,7 +256,24 @@ impl Server {
             q.push(("before", b.to_string()));
         }
         q.push(("limit", a.limit.unwrap_or(20).clamp(1, 100).to_string()));
-        let resp: NotesResponse = self.client.notes(&q).map_err(notes_off)?;
+        let position = self.position.lock().unwrap().clone();
+        if let Some((landed, _)) = &position {
+            q.push(("ref", landed.to_string()));
+        }
+        let resp: NotesResponse = match self.client.notes(&q) {
+            // A server before ADR 0115 judges only at refs: judge at its
+            // default rather than fail.
+            Err(e)
+                if position.is_some()
+                    && e.kind() == leep_cli::error::ErrorKind::NotFound
+                    && e.message().contains("ref") =>
+            {
+                q.retain(|(k, _)| *k != "ref");
+                self.client.notes(&q)
+            }
+            r => r,
+        }
+        .map_err(notes_off)?;
         let mut text = notes_text("Notes", &resp.notes);
         if let Some(next) = resp.next {
             text.push_str(&format!(

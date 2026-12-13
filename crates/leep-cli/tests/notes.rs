@@ -17,7 +17,10 @@ use leep_core::{ChangesetId, FileKind};
 fn add(changeset: &str, title: &str) -> NoteCmd {
     NoteCmd::Add(AddArgs {
         path: None,
+        planned: false,
         changeset: Some(changeset.into()),
+        on_ref: None,
+        review: None,
         kind: "finding".into(),
         title: title.into(),
         body: Some(format!("body of {title}")),
@@ -149,4 +152,151 @@ fn note_list_long_shows_bodies() {
         );
         assert!(!long.contains("\nSYSTEM"), "{flag}: {long}");
     }
+}
+
+fn on_path(path: &str, planned: bool) -> NoteCmd {
+    let NoteCmd::Add(mut a) = add("x", path) else {
+        unreachable!()
+    };
+    a.path = Some(path.into());
+    a.changeset = None;
+    a.planned = planned;
+    NoteCmd::Add(a)
+}
+
+/// ADR 0115: a path note from a working copy names its base first, then
+/// its ref, so it anchors where the working copy is (wave 8: after a land
+/// on a review ref the note went to the default ref); `--planned`,
+/// `--on-ref` and `--review` send their anchor kinds; a listing judges
+/// staleness at the working copy's base (wave 8: at main, so a fresh note
+/// on a review-ref file was STALE at once), and falls back to the
+/// server's default on a server that judges only at refs.
+#[test]
+fn notes_anchor_and_judge_where_the_working_copy_is() {
+    let mock = Mock::start();
+    let [_, c2] = seed(&mock);
+    let client = Client::new(&mock.url);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path());
+    let r = Remote {
+        client: &client,
+        cache: &cache,
+        base: Some(c2),
+        target_ref: "review/wave8-integration",
+        json: true,
+    };
+    assert_eq!(note::run(&r, &on_path("src/new.rs", false)).unwrap(), 0);
+    assert_eq!(note::run(&r, &on_path("src/later.rs", true)).unwrap(), 0);
+    let NoteCmd::Add(mut a) = add("x", "on a ref") else {
+        unreachable!()
+    };
+    a.changeset = None;
+    a.on_ref = Some("review/x".into());
+    assert_eq!(note::run(&r, &NoteCmd::Add(a)).unwrap(), 0);
+    let NoteCmd::Add(mut a) = add("x", "on a review") else {
+        unreachable!()
+    };
+    a.changeset = None;
+    a.review = Some(7);
+    assert_eq!(note::run(&r, &NoteCmd::Add(a)).unwrap(), 0);
+    let sent: Vec<_> = mock
+        .data
+        .lock()
+        .unwrap()
+        .notes
+        .iter()
+        .map(|n| {
+            (
+                n.anchor.kind.clone(),
+                n.anchor.value.clone(),
+                n.at_candidates.clone(),
+            )
+        })
+        .collect();
+    let wc = vec![c2.to_string(), "review/wave8-integration".to_string()];
+    assert_eq!(
+        sent,
+        [
+            ("path".into(), "src/new.rs".into(), wc.clone()),
+            ("planned".into(), "src/later.rs".into(), wc.clone()),
+            ("ref".into(), "review/x".into(), wc.clone()),
+            ("review".into(), "7".into(), wc),
+        ]
+    );
+
+    // Listing judges at the base unless told; `--ref @` is the base too.
+    let list = |a: ListArgs| note::run(&r, &NoteCmd::List(a)).unwrap();
+    list(ListArgs {
+        path: Some("src/new.rs".into()),
+        ..Default::default()
+    });
+    list(ListArgs {
+        on_ref: Some("review/x".into()),
+        target_ref: Some("main".into()),
+        ..Default::default()
+    });
+    list(ListArgs {
+        review: Some(7),
+        target_ref: Some("@".into()),
+        ..Default::default()
+    });
+    let qs = std::mem::take(&mut mock.data.lock().unwrap().note_queries);
+    let get = |i: usize, k: &str| qs[i].get(k).cloned();
+    assert_eq!(get(0, "ref"), Some(c2.to_string()));
+    assert_eq!(get(0, "path").as_deref(), Some("src/new.rs"));
+    assert_eq!(get(1, "ref").as_deref(), Some("main"));
+    assert_eq!(get(1, "anchor_ref").as_deref(), Some("review/x"));
+    assert_eq!(get(2, "ref"), Some(c2.to_string()));
+    assert_eq!(get(2, "review").as_deref(), Some("7"));
+
+    // An older server: the base is refused as a `ref`, and the listing is
+    // asked again without it.
+    mock.data.lock().unwrap().notes_refs_only = true;
+    list(ListArgs::default());
+    let qs = std::mem::take(&mut mock.data.lock().unwrap().note_queries);
+    assert_eq!(qs.len(), 2);
+    assert_eq!(qs[0].get("ref"), Some(&c2.to_string()));
+    assert_eq!(qs[1].get("ref"), None);
+
+    // Outside a working copy nothing is sent: the server's defaults.
+    let outside = Remote { base: None, ..r };
+    note::run(&outside, &on_path("src/x.rs", false)).unwrap();
+    assert!(mock
+        .data
+        .lock()
+        .unwrap()
+        .notes
+        .last()
+        .unwrap()
+        .at_candidates
+        .is_empty());
+    note::run(&outside, &NoteCmd::List(ListArgs::default())).unwrap();
+    let q = mock.data.lock().unwrap().note_queries.pop().unwrap();
+    assert_eq!(q.get("ref"), None);
+}
+
+/// `--planned` needs a PATH, and the anchors exclude each other.
+#[test]
+fn note_add_anchor_flags_conflict() {
+    let mock = Mock::start();
+    seed(&mock);
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        &["note", "add", "--planned", "--on-ref", "main", "-t", "x"][..],
+        &["note", "add", "a.txt", "--review", "3", "-t", "x"],
+        &[
+            "note", "add", "--on-ref", "main", "--review", "3", "-t", "x",
+        ],
+        &["note", "add", "-t", "x"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_leep"))
+            .current_dir(dir.path())
+            .env("LEEP_SERVER", &mock.url)
+            .env_remove("LEEP_TOKEN")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+    }
+    assert!(mock.data.lock().unwrap().notes.is_empty());
 }

@@ -100,6 +100,12 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/postgres/0012_agent_identities.sql"),
         satisfied_by: &[],
     },
+    Migration {
+        version: 13,
+        name: "note_anchors",
+        sql: include_str!("../migrations/postgres/0013_note_anchors.sql"),
+        satisfied_by: &[],
+    },
 ];
 
 /// Every table a bulk load fills, for [`PostgresMetaStore::analyze`].
@@ -874,6 +880,9 @@ impl PostgresMetaStore {
                     events: migrations
                         .iter()
                         .any(|m| m.version >= crate::coord::EVENTS_SCHEMA_VERSION),
+                    note_anchors: migrations
+                        .iter()
+                        .any(|m| m.version >= crate::coord::NOTE_ANCHORS_SCHEMA_VERSION),
                 }) as std::sync::Arc<dyn leep_core::coord::CoordStore>
             });
         let identities = migrations

@@ -542,6 +542,7 @@ impl Server {
                 // Landed (now, or before by this request): nothing stopped
                 // is left to land.
                 self.stopped.lock().unwrap().forget(created);
+                *self.position.lock().unwrap() = Some((landed, target_ref.to_string()));
                 let mut v = json!({
                     "status": "landed",
                     "landed": landed.to_string(),
