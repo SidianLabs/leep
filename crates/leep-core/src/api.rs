@@ -3,7 +3,7 @@
 //!
 //! | Method | Path | Request | Response |
 //! |---|---|---|---|
-//! | GET  | `/v1/health` | – | `"ok"` (liveness: the process is up and serving HTTP; checks nothing else) |
+//! | GET  | `/v1/health` | – | `"ok"` (liveness: the process is up and serving HTTP; checks nothing else). Like every answer, it carries `Leep-Version` and `Leep-Features` ([`crate::version`], ADR 0120) |
 //! | GET  | `/v1/whoami` | – | [`WhoAmIResponse`] (the calling token's name, role, optional `author`, and the checks it may post; null when authentication is off; with `lineage`, `grants` and `expires`, ADR 0112) |
 //! | POST | `/v1/agents` | [`SpawnAgentRequest`] | [`SpawnAgentResponse`] (create the child identity `<caller>/<name>` and return its token, once; needs the `spawn` grant; 422 `forbidden`-free policy refusal naming the rule when a grant would be wider than the caller's; 409 when the name was ever used; ADR 0112) |
 //! | GET  | `/v1/agents` | `?after=NAME&limit=N` | [`ListAgentsResponse`] (the caller's descendants, revoked and expired ones too, by name; ADR 0112) |

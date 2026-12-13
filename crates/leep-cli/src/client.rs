@@ -726,6 +726,8 @@ impl Client {
                 None
             };
             let resp = http.execute(current).map_err(|e| self.unreachable(e))?;
+            // The server's version and features ride on every answer (ADR 0120).
+            crate::skew::observe(resp.headers());
             let status = resp.status();
             if status.is_success() {
                 return Ok(resp);
@@ -865,6 +867,7 @@ impl Client {
             .named(self.http.get(self.url("/v1/ready")))
             .send()
             .map_err(|e| self.unreachable(e))?;
+        crate::skew::observe(resp.headers());
         match resp.status() {
             StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE => Ok(resp
                 .json::<ReadyResponse>()

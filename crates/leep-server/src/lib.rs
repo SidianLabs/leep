@@ -422,6 +422,7 @@ pub fn router_with_read_classes(
         .layer(middleware::from_fn(observe::track_metrics))
         // Outermost, so the log span, every handler and every answer see it.
         .layer(middleware::from_fn(observe::request_id))
+        .layer(middleware::from_fn(version_headers))
         .with_state(repo)
 }
 
@@ -469,14 +470,36 @@ type S = State<Arc<Repo>>;
 type ApiResult<T> = Result<T, ApiError>;
 
 /// What `GET /v1/ready` advertises.
+/// The list lives in `leep_core::version::FEATURES`, which clients read as
+/// what they know about (ADR 0120).
 fn features() -> Vec<String> {
-    vec![
-        leep_core::api::FEATURE_LAND_ID.into(),
-        leep_core::api::FEATURE_INDEXING_RETRY.into(),
-        leep_core::api::FEATURE_CHANGESET_RESCUE.into(),
-        leep_core::api::FEATURE_LAND_CLEAN_BLOBS.into(),
-        leep_core::api::FEATURE_BLOB_BATCH.into(),
-    ]
+    leep_core::version::FEATURES
+        .iter()
+        .map(|f| f.to_string())
+        .collect()
+}
+
+/// Outermost: every answer, refusals and errors included, names the
+/// server's version and features, so a client can tell it is older than its
+/// server from any answer it already gets (ADR 0120).
+async fn version_headers(req: axum::extract::Request, next: middleware::Next) -> Response {
+    static FEATURES: std::sync::OnceLock<HeaderValue> = std::sync::OnceLock::new();
+    let mut resp = next.run(req).await;
+    let h = resp.headers_mut();
+    h.insert(
+        leep_core::version::VERSION_HEADER,
+        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+    h.insert(
+        leep_core::version::FEATURES_HEADER,
+        FEATURES
+            .get_or_init(|| {
+                HeaderValue::from_str(&leep_core::version::features_header())
+                    .expect("feature names are header-safe")
+            })
+            .clone(),
+    );
+    resp
 }
 
 /// The request's `Leep-Indexing` (ADR 0058).
