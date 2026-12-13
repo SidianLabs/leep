@@ -382,9 +382,7 @@ impl CoordStore for MemoryCoordStore {
             .notes
             .values()
             .filter(|n| {
-                n.state == NoteState::Open
-                    && n.anchor_type == crate::coord::AnchorType::Path
-                    && anchors.contains(&n.anchor)
+                n.state == NoteState::Open && n.anchor_type.on_path() && anchors.contains(&n.anchor)
             })
             .cloned()
             .collect();
@@ -1031,6 +1029,7 @@ pub async fn check_coord_contract(store: &dyn CoordStore) {
 
     check_near_contract(store, end_of_days).await;
     check_notes_contract(store).await;
+    check_note_anchors_contract(store).await;
     check_events_contract(store).await;
 }
 
@@ -1207,6 +1206,111 @@ async fn check_near_contract(store: &dyn CoordStore, t0: i64) {
         ..Default::default()
     };
     assert!(store.list_sessions(&every).await.unwrap().is_empty());
+}
+
+/// Note anchors of ADR 0115: a planned path is listed and probed with the
+/// path's notes; ref and review notes list by their anchor and never by
+/// path. Leaves no note.
+pub async fn check_note_anchors_contract(store: &dyn CoordStore) {
+    use crate::coord::{AnchorType, NoteKind};
+    let t0: i64 = 1_700_000_000;
+    let cs = |s: &str| ChangesetId(Hash::of_blob(s.as_bytes()));
+    let note = |t: AnchorType, anchor: &str| NewNote {
+        kind: NoteKind::Decision,
+        anchor_type: t,
+        anchor: anchor.into(),
+        at_changeset: Some(cs("anchors")),
+        at_blob: (t == AnchorType::Path).then(|| Hash::of_blob(b"anchors")),
+        lines: None,
+        title: format!("on {anchor}"),
+        body: String::new(),
+        principal: "anchors".into(),
+        agent_model: None,
+        session_id: None,
+        trust: NoteTrust::Agent,
+        supersedes: None,
+        created: t0,
+        expires: Some(t0 + 1),
+        max_open: 100,
+        max_per_hour: 100,
+        max_per_day: 100,
+    };
+    let path = store
+        .add_note(&note(AnchorType::Path, "anc/a.rs"))
+        .await
+        .unwrap();
+    let planned = store
+        .add_note(&note(AnchorType::Planned, "anc/b/c.rs"))
+        .await
+        .unwrap();
+    assert_eq!(planned.anchor_type, AnchorType::Planned);
+    let on_ref = store
+        .add_note(&note(AnchorType::Ref, "review/anc"))
+        .await
+        .unwrap();
+    let on_review = store
+        .add_note(&note(AnchorType::Review, "17"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_note(on_review.id).await.unwrap(),
+        Some(on_review.clone())
+    );
+    for (t, bad) in [
+        (AnchorType::Ref, "bad..ref"),
+        (AnchorType::Review, "0"),
+        (AnchorType::Review, "x"),
+        (AnchorType::Review, "017"),
+        (AnchorType::Planned, "/abs"),
+    ] {
+        assert!(store.add_note(&note(t, bad)).await.is_err(), "{bad}");
+    }
+    let all = NoteFilter {
+        principal: Some("anchors".into()),
+        limit: 100,
+        ..Default::default()
+    };
+    let ids = |v: Vec<Note>| v.into_iter().map(|n| n.id).collect::<Vec<_>>();
+    let list = |f: NoteFilter| async move { ids(store.list_notes(&f).await.unwrap()) };
+    assert_eq!(
+        list(all.clone()).await,
+        [on_review.id, on_ref.id, planned.id, path.id]
+    );
+    let at = |p: &str| NoteFilter {
+        path: Some(p.into()),
+        ..all.clone()
+    };
+    assert_eq!(list(at("anc/b/c.rs")).await, [planned.id]);
+    assert_eq!(list(at("anc/b/c.rs/d")).await, [planned.id]);
+    assert_eq!(list(at("anc/a.rs")).await, [path.id]);
+    assert!(list(at("review/anc")).await.is_empty(), "a ref is no path");
+    assert!(list(at("17")).await.is_empty(), "a review is no path");
+    let by_ref = NoteFilter {
+        anchor_ref: Some("review/anc".into()),
+        ..all.clone()
+    };
+    assert_eq!(list(by_ref).await, [on_ref.id]);
+    let by_review = NoteFilter {
+        review: Some(17),
+        ..all.clone()
+    };
+    assert_eq!(list(by_review).await, [on_review.id]);
+    let none = NoteFilter {
+        review: Some(18),
+        ..all.clone()
+    };
+    assert!(list(none).await.is_empty());
+    let probe = [
+        "anc/a.rs".to_string(),
+        "anc/b/c.rs".to_string(),
+        "17".to_string(),
+    ];
+    assert_eq!(
+        ids(store.notes_at(&probe, 10).await.unwrap()),
+        [planned.id, path.id]
+    );
+    while store.sweep_notes(t0 + 2, 1000).await.unwrap() != NoteSweep::default() {}
+    assert!(list(all).await.is_empty());
 }
 
 /// The notes part of the contract (ADR 0098): writes checked and capped in

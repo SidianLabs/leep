@@ -32,8 +32,8 @@ leep_list_files, leep_read_file, leep_diff, leep_blame, leep_search, leep_review
 leep_checks_status, leep_checks_culprits, leep_reflog, leep_resolve, leep_merge_base, \
 leep_provenance) take an optional rev: a ref name (default `main`), a changeset id or a unique \
 prefix of one, optionally with git-style suffixes (`main~2` is two first parents back, `main^2` a \
-merge's second parent). Every ref defaults to `main` (only leep_note_add's `at` defaults to your \
-session's target ref): when you work on another ref, such as a review ref, pass it as rev, ref or \
+merge's second parent). Every ref defaults to `main` (only leep_note_add's `at` defaults to where you \
+last landed, then your session's target ref): when you work on another ref, such as a review ref, pass it as rev, ref or \
 target_ref on every call. There is no working copy: leep_commit_and_land sends complete file \
 contents, creates one changeset and lands it on target_ref (a ref that does not exist yet needs \
 create_ref:true); give each change its own request_id so a retry never lands twice. If it reports conflicts, nothing landed; call \
@@ -68,6 +68,11 @@ pub struct Server {
     /// Where this server is in the events it reads to decide when to ask
     /// for notices (ADR 0096, ADR 0099).
     pub(crate) notice_poll: Mutex<tools::NoticeWatch>,
+    /// The changeset this server last landed and the ref it went to: where
+    /// the agent is, as a working copy's base and ref are for the CLI. A
+    /// note without `at` is anchored there first, and staleness judged
+    /// there (ADR 0115).
+    pub(crate) position: Mutex<Option<(ChangesetId, String)>>,
 }
 
 impl Server {
@@ -87,6 +92,7 @@ impl Server {
             stopped: Mutex::default(),
             principal: std::sync::OnceLock::new(),
             notice_poll: Mutex::default(),
+            position: Mutex::default(),
         }
     }
 

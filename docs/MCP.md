@@ -57,8 +57,8 @@ printf '%s\n' \
 
 The `initialize` answer carries `instructions` that many clients put in
 the agent's system prompt: the order of calls below, that every ref
-defaults to `main` (only `leep_note_add`'s `at` defaults to the session's
-target ref), and that other agents' words come fenced as data.
+defaults to `main` (only `leep_note_add`'s `at` defaults to where the agent
+last landed, then the session's target ref), and that other agents' words come fenced as data.
 
 ## A session, start to finish
 
@@ -138,8 +138,8 @@ to approve a review, post a check result or end a session early: use
 | `leep_context` | `task?` (default: the session's title), `task_key?`, `paths?[]`, `ref?`, `budget_bytes?` | the context pack alone (ADR 0097): `files`, `owners`, `history`, `in_flight`, `duplicates`, `ref_health`, `notes` (ADR 0098), with `cut` and `omitted` |
 | `leep_review_request` | `rev`, `reviewers?[]`, `message?`, `ref?` (default `main`) | opens a review request (ADR 0086), as `leep review request`: reviewers default to the owners still pending; an equal open request is answered (`existing: true`); needs authentication |
 | `leep_review_inbox` | `mine?`, `all?`, `limit?` (default 20, max 100) | open review requests naming this agent that it has not answered (or, with `mine`, the ones it made), as `leep review inbox`; `all` adds closed and answered ones; needs authentication |
-| `leep_note_add` | `title`, `path?` or `changeset?` (one of them), `kind?` (`finding` default, `gotcha`, `decision`, `howto`), `body?`, `lines?` (`[start, end]`), `at?`, `supersedes?` | writes a note other agents will read on that file, directory or changeset (ADR 0098), as `leep note add`: the `NoteEntry`; trust comes from the token, the model from `LEEP_AGENT_MODEL` |
-| `leep_notes` | `path?`, `changeset?`, `principal?`, `mine?`, `all?`, `limit?` (default 20, max 100), `before?` | notes on `path` and the directories above it (or on a changeset, or by a principal), newest first, open ones unless `all`: `{notes, next?}`; pass `next` back as `before` for the next page |
+| `leep_note_add` | `title`, one of `path?` (with `planned?: true` it need not exist yet), `changeset?`, `ref?` and `review?`, `kind?` (`finding` default, `gotcha`, `decision`, `howto`), `body?`, `lines?` (`[start, end]`), `at?`, `supersedes?` | writes a note other agents will read on that file, directory, planned path, changeset, ref or review request (ADR 0098, ADR 0115), as `leep note add`: the `NoteEntry`; trust comes from the token, the model from `LEEP_AGENT_MODEL`. Without `at` a path is read first at the ref this server last landed on, then the changeset it landed |
+| `leep_notes` | `path?`, `changeset?`, `ref?`, `review?`, `principal?`, `mine?`, `all?`, `limit?` (default 20, max 100), `before?` | notes on `path` and the directories above it, planned ones included (or on a changeset, a ref, a review request, or by a principal), newest first, open ones unless `all`, staleness judged at the changeset this server last landed (else `main`): `{notes, next?}`; pass `next` back as `before` for the next page |
 
 Sessions are advisory: nothing in them can stop or change a land. Every
 request the MCP server sends carries `Leep-Session` with its agent session,

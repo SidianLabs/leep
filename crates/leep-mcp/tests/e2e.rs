@@ -3450,3 +3450,97 @@ fn preflight_stops_a_resolution_too() {
         "uno eins\n"
     );
 }
+
+/// Wave 8, reproduced through the tools: an agent lands a new file on its
+/// own review ref and writes a note on it. The MCP server sent no
+/// `at_candidates`, so the server tried only `main` and refused (400). It
+/// now anchors where the agent last landed (ADR 0115) and judges the note
+/// there, so it is not STALE at once; an agent that landed nothing through
+/// this server still gets the refusal, which now names `planned`. Planned
+/// paths, refs and review requests are anchors too.
+#[test]
+fn notes_anchor_where_the_agent_last_landed() {
+    let url = serve(leep_server::router_with_auth(
+        common::repo(),
+        leep_server::DEFAULT_MAX_BODY_BYTES,
+        None,
+    ));
+    let s = Server::new(config(&url));
+    commit(
+        &s,
+        json!({ "message": "seed", "changes": [{ "path": "a.txt", "content": "a\n" }] }),
+    );
+    let r = commit(
+        &s,
+        json!({ "message": "new", "target_ref": "review/w8", "create_ref": true,
+                "changes": [{ "path": "src/only_here.rs", "content": "x\n" }] }),
+    );
+    let landed = data(&r)["landed"].as_str().unwrap().to_string();
+
+    let other = Server::new(config(&url));
+    let r = call(
+        &other,
+        "leep_note_add",
+        json!({ "path": "src/only_here.rs", "title": "from nowhere" }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    assert!(text(&r).contains("planned"), "{}", text(&r));
+
+    let n = data(&call(
+        &s,
+        "leep_note_add",
+        json!({ "kind": "gotcha", "path": "src/only_here.rs", "title": "mine" }),
+    ));
+    assert_eq!(n["at"].as_str(), Some(landed.as_str()), "{n}");
+    let l = data(&call(
+        &s,
+        "leep_notes",
+        json!({ "path": "src/only_here.rs" }),
+    ));
+    assert_eq!(l["notes"][0]["stale"], false, "{l}");
+    let t = text(&call(
+        &s,
+        "leep_notes",
+        json!({ "path": "src/only_here.rs" }),
+    ));
+    assert!(!t.contains("stale"), "{t}");
+
+    // A planned path.
+    let p = data(&call(
+        &s,
+        "leep_note_add",
+        json!({ "path": "src/later.rs", "planned": true, "title": "will split parsing out" }),
+    ));
+    assert_eq!(p["anchor_type"], "planned", "{p}");
+    let t = text(&call(&s, "leep_notes", json!({ "path": "src/later.rs" })));
+    assert!(t.contains("on a planned path"), "{t}");
+    // `planned` goes with `path` only.
+    let r = call(
+        &s,
+        "leep_note_add",
+        json!({ "ref": "review/w8", "planned": true, "title": "x" }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+
+    // A ref.
+    let rn = data(&call(
+        &s,
+        "leep_note_add",
+        json!({ "ref": "review/w8", "kind": "decision", "title": "rebase before landing" }),
+    ));
+    assert_eq!(rn["anchor_type"], "ref", "{rn}");
+    let l = data(&call(&s, "leep_notes", json!({ "ref": "review/w8" })));
+    assert_eq!(l["notes"].as_array().unwrap().len(), 1, "{l}");
+    let r = call(
+        &s,
+        "leep_note_add",
+        json!({ "ref": "review/none", "title": "x" }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    let r = call(
+        &s,
+        "leep_note_add",
+        json!({ "review": 12345, "title": "x" }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+}

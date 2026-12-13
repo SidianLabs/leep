@@ -973,8 +973,27 @@ text_enum!(
         Path = "path",
         /// A changeset, by its full id.
         Changeset = "changeset",
+        /// A file or directory that does not exist yet at the revision the
+        /// note was written at: a planned path (ADR 0115). Listed with the
+        /// path's notes; never stale by content.
+        Planned = "planned",
+        /// A ref, by name; `at_changeset` is its head when written. Stale
+        /// once the ref no longer exists (ADR 0115).
+        Ref = "ref",
+        /// A review request, by its decimal id; `at_changeset` is the
+        /// changeset it asks about. Stale once the request is closed (ADR
+        /// 0115).
+        Review = "review",
     }
 );
+
+impl AnchorType {
+    /// Whether the anchor is a repository path: a path note or a planned
+    /// one. Path listings, context packs and path events take both.
+    pub fn on_path(self) -> bool {
+        matches!(self, AnchorType::Path | AnchorType::Planned)
+    }
+}
 
 text_enum!(
     /// Who wrote a note, fixed when it is written: `human` when the token's
@@ -1124,7 +1143,7 @@ pub fn check_note_model(m: &str) -> Result<()> {
 /// [`MAX_PATH_BYTES`] in plain text, or a full changeset id.
 pub fn check_anchor(t: AnchorType, a: &str) -> Result<()> {
     match t {
-        AnchorType::Path => {
+        AnchorType::Path | AnchorType::Planned => {
             if a.len() > MAX_PATH_BYTES {
                 return Err(Error::Invalid(format!(
                     "note anchor is {} bytes; the limit is {MAX_PATH_BYTES}",
@@ -1140,6 +1159,17 @@ pub fn check_anchor(t: AnchorType, a: &str) -> Result<()> {
             .parse::<ChangesetId>()
             .map(|_| ())
             .map_err(|_| Error::Invalid("note anchor is not a full changeset id".into())),
+        AnchorType::Ref => {
+            check_note_text("anchor", a, crate::refname::MAX_LEN, false)?;
+            crate::refname::validate(a)
+                .map_err(|_| Error::Invalid("note anchor is not a ref name".into()))
+        }
+        AnchorType::Review => match a.parse::<u64>() {
+            Ok(id) if id > 0 && a == id.to_string() => Ok(()),
+            _ => Err(Error::Invalid(
+                "note anchor is not a review request id".into(),
+            )),
+        },
     }
 }
 
@@ -1252,10 +1282,14 @@ pub enum NoteChange {
 /// first. Every set field must match.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NoteFilter {
-    /// Path notes on this path or a directory above it.
+    /// Path notes (planned ones too) on this path or a directory above it.
     pub path: Option<String>,
     /// Notes on this changeset (hex id).
     pub changeset: Option<String>,
+    /// Notes on this ref, by name (ADR 0115).
+    pub anchor_ref: Option<String>,
+    /// Notes on this review request (ADR 0115).
+    pub review: Option<u64>,
     pub principal: Option<String>,
     /// Any of these states; empty means every state.
     pub states: Vec<NoteState>,
@@ -1299,18 +1333,34 @@ impl NoteFilter {
         if self.changeset.as_ref().is_some_and(|c| c.len() > 64) {
             return Err(Error::Invalid("a note changeset is a 64-digit id".into()));
         }
+        if self
+            .anchor_ref
+            .as_ref()
+            .is_some_and(|r| r.len() > crate::refname::MAX_LEN)
+        {
+            return Err(Error::Invalid(format!(
+                "a note ref is at most {} bytes",
+                crate::refname::MAX_LEN
+            )));
+        }
         Ok(())
     }
 
     /// Whether `n` passes, for stores that filter in memory.
     pub fn matches(&self, n: &Note) -> bool {
         self.path.as_ref().is_none_or(|p| {
-            n.anchor_type == AnchorType::Path
-                && (n.anchor == *p || ancestors(p).contains(&n.anchor.as_str()))
+            n.anchor_type.on_path() && (n.anchor == *p || ancestors(p).contains(&n.anchor.as_str()))
         }) && self
             .changeset
             .as_ref()
             .is_none_or(|c| n.anchor_type == AnchorType::Changeset && n.anchor == *c)
+            && self
+                .anchor_ref
+                .as_ref()
+                .is_none_or(|r| n.anchor_type == AnchorType::Ref && n.anchor == *r)
+            && self
+                .review
+                .is_none_or(|id| n.anchor_type == AnchorType::Review && n.anchor == id.to_string())
             && self.principal.as_ref().is_none_or(|p| &n.principal == p)
             && (self.states.is_empty() || self.states.contains(&n.state))
             && self.before.is_none_or(|b| n.id < b)
@@ -1560,7 +1610,7 @@ pub trait CoordStore: Send + Sync {
 
     async fn list_notes(&self, filter: &NoteFilter) -> Result<Vec<Note>>;
 
-    /// Open path notes on any of `anchors` (exact probes on the anchor
+    /// Open path notes (planned ones too) on any of `anchors` (exact probes on the anchor
     /// index), at most `cap`: endorsed notes first, then human ones, then
     /// agent ones, each newest first ([`note_tier_key`]), so a crowd of
     /// newer agent notes never pushes an endorsed or human one out.
@@ -1713,7 +1763,7 @@ mod tests {
         let trust: Vec<_> = NoteTrust::ALL.iter().map(|k| k.as_str()).collect();
         assert_eq!(names(&trust), "agent,human");
         let anchors: Vec<_> = AnchorType::ALL.iter().map(|k| k.as_str()).collect();
-        assert_eq!(names(&anchors), "path,changeset");
+        assert_eq!(names(&anchors), "path,changeset,planned,ref,review");
         for k in NoteKind::ALL {
             assert_eq!(NoteKind::parse(k.as_str()).unwrap(), *k);
         }

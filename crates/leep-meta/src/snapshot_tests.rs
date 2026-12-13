@@ -760,7 +760,7 @@ async fn schema_version_rules_follow_adr_0023() {
     // in a snapshot.
     let v10 = edit(
         "v10.db",
-        "DROP TABLE agent_identities; DROP TABLE events; DROP TABLE events_epoch; DELETE FROM schema_migrations WHERE version > 10",
+        "DROP TABLE agent_identities; DROP TABLE events; DROP TABLE events_epoch; DROP INDEX notes_planned; DELETE FROM schema_migrations WHERE version > 10",
     )
     .await;
     assert_eq!(snapshot_schema_version(&v10).await.unwrap(), 10);

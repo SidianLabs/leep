@@ -75,6 +75,59 @@ async fn a_schema_before_notes_keeps_no_notes() {
     assert_eq!(c.sweep_notes(1, 10).await.unwrap(), NoteSweep::default());
 }
 
+/// A store opened with the schema of migration 0012 keeps path and
+/// changeset notes but refuses the anchors of migration 0013 (ADR 0115),
+/// which an older server sharing the database could not read; the full
+/// schema takes them.
+#[tokio::test]
+async fn a_schema_before_note_anchors_refuses_them() {
+    use leep_core::coord::{AnchorType, NewNote, NoteKind, NoteTrust};
+    let n = |t: AnchorType, anchor: &str| NewNote {
+        kind: NoteKind::Finding,
+        anchor_type: t,
+        anchor: anchor.into(),
+        at_changeset: None,
+        at_blob: None,
+        lines: None,
+        title: "t".into(),
+        body: String::new(),
+        principal: "ada".into(),
+        agent_model: None,
+        session_id: None,
+        trust: NoteTrust::Agent,
+        supersedes: None,
+        created: 1,
+        expires: None,
+        max_open: 10,
+        max_per_hour: 10,
+        max_per_day: 10,
+    };
+    let migs = &SQLITE_MIGRATIONS[..12];
+    let old =
+        SqliteMetaStore::connect_with_migrations("sqlite::memory:", SchemaMode::Migrate, migs)
+            .await
+            .unwrap();
+    let c = old.coord_store().unwrap();
+    c.add_note(&n(AnchorType::Path, "a.rs")).await.unwrap();
+    for (t, a) in [
+        (AnchorType::Planned, "b.rs"),
+        (AnchorType::Ref, "main"),
+        (AnchorType::Review, "3"),
+    ] {
+        let e = c.add_note(&n(t, a)).await.unwrap_err();
+        assert!(e.to_string().contains("migration 0013"), "{e}");
+    }
+    let new = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
+    let c = new.coord_store().unwrap();
+    for (t, a) in [
+        (AnchorType::Planned, "b.rs"),
+        (AnchorType::Ref, "main"),
+        (AnchorType::Review, "3"),
+    ] {
+        assert_eq!(c.add_note(&n(t, a)).await.unwrap().anchor_type, t);
+    }
+}
+
 /// A store opened with the schema of migration 0010 keeps notes but no
 /// events (ADR 0099): event reads and appends answer 404, the sweep does
 /// nothing.

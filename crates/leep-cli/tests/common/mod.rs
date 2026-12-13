@@ -112,6 +112,9 @@ pub struct Data {
     pub notes: Vec<AddNoteRequest>,
     /// The query of every `GET /v1/notes`, in order.
     pub note_queries: Vec<HashMap<String, String>>,
+    /// Judge note staleness only at refs, as a server before ADR 0115: a
+    /// `ref=` that is a changeset id is 404.
+    pub notes_refs_only: bool,
     /// Advertise `blob-batch` in `GET /v1/ready` and answer `POST
     /// /v1/blobs/batch` (ADR 0111). Off, the mock is an older server.
     pub batch: bool,
@@ -1747,9 +1750,16 @@ async fn add_note(State(s): State<Shared>, Json(req): Json<AddNoteRequest>) -> R
 async fn list_notes(
     State(s): State<Shared>,
     Query(q): Query<HashMap<String, String>>,
-) -> Json<NotesResponse> {
+) -> Resp<NotesResponse> {
     let mut d = s.lock().unwrap();
     d.note_queries.push(q.clone());
+    if d.notes_refs_only
+        && q.get("ref")
+            .is_some_and(|r| r.parse::<ChangesetId>().is_ok())
+    {
+        let msg = format!("ref {:?}", q["ref"]);
+        return Err(err(StatusCode::NOT_FOUND, &msg));
+    }
     let notes = d
         .notes
         .iter()
@@ -1760,7 +1770,7 @@ async fn list_notes(
         })
         .map(|(i, n)| note_entry(i as u64 + 1, n))
         .collect();
-    Json(NotesResponse { notes, next: None })
+    Ok(Json(NotesResponse { notes, next: None }))
 }
 
 /// 404 unless `batch` is on, like a server from before `/v1/ready` named

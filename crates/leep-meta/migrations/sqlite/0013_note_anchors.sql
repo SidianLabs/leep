@@ -1,0 +1,11 @@
+-- Note anchors where the writer is (ADR 0115): besides 'path' and
+-- 'changeset', `notes.anchor_type` may now be 'planned' (a path that does
+-- not exist yet at `at_changeset`), 'ref' (a ref name; `at_changeset` is its
+-- head when written) or 'review' (a review request id in decimal;
+-- `at_changeset` is the changeset it asks about). No column changes: the
+-- migration exists so that a server from before it, which cannot read the
+-- new anchor types, refuses to start on a database that may hold them
+-- (ADR 0023), and a server after it refuses to write them on a database
+-- that has not been migrated. Planned notes are read by path like path
+-- notes; this index finds them without the path notes.
+CREATE INDEX notes_planned ON notes (repo_id, anchor, id) WHERE anchor_type = 'planned';

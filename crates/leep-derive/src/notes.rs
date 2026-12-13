@@ -51,8 +51,13 @@ pub struct NoteQuery {
     pub all: bool,
     pub before: Option<u64>,
     pub limit: Option<usize>,
-    /// The ref whose head staleness is judged at; default the server's
-    /// default ref.
+    /// Notes on this ref, by name (ADR 0115).
+    pub anchor_ref: Option<String>,
+    /// Notes on this review request (ADR 0115).
+    pub review: Option<u64>,
+    /// Where staleness is judged: a ref's head, or any revision (a
+    /// changeset id, as a working copy sends its base); default the
+    /// server's default ref.
     pub target_ref: Option<String>,
 }
 
@@ -151,8 +156,10 @@ impl Repo {
             NoteTrust::Human => HUMAN_NOTE_TTL_SECS,
         };
         let anchor = match anchor_type {
-            AnchorType::Path => normalize_path(&req.anchor.value),
-            AnchorType::Changeset => req.anchor.value.trim().to_string(),
+            AnchorType::Path | AnchorType::Planned => normalize_path(&req.anchor.value),
+            AnchorType::Changeset | AnchorType::Ref | AnchorType::Review => {
+                req.anchor.value.trim().to_string()
+            }
         };
         let mut n = NewNote {
             kind,
@@ -186,8 +193,36 @@ impl Repo {
             n.anchor = id.to_string();
             n.at_changeset = Some(id);
         }
+        if n.lines.is_some() && n.anchor_type == AnchorType::Planned {
+            return Err(Error::Invalid(
+                "note lines need a file that exists; a planned path has none yet".into(),
+            ));
+        }
         // The text first: a bad note costs no history reads.
         n.check()?;
+        match anchor_type {
+            AnchorType::Ref => {
+                // Stored by name; `at` is its head now.
+                let head = self.meta().get_ref(&n.anchor).await?.ok_or_else(|| {
+                    Error::Invalid("note anchor names no ref (`leep refs` lists them)".into())
+                })?;
+                n.at_changeset = Some(head);
+            }
+            AnchorType::Review => {
+                let id: u64 = n
+                    .anchor
+                    .parse()
+                    .map_err(|_| Error::Invalid("note anchor is not a review request id".into()))?;
+                let r = self.review_request(id).await.map_err(|e| match e {
+                    Error::NotFound(_) => {
+                        Error::Invalid("note anchor names no review request".into())
+                    }
+                    e => e,
+                })?;
+                n.at_changeset = Some(r.changeset);
+            }
+            _ => {}
+        }
         let session = match session_key.filter(|k| check_key("agent session", k).is_ok()) {
             Some(key) => coord
                 .list_sessions(&SessionFilter {
@@ -213,23 +248,30 @@ impl Repo {
                     .filter(|m| leep_core::coord::check_note_model(m).is_ok());
             }
         }
-        if anchor_type == AnchorType::Path {
+        if anchor_type.on_path() {
             let (id, entry) = self
                 .note_anchor_at(
                     &n.anchor,
                     req.at.as_deref(),
                     &req.at_candidates,
                     session.as_ref().and_then(|s| s.target_ref.as_deref()),
+                    anchor_type == AnchorType::Planned,
                 )
                 .await?;
+            // A planned path that exists after all is a path note: it is
+            // anchored, and judged stale, like any other.
+            if entry.is_some() {
+                n.anchor_type = AnchorType::Path;
+            }
             match entry {
-                TreeEntry::File { content, .. } => n.at_blob = Some(content),
-                TreeEntry::Dir { .. } if n.lines.is_some() => {
+                None => {}
+                Some(TreeEntry::File { content, .. }) => n.at_blob = Some(content),
+                Some(TreeEntry::Dir { .. }) if n.lines.is_some() => {
                     return Err(Error::Invalid(
                         "note lines need a file anchor, not a directory".into(),
                     ))
                 }
-                TreeEntry::Dir { .. } => {}
+                Some(TreeEntry::Dir { .. }) => {}
             }
             n.at_changeset = Some(id);
         }
@@ -243,19 +285,24 @@ impl Repo {
 
     /// The revision a path note is anchored at, and what `path` is there.
     /// An explicit `at` is the only revision tried. Otherwise the first of
-    /// `candidates` (the writer's working-copy ref and base), the session's
-    /// target ref and the default ref that holds `path` wins: a note written
-    /// after a land, which ends the session, then still anchors on the
-    /// author's ref, and a file that exists only there is not refused. A
-    /// candidate that names nothing is skipped. The refusal names the
-    /// revisions tried, never the path (another agent's words).
+    /// `candidates` (the writer's working-copy base and ref, ADR 0115), the
+    /// session's target ref and the default ref that holds `path` wins: a
+    /// note written after a land, which ends the session, then still
+    /// anchors on the author's ref, and a file that exists only there is
+    /// not refused. A candidate that names nothing is skipped. The refusal
+    /// names the revisions tried, never the path (another agent's words).
+    ///
+    /// With `planned`, a path no revision holds is not refused: the note
+    /// is anchored at the first revision tried (`at`, else the first that
+    /// names a changeset), with no entry.
     async fn note_anchor_at(
         &self,
         path: &str,
         at: Option<&str>,
         candidates: &[String],
         session_ref: Option<&str>,
-    ) -> Result<(leep_core::ChangesetId, TreeEntry)> {
+        planned: bool,
+    ) -> Result<(leep_core::ChangesetId, Option<TreeEntry>)> {
         if candidates.len() > MAX_AT_CANDIDATES {
             return Err(Error::Invalid(format!(
                 "a note takes at most {MAX_AT_CANDIDATES} at_candidates"
@@ -265,9 +312,11 @@ impl Repo {
             let id = self.resolve(a).await?;
             let root = self.root_tree(id).await?;
             return match self.entry_at(root, path).await? {
-                Some(e) => Ok((id, e)),
+                Some(e) => Ok((id, Some(e))),
+                None if planned => Ok((id, None)),
                 None => Err(Error::Invalid(format!(
-                    "note anchor is not a file or directory at {id}"
+                    "note anchor is not a file or directory at {id}; a path that does not \
+                     exist yet takes a planned note (anchor kind `planned`)"
                 ))),
             };
         }
@@ -292,9 +341,12 @@ impl Repo {
             }
             let root = self.root_tree(id).await?;
             if let Some(e) = self.entry_at(root, path).await? {
-                return Ok((id, e));
+                return Ok((id, Some(e)));
             }
             tried.push((id, why));
+        }
+        if let (true, Some((first, _))) = (planned, tried.first()) {
+            return Ok((*first, None));
         }
         if tried.is_empty() {
             return Err(Error::Invalid(
@@ -310,7 +362,8 @@ impl Repo {
             .join(", ");
         Err(Error::Invalid(format!(
             "note anchor is not a file or directory at any revision tried: {list}; \
-             land the path first, or name a revision that has it with at"
+             commit the path first, name a revision that has it with at, or write a \
+             planned note (anchor kind `planned`) on a path that does not exist yet"
         )))
     }
 
@@ -342,9 +395,18 @@ impl Repo {
             (true, _) => vec![],
             (false, s) => vec![s.unwrap_or(NoteState::Open)],
         };
+        let anchor_ref = match q.anchor_ref.as_deref().map(str::trim) {
+            Some(r) if !r.is_empty() => {
+                leep_core::refname::validate(r)?;
+                Some(r.to_string())
+            }
+            _ => None,
+        };
         let filter = NoteFilter {
             path,
             changeset,
+            anchor_ref,
+            review: q.review,
             principal: q.principal.clone(),
             states,
             before: q.before,
@@ -373,16 +435,22 @@ impl Repo {
         Ok(NotesResponse { notes, next })
     }
 
-    /// The head staleness is judged at: `target_ref`'s (404 when it names
-    /// no ref), else the default ref's, else none (everything unknown).
+    /// The head staleness is judged at: `target_ref`'s head when it names
+    /// a ref, else the revision it names (a changeset id: a working copy's
+    /// base, ADR 0115; 404 when it names nothing), else the default ref's
+    /// head, else none (everything unknown).
     async fn judged_at(&self, target_ref: Option<&str>) -> Result<Option<leep_core::ChangesetId>> {
         match target_ref.map(str::trim) {
-            Some(r) if !r.is_empty() => Ok(Some(
-                self.meta()
-                    .get_ref(r)
-                    .await?
-                    .ok_or_else(|| Error::NotFound(format!("ref {r:?}")))?,
-            )),
+            Some(r) if !r.is_empty() => match self.meta().get_ref(r).await? {
+                Some(head) => Ok(Some(head)),
+                None => match self.resolve(r).await {
+                    Ok(id) => Ok(Some(id)),
+                    Err(Error::NotFound(_) | Error::Invalid(_) | Error::InvalidHash(_)) => {
+                        Err(Error::NotFound(format!("ref {r:?}")))
+                    }
+                    Err(e) => Err(e),
+                },
+            },
             _ => self.meta().get_ref(self.default_ref()).await,
         }
     }

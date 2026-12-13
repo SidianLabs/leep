@@ -53,7 +53,7 @@
 //! | GET  | `/v1/notices` | – | [`NoticesResponse`] (notices for the caller's session named by `Leep-Session`, at most 3, each said once; empty without the header; ADR 0096) |
 //! | POST | `/v1/context` | [`ContextRequest`] | [`ContextPack`] (what the server knows that bears on a task, assembled without a model: files (the request's paths, files where the task's identifiers occur, files that changed with the paths), owners and `carry` directives, the newest change to each file and who made it, live work overlapping them, the ref's known-good state and suspects touching them, possible duplicates of the task, notes on the files and the directories above them (ADR 0098: endorsed, then human, then agent; stale agent notes left out; agent notes as titles only); deterministic; cut to `budget_bytes` by per-section quotas, `cut` saying what was left out; a part that fails or runs out of time is listed in `omitted` and the rest still comes; a read: a read token may call it, and it marks no notice said; 404 if `ref` does not exist; ADR 0097) |
 //! | POST | `/v1/notes` | [`AddNoteRequest`] | [`NoteEntry`] (a note on a path or changeset, written by the caller's token: `trust` is `human` for a `"kind": "human"` token, else `agent`; a path anchor is resolved at `at` (default the caller's session's target ref, else the default ref) and must exist there; 400 `too_many_notes` past 200 open notes of the principal, 429 `rate_limited` past 30 in an hour; `supersedes` replaces an open note of the caller's (403 another's, 409 one not open); needs a write token; 404 if notes are off; ADR 0098) |
-//! | GET  | `/v1/notes?path=p&changeset=id&principal=n&mine=bool&state=s&all=bool&before=id&limit=n&ref=r` | – | [`NotesResponse`] (newest first; `path` matches notes on `p` and on directories above it; `state` one state, default `open`; `all=true` every state; `limit` 50, at most 100; title, body and anchor only under `untrusted`; `stale` and `endorsed` judged at `ref`'s head (default the server's default ref; 404 if a named ref does not exist), by the same function as the context pack's notes; ADR 0098) |
+//! | GET  | `/v1/notes?path=p&changeset=id&anchor_ref=r&review=n&principal=n&mine=bool&state=s&all=bool&before=id&limit=n&ref=r` | – | [`NotesResponse`] (newest first; `path` matches notes on `p` and on directories above it, planned ones (`anchor_type: planned`, ADR 0115) included; `anchor_ref` notes on a ref, `review` notes on a review request; `state` one state, default `open`; `all=true` every state; `limit` 50, at most 100; title, body and anchor only under `untrusted`; `stale` and `endorsed` judged at `ref`'s head, or at the revision `ref` names when it is no ref (a working copy sends its base's id; ADR 0115) (default the server's default ref; 404 if `ref` names nothing); a planned note is never stale, a ref note is stale once its ref is gone and a review note once its request closed, by the same function as the context pack's notes; ADR 0098) |
 //! | GET  | `/v1/notes/{id}?ref=r` | – | [`NoteEntry`] (404 if unknown; `stale` judged at `ref`'s head as for the listing; the answers of `POST /v1/notes` and `DELETE /v1/notes/{id}` carry no `stale`) |
 //! | DELETE | `/v1/notes/{id}` | – | [`NoteEntry`] (retracts it; only its principal may, 403 otherwise; a closed note is answered as it is) |
 //! | POST | `/v1/notes/{id}/report` | `{}` | [`ReportNoteResponse`] (an open agent note nobody endorsed is hidden at once; a human or endorsed note is hidden only when the reporter is a human owner of its path (as for endorsing), otherwise only counted) |
@@ -1643,7 +1643,9 @@ pub struct NoticesResponse {
 }
 
 /// What a note is attached to (ADR 0098): `type` is `path` (a file or
-/// directory) or `changeset` (a full id, or anything that resolves to one).
+/// directory) or `changeset` (a full id, or anything that resolves to one);
+/// since ADR 0115 also `planned` (a path that need not exist yet), `ref` (a
+/// ref name) or `review` (a review request id).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteAnchor {
     #[serde(rename = "type")]
@@ -1657,15 +1659,19 @@ pub struct AddNoteRequest {
     /// `finding`, `gotcha`, `decision` or `howto`.
     pub kind: String,
     pub anchor: NoteAnchor,
-    /// For a path anchor, the revision it is resolved at, and the only one
-    /// tried. Absent: the first of `at_candidates`, the caller's session's
-    /// target ref and the server's default ref that holds the path.
+    /// For a path (or planned) anchor, the revision it is resolved at, and
+    /// the only one tried. Absent: the first of `at_candidates`, the
+    /// caller's session's target ref and the server's default ref that
+    /// holds the path. A `planned` anchor that no revision tried holds is
+    /// anchored at the first one that names a changeset; one that exists
+    /// is written as a `path` note (ADR 0115).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
     /// Revisions tried first, in order, when `at` is absent: a CLI sends its
-    /// working copy's target ref and base, so a note written after a land
-    /// (which ends the session) still anchors on the author's own ref. One
-    /// that names nothing is skipped. At most 4.
+    /// working copy's target ref, then its base, and the MCP server the ref
+    /// it last landed on, then that changeset (ADR 0115), so a note
+    /// written after a land (which ends the session) still anchors where
+    /// its author is. One that names nothing is skipped. At most 4.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at_candidates: Vec<String>,
     /// Lines `[start, end]` of a file anchor, from 1.

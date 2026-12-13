@@ -1,5 +1,7 @@
 //! `leep note add|list|show|retract|report|endorse`: shared memory between
-//! agents, anchored to a path or a changeset (ADR 0098).
+//! agents, anchored to a path or a changeset (ADR 0098), or to a planned
+//! path, a ref or a review request (ADR 0115). A note is written, and its
+//! staleness judged, where the working copy is: at its ref, then its base.
 //!
 //! A note's title, body and anchor are what an agent wrote: they are shown
 //! quoted and escaped (`{:?}`), so no newline, escape sequence or
@@ -18,10 +20,11 @@ use crate::fmt::{short, utc_time};
 
 #[derive(Subcommand, Debug)]
 pub enum NoteCmd {
-    /// Write a note on a file, a directory or a changeset.
+    /// Write a note on a file, a directory, a planned path, a changeset, a
+    /// ref or a review request.
     Add(AddArgs),
-    /// List notes on a path (and the directories above it), a changeset,
-    /// or by a principal; open ones by default.
+    /// List notes on a path (and the directories above it), a changeset, a
+    /// ref, a review request, or by a principal; open ones by default.
     List(ListArgs),
     /// Show one note, its body included.
     Show(IdArg),
@@ -39,12 +42,26 @@ pub enum NoteCmd {
 #[derive(Args, Debug)]
 pub struct AddArgs {
     /// The file or directory the note is about.
-    #[arg(required_unless_present = "changeset", conflicts_with = "changeset")]
+    #[arg(
+        required_unless_present_any = ["changeset", "on_ref", "review"],
+        conflicts_with_all = ["changeset", "on_ref", "review"]
+    )]
     pub path: Option<String>,
+    /// PATH need not exist yet: a file or directory you plan to add. If it
+    /// exists after all, the note is an ordinary path note.
+    #[arg(long, requires = "path")]
+    pub planned: bool,
     /// The changeset the note is about instead: `@` (your working copy's
     /// base), an id, a short id or a ref, with `~N` / `^N` if you like.
-    #[arg(long, value_name = "REV")]
+    #[arg(long, value_name = "REV", conflicts_with_all = ["on_ref", "review"])]
     pub changeset: Option<String>,
+    /// The ref the note is about instead, by name (it follows the ref, not
+    /// its head now).
+    #[arg(long, value_name = "REF", conflicts_with = "review")]
+    pub on_ref: Option<String>,
+    /// The review request the note is about instead, by number.
+    #[arg(long, value_name = "ID")]
+    pub review: Option<u64>,
     /// finding, gotcha, decision or howto.
     #[arg(long, default_value = "finding")]
     pub kind: String,
@@ -58,7 +75,7 @@ pub struct AddArgs {
     #[arg(long, value_name = "START:END", value_parser = parse_lines)]
     pub lines: Option<[u32; 2]>,
     /// The revision the path is read at: an id, short id or ref (default:
-    /// the first that holds the path of this working copy's ref, its base,
+    /// the first that holds the path of this working copy's base, its ref,
     /// your session's target ref and the server's default ref).
     #[arg(long, value_name = "REV")]
     pub at: Option<String>,
@@ -75,8 +92,14 @@ pub struct ListArgs {
     /// Notes on this path and on the directories above it.
     pub path: Option<String>,
     /// Notes on this changeset: `@`, an id, a short id or a ref.
-    #[arg(long, value_name = "REV", conflicts_with = "path")]
+    #[arg(long, value_name = "REV", conflicts_with_all = ["path", "on_ref", "review"])]
     pub changeset: Option<String>,
+    /// Notes on this ref, by name.
+    #[arg(long, value_name = "REF", conflicts_with_all = ["path", "review"])]
+    pub on_ref: Option<String>,
+    /// Notes on this review request.
+    #[arg(long, value_name = "ID", conflicts_with = "path")]
+    pub review: Option<u64>,
     /// Only notes of this principal (token name).
     #[arg(long, value_name = "NAME")]
     pub principal: Option<String>,
@@ -89,9 +112,10 @@ pub struct ListArgs {
     /// Notes in every state.
     #[arg(long)]
     pub all: bool,
-    /// Judge staleness at this ref's head (default: the server's default
-    /// ref).
-    #[arg(long = "ref", value_name = "REF")]
+    /// Judge staleness at this revision: a ref's head, an id or `@`
+    /// (default: this working copy's base, outside one the server's
+    /// default ref).
+    #[arg(long = "ref", value_name = "REV")]
     pub target_ref: Option<String>,
     /// Show at most this many (default 50, at most 100).
     #[arg(short = 'n', long, value_name = "N")]
@@ -136,7 +160,17 @@ pub fn run(r: &Remote, cmd: &NoteCmd) -> Result<i32> {
         NoteCmd::Add(a) => add(r, a),
         NoteCmd::List(a) => list(r, a),
         NoteCmd::Show(a) => {
-            let n = r.client.note(a.id).map_err(unsupported)?;
+            let n = match judged_at(r, None)? {
+                Some(at) => match r.client.note_at(a.id, &at) {
+                    // A server before ADR 0115 judges only at refs.
+                    Err(e) if e.kind() == ErrorKind::NotFound && e.message().contains("ref") => {
+                        r.client.note(a.id)
+                    }
+                    n => n,
+                },
+                None => r.client.note(a.id),
+            }
+            .map_err(unsupported)?;
             print(r, &n, true)
         }
         NoteCmd::Retract(a) => {
@@ -186,17 +220,44 @@ fn changeset(r: &Remote, rev: &str) -> Result<String> {
     Ok(r.resolve(rev)?.to_string())
 }
 
+/// Where staleness is judged: `--ref` (`@` and short ids resolved here),
+/// else the working copy's base, else the server's default (`None`).
+fn judged_at(r: &Remote, given: Option<&str>) -> Result<Option<String>> {
+    match given {
+        Some(rev) if rev.starts_with('@') => Ok(Some(changeset(r, rev)?)),
+        Some(rev) => Ok(Some(rev.to_string())),
+        None => Ok(r.base.map(|b| b.to_string())),
+    }
+}
+
 fn add(r: &Remote, a: &AddArgs) -> Result<i32> {
-    let anchor = match (&a.path, &a.changeset) {
-        (_, Some(rev)) => NoteAnchor {
+    if a.planned && a.path.is_none() {
+        return Err(CliError::user(
+            "--planned goes with a PATH, not --changeset, --on-ref or --review",
+        ));
+    }
+    let anchor = match (&a.path, &a.changeset, &a.on_ref, a.review) {
+        (_, Some(rev), _, _) => NoteAnchor {
             kind: "changeset".into(),
             value: changeset(r, rev)?,
         },
-        (Some(p), None) => NoteAnchor {
-            kind: "path".into(),
+        (_, _, Some(name), _) => NoteAnchor {
+            kind: "ref".into(),
+            value: name.clone(),
+        },
+        (_, _, _, Some(id)) => NoteAnchor {
+            kind: "review".into(),
+            value: id.to_string(),
+        },
+        (Some(p), ..) => NoteAnchor {
+            kind: if a.planned { "planned" } else { "path" }.into(),
             value: p.clone(),
         },
-        (None, None) => return Err(CliError::user("give a PATH or --changeset REV")),
+        (None, ..) => {
+            return Err(CliError::user(
+                "give a PATH, --changeset REV, --on-ref REF or --review ID",
+            ))
+        }
     };
     let req = AddNoteRequest {
         kind: a.kind.clone(),
@@ -213,15 +274,19 @@ fn add(r: &Remote, a: &AddArgs) -> Result<i32> {
         supersedes: a.supersedes,
         agent_model: a.agent_model.clone().filter(|m| !m.is_empty()),
     };
-    let n = r.client.add_note(&req).map_err(unsupported)?;
+    let n = r
+        .client
+        .add_note(&req)
+        .map_err(unsupported)
+        .map_err(|e| missing_path_hint(e, a))?;
     if r.json {
         return print_json(&n).map(|_| 0);
     }
     let mut line = format!(
-        "note {} written: {} on {:?}",
+        "note {} written: {} on {}",
         n.id,
         word(&n.kind),
-        n.untrusted.anchor
+        anchor_text(&n)
     );
     if let Some(at) = n.at {
         line.push_str(&format!(" at {}", short(at)));
@@ -233,10 +298,32 @@ fn add(r: &Remote, a: &AddArgs) -> Result<i32> {
     Ok(0)
 }
 
+/// A path the server found nowhere: if it is in this working copy and
+/// not committed, say so; either way name `--planned`.
+fn missing_path_hint(e: CliError, a: &AddArgs) -> CliError {
+    let missing = e.kind() == ErrorKind::User && e.message().contains("not a file or directory");
+    match (&a.path, missing, a.planned) {
+        (Some(p), true, false) => {
+            let here = std::path::Path::new(p).exists();
+            e.with_hint(if here {
+                "the path is in this working copy but not in any committed changeset: \
+                 `leep commit` it first, or write the note with --planned"
+            } else {
+                "for a file or directory that does not exist yet, add --planned"
+            })
+        }
+        _ => e,
+    }
+}
+
 /// Where a path note is anchored when `--at` is not given: the working
-/// copy's target ref, then its base. The server tries these before the
-/// session's target ref and its default ref, so a note written after a land
-/// (which ends the session) anchors on the author's ref, not on main.
+/// copy's target ref, then its base (ADR 0115). The server takes the first
+/// that holds the path, before the session's target ref and its default
+/// ref. The ref comes first so a note from a working copy that is behind
+/// (another agent landed the file since its base) is anchored at the
+/// file as the ref has it, not stale there at once, and an owner may
+/// endorse it; the base catches a file only the working copy's own work
+/// has, such as one landed on a review ref (which ends the session).
 /// Outside a working copy there is no base and nothing is sent.
 fn at_candidates(base: Option<ChangesetId>, target_ref: &str) -> Vec<String> {
     let Some(base) = base else {
@@ -258,6 +345,12 @@ fn list(r: &Remote, a: &ListArgs) -> Result<i32> {
     if let Some(c) = &a.changeset {
         q.push(("changeset", changeset(r, c)?));
     }
+    if let Some(name) = &a.on_ref {
+        q.push(("anchor_ref", name.clone()));
+    }
+    if let Some(id) = a.review {
+        q.push(("review", id.to_string()));
+    }
     if let Some(p) = &a.principal {
         q.push(("principal", p.clone()));
     }
@@ -273,10 +366,25 @@ fn list(r: &Remote, a: &ListArgs) -> Result<i32> {
     if let Some(n) = a.limit {
         q.push(("limit", n.to_string()));
     }
-    if let Some(t) = &a.target_ref {
-        q.push(("ref", t.clone()));
+    let defaulted = a.target_ref.is_none();
+    if let Some(t) = judged_at(r, a.target_ref.as_deref())? {
+        q.push(("ref", t));
     }
-    let resp = r.client.notes(&q).map_err(unsupported)?;
+    let resp = match r.client.notes(&q) {
+        // A server before ADR 0115 judges only at refs: judge at its
+        // default rather than fail.
+        Err(e)
+            if defaulted
+                && r.base.is_some()
+                && e.kind() == ErrorKind::NotFound
+                && e.message().contains("ref") =>
+        {
+            q.retain(|(k, _)| *k != "ref");
+            r.client.notes(&q)
+        }
+        resp => resp,
+    }
+    .map_err(unsupported)?;
     if r.json {
         return print_json(&resp).map(|_| 0);
     }
@@ -319,6 +427,18 @@ pub(crate) fn name(n: &str) -> String {
     }
 }
 
+/// What a note is on: the anchor as written, quoted and escaped, with its
+/// kind when it is not a plain path or changeset.
+pub(crate) fn anchor_text(n: &NoteEntry) -> String {
+    let a = &n.untrusted.anchor;
+    match n.anchor_type.as_str() {
+        "planned" => format!("{a:?} (planned: not in the tree when written)"),
+        "ref" => format!("ref {a:?}"),
+        "review" => format!("review request {a:?}"),
+        _ => format!("{a:?}"),
+    }
+}
+
 /// How a note is shown: a header of what the server vouches for, then
 /// what an agent wrote, quoted and escaped. `full` adds the body and ids.
 pub fn note_lines(n: &NoteEntry, full: bool) -> Vec<String> {
@@ -337,7 +457,11 @@ pub fn note_lines(n: &NoteEntry, full: bool) -> Vec<String> {
         (None, _) => {}
     }
     if n.stale == Some(true) {
-        head.push_str(" STALE (its file changed since)");
+        head.push_str(match n.anchor_type.as_str() {
+            "ref" => " STALE (the ref is gone)",
+            "review" => " STALE (the review request is closed)",
+            _ => " STALE (its file changed since)",
+        });
     }
     if let Some(by) = &n.reported_by {
         head.push_str(&format!(" reported by {}", name(by)));
@@ -346,7 +470,7 @@ pub fn note_lines(n: &NoteEntry, full: bool) -> Vec<String> {
         head.push_str(&format!(" superseded by #{s}"));
     }
     let mut out = vec![head];
-    let mut on = format!("    on: {:?}", n.untrusted.anchor);
+    let mut on = format!("    on: {}", anchor_text(n));
     if let Some([a, b]) = n.lines {
         on.push_str(&format!(" lines {a}-{b}"));
     }
@@ -470,6 +594,31 @@ mod tests {
         );
         // The listing shows titles, not bodies.
         assert!(!note_lines(&n, false).join("\n").contains("evil"));
+    }
+
+    /// Planned, ref and review anchors say what they are, still quoted;
+    /// their staleness says why.
+    #[test]
+    fn anchor_kinds_are_shown() {
+        let mut n = entry("t", "", "src/later\u{1b}.rs");
+        n.anchor_type = "planned".into();
+        let lines = note_lines(&n, false);
+        assert!(
+            lines[1].starts_with(r#"    on: "src/later\u{1b}.rs" (planned"#),
+            "{lines:?}"
+        );
+        n.anchor_type = "ref".into();
+        n.untrusted.anchor = "review/x".into();
+        n.lines = None;
+        n.stale = Some(true);
+        let lines = note_lines(&n, false);
+        assert_eq!(lines[1], r#"    on: ref "review/x""#);
+        assert!(lines[0].ends_with(" STALE (the ref is gone)"), "{lines:?}");
+        n.anchor_type = "review".into();
+        n.untrusted.anchor = "12".into();
+        let lines = note_lines(&n, false);
+        assert_eq!(lines[1], r#"    on: review request "12""#);
+        assert!(lines[0].ends_with(" STALE (the review request is closed)"));
     }
 
     #[test]

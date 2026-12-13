@@ -871,7 +871,7 @@ impl Repo {
     /// A note was added: `note.added`, and `note.superseded` for the one
     /// it replaced.
     pub(crate) fn note_added_events(&self, n: &NoteEntry, supersedes: Option<u64>) {
-        let paths = if n.anchor_type == "path" {
+        let paths = if matches!(n.anchor_type.as_str(), "path" | "planned") {
             vec![n.untrusted.anchor.clone()]
         } else {
             Vec::new()
@@ -925,7 +925,7 @@ impl Repo {
     /// `by` endorsed note `n` (ADR 0098): `note.endorsed`. For the
     /// endorsement route to call once its update succeeded.
     pub fn note_endorsed_event(&self, n: &NoteEntry, by: &str) {
-        let paths = if n.anchor_type == "path" {
+        let paths = if matches!(n.anchor_type.as_str(), "path" | "planned") {
             vec![n.untrusted.anchor.clone()]
         } else {
             Vec::new()
