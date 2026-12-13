@@ -153,7 +153,7 @@ local until you land it; `leep log` shows history from the server.
 
 ```console
 $ leep land
-Landed 0c6c33594264 on main (1 attempt)
+Landed 0c6c33594264e2a8f1d7b0c95e3a4f6182d9c07b5e1a3f8264d0b9c7e15a2f4d on main (1 attempt)
 ```
 
 `land` sends your commits to the server and moves `main` to them, merging
@@ -168,7 +168,7 @@ On a repository others use, try things on a ref of your own first:
 ```console
 $ leep land --ref review/alice-try --create
 created ref review/alice-try
-Landed 0c6c33594264 on review/alice-try (1 attempt)
+Landed 0c6c33594264e2a8f1d7b0c95e3a4f6182d9c07b5e1a3f8264d0b9c7e15a2f4d on review/alice-try (1 attempt)
 This working copy still targets main: a plain `leep land` lands there. `leep land --ref review/alice-try` lands on review/alice-try again; `leep switch review/alice-try` makes it the working copy's target.
 ```
 
