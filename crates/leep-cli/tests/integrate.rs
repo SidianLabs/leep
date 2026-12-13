@@ -475,6 +475,52 @@ fn a_commit_without_a_message_is_refused_outside_a_merge() {
     assert!(m.contains("message is required"), "{m}");
 }
 
+/// After a merge, `--theirs` takes the merged revision's file whole and
+/// `--ours` keeps yours, and the merge then commits with both parents.
+#[test]
+fn merge_conflict_resolves_to_a_whole_side() {
+    let mut env = Env::new();
+    let cs1 = env.mock.seed(
+        None,
+        &[("img.bin", "base\0", REG), ("a.txt", "a\n", REG)],
+        &[],
+    );
+    let feat = env.mock.seed_as(
+        "feature",
+        "feature",
+        Some(cs1),
+        &[("img.bin", "theirs\0", REG), ("a.txt", "a feature\n", REG)],
+        &[],
+    );
+    let main = env.mock.seed(
+        Some(cs1),
+        &[("img.bin", "ours\0", REG), ("a.txt", "a main\n", REG)],
+        &[],
+    );
+    let mut ctx = env.wc();
+    assert_eq!(merge::run(&mut ctx, &merge_args("feature")).unwrap(), 5);
+    let sides = &ctx.wc.state.sides["a.txt"];
+    assert_eq!(sides.ours.label, "yours");
+    assert!(sides.theirs.label.ends_with(" (merging)"), "{sides:?}");
+    for (path, ours) in [("img.bin", false), ("a.txt", true)] {
+        resolve::run(
+            &mut ctx,
+            &ResolveArgs {
+                paths: vec![path.into()],
+                force: false,
+                ours,
+                theirs: !ours,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(read(&ctx, "img.bin"), "theirs\0");
+    assert_eq!(read(&ctx, "a.txt"), "a main\n");
+    assert_eq!(commit::run(&mut ctx, &finish_args()).unwrap(), 0);
+    let cs = env.changeset(ctx.wc.state.base.unwrap());
+    assert_eq!(cs.parents, [main, feat]);
+}
+
 #[test]
 fn merge_binary_conflict_keeps_our_file_and_blocks_until_resolved() {
     let mut env = Env::new();
@@ -524,6 +570,8 @@ fn merge_binary_conflict_keeps_our_file_and_blocks_until_resolved() {
         &ResolveArgs {
             paths: vec!["img.bin".into()],
             force: false,
+            ours: false,
+            theirs: false,
         },
     )
     .unwrap();
@@ -1147,6 +1195,8 @@ fn revert_binary_conflict_keeps_our_file_and_needs_resolve() {
         &ResolveArgs {
             paths: vec!["img.bin".into()],
             force: false,
+            ours: false,
+            theirs: false,
         },
     )
     .unwrap();
@@ -1278,6 +1328,8 @@ fn conflict_markers_name_the_sides_and_old_labels_still_count() {
             &ResolveArgs {
                 paths: vec!["a.txt".into()],
                 force: false,
+                ours: false,
+                theirs: false,
             },
         )
     };

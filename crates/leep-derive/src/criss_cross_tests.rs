@@ -3,10 +3,13 @@
 //! and never vanishes because one base was picked over another.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::future::Future;
+use std::pin::Pin;
 
 use leep_core::api::MergeResponse;
 use leep_core::{ChangesetId, FileChange, RepoPath};
 
+use crate::merge::MAX_VIRTUAL_DEPTH;
 use crate::owners::OwnersResolver;
 use crate::review::{PathRule, ReviewRules};
 use crate::tests::{commit, merge_req, repo, rp, text};
@@ -161,7 +164,7 @@ async fn random_criss_cross_merges_never_drop_an_edit() {
             .wrapping_add(1442695040888963407);
         ((seed >> 33) as usize) % n
     };
-    let (mut checked, mut multi, mut conflicted) = (0, 0, 0);
+    let (mut checked, mut multi, mut conflicted, mut virtual_settled) = (0, 0, 0, 0);
     let mut pairs = Vec::new();
     for round in 0..40 {
         let r = repo();
@@ -248,40 +251,29 @@ async fn random_criss_cross_merges_never_drop_an_edit() {
             for f in FILES {
                 let o = text(&r, ours, f).await;
                 let t = text(&r, theirs, f).await;
-                let mut want: Option<Option<String>> = None;
-                let mut clean = true;
-                let mut edits = Vec::new();
-                for &b in &bases {
-                    let at = text(&r, b, f).await;
-                    let end = if o == t || t == at {
-                        Some(o.clone())
-                    } else if o == at {
-                        Some(t.clone())
-                    } else {
-                        None
-                    };
-                    for side in [&o, &t] {
-                        if *side != at {
-                            edits.push(side.clone());
-                        }
-                    }
-                    match (end, &want) {
-                        (None, _) => clean = false,
-                        (Some(e), None) => want = Some(e),
-                        (Some(e), Some(w)) if &e != w => clean = false,
-                        _ => {}
-                    }
-                }
+                let (every_base, edits) = per_base(&r, &bases, &o, &t, f).await;
+                let expected = oracle(&r, ours, theirs, f, 0).await;
                 let ctx = format!("{f} merging {ours} and {theirs} in round {round}");
-                assert_eq!(!clean, conflicts.contains(f), "{ctx}");
-                if !clean {
+                assert_eq!(expected.is_none(), conflicts.contains(f), "{ctx}");
+                let Some(want) = expected else {
                     continue;
-                }
-                let want = want.expect("a clean path has an answer");
-                // A side that changed the path against any base wins it:
-                // no edit vanishes without a conflict.
-                for e in &edits {
-                    assert_eq!(*e, want, "{ctx}: an edit vanished");
+                };
+                if every_base.is_some() {
+                    // A side that changed the path against any base wins
+                    // it: no edit vanishes without a conflict.
+                    for e in &edits {
+                        assert_eq!(*e, want, "{ctx}: an edit vanished");
+                    }
+                } else {
+                    // Settled by the virtual base: the side that lost holds
+                    // a base's version, nothing of its own.
+                    virtual_settled += 1;
+                    let loser = if want == o { &t } else { &o };
+                    let mut held = false;
+                    for &b in &bases {
+                        held |= text(&r, b, f).await == *loser;
+                    }
+                    assert!(held, "{ctx}: the losing side had its own edit");
                 }
                 match merged_id {
                     Some(id) => assert_eq!(text(&r, id, f).await, want, "{ctx}"),
@@ -310,6 +302,115 @@ async fn random_criss_cross_merges_never_drop_an_edit() {
         "too few criss-crosses to mean anything: {multi}"
     );
     assert!(conflicted > 0);
+    assert!(virtual_settled > 0, "no path was settled by a virtual base");
+}
+
+/// Every base's answer for `f` when it is the same (`Some`), and the sides'
+/// versions that differ from some base (their edits).
+async fn per_base(
+    r: &Repo,
+    bases: &BTreeSet<ChangesetId>,
+    o: &Option<String>,
+    t: &Option<String>,
+    f: &str,
+) -> (Option<Option<String>>, Vec<Option<String>>) {
+    let mut want: Option<Option<String>> = None;
+    let mut clean = true;
+    let mut edits = Vec::new();
+    for &b in bases {
+        let at = text(r, b, f).await;
+        let end = if o == t || *t == at {
+            Some(o.clone())
+        } else if *o == at {
+            Some(t.clone())
+        } else {
+            None
+        };
+        for side in [o, t] {
+            if *side != at {
+                edits.push(side.clone());
+            }
+        }
+        match (end, &want) {
+            (None, _) => clean = false,
+            (Some(e), None) => want = Some(e),
+            (Some(e), Some(w)) if &e != w => clean = false,
+            _ => {}
+        }
+    }
+    (want.filter(|_| clean), edits)
+}
+
+/// What merging `a` and `b` makes of `f` (`None`: a conflict), by brute
+/// force: clean when every best common ancestor gives one answer (ADR
+/// 0071); otherwise, with two bases, a side whose version is a base's and
+/// what merging the two bases makes of `f` loses to the other side.
+fn oracle<'a>(
+    r: &'a Repo,
+    a: ChangesetId,
+    b: ChangesetId,
+    f: &'a str,
+    depth: usize,
+) -> Pin<Box<dyn Future<Output = Option<Option<String>>> + 'a>> {
+    Box::pin(async move {
+        let bases = bases_oracle(r, a, b).await;
+        let (o, t) = (text(r, a, f).await, text(r, b, f).await);
+        let (every_base, _) = per_base(r, &bases, &o, &t, f).await;
+        if every_base.is_some() {
+            return every_base;
+        }
+        let ids: Vec<ChangesetId> = bases.iter().copied().collect();
+        if ids.len() != 2 || depth >= MAX_VIRTUAL_DEPTH || o == t {
+            return None;
+        }
+        let v = oracle(r, ids[0], ids[1], f, depth + 1).await?;
+        let mut at = Vec::new();
+        for &id in &ids {
+            at.push(text(r, id, f).await);
+        }
+        if o == v && at.contains(&o) {
+            Some(t)
+        } else if t == v && at.contains(&t) {
+            Some(o)
+        } else {
+            None
+        }
+    })
+}
+
+/// Two lines merged the same outside work at different points, and one
+/// line never touched the file after: a criss-cross whose bases disagree
+/// on the file, though one side only holds what a base already had. The
+/// other side's later version is taken without a conflict.
+#[tokio::test]
+async fn a_file_one_side_never_touched_after_a_criss_cross_merges_cleanly() {
+    let r = repo();
+    let o = commit(&r, &[], &[("f", Some("o\n"))], "o").await;
+    let s1 = commit(&r, &[o], &[("f", Some("s1\n"))], "s1").await;
+    let s2 = commit(&r, &[s1], &[("f", Some("s2\n"))], "s2").await;
+    let x0 = commit(&r, &[o], &[("x", Some("x\n"))], "x0").await;
+    let y0 = commit(&r, &[o], &[("y", Some("y\n"))], "y0").await;
+    // x merges s1; y merges x0, then s2.
+    let x1 = commit(&r, &[x0, s1], &[("f", Some("s1\n"))], "x1").await;
+    let y1 = commit(&r, &[y0, x0], &[("x", Some("x\n"))], "y1").await;
+    let y2 = commit(&r, &[y1, s2], &[("f", Some("s2\n"))], "y2").await;
+    let bases: BTreeSet<_> = r.merge_bases(x1, y2).await.unwrap().into_iter().collect();
+    assert_eq!(bases, BTreeSet::from([x0, s1]));
+    for (ours, theirs) in [(x1, y2), (y2, x1)] {
+        let MergeResponse::Merged { id } = r.merge(merge_req(ours, theirs)).await.unwrap() else {
+            panic!("x never touched f after merging s1: y's newer f is taken")
+        };
+        assert_eq!(text(&r, id, "f").await.as_deref(), Some("s2\n"));
+        assert_eq!(text(&r, id, "x").await.as_deref(), Some("x\n"));
+        assert_eq!(text(&r, id, "y").await.as_deref(), Some("y\n"));
+    }
+    // If x had edited f itself, it would still conflict.
+    let x2 = commit(&r, &[x1], &[("f", Some("x2\n"))], "x2").await;
+    let MergeResponse::Conflicts { conflicts, .. } = r.merge(merge_req(x2, y2)).await.unwrap()
+    else {
+        panic!("both changed f")
+    };
+    assert_eq!(conflicts.len(), 1);
 }
 
 /// A review asks for a merge's bases at every changed path; in a

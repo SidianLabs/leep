@@ -100,7 +100,8 @@ with the attempt. Nodes are encoded once.
 ADR) and `--strict-land-ref REF` choose what the slow path makes of a file
 both the ref and the land changed since the land's base: `merge` merges it
 three ways; `strict` answers it as a conflict (no merged text), whatever a
-merge would make of it, as pushrebase does. The rest of the answer is as
+merge would make of it, as pushrebase does, unless both made the same change
+to it (amended in wave 9: there is nothing to redo, so it is not a conflict). The rest of the answer is as
 before, so the client resolves the conflicts on the new head and lands
 again. It is server configuration only: nothing persisted or on the wire
 changes. Disjoint lands land without a merge under either policy.

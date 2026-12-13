@@ -105,6 +105,33 @@ impl FileState {
     }
 }
 
+/// One side of a conflicted path, kept so `leep resolve --ours/--theirs`
+/// can put it back whole: `file` is `None` where that side deleted it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictSide {
+    /// The side's name in the conflict markers (`main (landed)`, `yours`,
+    /// `ID (merging)`, ...).
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<SideFile>,
+}
+
+/// See [`ConflictSide`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SideFile {
+    pub content: Hash,
+    pub kind: FileKind,
+    pub size: u64,
+}
+
+/// Both sides of a conflicted path: `ours` is the `<<<<<<<` side of the
+/// markers, `theirs` the `>>>>>>>` side.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictSides {
+    pub ours: ConflictSide,
+    pub theirs: ConflictSide,
+}
+
 /// A stash entry. The content lives on the server as an ordinary changeset
 /// (`leep.snapshot = "stash"`); only this list is local.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,6 +183,11 @@ pub struct State {
     /// or `leep restore` clears them.
     #[serde(default)]
     pub unresolved: Vec<String>,
+    /// The two sides of each path in `conflicts` and `unresolved`, for
+    /// `leep resolve --ours/--theirs`. Absent for conflicts recorded by
+    /// older clients; entries for settled paths are dropped on save.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sides: BTreeMap<String, ConflictSides>,
     /// Newest first. Kept in `state.json` so it is saved with the base it
     /// refers to.
     #[serde(default)]
@@ -478,6 +510,10 @@ impl WorkCopy {
     /// back and drop the marks, and anything that scans in the same process
     /// would trust them. Every save of the state goes through here.
     pub fn save_state(&mut self) -> Result<()> {
+        let state = &mut self.state;
+        let open: std::collections::HashSet<&String> =
+            state.conflicts.iter().chain(&state.unresolved).collect();
+        state.sides.retain(|p, _| open.contains(p));
         let dir = self.root.join(DIR);
         if let Some(now) = fs_now_ns(&dir) {
             smudge_racy(&mut self.state.files, now);

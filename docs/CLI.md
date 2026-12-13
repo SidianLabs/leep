@@ -604,6 +604,37 @@ A conflicted file counts as resolved once no line starts with `<<<<<<< `,
 `<<<<<<< ours`. A `=======` line alone does not count: Markdown and
 reStructuredText underline headings with it.
 
+## Resolving a conflicted file
+
+Fix the markers by hand and run `leep resolve PATH`, or take one side of
+the conflict whole:
+
+- `leep resolve --ours PATH...` writes the `<<<<<<<` side's version of each
+  file (the first column of the table above) and marks it resolved;
+- `leep resolve --theirs PATH...` writes the `>>>>>>>` side's version (the
+  second column).
+
+So after `land` or `sync`, `--theirs` keeps yours and `--ours` takes the
+target ref's landed version; after `merge`, `cherry-pick` or `revert`,
+`--ours` keeps yours. Where that side deleted the file, the file is deleted.
+Each path prints `resolved PATH: took LABEL`, with the side's marker label;
+`--json` gives `{"resolved": [...], "took": [{"path", "side", "label",
+"deleted"}]}`. It works for conflicts with markers and for those without
+a text merge (binary files, a delete against an edit), replaces whatever is
+on disk at those paths, and writes nothing if any path's side is unknown
+(a conflict recorded by an older `leep`). `--force` (mark resolved with
+markers still in the file) cannot be combined with either. A directory
+takes every conflicted file below it.
+
+A path is a conflict only where the two sides really disagree. A file one
+side left as the base has it takes the other side's version; a change both
+sides made the same way (an edit, an added file, a deletion) is taken once,
+also on refs whose land policy is `strict`; and within a file, a line both
+sides changed identically does not make the lines next to it conflict
+([ADR 0071](adr/0071-criss-cross-merges-check-every-base.md) covers the
+criss-cross case: a file one side never touched after both lines merged
+the same work).
+
 ## Resolving a conflicted land
 
 When `leep land` exits 5 the working copy is on the ref's head with your

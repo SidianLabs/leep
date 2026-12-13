@@ -168,7 +168,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                     &Labels::new("yours", format!("{} (merging)", short(other))),
                 );
                 outln!(
-                    "Resolve them (`leep resolve PATH` once chosen), then `leep commit` to finish the \
+                    "Resolve them (`leep resolve PATH` once chosen, or `--ours|--theirs PATH` for one side whole), then `leep commit` to finish the \
                      merge, or `leep merge --abort`."
                 );
             }

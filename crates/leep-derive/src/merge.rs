@@ -12,6 +12,7 @@ use leep_core::{
 };
 
 use crate::changeset_gc::RescueBy;
+use crate::text_merge::{merge3, DEFAULT_MARKER_LEN};
 use crate::{ConflictPolicy, Repo};
 
 /// Result of merging `theirs` into `ours`: `changes` are relative to `ours`.
@@ -43,6 +44,37 @@ fn as_change(i: &Option<FileInfo>) -> FileChange {
         },
         None => FileChange::Delete,
     }
+}
+
+/// Deepest nesting of virtual bases: a merge of bases whose own bases
+/// criss-cross merges theirs, and so on. Past it a disputed path is a
+/// conflict, as without a virtual base.
+pub(crate) const MAX_VIRTUAL_DEPTH: usize = 4;
+
+/// The file a merge of two bases leaves at `path`, `first` being the first
+/// base's file there: `None` where that merge conflicts.
+fn virtual_file(
+    vm: &TreeMerge,
+    path: &RepoPath,
+    first: &Option<FileInfo>,
+) -> Option<Option<FileInfo>> {
+    if vm.conflicts.iter().any(|c| &c.path == path) {
+        return None;
+    }
+    Some(match vm.changes.get(path) {
+        None => first.clone(),
+        Some(FileChange::Delete) => None,
+        Some(FileChange::Modify {
+            content,
+            kind,
+            size,
+        }) => Some(FileInfo {
+            path: path.clone(),
+            content: *content,
+            kind: *kind,
+            size: *size,
+        }),
+    })
 }
 
 fn now() -> i64 {
@@ -106,7 +138,7 @@ impl Repo {
             let (Some(b), Some(ot), Some(th)) = (b, ot, th) else {
                 return Ok(Resolved::Conflict(None));
             };
-            match diffy::merge(&b, &ot, &th) {
+            match merge3(&b, &ot, &th, DEFAULT_MARKER_LEN) {
                 // A merge result the blob store would refuse (ADR 0041) is
                 // left to the caller to resolve.
                 Ok(merged) if leep_core::hash::is_object_preimage(merged.as_bytes()) => {
@@ -279,7 +311,9 @@ impl Repo {
                 Some(n) => n,
                 None => e.old.clone(),
             };
-            if policy == ConflictPolicy::Strict && our_info != e.old {
+            // Strict: a path both sides changed is the land's to redo,
+            // unless both made the same change, where nothing differs.
+            if policy == ConflictPolicy::Strict && our_info != e.old && !same(&our_info, &e.new) {
                 conflicts.push(Conflict {
                     path: e.path,
                     base: e.old,
@@ -366,30 +400,55 @@ impl Repo {
         ours: ChangesetId,
         theirs: ChangesetId,
     ) -> Result<TreeMerge> {
-        let bases = self.merge_bases(ours, theirs).await?;
-        let (ours, theirs) = (self.root_tree(ours).await?, self.root_tree(theirs).await?);
-        let first = self.tree_or_empty(bases.first().copied()).await?;
-        let mut m = self.merge_trees(first, ours, theirs).await?;
-        if bases.len() > 1 {
-            let mut trees = vec![first];
-            for &b in &bases[1..] {
-                trees.push(self.root_tree(b).await?);
+        self.merge_changesets_at(ours, theirs, 0).await
+    }
+
+    /// [`Repo::merge_changesets`] as the `depth`th nested merge of bases
+    /// (see [`Repo::reconcile_bases`]).
+    fn merge_changesets_at(
+        &self,
+        ours: ChangesetId,
+        theirs: ChangesetId,
+        depth: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TreeMerge>> + Send + '_>> {
+        Box::pin(async move {
+            let bases = self.merge_bases(ours, theirs).await?;
+            let (ours, theirs) = (self.root_tree(ours).await?, self.root_tree(theirs).await?);
+            let first = self.tree_or_empty(bases.first().copied()).await?;
+            let mut m = self.merge_trees(first, ours, theirs).await?;
+            if bases.len() > 1 {
+                let mut trees = vec![first];
+                for &b in &bases[1..] {
+                    trees.push(self.root_tree(b).await?);
+                }
+                self.reconcile_bases(&bases, &trees, ours, theirs, &mut m, depth)
+                    .await?;
             }
-            self.reconcile_bases(&trees, ours, theirs, &mut m).await?;
-        }
-        Ok(m)
+            Ok(m)
+        })
     }
 
     /// Make `m`, merged against `bases[0]`, a conflict at every path where
     /// the merge against another of `bases` would end differently. A path
     /// all bases agree on resolves the same against each, so only paths some
     /// base changes relative to `bases[0]` are looked at.
+    ///
+    /// Before such a path becomes a conflict, two bases are merged with
+    /// each other (a virtual base, ADR 0071's amendment). If the bases
+    /// merge cleanly at the path, and one side's file is both a base's file
+    /// and that virtual base's, that side only carries what the bases
+    /// already settled, and the other side's change is taken. This is the
+    /// common case of a file one side never touched after both lines merged
+    /// the same work at different points. `bases` are the root trees of the
+    /// changesets `base_ids`.
     async fn reconcile_bases(
         &self,
+        base_ids: &[ChangesetId],
         bases: &[Hash],
         ours: Hash,
         theirs: Hash,
         m: &mut TreeMerge,
+        depth: usize,
     ) -> Result<()> {
         let mut disputed: BTreeSet<RepoPath> = BTreeSet::new();
         for &b in &bases[1..] {
@@ -411,6 +470,7 @@ impl Repo {
             bases_at.push(self.files_at(b, &paths).await?);
         }
         let key = |f: &Option<FileInfo>| f.as_ref().map(|f| (f.content, f.kind));
+        let mut virtual_base: Option<TreeMerge> = None;
         for path in disputed {
             let (o, t) = (&ours_at[&path], &theirs_at[&path]);
             // What the path ends as against each base; `None` for a conflict.
@@ -439,6 +499,65 @@ impl Repo {
                 }
             }
             if agree {
+                continue;
+            }
+            if base_ids.len() == 2 && depth < MAX_VIRTUAL_DEPTH {
+                if virtual_base.is_none() {
+                    virtual_base = Some(
+                        self.merge_changesets_at(base_ids[0], base_ids[1], depth + 1)
+                            .await?,
+                    );
+                }
+                let vm = virtual_base.as_ref().expect("just set");
+                let settled = |f: &Option<FileInfo>| {
+                    virtual_file(vm, &path, &bases_at[0][&path]).is_some_and(|v| same(f, &v))
+                        && bases_at.iter().any(|at| same(&at[&path], f))
+                };
+                let take = if !same(o, t) && settled(o) {
+                    Some(as_change(t))
+                } else if !same(o, t) && settled(t) {
+                    None
+                } else {
+                    m.changes.remove(&path);
+                    m.conflicts.retain(|c| c.path != path);
+                    m.conflicts.push(Conflict {
+                        path: path.clone(),
+                        base: bases_at[0][&path].clone(),
+                        ours: o.clone(),
+                        theirs: t.clone(),
+                        merged_with_markers: None,
+                    });
+                    continue;
+                };
+                m.conflicts.retain(|c| c.path != path);
+                match take {
+                    Some(change) => {
+                        let modify = matches!(change, FileChange::Modify { .. });
+                        m.changes.insert(path.clone(), change);
+                        if modify {
+                            let s = path.as_str();
+                            let wanted: Vec<&str> = s
+                                .match_indices('/')
+                                .map(|(i, _)| &s[..i])
+                                .chain([s])
+                                .collect();
+                            let at = self.entries_at(ours, &wanted).await?;
+                            if self.collides(&at, &path, &m.changes).await? {
+                                m.changes.remove(&path);
+                                m.conflicts.push(Conflict {
+                                    path: path.clone(),
+                                    base: bases_at[0][&path].clone(),
+                                    ours: o.clone(),
+                                    theirs: t.clone(),
+                                    merged_with_markers: None,
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        m.changes.remove(&path);
+                    }
+                }
                 continue;
             }
             m.changes.remove(&path);

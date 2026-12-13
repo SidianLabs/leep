@@ -153,7 +153,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 let replaced = resolving_names(ctx);
                 outln!(
                     "Your working copy is now on {} with your changes applied.\n\
-                     Resolve the conflicts (`leep resolve PATH` once chosen), then run {commit} and `leep land`.\n\
+                     Resolve the conflicts (`leep resolve PATH` once chosen, or `leep resolve --ours|--theirs PATH` to take one side whole), then run {commit} and `leep land`.\n\
                      The commit records that it replaces {replaced} (`leep.rebased_from`).\n\
                      Reviews of {replaced} carry only where your resolution is its change rebased onto {} \
                      (ADR 0089); other paths need review again.",
@@ -595,11 +595,16 @@ fn rebase_locally(
         apply(ctx, path.as_str(), change)?;
     }
     let mut unmerged = Vec::new();
+    let labels = Labels::landed(target_ref);
     for c in conflicts {
         let path = c.path.to_string();
+        ctx.wc
+            .state
+            .sides
+            .insert(path.clone(), crate::overlay::sides_of(c, &labels));
         match (&c.merged_with_markers, &c.theirs) {
             (Some(text), _) => {
-                let text = relabel(text, &Labels::landed(target_ref));
+                let text = relabel(text, &labels);
                 write_file(
                     &ctx.wc.abs_for_write(&path)?,
                     text.as_bytes(),
