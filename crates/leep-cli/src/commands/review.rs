@@ -60,6 +60,12 @@ pub struct ApproveArgs {
     /// The verdict itself holds for every ref.
     #[arg(long = "ref")]
     pub target_ref: Option<String>,
+    /// `approve` only: approve just this changeset. By default, when the
+    /// ref is known (a review request's, or `--ref`), approve also every
+    /// changeset below it that a land would add (stack entries, merges),
+    /// since the land needs them all approved.
+    #[arg(long)]
+    pub tip_only: bool,
 }
 
 #[derive(Args, Debug)]
@@ -111,6 +117,7 @@ pub fn run(r: &Remote, cmd: &ReviewCmd) -> Result<i32> {
             a.target_ref.as_deref(),
             Verdict::Approve,
             paragraphs(&a.message),
+            !a.tip_only,
         ),
         ReviewCmd::Reject(a) => verdict(
             r,
@@ -118,6 +125,7 @@ pub fn run(r: &Remote, cmd: &ReviewCmd) -> Result<i32> {
             a.target_ref.as_deref(),
             Verdict::Reject,
             paragraphs(&a.message),
+            false,
         ),
         ReviewCmd::Withdraw(a) => verdict(
             r,
@@ -125,6 +133,7 @@ pub fn run(r: &Remote, cmd: &ReviewCmd) -> Result<i32> {
             a.target_ref.as_deref(),
             Verdict::Withdrawn,
             paragraphs(&a.message),
+            false,
         ),
         ReviewCmd::Status(a) => status(r, a),
         ReviewCmd::List(a) => list(r, a),
@@ -141,6 +150,7 @@ fn verdict(
     target: Option<&str>,
     v: Verdict,
     comment: Option<String>,
+    whole_range: bool,
 ) -> Result<i32> {
     // Without a revision, `--ref` names what is reviewed, not where.
     let (rev, target) = match rev {
@@ -151,18 +161,30 @@ fn verdict(
         ),
     };
     let (id, asked) = super::review_show::resolve_request_or_rev(r, rev)?;
-    let target = verdict_ref(r, id, target, asked.as_ref());
-    let resp = r.client.add_review(
-        &id,
-        &AddReviewRequest {
-            verdict: v,
-            comment: comment.unwrap_or_default(),
-            reviewer: None,
-            source: None,
-        },
-    )?;
+    let (target, known) = verdict_ref(r, id, target, asked.as_ref());
+    let review = AddReviewRequest {
+        verdict: v,
+        comment: comment.unwrap_or_default(),
+        reviewer: None,
+        source: None,
+    };
+    let resp = r.client.add_review(&id, &review)?;
+    // The rest of what a land would add, only where the ref is known: the
+    // reviewer's own working copy ref may hold less than the request's.
+    let below = if whole_range && known && resp.on_refs.is_empty() {
+        approve_below(r, id, &target, &review)
+    } else {
+        Below::default()
+    };
+    let code = if below.failed.is_empty() { 0 } else { 1 };
     if r.json {
-        print_json(&resp)?;
+        let mut out =
+            serde_json::to_value(&resp).map_err(|e| crate::error::CliError::user(e.to_string()))?;
+        if !below.is_empty() {
+            out["range"] = serde_json::to_value(&below)
+                .map_err(|e| crate::error::CliError::user(e.to_string()))?;
+        }
+        print_json(&out)?;
     } else {
         let word = match v {
             Verdict::Approve => "Approved",
@@ -173,10 +195,16 @@ fn verdict(
         for line in verdict_notes(v, &resp) {
             outln!("{line}");
         }
+        for line in below_lines(&below, &target) {
+            outln!("{line}");
+        }
+        for (c, e) in &below.failed {
+            eprintln!("leep: could not approve {}: {e}", short(*c));
+        }
         // Only a hint: the verdict is recorded whatever this says. Where it
         // already landed, the land is past and the status says nothing new.
         if resp.on_refs.contains(&target) {
-            return Ok(0);
+            return Ok(code);
         }
         match r.client.review_status(&id, &target) {
             Ok(st) => {
@@ -187,7 +215,102 @@ fn verdict(
             Err(e) => eprintln!("(could not read the review status on {target}: {e})"),
         }
     }
-    Ok(0)
+    Ok(code)
+}
+
+/// What `review approve` did below the changeset it was given.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct Below {
+    /// Approved now, newest first.
+    pub approved: Vec<ChangesetId>,
+    /// Already approved (by anyone, or needing no review): left alone.
+    pub already: Vec<ChangesetId>,
+    /// Refused by the server, with why (such as the reviewer's own change).
+    pub failed: Vec<(ChangesetId, String)>,
+    /// Why nothing below was looked at, when something stopped it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<String>,
+}
+
+impl Below {
+    fn is_empty(&self) -> bool {
+        self.approved.is_empty()
+            && self.already.is_empty()
+            && self.failed.is_empty()
+            && self.skipped.is_none()
+    }
+}
+
+/// Approve every changeset below `tip` that a land onto `target` would add
+/// and that is not approved yet, with the tip's comment. A land policy
+/// judges each of them (ADR 0011); approving only the tip left a stack or
+/// a merged branch refused, or on an unprotected ref unreviewed.
+fn approve_below(r: &Remote, tip: ChangesetId, target: &str, review: &AddReviewRequest) -> Below {
+    let mut out = Below::default();
+    let range = match super::review_range::landing_range(r, tip, target) {
+        Ok(g) => g,
+        Err(e) => {
+            out.skipped = Some(format!(
+                "could not read what a land onto {target} would add ({}); approved only {}",
+                e.message(),
+                short(tip)
+            ));
+            return out;
+        }
+    };
+    if range.truncated {
+        out.skipped = Some(format!(
+            "a land onto {target} would add more than {} changesets; approved only {}: \
+             approve the others by id",
+            super::review_range::RANGE_CAP,
+            short(tip)
+        ));
+        return out;
+    }
+    for e in range.below(tip) {
+        if let Ok(st) = r.client.review_status(&e.id, target) {
+            if st.approved {
+                out.already.push(e.id);
+                continue;
+            }
+        }
+        match r.client.add_review(&e.id, review) {
+            Ok(_) => out.approved.push(e.id),
+            Err(err) => out.failed.push((e.id, err.message().to_string())),
+        }
+    }
+    out
+}
+
+/// What `review approve` says about the changesets below the tip.
+pub fn below_lines(b: &Below, target: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let ids = |v: &[ChangesetId]| v.iter().map(|c| short(*c)).collect::<Vec<_>>().join(", ");
+    if !b.approved.is_empty() {
+        out.push(format!(
+            "Also approved {} below it that a land onto {target} adds: {}",
+            plural(b.approved.len(), "changeset"),
+            ids(&b.approved)
+        ));
+    }
+    if !b.already.is_empty() {
+        out.push(format!(
+            "({} below it already approved: {})",
+            plural(b.already.len(), "changeset"),
+            ids(&b.already)
+        ));
+    }
+    if !b.failed.is_empty() {
+        out.push(format!(
+            "{} below it could not be approved, so the land still waits on {}",
+            plural(b.failed.len(), "changeset"),
+            if b.failed.len() == 1 { "it" } else { "them" }
+        ));
+    }
+    if let Some(why) = &b.skipped {
+        out.push(format!("({why})"));
+    }
+    out
 }
 
 /// The ref a verdict's follow-up status is judged on: `--ref`, else the ref
@@ -195,24 +318,32 @@ fn verdict(
 /// working copy's. A request knows where its changeset is meant to land;
 /// the reviewer's own working copy usually tracks something else, and
 /// judging there named the wrong ref.
+///
+/// The flag says whether the ref came from `--ref` or a request rather
+/// than the working copy: only then is it known to be where the change
+/// lands.
 fn verdict_ref(
     r: &Remote,
     id: ChangesetId,
     given: Option<&str>,
     asked: Option<&leep_core::api::ReviewRequestEntry>,
-) -> String {
+) -> (String, bool) {
     if let Some(t) = given {
-        return t.to_string();
+        return (t.to_string(), true);
     }
     if let Some(e) = asked {
-        return e.request.target_ref.clone();
+        return (e.request.target_ref.clone(), true);
     }
     // Best effort: a server without requests has none.
-    r.client
+    match r
+        .client
         .review_requests(&[("changeset", id.to_string())])
         .ok()
         .and_then(|all| pick_request_ref(&all.requests, r.target_ref))
-        .unwrap_or_else(|| r.target_ref.to_string())
+    {
+        Some(t) => (t, true),
+        None => (r.target_ref.to_string(), false),
+    }
 }
 
 /// Of the requests for one changeset, the ref to judge on: the working
@@ -731,6 +862,41 @@ mod tests {
             owners_files: vec![],
             carry_source: None,
         }
+    }
+
+    #[test]
+    fn approving_below_says_what_was_approved_kept_and_refused() {
+        let (a, b, c) = (
+            ChangesetId(Hash::of_blob(b"a")),
+            ChangesetId(Hash::of_blob(b"b")),
+            ChangesetId(Hash::of_blob(b"c")),
+        );
+        let below = Below {
+            approved: vec![a, b],
+            already: vec![c],
+            failed: vec![(c, "no".into())],
+            skipped: None,
+        };
+        let lines = below_lines(&below, "main");
+        assert_eq!(
+            lines[0],
+            format!(
+                "Also approved 2 changesets below it that a land onto main adds: {}, {}",
+                short(a),
+                short(b)
+            )
+        );
+        assert_eq!(
+            lines[1],
+            format!("(1 changeset below it already approved: {})", short(c))
+        );
+        assert!(lines[2].contains("the land still waits on it"), "{lines:?}");
+        assert!(below_lines(&Below::default(), "main").is_empty());
+        let skipped = Below {
+            skipped: Some("why".into()),
+            ..Below::default()
+        };
+        assert_eq!(below_lines(&skipped, "main"), ["(why)"]);
     }
 
     #[test]

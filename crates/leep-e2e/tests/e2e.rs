@@ -1397,6 +1397,133 @@ fn review_owners_and_auto_approval_gate_landing_on_a_protected_ref() {
         .contains("Landed"));
 }
 
+/// A review request, `review show` and `review approve` cover everything a
+/// land adds, not only the tip: a stack of two commits and a merged side
+/// branch below the requested changeset. Approving the tip alone leaves the
+/// land refused; approving the request approves them all, and it lands.
+#[test]
+fn a_review_covers_the_whole_stack_and_merged_branch_a_land_adds() {
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (alice_t, alice_e) = gen_token("alice", "write");
+    let (bob_t, bob_e) = gen_token("bob", "write");
+    let tokens = root.join("tokens.json");
+    fs::write(
+        &tokens,
+        serde_json::json!({ "tokens": [alice_e, bob_e] }).to_string(),
+    )
+    .unwrap();
+    let stores = Stores::sqlite(&root.join("data"));
+    let server = Server::start_with(
+        free_port(),
+        &stores,
+        root,
+        &[
+            "--tokens-file",
+            tokens.to_str().unwrap(),
+            "--require-review",
+            "main",
+        ],
+    );
+    let client = Client::new(&server.url, &root.join("cache"));
+    let alice = User {
+        client: &client,
+        token: alice_t,
+    };
+    let bob = User {
+        client: &client,
+        token: bob_t,
+    };
+
+    // Seed main: one changeset, one approval. The land prints the full id.
+    let wc_a = root.join("wc-alice");
+    alice.ok(root, &["init", wc_a.to_str().unwrap()]);
+    write(&wc_a, "a.txt", "a\n");
+    alice.ok(&wc_a, &["commit", "-m", "seed"]);
+    let seed = alice.tip(&wc_a);
+    alice.ok(&wc_a, &["review", "request", "@"]);
+    let out = bob.ok(root, &["review", "approve", "#1"]);
+    assert!(!out.contains("Also approved"), "{out}");
+    let landed = alice.ok(&wc_a, &["land"]);
+    assert!(
+        landed.contains(&format!("Landed {seed} on main")),
+        "{landed}"
+    );
+
+    // A side branch with one commit, on an unprotected ref.
+    alice.ok(&wc_a, &["branch", "side"]);
+    let wc_s = root.join("wc-side");
+    alice.ok(root, &["init", "--ref", "side", wc_s.to_str().unwrap()]);
+    write(&wc_s, "side.txt", "side\n");
+    alice.ok(&wc_s, &["commit", "-m", "side work"]);
+    alice.ok(&wc_s, &["land"]);
+
+    // On main: two commits, then the side branch merged in.
+    write(&wc_a, "b.txt", "b\n");
+    alice.ok(&wc_a, &["commit", "-m", "stack one"]);
+    write(&wc_a, "c.txt", "c\n");
+    alice.ok(&wc_a, &["commit", "-m", "stack two"]);
+    alice.ok(&wc_a, &["merge", "side"]);
+    let tip = alice.tip(&wc_a);
+
+    let out = alice.ok(&wc_a, &["review", "request", "@", "-m", "the stack"]);
+    assert!(out.contains("(#2)"), "{out}");
+    assert!(
+        out.contains("It covers the 4 changesets (1 merge) a land would add to main:"),
+        "{out}"
+    );
+    for subject in ["stack one", "stack two", "side work"] {
+        assert!(out.contains(subject), "{subject}: {out}");
+    }
+    assert!(out.contains("`leep review show #2`"), "{out}");
+    let json = alice.json(&wc_a, &["review", "request", "@"]);
+    assert_eq!(
+        json["range"]["entries"].as_array().unwrap().len(),
+        4,
+        "{json}"
+    );
+
+    // The reviewer sees every changeset and the whole diff.
+    let show = bob.ok(root, &["review", "show", "#2", "--diff"]);
+    assert!(
+        show.contains(
+            "A land adds 4 changesets (1 merge) to main; the stat and diff cover them all"
+        ),
+        "{show}"
+    );
+    assert!(show.contains("needs review"), "{show}");
+    assert!(show.contains("3 files changed"), "{show}");
+    for file in ["b.txt", "c.txt", "side.txt"] {
+        assert!(show.contains(file), "{file}: {show}");
+    }
+
+    // The tip alone is not enough: the land judges every changeset.
+    let out = bob.ok(root, &["review", "approve", "#2", "--tip-only"]);
+    assert!(!out.contains("Also approved"), "{out}");
+    let out = alice.run(&wc_a, &["land"]);
+    assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(stderr(&out).contains("needs review"), "{}", stderr(&out));
+
+    // Approving the request approves the rest of it.
+    let out = bob.ok(root, &["review", "approve", "#2"]);
+    assert!(
+        out.contains("Also approved 3 changesets below it that a land onto main adds"),
+        "{out}"
+    );
+    let again = bob.json(root, &["review", "approve", "#2"]);
+    assert_eq!(
+        again["range"]["already"].as_array().unwrap().len(),
+        3,
+        "{again}"
+    );
+    let landed = alice.ok(&wc_a, &["land"]);
+    assert!(
+        landed.contains(&format!("Landed {tip} on main")),
+        "{landed}"
+    );
+}
+
 /// Run `leep-server derive-search REV` against `stores` and return its stdout.
 fn server_derive_search(stores: &Stores, rev: &str) -> String {
     let out = std::process::Command::new(bin("leep-server"))

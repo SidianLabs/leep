@@ -270,10 +270,21 @@ fn ref_lines(s: &RefChecksResponse) -> Vec<String> {
             s.name,
             s.pattern.as_deref().unwrap_or_default()
         )),
-        (None, _) if s.required.is_empty() => out.push(format!(
-            "{} has no known-good ref (no required checks)",
-            s.name
-        )),
+        (None, _) if s.required.is_empty() => {
+            out.push(format!(
+                "{} has no known-good ref (no required checks)",
+                s.name
+            ));
+            // Why, and what would change it: results are still recorded
+            // and shown, but with nothing required none completes a set.
+            out.push(format!(
+                "  the server's checks policy requires no checks on {}, so no result makes it \
+                 known good and none blocks a land; its operator adds them (docs/OPERATIONS.md, \
+                 \"CI checks and known-good refs\"). `leep checks status REV` shows any \
+                 changeset's results.",
+                s.name
+            ));
+        }
         (None, _) => out.push(format!("{}: not promoted yet", s.green_ref)),
         (Some(g), Some(0)) => out.push(format!("{} at {} (the head)", s.green_ref, short(g))),
         (Some(g), Some(n)) => out.push(format!(
@@ -651,6 +662,32 @@ mod tests {
         };
         let text = status_lines(id(2), &old).join("\n");
         assert!(!text.contains("required"), "{text}");
+    }
+
+    #[test]
+    fn a_ref_nothing_requires_says_why_it_has_no_green() {
+        let s = RefChecksResponse {
+            name: "review/x".into(),
+            head: id(1),
+            green_ref: "green/review/x".into(),
+            green: None,
+            behind: None,
+            pattern: None,
+            required: vec![],
+            missing: vec![],
+            red: None,
+        };
+        let text = ref_lines(&s).join("\n");
+        assert!(
+            text.contains("review/x has no known-good ref (no required checks)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("requires no checks on review/x")
+                && text.contains("its operator adds them"),
+            "{text}"
+        );
+        assert!(text.contains("leep checks status REV"), "{text}");
     }
 
     #[test]

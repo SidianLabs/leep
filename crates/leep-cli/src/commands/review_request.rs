@@ -13,6 +13,7 @@ use leep_core::outln;
 use leep_core::review::Verdict;
 
 use super::review::Backoff;
+use super::review_range::{self as range, Range};
 use super::{print_json, Remote};
 use crate::error::{exit, CliError, ErrorKind, Result};
 use crate::fmt::{plural, short, utc_time};
@@ -85,24 +86,54 @@ pub struct CancelArgs {
 pub fn request(r: &Remote, args: &RequestArgs) -> Result<i32> {
     let id = r.resolve(&args.rev)?;
     let target = args.target_ref.as_deref().unwrap_or(r.target_ref);
-    let resp = r
-        .client
-        .request_review(&CreateReviewRequest {
+    // What the land would add, best effort: a request is about all of it,
+    // since the land policy judges every changeset, not only the tip.
+    let landing = range::landing_range(r, id, target).ok();
+    let stack = landing.as_ref().filter(|g| g.is_stack());
+    let status = stack.map(|g| range::statuses(r, g)).unwrap_or_default();
+    // Default reviewers for a stack: the owners of what still waits in any
+    // of its changesets. The server, asked with no names, would pick the
+    // tip's owners only. It refuses a name that may not review; then it
+    // picks as before.
+    let mut reviewers = args.to.clone();
+    if reviewers.is_empty() && stack.is_some() {
+        if let Ok(Some(me)) = r.client.whoami().map(|w| w.name) {
+            reviewers = range::pending_owners(&status, &me);
+        }
+    }
+    let ask = |reviewers: Vec<String>| {
+        r.client.request_review(&CreateReviewRequest {
             changeset: id,
             target_ref: target.to_string(),
-            reviewers: args.to.clone(),
+            reviewers,
             message: super::paragraphs(&args.message).unwrap_or_default(),
         })
-        .map_err(unsupported)?;
+    };
+    let resp = match ask(reviewers.clone()) {
+        Err(e) if args.to.is_empty() && !reviewers.is_empty() && e.kind() == ErrorKind::User => {
+            ask(Vec::new())
+        }
+        other => other,
+    }
+    .map_err(unsupported)?;
     let q = &resp.request.request;
     if r.json {
         // One JSON document per run: with --wait, the verdict's.
         if args.wait.is_none() {
-            print_json(&resp)?;
+            let mut v = serde_json::to_value(&resp).map_err(|e| CliError::user(e.to_string()))?;
+            if let Some(g) = stack {
+                v["range"] = serde_json::to_value(g).map_err(|e| CliError::user(e.to_string()))?;
+            }
+            print_json(&v)?;
         }
     } else {
         for line in requested_lines(&resp.request, resp.existing, args.wait.is_some()) {
             outln!("{line}");
+        }
+        if let Some(g) = stack {
+            for line in range_lines(q.id, g, &status) {
+                outln!("{line}");
+            }
         }
         // Who will see it: a reviewer is a principal, and any of its
         // sessions reads the same inbox. One with no live session may not
@@ -151,6 +182,27 @@ pub fn requested_lines(e: &ReviewRequestEntry, existing: bool, waiting: bool) ->
             q.id
         ));
     }
+    out
+}
+
+/// What `leep review request` adds for a request whose change lands more
+/// than one changeset: that the request is about all of them, and how a
+/// reviewer sees and approves them together.
+pub fn range_lines(
+    request: u64,
+    g: &Range,
+    status: &[(leep_core::ChangesetId, leep_core::api::ReviewStatusResponse)],
+) -> Vec<String> {
+    let mut out = vec![format!(
+        "It covers the {} a land would add to {}:",
+        range::size_text(g),
+        g.target_ref
+    )];
+    out.extend(range::entry_lines(g, status, 10));
+    out.push(format!(
+        "Reviewers see them all with `leep review show #{request}`; \
+         `leep review approve #{request}` approves them all."
+    ));
     out
 }
 
