@@ -22,10 +22,9 @@
 //! Delegated identities (ADR 0112): `"spawn": true` lets a write token
 //! create child identities with `POST /v1/agents`; `"refs": [...]` (ref
 //! patterns, `review/*`) and `"paths": [...]` (path scopes) restrict what
-//! it and its children may land, move and attest. A presented token that is
-//! no tokens-file entry is looked up by digest in the metadata store's
-//! identity table; its grants are those stored at the spawn, narrowed again
-//! by its root's entry as the file says now.
+//! it and its children may land, move and attest. Children are signed
+//! tokens whose claims carry their grants (ADR 0119); one rooted at a
+//! tokens-file entry is narrowed again by that entry as the file says now.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -145,12 +144,16 @@ pub struct Principal {
     pub grants: Grants,
     /// When the identity stops working, unix seconds.
     pub expires: Option<i64>,
-    /// Root (a tokens-file entry) first, the principal last.
+    /// Root first, the principal last: one name for a tokens-file entry or
+    /// a GitHub login, more for a delegated identity.
     pub lineage: Vec<String>,
+    /// The signed token's id (ADR 0117), by which the operator may revoke
+    /// it; none for a tokens-file entry.
+    pub jti: Option<String>,
 }
 
 impl Principal {
-    /// Whether the principal came from the identity store, not the file.
+    /// Whether the principal is a delegated identity (ADR 0112, 0119).
     pub fn delegated(&self) -> bool {
         self.lineage.len() > 1
     }
@@ -230,7 +233,11 @@ pub const EXPIRY_WARNING: Duration = Duration::from_secs(7 * 24 * 3600);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TokenFile {
+    #[serde(default)]
     tokens: Vec<TokenEntry>,
+    /// Signed tokens: GitHub login and agent delegation (ADR 0117).
+    #[serde(default)]
+    signed: Option<crate::signed::SignedFile>,
 }
 
 struct Known {
@@ -315,6 +322,7 @@ impl AuthChange {
 /// The loaded token table.
 pub struct Auth {
     tokens: Vec<Known>,
+    signed: Option<crate::signed::Signed>,
 }
 
 /// `blake3:<hex>` of a token. Surrounding whitespace is not part of the token.
@@ -369,9 +377,10 @@ impl Auth {
     /// Parse the JSON tokens file contents.
     pub fn parse(text: &str) -> Result<Auth, String> {
         let file: TokenFile = serde_json::from_str(text).map_err(|e| format!("bad JSON: {e}"))?;
-        if file.tokens.is_empty() {
+        if file.tokens.is_empty() && file.signed.is_none() {
             return Err("no tokens listed; remove the file to disable authentication".into());
         }
+        let signed = file.signed.map(crate::signed::Signed::parse).transpose()?;
         let mut names = HashSet::new();
         let mut tokens = Vec::new();
         for (i, t) in file.tokens.into_iter().enumerate() {
@@ -483,13 +492,36 @@ impl Auth {
                 paths,
             });
         }
-        Ok(Auth { tokens })
+        Ok(Auth { tokens, signed })
     }
 
     pub fn from_file(path: &Path) -> Result<Auth, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read tokens file {}: {e}", path.display()))?;
-        Auth::parse(&text).map_err(|e| format!("tokens file {}: {e}", path.display()))
+        let mut auth =
+            Auth::parse(&text).map_err(|e| format!("tokens file {}: {e}", path.display()))?;
+        // The signing key sits beside the tokens file, in the same
+        // owner-only directory; a relative path is relative to it.
+        if let Some(s) = auth.signed.take() {
+            auth.signed = Some(match s.signing_key_file.clone() {
+                None => s,
+                Some(f) => {
+                    let p = path.parent().unwrap_or(Path::new(".")).join(f);
+                    let text = std::fs::read_to_string(&p)
+                        .map_err(|e| format!("cannot read signing key {}: {e}", p.display()))?;
+                    crate::signed::parse_secret(&text)
+                        .and_then(|k| s.with_signing_key(k))
+                        .map_err(|e| format!("signing key {}: {e}", p.display()))?
+                }
+            });
+        }
+        Ok(auth)
+    }
+
+    /// Signed-token configuration, when the tokens file has a `signed`
+    /// section (ADR 0117).
+    pub fn signed(&self) -> Option<&crate::signed::Signed> {
+        self.signed.as_ref()
     }
 
     pub fn len(&self) -> usize {
@@ -518,6 +550,26 @@ impl Auth {
             .filter(|k| k.role == Role::Write && k.review && k.spawn)
             .map(|k| (k.name.clone(), k.expires.map(|e| e.as_second())))
             .collect()
+    }
+
+    /// The signed-token revocations (ADR 0117): names and `jti:<id>`s.
+    pub fn signed_revoked(&self) -> Vec<String> {
+        self.signed
+            .as_ref()
+            .map(|s| s.revoked_list().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Attach the private signing key (`leep-ed25519-secret:<hex>`) to the
+    /// `signed` section, as `signing_key_file` does when read from a file.
+    pub fn with_signing_key(mut self, secret: &str) -> Result<Auth, String> {
+        let s = self
+            .signed
+            .take()
+            .ok_or("the tokens file has no signed section")?;
+        self.signed =
+            Some(crate::signed::parse_secret(secret).and_then(|k| s.with_signing_key(k))?);
+        Ok(self)
     }
 
     /// Every check name some token may post, sorted: with the checks
@@ -627,6 +679,9 @@ impl Auth {
             for k in scoped {
                 c.str(&k.name).set("refs", &k.refs).set("paths", &k.paths);
             }
+        }
+        if let Some(s) = &self.signed {
+            s.fingerprint_into(c);
         }
     }
 
@@ -772,15 +827,13 @@ fn bearer(req: &Request) -> Option<&str> {
 /// config snapshot the request started with, so a token revoked mid-request
 /// does not change that request's answer, and the next request sees it.
 ///
-/// A token that is no tokens-file entry is looked up by digest in the
-/// identity store (ADR 0112), after the file's scan, so a file token's
-/// answer never waits on the database.
-pub async fn require_token(
-    axum::extract::State(repo): axum::extract::State<Arc<leep_derive::Repo>>,
-    mut req: Request,
-    next: Next,
-) -> Response {
-    if crate::is_probe(req.method(), req.uri().path()) {
+/// A `leep1.` token is checked by its signature alone (ADR 0117, 0119): its
+/// claims carry the identity's grants, so no store is read. Any other token
+/// is looked up among the tokens file's digests.
+pub async fn require_token(mut req: Request, next: Next) -> Response {
+    if crate::is_probe(req.method(), req.uri().path())
+        || crate::is_public_auth(req.method(), req.uri().path())
+    {
         return next.run(req).await;
     }
     let Some(config) = req.extensions().get::<Arc<RuntimeConfig>>().cloned() else {
@@ -794,26 +847,32 @@ pub async fn require_token(
     let Some(auth) = &config.auth else {
         return next.run(req).await;
     };
-    let unknown = || {
-        reject(
+    let Some(token) = bearer(&req) else {
+        return reject(
             StatusCode::UNAUTHORIZED,
             error_code::UNAUTHORIZED,
             "authentication required: missing or invalid bearer token",
-        )
+        );
     };
-    let Some(token) = bearer(&req) else {
-        return unknown();
-    };
-    let principal = match auth.lookup(token) {
-        Some(known) => match file_principal(known) {
+    let principal = if token.starts_with(crate::signed::PREFIX) {
+        match signed_principal(auth, token) {
             Ok(p) => p,
             Err(resp) => return *resp,
-        },
-        None => match delegated_principal(&repo, auth, token).await {
-            Ok(Some(p)) => p,
-            Ok(None) => return unknown(),
-            Err(resp) => return *resp,
-        },
+        }
+    } else {
+        match auth.lookup(token) {
+            Some(known) => match file_principal(known) {
+                Ok(p) => p,
+                Err(resp) => return *resp,
+            },
+            None => {
+                return reject(
+                    StatusCode::UNAUTHORIZED,
+                    error_code::UNAUTHORIZED,
+                    "authentication required: missing or invalid bearer token",
+                )
+            }
+        }
     };
     if principal.role == Role::Read && needs_write(req.method(), req.uri().path()) {
         tracing::debug!(
@@ -862,106 +921,33 @@ fn file_principal(known: &Known) -> Result<Principal, Box<Response>> {
         grants: known.grants(),
         expires: known.expires.map(|e| e.as_second()),
         lineage: vec![known.name.clone()],
+        jti: None,
     })
 }
 
-/// The delegated identity `token` names, if any: `Ok(None)` for no
-/// identity (a 401 like any unknown token), `Err` for one that may not be
-/// used now, with the reason.
-async fn delegated_principal(
-    repo: &leep_derive::Repo,
-    auth: &Auth,
-    token: &str,
-) -> Result<Option<Principal>, Box<Response>> {
-    let Some(store) = repo.meta().identity_store() else {
-        return Ok(None);
-    };
-    let presented = *blake3::hash(token.as_bytes()).as_bytes();
-    let found = match store.identity_by_digest(&presented).await {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(error = %e, "identity lookup failed");
-            return Err(Box::new(reject(
-                StatusCode::SERVICE_UNAVAILABLE,
-                error_code::UNAVAILABLE,
-                "authentication unavailable: the identity store did not answer; retry",
-            )));
-        }
-    };
-    // The index found the row by digest; the compare that decides is
-    // still the constant-time one.
-    let Some((identity, digest)) = found else {
-        return Ok(None);
-    };
-    if !bool::from(digest.ct_eq(&presented)) {
-        return Ok(None);
-    }
-    let now = jiff::Timestamp::now().as_second();
-    let gone = |why: String| -> Box<Response> {
-        tracing::debug!(identity = identity.name, why, "delegated identity refused");
-        metrics::counter!("leep_delegated_identity_refusals_total").increment(1);
-        Box::new(reject(
+/// The principal a signed token stands for, or the refusal (ADR 0119).
+fn signed_principal(auth: &Auth, token: &str) -> Result<Principal, Box<Response>> {
+    let Some(signed) = auth.signed() else {
+        return Err(Box::new(reject(
             StatusCode::UNAUTHORIZED,
-            error_code::TOKEN_REVOKED,
-            &format!(
-                "authentication required: {why}; ask the identity that spawned it for a new one"
-            ),
-        ))
-    };
-    if let (Some(at), by) = (identity.revoked, identity.revoked_by.as_deref()) {
-        let at = jiff::Timestamp::from_second(at)
-            .map(|t| t.to_string())
-            .unwrap_or_default();
-        return Err(gone(format!(
-            "identity {:?} was revoked by {:?} at {at}",
-            identity.name,
-            by.unwrap_or("?")
-        )));
-    }
-    if now >= identity.expires {
-        let at = jiff::Timestamp::from_second(identity.expires)
-            .map(|t| t.to_string())
-            .unwrap_or_default();
-        return Err(Box::new(expired_token(&identity.name, &at)));
-    }
-    // The root as the file says now: removed, expired or stripped of
-    // `spawn`, its whole lineage stops; narrowed, so do its descendants.
-    let Some(root) = auth.by_name(&identity.root) else {
-        return Err(gone(format!(
-            "identity {:?} descends from {:?}, which is no longer a token",
-            identity.name, identity.root
+            error_code::UNAUTHORIZED,
+            "authentication required: this server does not accept signed tokens",
         )));
     };
-    if root.expired(jiff::Timestamp::now()) {
-        return Err(gone(format!(
-            "identity {:?} descends from {:?}, whose token expired",
-            identity.name, identity.root
-        )));
-    }
-    if !root.spawn {
-        return Err(gone(format!(
-            "identity {:?} descends from {:?}, which may no longer spawn",
-            identity.name, identity.root
-        )));
-    }
-    let grants = identity.grants.intersect(&root.grants());
-    let role = if grants.is_write() {
-        Role::Write
-    } else {
-        Role::Read
+    let now = jiff::Timestamp::now().as_second();
+    let refused = |crate::signed::Refusal(code, msg): crate::signed::Refusal| {
+        if code == error_code::TOKEN_REVOKED {
+            metrics::counter!("leep_delegated_identity_refusals_total").increment(1);
+        }
+        Box::new(reject(StatusCode::UNAUTHORIZED, code, &msg))
     };
-    Ok(Some(Principal {
-        lineage: leep_core::agent::lineage(&identity.name),
-        name: identity.name,
-        role,
-        author: identity.author,
-        review: grants.review,
-        review_for: grants.review_for,
-        checks: grants.checks.clone(),
-        kind: TokenKind::Agent,
-        expires: Some(identity.expires),
-        grants,
-    }))
+    let claims = signed.verify(token, now).map_err(refused)?;
+    let root_name = claims.sub.split('/').next().unwrap_or_default();
+    let root = auth.by_name(root_name).map(|k| crate::signed::FileRoot {
+        grants: k.grants(),
+        expired: k.expired(jiff::Timestamp::now()),
+    });
+    crate::signed::principal(&claims, root.as_ref()).map_err(refused)
 }
 
 #[cfg(test)]

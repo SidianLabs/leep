@@ -3,7 +3,7 @@
 //! `repair rederive` and `repair drop`, and for the lists in the docs.
 
 use leep_core::check::CHECK_KIND;
-use leep_core::review::{REVIEW_KIND, REVIEW_SOURCE_KIND};
+use leep_core::review::{DELEGATED_REVIEWER_KIND, REVIEW_KIND, REVIEW_SOURCE_KIND};
 use leep_core::review_request::CREATED_BY_KIND;
 use leep_core::signature::SIGNATURE_KIND;
 use leep_core::Error;
@@ -270,6 +270,16 @@ static KINDS: &[KindInfo] = &[
         drop: DropPolicy::Refused(
             "review sources are audit records written with the reviews; they are not \
              computed from history, so a dropped row is gone for good",
+        ),
+    },
+    KindInfo {
+        name: DELEGATED_REVIEWER_KIND,
+        class: KindClass::Attestation,
+        summary: "a delegated identity that posted a review here, and its token's expiry",
+        rederive: Rederive::No("written when a delegated identity posts a review"),
+        drop: DropPolicy::Refused(
+            "the server finds a delegated reviewer's verdicts by these rows; they are not \
+             computed from history, so a dropped row hides that reviewer's verdicts",
         ),
     },
     KindInfo {

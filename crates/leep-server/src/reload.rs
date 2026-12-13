@@ -89,7 +89,8 @@ impl RuntimeConfig {
             auth.as_ref().map(|a| {
                 Arc::new(
                     ReviewService::new(a.reviewers(), leep_derive::review::ReviewRules::default())
-                        .with_delegated_roots(a.review_roots()),
+                        .with_delegated_roots(a.review_roots())
+                        .with_revoked(a.signed_revoked()),
                 )
             })
         });
@@ -212,7 +213,8 @@ impl ReloadSources {
             Some(a) => Some(Arc::new(
                 ReviewService::new(a.reviewers(), policy.rules)
                     .with_lineage_siblings(policy.lineage_siblings)
-                    .with_delegated_roots(a.review_roots()),
+                    .with_delegated_roots(a.review_roots())
+                    .with_revoked(a.signed_revoked()),
             )),
             None if !review_refs.is_empty() || self.review_policy_file.is_some() => {
                 return Err("--require-review and --review-policy-file need --tokens-file".into())

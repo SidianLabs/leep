@@ -680,6 +680,42 @@ pub async fn drop_kinds(
     dry_run: bool,
     progress: &dyn Progress,
 ) -> Result<DropReport> {
+    drop_kinds_holding(repo, names, dry_run, progress, None).await
+}
+
+/// [`drop_kinds`] with the search retention's lease already taken (and its
+/// fence waited) by the caller. Without one, a drop of search kinds takes
+/// it itself, with no fence. Held to the end and checked before every
+/// step: a retention pass deriving filters beside the drop could leave a
+/// filter over rows the drop removed (ADR 0058). Released, awaited, however
+/// the drop ends, so a refused or failed drop does not leave the retention
+/// waiting out the lease's TTL.
+pub async fn drop_kinds_holding(
+    repo: &Repo,
+    names: &[&str],
+    dry_run: bool,
+    progress: &dyn Progress,
+    retention: Option<crate::search::retention::DropFence>,
+) -> Result<DropReport> {
+    // The guard releases it only if this future is dropped part way.
+    let mut held = RetentionGuard(retention);
+    let result = drop_kinds_inner(repo, names, dry_run, progress, &mut held).await;
+    let released = match held.0.take() {
+        Some(r) => r.release().await,
+        None => Ok(()),
+    };
+    let report = result?;
+    released?;
+    Ok(report)
+}
+
+async fn drop_kinds_inner(
+    repo: &Repo,
+    names: &[&str],
+    dry_run: bool,
+    progress: &dyn Progress,
+    retention: &mut RetentionGuard,
+) -> Result<DropReport> {
     let mut order: Vec<&'static str> = Vec::new();
     for name in names {
         let info = kinds::check_droppable(name)?;
@@ -705,10 +741,20 @@ pub async fn drop_kinds(
         copied = copy_retired_blob_rows(meta.as_ref()).await?;
     }
     if dry_run {
+        if let Some(r) = retention.0.take() {
+            r.release().await?;
+        }
         for (n, kind) in deleted.iter_mut().zip(&order) {
             *n = meta.count_derived(kind).await?;
         }
     } else {
+        // No retention pass derives while the rows go.
+        if retention.0.is_none() && crate::search::retention::drop_excludes_retention(&order) {
+            retention.0 = Some(
+                crate::search::retention::DropFence::take(repo, crate::search::retention::DROP_JOB)
+                    .await?,
+            );
+        }
         // Derived segments stop answering for the dropped kinds first, and
         // the lease, held to the end, keeps any pass from sealing the rows
         // being dropped (ADR 0104).
@@ -756,6 +802,13 @@ pub async fn drop_kinds(
                     "repair drop lost the derived-segments lease part way ({e}); run it again"
                 ))
             })?;
+            if let Some(r) = &retention.0 {
+                r.check().map_err(|e| {
+                    Error::Conflict(format!(
+                        "repair drop lost the search retention lease part way ({e}); run it again"
+                    ))
+                })?;
+            }
             let mut step = meta.delete_derived_step(&order, cursor.as_deref()).await?;
             for (n, d) in deleted.iter_mut().zip(&step.deleted) {
                 *n += d;
@@ -799,6 +852,20 @@ impl Drop for LeaseGuard {
         if let Some(l) = self.0.take() {
             tokio::spawn(async move {
                 let _ = l.release().await;
+            });
+        }
+    }
+}
+
+/// Releases the search retention's lease if the drop's future is dropped
+/// part way; every other end releases it awaited.
+struct RetentionGuard(Option<crate::search::retention::DropFence>);
+
+impl Drop for RetentionGuard {
+    fn drop(&mut self) {
+        if let Some(r) = self.0.take() {
+            tokio::spawn(async move {
+                let _ = r.release().await;
             });
         }
     }

@@ -74,10 +74,74 @@ whole, so a joined chain stores one whole frame per 64. Tombstoned
 objects are dropped, and frames whose base GC deleted are compressed
 again, as in any merge.
 
+### 2a. Trees that are not stored
+Amended 2026-12-11. A lazy create's root tree (ADR 0069) is in no store,
+so neither callback accepts it, and the walk used to stop there: at the
+members of a fast-forwarded stack below its tip, and at heads set by a
+plain ref update (git mirror imports, a working copy's unlanded commit).
+On a busy store a consolidation then judged little or none of the history
+below them. Now, only where the walk would stop, it asks whether the root
+is stored at all (one read; none for a tree this process knows it left
+unstored). If it is not stored, the walk goes through that changeset and
+down the nodes a derivation from the nearest stored tree builds:
+
+- The derived nodes are kept by the walk itself, not only in the bounded
+  caches, which under many lazy heads evicted them before the walk read
+  them, failing it with "not found". A head's derivation brings the nodes
+  of the stack below it too, so each stack is derived once a walk. The
+  derivation neither starts from nor fills the shared lazy-node cache, so
+  a walk through many heads does not push out the nodes readers use. The
+  nodes are capped at 256 MiB (counted as the node caches count, three
+  times the encoding), a hard cap checked before a tree's nodes are added;
+  a tree past it is not walked through, and no tree is derived after it.
+  Without the cap they would scale only with the walked range, each
+  distinct node once, but that range is unbounded for a full repack.
+- A derived node is listed only if `wanted` accepts it (a materialized tip
+  stores nodes a member below it shares). A node based on one that is not
+  takes that node's own base instead, so a stack's tip is compressed
+  against the stored tree below the stack.
+- A root the walk cannot read (a corrupt node, a failed read) or derive
+  ends the walk at that changeset, instead of failing every repack: the
+  walk only orders the repack, which still packs what it misses, whole.
+  A first parent's node the walk cannot read or finds missing is only
+  lost as a base: for its child's objects, and for the child's node
+  itself, which a repack (or the gain's measure) could not read it
+  against either; the node takes the last node the walk met at its path
+  instead, if that is another. One warning per walk counts them. Other
+  read errors still fail the walk.
+- A walk cut short any of these ways says so (`PackOrder::truncated`). The
+  consolidation then remembers no figure for `L`, and a pack it writes
+  from such a walk is not recorded as saving nothing, so its history is
+  walked again. The walk's figures stand only for a back-off (a minute or
+  the check interval, doubling per walk cut short in a row, up to 6
+  hours, as after a failed walk), so a walk that stops early every time
+  is not repeated over up to `walk_limit` changesets at every check. Such
+  an under-count below the age rule's floor does not restart its clock.
+- A walk stopped by `walk_limit` with a changeset it would have taken
+  left says so apart (`PackOrder::limited`). It is logged and counted
+  like a walk cut short, but its figures are remembered: they are exact
+  for the `walk_limit` changesets it took, and a walk again from the same
+  refs (depth first) takes the same ones. The server logs once per
+  largest pack that whole frames past the limit stay whole until a
+  `leep-server repack --full`.
+  In one narrow case a walk stopped only by the limit can still read as
+  truncated: with history past the limit, a lazy parent just past it
+  whose sub-node has been evicted from both the lazy node cache and
+  `node_origins` no longer derives, and is lost as a base. The walk then
+  backs off as a walk cut short does, until a later walk does not meet
+  that node; it is transient and bounded by the 6-hour back-off.
+
+The cost a walk adds is one read per root where it would have stopped,
+and one derivation per lazy head, which reads the stored directories on
+the paths its chain changed.
+The walk stays iterative and bounded by `walk_limit`, never walks all of
+history, and `leep-derive` gains no backend dependency.
+
 ### 3. The largest pack's own frames, and upgrades
 Frames whole inside `L` (left there by older tiered merges or geometric
 folds, or by servers before this change) are judged once per pack and
-process: the first judgement of a pack as `L` walks its history too (it is
+process (again after a back-off if the walk was cut short), up to
+`walk_limit` changesets back: the first judgement of a pack as `L` walks its history too (it is
 then also `wanted` and `walk_through`), and records what its own frames
 would save. While `L` stays the largest pack, later walks stop at it and
 add that recorded figure. A consolidation that included `L` writes a pack

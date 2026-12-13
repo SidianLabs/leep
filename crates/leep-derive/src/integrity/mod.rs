@@ -17,7 +17,9 @@ mod walk;
 mod tests;
 
 pub use problems::{Problem, Progress, Quiet};
-pub use repair::{drop_kinds, rederive, DropReport, RederiveOptions, RederiveReport, Scope};
+pub use repair::{
+    drop_kinds, drop_kinds_holding, rederive, DropReport, RederiveOptions, RederiveReport, Scope,
+};
 pub use upgrade::{
     plan_upgrade, plan_upgrade_with, run_upgrade, CurrentKind, IndexStatus, PlanOptions,
     RetiredKind, UpgradeOptions, UpgradePlan, UpgradeReport,

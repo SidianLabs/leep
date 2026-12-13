@@ -194,6 +194,13 @@ pub fn parse_ttl(s: &str) -> std::result::Result<u64, String> {
 /// A server without ADR 0112 has no `/v1/agents`: listing or making
 /// one there is a 404 that can mean nothing else.
 fn unsupported(e: CliError) -> CliError {
+    // ADR 0119: the server has /v1/agents but no key to sign children with.
+    if e.server_code() == Some(leep_core::api::error_code::LOGIN_UNAVAILABLE) {
+        return e.with_hint(
+            "spawn through a server that holds the operator's signing key; the token it gives \
+             works on every server",
+        );
+    }
     if e.kind() == ErrorKind::NotFound {
         return CliError::user(
             "this server cannot make agent identities: it is older than ADR 0112 \

@@ -151,6 +151,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_repack_auto_seconds` | histogram | none | Time of each automatic delta repack: walk, write and publish. |
 | `leep_repack_auto_input_bytes_total` / `leep_repack_auto_delta_bytes_total` | counter | none | Bytes that waited (loose files and whole packs) and pack bytes written for them. Their ratio is the compression the runs achieve. |
 | `leep_repack_auto_objects_total` | counter | none | Objects the automatic runs wrote. |
+| `leep_repack_auto_walks_truncated_total` / `leep_repack_consolidate_walks_truncated_total` | counter | none | Walks for delta bases cut short: by a tree they could not read or derive (a warning names the first), by the cap on derived nodes, or by `walk_limit` (logged apart). The run goes on and packs what the walk missed whole, so compression suffers, not correctness. An occasional count can be a lazy tree node that no longer derives (evicted from the caches that derive it), and clears on its own; steady growth is the signal: damaged history (`leep-server verify`) or history past the walk limit (2,000,000 changesets). |
 | `leep_repack_auto_waiting_objects` / `leep_repack_auto_waiting_bytes` | gauge | none | Objects (and their bytes on disk) waiting to be compressed at the last check: loose, or in packs written whole. Falls to near zero after each run; climbing past the thresholds means runs are held or failing. |
 | `leep_repack_consolidate_runs_total` | counter | `outcome` = `ran`, `error`, `held` | Consolidations of the delta packs (ADR 0107). `held`: due, but other cleanups wait on too many bytes, or another repack holds the store. An error is logged and retried at the next check. |
 | `leep_repack_left_loose_objects`, `leep_repack_left_loose_bytes` | gauge | | Segment blobs (derived-data and GC mark segments) loose at the last check, left out of packing (ADR 0108). GC is what bounds them: they grow between GC runs and fall when GC deletes retired segments. |
@@ -164,7 +165,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_changeset_compact_rows_total` / `leep_changeset_compact_saved_bytes_total` | counter | none | Changeset rows it rewrote, and the bytes that saved. |
 | `leep_changeset_compact_seconds` | histogram | none | Time of each step that passed over the rows. |
 | `leep_search_retention_passes_total` | counter | `outcome` = `ok`, `busy`, `skipped`, `error` | Passes of the search row retention (ADR 0102). `busy`: another server held its lease. `skipped`: nothing moved since a pass that deleted nothing. An error is logged and retried at the next interval; nothing is deleted after an error in the walk, and a failed restore is retried first. |
-| `leep_search_retention_rows_total` | counter | `kind` = `blob-trigrams-v2`, `blob-trigrams-v1`; `outcome` = `deleted`, `restored`, `backfilled` | Blob rows it deleted; deleted rows it derived again because a ref moved to a head holding the blob during the pass (a revert to old content); and missing rows of current heads' blobs its backfill derived. |
+| `leep_search_retention_rows_total` | counter | `kind` = `blob-trigrams-v2`, `blob-trigrams-v1`, `tree-trigrams-v2`; `outcome` = `deleted`, `restored`, `backfilled`, `failed` | Blob rows it deleted; deleted rows it derived again because a ref moved to a head holding the blob during the pass (a revert to old content); missing rows of current heads' blobs, and (`tree-trigrams-v2`) missing directory filters, its backfill derived; and those its backfill could not derive (a blob that cannot be read), tried again by the next pass. Alert on `failed` rising pass after pass. |
 | `leep_search_retention_seconds` | histogram | none | Time of each pass that ran (walk, listing, deletes and rests). |
 | `leep_search_retention_live_blobs` | gauge | none | Blob entries the last pass found below every head current now or within `--search-retention` (a blob under several trees counts once per tree). |
 | `leep_derived_segment_passes_total` | counter | `outcome` = `ok`, `busy`, `error` | Passes of the derived segment compactor (ADR 0104). `busy`: another server held its lease. An error is logged and retried at the next interval. |
@@ -2432,6 +2433,25 @@ Use index leases instead (ADR 0058):
   and a drop checks them once more right before it deletes.
   Servers in `local` mode take no leases: a drop of a current kind still
   needs them stopped, or not deriving that kind.
+- **A drop of search kinds and the search retention.** The search row
+  retention derives directory filters and blob rows under its own lease
+  (in every `--indexing` mode), so `repair drop` of a search kind also
+  takes that lease, first, and waits out what is left of `--index-fence`
+  after it if any server ever held it. A released lease keeps its row, so
+  once any retention pass has run, every drop of a search kind waits the
+  full `--index-fence` (60 s by default). It is refused, with exit code 2,
+  while a retention pass runs ("a search retention pass is running ...")
+  or another drop holds the lease ("another repair drop holds the search
+  retention lease ..."). A pass holds the lease for its whole run, rests
+  included, and a server's first pass on a large store can take a long
+  time; `--ignore-lease` does not override this (it is refused with
+  `repair drop`). Run the drop again once the pass ends; to keep passes
+  away for longer, restart the servers with `--search-retention off` (a
+  pass stopped part way leaves the lease live for up to 60 s). No pass runs while the
+  drop holds it, and the drop gives it back as soon as it ends, refused or
+  failed included. Run the drop with a `leep-server` binary at least as
+  new as the servers': an older one does not take the search retention's
+  lease, so a pass could race it.
 
 ## Bulk loads and planner statistics (Postgres)
 
@@ -2568,6 +2588,19 @@ avoid a long-lived process use `17 3 * * *  leep-server gc condemn` and `47 3 *
 upload, by a changeset that referenced them during the fence, or by a newer
 write) and deleted. After a collect, a clients' dedup check on a deleted blob
 answers "missing" and the client uploads it.
+
+Condemn also deletes the `blob-claim-v1` rows it no longer honours: every
+upload and every "present" answer writes one, so without pruning they
+grow with every blob ever stored. A claim older than `--grace` plus
+`--fence` is deleted (`expired claims pruned` in the report; none in a
+dry run), and the rows left are those of blobs uploaded or checked within
+that window. A claim an upload rewrites while the prune runs keeps its new
+time; rows that do not decode are kept and reported by `verify`. On
+Postgres the space comes back after autovacuum. A one-off run with a
+shorter `--grace` than the usual one prunes more, so the next normal run
+may condemn a blob a client was recently told exists; that client gets
+"missing blob" and uploads it again. Nothing a changeset references is
+ever lost (ADR 0012, "Pruning claims").
 
 Signals: a burst of 400 "missing blob" right after a condemn is normal (clients
 retry by re-uploading); 409 on `PUT /v1/blobs/{hash}` means a collect was
@@ -2931,6 +2964,12 @@ such a pack stay whole until a `leep-server repack --full`. Raise the limit
 if the volume has room for the pack twice over for the fence and a rewrite
 of that size at the lowest priority suits you; otherwise schedule
 `repack --full` (monthly, say) on such stores.
+
+**History past the walk limit.** Consolidation walks at most 2,000,000
+changesets back. On a longer history the server logs "the consolidation's
+walk reached its changeset limit" once per largest pack and process, and
+whole frames older than that stay whole until a `leep-server repack
+--full`.
 
 **After upgrading an existing store** nothing needs to be run: once nothing
 waits, the first consolidation check walks the delta packs' history (within
@@ -3921,22 +3960,60 @@ it uses the index connections and never the land path's. It:
 Before deleting, a pass also **backfills**: it walks the current heads'
 tree nodes it has not checked yet (all of them on a server's first pass,
 then only what lands changed), asks which of their blobs lack a row (keys
-only) and derives up to 4,096 of them a pass
+only) and derives missing ones, about 4,096 rows a pass
 (`leep_search_retention_rows_total{outcome="backfilled"}`). That repairs a
 head whose directory filters are stored but whose blob rows are not: a ref
 created at a commit older than the window, a revert to old content, a
-rollback, or a restore lost with a restarted process.
+rollback, or a restore lost with a restarted process. On a server that
+warms the search index (`--indexing local`, or `lease` with `search`
+among its `--index-kinds`; a non-zero `--warm-interval`; `--warm-search
+true`) it also checks that each current
+head's root directory filter is stored and derives a missing one, with its
+subtree's missing filters and rows, as the warmer would
+(`leep_search_retention_rows_total{kind="tree-trigrams-v2",outcome="backfilled"}`).
+Every current root is asked about every pass, so filters removed since
+(by a `repair drop` that finished, or by an expiry on another server) come
+back even for a head checked before. A drop stopped part way can leave a
+root's filter over missing descendants, which the backfill, asking only
+roots, does not notice: run the drop again to the end. The nodes it
+remembers as checked are forgotten once a day, so blob rows removed under stored filters are found too. The
+rows its filter derivations write count against the same 4,096; past
+them it leaves the rest to the next pass, and the pass still deletes. The
+4,096 is a soft bound: it is asked before each write batch, and a batch
+it lets through writes up to 1,024 rows, so a pass may overshoot by one
+batch (keyframe rows are not counted). An unfinished backfill goes on at
+about 4,096 rows a pass, one pass every `--search-retention-interval`
+(hourly by default), so a head of 100,000 missing rows takes about a
+day. A row or filter it cannot derive, such as one whose blob cannot be read, is
+counted (`leep_search_retention_rows_total{outcome="failed"}`, by kind)
+and reported in one warning a pass ("search retention's backfill could not
+derive ..."), with the first error, and in the pass's log line
+(`backfill_failed`); the pass still deletes, and the next pass tries
+again. A `failed` count that keeps rising means a head that cannot be
+indexed (a blob lost from the blob store): see `verify`. A lost lease
+stops the pass, and every write the pass makes (its own rows, its filter
+derivations' and its restores) asks the lease first, so a server that
+lost it to a `repair drop` stops deriving.
 
 A pass is skipped (`leep_search_retention_passes_total{outcome="skipped"}`)
 when the ref log has not moved since the last pass, that pass deleted
-nothing and its backfill finished, and less than a day has passed. Memory: a
+nothing and its backfill finished, every current root's directory filter
+is stored (on a server that derives them), and less than a day has
+passed. Memory: a
 Bloom filter over the window's blobs (10 bits a row of the kind, so about
 2.5 bytes a row; a false positive, about 1%, only keeps a row) and the set
 of tree nodes walked (exact, about 60 bytes a node, since skipping a node
 would miss its blobs); its tree reads never fill the shared node cache.
-Ref log entries are stamped by each server's clock: the window is read five
-minutes past its start, so a server whose clock runs up to five minutes
-behind does not make a head leave the window early.
+Ref log entries are stamped by each server's clock: the window is read
+`--search-retention-skew` (five minutes) past its start, so a server whose
+clock runs up to that far behind does not make a head leave the window
+early.
+
+| Flag | Variable | Default | Meaning |
+|---|---|---|---|
+| `--search-retention D\|off` | `LEEP_SEARCH_RETENTION` | `14d` | Delete the rows of blobs no ref head has held for this long; `off` keeps every row. |
+| `--search-retention-interval D` | `LEEP_SEARCH_RETENTION_INTERVAL` | `1h` | How often a pass runs (the first 10 to 15 minutes after start). |
+| `--search-retention-skew D` | `LEEP_SEARCH_RETENTION_SKEW` | `5m` | How far early a ref log entry may be stamped and still count, for the passes and for the `content-v1` segment seal (ADR 0106). Keep it above the real clock skew between servers, or a head can leave the window early; lower it only for tests. `--debug-search-retention-skew` is an old name for it. |
 
 What it never deletes: a row of a blob any head held within the window,
 keyframes (`blob-trigrams-keyframe-v2`, which live patches may stand on),

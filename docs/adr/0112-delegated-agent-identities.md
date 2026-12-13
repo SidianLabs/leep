@@ -1,8 +1,10 @@
 # 0112. Delegated agent identities
-Status: Accepted
+Status: Superseded in part by 0119 (storage, listing, revocation: children are signed tokens carrying these grants)
 Date: 2026-12-12
 
-Amends [0007](0007-token-authentication.md).
+Amends [0007](0007-token-authentication.md). Its grants, narrowing and
+scopes stand; how children are stored, listed and revoked is superseded by
+[0119](0119-agent-identities-as-signed-tokens.md).
 
 ## Context
 Every identity is a tokens-file entry ([ADR 0007](0007-token-authentication.md)),

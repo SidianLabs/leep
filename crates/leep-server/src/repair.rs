@@ -19,6 +19,7 @@ use leep_derive::integrity::{
     self, kinds, DropReport, Problem, Progress, RederiveOptions, RederiveReport, Scope,
     VerifyOptions, VerifyReport,
 };
+use leep_derive::search::retention;
 use leep_derive::Repo;
 use serde::Serialize;
 
@@ -34,7 +35,8 @@ pub struct IndexFenceArgs {
     pub ignore_lease: bool,
     /// After taking the index leases, wait this long before touching rows,
     /// so a former holder's write still in flight lands first (0, 30s, 2m).
-    /// Must exceed the stale time (6 s) plus the longest staged write.
+    /// Must exceed the stale time (6 s) plus the longest staged write. A
+    /// drop of search kinds waits it for the search retention's lease too.
     #[arg(long, default_value = "60s", value_parser = crate::parse_grace)]
     pub index_fence: std::time::Duration,
 }
@@ -481,6 +483,75 @@ fn print_drop(r: &DropReport) {
     outln!("they derive again on demand");
 }
 
+/// `repair drop`'s fences around [`integrity::drop_kinds_holding`]: the
+/// search retention's lease first (for search kinds), then the index
+/// leases with their fence, then what is left of the fence for the
+/// retention's former holder, and one more check of both. Every lease
+/// taken is released, awaited, on every path, so a refused drop leaves
+/// nothing for a server to wait out.
+async fn drop_fenced(
+    repo: &Repo,
+    names: &[&str],
+    dry_run: bool,
+    fence: &IndexFenceArgs,
+) -> anyhow::Result<DropReport> {
+    // A drop racing derivation could leave rows whose ancestors' nodes
+    // are gone: hold the index leases, after the fence.
+    if fence.ignore_lease && !dry_run {
+        anyhow::bail!(
+            "--ignore-lease is not allowed with repair drop: dropping rows while a \
+             server derives them can leave rows whose parents' rows are gone; stop the \
+             server or switch it to --indexing off"
+        );
+    }
+    // The search retention derives filters and rows too, under its own
+    // lease, in any `--indexing` mode: exclude it as well, taken first so
+    // the index fence counts towards its own.
+    let retention = if !dry_run && retention::drop_excludes_retention(names) {
+        Some(retention::DropFence::take(repo, retention::DROP_JOB).await?)
+    } else {
+        None
+    };
+    let release_retention = |r: Option<retention::DropFence>| async move {
+        if let Some(r) = r {
+            if let Err(e) = r.release().await {
+                eprintln!("repair drop: warning: releasing the search retention lease: {e}");
+            }
+        }
+    };
+    let lease = if dry_run {
+        None
+    } else {
+        match fence_indexes(repo, names, fence, "repair drop").await {
+            Ok(l) => l,
+            Err(e) => {
+                release_retention(retention).await;
+                return Err(e);
+            }
+        }
+    };
+    if let Some(r) = &retention {
+        r.wait(fence.index_fence, &|m| eprintln!("repair drop: {m}"))
+            .await;
+    }
+    let lost = match &lease {
+        Some(l) => !l.still_held().await,
+        None => false,
+    } || retention.as_ref().is_some_and(|r| r.check().is_err());
+    if lost {
+        release_fence(lease, "repair drop").await;
+        release_retention(retention).await;
+        anyhow::bail!(
+            "lost an index lease or the search retention lease before dropping; \
+             nothing was deleted"
+        );
+    }
+    // The library releases the retention lease however the drop ends.
+    let report = integrity::drop_kinds_holding(repo, names, dry_run, &Stderr, retention).await;
+    release_fence(lease, "repair drop").await;
+    Ok(report?)
+}
+
 async fn repair_inner(meta: &str, blobs: &str, args: RepairArgs) -> anyhow::Result<i32> {
     match args.cmd {
         RepairCmd::Rederive {
@@ -537,29 +608,7 @@ async fn repair_inner(meta: &str, blobs: &str, args: RepairArgs) -> anyhow::Resu
             let meta = crate::open_meta(meta).await.context("opening meta store")?;
             let repo = Repo::new(Arc::new(leep_core::memory::MemoryBlobStore::new()), meta);
             let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            // A drop racing derivation could leave rows whose ancestors'
-            // nodes are gone: hold the index leases, after the fence.
-            if fence.ignore_lease && !dry_run {
-                anyhow::bail!(
-                    "--ignore-lease is not allowed with repair drop: dropping rows while a \
-                     server derives them can leave rows whose parents' rows are gone; stop the \
-                     server or switch it to --indexing off"
-                );
-            }
-            let lease = if dry_run {
-                None
-            } else {
-                fence_indexes(&repo, &names, &fence, "repair drop").await?
-            };
-            if let Some(l) = &lease {
-                if !l.still_held().await {
-                    release_fence(lease, "repair drop").await;
-                    anyhow::bail!("lost the index lease before dropping; nothing was deleted");
-                }
-            }
-            let report = integrity::drop_kinds(&repo, &names, dry_run, &Stderr).await;
-            release_fence(lease, "repair drop").await;
-            let report = report?;
+            let report = drop_fenced(&repo, &names, dry_run, &fence).await?;
             if json {
                 print_json(true, EXIT_CLEAN, &report)?;
             } else {
@@ -567,5 +616,204 @@ async fn repair_inner(meta: &str, blobs: &str, args: RepairArgs) -> anyhow::Resu
             }
             Ok(EXIT_CLEAN)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leep_core::{LeaseClaim, LeaseKey, LeaseTiming, MetaStore};
+    use leep_derive::gc_lease::GcLease;
+    use leep_derive::search::TREE_KIND;
+    use std::time::Duration;
+
+    fn timing() -> LeaseTiming {
+        LeaseTiming {
+            ttl: Duration::from_secs(60),
+            stale_after: Duration::from_secs(60),
+        }
+    }
+
+    fn repo() -> (Repo, Arc<dyn MetaStore>) {
+        let meta: Arc<dyn MetaStore> = Arc::new(leep_core::memory::MemoryMetaStore::new());
+        let repo = Repo::new(
+            Arc::new(leep_core::memory::MemoryBlobStore::new()),
+            meta.clone(),
+        );
+        (repo, meta)
+    }
+
+    fn fence(index_fence: Duration) -> IndexFenceArgs {
+        IndexFenceArgs {
+            ignore_lease: false,
+            index_fence,
+        }
+    }
+
+    fn search_key() -> LeaseKey {
+        LeaseKey::index(TREE_KIND)
+    }
+
+    /// The lease row of `key`, read at once: `None` if never taken.
+    async fn row(meta: &Arc<dyn MetaStore>, key: &LeaseKey) -> Option<leep_core::Lease> {
+        meta.lease(key, timing()).await.unwrap()
+    }
+
+    async fn live(meta: &Arc<dyn MetaStore>, key: &LeaseKey) -> bool {
+        row(meta, key).await.is_some_and(|l| l.is_live())
+    }
+
+    /// Leave a released row behind, as a holder that ran once does.
+    async fn ran_once(meta: &Arc<dyn MetaStore>, key: &LeaseKey) {
+        let claim = LeaseClaim {
+            key,
+            holder: "former",
+            address: "",
+            protocol: 1,
+            meta: "former",
+        };
+        let l = meta.acquire_lease(&claim, timing()).await.unwrap();
+        assert!(meta.release_lease(key, "former", l.epoch).await.unwrap());
+    }
+
+    /// The retention lease is taken first: refused by a running pass, the
+    /// drop never touches the index leases.
+    #[tokio::test]
+    async fn a_drop_refused_by_a_retention_pass_takes_no_index_lease() {
+        let (repo, meta) = repo();
+        let pass = GcLease::acquire_key(&meta, retention::lease_key(), "search-retention")
+            .await
+            .unwrap()
+            .unwrap();
+        let err = drop_fenced(&repo, &[TREE_KIND], false, &fence(Duration::ZERO))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("search retention pass is running"),
+            "{err}"
+        );
+        assert!(row(&meta, &search_key()).await.is_none());
+        pass.release().await.unwrap();
+    }
+
+    /// Refused by a server's index lease, the drop gives the retention
+    /// lease back before it returns.
+    #[tokio::test]
+    async fn a_drop_refused_by_an_index_lease_releases_the_retention_lease() {
+        let (repo, meta) = repo();
+        let claim = LeaseClaim {
+            key: &search_key(),
+            holder: "server",
+            address: "http://server",
+            protocol: 1,
+            meta: "",
+        };
+        meta.acquire_lease(&claim, timing()).await.unwrap();
+        let err = drop_fenced(&repo, &[TREE_KIND], false, &fence(Duration::ZERO))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("index lease is held"), "{err}");
+        assert!(row(&meta, &retention::lease_key()).await.is_some());
+        assert!(!live(&meta, &retention::lease_key()).await);
+    }
+
+    /// A drop the library refuses (a kind that cannot be dropped) gives
+    /// both leases back before it returns.
+    #[tokio::test]
+    async fn a_drop_the_library_refuses_releases_every_lease() {
+        let (repo, meta) = repo();
+        let err = drop_fenced(
+            &repo,
+            &[TREE_KIND, "no-such-kind"],
+            false,
+            &fence(Duration::ZERO),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("no-such-kind"), "{err}");
+        assert!(row(&meta, &retention::lease_key()).await.is_some());
+        assert!(!live(&meta, &retention::lease_key()).await);
+        assert!(row(&meta, &search_key()).await.is_some());
+        assert!(!live(&meta, &search_key()).await);
+    }
+
+    /// Both leases had a former holder: the retention fence counts from
+    /// when its lease was taken, before the index fence, so the drop waits
+    /// one fence in all, not two.
+    #[tokio::test(start_paused = true)]
+    async fn the_retention_fence_overlaps_the_index_fence() {
+        let (repo, meta) = repo();
+        ran_once(&meta, &retention::lease_key()).await;
+        ran_once(&meta, &search_key()).await;
+        let f = Duration::from_secs(30);
+        let started = tokio::time::Instant::now();
+        drop_fenced(&repo, &[TREE_KIND], false, &fence(f))
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        assert!(took >= f && took < 2 * f, "{took:?}");
+        assert!(!live(&meta, &retention::lease_key()).await);
+        assert!(!live(&meta, &search_key()).await);
+    }
+
+    /// With no former index holder the index lease waits nothing, and the
+    /// retention lease, which had one, waits the whole fence.
+    #[tokio::test(start_paused = true)]
+    async fn the_retention_fence_waits_for_its_former_holder() {
+        let (repo, meta) = repo();
+        ran_once(&meta, &retention::lease_key()).await;
+        let f = Duration::from_secs(30);
+        let started = tokio::time::Instant::now();
+        drop_fenced(&repo, &[TREE_KIND], false, &fence(f))
+            .await
+            .unwrap();
+        assert!(started.elapsed() >= f, "{:?}", started.elapsed());
+        // Neither ever held: no wait at all.
+        let (repo, _) = self::repo();
+        let started = tokio::time::Instant::now();
+        drop_fenced(&repo, &[TREE_KIND], false, &fence(f))
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    /// The retention lease lost during the fence (taken over by another
+    /// holder): the drop deletes nothing and gives the index lease back.
+    #[tokio::test(start_paused = true)]
+    async fn a_retention_lease_lost_during_the_fence_drops_nothing() {
+        let (repo, meta) = repo();
+        ran_once(&meta, &retention::lease_key()).await;
+        let thief = {
+            let meta = meta.clone();
+            tokio::spawn(async move {
+                let key = retention::lease_key();
+                loop {
+                    if let Some(l) = meta.lease(&key, timing()).await.unwrap() {
+                        if l.is_live() && l.meta == retention::DROP_JOB {
+                            meta.release_lease(&key, &l.holder, l.epoch).await.unwrap();
+                            let claim = LeaseClaim {
+                                key: &key,
+                                holder: "thief",
+                                address: "",
+                                protocol: 1,
+                                meta: "search-retention",
+                            };
+                            meta.acquire_lease(&claim, timing()).await.unwrap();
+                            return;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+        };
+        let err = drop_fenced(&repo, &[TREE_KIND], false, &fence(Duration::from_secs(30)))
+            .await
+            .unwrap_err();
+        thief.await.unwrap();
+        assert!(err.to_string().contains("nothing was deleted"), "{err}");
+        assert!(!live(&meta, &search_key()).await);
+        let held = row(&meta, &retention::lease_key()).await.unwrap();
+        assert_eq!(held.holder, "thief");
+        assert!(held.is_live());
     }
 }

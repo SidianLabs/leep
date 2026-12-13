@@ -1,5 +1,6 @@
-//! Delegated agent identities (ADR 0112) through the HTTP API: spawn,
-//! list, revoke, expiry, the auth lookup and scope enforcement.
+//! Agent identities (ADR 0112, 0119) through the HTTP API: spawn through
+//! `/v1/agents` and `/v1/auth/agent`, signed tokens carrying the grants,
+//! expiry, revocation by the operator's list, and scope enforcement.
 
 use std::sync::Arc;
 
@@ -12,24 +13,46 @@ use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
 use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
 use leep_derive::Repo;
 use leep_server::auth::{hash_token, Auth};
+use leep_server::signed::generate_key;
 use tower::ServiceExt;
 
 const ORCH: &str = "orchestrator-token-for-tests";
 const PLAIN: &str = "plain-write-token-for-tests";
 const SCOPED: &str = "scoped-orchestrator-token";
 
-fn auth() -> Auth {
-    Auth::parse(
+/// One signing key pair for every server in a test run, as one operator's
+/// servers share it.
+fn key() -> &'static (String, String) {
+    static KEY: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| generate_key().unwrap())
+}
+
+/// The tokens file: `orch` may spawn, `plain` may not, `lead` is scoped
+/// and may not review. `issue` adds the private key; `revoked` is the
+/// operator's list; `orch_spawn` and `orch_review` are `orch`'s grants as
+/// the file says now.
+fn auth_with(issue: bool, revoked: &[&str], orch_spawn: bool, orch_review: bool) -> Auth {
+    let (secret, public) = key();
+    let a = Auth::parse(
         &serde_json::json!({ "tokens": [
-            { "name": "orch", "role": "write", "hash": hash_token(ORCH), "spawn": true,
-              "checks": ["test"], "author": "Orch <o@example.com>" },
+            { "name": "orch", "role": "write", "hash": hash_token(ORCH), "spawn": orch_spawn,
+              "checks": ["test"], "author": "Orch <o@example.com>", "review": orch_review },
             { "name": "plain", "role": "write", "hash": hash_token(PLAIN) },
             { "name": "lead", "role": "write", "hash": hash_token(SCOPED), "spawn": true,
               "refs": ["review/lead-*"], "paths": ["src"], "review": false },
-        ]})
+        ], "signed": { "keys": { "k1": public }, "key_id": "k1", "revoked": revoked } })
         .to_string(),
     )
-    .unwrap()
+    .unwrap();
+    if issue {
+        a.with_signing_key(secret).unwrap()
+    } else {
+        a
+    }
+}
+
+fn auth() -> Auth {
+    auth_with(true, &[], true, true)
 }
 
 fn app() -> Router {
@@ -42,9 +65,27 @@ fn app_and_repo() -> (Router, Repo) {
         Arc::new(MemoryBlobStore::new()),
         Arc::new(MemoryMetaStore::new()),
     );
-    (
-        leep_server::router_with_auth(repo.clone(), 1 << 20, Some(auth())),
-        repo,
+    (server(&repo, auth()), repo)
+}
+
+/// Another server over `repo` with `auth`: the operator's reload, or
+/// another repository's server when `repo` is new.
+fn server(repo: &Repo, auth: Auth) -> Router {
+    let svc = Arc::new(
+        leep_server::review::ReviewService::new(
+            auth.reviewers(),
+            leep_derive::review::ReviewRules::default(),
+        )
+        .with_delegated_roots(auth.review_roots())
+        .with_revoked(auth.signed_revoked()),
+    );
+    leep_server::router_with_review(repo.clone(), 1 << 20, Some(auth), None, Some(svc))
+}
+
+fn fresh_repo() -> Repo {
+    Repo::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
     )
 }
 
@@ -170,7 +211,7 @@ async fn spawn_authenticates_the_child_and_whoami_shows_its_lineage() {
     assert_eq!(s.agent.parent, "orch");
     assert_eq!(s.agent.state, "live");
     assert_eq!(s.lineage, ["orch", "orch/w1"]);
-    assert_eq!(s.token.len(), 64);
+    assert!(s.token.starts_with("leep1."), "a signed token");
     // Least by default: write inherited, no checks, no review, no spawn.
     assert!(s.agent.grants.is_write());
     assert!(s.agent.grants.checks.is_empty() && !s.agent.grants.review && !s.agent.grants.spawn);
@@ -193,10 +234,29 @@ async fn spawn_authenticates_the_child_and_whoami_shows_its_lineage() {
     let r = land(&app, &s.token, id, "review/w1").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 
-    // Names are never reused, and segments are checked.
+    // The same child on another repository's server, which stores
+    // nothing and only verifies: the identity and its grants travel in the
+    // token.
+    let elsewhere = server(&fresh_repo(), auth_with(false, &[], true, true));
+    let w: WhoAmIResponse = whoami(&elsewhere, &s.token).await.of();
+    assert_eq!(w.name.as_deref(), Some("orch/w1"));
+    assert_eq!(w.lineage, ["orch", "orch/w1"]);
+    let id = commit(&elsewhere, &s.token, vec![], "b.txt").await;
+    let r = land(&elsewhere, &s.token, id, "review/w1").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // It issues nothing, though.
+    let r = spawn(&elsewhere, ORCH, serde_json::json!({ "name": "w9" })).await;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::NOT_FOUND, "login_unavailable"),
+        "{}",
+        r.body
+    );
+
+    // Nothing is stored, so a name may be issued again (a fresh token for
+    // the same identity); segments are checked.
     let r = spawn(&app, ORCH, serde_json::json!({ "name": "w1" })).await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
-    assert!(r.msg().contains("agent name already used"), "{}", r.msg());
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
     for bad in ["W1", "a/b", "", "-x"] {
         let r = spawn(&app, ORCH, serde_json::json!({ "name": bad })).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad:?}: {}", r.body);
@@ -215,16 +275,8 @@ async fn spawn_authenticates_the_child_and_whoami_shows_its_lineage() {
     )
     .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
-    let l: ListAgentsResponse = call(&app, Method::GET, "/v1/agents", ORCH, vec![])
-        .await
-        .of();
     assert_eq!(
-        l.agents
-            .iter()
-            .find(|a| a.name == "orch/gh")
-            .unwrap()
-            .github
-            .as_deref(),
+        r.of::<SpawnAgentResponse>().agent.github.as_deref(),
         Some("octo-cat")
     );
     let r = spawn(
@@ -248,6 +300,93 @@ async fn spawn_authenticates_the_child_and_whoami_shows_its_lineage() {
         (r.status, r.code()),
         (StatusCode::UNAUTHORIZED, "unauthorized")
     );
+    // Nothing is stored to list or revoke: both say where to go instead.
+    for (m, uri) in [
+        (Method::GET, "/v1/agents"),
+        (Method::DELETE, "/v1/agents/orch/w1"),
+    ] {
+        let r = call(&app, m, uri, ORCH, vec![]).await;
+        assert_eq!(r.status, StatusCode::GONE, "{}", r.body);
+        assert!(r.msg().contains("signed.revoked"), "{}", r.msg());
+    }
+}
+
+/// `POST /v1/auth/agent` takes the same path: grants narrow, `spawn` is
+/// inherited when not asked, and a token without the grant may not.
+#[tokio::test]
+async fn auth_agent_issues_the_same_identities() {
+    let app = app();
+    let call_agent = |t: &'static str, body: serde_json::Value| {
+        let app = app.clone();
+        async move {
+            call(
+                &app,
+                Method::POST,
+                "/v1/auth/agent",
+                t,
+                serde_json::to_vec(&body).unwrap(),
+            )
+            .await
+        }
+    };
+    let r = call_agent(SCOPED, serde_json::json!({ "name": "a1" })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let issued: IssuedToken = r.of();
+    assert_eq!(issued.name, "lead/a1");
+    let w: WhoAmIResponse = whoami(&app, &issued.token).await.of();
+    let g = w.grants.unwrap();
+    assert_eq!(g.refs, ["review/lead-*"]);
+    assert_eq!(g.paths, ["src"]);
+    assert!(g.spawn, "inherited, as ADR 0117 issued children");
+    // Wider than the caller: forbidden, as ADR 0117 answered it.
+    let r = call_agent(
+        SCOPED,
+        serde_json::json!({ "name": "a2", "refs": ["main"] }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert!(r.msg().contains("(refs)"), "{}", r.msg());
+    let r = call_agent(PLAIN, serde_json::json!({ "name": "a3" })).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+    assert!(r.msg().contains("\"spawn\" grant"), "{}", r.msg());
+}
+
+/// A child of a tokens-file entry lives as long as the entry may spawn,
+/// and never does more than the entry may now.
+#[tokio::test]
+async fn a_file_root_bounds_its_lineage() {
+    let (app, repo) = app_and_repo();
+    let w = child(
+        &app,
+        ORCH,
+        serde_json::json!({ "name": "w", "review": true, "checks": ["test"] }),
+    )
+    .await;
+    let g = whoami(&app, &w)
+        .await
+        .of::<WhoAmIResponse>()
+        .grants
+        .unwrap();
+    assert!(g.review);
+    // The operator takes review from orch: the child loses it on the next
+    // request.
+    let narrowed = server(&repo, auth_with(true, &[], true, false));
+    let g = whoami(&narrowed, &w)
+        .await
+        .of::<WhoAmIResponse>()
+        .grants
+        .unwrap();
+    assert!(!g.review && g.checks == ["test"]);
+    // And takes spawn: the whole lineage stops.
+    let stopped = server(&repo, auth_with(true, &[], false, true));
+    let r = whoami(&stopped, &w).await;
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::UNAUTHORIZED, "token_revoked"),
+        "{}",
+        r.body
+    );
+    assert!(r.msg().contains("may no longer spawn"), "{}", r.msg());
 }
 
 /// A child asking for anything its parent lacks is refused with the rule;
@@ -375,22 +514,13 @@ async fn an_expired_parent_takes_its_children_with_it() {
             r.body
         );
     }
-    let l: ListAgentsResponse = call(&app, Method::GET, "/v1/agents", ORCH, vec![])
-        .await
-        .of();
-    let states: Vec<(&str, &str)> = l
-        .agents
-        .iter()
-        .map(|a| (a.name.as_str(), a.state.as_str()))
-        .collect();
-    assert_eq!(
-        states,
-        [("orch/short", "expired"), ("orch/short/kid", "expired")]
-    );
 }
 
+/// Revocation is the operator's list (ADR 0117): a name revokes itself
+/// and everything below it, not a sibling sharing a prefix; every spawn is
+/// an event with the parent as the actor.
 #[tokio::test]
-async fn a_grandparent_revokes_a_grandchild_and_its_descendants() {
+async fn the_operator_revokes_a_subtree() {
     let (app, repo) = app_and_repo();
     let tail = call(&app, Method::GET, "/v1/events", ORCH, vec![])
         .await
@@ -407,105 +537,43 @@ async fn a_grandparent_revokes_a_grandchild_and_its_descendants() {
     let b = child(&app, &a, serde_json::json!({ "name": "b", "spawn": true })).await;
     let c = child(&app, &b, serde_json::json!({ "name": "c" })).await;
     let sib = child(&app, &a, serde_json::json!({ "name": "bb" })).await;
-    let l: ListAgentsResponse = call(&app, Method::GET, "/v1/agents", &a, vec![]).await.of();
-    let names: Vec<&str> = l.agents.iter().map(|a| a.name.as_str()).collect();
-    assert_eq!(names, ["orch/a/b", "orch/a/b/c", "orch/a/bb"]);
-    // Pages.
-    let l: ListAgentsResponse = call(&app, Method::GET, "/v1/agents?limit=2", ORCH, vec![])
-        .await
-        .of();
-    assert_eq!(l.agents.len(), 2);
-    let l2: ListAgentsResponse = call(
-        &app,
-        Method::GET,
-        &format!("/v1/agents?limit=2&after={}", l.next.unwrap()),
-        ORCH,
-        vec![],
-    )
-    .await
-    .of();
-    assert_eq!(
-        l2.agents
-            .iter()
-            .map(|a| a.name.as_str())
-            .collect::<Vec<_>>(),
-        ["orch/a/b/c", "orch/a/bb"]
-    );
-
-    // Nobody revokes outside their own lineage, and it reads as absent.
-    for (t, name) in [
-        (PLAIN, "orch/a/b"),
-        (&b as &str, "orch/a/bb"),
-        (&c, "orch/a/b"),
-    ] {
-        let r = call(
-            &app,
-            Method::DELETE,
-            &format!("/v1/agents/{name}"),
-            t,
-            vec![],
-        )
-        .await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "{t}: {}", r.body);
-    }
-    // The grandparent revokes its grandchild by its full name.
-    let r = call(&app, Method::DELETE, "/v1/agents/orch/a/b", ORCH, vec![]).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    let rv: RevokeAgentResponse = r.of();
-    assert_eq!(rv.revoked, ["orch/a/b", "orch/a/b/c"]);
+    let reloaded = server(&repo, auth_with(true, &["orch/a/b"], true, true));
     for t in [&b, &c] {
-        let r = whoami(&app, t).await;
+        let r = whoami(&reloaded, t).await;
         assert_eq!(
             (r.status, r.code()),
             (StatusCode::UNAUTHORIZED, "token_revoked"),
             "{}",
             r.body
         );
-        assert!(r.msg().contains("revoked by \"orch\""), "{}", r.msg());
     }
-    // The rest of the lineage is untouched; a second revoke changes nothing.
-    assert_eq!(whoami(&app, &a).await.status, StatusCode::OK);
-    assert_eq!(whoami(&app, &sib).await.status, StatusCode::OK);
-    let r = call(&app, Method::DELETE, "/v1/agents/a/b", ORCH, vec![]).await;
-    assert!(r.of::<RevokeAgentResponse>().revoked.is_empty());
-    // Relative to the caller.
-    let r = call(&app, Method::DELETE, "/v1/agents/bb", &a, vec![]).await;
-    assert_eq!(r.of::<RevokeAgentResponse>().revoked, ["orch/a/bb"]);
-    // A revoked name stays taken.
-    let r = spawn(&app, &a, serde_json::json!({ "name": "b" })).await;
-    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.body);
-    // Both are in the event log with the revoker as the actor.
+    assert_eq!(whoami(&reloaded, &a).await.status, StatusCode::OK);
+    assert_eq!(whoami(&reloaded, &sib).await.status, StatusCode::OK);
     repo.flush_events().await.unwrap();
     let r = call(
         &app,
         Method::GET,
-        &format!("/v1/events?after={tail}&kinds=agent.revoked,agent.spawned"),
+        &format!("/v1/events?after={tail}&kinds=agent.spawned"),
         ORCH,
         vec![],
     )
     .await;
-    let seen: Vec<(String, String, String)> = r.body["events"]
+    let seen: Vec<(String, String)> = r.body["events"]
         .as_array()
         .unwrap()
         .iter()
         .map(|e| {
             let s = |k: &str| e[k].as_str().unwrap_or_default().to_string();
-            (s("kind"), s("principal"), s("subject"))
+            (s("principal"), s("subject"))
         })
         .collect();
-    let want = |k: &str, p: &str, s: &str| (k.to_string(), p.to_string(), s.to_string());
-    assert!(
-        seen.contains(&want("agent.spawned", "orch/a", "agent:orch/a/b")),
-        "{seen:?}"
-    );
-    assert!(
-        seen.contains(&want("agent.revoked", "orch", "agent:orch/a/b")),
-        "{seen:?}"
-    );
-    assert!(
-        seen.contains(&want("agent.revoked", "orch/a", "agent:orch/a/bb")),
-        "{seen:?}"
-    );
+    for (p, s) in [
+        ("orch", "agent:orch/a"),
+        ("orch/a", "agent:orch/a/b"),
+        ("orch/a/b", "agent:orch/a/b/c"),
+    ] {
+        assert!(seen.contains(&(p.into(), s.into())), "{seen:?}");
+    }
 }
 
 #[tokio::test]
@@ -737,7 +805,7 @@ async fn a_merge_is_held_only_to_what_it_writes() {
 /// verdict stops counting on the next read.
 #[tokio::test]
 async fn delegated_reviewers_count_until_revoked() {
-    let app = app();
+    let (app, repo) = app_and_repo();
     let reviewer = child(
         &app,
         ORCH,
@@ -795,12 +863,13 @@ async fn delegated_reviewers_count_until_revoked() {
     )
     .await;
     assert!(r.status.is_success(), "{}", r.body);
+    // Under a root that may not review, nobody may be asked.
     let r = call(
         &app,
         Method::POST,
         "/v1/review-requests",
         PLAIN,
-        ask("orch/mute"),
+        ask("lead/x"),
     )
     .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
@@ -812,8 +881,30 @@ async fn delegated_reviewers_count_until_revoked() {
         "{}",
         l.body
     );
-    // Revoked: the verdict no longer counts.
-    let r = call(&app, Method::DELETE, "/v1/agents/rev", ORCH, vec![]).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert!(listed(call(&app, Method::GET, &uri, PLAIN, vec![]).await).is_empty());
+    // On another server over the same repository (the next process, or
+    // after a reload) it still counts: the roster is in the repository.
+    let next = server(&repo, auth());
+    assert_eq!(
+        listed(call(&next, Method::GET, &uri, PLAIN, vec![]).await),
+        ["orch/rev"]
+    );
+    // Revoked by the operator, by name or by token id: the verdict no
+    // longer counts.
+    let revoked = server(&repo, auth_with(true, &["orch/rev"], true, true));
+    assert!(listed(call(&revoked, Method::GET, &uri, PLAIN, vec![]).await).is_empty());
+    let id_of = |t: &str| -> String {
+        let claims = t.strip_prefix("leep1.").unwrap().split('.').next().unwrap();
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(claims)
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        v["jti"].as_str().unwrap().to_string()
+    };
+    let by_id = format!("jti:{}", id_of(&reviewer));
+    let revoked = server(&repo, auth_with(true, &[by_id.as_str()], true, true));
+    assert!(listed(call(&revoked, Method::GET, &uri, PLAIN, vec![]).await).is_empty());
+    // A root that may no longer review takes its lineage's verdicts too.
+    let narrowed = server(&repo, auth_with(true, &[], true, false));
+    assert!(listed(call(&narrowed, Method::GET, &uri, PLAIN, vec![]).await).is_empty());
 }

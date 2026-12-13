@@ -37,10 +37,11 @@ skill.
 | derived `signature-v1` | — | `MetaStore.derived`, key = `Hash::of_object("signature", changeset_id ‖ key_id)`, value = postcard `Signature { key_id: String, public_key: [u8; 32], sig: [u8; 64] }` (`leep_core::signature`) |
 | derived `review-v1` | — | `MetaStore.derived`, key = `Hash::of_object("review", changeset_id ‖ reviewer name utf-8)`, value = postcard `Review { reviewer: String, verdict: Verdict, comment: String, timestamp: i64 }` (`leep_core::review`); `Verdict` is `Approve` (variant 0), `Reject` (variant 1) or `Withdrawn` (variant 2, ADR 0063; a policy reads it as no review) |
 | derived `review-source-v1` | — | `MetaStore.derived`, key as `review-v1` is, value = postcard `ReviewSource { via: String, source: String, timestamp: i64 }` (`leep_core::review`): the token that posted a review and its `source` string (ADR 0063); written before the review it describes, replaced by a later direct post |
+| derived `delegated-reviewer-v1` | — | `MetaStore.derived`, key = `Hash::of_object("delegated-reviewer", name)`, value = postcard `DelegatedReviewer { name: String, expires: i64, jti: String }` (`leep_core::review`): a delegated identity that posted a review with a token holding the `review` grant, that token's expiry and id (ADR 0119); a later post replaces it only with a later expiry |
 | derived `created-by-v1` | — | `MetaStore.derived`, key = changeset id, value = postcard `CreatedBy { principal: String, timestamp: i64 }` (`leep_core::review_request`): the token that first stored the changeset and when, by the server's clock; written by `POST /v1/changesets` with authentication only in the store write that inserts the changeset, never for one already stored, never replaced (ADR 0086) |
 | derived `check-v1` | — | `MetaStore.derived`, key = `Hash::of_object("check", changeset_id ‖ check name utf-8)`, value = postcard `Check { check: String, outcome: Outcome, by: String, url: String, summary: String, timestamp: i64 }` (`leep_core::check`); `Outcome` is `Pass` (variant 0) or `Fail` (variant 1), append only; the newest result of one check on one changeset, last write wins; `by` is the posting token, never a body field (ADR 0091) |
 | derived `rebased-origin-v1` | — | `MetaStore.derived`, key = rebased copy id, value = 32 raw bytes (id it was rebased from); written by `Repo::rebase` |
-| derived `blob-claim-v1` | — | `MetaStore.derived`, key = blob hash, value = unix seconds as 8-byte big-endian `i64` |
+| derived `blob-claim-v1` | — | `MetaStore.derived`, key = blob hash, value = unix seconds as 8-byte big-endian `i64`; deleted by `gc condemn` once older than its grace plus fence (ADR 0012, "Pruning claims") |
 | derived `blob-condemned-v1` | — | `MetaStore.derived`, key = blob hash, value = condemnation time, unix seconds as 8-byte big-endian `i64`, from the GC host's clock |
 | derived `blob-rescue-v1` | — | `MetaStore.derived`, key = blob hash, value = the condemnation time the writer observed, 8-byte big-endian `i64` |
 | derived `blob-doom-v1` | — | `MetaStore.derived`, key = blob hash, value = condemnation time (8-byte big-endian `i64`) then one state byte: 0 deleting, 1 abandoned, 2 deleted |
@@ -1808,7 +1809,10 @@ ADR 0012 adds the three GC kinds in the table above (`blob-claim-v1` already
 existed under ADR 0008 with the same encoding). All use the blob hash as the
 key and fixed-width big-endian integers, so rows are readable without postcard.
 A blob is condemned iff `condemned > rescue` (a missing rescue row counts as
-less than any condemnation); rows are never deleted, and a new condemnation of
+less than any condemnation). Collect deletes a deleted blob's condemnation,
+rescue, doom and doom-seen rows 30 days after the delete, and condemn deletes
+claims older than its grace plus fence (ADR 0012 "Pruning" and "Pruning
+claims"); a new condemnation of
 the same blob is written strictly later than the previous one. Golden bytes are
 asserted in `leep-derive` (`row_encodings_are_stable`); changing an encoding
 means a new kind name (`-v2`).

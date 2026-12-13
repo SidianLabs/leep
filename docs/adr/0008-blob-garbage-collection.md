@@ -86,7 +86,9 @@ data kind `blob-claim-v1`, key = blob hash, value = unix seconds. The sweep
 treats a claim like an upload: a blob claimed at or after `started_at - grace`
 is kept (`kept_by_claim` in the report), and the claim is checked immediately
 before each delete. Claims older than the grace window no longer protect
-anything, so abandoned claims don't pin garbage forever.
+anything, so abandoned claims don't pin garbage forever. (Since the
+2026-12-12 amendment of ADR 0012, condemn also deletes them once they are
+a grace and a fence old.)
 
 Superseded in part by [ADR 0012](0012-fenced-gc.md): the sweep now condemns,
 waits out a fence and collects, and the race below no longer exists. The text

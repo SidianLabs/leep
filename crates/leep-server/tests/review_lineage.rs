@@ -1,4 +1,4 @@
-//! The review lineage rule over HTTP (ADR 0112): no verdict from the
+//! The review lineage rule over HTTP (ADR 0113): no verdict from the
 //! creator of a changeset, its ancestors or its descendants (siblings when
 //! the policy says so), and no review request asking one of them.
 
@@ -28,7 +28,11 @@ fn file_token(name: &str) -> String {
     format!("tok-{name}")
 }
 
+/// The tokens file, with a signing key so that `orch` may spawn signed
+/// child identities (ADR 0119).
 fn auth() -> Auth {
+    static KEY: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    let (secret, public) = KEY.get_or_init(|| leep_server::signed::generate_key().unwrap());
     let tokens: Vec<_> = FILE_NAMES
         .iter()
         .map(|n| {
@@ -36,14 +40,23 @@ fn auth() -> Auth {
                                 "spawn": *n == "orch" })
         })
         .collect();
-    Auth::parse(&serde_json::json!({ "tokens": tokens }).to_string()).unwrap()
+    Auth::parse(
+        &serde_json::json!({
+            "tokens": tokens,
+            "signed": { "keys": { "k1": public }, "key_id": "k1" },
+        })
+        .to_string(),
+    )
+    .unwrap()
+    .with_signing_key(secret)
+    .unwrap()
 }
 
 struct Api {
     app: Router,
     repo: Repo,
-    /// Every principal's bearer token: the file tokens, and the delegated
-    /// identities (ADR 0112) spawned in `new`: `orch/w1`, `orch/w2` and
+    /// Every principal's bearer token: the file tokens, and the signed
+    /// delegated identities (ADR 0119) spawned in `new`: `orch/w1`, `orch/w2` and
     /// `orch/w1/sub`. Lineage is read from these names.
     tokens: BTreeMap<String, String>,
 }

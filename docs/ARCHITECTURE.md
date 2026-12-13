@@ -226,10 +226,11 @@ way.
 | `signature-v1` / `rebased-origin-v1` | attestations and server rebase links, keyed per (changeset, key) and per copy; not pure functions of the changeset, so written by `put_signature` and `rebase` rather than derived | signed-changeset listing and the land policy |
 | `review-v1` | review verdicts, keyed per (changeset, reviewer name) (`Hash::of_object("review", id‖name)`); attestations written by `put_review`, last write wins, listed with one lookup per reviewer (write tokens without `"review": false`) | review listing and the review land policy |
 | `review-source-v1` | which token posted a review for a named principal and the `source` it gave (`ReviewSource { via, source, timestamp }`), keyed as `review-v1` is; written by `put_review_source` beside the review (ADR 0063) | `source` and `via` in review listing, the audit trail |
+| `delegated-reviewer-v1` | a delegated identity that posted a review here (`DelegatedReviewer { name, expires, jti }`), keyed by a hash of its name; written by `note_delegated_reviewer` when its verdict is stored, keeping the later expiry (ADR 0119) | the review service's list of delegated reviewers whose verdicts it reads |
 | `created-by-v1` | the token that first stored a changeset (`CreatedBy { principal, timestamp }`), keyed by changeset id; written in the changeset's own store write by an authenticated `POST /v1/changesets`, never replaced (ADR 0086) | `created_by` in `GET /v1/changesets/{id}`, `leep show` and review request listings |
 | `check-v1` | the newest result of one CI check on a changeset (`Check { check, outcome, by, url, summary, timestamp }`), keyed per (changeset, check name) (`Hash::of_object("check", id‖name)`); attestations written by `put_check`, last write wins, never carried across rebases, listed with one lookup per known check name (the checks policy's and every token's allow-list) (ADR 0091) | check listing, promotion of `green/<ref>`, red state and catch-up |
 | `last_merge-v1` | generation of the nearest merge on the first-parent chain (0 if none); a row, or a value in a derived segment (ADR 0105) | lets `merge_base` answer from skiplists when no merge sits above the first-parent common ancestor |
-| `blob-claim-v1` / `blob-condemned-v1` / `blob-rescue-v1` / `blob-doom-v1` / `blob-doom-seen-v1` | per blob hash, 8-byte big-endian unix seconds (doom adds a state byte; doom-seen is the condemnation time then when a collect first saw the blob deleted); GC bookkeeping, not derived from changesets: claims by uploads and dedup checks, condemnation by `gc condemn`, rescue by uploads of a condemned blob, doom and doom-seen by `gc collect`, which prunes all of a deleted blob's rows 30 days after the delete (ADR 0012) | blob garbage collection and the server's missing-blob checks |
+| `blob-claim-v1` / `blob-condemned-v1` / `blob-rescue-v1` / `blob-doom-v1` / `blob-doom-seen-v1` | per blob hash, 8-byte big-endian unix seconds (doom adds a state byte; doom-seen is the condemnation time then when a collect first saw the blob deleted); GC bookkeeping, not derived from changesets: claims by uploads and dedup checks, condemnation by `gc condemn`, rescue by uploads of a condemned blob, doom and doom-seen by `gc collect`, which prunes a deleted blob's condemnation, rescue, doom and doom-seen rows 30 days after the delete; `gc condemn` deletes claims older than its grace plus fence, which that run already ignores (ADR 0012) | blob garbage collection and the server's missing-blob checks |
 | `history-tree-v4` | the changeset's history pack (ADR 0045): the nodes of a tree parallel to `root_tree` recording for each path (including deleted ones) the newest changesets that changed it, as written by this changeset's derivation, and the address of its root. A pack is cut into parts of about 16 KB; this value is part 0 and `history-node-v4` rows hold the rest. Nodes are addressed by (writer, part, index) and name changesets through a table per part, so the hundreds of nodes a merge rewrites name its few dozen ids once; nodes of more than 64 entries are stored as content-defined chunks so an edit rewrites one chunk (ADR 0027), and a changed node, chunk or chunk list is stored as a patch on an earlier whole version that names the entries it replaces by position (ADR 0037). Built from the first parent's tree plus the spines of changed paths, and at merges the paths where the second parent's history differs from the merge base's (another parent's from the first's, for octopus or unrelated merges) (ADR 0013). A row, or a value in a derived segment (ADR 0104) | path log, `last-change` |
 | `log-filter-v1` | per changeset at first-parent depth `d`: for each level `j ≤ tz(d)`, the 64-bit fingerprints of the authors, `extra` keys and `agent.model`/`agent.session` values of everything reachable from it but not from its first-parent ancestor `2^j` up (side branches included); lower-cased author names by fingerprint in `log-filter-name-v1` (ADR 0047); a row, or a value in a derived segment (ADR 0105) | `log` with `author`/`extra` filters and no path |
 | `blame-v2` | per (changeset, path), keyed `Hash::of_object("blame", id‖path)`: the postcard `(path, lines)` of a complete blame, following renames and merged branches (ADR 0065; the retired `blame` followed first parents only) | blame |
@@ -394,7 +395,8 @@ memory. A request over the budget gets `Error::Indexing` (503) with
 ancestor with `stale-ok`, and without the header waits, scans more, then
 gets the 503. With no live lease queries derive inline. `repair drop`,
 `rederive --missing` and `upgrade-index --yes` take the leases and wait a
-fence before touching rows (`ToolLease`). Add new kinds with the
+fence before touching rows (`ToolLease`); a drop of search kinds also takes
+the search row retention's lease, whose backfill derives them too. Add new kinds with the
 [`add-derived-data-kind`](../.claude/skills/add-derived-data-kind/SKILL.md)
 skill. A new kind never requires a client change.
 
@@ -697,7 +699,9 @@ row an older server wrote (`blob-trigrams-v1`), while any are stored.
 **Retention** (ADR 0102): a pass every `--search-retention-interval` (1 h),
 under a store-wide lease in the index lane, deletes the blob rows of blobs
 that no ref head holds now or held within `--search-retention` (14 days,
-from the ref log's moves): the blobs below those heads are walked into a
+from the ref log's moves, read `--search-retention-skew` (5 min) early for
+servers' clock skew; the `content-v1` seal uses the same edge): the
+blobs below those heads are walked into a
 Bloom filter (a false positive only keeps a row), the kind's keys are
 listed and the others deleted in batches, checking the ref log before and
 after each delete and deriving again at once a deleted row that a head
@@ -706,7 +710,16 @@ next pass). Each pass first backfills: it walks the current heads' tree
 nodes it has not checked, finds blobs without a row by key
 (`MetaStore::derived_present`) and derives a bounded number, which repairs
 a head that reused old directory filters (a branch from an old commit, a
-revert, a rollback). Searches of older revisions derive the missing rows on
+revert, a rollback). On a server that warms the search index (in `lease` mode, one
+competing for the search group) it also
+derives a current head's missing directory filters, asking about every
+current root each pass (a stored filter has its whole subtree stored), the
+safety net for retiring filters at rest; what it remembers as checked is
+forgotten daily. Rows it writes, filter derivations' included, count
+against one soft budget a pass, and every write the pass makes asks its
+lease. A row or filter it cannot derive is counted
+(`outcome="failed"`) and warned about once a pass, and never stops the
+deletes. Searches of older revisions derive the missing rows on
 their first probe and store them. Keyframes and directory filters are not
 retired. `repair drop --kind blob-trigrams-v1` copies v1 rows without a v2
 row into `blob-trigrams-v2` before deleting them.
@@ -1400,8 +1413,20 @@ day old (by their files and records, so restarts keep the clock;
 tombstoned bytes count too), an incremental repack merges exactly those
 packs (`fold_only`: none written since the walk), giving each listed
 whole frame the walk's base (`write_order_redelta`) and copying every
-delta frame; the chain cap holds where chains join. The largest pack's own
-history is walked once per pack and process, which finds frames older
+delta frame; the chain cap holds where chains join. Where the walk would
+stop at a root tree that is in no store (a lazy create's: a fast-forwarded
+stack's members, a head moved by a plain ref update), it goes through
+that changeset's derived nodes, kept by the walk (a hard cap of 256 MiB)
+and listed only if stored since; a node based on an unstored one takes
+its base, and a tree it cannot read or derive ends the walk there (or,
+a parent's, is lost as a base) with a warning. A walk cut short so is
+flagged (`PackOrder::truncated`), logged and counted: its figures are not
+remembered for the pack and stand only for a back-off (as a failed
+walk's). A walk stopped by `walk_limit` is flagged apart
+(`PackOrder::limited`), logged and counted, but remembered: a walk again
+from the same refs takes the same changesets. The largest pack's own history (up to
+`walk_limit` changesets) is walked once per pack and process, or again
+after a back-off if cut short, which finds frames older
 merges left whole next to their bases, so upgraded stores need no manual
 `repack --full`. A delta run also compresses again the whole frames of the
 land and import packs it takes (level 1) instead of copying them.
@@ -1591,7 +1616,10 @@ misses and occupancy as Prometheus metrics (see [OPERATIONS.md](OPERATIONS.md)).
   0104) are read from their manifest in condemn and again in collect: a
   live segment's blobs are never condemned, retired ones are collected like
   orphans and reported apart, and while a manifest does not decode GC keeps
-  every blob that starts like a segment and collects the rest.
+  every blob that starts like a segment and collects the rest. Condemn
+  ends by deleting `blob-claim-v1` rows older than its grace plus fence,
+  each conditional on the value it listed so a claim refreshed meanwhile
+  stays (ADR 0012, "Pruning claims").
   [ADR 0059](adr/0059-unreachable-changeset-gc.md) deletes changesets no
   root reaches (refs, every ref log entry, landed-copy scan windows,
   attestations, mirror maps, a grace period) by the same condemn, fence and
@@ -1719,15 +1747,16 @@ The CLI retries a rate-limited `GET` (429) a few times, honoring `Retry-After`.
 
 **Delegated identities** ([ADR 0112](adr/0112-delegated-agent-identities.md)).
 A token with `"spawn": true` creates child identities, `<parent>/<name>`,
-with `POST /v1/agents`; the child's token is returned once and only its
-digest is stored, in the metadata store's `agent_identities` table
-(`leep_core::agent::IdentityStore`, migration 0012), so no reload is
-needed. The middleware tries the tokens file first, then the table by
-digest; a child's grants (role, ref patterns, path scopes, checks, review,
-spawn, expiry) are never wider than its parent's, are narrowed again by its
-root entry on every request, and end with a revocation of it or any
-ancestor (`DELETE /v1/agents/{name}`, one statement over the name's key
-range). Ref patterns are enforced at land, ref CAS and checks post; path
+with `POST /v1/agents` or `POST /v1/auth/agent`. Since
+[ADR 0119](adr/0119-agent-identities-as-signed-tokens.md) the child is a
+signed `leep1.` token (ADR 0117) whose claims carry its grants (role, ref
+patterns, path scopes, checks, review, spawn, review_for, expiry), so no
+server stores it and every server with the public key accepts it. A
+child's grants are never wider than its parent's, and a child of a
+tokens-file entry (claim `fr`) is narrowed again by that entry on every
+request and stops when the entry is gone, expired or loses `spawn`.
+Revocation is the tokens file's `signed.revoked` list; the
+`agent_identities` table of migration 0012 is no longer used. Ref patterns are enforced at land, ref CAS and checks post; path
 scopes at land and ref CAS, over the changesets the caller's lineage
 created. Spawns and revokes are `agent.*` events.
 

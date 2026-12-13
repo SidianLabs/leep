@@ -133,6 +133,9 @@ pub struct ReviewService {
     /// Tokens-file entries whose delegated descendants with the `review`
     /// grant also review (ADR 0112), with when each expires.
     roots: Vec<(String, Option<i64>)>,
+    /// The signed tokens the operator revoked (ADR 0117): names, which
+    /// revoke their subtrees, and `jti:<id>`s.
+    revoked: Vec<String>,
 }
 
 impl ReviewService {
@@ -143,6 +146,7 @@ impl ReviewService {
             reviewers,
             lineage_siblings: false,
             roots: Vec::new(),
+            revoked: Vec::new(),
         }
     }
 
@@ -164,59 +168,70 @@ impl ReviewService {
         self
     }
 
-    /// The tokens-file reviewers, then the live delegated identities with
-    /// the `review` grant whose root may still review and spawn. Read on
-    /// every call, so a revoke or an expiry counts at once.
+    /// The signed-token revocations to honour (`Auth::signed_revoked`):
+    /// a revoked delegated reviewer's verdicts stop counting at once.
+    pub fn with_revoked(mut self, revoked: Vec<String>) -> Self {
+        self.revoked = revoked;
+        self
+    }
+
+    fn live_root(&self, name: &str, now: i64) -> bool {
+        let root = name.split('/').next().unwrap_or_default();
+        name.contains('/')
+            && self
+                .roots
+                .iter()
+                .any(|(n, exp)| n == root && exp.is_none_or(|e| now < e))
+    }
+
+    fn revoked(&self, name: &str, jti: Option<&str>) -> bool {
+        self.revoked.iter().any(|r| match r.strip_prefix("jti:") {
+            Some(j) => jti == Some(j),
+            None => name == r || leep_core::agent::is_descendant(name, r),
+        })
+    }
+
+    /// The tokens-file reviewers, then the delegated identities that posted
+    /// a review here with the `review` grant (ADR 0119's roster), while the
+    /// token they reviewed with is live and unrevoked and their root may
+    /// still write, review and spawn. Read on every call, so a revocation
+    /// or an expiry counts at once.
     pub async fn all_reviewers(&self, repo: &Repo) -> Result<Vec<String>> {
         let mut out = self.reviewers.clone();
         if self.roots.is_empty() {
             return Ok(out);
         }
-        let Some(store) = repo.meta().identity_store() else {
-            return Ok(out);
-        };
         let now = leep_core::store::unix_now();
-        let live_roots: Vec<&str> = self
-            .roots
-            .iter()
-            .filter(|(_, exp)| exp.is_none_or(|e| now < e))
-            .map(|(n, _)| n.as_str())
-            .collect();
-        for name in store
-            .live_reviewers(now, leep_core::agent::MAX_DELEGATED_REVIEWERS)
+        for r in repo
+            .delegated_reviewers(leep_core::agent::MAX_DELEGATED_REVIEWERS)
             .await?
         {
-            let root = name.split('/').next().unwrap_or_default();
-            if live_roots.contains(&root) {
-                out.push(name);
+            if now < r.expires
+                && self.live_root(&r.name, now)
+                && !self.revoked(&r.name, Some(&r.jti))
+            {
+                out.push(r.name);
             }
         }
         Ok(out)
     }
 
-    /// Whether `name` may review now: a tokens-file reviewer, or a live
-    /// delegated identity with the grant under a root that may.
-    pub async fn may_review(&self, repo: &Repo, name: &str) -> Result<bool> {
+    /// Whether `name` may be asked to review now: a tokens-file reviewer,
+    /// or a delegated identity under a root that may review and spawn that
+    /// the operator has not revoked. Signed identities are stored nowhere,
+    /// so whether it holds the `review` grant is known only when it posts a
+    /// verdict, which is refused without it.
+    pub async fn may_review(&self, _repo: &Repo, name: &str) -> Result<bool> {
         if self.reviewers.iter().any(|r| r == name) {
             return Ok(true);
         }
-        let root = name.split('/').next().unwrap_or_default();
         let now = leep_core::store::unix_now();
-        if !name.contains('/')
-            || !self
-                .roots
-                .iter()
-                .any(|(n, exp)| n == root && exp.is_none_or(|e| now < e))
-        {
-            return Ok(false);
-        }
-        let Some(store) = repo.meta().identity_store() else {
-            return Ok(false);
-        };
-        Ok(store
-            .get_identity(name)
-            .await?
-            .is_some_and(|i| i.grants.review && i.live(now)))
+        Ok(self.live_root(name, now)
+            && name
+                .split('/')
+                .skip(1)
+                .all(|seg| leep_core::agent::check_segment(seg).is_ok())
+            && !self.revoked(name, None))
     }
 
     /// The policy's auto rules, for closing review requests by content.

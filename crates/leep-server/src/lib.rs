@@ -30,6 +30,7 @@ mod review_lineage;
 mod review_requests;
 pub mod search_retention;
 pub mod sessions;
+pub mod signed;
 pub mod signing;
 pub mod timing;
 
@@ -315,6 +316,9 @@ pub fn router_with_read_classes(
         .route("/v1/whoami", get(whoami))
         .route("/v1/agents", get(agents::list).post(agents::spawn))
         .route("/v1/agents/{*name}", axum::routing::delete(agents::revoke))
+        .route("/v1/auth/config", get(signed::auth_config))
+        .route("/v1/auth/github", post(signed::auth_github))
+        .route("/v1/auth/agent", post(signed::auth_agent))
         .route("/v1/blobs/missing", post(missing_blobs))
         .route("/v1/blobs/batch", post(blob_batch))
         .route("/v1/blobs/{hash}", get(get_blob).put(put_blob))
@@ -397,10 +401,7 @@ pub fn router_with_read_classes(
     // and before any body is read.
     let router = router.layer(middleware::from_fn(guard::check));
     // Next in, so a rejected request never has its body read.
-    let router = router.layer(middleware::from_fn_with_state(
-        repo.clone(),
-        auth::require_token,
-    ));
+    let router = router.layer(middleware::from_fn(auth::require_token));
     // Outside both: the request keeps this config snapshot to its end.
     let router = router.layer(middleware::from_fn_with_state(config, reload::snapshot));
     let router = router
@@ -758,6 +759,12 @@ async fn whoami(auth::MaybePrincipal(who): auth::MaybePrincipal) -> Json<WhoAmIR
 /// Whether a request is a public probe: no token, no per-token limits.
 pub(crate) fn is_probe(method: &axum::http::Method, path: &str) -> bool {
     method == axum::http::Method::GET && matches!(path, "/v1/health" | "/v1/ready")
+}
+
+/// The login endpoints a client calls before it has a token (ADR 0117).
+pub(crate) fn is_public_auth(method: &axum::http::Method, path: &str) -> bool {
+    (method == axum::http::Method::GET && path == "/v1/auth/config")
+        || (method == axum::http::Method::POST && path == "/v1/auth/github")
 }
 
 fn register_ready_metrics() {
@@ -1218,6 +1225,21 @@ async fn add_review(
             },
         )
         .await?;
+    }
+    // A delegated identity's own verdict (ADR 0119): it is stored nowhere
+    // else, so record that it reviewed here, for the judge to find.
+    if who.delegated()
+        && reviewer == who.name
+        && req.verdict != leep_core::review::Verdict::Withdrawn
+    {
+        if let (Some(expires), Some(jti)) = (who.expires, who.jti.clone()) {
+            repo.note_delegated_reviewer(&leep_core::review::DelegatedReviewer {
+                name: who.name.clone(),
+                expires,
+                jti,
+            })
+            .await?;
+        }
     }
     let review = leep_core::review::Review {
         reviewer: reviewer.clone(),

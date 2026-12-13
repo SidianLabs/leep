@@ -332,20 +332,25 @@ usually, a scope:
 
 It then makes one identity per worker with `POST /v1/agents`
 (`{"name": "w17", "ttl": 7200, "paths": ["crates/leep-cli"]}`), which
-returns the token of `orch/w17` once. Workers authenticate with it like any
-token; nothing is written to the tokens file and nothing is reloaded. A
+returns the token of `orch/w17` once: a signed `leep1.` token (ADR 0119)
+whose claims carry its grants, so the tokens file needs a `signed` section
+with the signing key on the server that spawns, and the public key on every
+server that should accept it. Workers authenticate with it like any token,
+on every such server; nothing is written anywhere and nothing is reloaded. A
 child never gets more than its parent: same or narrower role, ref patterns
 (`refs`, exact names or a prefix ending in `*`) and path scopes (`paths`),
 only checks the parent may post, review or spawn only if the parent may,
 and an expiry no later than the parent's (default one hour). A request for
-more is refused with the rule it broke. `GET /v1/agents` lists an
-identity's descendants and `DELETE /v1/agents/{name}` revokes one and all
-of its own; `GET /v1/whoami` shows `lineage`, `grants` and `expires`.
+more is refused with the rule it broke. `GET /v1/whoami` shows `lineage`,
+`grants` and `expires`. Nothing is stored, so `GET /v1/agents` and `DELETE
+/v1/agents/{name}` answer 410: revoke by listing the name (it revokes
+everything under it) or `jti:<id>` in `signed.revoked` and reloading.
 
 What operators should know:
 
-- The identities live in the metadata store (migration 0012), so every
-  server sharing the database sees a spawn or a revoke on its next request.
+- The identities live in their tokens only (ADR 0119): every server with
+  the public key accepts them, and a revocation in `signed.revoked` takes
+  effect on each server when it reloads its tokens file.
 - Removing the root entry from the tokens file, letting it expire, or
   taking away its `spawn` ends every identity below it on the next request
   (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.
@@ -356,10 +361,10 @@ What operators should know:
 - A child with `"review": true` (only if its parent may review) is a
   reviewer while it lives, provided its root entry may write, review and
   spawn. Tokens-file names may not contain `/`.
-- Spawns and revokes are `agent.spawned` and `agent.revoked` events; the
-  rows are kept, revoked or expired, as the record, so a name is never
-  reused.
-- Delegated identities are not in snapshots: a restore ends them all.
+- Spawns are `agent.spawned` events on the repository asked. A name may
+  be issued again; each token has its own `jti`.
+- A tokens-file entry delegates only with `"spawn": true`, through either
+  `POST /v1/agents` or `POST /v1/auth/agent`.
 - Upgrade every server before a tokens file uses `spawn`, `refs` or
   `paths`: older servers refuse fields they do not know.
 

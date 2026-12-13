@@ -237,14 +237,17 @@ Every request is made as a principal: the name of its token. An
 orchestrator whose token has the `spawn` grant makes one identity per
 worker instead of sharing its own token, so each worker's sessions,
 commits and reviews are its own
-([ADR 0112](adr/0112-delegated-agent-identities.md)).
+([ADR 0112](adr/0112-delegated-agent-identities.md)). Each identity is a
+signed token carrying its grants, so it works on every repository server
+of the operator's and no server stores it
+([ADR 0119](adr/0119-agent-identities-as-signed-tokens.md)).
 
 | Command | Effect |
 |---|---|
 | `leep whoami` | The principal on the first line alone, then `kind`, `role`, `lineage` (root `>` ... `>` you, for a delegated identity), the grants (`refs`, `paths`: `any` when unrestricted; `checks`; `may review`, `may spawn`), `expires` (UTC and how long from now, or `never`), and the session key in `LEEP_AGENT_SESSION`. `--json` prints `GET /v1/whoami`. Works outside a working copy. |
-| `leep agent spawn NAME [--ttl D] [--role read\|write] [--ref P]... [--path P]... [--check C]... [--review] [--spawn] [--token-file F]` | Make `<you>/NAME` with at most your own grants (the server refuses wider ones). `--ttl` takes seconds or a number with `s`, `m`, `h` or `d`. Prints the grants and `token: ...` once; the server keeps only its digest. With `--token-file F` the token goes to a new file of mode 0600 instead (an existing file is refused before anything is made) and is printed nowhere. `--json` prints the answer, with `token` (or `token_file`). |
-| `leep agent list [--all]` | The identities you made, and theirs: `NAME [live\|expired\|revoked ...]`, then role, grants and expiry. `--all` adds revoked and expired ones. |
-| `leep agent revoke NAME` | Revoke `NAME` (a bare name is under yours: `w1` is `<you>/w1`) and every identity it made; their tokens fail on their next request. |
+| `leep agent spawn NAME [--ttl D] [--role read\|write] [--ref P]... [--path P]... [--check C]... [--review] [--spawn] [--token-file F]` | Make `<you>/NAME` with at most your own grants (the server refuses wider ones). `--ttl` takes seconds or a number with `s`, `m`, `h` or `d`. Prints the grants and `token: ...` once; no server keeps it. The same identity works on every server that lists the operator's signing key. A server without the signing key spawns nothing (exit 1, `login_unavailable`). With `--token-file F` the token goes to a new file of mode 0600 instead (an existing file is refused before anything is made) and is printed nowhere. `--json` prints the answer, with `token` (or `token_file`). |
+| `leep agent list [--all]` | Since ADR 0119 no server stores identities, so the server refuses (exit 1) and says so; `leep whoami` with a child's token shows its grants. |
+| `leep agent revoke NAME` | Refused likewise (exit 1): the operator revokes a name, and everything under it, in the tokens file's `signed.revoked`. Tokens are short-lived (an hour by default). |
 
 Against a server older than ADR 0112, `agent` commands exit 1 saying so;
 `whoami` still prints what the server knows.

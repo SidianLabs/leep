@@ -531,6 +531,8 @@ struct AutoState {
     waiting_since: Option<Instant>,
     /// The last batch left work: the next runs without a threshold.
     more: bool,
+    /// The walk of this tick's delta run was cut short, for the report.
+    walk_truncated: bool,
     /// Held because cleanups wait on too many bytes: the next cleanup
     /// that finishes ends the back-off.
     held: bool,
@@ -551,17 +553,29 @@ struct AutoState {
     /// What the last check's consolidation did, for the tick's report.
     consolidated: ConsolidateOutcome,
     /// For each largest delta pack a walk went through (all of history up
-    /// to the walk limit, once per pack and process): the bytes its own
+    /// to the walk limit, once per pack and process unless a walk is cut
+    /// short, which is walked again after a back-off): the bytes its own
     /// whole frames would save. Later walks stop at that pack's history.
     inside: HashMap<String, u64>,
     /// What the last walk found: no walk again until the whole bytes of
-    /// the delta packs have grown enough since.
+    /// the delta packs have grown enough since, or, for a walk cut short,
+    /// until its back-off ends.
     judged: Option<Judged>,
+    /// Walks cut short in a row (`PackOrder::truncated`): the figure of
+    /// one stands for a while, doubling per walk in a row as after a
+    /// failure, so a walk that stops early every time (a tree that does
+    /// not derive) is not repeated, over up to `walk_limit` changesets, at
+    /// every check. A walk stopped only by `walk_limit` is not one: it is
+    /// remembered.
+    truncated_walks: u32,
     /// When this process first saw the gain reach the age rule's floor.
     gain_since: Option<Instant>,
     /// Delta packs left out (over `max_bytes`, or past the budget of one
     /// consolidation), logged once each.
     too_big: HashSet<String>,
+    /// Largest delta packs whose walk reached `walk_limit` with history
+    /// left, logged once each.
+    limited: HashSet<String>,
     /// Since when a due consolidation is held by the cleanups waiting:
     /// delta runs wait for it, for two fences at most, so a busy store
     /// still gets it and loose objects do not wait for long.
@@ -581,6 +595,36 @@ struct Judged {
     whole_outside: u64,
     /// What the frames whole outside the largest pack would save.
     outside: u64,
+    /// A walk cut short, so an under-count: the largest pack's own figure
+    /// when it walked that pack's history (never remembered per pack), and
+    /// when the figure stops standing.
+    truncated: Option<(Option<u64>, Instant)>,
+}
+
+/// The wait after `n` failed (or truncated) consolidation walks in a row
+/// before the next: a minute or the check interval, doubling, up to the
+/// last.
+fn back_off(check_interval: Duration, n: u32) -> Duration {
+    let first = RETRY_FIRST.max(check_interval);
+    first
+        .saturating_mul(1 << n.min(16))
+        .min(RETRY_MOST.max(first))
+}
+
+/// Since when the gain has reached the age rule's floor, after a check
+/// that found it `reached` or not. A figure from a walk cut short only
+/// under-counts: below the floor it does not restart the clock.
+fn gain_seen(
+    since: Option<Instant>,
+    reached: bool,
+    under_counted: bool,
+    now: Instant,
+) -> Option<Instant> {
+    match (reached, under_counted) {
+        (true, _) => Some(since.unwrap_or(now)),
+        (false, true) => since,
+        (false, false) => None,
+    }
 }
 
 /// The first wait after a failed consolidation (or the check interval, if
@@ -651,6 +695,10 @@ pub struct TickReport {
     pub auto: AutoOutcome,
     /// What the consolidation of delta packs did.
     pub consolidate: ConsolidateOutcome,
+    /// The walk that ordered this tick's delta run was cut short
+    /// (`PackOrder::truncated`, or `limited` by `walk_limit`): it gave fewer
+    /// objects a base than it could, and the run packed the rest whole.
+    pub auto_walk_truncated: bool,
 }
 
 impl BackgroundRepack {
@@ -684,6 +732,7 @@ impl BackgroundRepack {
             metrics::counter!("leep_repack_auto_input_bytes_total").increment(0);
             metrics::counter!("leep_repack_auto_delta_bytes_total").increment(0);
             metrics::counter!("leep_repack_auto_objects_total").increment(0);
+            metrics::counter!("leep_repack_auto_walks_truncated_total").increment(0);
             if self
                 .opts
                 .auto
@@ -695,6 +744,7 @@ impl BackgroundRepack {
                         .increment(0);
                 }
                 metrics::counter!("leep_repack_consolidate_gain_bytes_total").increment(0);
+                metrics::counter!("leep_repack_consolidate_walks_truncated_total").increment(0);
             }
         }
         self.repo = Some(repo);
@@ -762,6 +812,7 @@ impl BackgroundRepack {
             }
         };
         report.consolidate = std::mem::take(&mut self.auto.consolidated);
+        report.auto_walk_truncated = std::mem::take(&mut self.auto.walk_truncated);
         loop {
             let sizes = self.store.pack_sizes().await?;
             report.packs = sizes.len();
@@ -1162,6 +1213,27 @@ impl BackgroundRepack {
             }
         };
         let walked = started.elapsed();
+        // Not a failure: what the walk missed is packed whole, and a
+        // consolidation compresses it later.
+        let truncated = order.truncated || order.limited;
+        if truncated {
+            self.auto.walk_truncated = true;
+            metrics::counter!("leep_repack_auto_walks_truncated_total").increment(1);
+        }
+        if order.truncated {
+            tracing::info!(
+                changesets = order.changesets,
+                "the delta repack's walk was cut short by trees it could not read or derive, \
+                 or by the cap on derived nodes; the objects it missed are packed whole"
+            );
+        } else if order.limited {
+            tracing::info!(
+                changesets = order.changesets,
+                walk_limit = auto.walk_limit,
+                "the delta repack's walk reached its changeset limit; the objects it missed \
+                 are packed whole"
+            );
+        }
         let pending = match self.store.publish_with(order.objects, opts).await {
             Ok(p) => p,
             Err(Error::Conflict(m)) => {
@@ -1217,6 +1289,7 @@ impl BackgroundRepack {
             waiting_bytes = bytes,
             pack_bytes = report.pack_bytes,
             more,
+            walk_truncated = truncated,
             walk_seconds = walked.as_secs_f64(),
             seconds = took.as_secs_f64(),
             "automatic delta repack published a pack"
@@ -1266,10 +1339,7 @@ impl BackgroundRepack {
             Err(e) => {
                 metrics::counter!("leep_repack_consolidate_runs_total", "outcome" => "error")
                     .increment(1);
-                let first = RETRY_FIRST.max(auto.check_interval);
-                let wait = first
-                    .saturating_mul(1 << self.auto.failures.min(16))
-                    .min(RETRY_MOST.max(first));
+                let wait = back_off(auto.check_interval, self.auto.failures);
                 self.auto.failures = self.auto.failures.saturating_add(1);
                 self.auto.retry_at = Some(Instant::now() + wait);
                 tracing::warn!(
@@ -1304,9 +1374,11 @@ impl BackgroundRepack {
     /// whole bytes outside the largest pack have changed by an eighth of the
     /// ratio rule's floor, so the walks after delta runs stay linear in what
     /// is written. The largest pack's own whole frames are judged once per
-    /// pack and process, by a walk through its history too: that finds the
-    /// frames that older merges (or older servers) left whole next to their
-    /// bases, so an upgraded store is compressed with no manual step. Packs
+    /// pack and process (again after a back-off if the walk was cut short),
+    /// by a walk through its history too, up to `walk_limit` changesets:
+    /// that finds the frames that older merges (or older servers) left
+    /// whole next to their bases, so an upgraded store is compressed with
+    /// no manual step; frames past the limit wait for `repack --full`. Packs
     /// over `max_bytes` are left out (and the walks stop at them), and so
     /// are the largest ones past half the cap on bytes waiting for cleanup.
     async fn consolidate(
@@ -1325,6 +1397,7 @@ impl BackgroundRepack {
             .inside
             .retain(|id, _| present.contains(id.as_str()));
         self.auto.too_big.retain(|id| present.contains(id.as_str()));
+        self.auto.limited.retain(|id| present.contains(id.as_str()));
         drop(present);
         let mut delta: Vec<&PackSize> = sizes.iter().filter(|p| !self.is_whole(&p.id)).collect();
         // Smallest first, so the budget leaves out the largest packs.
@@ -1398,15 +1471,23 @@ impl BackgroundRepack {
         // (in packs it did not judge) stay under an eighth of the ratio
         // floor: walking after every delta run would make the walks
         // quadratic in the bytes written between consolidations.
-        let cached = match (&self.auto.judged, known_inside) {
-            (Some(j), Some(_)) if j.largest == largest_id => {
+        // A walk cut short stands only until its back-off ends.
+        let now = Instant::now();
+        let judged = self.auto.judged.as_ref().filter(|j| {
+            j.largest == largest_id && j.truncated.is_none_or(|(_, until)| now < until)
+        });
+        let judged_inside = judged.and_then(|j| j.truncated).and_then(|(i, _)| i);
+        let cached = match judged {
+            Some(j) if known_inside.or(judged_inside).is_some() => {
                 // By bytes, not pack ids: a delta run that folds judged packs
                 // into a new one moves their frames, it does not add any.
                 let new = w_rest.abs_diff(j.whole_outside);
-                (new.saturating_mul(8) < ratio_floor).then_some(j.outside)
+                (new.saturating_mul(8) < ratio_floor).then_some(j)
             }
             _ => None,
         };
+        let mut under_counted = cached.is_some_and(|j| j.truncated.is_some());
+        let cached = cached.map(|j| j.outside);
         let mut walked = None;
         let mut walked_cs = 0u64;
         tracing::debug!(
@@ -1435,13 +1516,35 @@ impl BackgroundRepack {
                     &whole_packs,
                 )
                 .await?;
-                if deep {
-                    self.auto.inside.insert(largest_id.clone(), w.inside);
-                }
+                self.note_limited(&largest_id, &w.order, auto.walk_limit);
+                // A walk that stopped early under-counts: its figure is
+                // not remembered for the pack, and stands only for a
+                // back-off, so the walk is neither trusted nor repeated at
+                // every check. One stopped only by `walk_limit` is exact
+                // for the history it covers, and a walk again from the same
+                // refs takes the same changesets: it is remembered.
+                let truncated = if w.order.truncated {
+                    let wait = back_off(auto.check_interval, self.auto.truncated_walks);
+                    self.auto.truncated_walks = self.auto.truncated_walks.saturating_add(1);
+                    tracing::info!(
+                        truncated_walks = self.auto.truncated_walks,
+                        walk_again_in_s = wait.as_secs(),
+                        "the consolidation's walk was cut short; its figure stands until then"
+                    );
+                    under_counted = true;
+                    Some((deep.then_some(w.inside), now + wait))
+                } else {
+                    self.auto.truncated_walks = 0;
+                    if deep {
+                        self.auto.inside.insert(largest_id.clone(), w.inside);
+                    }
+                    None
+                };
                 self.auto.judged = Some(Judged {
                     largest: largest_id.clone(),
                     whole_outside: w_rest,
                     outside: w.outside,
+                    truncated,
                 });
                 walked_cs += w.order.changesets;
                 let g = w.outside;
@@ -1449,14 +1552,13 @@ impl BackgroundRepack {
                 g
             }
         };
-        let inside = self.auto.inside.get(&largest_id).copied().unwrap_or(0);
+        let inside = match &walked {
+            Some((w, true)) => w.inside,
+            _ => known_inside.or(judged_inside).unwrap_or(0),
+        };
         let gain = dead + inside + outside;
-        let now = Instant::now();
-        if gain >= age_floor {
-            self.auto.gain_since.get_or_insert(now);
-        } else {
-            self.auto.gain_since = None;
-        }
+        self.auto.gain_since =
+            gain_seen(self.auto.gain_since, gain >= age_floor, under_counted, now);
         let aged = match (c.age, self.auto.gain_since) {
             (Some(a), Some(since)) => {
                 // This process has seen the gain that long, or the packs
@@ -1523,11 +1625,14 @@ impl BackgroundRepack {
                     auto.level,
                     &all,
                     &largest_id,
-                    inside > 0,
+                    // Its history too if it holds a gain, or if only a walk
+                    // cut short judged it.
+                    inside > 0 || known_inside.is_none(),
                     loose,
                     &whole_packs,
                 )
                 .await?;
+                self.note_limited(&largest_id, &w.order, auto.walk_limit);
                 walked_cs += w.order.changesets;
                 w.order
             }
@@ -1560,9 +1665,14 @@ impl BackgroundRepack {
         };
         let took = started.elapsed();
         let report = pending.report().clone();
-        if let Some(id) = &report.pack_id {
-            // Every frame it holds whole was listed by a walk or judged.
-            self.auto.inside.insert(id.clone(), 0);
+        match &report.pack_id {
+            // Every frame it holds whole was listed by the walk, unless the
+            // walk that ordered it (the judging one or the one just before
+            // the run) was cut short: then its history is walked again.
+            Some(id) if !order.truncated => {
+                self.auto.inside.insert(id.clone(), 0);
+            }
+            _ => {}
         }
         self.auto.judged = None;
         self.auto.gain_since = None;
@@ -1598,6 +1708,25 @@ impl BackgroundRepack {
             gain,
             walked: walked_cs,
         })
+    }
+
+    /// Log once per largest pack that a consolidation's walk reached
+    /// `limit` with history left: frames past it stay whole until a
+    /// `leep-server repack --full`.
+    fn note_limited(
+        &mut self,
+        largest: &str,
+        order: &leep_derive::pack_order::PackOrder,
+        limit: usize,
+    ) {
+        if order.limited && self.auto.limited.insert(largest.to_string()) {
+            tracing::info!(
+                pack = %largest,
+                walk_limit = limit,
+                "the consolidation's walk reached its changeset limit with history left; \
+                 whole frames past it stay whole until `leep-server repack --full`"
+            );
+        }
     }
 
     async fn merge(&mut self, sizes: &[PackSize]) -> Result<Option<RepackReport>> {
@@ -1773,6 +1902,9 @@ async fn consolidation_walk(
     let wanted = |h: &Hash| whole_walked(h).is_some();
     let through = |h: &Hash| loose.contains(h) || in_whole(h) || in_walked(h);
     let order = leep_derive::pack_order::pack_order_where(repo, &wanted, &through, limit).await?;
+    if order.truncated || order.limited {
+        metrics::counter!("leep_repack_consolidate_walks_truncated_total").increment(1);
+    }
     let (mut inside, mut outside) = (Vec::new(), Vec::new());
     for (hash, base) in order.objects.iter() {
         let (Some(base), Some(stored)) = (base, whole_walked(&hash)) else {
@@ -1866,6 +1998,29 @@ mod tests {
             ratio <= 6.0,
             "{ratio:.2} objects rewritten per object written"
         );
+    }
+
+    /// The age rule's clock: a gain under the floor restarts it, unless the
+    /// figure came from a walk cut short, which only under-counts.
+    #[test]
+    fn an_under_counted_gain_keeps_the_age_rule_clock() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(300);
+        assert_eq!(gain_seen(None, true, false, t0), Some(t0));
+        assert_eq!(gain_seen(Some(t0), true, true, t1), Some(t0));
+        assert_eq!(gain_seen(Some(t0), false, true, t1), Some(t0));
+        assert_eq!(gain_seen(None, false, true, t1), None);
+        assert_eq!(gain_seen(Some(t0), false, false, t1), None);
+    }
+
+    #[test]
+    fn back_off_doubles_up_to_the_last() {
+        let zero = Duration::ZERO;
+        assert_eq!(back_off(zero, 0), RETRY_FIRST);
+        assert_eq!(back_off(zero, 1), 2 * RETRY_FIRST);
+        assert_eq!(back_off(zero, 40), RETRY_MOST);
+        let hour = Duration::from_secs(3600);
+        assert_eq!(back_off(hour, 0), hour);
     }
 
     #[test]
