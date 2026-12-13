@@ -47,15 +47,32 @@ pub fn list_files(ctx: &Ctx, id: &ChangesetId) -> Result<BTreeMap<String, FileIn
 /// local edits; running it again with the same target finishes it. State is
 /// saved even on failure so the files already moved are recorded.
 pub fn materialize(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
-    let result = run(ctx, target, force);
+    let listing = list_files(ctx, &target)?;
+    materialize_listed(ctx, target, listing, force)
+}
+
+/// [`materialize`] with the target's files already listed by
+/// [`list_files`], for a caller that needed them first: one listing
+/// request fewer.
+pub fn materialize_listed(
+    ctx: &mut Ctx,
+    target: ChangesetId,
+    listing: BTreeMap<String, FileInfo>,
+    force: bool,
+) -> Result<Stats> {
+    let result = run(ctx, target, listing, force);
     let saved = ctx.wc.save_state();
     let stats = result?;
     saved?;
     Ok(stats)
 }
 
-fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
-    let listing = list_files(ctx, &target)?;
+fn run(
+    ctx: &mut Ctx,
+    target: ChangesetId,
+    listing: BTreeMap<String, FileInfo>,
+    force: bool,
+) -> Result<Stats> {
     let resuming = ctx.wc.state.materializing == Some(target);
     let dirty: HashSet<String> = if force || resuming {
         let entries = status::status(&ctx.wc)?.entries;
@@ -106,6 +123,20 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
         let abs = ctx.wc.abs_for_write(path)?;
         if !force && !ctx.wc.state.files.contains_key(*path) {
             check_not_in_the_way(&abs, path, &info.content)?;
+        }
+    }
+    if !todo.is_empty() && status::folds_case(&ctx.wc.root) {
+        let writing: HashSet<&str> = todo.iter().map(|(p, _)| p.as_str()).collect();
+        let groups = case_collisions(listing.keys().map(String::as_str));
+        for group in groups
+            .iter()
+            .filter(|g| g.iter().any(|p| writing.contains(p)))
+        {
+            eprintln!(
+                "warning: {} differ only in case; this file system keeps one file for them, \
+                 so `leep status` will show the others as changed",
+                group.join(", ")
+            );
         }
     }
     let mut seen = HashSet::new();
@@ -174,6 +205,25 @@ fn run(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
     ctx.wc.state.materializing = None;
     ctx.wc.state.base = Some(target);
     Ok(stats)
+}
+
+/// Groups of repository paths that differ only in case, which a file system
+/// ignoring case stores as one file, each group and the list sorted.
+pub(crate) fn case_collisions<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<Vec<&'a str>> {
+    let mut by_folded: BTreeMap<String, Vec<&'a str>> = BTreeMap::new();
+    for p in paths {
+        by_folded.entry(p.to_lowercase()).or_default().push(p);
+    }
+    let mut groups: Vec<Vec<&str>> = by_folded
+        .into_values()
+        .filter(|g| g.len() > 1)
+        .map(|mut g| {
+            g.sort_unstable();
+            g
+        })
+        .collect();
+    groups.sort_unstable();
+    groups
 }
 
 /// A checkout downloading or writing more files than this shows its
@@ -494,6 +544,23 @@ fn set_exec(_: &Path, _: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_differing_only_in_case_are_grouped() {
+        let paths = [
+            "Makefile",
+            "README.md",
+            "docs/a.md",
+            "makefile",
+            "readme.md",
+            "src/x.rs",
+        ];
+        assert_eq!(
+            case_collisions(paths.into_iter()),
+            vec![vec!["Makefile", "makefile"], vec!["README.md", "readme.md"]]
+        );
+        assert!(case_collisions(["a", "b/a", "B"].into_iter()).is_empty());
+    }
 
     /// Run [`fetch_retrying`] over `answers`, one per try; returns the
     /// result, the tries made and the pauses taken.

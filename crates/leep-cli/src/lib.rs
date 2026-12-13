@@ -23,6 +23,7 @@ pub mod markers;
 pub mod materialize;
 pub mod notices;
 pub mod overlay;
+pub mod paths;
 pub mod release;
 pub mod sign;
 pub mod skew;

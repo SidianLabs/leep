@@ -265,10 +265,59 @@ pub fn scan_file(abs: &Path, md: &Metadata, prev: Option<&FileState>) -> Result<
     })
 }
 
+/// Whether the file system holding `root` (a working copy) ignores case in
+/// names, as Windows and macOS do by default: its `.leep` answers to
+/// `.LEEP` too.
+pub fn folds_case(root: &Path) -> bool {
+    let upper = DIR.to_uppercase();
+    upper != DIR && fs::symlink_metadata(root.join(upper)).is_ok()
+}
+
+/// On a file system that ignores case, a directory keeps the spelling of
+/// whichever path created it first: a checkout of `Docs/a.md` and
+/// `docs/b.md` puts both in one `Docs`, and the walk then finds
+/// `Docs/b.md`. Each found path that is not tracked but names a tracked file
+/// not found otherwise, with the same file name and only directories spelled
+/// differently, is taken as that file, so `status` does not report a delete
+/// and an add for a file nobody touched. A file renamed only in case is
+/// still seen: its name differs.
+pub fn fold_dir_case<V>(
+    found: BTreeMap<String, V>,
+    tracked: &BTreeMap<String, FileState>,
+) -> BTreeMap<String, V> {
+    let mut missing: BTreeMap<String, &String> = tracked
+        .keys()
+        .filter(|p| !found.contains_key(*p))
+        .map(|p| (p.to_lowercase(), p))
+        .collect();
+    if missing.is_empty() {
+        return found;
+    }
+    let name = |p: &str| p.rsplit('/').next().unwrap_or("").to_string();
+    let mut out = BTreeMap::new();
+    for (path, v) in found {
+        if !tracked.contains_key(&path) {
+            let key = path.to_lowercase();
+            if let Some(t) = missing.get(&key).copied() {
+                if name(t) == name(&path) {
+                    missing.remove(&key);
+                    out.insert(t.clone(), v);
+                    continue;
+                }
+            }
+        }
+        out.insert(path, v);
+    }
+    out
+}
+
 /// Compare the working directory with the materialized state.
 pub fn status(wc: &WorkCopy) -> Result<Status> {
     let prefixes = wc.prefixes();
-    let found = walk(&wc.root, &prefixes, &wc.state.files)?;
+    let mut found = walk(&wc.root, &prefixes, &wc.state.files)?;
+    if folds_case(&wc.root) {
+        found = fold_dir_case(found, &wc.state.files);
+    }
     let mut entries = Vec::new();
     for (path, md) in &found {
         let prev = wc.state.files.get(path);
@@ -409,6 +458,105 @@ mod tests {
             let fs = scan_file(&wc.abs(&p), &md, None).unwrap();
             wc.state.files.insert(p, fs);
         }
+    }
+
+    fn tracked(paths: &[&str]) -> BTreeMap<String, FileState> {
+        paths
+            .iter()
+            .map(|p| {
+                let st = FileState {
+                    content: Hash::of_blob(p.as_bytes()),
+                    kind: FileKind::Regular,
+                    size: 1,
+                    mtime_ns: 1,
+                };
+                (p.to_string(), st)
+            })
+            .collect()
+    }
+
+    fn found(paths: &[&str]) -> BTreeMap<String, ()> {
+        paths.iter().map(|p| (p.to_string(), ())).collect()
+    }
+
+    #[test]
+    fn a_directory_spelled_in_another_case_is_the_tracked_one() {
+        // `Docs/a.md` was written first, so `docs/b.md` landed in `Docs`.
+        let t = tracked(&["Docs/a.md", "docs/b.md", "src/Main.rs"]);
+        let f = fold_dir_case(found(&["Docs/a.md", "Docs/b.md", "src/Main.rs"]), &t);
+        assert_eq!(f, found(&["Docs/a.md", "docs/b.md", "src/Main.rs"]));
+    }
+
+    #[test]
+    fn a_file_renamed_in_case_or_a_new_file_is_still_seen() {
+        let t = tracked(&["README.md", "src/a.rs"]);
+        // Renamed in case: the file name differs, so it is a change.
+        let f = fold_dir_case(found(&["readme.md", "src/a.rs"]), &t);
+        assert_eq!(f, found(&["readme.md", "src/a.rs"]));
+        // A tracked file that is also found is never replaced.
+        let f = fold_dir_case(found(&["README.md", "SRC/a.rs", "src/a.rs"]), &t);
+        assert_eq!(f, found(&["README.md", "SRC/a.rs", "src/a.rs"]));
+        // Each tracked file takes one found path at most.
+        let t = tracked(&["a/x"]);
+        let f = fold_dir_case(found(&["A/x"]), &t);
+        assert_eq!(f, found(&["a/x"]));
+    }
+
+    #[test]
+    fn a_case_sensitive_directory_does_not_fold() {
+        let d = tempfile::tempdir().unwrap();
+        let _wc = wc(d.path());
+        // Linux CI: `.LEEP` is a different name. On a file system that folds
+        // case it would be found.
+        let folds = fs::symlink_metadata(d.path().join(".LEEP")).is_ok();
+        assert_eq!(folds_case(d.path()), folds);
+    }
+
+    #[test]
+    fn a_folding_file_system_shows_no_change_for_directory_case() {
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = wc(d.path());
+        if !folds_case(d.path()) {
+            return; // only where names fold, such as Windows
+        }
+        // A checkout wrote `Docs/a.md` first, then `docs/b.md` into it.
+        write(d.path(), "Docs/a.md", "a");
+        write(d.path(), "docs/b.md", "b");
+        for p in ["Docs/a.md", "docs/b.md"] {
+            let md = fs::symlink_metadata(wc.abs(p)).unwrap();
+            let st = scan_file(&wc.abs(p), &md, None).unwrap();
+            wc.state.files.insert(p.to_string(), st);
+        }
+        assert!(status(&wc).unwrap().entries.is_empty());
+        // A real edit there is still one.
+        write(d.path(), "docs/b.md", "bb");
+        let st = status(&wc).unwrap();
+        assert_eq!(st.entries.len(), 1);
+        assert_eq!(
+            (st.entries[0].path.as_str(), st.entries[0].change),
+            ("docs/b.md", Change::Modified)
+        );
+    }
+
+    #[test]
+    fn line_endings_are_bytes_and_never_a_change() {
+        // Leep converts no line endings: what the checkout wrote is what
+        // status hashes, so CRLF, LF and mixed files all read clean.
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = wc(d.path());
+        write(d.path(), "crlf.txt", "one\r\ntwo\r\n");
+        write(d.path(), "lf.txt", "one\ntwo\n");
+        write(d.path(), "mixed.txt", "one\r\ntwo\nthree\r");
+        track_all(&mut wc);
+        assert!(status(&wc).unwrap().entries.is_empty());
+        // An editor that rewrites endings did change the bytes.
+        write(d.path(), "lf.txt", "one\r\ntwo\r\n");
+        let st = status(&wc).unwrap();
+        assert_eq!(st.entries.len(), 1);
+        assert_eq!(
+            (st.entries[0].path.as_str(), st.entries[0].change),
+            ("lf.txt", Change::Modified)
+        );
     }
 
     #[test]

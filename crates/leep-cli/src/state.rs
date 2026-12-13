@@ -397,7 +397,7 @@ fn reserved_name(component: &str) -> bool {
 }
 
 /// Names Windows maps to devices whatever the extension.
-fn windows_device(component: &str) -> bool {
+pub(crate) fn windows_device(component: &str) -> bool {
     let stem = component.split('.').next().unwrap_or("").trim_end();
     let stem = stem.to_ascii_lowercase();
     matches!(
@@ -458,7 +458,7 @@ impl WorkCopy {
 
     /// Find the working copy containing `start` by walking up to a `.leep`.
     pub fn discover(start: &Path) -> Result<Self> {
-        let start = fs::canonicalize(start)?;
+        let start = crate::paths::canonical(start)?;
         for dir in start.ancestors() {
             if dir.join(DIR).is_dir() {
                 return Self::open(dir);

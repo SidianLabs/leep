@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -403,6 +404,90 @@ fn a_bad_batch_answer_falls_back_to_verified_single_downloads() {
     let wc2 = tempfile::tempdir().unwrap();
     let ctx = init_wc(&mock, wc2.path(), cache.path(), &[]).unwrap();
     assert_eq!(read(&ctx, "a.txt"), "a\n");
+}
+
+#[test]
+fn blobs_already_in_the_cache_are_never_asked_for() {
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("a/1.txt", "a1\n", FileKind::Regular),
+            ("a/2.txt", "a2\n", FileKind::Regular),
+            ("b/1.txt", "b1\n", FileKind::Regular),
+            ("b/2.txt", "b2\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    mock.data.lock().unwrap().batch = true;
+    let cache = tempfile::tempdir().unwrap();
+    // A sparse checkout of `a` fills the cache with its blobs only.
+    let first = tempfile::tempdir().unwrap();
+    init_wc(&mock, first.path(), cache.path(), &["a"]).unwrap();
+    let asked = |d: &common::Data| -> HashSet<Hash> {
+        let mut all: HashSet<Hash> = d.batches.iter().flatten().copied().collect();
+        all.extend(d.blob_gets.iter().copied());
+        all
+    };
+    let a: HashSet<Hash> = [b"a1\n", b"a2\n"]
+        .iter()
+        .map(|b| Hash::of_blob(*b))
+        .collect();
+    assert_eq!(asked(&mock.data.lock().unwrap()), a);
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.batches.clear();
+        d.blob_gets.clear();
+    }
+    // A full checkout asks only for what the cache lacks.
+    let full = tempfile::tempdir().unwrap();
+    let ctx = init_wc(&mock, full.path(), cache.path(), &[]).unwrap();
+    assert_eq!(read(&ctx, "a/1.txt"), "a1\n");
+    let b: HashSet<Hash> = [b"b1\n", b"b2\n"]
+        .iter()
+        .map(|b| Hash::of_blob(*b))
+        .collect();
+    assert_eq!(asked(&mock.data.lock().unwrap()), b);
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.batches.clear();
+        d.blob_gets.clear();
+    }
+    // With everything cached, nothing is downloaded at all.
+    let warm = tempfile::tempdir().unwrap();
+    let ctx = init_wc(&mock, warm.path(), cache.path(), &[]).unwrap();
+    assert_eq!(read(&ctx, "b/2.txt"), "b2\n");
+    let d = mock.data.lock().unwrap();
+    assert!(
+        d.batches.is_empty() && d.blob_gets.is_empty(),
+        "{:?}",
+        d.batches
+    );
+}
+
+#[test]
+fn the_working_copy_root_is_shown_as_typed() {
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    // On Windows `canonicalize` answers `\\?\C:\...`; never shown.
+    let root = ctx.wc.root.to_string_lossy().into_owned();
+    assert!(!root.starts_with(r"\\?\"), "{root}");
+    let again = leep_cli::state::WorkCopy::discover(wc_dir.path()).unwrap();
+    assert!(!again.root.to_string_lossy().starts_with(r"\\?\"));
+    assert_eq!(again.root, ctx.wc.root);
+}
+
+#[test]
+fn init_lists_the_tree_once() {
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    let d = mock.data.lock().unwrap();
+    let lists = d.queries.iter().filter(|(p, _)| p == "files").count();
+    assert_eq!(lists, 1, "{:?}", d.queries);
 }
 
 #[test]

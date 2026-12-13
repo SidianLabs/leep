@@ -214,7 +214,7 @@ fn checkout_into(r: &Remote, id: ChangesetId, target: &str, dir: &Path) -> Resul
         }
         Err(e) => return Err(e.into()),
     };
-    let root = fs::canonicalize(dir)?;
+    let root = crate::paths::canonical(dir)?;
     // Inside another working copy the files would show up there as
     // untracked, which is the touching this option exists to avoid.
     if let Some(outer) = root
