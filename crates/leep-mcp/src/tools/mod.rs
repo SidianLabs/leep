@@ -240,13 +240,24 @@ impl Server {
     /// 0096), and the ones the server has for the session when an event
     /// says something bears on it ([`NoticeWatch`]); a failed ask is
     /// ignored. Structured output gains a `notices` list.
+    ///
+    /// Notices addressed to the agent (a review request naming it, a note
+    /// on its session's paths) come with the same asks, and without a
+    /// session at most every [`NOTICE_POLL_EVERY`]; each is said once per
+    /// server process, a few at a time, never one this call listed.
     pub(crate) fn with_notices(&self, tool: &str, mut out: ToolOutput) -> ToolOutput {
         let mut notices = self.client.take_notices();
-        let key = (tool != "leep_overlaps")
-            .then(|| self.agent_session())
-            .flatten();
-        if let Some(key) = key {
-            if self.notices_due(&key) {
+        if tool != "leep_overlaps" {
+            let due = match self.agent_session() {
+                Some(key) => self.notices_due(&key),
+                None => self
+                    .notice_poll
+                    .lock()
+                    .unwrap()
+                    .last
+                    .is_none_or(|t| t.elapsed() >= NOTICE_POLL_EVERY),
+            };
+            if due {
                 self.notice_poll.lock().unwrap().last = Some(std::time::Instant::now());
                 let _ = self.client.notices_now();
                 for n in self.client.take_notices() {
@@ -256,15 +267,33 @@ impl Server {
                 }
             }
         }
-        if let Some(text) = session::notices_text(
-            "Notices about other agents' work near yours (advisory; nothing is blocked)",
-            &notices,
-        ) {
+        let focus = self.client.take_notice_focus();
+        let (addressed, overlaps): (Vec<_>, Vec<_>) =
+            notices.into_iter().partition(|n| n.is_addressed());
+        let (mut notices, more) = {
+            let mut m = self.addressed.lock().unwrap();
+            let shown = m.select(addressed, &focus, leep_cli::notices::now());
+            (shown, m.deferred())
+        };
+        let heading = if notices.is_empty() {
+            "Notices about other agents' work near yours (advisory; nothing is blocked)"
+        } else {
+            "Notices for you, and about other agents' work near yours (advisory; nothing is \
+             blocked)"
+        };
+        notices.extend(overlaps);
+        if let Some(text) = session::notices_text(heading, &notices) {
             out.text.push_str("\n\n");
             out.text.push_str(&text);
             if let Some(Value::Object(m)) = &mut out.structured {
                 m.insert("notices".into(), json!(notices));
             }
+        }
+        if more > 0 {
+            out.text.push_str(&format!(
+                "\n{more} more for you: leep_review_inbox lists your review requests, \
+                 leep_notes the notes on your paths."
+            ));
         }
         out
     }

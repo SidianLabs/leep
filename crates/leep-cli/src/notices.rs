@@ -5,6 +5,12 @@
 //! of a command that lists it (`who --overlaps`, `context`), and only when
 //! it is about the paths the command is about. One about other paths is
 //! held for a later command, not lost.
+//!
+//! Notices addressed to the reader (a review request naming them, a note
+//! on their session's paths; ADR 0096 amendment, "Notices addressed to
+//! you") are asked for once per command that did not ask already, at most
+//! every [`POLL_EVERY_SECS`], and shown at most [`MAX_ADDRESSED_SHOWN`] at
+//! a time, each once per working copy like an overlap.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -24,6 +30,14 @@ pub const KEEP_SECS: i64 = 24 * 3600;
 pub const HOLD_SECS: i64 = 3600;
 const MAX_SEEN: usize = 1024;
 const MAX_HELD: usize = 64;
+/// How often a command asks the server for the notices addressed to its
+/// reader when no answer it got carried them.
+pub const POLL_EVERY_SECS: i64 = 10;
+/// How long to wait before asking again after the ask failed (the server
+/// is unreachable, or keeps no sessions), so offline commands stay fast.
+pub const POLL_BACKOFF_SECS: i64 = 300;
+/// Most addressed notices one command shows; the rest come on later ones.
+pub const MAX_ADDRESSED_SHOWN: usize = 3;
 
 /// What a command's notices are about, filled in while it runs; shared by
 /// the clones of a client.
@@ -34,6 +48,8 @@ pub struct NoticeFocus {
     pub paths: Option<Vec<String>>,
     /// Notices the command printed as rows of its own output.
     pub listed: Vec<Notice>,
+    /// [`key`]s of the review requests and notes the command printed.
+    pub items: BTreeSet<String>,
 }
 
 impl NoticeFocus {
@@ -44,6 +60,13 @@ impl NoticeFocus {
         if paths.peek().is_some() {
             self.paths.get_or_insert_with(Vec::new).extend(paths);
         }
+    }
+
+    /// Mark the review requests or notes (`level`, ids) the command
+    /// printed: no notice repeats them.
+    pub fn list_items(&mut self, level: &str, ids: impl IntoIterator<Item = u64>) {
+        self.items
+            .extend(ids.into_iter().map(|id| item_key(level, id)));
     }
 }
 
@@ -56,6 +79,31 @@ pub struct Memory {
     /// Notices about other paths than their command's, and when they came.
     #[serde(default)]
     held: Vec<(i64, Notice)>,
+    /// When to ask the server for addressed notices next (unix seconds).
+    #[serde(default)]
+    next_poll: i64,
+    /// Addressed notices the last [`Memory::select`] left for later.
+    #[serde(skip)]
+    deferred: usize,
+}
+
+/// The key of a review request's or a note's notice.
+fn item_key(level: &str, id: u64) -> String {
+    serde_json::json!([level, id]).to_string()
+}
+
+/// What an overlap notice is about, whatever its level or paths: the other
+/// session, the landed changeset, or a crowd's path. A command that lists
+/// a subject's row says all there is about it, so no notice repeats it.
+fn subject(n: &Notice) -> Option<String> {
+    if n.is_addressed() {
+        return None;
+    }
+    match (n.changeset, n.session) {
+        (Some(c), _) => Some(format!("c:{c}")),
+        (None, Some(s)) => Some(format!("s:{s}")),
+        (None, None) => n.untrusted.path.as_ref().map(|p| format!("p:{p}")),
+    }
 }
 
 /// One overlap, as said once: the level, the other session or the landed
@@ -63,6 +111,9 @@ pub struct Memory {
 /// paired it with (a commit's files are probed first, so that changes from
 /// one answer to the next), a crowd's count or the title.
 pub fn key(n: &Notice) -> String {
+    if let (true, Some(id)) = (n.is_addressed(), n.item) {
+        return item_key(&n.level, id);
+    }
     let t = &n.untrusted;
     serde_json::json!([
         n.level,
@@ -107,6 +158,10 @@ fn related(a: &str, b: &str) -> bool {
 /// paired it with: that is often my scope directory, which holds them all.
 /// A notice naming no path (a duplicate by wording) is about every command.
 pub fn is_about(n: &Notice, paths: &[String]) -> bool {
+    if n.is_addressed() {
+        // Addressed to the reader, whatever the command is about.
+        return true;
+    }
     let t = &n.untrusted;
     match t.other_path.as_deref().or(t.path.as_deref()) {
         None => true,
@@ -124,6 +179,27 @@ impl Memory {
     /// Whether notices are held for a later command.
     pub fn holds(&self) -> bool {
         !self.held.is_empty()
+    }
+
+    /// Whether to ask the server for addressed notices at `now`.
+    pub fn poll_due(&self, now: i64) -> bool {
+        now >= self.next_poll
+    }
+
+    /// The server was asked at `now`, and answered (`ok`) or not.
+    pub fn polled(&mut self, now: i64, ok: bool) {
+        self.next_poll = now
+            + if ok {
+                POLL_EVERY_SECS
+            } else {
+                POLL_BACKOFF_SECS
+            };
+    }
+
+    /// How many addressed notices the last [`Memory::select`] left for a
+    /// later command (past [`MAX_ADDRESSED_SHOWN`]).
+    pub fn deferred(&self) -> usize {
+        self.deferred
     }
 
     /// The memory in the control directory `dir`; empty when there is none
@@ -144,14 +220,26 @@ impl Memory {
 
     /// The notices to print of `fresh`, the ones a command's answers
     /// carried, and of those held before, each once, in the order they
-    /// came, held ones first. Notices the command listed are shown already;
-    /// ones about none of the focus's paths are held for a later command.
+    /// came, held ones first, addressed ones before overlaps. Notices the
+    /// command listed are shown already, and so is any notice about a
+    /// subject it listed (the other session, landed changeset or crowded
+    /// path), at whatever level or path; ones about none of the focus's
+    /// paths are held for a later command. Past [`MAX_ADDRESSED_SHOWN`]
+    /// addressed notices are left unshown for a later command, which asks
+    /// for them again ([`Memory::deferred`] counts them).
     pub fn select(&mut self, fresh: Vec<Notice>, focus: &NoticeFocus, now: i64) -> Vec<Notice> {
         self.seen.retain(|_, t| now - *t < KEEP_SECS);
         self.held.retain(|(t, _)| now - *t < HOLD_SECS);
+        self.deferred = 0;
+        let mut listed = BTreeSet::new();
         for n in &focus.listed {
             self.seen.insert(key(n), now);
+            listed.extend(subject(n));
         }
+        for k in &focus.items {
+            self.seen.insert(k.clone(), now);
+        }
+        let mut addressed = 0;
         let held = std::mem::take(&mut self.held);
         let mut said = BTreeSet::new();
         let mut out = Vec::new();
@@ -165,6 +253,17 @@ impl Memory {
                 *seen = now;
                 continue;
             }
+            if subject(&n).is_some_and(|s| listed.contains(&s)) {
+                self.seen.insert(k, now);
+                continue;
+            }
+            if n.is_addressed() {
+                if addressed >= MAX_ADDRESSED_SHOWN {
+                    self.deferred += 1;
+                    continue;
+                }
+                addressed += 1;
+            }
             if let Some(paths) = &focus.paths {
                 if !is_about(&n, paths) {
                     self.held.push((t, n));
@@ -174,6 +273,8 @@ impl Memory {
             self.seen.insert(k, now);
             out.push(n);
         }
+        // Stable: addressed first, each part in the order it came.
+        out.sort_by_key(|n| !n.is_addressed());
         if self.held.len() > MAX_HELD {
             let drop = self.held.len() - MAX_HELD;
             self.held.drain(..drop);
@@ -197,6 +298,7 @@ mod tests {
 
     fn notice(level: &str, session: u64, mine: &str, theirs: &str) -> Notice {
         Notice {
+            item: None,
             level: level.into(),
             session: Some(session),
             principal: Some(format!("agent-{session}")),
@@ -254,8 +356,8 @@ mod tests {
         let a = notice("claimed", 7, "src/a.rs", "src/a.rs");
         let b = notice("near", 9, "src/a.rs", "src/c.rs");
         let focus = NoticeFocus {
-            paths: None,
             listed: vec![a.clone()],
+            ..Default::default()
         };
         assert_eq!(m.select(vec![a.clone(), b.clone()], &focus, 1), vec![b]);
         assert!(m.select(vec![a], &all(), 2).is_empty());
@@ -305,6 +407,97 @@ mod tests {
         let mut f = NoticeFocus::default();
         f.about(Vec::<String>::new());
         assert!(f.paths.is_none());
+    }
+
+    fn addressed(level: &str, id: u64) -> Notice {
+        Notice {
+            item: Some(id),
+            level: level.into(),
+            session: None,
+            principal: Some("zen-2".into()),
+            changeset: None,
+            count: None,
+            by: None,
+            similarity: None,
+            via: None,
+            landed_on: None,
+            untrusted: NoticeText {
+                title: format!("{level} {id}"),
+                path: Some("src/session.rs".into()),
+                other_path: Some("src/session.rs".into()),
+                task_key: None,
+            },
+        }
+    }
+
+    /// Wave 8: `who --overlaps` listed session 56 as `[claimed]` and the
+    /// stderr notice said it again as `[same_file]` on another path of
+    /// theirs: one subject, two keys. A listed row covers its subject.
+    #[test]
+    fn a_listed_session_is_not_said_again_at_another_level_or_path() {
+        let mut m = Memory::default();
+        let row = notice("claimed", 56, "src", "src/session.rs");
+        let other = notice("same_file", 56, "src", "src/cli.rs");
+        let elsewhere = notice("same_file", 57, "src", "src/cli.rs");
+        let focus = NoticeFocus {
+            listed: vec![row],
+            ..Default::default()
+        };
+        let shown = m.select(vec![other.clone(), elsewhere.clone()], &focus, 1);
+        assert_eq!(shown, vec![elsewhere]);
+        // And it stays said on the next command.
+        assert!(m.select(vec![other], &all(), 2).is_empty());
+    }
+
+    #[test]
+    fn addressed_notices_come_first_once_and_a_few_at_a_time() {
+        let mut m = Memory::default();
+        let overlap = notice("claimed", 7, "src/a.rs", "src/a.rs");
+        let mut fresh = vec![overlap.clone()];
+        fresh.extend((1..=5).map(|i| addressed("review_request", i)));
+        // Narrowed to other paths: addressed ones are about every command.
+        let mut focus = NoticeFocus::default();
+        focus.about(["docs".to_string()]);
+        let shown = m.select(fresh.clone(), &focus, 10);
+        let ids: Vec<_> = shown.iter().map(|n| n.item).collect();
+        assert_eq!(ids, vec![Some(1), Some(2), Some(3)]);
+        assert_eq!(m.deferred(), 2);
+        // The server sends them all again; the two left come now, and the
+        // held overlap with them.
+        let shown = m.select(fresh.clone(), &all(), 20);
+        let ids: Vec<_> = shown.iter().map(|n| n.item).collect();
+        assert_eq!(ids, vec![Some(4), Some(5), None]);
+        assert_eq!(m.deferred(), 0);
+        assert!(m.select(fresh, &all(), 30).is_empty());
+        // A note and a request with one id are two notices.
+        assert_eq!(m.select(vec![addressed("note", 1)], &all(), 40).len(), 1);
+    }
+
+    #[test]
+    fn listed_requests_and_notes_are_not_said() {
+        let mut m = Memory::default();
+        let mut focus = NoticeFocus::default();
+        focus.list_items("review_request", [53]);
+        focus.list_items("note", [246]);
+        let fresh = vec![
+            addressed("review_request", 53),
+            addressed("note", 246),
+            addressed("review_request", 59),
+        ];
+        let shown = m.select(fresh, &focus, 1);
+        assert_eq!(shown, vec![addressed("review_request", 59)]);
+    }
+
+    #[test]
+    fn asking_is_spaced_and_backs_off_after_a_failure() {
+        let mut m = Memory::default();
+        assert!(m.poll_due(0));
+        m.polled(100, true);
+        assert!(!m.poll_due(100 + POLL_EVERY_SECS - 1));
+        assert!(m.poll_due(100 + POLL_EVERY_SECS));
+        m.polled(200, false);
+        assert!(!m.poll_due(200 + POLL_EVERY_SECS));
+        assert!(m.poll_due(200 + POLL_BACKOFF_SECS));
     }
 
     #[test]

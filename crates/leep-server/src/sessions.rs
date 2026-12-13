@@ -28,8 +28,10 @@ use leep_core::api::{
     error_code, DeclareSessionRequest, LandAnswer, LandResponse, Notice, NoticesResponse,
     OverlapsResponse, NOTICES_HEADER, SESSION_HEADER, TARGET_REF_HEADER,
 };
-use leep_core::coord::SessionState;
+use leep_core::coord::{SessionFilter, SessionState};
+use leep_core::store::unix_now;
 use leep_core::{ChangesetId, Error};
+use leep_derive::addressed;
 use leep_derive::notices::{ask_from_header, NoticeAsk};
 use leep_derive::sessions::{SessionQuery, SessionSeed, ANONYMOUS};
 use leep_derive::Repo;
@@ -104,18 +106,94 @@ pub(crate) async fn declare(
     ))
 }
 
-/// `GET /v1/notices`: the caller's notices now, each said once.
+/// How long each part of the notices addressed to the caller may take
+/// before it is left out (and counted): the review requests (a listing,
+/// which also closes landed and expired ones) and the notes.
+pub const ADDRESSED_BOUND: Duration = Duration::from_millis(400);
+
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct NoticesQuery {
+    /// Add the notices addressed to the caller
+    /// ([`leep_core::api::ADDRESSED_PARAM`]).
+    #[serde(default)]
+    addressed: bool,
+}
+
+/// `GET /v1/notices`: the caller's overlap notices now, each said once;
+/// with `addressed=true` also the notices addressed to the caller (ADR
+/// 0096 amendment), which the server does not remember as said.
 pub(crate) async fn notices(
     State(repo): S,
+    axum::Extension(config): crate::Cfg,
     auth::MaybePrincipal(who): auth::MaybePrincipal,
     headers: HeaderMap,
+    Query(q): Query<NoticesQuery>,
 ) -> ApiResult<Json<NoticesResponse>> {
     if repo.coord().is_none() {
         return Err(Error::NotFound("sessions: this server keeps none".into()).into());
     }
-    Ok(Json(NoticesResponse {
-        notices: caller_notices(&repo, &who, &headers).await,
-    }))
+    let mut notices = caller_notices(&repo, &who, &headers).await;
+    if q.addressed && ask(&headers).is_some() && repo.notices_on() {
+        notices.extend(addressed_notices(&repo, &config, &who, &headers).await);
+    }
+    Ok(Json(NoticesResponse { notices }))
+}
+
+/// The notices addressed to the caller: open review requests naming it
+/// that it has not answered, then new notes by others on the paths of its
+/// session named by `Leep-Session`. Each part within [`ADDRESSED_BOUND`];
+/// one that fails or runs out of time is left out and counted, never an
+/// error. Nothing for an anonymous caller: requests name tokens.
+async fn addressed_notices(
+    repo: &Repo,
+    config: &crate::reload::RuntimeConfig,
+    who: &Option<auth::Principal>,
+    headers: &HeaderMap,
+) -> Vec<Notice> {
+    let me = principal(who);
+    if who.is_none() || me == ANONYMOUS {
+        return Vec::new();
+    }
+    let requests = async {
+        let work = crate::review_requests::waiting_for(repo, config, &me);
+        match tokio::time::timeout(ADDRESSED_BOUND, work).await {
+            Ok(Ok(v)) => v.iter().map(addressed::request_notice).collect(),
+            Ok(Err(_)) => omitted("error"),
+            Err(_) => omitted("timeout"),
+        }
+    };
+    let notes = async {
+        let (Some(key), Some(coord)) = (session_key(headers), repo.coord()) else {
+            return Vec::new();
+        };
+        let work = async {
+            let filter = SessionFilter {
+                principal: Some(me.clone()),
+                agent_session: Some(key),
+                states: vec![SessionState::Active],
+                limit: 1,
+                ..Default::default()
+            };
+            match coord.list_sessions(&filter).await?.pop() {
+                Some(s) => repo.note_notices(&s, unix_now()).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        match tokio::time::timeout(ADDRESSED_BOUND, work).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(_)) => omitted("error"),
+            Err(_) => omitted("timeout"),
+        }
+    };
+    let (mut out, notes) = tokio::join!(requests, notes);
+    out.extend(notes);
+    out
+}
+
+/// Count a part of the addressed notices left out, and leave it out.
+fn omitted(reason: &'static str) -> Vec<Notice> {
+    metrics::counter!("leep_notices_omitted_total", "reason" => reason).increment(1);
+    Vec::new()
 }
 
 /// `GET /v1/sessions/{id}/overlaps`: everything overlapping it now.

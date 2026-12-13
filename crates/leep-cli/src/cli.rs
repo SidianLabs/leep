@@ -342,10 +342,20 @@ fn env_token() -> Option<String> {
 /// Run `cli`, then show on stderr the overlap notices its answers carried
 /// (ADR 0096), escaped: they name other agents' work. Only the ones this
 /// working copy has not shown, that the command did not list itself, and
-/// that are about the paths it is about ([`notices`]).
+/// that are about the paths it is about ([`notices`]). Unless an answer
+/// already did, one `GET /v1/notices` (at most every
+/// [`notices::POLL_EVERY_SECS`], never with `--json`) adds the notices
+/// addressed to the user: review requests naming them, new notes on their
+/// session's paths. A failed ask is ignored; it never fails the command.
 pub fn run(cli: Cli) -> Result<i32> {
     let sink: Arc<Mutex<Vec<Notice>>> = Arc::default();
     let focus: Arc<Mutex<NoticeFocus>> = Arc::default();
+    let used: Arc<Mutex<Option<Client>>> = Arc::default();
+    let ask = !cli.json
+        && !matches!(
+            cli.command,
+            Command::Init(_) | Command::Keygen(_) | Command::Config(_)
+        );
     if let Command::Who(session::WhoArgs {
         path: Some(p),
         overlaps: false,
@@ -354,21 +364,40 @@ pub fn run(cli: Cli) -> Result<i32> {
     {
         focus.lock().unwrap().about([p.clone()]);
     }
-    let out = run_with(cli, &sink, &focus);
-    let notices = std::mem::take(&mut *sink.lock().unwrap());
-    let focus = std::mem::take(&mut *focus.lock().unwrap());
+    let out = run_with(cli, &sink, &focus, &used);
     let dir = std::env::current_dir()
         .ok()
         .and_then(|d| WorkCopy::discover(&d).ok())
         .map(|w| w.root.join(state::DIR));
     let mut memory = dir.as_deref().map(Memory::load).unwrap_or_default();
-    let changes = !notices.is_empty() || !focus.listed.is_empty() || memory.holds();
-    let shown = memory.select(notices, &focus, notices::now());
+    let now = notices::now();
+    let mut polled = false;
+    if let Some(client) = used.lock().unwrap().take().filter(|_| ask) {
+        if client.notices_asked() {
+            memory.polled(now, true);
+            polled = true;
+        } else if !client.notices_off() && memory.poll_due(now) {
+            let ok = client.notices_now().is_ok();
+            memory.polled(now, ok);
+            polled = true;
+        }
+    }
+    let notices = std::mem::take(&mut *sink.lock().unwrap());
+    let focus = std::mem::take(&mut *focus.lock().unwrap());
+    let changes = polled
+        || !notices.is_empty()
+        || !focus.listed.is_empty()
+        || !focus.items.is_empty()
+        || memory.holds();
+    let shown = memory.select(notices, &focus, now);
     if let Some(dir) = dir.filter(|_| changes) {
         memory.save(&dir);
     }
     for line in session::notice_lines(&shown) {
         eprintln!("{line}");
+    }
+    if memory.deferred() > 0 {
+        eprintln!("{}", session::deferred_line(memory.deferred()));
     }
     out
 }
@@ -377,6 +406,7 @@ fn run_with(
     cli: Cli,
     sink: &Arc<Mutex<Vec<Notice>>>,
     focus: &Arc<Mutex<NoticeFocus>>,
+    used: &Arc<Mutex<Option<Client>>>,
 ) -> Result<i32> {
     if let Command::Keygen(args) = &cli.command {
         return keygen::run(args);
@@ -438,6 +468,7 @@ fn run_with(
             .with_session(session::session_key(None, wc.as_ref()).as_deref())
             .with_notice_sink(sink.clone())
             .with_notice_focus(focus.clone());
+        *used.lock().unwrap() = Some(client.clone());
         let target_ref = wc
             .as_ref()
             .map_or_else(|| "main".to_string(), |w| w.config.target_ref.clone());
@@ -487,6 +518,7 @@ fn run_with(
             .with_session(session::session_key(None, None).as_deref())
             .with_notice_sink(sink.clone())
             .with_notice_focus(focus.clone());
+        *used.lock().unwrap() = Some(client.clone());
         let remote = Remote {
             client: &client,
             cache: &cache,
@@ -513,6 +545,7 @@ fn run_with(
         .with_target_ref(Some(&wc.config.target_ref))
         .with_notice_sink(sink.clone())
         .with_notice_focus(focus.clone());
+    *used.lock().unwrap() = Some(client.clone());
     let mut ctx = Ctx {
         wc,
         client,

@@ -783,6 +783,7 @@ mod tests {
                 id: "session:4".into(),
                 bytes: 1,
                 notice: Notice {
+                    item: None,
                     level: "same_file".into(),
                     session: Some(4),
                     principal: Some("cy".into()),
@@ -916,6 +917,7 @@ mod tests {
             },
         };
         let dup = Notice {
+            item: None,
             level: "possible_duplicate".into(),
             session: Some(18),
             principal: Some("dee".into()),
@@ -966,11 +968,13 @@ mod tests {
         );
         assert!(p.shows(&dup));
         let higher = Notice {
+            item: None,
             level: "landed".into(),
             ..dup.clone()
         };
         assert!(!p.shows(&higher), "a different level is news");
         let other = Notice {
+            item: None,
             session: Some(19),
             ..dup
         };

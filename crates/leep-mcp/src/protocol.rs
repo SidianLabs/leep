@@ -73,6 +73,9 @@ pub struct Server {
     /// note without `at` is anchored there first, and staleness judged
     /// there (ADR 0115).
     pub(crate) position: Mutex<Option<(ChangesetId, String)>>,
+    /// The notices addressed to the agent (review requests, notes) shown
+    /// so far, so each is said once (ADR 0096 amendment).
+    pub(crate) addressed: Mutex<leep_cli::notices::Memory>,
 }
 
 impl Server {
@@ -93,6 +96,7 @@ impl Server {
             principal: std::sync::OnceLock::new(),
             notice_poll: Mutex::default(),
             position: Mutex::default(),
+            addressed: Mutex::default(),
         }
     }
 
@@ -177,7 +181,14 @@ impl Server {
             Some(Err(e)) => ToolOutput::error(e.0),
         };
         // Notices of other agents' work ride on every tool result.
-        Ok(self.with_notices(name, out).into_json())
+        let mut out = self.with_notices(name, out);
+        // So does, once a day, word that this build is older than the
+        // server (ADR 0120).
+        if let Some(note) = leep_cli::skew::notice("leep-mcp") {
+            out.text.push_str("\n\n");
+            out.text.push_str(&note);
+        }
+        Ok(out.into_json())
     }
 }
 

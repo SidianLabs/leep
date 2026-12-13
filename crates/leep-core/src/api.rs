@@ -1577,11 +1577,32 @@ pub struct Notice {
     /// said is its own. Absent when the session named its target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landed_on: Option<String>,
+    /// `review_request` and `note` (ADR 0096 amendment, "Notices addressed
+    /// to you"): the review request's or the note's id. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<u64>,
     #[serde(default)]
     pub untrusted: NoticeText,
 }
 
+/// The level of a notice about an open review request that names you.
+pub const REVIEW_REQUEST_NOTICE: &str = "review_request";
+/// The level of a notice about a new note on a path of your session.
+pub const NOTE_NOTICE: &str = "note";
+
+/// Asks `GET /v1/notices` to add the notices addressed to the caller
+/// (review requests and notes) to its overlap notices; older servers
+/// ignore it, and clients that do not send it never get them.
+pub const ADDRESSED_PARAM: &str = "addressed";
+
 impl Notice {
+    /// Whether this notice is addressed to its reader (a review request
+    /// naming them, a note on their paths) rather than an overlap with
+    /// other work. It names no other session and never stops a land.
+    pub fn is_addressed(&self) -> bool {
+        self.item.is_some() && (self.level == REVIEW_REQUEST_NOTICE || self.level == NOTE_NOTICE)
+    }
+
     /// Whether this notice stops an agent's land before it happens (the
     /// pre-flight check, ADR 0096 amendment), for a change of the files
     /// `changes`. The one place the rule lives:
@@ -2892,6 +2913,7 @@ mod tests {
     #[test]
     fn which_notices_stop_a_land() {
         let n = |level: &str, mine: &str, theirs: &str| Notice {
+            item: None,
             level: level.into(),
             session: Some(1),
             principal: None,
@@ -4272,6 +4294,7 @@ mod tests {
             assert!(c.notices.is_empty());
             assert_eq!(serde_json::to_value(&c).unwrap(), json!({ "id": id }));
             let n = Notice {
+                item: None,
                 level: "same_file".into(),
                 session: Some(4),
                 principal: Some("bo".into()),
@@ -4434,6 +4457,7 @@ mod tests {
                     id: "session:3".into(),
                     bytes: 10,
                     notice: Notice {
+                        item: None,
                         level: "same_file".into(),
                         session: Some(3),
                         principal: Some("bo".into()),

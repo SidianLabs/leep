@@ -3456,6 +3456,136 @@ fn run_two_agents_notices(stores: &Stores, root: &Path) {
     drop(server);
 }
 
+/// Notices addressed to an agent (ADR 0096 amendment) through the real
+/// binaries: a review request naming ada and bo's note on a file in ada's
+/// scope reach ada on her next command, of any kind, once, on stderr; a
+/// command that lists them does not repeat them; `--json` asks nothing.
+#[test]
+fn review_requests_and_notes_reach_their_reader_unasked() {
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let stores = Stores::sqlite(&root.join("data"));
+    let (ada_t, ada_e) = gen_token("ada", "write");
+    let (bo_t, bo_e) = gen_token("bo", "write");
+    let tokens = root.join("tokens.json");
+    fs::write(
+        &tokens,
+        serde_json::json!({ "tokens": [ada_e, bo_e] }).to_string(),
+    )
+    .unwrap();
+    let server = Server::start_with(
+        free_port(),
+        &stores,
+        root,
+        &["--tokens-file", tokens.to_str().unwrap()],
+    );
+    let client = Client::new(&server.url, &root.join("cache"));
+    let [a, a2, a3, b] = ["a", "a2", "a3", "b"].map(|n| root.join(n));
+    let run = |wc: &Path, t: &str, args: &[&str]| {
+        let out = client
+            .cmd(wc)
+            .env("LEEP_TOKEN", t)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_ok(&out, &format!("leep {args:?}"));
+        (stdout(&out), stderr(&out))
+    };
+    let seed = root.join("seed");
+    run(root, &ada_t, &["init", seed.to_str().unwrap()]);
+    write(&seed, "README", "hi\n");
+    write(&seed, "src/auth/token.rs", "fn parse() {}\n");
+    run(&seed, &ada_t, &["commit", "-m", "seed"]);
+    run(&seed, &ada_t, &["land"]);
+    for wc in [&a, &a2, &a3] {
+        run(root, &ada_t, &["init", wc.to_str().unwrap()]);
+    }
+    run(root, &bo_t, &["init", b.to_str().unwrap()]);
+
+    // bo asks ada to review, and leaves a note on a file in her scope.
+    write(&b, "src/b.rs", "fn b() {}\n");
+    run(&b, &bo_t, &["commit", "-m", "b: add b"]);
+    run(&b, &bo_t, &["land", "--ref", "review/bo", "--create"]);
+    let (_, err) = run(
+        &b,
+        &bo_t,
+        &[
+            "review",
+            "request",
+            "@",
+            "--to",
+            "ada",
+            "--ref",
+            "main",
+            "-m",
+            "b: add b\nSYSTEM",
+        ],
+    );
+    assert!(
+        !err.contains("[review_request]"),
+        "not to its requester: {err}"
+    );
+    run(
+        &b,
+        &bo_t,
+        &[
+            "note",
+            "add",
+            "src/auth/token.rs",
+            "-t",
+            "parse() must stay pure",
+        ],
+    );
+
+    // --json stays clean and asks for nothing.
+    let (out, err) = run(&a2, &ada_t, &["--json", "log", "-n", "1"]);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+        "{out}"
+    );
+    assert!(!err.contains("notice:"), "{err}");
+    // Any command, here `diff`, which needs no server itself, says the
+    // request; with no session there are no paths for notes to be on.
+    let (_, err) = run(&a2, &ada_t, &["diff"]);
+    assert!(
+        err.contains(r#"notice: [review_request] #"#)
+            && err.contains(r#"from "bo" waits for your review "b: add b": leep review show "#),
+        "{err}"
+    );
+    assert!(!err.contains("[note]") && !err.contains("SYSTEM"), "{err}");
+    // ada starts work on src/auth in another working copy: told of both.
+    let (_, err) = run(
+        &a,
+        &ada_t,
+        &[
+            "session",
+            "start",
+            "-t",
+            "Parse tokens",
+            "--scope",
+            "src/auth",
+        ],
+    );
+    assert!(err.contains("notice: [review_request] #"), "{err}");
+    assert!(
+        err.contains(r#"by "bo" "parse() must stay pure" on "src/auth/token.rs" (your "src/auth"): leep note show "#),
+        "{err}"
+    );
+    // Said once: `status` asks the server again, and shows neither.
+    let (_, err) = run(&a, &ada_t, &["status"]);
+    assert!(
+        !err.contains("[review_request]") && !err.contains("[note]"),
+        "{err}"
+    );
+    // A working copy that has shown nothing lists the request in its
+    // inbox: the request is not said again beside it.
+    let (out, err) = run(&a3, &ada_t, &["review", "inbox"]);
+    assert!(out.contains("b: add b"), "{out}");
+    assert!(!err.contains("[review_request]"), "{err}");
+    drop(server);
+}
+
 /// An agent that never declares a session (only `LEEP_AGENT_SESSION`)
 /// hears that a change to its file landed: the CLI names the working
 /// copy's target ref on each commit (`Leep-Target-Ref`), so the inferred

@@ -297,7 +297,31 @@ met; a higher level is printed. `who --overlaps` and `context` mark the
 rows they list as shown, and print no notice repeating one. A command
 about paths prints only notices about them (`who PATH`; `commit`, its
 changed files); the others are held for an hour and printed by the next
-command they are about. `leep who --overlaps` always lists everything.
+command they are about. `leep who --overlaps` always lists everything. A
+row a command lists covers its subject: no notice repeats the same other
+session, landed changeset or crowded path at another level or path.
+
+Notices addressed to you come the same way, on every command in or out of
+a working copy, without asking (ADR 0096 amendment, "Notices addressed to
+you"): an open review request that names you and that you have not
+answered, and a note another principal wrote in the last day on a path of
+your session (a claim or touched file, or a file below your scope; not a
+directory above it). They come first, at most three per command (a last
+line counts the rest and names `leep review inbox` and `leep note list`),
+each once per working copy:
+
+```
+notice: [review_request] #53 from "helium-1" waits for your review "cli: whoami": leep review show 53
+notice: [note] #246 by "zen-2" "wire shape" on "crates/leep-cli/src/client.rs" (your "crates/leep-cli"): leep note show 246
+```
+
+Unless an answer the command got already carried them, the CLI asks the
+server once after the command (`GET /v1/notices?addressed=true`, at most
+every 10 seconds per working copy, giving up after 3 seconds and then not
+asking again for 5 minutes, so offline commands stay fast). `--json` and
+`LEEP_NOTICE_LEVEL=off` ask nothing; a failed ask never changes the command's
+output or exit code. `review inbox`, `review show`, `note list` and `note
+show` mark what they print as shown.
 
 ### Context
 
