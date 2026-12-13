@@ -275,6 +275,102 @@ fn notes_anchor_and_judge_where_the_working_copy_is() {
     assert_eq!(q.get("ref"), None);
 }
 
+/// A writer whose working copy is behind its ref anchors a note at the
+/// ref's head (ADR 0115), so the listing, judged at the base, used to call
+/// the writer's own fresh note STALE. When a path note is stale at the
+/// base, the listing asks again at the ref: a note current there is shown
+/// NEWER (the working copy is behind), not STALE. Nothing stale at the
+/// base, or an explicit `--ref`, asks once.
+#[test]
+fn a_note_newer_than_the_base_is_not_stale() {
+    let mock = Mock::start();
+    let [c1, _] = seed(&mock);
+    let client = Client::new(&mock.url);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path());
+    let r = Remote {
+        client: &client,
+        cache: &cache,
+        base: Some(c1),
+        target_ref: "main",
+        json: false,
+    };
+    assert_eq!(note::run(&r, &on_path("a.txt", false)).unwrap(), 0);
+    assert_eq!(note::run(&r, &on_path("a.txt", false)).unwrap(), 0);
+    let list = |a: ListArgs| note::run(&r, &NoteCmd::List(a)).unwrap();
+    let path = || ListArgs {
+        path: Some("a.txt".into()),
+        ..Default::default()
+    };
+
+    // Nothing stale at the base: one query.
+    mock.data
+        .lock()
+        .unwrap()
+        .notes_stale_at
+        .insert(c1.to_string(), vec![]);
+    list(path());
+    assert_eq!(
+        std::mem::take(&mut mock.data.lock().unwrap().note_queries).len(),
+        1
+    );
+
+    // Both stale at the base; note 1 current at main: asked again at main,
+    // with the same filters.
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.notes_stale_at.insert(c1.to_string(), vec![1, 2]);
+        d.notes_stale_at.insert("main".into(), vec![2]);
+    }
+    list(path());
+    let qs = std::mem::take(&mut mock.data.lock().unwrap().note_queries);
+    assert_eq!(qs.len(), 2, "{qs:?}");
+    assert_eq!(qs[0].get("ref"), Some(&c1.to_string()));
+    assert_eq!(qs[1].get("ref").map(String::as_str), Some("main"));
+    assert_eq!(qs[1].get("path").map(String::as_str), Some("a.txt"));
+
+    // `--ref` given: judged there only.
+    list(ListArgs {
+        target_ref: Some("@".into()),
+        ..path()
+    });
+    assert_eq!(
+        std::mem::take(&mut mock.data.lock().unwrap().note_queries).len(),
+        1
+    );
+}
+
+/// A mistake in `note add` shows a usage line with the anchor choices and
+/// the title as the only other thing needed: `--at` and the rest are
+/// optional and say so.
+#[test]
+fn note_add_usage_names_the_anchor_choices() {
+    let mock = Mock::start();
+    let dir = tempfile::tempdir().unwrap();
+    for args in [&["note", "add", "-t", "x"][..], &["note", "add", "a.txt"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_leep"))
+            .current_dir(dir.path())
+            .env("LEEP_SERVER", &mock.url)
+            .env_remove("LEEP_TOKEN")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("leep note add PATH [--planned] -t TITLE")
+                && err.contains("leep note add (--changeset REV | --on-ref REF | --review ID)"),
+            "{args:?}: {err}"
+        );
+        assert!(!err.contains("--at"), "{args:?}: {err}");
+    }
+    let help = leep(&mock, &["note", "add", "--help"]);
+    assert!(
+        help.contains("Usage: leep note add PATH [--planned]"),
+        "{help}"
+    );
+}
+
 /// `--planned` needs a PATH, and the anchors exclude each other.
 #[test]
 fn note_add_anchor_flags_conflict() {

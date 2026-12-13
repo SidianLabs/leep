@@ -24,7 +24,7 @@ over it. `LEEP_NO_VERSION_CHECK=1` in the server's environment silences it.
 | Variable | Meaning |
 |---|---|
 | `LEEP_SERVER` | Server URL, e.g. `http://127.0.0.1:7070` (required) |
-| `LEEP_TOKEN` | Bearer token. A `read` token makes the agent read-only |
+| `LEEP_TOKEN` | Bearer token (default: the one `leep auth login` stored for this server). A `read` token makes the agent read-only |
 | `LEEP_AUTHOR` | Author on commits (default `$USER`, else `agent`) |
 | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION` | Recorded as `agent.model` / `agent.session` on every commit |
 | `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Optional defaults for `agent.prompt` / `agent.tests` |
@@ -80,8 +80,11 @@ ref defaults to `main`, so the ref goes on each call):
    editing. Its `paths` replace the session's scope; it keeps the
    claims. (`leep_session_start` declares a session without the pack;
    use it to change `claims`, which `leep_task_start` does not take.)
+   The review ref need not exist yet: until the first land creates it,
+   the result says so and the pack is `main`'s (`leep_context` alike).
 2. Read with `leep_list_files`, `leep_read_file`, `leep_search`,
-   `leep_log` and `leep_blame`, each with `rev` set to the review ref.
+   `leep_log` and `leep_blame`, each with `rev` set to the review ref
+   (to `main` while the review ref does not exist yet).
 3. `leep_commit_and_land` with the whole new content of each file,
    `target_ref` the review ref, `base` the id the files were read at,
    a fresh `request_id`, and `create_ref: true` the first time.

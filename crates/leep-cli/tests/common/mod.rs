@@ -115,6 +115,9 @@ pub struct Data {
     /// Judge note staleness only at refs, as a server before ADR 0115: a
     /// `ref=` that is a changeset id is 404.
     pub notes_refs_only: bool,
+    /// Staleness by the `ref=` a listing sends: the ids stale there; a
+    /// `ref` not named leaves every note's staleness unknown.
+    pub notes_stale_at: HashMap<String, Vec<u64>>,
     /// Advertise `blob-batch` in `GET /v1/ready` and answer `POST
     /// /v1/blobs/batch` (ADR 0111). Off, the mock is an older server.
     pub batch: bool,
@@ -1783,7 +1786,13 @@ async fn list_notes(
             q.get("changeset")
                 .is_none_or(|c| n.anchor.kind == "changeset" && *c == n.anchor.value)
         })
-        .map(|(i, n)| note_entry(i as u64 + 1, n))
+        .map(|(i, n)| {
+            let mut e = note_entry(i as u64 + 1, n);
+            if let Some(stale) = q.get("ref").and_then(|r| d.notes_stale_at.get(r)) {
+                e.stale = Some(stale.contains(&e.id));
+            }
+            e
+        })
         .collect();
     Ok(Json(NotesResponse { notes, next: None }))
 }

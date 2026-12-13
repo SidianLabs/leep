@@ -2430,24 +2430,34 @@ fn task_start_answers_live_work_owners_and_history() {
         json!({ "task": "Make `parse_x` faster" }),
     ));
     assert_eq!(r["session"]["scope"], json!(["src/x/a.rs"]), "{r}");
-    // A pack the server cannot give after the session is declared is
-    // reported beside the session, not as a failed call.
+    // A review ref that does not exist yet (the flow MCP.md gives: name
+    // your own review ref, the first land creates it) answers main's
+    // pack and says how the ref gets made, rather than "Context
+    // unavailable ... call leep_context in about 1s", which no retry fixes.
     let r = call(
         &b,
         "leep_task_start",
-        json!({ "task": "Port it", "ref": "nope" }),
+        json!({ "task": "Port it", "ref": "review/port-it" }),
     );
     let st = data(&r);
     assert_eq!(st["created"], false, "resumed: {st}");
-    assert!(
-        st["context"].is_null() && st["context_error"].is_string(),
-        "{st}"
-    );
+    assert_eq!(st["context"]["ref"], "main", "{st}");
+    assert!(st.get("context_error").is_none(), "{st}");
     let t = text(&r);
+    assert!(!t.contains("Context unavailable"), "{t}");
     assert!(
-        t.contains("Context unavailable") && t.contains("call leep_context"),
+        t.contains(r#"Ref "review/port-it" does not exist yet"#)
+            && t.contains("create_ref: true")
+            && t.contains(r#"the context below is "main"'s"#),
         "{t}"
     );
+    let r = call(
+        &b,
+        "leep_context",
+        json!({ "task": "Port it", "ref": "review/port-it" }),
+    );
+    assert_eq!(data(&r)["ref"], "main");
+    assert!(text(&r).contains("does not exist yet"), "{}", text(&r));
 }
 
 /// Two agents given one task through `leep_task_start`, with no working

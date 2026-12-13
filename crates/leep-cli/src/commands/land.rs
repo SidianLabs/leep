@@ -89,6 +89,9 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 if let Some(key) = landed_session(ctx, base) {
                     outln!("{}", session_ended_line(&key));
                 }
+                if let Some(line) = still_targets_line(&ctx.wc.config.target_ref, &target_ref) {
+                    eprintln!("{line}");
+                }
             }
             Ok(0)
         }
@@ -201,6 +204,19 @@ fn landed_lines(
         ));
     }
     out
+}
+
+/// After `land --ref R` onto a ref other than the working copy's own,
+/// what a plain `leep land` will do next: newcomers took the working copy
+/// to follow R, and `leep status` still said `target main`.
+fn still_targets_line(wc_target: &str, landed_on: &str) -> Option<String> {
+    (!wc_target.is_empty() && wc_target != landed_on).then(|| {
+        format!(
+            "This working copy still targets {wc_target}: a plain `leep land` lands there. \
+             `leep land --ref {landed_on}` lands on {landed_on} again; `leep switch {landed_on}` \
+             makes it the working copy's target."
+        )
+    })
 }
 
 /// The agent session the landed commit records: the server ends that
@@ -787,6 +803,22 @@ mod tests {
         );
         assert_eq!(refused_changeset("changeset abc needs review: x"), None);
         assert_eq!(refused_changeset(&format!("changeset {id} is fine")), None);
+    }
+
+    #[test]
+    fn a_land_on_another_ref_says_where_the_next_land_goes() {
+        let l = still_targets_line("main", "review/x").unwrap();
+        assert!(
+            l.starts_with("This working copy still targets main: a plain `leep land` lands there."),
+            "{l}"
+        );
+        assert!(
+            l.contains("`leep land --ref review/x` lands on review/x again"),
+            "{l}"
+        );
+        assert!(l.contains("`leep switch review/x`"), "{l}");
+        assert_eq!(still_targets_line("main", "main"), None);
+        assert_eq!(still_targets_line("", "review/x"), None);
     }
 
     #[test]
