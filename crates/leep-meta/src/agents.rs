@@ -420,7 +420,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn postgres_passes_the_identity_contract() {
         let Some((s, _schema)) = crate::tests::pg_store("agents").await else {
-            eprintln!("skipping: LEEP_TEST_POSTGRES_URL is not set");
             return;
         };
         check_identity_contract(&*s.identity_store().unwrap()).await;

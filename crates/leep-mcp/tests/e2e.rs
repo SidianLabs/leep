@@ -2657,7 +2657,10 @@ fn review_request_and_inbox() {
     assert_eq!(all["requests"][0]["approved_by"], json!(["alice"]));
 
     // Answered requests never hide older ones still waiting: with a limit
-    // of one and the newest answered, the next page is read.
+    // of one and the newest answered, the next page is read. The two are
+    // siblings on refs of their own: stacked, the newer changeset would
+    // supersede the older request whenever the two fell in different
+    // seconds (as they do on a loaded machine), leaving nothing waiting.
     let approve = |id: &str| {
         Client::with_token(&url, Some("alice-t"))
             .add_review(
@@ -2675,7 +2678,8 @@ fn review_request_and_inbox() {
     for n in 2..4 {
         let r = commit(
             &agent,
-            json!({ "message": format!("topic {n}"), "target_ref": "topic",
+            json!({ "message": format!("topic {n}"), "target_ref": format!("topic-{n}"),
+                    "create_ref": true, "base": id,
                     "changes": [{ "path": "src/a.rs", "content": format!("fn a{n}() {{}}\n") }] }),
         );
         let id = data(&r)["landed"].as_str().unwrap().to_string();

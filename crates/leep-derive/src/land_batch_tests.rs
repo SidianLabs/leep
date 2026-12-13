@@ -346,14 +346,15 @@ pub(crate) fn log_steps(entries: &[RefLogEntry]) -> Vec<String> {
         .collect()
 }
 
+/// Poll `done` until it holds. The deadline only bounds a hang: on a
+/// loaded machine a step can take seconds, so it is a minute of wall clock,
+/// not a count of polls.
 pub(crate) async fn wait_for(mut done: impl FnMut() -> bool) {
-    for _ in 0..10_000 {
-        if done() {
-            return;
-        }
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "condition never held");
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    panic!("condition never held");
 }
 
 pub(crate) type Pending = tokio::task::JoinHandle<Result<LandResponse>>;
@@ -398,6 +399,57 @@ pub(crate) async fn queue_in_order(
 
 pub(crate) fn release(gate: &Gate) {
     gate.reads.send_replace(true);
+}
+
+/// Land `tips` on `main` all at once: the first `held` queued in this order
+/// behind a held head read ([`queue_in_order`]), so they make one batch
+/// however loaded the machine is, the rest free to arrive as they will
+/// (after `yields[i]` yields each). Left to the scheduler alone, a loaded
+/// machine ran such lands one after another and no batch of several formed.
+/// Returns every land's answer, the blocker's (a no-op land of `base`) too.
+async fn land_partly_held(
+    r: &Repo,
+    gate: &Gate,
+    base: ChangesetId,
+    tips: &[ChangesetId],
+    held: usize,
+    yields: &[usize],
+) -> BTreeMap<ChangesetId, String> {
+    let lands: Vec<_> = tips[..held].iter().map(|&cs| (cs, None)).collect();
+    let (blocker, queued) = queue_in_order(r, gate, base, &lands).await;
+    release(gate);
+    let free: Vec<_> = tips[held..]
+        .iter()
+        .zip(&yields[held..])
+        .map(|(&cs, &n)| {
+            let r = r.clone();
+            tokio::spawn(async move {
+                for _ in 0..n {
+                    tokio::task::yield_now().await;
+                }
+                (cs, outcome(&r.land(cs, "main").await))
+            })
+        })
+        .collect();
+    let mut got = BTreeMap::new();
+    got.insert(base, outcome(&blocker.await.unwrap()));
+    for (&(cs, _), t) in lands.iter().zip(queued) {
+        got.insert(cs, outcome(&t.await.unwrap()));
+    }
+    for t in free {
+        let (cs, answer) = t.await.unwrap();
+        got.insert(cs, answer);
+    }
+    got
+}
+
+/// Shuffle `tips` with `rng` and pick how many of them to hold: two at
+/// least, so every seed makes a batch of several.
+fn shuffle_and_hold(rng: &mut Rng, tips: &mut [usize]) -> usize {
+    for i in (1..tips.len()).rev() {
+        tips.swap(i, rng.below(i + 1));
+    }
+    2 + rng.below(tips.len() - 1)
 }
 
 /// The answers and ref log of landing `order` one at a time on a fresh
@@ -935,7 +987,7 @@ impl Rng {
 /// same answers, ref log and head.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn random_concurrent_lands_match_landing_in_turn() {
-    let (mut batched, mut conflicts) = (0, 0);
+    let mut conflicts = 0;
     for seed in 1..=30u64 {
         let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let agents = 2 + rng.below(14);
@@ -959,31 +1011,24 @@ async fn random_concurrent_lands_match_landing_in_turn() {
             }
             tips.push(script.len() - 1);
         }
-        let r = plain_repo();
-        let (_, ids) = build(&r, &script).await;
-        let tasks: Vec<_> = tips
-            .iter()
-            .map(|&i| {
-                let r = r.clone();
-                let cs = ids[i];
-                let yields = rng.below(4);
-                tokio::spawn(async move {
-                    for _ in 0..yields {
-                        tokio::task::yield_now().await;
-                    }
-                    (cs, outcome(&r.land(cs, "main").await))
-                })
-            })
-            .collect();
-        let mut got = BTreeMap::new();
-        for t in tasks {
-            let (cs, answer) = t.await.unwrap();
-            got.insert(cs, answer);
-        }
+        let held = shuffle_and_hold(&mut rng, &mut tips);
+        let yields: Vec<_> = tips.iter().map(|_| rng.below(4)).collect();
+        let (r, gate) = gated_repo();
+        let (base, ids) = build(&r, &script).await;
+        let tip_ids: Vec<_> = tips.iter().map(|&i| ids[i]).collect();
+        let got = land_partly_held(&r, &gate, base, &tip_ids, held, &yields).await;
         let batches = r.land_queues.batches.lock().unwrap().clone();
-        batched += batches.iter().filter(|b| b.len() > 1).count();
+        assert!(
+            batches.iter().any(|b| b.len() >= held),
+            "seed {seed}: the {held} held lands made one batch: {batches:?}"
+        );
         conflicts += got.values().filter(|a| a.starts_with("Conflicts")).count();
-        let order: Vec<ChangesetId> = batches.into_iter().flatten().collect();
+        // The blocker's no-op land moves nothing and logs nothing.
+        let order: Vec<ChangesetId> = batches
+            .into_iter()
+            .flatten()
+            .filter(|&cs| cs != base)
+            .collect();
         assert_eq!(order.len(), agents, "seed {seed}: every land in one batch");
         let index = |cs: ChangesetId| ids.iter().position(|&i| i == cs).unwrap();
         let seq_order: Vec<_> = order.iter().map(|&cs| (index(cs), None)).collect();
@@ -998,10 +1043,6 @@ async fn random_concurrent_lands_match_landing_in_turn() {
             "seed {seed}"
         );
     }
-    assert!(
-        batched > 10,
-        "lands were batched ({batched} batches of several)"
-    );
     assert!(conflicts > 5, "some lands conflicted ({conflicts})");
 }
 
@@ -1103,9 +1144,14 @@ async fn stored_history(r: &Repo, head: ChangesetId) -> Vec<String> {
 /// Staged batches store byte for byte what lands replayed straight into the
 /// stores, one at a time in the batches' order, store: the same changesets,
 /// rows, trees, answers, ref log and head.
+///
+/// A shuffled prefix of the lands is queued behind a held head read, so
+/// every seed makes at least one batch of several whatever the machine's
+/// load (left to the scheduler, a loaded machine ran the lands one after
+/// another and no batch formed). The rest arrive at once, free to join a
+/// batch or not; the oracle replays whatever order the batches took.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn staged_batches_store_what_unstaged_lands_store() {
-    let mut batched = 0;
     for seed in 1..=20u64 {
         let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1);
         let agents = 2 + rng.below(12);
@@ -1128,23 +1174,16 @@ async fn staged_batches_store_what_unstaged_lands_store() {
             }
             tips.push(script.len() - 1);
         }
-        let r = plain_repo();
-        let (_, ids) = build(&r, &script).await;
-        let tasks: Vec<_> = tips
-            .iter()
-            .map(|&i| {
-                let r = r.clone();
-                let cs = ids[i];
-                tokio::spawn(async move { (cs, outcome(&r.land(cs, "main").await)) })
-            })
-            .collect();
-        let mut got = BTreeMap::new();
-        for t in tasks {
-            let (cs, answer) = t.await.unwrap();
-            got.insert(cs, answer);
-        }
+        let held = shuffle_and_hold(&mut rng, &mut tips);
+        let (r, gate) = gated_repo();
+        let (base, ids) = build(&r, &script).await;
+        let tip_ids: Vec<_> = tips.iter().map(|&i| ids[i]).collect();
+        let got = land_partly_held(&r, &gate, base, &tip_ids, held, &vec![0; tips.len()]).await;
         let batches = r.land_queues.batches.lock().unwrap().clone();
-        batched += batches.iter().filter(|b| b.len() > 1).count();
+        assert!(
+            batches.iter().any(|b| b.len() >= held),
+            "seed {seed}: the {held} held lands made one batch: {batches:?}"
+        );
         let order: Vec<ChangesetId> = batches.into_iter().flatten().collect();
 
         let oracle = plain_repo();
@@ -1180,10 +1219,6 @@ async fn staged_batches_store_what_unstaged_lands_store() {
         );
         assert_stored(&r, head).await;
     }
-    assert!(
-        batched > 5,
-        "lands were batched ({batched} batches of several)"
-    );
 }
 
 /// Blob writes that fail while armed.
