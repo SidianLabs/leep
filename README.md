@@ -30,16 +30,21 @@ against the release's SHA-256 and installed into your user directory (no
 
 ```sh
 # macOS, Linux: into ~/.local/bin
-curl -fsSL https://leep.sidian.dev/dl/v1/releases/install.sh | sh
+export LEEP_TOKEN=...   # your Leep token, while the release site is private
+curl -fsSL -H "Authorization: Bearer $LEEP_TOKEN" \
+  https://leep.sidian.dev/dl/v1/releases/install.sh | sh
 ```
 
 ```powershell
 # Windows (PowerShell): into %LOCALAPPDATA%\Programs\leep\bin
-irm https://leep.sidian.dev/dl/v1/releases/install.ps1 | iex
+$env:LEEP_TOKEN = '...'   # your Leep token, while the release site is private
+irm https://leep.sidian.dev/dl/v1/releases/install.ps1 -Headers @{ Authorization = "Bearer $env:LEEP_TOKEN" } | iex
 ```
 
-While the release site is private, set `LEEP_TOKEN` first: the installers
-send it to the release site's own host and nowhere else. `LEEP_INSTALL_DIR`
+While the release site is private, the script itself needs the token
+header (without it the site answers `404` and nothing is installed), and
+the installers read `LEEP_TOKEN` for the archives: they send it to the
+release site's own host and nowhere else. `LEEP_INSTALL_DIR`
 picks another directory, `LEEP_VERSION` a given release. Then
 `leep upgrade` keeps both binaries current (`leep upgrade --check` only
 looks), and `leep` says, at most once a day, when it is older than the

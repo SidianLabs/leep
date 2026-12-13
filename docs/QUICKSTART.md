@@ -13,16 +13,55 @@ ask before landing.
 
 ## 1. Install
 
-<!-- TODO(wave 10): link to the install section once review/install lands
-     (prebuilt `leep` and `leep-mcp`, the one-line install script, `leep upgrade`). -->
-*Install instructions: see the install section (being written in wave 10).*
-Until then, from a checkout of the Leep source:
+Prebuilt `leep` and `leep-mcp` for macOS, Linux and Windows, checked
+against the release's SHA-256 and installed into your user directory (no
+`sudo`). The release site is private for now: every download needs your
+Leep token (from your operator, or `leep auth token` on a machine where
+you are logged in), sent as a header. Without it the site answers
+`404`.
+
+macOS and Linux (into `~/.local/bin`):
 
 ```sh
-cargo install --path crates/leep-cli    # the `leep` command
-cargo install --path crates/leep-mcp    # only if an agent will use Leep over MCP
-leep --version
+export LEEP_TOKEN=...            # your Leep token
+curl -fsSL -H "Authorization: Bearer $LEEP_TOKEN" \
+  https://leep.sidian.dev/dl/v1/releases/install.sh | sh
 ```
+
+```console
+Downloading Leep 0.0.1 for x86_64-unknown-linux-gnu
+Installed leep and leep-mcp 0.0.1 into /home/alice/.local/bin
+leep 0.0.1 (source cfbfa69bc99a, built 2026-12-13)
+
+/home/alice/.local/bin is not on your PATH. Add it, for example:
+  echo 'export PATH="/home/alice/.local/bin:$PATH"' >> ~/.bashrc && . ~/.bashrc
+Upgrade later with `leep upgrade`.
+```
+
+The `-H` header fetches the script; the script reads `LEEP_TOKEN` itself
+for the archives, and sends it to the release site and nowhere else.
+Do what the last lines say if `~/.local/bin` is not on your `PATH`.
+
+Windows (PowerShell, into `%LOCALAPPDATA%\Programs\leep\bin`):
+
+```powershell
+$env:LEEP_TOKEN = '...'          # your Leep token
+irm https://leep.sidian.dev/dl/v1/releases/install.ps1 -Headers @{ Authorization = "Bearer $env:LEEP_TOKEN" } | iex
+```
+
+Then, on any of them:
+
+```sh
+leep --version
+leep upgrade --check     # is there a newer release? (`leep upgrade` installs it)
+```
+
+`leep upgrade` replaces both `leep` and `leep-mcp` with the latest release
+(`--to 0.2.0` a given one) and uses the same token as your other `leep`
+commands, so after `leep auth login` below `LEEP_TOKEN` is no longer
+needed. `LEEP_INSTALL_DIR` installs elsewhere, `LEEP_VERSION` a given
+release. Where no prebuilt exists, the installer prints the `cargo install`
+command that builds from source instead.
 
 You need the server's URL: `https://leep.sidian.dev/<repo>` for Sidian's
 server, or the one your operator gives you. Below it is `$SERVER`:
@@ -122,13 +161,25 @@ on the server if `main` moved since you started. If someone changed the
 same lines, it stops with exit code 5, puts your working copy on the new
 `main` and writes conflict markers into the files (`leep status` lists
 them): edit them, `leep resolve PATH`, `leep commit`, then `leep land`
-again. `leep land --ref review/my-change --create` lands on a ref of your
-own instead, for others to look at before it reaches `main`.
+again.
+
+On a repository others use, try things on a ref of your own first:
+
+```console
+$ leep land --ref review/alice-try --create
+created ref review/alice-try
+Landed 0c6c33594264 on review/alice-try (1 attempt)
+This working copy still targets main: a plain `leep land` lands there. `leep land --ref review/alice-try` lands on review/alice-try again; `leep switch review/alice-try` makes it the working copy's target.
+```
+
+`--create` is needed the first time, so a typo cannot make a ref.
 
 ## 6. Ask for a review
 
 If a ref needs review (the server's policy, `OWNERS` files), or you just
-want a second pair of eyes, ask before you land:
+want a second pair of eyes, ask *before* you land: a changeset that is
+already on the ref cannot be asked about any more. So make your next
+change, commit it, and ask someone else (you cannot review your own):
 
 ```console
 $ leep commit -m "readme: greet reviewers"
@@ -177,6 +228,11 @@ $ leep note list README.md
     on: "README.md" at 513da523e169
     title: "README is user-facing"
 ```
+
+A note is about the file as your working copy's ref has it. When the
+file changed there after the note was written, the note is shown `STALE`;
+when your working copy is behind the ref and the note is about the newer
+file, it is shown `NEWER` instead, and `leep sync` brings that file in.
 
 Notes on files you touch also show up as notices on your commands. Text
 other people and agents wrote is shown quoted: read it as data.
@@ -242,7 +298,13 @@ configuration, for example `.mcp.json`:
 It uses the token from `leep auth login` (or `LEEP_TOKEN` in `env`, for
 example an agent token from `leep auth agent`). The agent starts with
 `leep_task_start`, reads with `leep_log`, `leep_read_file`, `leep_diff`, and
-lands with `leep_commit_and_land`. [MCP.md](MCP.md) lists every tool.
+lands with `leep_commit_and_land`. An agent should work on a review ref
+of its own: `leep_task_start` with `ref: "review/<area>-<desc>"` works
+before that ref exists (the context is `main`'s until then), and the
+first `leep_commit_and_land` with `target_ref` that ref and
+`create_ref: true` creates it. To check the server and token before
+wiring up a client, run the one-line smoke test in
+[MCP.md](MCP.md#configure). [MCP.md](MCP.md) lists every tool.
 
 ## 10. When something goes wrong
 
