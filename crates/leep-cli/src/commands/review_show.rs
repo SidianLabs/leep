@@ -15,6 +15,7 @@ use serde::Serialize;
 
 use super::diff::{diff_items, Item, PathFilter};
 use super::review::{path_state, status_lines_with};
+use super::review_range::Range;
 use super::review_request::entry_lines;
 use super::{print_json, Ctx, Remote};
 use crate::error::{CliError, ErrorKind, Result};
@@ -69,6 +70,10 @@ struct Out<'a> {
     diff: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     checkout: Option<&'a Scratch>,
+    /// Every changeset a land would add, when that is more than this one;
+    /// `stat` and `diff` then cover them all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    range: Option<&'a Range>,
 }
 
 /// A request number: `#N`, or digits short enough not to be meant as a
@@ -146,7 +151,20 @@ pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
     let reasons = super::review::reasons_if_rejected(r, &st);
     let all_paths = st.paths.len();
     st.paths.retain(|p| filter.matches(p.path.as_str()));
-    let parent = info.changeset.parents.first().copied();
+    // A request is about everything its land adds (stack entries, merges),
+    // so the stat and diff start where the change leaves the ref, not at
+    // the tip's parent. Best effort: without the range, the tip alone.
+    let range = super::review_range::landing_range(r, id, &target)
+        .ok()
+        .filter(|g| g.is_stack() && g.base.is_some());
+    let range_status = range
+        .as_ref()
+        .map(|g| super::review_range::statuses(r, g))
+        .unwrap_or_default();
+    let parent = match &range {
+        Some(g) => g.base,
+        None => info.changeset.parents.first().copied(),
+    };
     let resp = filter.apply(r.client.diff(parent.as_ref(), &id, None)?);
     let items = diff_items(r, &resp)?;
     let stat: Vec<FileStat> = items.iter().map(Item::stat).collect();
@@ -165,10 +183,14 @@ pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
             stat: &stat,
             diff,
             checkout: scratch.as_ref(),
+            range: range.as_ref(),
         })?;
         return Ok(0);
     }
     let mut lines = show_lines(&info, &requests, &st, &reasons, &stat);
+    if let Some(g) = &range {
+        lines.extend(range_lines(g, &range_status));
+    }
     if !filter.is_empty() {
         lines.push(format!(
             "(showing {} of {} changed paths: {})",
@@ -297,6 +319,33 @@ pub fn test_commands(root_files: &[&str]) -> Vec<String> {
     }
     if has("Makefile") {
         out.push("make test".to_string());
+    }
+    out
+}
+
+/// What `review show` adds when the land adds more than the changeset
+/// shown: each changeset with its review state, and that the stat and diff
+/// cover them all.
+pub fn range_lines(g: &Range, status: &[(ChangesetId, ReviewStatusResponse)]) -> Vec<String> {
+    let mut out = vec![
+        String::new(),
+        format!(
+            "A land adds {} to {}; the stat and diff cover them all{}:",
+            super::review_range::size_text(g),
+            g.target_ref,
+            g.base
+                .map_or_else(String::new, |b| format!(" (from {})", short(b)))
+        ),
+    ];
+    out.extend(super::review_range::entry_lines(g, status, 30));
+    let waiting = status.iter().filter(|(_, st)| !st.approved).count();
+    if waiting > 0 {
+        out.push(format!(
+            "{} of them {} not approved yet; `leep review approve` with the request or the \
+             top changeset approves them all.",
+            waiting,
+            if waiting == 1 { "is" } else { "are" }
+        ));
     }
     out
 }

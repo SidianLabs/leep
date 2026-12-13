@@ -181,9 +181,10 @@ fn landed_lines(
     attempts: u32,
     onto: Option<ChangesetId>,
 ) -> Vec<String> {
+    // The full id: scripts and agents pass it on (review requests, checks,
+    // notes), and a short one can become ambiguous later.
     let mut out = vec![format!(
-        "Landed {} on {target_ref}{} ({attempts} attempt{})",
-        short(landed),
+        "Landed {landed} on {target_ref}{} ({attempts} attempt{})",
         if rebased && landed == base {
             " (rebased)"
         } else {
@@ -806,7 +807,7 @@ mod tests {
         assert_eq!(
             landed_lines(a, b, true, "main", 1, Some(h)),
             [
-                format!("Landed {} on main (1 attempt)", short(a)),
+                format!("Landed {a} on main (1 attempt)"),
                 format!(
                     "rebased from {} onto {}: your changes are unchanged (a clean rebase by \
                      the server), so reviews of {} count",
@@ -819,7 +820,7 @@ mod tests {
         assert!(landed_lines(a, b, true, "main", 1, None)[1].contains("onto the head of main:"));
         assert_eq!(
             landed_lines(a, a, false, "main", 2, None),
-            [format!("Landed {} on main (2 attempts)", short(a))]
+            [format!("Landed {a} on main (2 attempts)")]
         );
     }
 

@@ -28,6 +28,7 @@ pub mod reset;
 pub mod resolve;
 pub mod restore;
 pub mod review;
+pub mod review_range;
 pub mod review_request;
 pub mod review_show;
 pub mod search;
