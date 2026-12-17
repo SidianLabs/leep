@@ -3261,7 +3261,12 @@ A first repack of millions of loose objects takes hours, and the inodes come
 back only when it finishes (after the fence and cleanup):
 [LeepInodesLow](RUNBOOKS.md#leepinodeslow) has the measured times.
 
-GC and repack may overlap; a blob GC deletes during a repack stays deleted.
+GC and repack may overlap. Live blobs are safe, and a blob GC deletes stays
+deleted, with one exception: if a repack is just then deleting the loose copies
+it packed, it can put the blob back, stored and readable, until the next `gc`
+deletes it. Versions before 2026-12-17 could also leave a blob behind that GC
+deleted as a repack published its pack. When a blob has to be gone for good, run
+`gc` once more with no repack running.
 GC deletes a packed blob by appending a line to `packs/tombstones`. A repack
 leaves those blobs out of every pack it writes, and drops the lines of the
 packs it replaces. Reads of packed blobs decode a delta chain (at most 32
