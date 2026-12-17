@@ -288,6 +288,38 @@ async fn a_land_touching_my_files_is_named() {
     assert!(all.overlaps.iter().all(|n| n.level != "landed"), "{all:?}");
 }
 
+/// `POST /v1/merge` records no session, so a merge of `main` into my branch
+/// is my session's base and is not on `main`'s first-parent chain. What it
+/// brought in is in my work already; only a later land is news.
+#[tokio::test]
+async fn lands_a_merge_brought_in_are_not_named() {
+    let r = repo();
+    let base = land_many(&r, "root", 1, "README").await;
+    let (branch, _) = commit(&r, "ada", "a-1", &[base], &["src/b.rs"]).await;
+    let main = land_many(&r, "bo", 5, "src/a.rs").await;
+    let merge = Changeset {
+        parents: vec![branch, main],
+        author: "ada".into(),
+        timestamp: 1_700_000_000,
+        message: "Merge main".into(),
+        changes: BTreeMap::new(),
+        extra: BTreeMap::new(),
+    };
+    let merge = r.create_changeset_by(merge, Some("ada")).await.unwrap();
+    let (_, n) = commit(&r, "ada", "a-1", &[merge], &["src/a.rs"]).await;
+    assert!(n.iter().all(|n| n.level != "landed"), "{n:?}");
+
+    let newer = land_many(&r, "cy", 1, "src/a.rs").await;
+    let id = mine_id(&r, "ada").await;
+    let all = r.session_overlaps(id).await.unwrap().overlaps;
+    let landed: Vec<_> = all
+        .iter()
+        .filter(|n| n.level == "landed")
+        .map(|n| n.changeset)
+        .collect();
+    assert_eq!(landed, [Some(newer)], "{all:?}");
+}
+
 async fn mine_id(r: &Repo, who: &str) -> u64 {
     r.sessions(&crate::sessions::SessionQuery {
         principal: Some(who.into()),
