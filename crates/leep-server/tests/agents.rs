@@ -908,3 +908,88 @@ async fn delegated_reviewers_count_until_revoked() {
     let narrowed = server(&repo, auth_with(true, &[], true, false));
     assert!(listed(call(&narrowed, Method::GET, &uri, PLAIN, vec![]).await).is_empty());
 }
+
+fn claims_of(token: &str) -> serde_json::Value {
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1).unwrap();
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .unwrap();
+    serde_json::from_slice(&raw).unwrap()
+}
+
+/// Revoking a token by its id ends the verdicts of the tokens below it, as
+/// revoking its name does, whatever a crash or an older server left of the
+/// two rows a delegated verdict writes.
+#[tokio::test]
+async fn revoking_an_id_ends_the_verdicts_below_it() {
+    use leep_core::review::*;
+    let (app, repo) = app_and_repo();
+    let grants = |name: &str| serde_json::json!({ "name": name, "review": true, "spawn": true });
+    let lead = child(&app, ORCH, grants("lead")).await;
+    let below = child(&app, &lead, grants("rev")).await;
+    let beside = child(&app, ORCH, grants("rev")).await;
+    let base = commit(&app, PLAIN, vec![], "base").await;
+    assert_eq!(land(&app, PLAIN, base, "main").await.status, StatusCode::OK);
+    let id = commit(&app, PLAIN, vec![base], "f").await;
+    let uri = format!("/v1/changesets/{id}/reviews");
+    let approve = serde_json::json!({ "verdict": "approve", "comment": "" });
+    for t in [&below, &beside] {
+        let body = approve.to_string().into_bytes();
+        let r = call(&app, Method::POST, &uri, t, body).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    let jti = |t: &str| claims_of(t)["jti"].as_str().unwrap().to_string();
+    let counted = |revoked: Vec<String>| {
+        let list: Vec<&str> = revoked.iter().map(String::as_str).collect();
+        let next = server(&repo, auth_with(true, &list, true, true));
+        let uri = uri.clone();
+        async move {
+            let r = call(&next, Method::GET, &uri, PLAIN, vec![]).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+            let mut names: Vec<String> = r
+                .of::<ReviewsResponse>()
+                .reviews
+                .into_iter()
+                .map(|e| e.review.reviewer)
+                .collect();
+            names.sort();
+            names
+        }
+    };
+    let by_lead = vec![format!("jti:{}", jti(&lead))];
+    let both = ["orch/lead/rev", "orch/rev"];
+    assert_eq!(counted(vec![]).await, both);
+    assert_eq!(counted(vec!["jti:0".into()]).await, both);
+    assert_eq!(counted(by_lead.clone()).await, ["orch/rev"]);
+
+    // A token of the same name whose ancestors were written and which then
+    // crashed: the verdict that stands keeps its own.
+    let key = delegated_ancestors_key("later");
+    let row = DelegatedAncestors {
+        jti: "later".into(),
+        ancestors: vec!["other".into()],
+    };
+    let meta = repo.meta();
+    meta.put_derived(DELEGATED_ANCESTORS_KIND, &key, row.encode().into())
+        .await
+        .unwrap();
+    assert_eq!(counted(by_lead.clone()).await, ["orch/rev"]);
+    assert_eq!(counted(vec!["jti:other".into()]).await, both);
+
+    // A reviewer row without one, as an older server writes it: the read
+    // works, and the verdict ends by its own id or by name, not by the id
+    // of a token above it.
+    let older = DelegatedReviewer {
+        name: "orch/lead/rev".into(),
+        expires: i64::MAX,
+        jti: "older".into(),
+    };
+    let key = delegated_reviewer_key(&older.name);
+    meta.put_derived(DELEGATED_REVIEWER_KIND, &key, older.encode().into())
+        .await
+        .unwrap();
+    assert_eq!(counted(by_lead).await, both);
+    assert_eq!(counted(vec!["jti:older".into()]).await, ["orch/rev"]);
+    assert_eq!(counted(vec!["orch/lead".into()]).await, ["orch/rev"]);
+}

@@ -103,6 +103,38 @@ impl DelegatedReviewer {
     }
 }
 
+/// Derived-data kind holding the tokens a delegated reviewer's token
+/// descends from, so that revoking one of them by id ends its verdicts too.
+/// Keyed by the reviewing token's id ([`delegated_ancestors_key`]) and never
+/// changed: a row is true of its token whatever becomes of the
+/// [`DelegatedReviewer`] row naming it.
+pub const DELEGATED_ANCESTORS_KIND: &str = "delegated-reviewer-ancestors-v1";
+
+/// The signed tokens above a reviewing token. Persisted with postcard
+/// (field order is part of the format, see FORMATS.md).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedAncestors {
+    /// The reviewing token's `jti`.
+    pub jti: String,
+    /// The `jti`s above it, root first; never empty.
+    pub ancestors: Vec<String>,
+}
+
+impl DelegatedAncestors {
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("delegated ancestors encoding cannot fail")
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+}
+
+/// The [`DELEGATED_ANCESTORS_KIND`] key of the token `jti`.
+pub fn delegated_ancestors_key(jti: &str) -> crate::Hash {
+    crate::Hash::of_object("delegated-reviewer-ancestors", jti.as_bytes())
+}
+
 /// The [`DELEGATED_REVIEWER_KIND`] key of `name`.
 pub fn delegated_reviewer_key(name: &str) -> crate::Hash {
     crate::Hash::of_object("delegated-reviewer", name.as_bytes())
@@ -190,6 +222,28 @@ mod tests {
         };
         assert_eq!(w.encode()[6], 2);
         assert_eq!(Review::decode(&w.encode()).unwrap(), w);
+    }
+
+    #[test]
+    fn delegated_row_encodings_are_stable() {
+        let r = DelegatedReviewer {
+            name: "a/b".into(),
+            expires: 7,
+            jti: "xy".into(),
+        };
+        // Length-prefixed strings; the expiry is a zigzag varint.
+        assert_eq!(r.encode(), b"\x03a/b\x0e\x02xy");
+        assert_eq!(DelegatedReviewer::decode(&r.encode()).unwrap(), r);
+        let a = DelegatedAncestors {
+            jti: "xy".into(),
+            ancestors: vec!["p".into(), "q".into()],
+        };
+        assert_eq!(a.encode(), b"\x02xy\x02\x01p\x01q");
+        assert_eq!(DelegatedAncestors::decode(&a.encode()).unwrap(), a);
+        assert_eq!(
+            delegated_ancestors_key("xy"),
+            crate::Hash::of_object("delegated-reviewer-ancestors", b"xy")
+        );
     }
 
     #[test]

@@ -385,8 +385,9 @@ What operators should know:
 - `jti:<id>` revokes one token and every token below it. A name revokes every
   token of that name and below. Children issued before every server was
   upgraded to a version that records this are reached by name only, until
-  they expire (a day by default, 30 at most). To end the review verdicts of
-  a token's children too, list the name.
+  they expire (a day by default, 30 at most). Their review verdicts end
+  with them; a verdict stored by a server from before that is ended by name,
+  not by the id of a token above.
 - Removing the root entry from the tokens file, letting it expire, or
   taking away its `spawn` ends every identity below it on the next request
   (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.

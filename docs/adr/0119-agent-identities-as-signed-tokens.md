@@ -64,9 +64,18 @@ carries `ancestors`, the `jti`s of the signed tokens above it, root first (at
 most 8, the nesting limit), and a token is revoked when any of them is
 listed. The claim is optional: a token with nothing above it has none, older
 servers ignore it, and a child issued before it, or by a server that does not
-write it yet, is reached by name only, until it expires. The
-`delegated-reviewer-v1` row still holds the reviewing token's own `jti`
-alone, so to end the verdicts of a whole subtree, list its name.
+write it yet, is reached by name only, until it expires.
+
+The same goes for the verdicts of those tokens. The `delegated-reviewer-v1`
+row has no room for the ids and postcard cannot add a field, so a second
+row, `delegated-reviewer-ancestors-v1`, holds them, keyed by the reviewing
+token's `jti` and not by its name: a row is then true of its token for good,
+and a crash after writing one for a newer token of the same name leaves the
+older token's in place. It is written first, so a crash between the two leaves
+a row nobody reads. One small row stays per token that reviewed. A verdict
+stored by an older server has no such row, so revoking an ancestor by id does
+not end it; its name does. Like the first row, it speaks for the token of that
+name that expires last.
 
 **Delegated reviewers.** A delegated identity's verdict is stored like any
 review, keyed by its name. When one is posted with a token holding the
