@@ -43,6 +43,8 @@ pub struct Map {
     to_git: HashMap<ChangesetId, ObjectId>,
     to_leep: HashMap<ObjectId, (ChangesetId, Origin)>,
     unsynced: bool,
+    #[cfg(test)]
+    room: Option<usize>,
 }
 
 impl Map {
@@ -88,6 +90,8 @@ impl Map {
             to_git,
             to_leep,
             unsynced: false,
+            #[cfg(test)]
+            room: None,
         })
     }
 
@@ -130,17 +134,36 @@ impl Map {
     /// of another would be lost at the next open.
     fn append(&mut self, line: &str) -> std::io::Result<()> {
         if self.torn {
+            // Not synced here: the next `sync` covers it, and a half line
+            // that comes back after a power loss is cut off by `open`.
             self.file.set_len(self.len)?;
             self.file.seek(SeekFrom::Start(self.len))?;
             self.torn = false;
         }
         self.unsynced = true;
-        if let Err(e) = self.file.write_all(line.as_bytes()) {
+        if let Err(e) = self.write_line(line.as_bytes()) {
             self.torn = true;
             return Err(e);
         }
         self.len += line.len() as u64;
         Ok(())
+    }
+
+    #[cfg(not(test))]
+    fn write_line(&mut self, line: &[u8]) -> std::io::Result<()> {
+        self.file.write_all(line)
+    }
+
+    /// As on a disk with `room` bytes left, when a test says so.
+    #[cfg(test)]
+    fn write_line(&mut self, line: &[u8]) -> std::io::Result<()> {
+        match self.room.take() {
+            Some(n) if n < line.len() => {
+                self.file.write_all(&line[..n])?;
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+            _ => self.file.write_all(line),
+        }
     }
 
     /// Make every recorded entry durable.
@@ -213,9 +236,15 @@ mod tests {
         let path = dir.path().join("map");
         let mut m = Map::open(&path).unwrap();
         m.insert(id(1), oid(1), Origin::Exported).unwrap();
-        // What `write_all` leaves when the disk fills mid-line.
-        m.file.write_all(b"0202020202").unwrap();
-        m.torn = true;
+        let whole = std::fs::metadata(&path).unwrap().len();
+        // Twice: the second failure comes while the first half line is there.
+        for room in [10, 70] {
+            m.room = Some(room);
+            assert!(m.insert(id(2), oid(2), Origin::Imported).is_err());
+            assert_eq!(m.git(&id(2)), None);
+            let now = std::fs::metadata(&path).unwrap().len();
+            assert_eq!(now, whole + room as u64);
+        }
         m.insert(id(3), oid(3), Origin::Imported).unwrap();
         m.insert(id(2), oid(2), Origin::Imported).unwrap();
         m.sync().unwrap();
