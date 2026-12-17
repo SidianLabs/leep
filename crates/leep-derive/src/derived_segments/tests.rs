@@ -1742,6 +1742,36 @@ async fn a_stale_handle_still_reads_right_values() {
     assert_eq!(stale.derived_count(), 0);
 }
 
+/// Why `RETIRE_AFTER` must exceed `REFRESH`: with rows deleted at once, as
+/// the testing options do, another process misses them until its manifest is
+/// `REFRESH` old. A soak's `gc` failed that way, with `root_tree missing`.
+#[tokio::test(start_paused = true)]
+async fn rows_deleted_at_once_are_missed_until_the_next_refresh() {
+    let r = repo();
+    let ids = build(&r, None).await;
+    let other = fresh(&r);
+    other
+        .segments()
+        .family(FAMILY_CHANGESET_V2)
+        .apply(read_manifest(&r, FAMILY_CHANGESET_V2).await.unwrap().0)
+        .await
+        .unwrap();
+    let opts = CompactOptions::small(Mode::Retire);
+    assert_eq!(opts.retire_after, Duration::ZERO);
+    let hook = feature_hook(Arc::default());
+    let mut st = CompactState::default();
+    for _ in 0..2 {
+        pass(&r, &opts, &mut st, Some(&hook)).await;
+    }
+    let keys: Vec<Hash> = ids.iter().map(|i| i.0).collect();
+    let missed = |rows: Vec<Option<Bytes>>| rows.iter().filter(|v| v.is_none()).count();
+    let read = || other.meta().get_derived_many("root_tree", &keys);
+    tokio::time::advance(view::REFRESH - Duration::from_secs(1)).await;
+    assert!(missed(read().await.unwrap()) > 0);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(missed(read().await.unwrap()), 0);
+}
+
 /// In mode build a family's rows are listed again only once they grew by
 /// `seal_rows` times its columns or `list_every` passed.
 #[tokio::test(start_paused = true)]
