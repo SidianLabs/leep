@@ -921,6 +921,16 @@ impl TreeView {
         })
     }
 
+    /// The tree of every subdirectory.
+    pub(crate) fn dirs(&self) -> impl Iterator<Item = Hash> + '_ {
+        self.index.iter().filter_map(|&(_, _, entry)| {
+            // `scan` checked the entry: a tag, 1 for a directory, then a hash.
+            let (tag, rest) = self.bytes[entry as usize..].split_first()?;
+            let hash = rest.first_chunk::<32>()?;
+            (*tag == 1).then_some(Hash(*hash))
+        })
+    }
+
     /// About the memory it holds, for cache accounting.
     pub(crate) fn size(&self) -> usize {
         self.bytes.len() + 12 * self.index.len()
