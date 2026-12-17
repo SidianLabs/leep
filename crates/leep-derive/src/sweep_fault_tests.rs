@@ -1013,6 +1013,15 @@ impl crate::gc::Clock for Ticking {
 /// stalled delete must not take the changeset then.
 #[tokio::test(start_paused = true)]
 async fn a_changeset_delete_held_past_the_lease_spares_a_later_child() {
+    for sent in [false, true] {
+        held_changeset_delete(sent).await;
+    }
+}
+
+/// `sent`: the stalled delete had left the first sweep, and takes effect as
+/// late as the next one waits for. The writer is then told that the parent
+/// is gone, never that its child is stored.
+async fn held_changeset_delete(sent: bool) {
     let origin = tokio::time::Instant::now();
     let shared: Arc<dyn MetaStore> = Arc::new(
         leep_core::memory::MemoryMetaStore::new()
@@ -1069,9 +1078,28 @@ async fn a_changeset_delete_held_past_the_lease_spares_a_later_child() {
     let clock = Ticking(t + fence + 62, tokio::time::Instant::now());
     changeset_sweep::condemn(&r, &o, &clock).await.unwrap();
     tokio::time::sleep(o.fence + Duration::from_secs(1)).await;
+    let late = tokio::spawn({
+        let (shared, wait) = (shared.clone(), o.fence - Duration::from_secs(1));
+        async move {
+            if sent {
+                tokio::time::sleep(wait).await;
+                let n = shared
+                    .delete_changesets(&[victim], crate::gc_unreachable::PER_CHANGESET_KINDS)
+                    .await
+                    .unwrap();
+                assert_eq!(n, 1, "it had something to take");
+            }
+        }
+    });
     changeset_sweep::collect(&r, &o, &clock).await.unwrap();
-    let child = child.await.unwrap().expect("the parent is kept");
+    late.await.unwrap();
     assert!(first.await.unwrap().is_err());
+    let child = child.await.unwrap();
+    if sent {
+        assert_eq!(child, None, "stored on a deleted parent");
+        return;
+    }
+    let child = child.expect("the parent is kept");
     for id in [victim, child] {
         assert!(
             shared.get_changeset(&id).await.unwrap().is_some(),

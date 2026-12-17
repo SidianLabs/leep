@@ -280,10 +280,11 @@ pub async fn while_held<T>(
 /// A delete announced and not settled belongs to a run that stopped or lost
 /// its lease: under the lease no other run is at work. Its last request may
 /// not have been applied yet, so nobody may be told the delete is over. That
-/// run sent nothing after this one took the lease ([`while_held`]), so a
-/// fence from then is enough: the fence is already the longest a request may
-/// act on what it read (ADR 0012). It is counted on this process's own clock,
-/// so clocks of two hosts are never compared.
+/// run sent nothing after this one took the lease ([`while_held`]), so it has
+/// had a fence by the end of the wait. The fence is an allowance here, not a
+/// bound: it comes from the servers' timeouts, which do not limit a disk or a
+/// bucket (ADR 0012, "Deletes that outlive their run"). It is counted on this
+/// process's own clock, so clocks of two hosts are never compared.
 pub(crate) struct Leftovers {
     since: tokio::time::Instant,
     fence: Duration,
@@ -308,7 +309,7 @@ impl Leftovers {
         }
         let left = self.fence.saturating_sub(self.since.elapsed());
         if !left.is_zero() {
-            tracing::info!(
+            tracing::warn!(
                 wait = ?left,
                 "an earlier run stopped inside a delete; waiting a fence before settling it"
             );
