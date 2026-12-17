@@ -1415,3 +1415,101 @@ async fn a_collect_alone_clears_the_delete_of_a_killed_sweep() {
         }
     }
 }
+
+/// A land's copy is not always new: an attempt that stored it and moved
+/// nothing leaves it behind, and the land sent again makes the same one. A
+/// sweep that is deleting it then must not take it from under the ref, nor
+/// the copies below it when a stack of two lands.
+#[tokio::test(start_paused = true)]
+async fn a_copy_left_by_an_earlier_attempt_is_kept_when_the_ref_moves_to_it() {
+    for (rebase_onto, stack) in [(false, 1), (false, 2), (true, 1)] {
+        let origin = tokio::time::Instant::now();
+        let meta: Arc<dyn MetaStore> = Arc::new(
+            leep_core::memory::MemoryMetaStore::new()
+                .with_lease_clock(Arc::new(move || origin.elapsed().as_millis() as i64)),
+        );
+        let blobs: Arc<dyn BlobStore> = Arc::new(leep_core::memory::MemoryBlobStore::new());
+        let r = Repo::new(blobs.clone(), meta.clone());
+        let base = try_commit(&r, None, "base", "0", None).await.unwrap();
+        assert_eq!(try_land(&r, base, None).await, Some(base));
+        let head = try_commit(&r, Some(base), "head", "1", None).await.unwrap();
+        assert_eq!(try_land(&r, head, None).await, Some(head));
+        let mut stacked = vec![try_commit(&r, Some(base), "a", "2", None).await.unwrap()];
+        if stack == 2 {
+            stacked.push(
+                try_commit(&r, Some(stacked[0]), "b", "3", None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let cs = *stacked.last().unwrap();
+        // Another ref keeps the change itself.
+        meta.cas_ref("work", None, Some(cs)).await.unwrap();
+        // The copies, stored and named by no ref: each changeset of the
+        // stack onto the copy below it, as the land makes them.
+        let rebase = |from, onto| {
+            let r = &r;
+            async move {
+                let leep_core::api::RebaseResponse::Rebased { id } =
+                    r.rebase(from, onto).await.unwrap()
+                else {
+                    panic!("conflicts")
+                };
+                id
+            }
+        };
+        let mut copies = Vec::new();
+        if rebase_onto {
+            copies.push(rebase(head, cs).await);
+        } else {
+            let mut onto = head;
+            for c in &stacked {
+                onto = rebase(*c, onto).await;
+                copies.push(onto);
+            }
+        }
+        let copy = *copies.last().unwrap();
+
+        let (o, t) = (opts(), later());
+        changeset_sweep::condemn(&r, &o, &TestClock::at(t))
+            .await
+            .unwrap();
+        for c in &copies {
+            assert!(is_condemned_for_test(&r, *c).await, "stack {stack}");
+        }
+        tokio::time::sleep(o.fence).await;
+        let plan = FaultPlan::new(1);
+        plan.script(
+            Op::DeleteChangesets,
+            1,
+            Fault::Delay(Duration::from_secs(5)),
+        );
+        let sweeper = Repo::new(
+            blobs.clone(),
+            Arc::new(FaultyMetaStore::new(meta.clone(), plan.clone())),
+        );
+        let collect = tokio::spawn({
+            let (o, at) = (o.clone(), t + o.fence.as_secs() as i64 + 1);
+            async move { changeset_sweep::collect(&sweeper, &o, &TestClock::at(at)).await }
+        });
+        while plan.calls(Op::DeleteChangesets) == 0 {
+            assert!(!collect.is_finished());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let answer = if rebase_onto {
+            let moved = r.rebase_onto("main", cs, base, None, None).await;
+            format!("{moved:?}")
+        } else {
+            format!("{:?}", r.land(cs, "main").await)
+        };
+        collect.await.unwrap().unwrap();
+        assert_eq!(meta.get_ref("main").await.unwrap(), Some(copy), "{answer}");
+        for c in copies {
+            assert!(
+                meta.get_changeset(&c).await.unwrap().is_some(),
+                "rebase_onto {rebase_onto}, stack {stack}: main reaches {c}, \
+                 which the sweep deleted; {answer}"
+            );
+        }
+    }
+}

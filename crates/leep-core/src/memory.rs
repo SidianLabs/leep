@@ -2886,7 +2886,7 @@ mod tests {
     /// A store without review requests says so, and its calls refuse.
     #[tokio::test]
     async fn stores_without_review_requests_refuse_them() {
-        let store = DefaultChain(MemoryMetaStore::new());
+        let store = DefaultChain::new();
         assert!(!store.supports_review_requests());
         let f = ReviewRequestFilter::default();
         assert!(store.list_review_requests(&f).await.is_err());
@@ -2901,7 +2901,7 @@ mod tests {
     /// A store without leases says so, and its lease calls refuse.
     #[tokio::test]
     async fn stores_without_leases_refuse_lease_calls() {
-        let store = DefaultChain(MemoryMetaStore::new());
+        let store = DefaultChain::new();
         assert!(!store.supports_leases());
         let timing = LeaseTiming {
             ttl: std::time::Duration::from_secs(2),
@@ -2911,8 +2911,31 @@ mod tests {
     }
 
     /// Forwards everything but `cas_ref_logged_chain`, so the trait's
-    /// default (consecutive swaps) is what runs.
-    struct DefaultChain(MemoryMetaStore);
+    /// default (consecutive swaps) is what runs. `conflict_at` makes that
+    /// call of `cas_ref_logged` (1-based) answer `Conflict` and move nothing.
+    struct DefaultChain(MemoryMetaStore, ConflictAt);
+
+    #[derive(Default)]
+    struct ConflictAt {
+        call: std::sync::atomic::AtomicUsize,
+        at: usize,
+    }
+
+    impl DefaultChain {
+        fn new() -> Self {
+            Self(MemoryMetaStore::new(), ConflictAt::default())
+        }
+
+        fn conflict_at(at: usize) -> Self {
+            Self(
+                MemoryMetaStore::new(),
+                ConflictAt {
+                    at,
+                    ..Default::default()
+                },
+            )
+        }
+    }
 
     #[async_trait]
     impl MetaStore for DefaultChain {
@@ -2939,6 +2962,14 @@ mod tests {
             new: Option<ChangesetId>,
             ctx: &RefUpdateContext,
         ) -> Result<bool> {
+            let call = self
+                .1
+                .call
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if call == self.1.at {
+                return Err(crate::Error::Conflict("injected".into()));
+            }
             self.0.cas_ref_logged(name, expected, new, ctx).await
         }
         async fn find_lands(
@@ -2981,7 +3012,7 @@ mod tests {
     /// deletes nothing.
     #[tokio::test]
     async fn a_wrapper_that_does_not_forward_deletes_refuses_them() {
-        let store = DefaultChain(MemoryMetaStore::new());
+        let store = DefaultChain::new();
         let cs = Changeset {
             parents: vec![],
             author: "t".into(),
@@ -3001,7 +3032,7 @@ mod tests {
     /// refuses such rows and stores nothing. It takes a changeset with none.
     #[tokio::test]
     async fn a_store_that_cannot_insert_once_refuses_such_rows() {
-        let store = DefaultChain(MemoryMetaStore::new());
+        let store = DefaultChain::new();
         let cs = Changeset {
             parents: vec![],
             author: "t".into(),
@@ -3026,6 +3057,48 @@ mod tests {
 
     #[tokio::test]
     async fn the_default_ref_chain_meets_the_contract() {
-        check_ref_chain_log(&DefaultChain(MemoryMetaStore::new())).await;
+        check_ref_chain_log(&DefaultChain::new()).await;
+    }
+
+    /// The default chain stops part way when a later step's swap conflicts:
+    /// that is `Ok` with the steps that applied, never `Conflict`, which
+    /// would tell a land that nothing moved. A conflict on the first step is
+    /// still a conflict.
+    #[tokio::test]
+    async fn the_default_chain_reports_a_later_conflict_as_a_partial_move() {
+        for (at, want) in [(2, Ok(1)), (1, Err(()))] {
+            let store = DefaultChain::conflict_at(at);
+            let mut ids = Vec::new();
+            for n in 0..3 {
+                let cs = Changeset {
+                    parents: vec![],
+                    author: "t".into(),
+                    timestamp: n,
+                    message: format!("step {n}"),
+                    changes: BTreeMap::new(),
+                    extra: BTreeMap::new(),
+                };
+                ids.push(store.put_changeset(&cs).await.unwrap());
+            }
+            // Past the counter, so call 1 is the chain's first step.
+            assert!(store.0.cas_ref("x", None, Some(ids[0])).await.unwrap());
+            let step = |new| RefStep {
+                new: Some(new),
+                ctx: RefUpdateContext::new("land"),
+            };
+            let chain = [step(ids[1]), step(ids[2])];
+            let got = store.cas_ref_logged_chain("x", Some(ids[0]), &chain).await;
+            match want {
+                Ok(n) => {
+                    assert_eq!(got.unwrap(), n, "conflict at call {at}");
+                    assert_eq!(store.get_ref("x").await.unwrap(), Some(ids[n]));
+                }
+                Err(()) => {
+                    let e = got.unwrap_err();
+                    assert!(matches!(e, crate::Error::Conflict(_)), "{e}");
+                    assert_eq!(store.get_ref("x").await.unwrap(), Some(ids[0]));
+                }
+            }
+        }
     }
 }
