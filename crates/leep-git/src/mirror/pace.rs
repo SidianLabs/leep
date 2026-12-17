@@ -263,8 +263,10 @@ mod tests {
     #[test]
     fn answers_about_limits_are_told_from_other_refusals() {
         let ask = |status, hs: &[(&str, &str)]| {
-            let hs: Vec<(String, String)> =
-                hs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+            let hs: Vec<(String, String)> = hs
+                .iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect();
             asked_to_wait(
                 status,
                 move |n| hs.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone()),
@@ -273,7 +275,10 @@ mod tests {
             .map(|d| d.as_secs())
         };
         assert_eq!(ask(429, &[("retry-after", "42")]), Some(42));
-        let spent = [("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1500")];
+        let spent = [
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", "1500"),
+        ];
         assert_eq!(ask(403, &spent), Some(500));
         assert_eq!(ask(403, &[("x-ratelimit-remaining", "17")]), None);
         assert_eq!(ask(429, &[]), Some(60));

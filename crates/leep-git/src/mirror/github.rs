@@ -625,12 +625,7 @@ impl Mirror<'_> {
         }
     }
 
-    fn sync_pull_reviews(
-        &mut self,
-        i: usize,
-        l: ChangesetId,
-        cfg: &GitHubConfig,
-    ) -> Result<()> {
+    fn sync_pull_reviews(&mut self, i: usize, l: ChangesetId, cfg: &GitHubConfig) -> Result<()> {
         let api = self.github.as_deref().expect("checked");
         let name = self.refs[i].spec.leep.clone();
         let branch = self.refs[i]
@@ -912,7 +907,7 @@ mod tests {
             _ => "{}".into(),
         }
         });
-        let c = GitHubClient::new(&url, Some("tok".into()), Duration::from_secs(5)).unwrap();
+        let c = GitHubClient::new(&url, Some("tok".into()), Duration::from_secs(5), 100).unwrap();
         let checks = c.commit_checks("acme", "app", "abc").unwrap();
         let by = |n: &str| checks.iter().find(|c| c.name == n).unwrap().clone();
         assert_eq!(checks.len(), 3);
