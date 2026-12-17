@@ -370,6 +370,32 @@ impl MetaStore for FaultyMetaStore {
             .await
     }
 
+    async fn set_write_guard(&self, kind: &str, on: bool) -> Result<leep_core::WriteGuard> {
+        self.plan
+            .run(
+                Op::PutDerived,
+                self.inner.set_write_guard(kind, on),
+                |_, v| v,
+            )
+            .await
+    }
+
+    async fn write_guard(&self, kind: &str) -> Result<leep_core::WriteGuard> {
+        self.plan
+            .run(Op::GetDerived, self.inner.write_guard(kind), |_, v| v)
+            .await
+    }
+
+    async fn put_derived_declared(&self, kind: &str, rows: &[leep_core::DerivedRow]) -> Result<()> {
+        self.plan
+            .run(
+                Op::PutDerived,
+                self.inner.put_derived_declared(kind, rows),
+                |_, v| v,
+            )
+            .await
+    }
+
     async fn put_derived_if_absent(&self, kind: &str, key: &Hash, value: Bytes) -> Result<Bytes> {
         self.plan
             .run(
