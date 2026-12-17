@@ -879,6 +879,13 @@ naming the local commits it would leave behind. `--discard`, which needs
 `leep checkout ID` returns to it and `leep branch NAME ID` keeps it, until
 then no ref points at it.
 
+`leep switch` and `leep checkout` print the same kind of note when they leave
+a commit that is on no branch, and the working copy remembers the last 50.
+`leep branch --left` lists those still on no branch, each with the command
+that returns to it (`--json`: `left`, with `id`, `target_ref`, `timestamp` and
+`subject`). A commit that `leep reset` or `sync --discard` dropped is not
+listed.
+
 ## Conflict markers
 
 When a land, sync, merge, cherry-pick, revert or stash apply cannot merge a
