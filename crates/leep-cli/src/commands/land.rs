@@ -5,7 +5,8 @@ use std::fs;
 
 use clap::Args;
 use leep_core::api::{
-    error_code, Conflict, LandId, LandRequest, LandResponse, ReviewStatusResponse, FEATURE_LAND_ID,
+    error_code, Conflict, LandId, LandRequest, LandResponse, ReviewStatusResponse, SessionEntry,
+    FEATURE_LAND_ID,
 };
 use leep_core::changeset::EXTRA_AGENT_SESSION;
 use leep_core::outln;
@@ -86,8 +87,11 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 for line in landed_lines(landed, base, rebased, &target_ref, attempts, onto) {
                     outln!("{line}");
                 }
-                if let Some(key) = landed_session(ctx, base) {
-                    outln!("{}", session_ended_line(&key));
+                if let Some(line) = landed_session(ctx, base)
+                    .and_then(|key| session_of(ctx, &key))
+                    .and_then(|s| session_ended_line(&s, base, landed))
+                {
+                    outln!("{line}");
                 }
                 if let Some(line) = still_targets_line(&ctx.wc.config.target_ref, &target_ref) {
                     eprintln!("{line}");
@@ -231,16 +235,41 @@ fn landed_session(ctx: &Ctx, base: ChangesetId) -> Option<String> {
         .cloned()
 }
 
-/// Said after a land that may end the lander's session, which would
-/// otherwise end silently: its claims stop warning anyone. The server
-/// ends it only when the landed commit is the session's newest, and the
-/// land's answer does not say, so this hedges.
-fn session_ended_line(key: &str) -> String {
-    format!(
-        "Session {key} ends with this land if this was its newest commit: others no \
-         longer see its scope or claims. Still working? Run `leep session start` again; \
-         what you leave out is kept"
-    )
+/// The caller's session of `key` as the server has it now, best effort:
+/// `None` from a server without sessions too.
+fn session_of(ctx: &Ctx, key: &str) -> Option<SessionEntry> {
+    let query = [
+        ("mine", "true".into()),
+        ("session", key.to_string()),
+        ("all", "true".into()),
+        ("limit", "1".into()),
+    ];
+    ctx.client
+        .sessions(&query)
+        .ok()?
+        .sessions
+        .into_iter()
+        .next()
+}
+
+/// Said after a land that ended the lander's session, which would
+/// otherwise end silently: its claims stop warning anyone. The server ends
+/// it just after answering the land, when the landed commit is its newest,
+/// so a live session whose head is that commit counts as ended too.
+fn session_ended_line(s: &SessionEntry, base: ChangesetId, landed: ChangesetId) -> Option<String> {
+    let ending = s.ended.is_none() && s.head == Some(base);
+    if !ending && s.landed_as != Some(landed) {
+        return None;
+    }
+    let key = &s.session;
+    Some(if s.origin == "inferred" {
+        format!("Session {key} ends with this land; your next commit starts it again")
+    } else {
+        format!(
+            "Session {key} ends with this land: others no longer see its scope or claims. \
+             Still working? Run `leep session start` again; what you leave out is kept"
+        )
+    })
 }
 
 /// The changeset a `needs review` refusal names (`changeset <id> needs
@@ -824,9 +853,42 @@ mod tests {
 
     #[test]
     fn a_land_that_ends_the_session_says_how_to_go_on() {
-        let l = session_ended_line("chrome-1-17");
-        assert!(l.contains("Session chrome-1-17 ends with this land"), "{l}");
-        assert!(l.contains("`leep session start` again"), "{l}");
+        let id = |b: &[u8]| ChangesetId(Hash::of_blob(b));
+        let (base, landed, newer) = (id(b"base"), id(b"landed"), id(b"newer"));
+        let session = |v: serde_json::Value| -> SessionEntry {
+            let mut s = serde_json::json!({
+                "id": 1, "principal": "p", "session": "chrome-1-17",
+                "origin": "declared", "state": "active", "created": 1, "last_seen": 1,
+            });
+            s.as_object_mut()
+                .unwrap()
+                .extend(v.as_object().unwrap().clone());
+            serde_json::from_value(s).unwrap()
+        };
+        let line = |v| session_ended_line(&session(v), base, landed);
+
+        // Ended by this land, or about to be: the land hook runs after the answer.
+        for v in [
+            serde_json::json!({ "state": "landed", "ended": 2, "landed_as": landed, "head": base }),
+            serde_json::json!({ "head": base }),
+        ] {
+            let l = line(v).unwrap();
+            assert!(l.contains("Session chrome-1-17 ends with this land"), "{l}");
+            assert!(l.contains("`leep session start` again"), "{l}");
+        }
+        // Nobody started this one, so there is nothing to start again.
+        let l = line(serde_json::json!({ "origin": "inferred", "head": base })).unwrap();
+        assert!(l.contains("your next commit starts it again"), "{l}");
+        assert!(!l.contains("session start"), "{l}");
+
+        // It has newer work, or ended some other way: this land ended nothing.
+        for v in [
+            serde_json::json!({ "head": newer }),
+            serde_json::json!({ "state": "abandoned", "ended": 2, "head": base }),
+            serde_json::json!({ "state": "landed", "ended": 2, "landed_as": newer, "head": newer }),
+        ] {
+            assert_eq!(line(v), None);
+        }
     }
 
     #[test]

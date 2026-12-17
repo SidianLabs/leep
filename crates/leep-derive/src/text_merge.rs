@@ -18,9 +18,20 @@
 //! The refinement is deterministic (no deadline), bounded by
 //! [`MAX_REFINE_LINES`] per region, and only runs on texts whose every line
 //! ends in a newline, so marker lines never share a line with content.
+//!
+//! diffy's line diff takes time quadratic in the differing lines and cannot
+//! be interrupted, so every merge is priced first, in steps counted from the
+//! texts alone ([`MergeWork`], ADR 0122), and refused if it costs too much.
+//! A deadline would make results depend on how busy the server is.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use diffy::{ConflictStyle, MergeOptions};
+use leep_core::{Error, Result as CoreResult};
 use similar::{capture_diff_slices, Algorithm, DiffOp};
+use tokio::sync::Semaphore;
 
 /// Most lines (base, ours and theirs together) a conflict region may have
 /// to be merged again line by line. Larger regions stay as diffy left them.
@@ -41,6 +52,185 @@ pub(crate) fn longest_marker_run(texts: &[&str]) -> usize {
     run
 }
 
+/// Most steps one file's merge may cost: at most about 5 seconds of one core,
+/// with the pricing. Two sides that each rewrite 11,000 lines into 11,000 others still merge.
+pub(crate) const MAX_FILE_STEPS: u64 = 1 << 28;
+
+/// Most steps all the files of one merge, rebase or land (its whole stack)
+/// may cost together.
+pub(crate) const MAX_OPERATION_STEPS: u64 = 1 << 29;
+
+/// The merge costs more than [`MAX_FILE_STEPS`], or than what its
+/// operation has left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TooCostly;
+
+/// What one operation's text merges have cost so far. One per request (and
+/// per attempt of a land), so whether a merge is refused depends only on its
+/// inputs. Clones share what is left.
+#[derive(Clone)]
+pub(crate) struct MergeWork {
+    left: Arc<AtomicU64>,
+}
+
+impl MergeWork {
+    pub(crate) fn new() -> Self {
+        Self::with_steps(MAX_OPERATION_STEPS)
+    }
+
+    pub(crate) fn with_steps(steps: u64) -> Self {
+        MergeWork {
+            left: Arc::new(AtomicU64::new(steps)),
+        }
+    }
+
+    /// Pay for merging `base`, `ours` and `theirs`, before doing it.
+    fn charge(&self, base: &str, ours: &str, theirs: &str) -> Result<(), TooCostly> {
+        // One operation's merges run one after another.
+        let left = self.left.load(Ordering::Relaxed);
+        let cost = merge_cost(base, ours, theirs, left.min(MAX_FILE_STEPS)).ok_or(TooCostly)?;
+        self.left.store(left - cost, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Steps it takes to merge the texts, or `None` if more than `limit`.
+/// Finding out never takes longer than a merge at the limit.
+fn merge_cost(base: &str, ours: &str, theirs: &str, limit: u64) -> Option<u64> {
+    // Splitting, hashing and copying the text.
+    let mut cost = (base.len() + ours.len() + theirs.len()) as u64 / 8;
+    if cost > limit {
+        return None;
+    }
+    let mut ids = LineIds::default();
+    let (b, o, t) = (ids.of(base), ids.of(ours), ids.of(theirs));
+    for side in [&o, &t] {
+        cost += diff_cost(&b, side, limit - cost)?;
+    }
+    Some(cost)
+}
+
+/// Numbers lines so that equal lines, and only those, have equal numbers.
+#[derive(Default)]
+struct LineIds<'a>(HashMap<&'a str, u32>);
+
+impl<'a> LineIds<'a> {
+    fn of(&mut self, text: &'a str) -> Vec<u32> {
+        text.split_inclusive('\n')
+            .map(|line| {
+                let next = self.0.len() as u32;
+                *self.0.entry(line).or_insert(next)
+            })
+            .collect()
+    }
+}
+
+/// Steps diffy's Myers diff of `a` and `b` takes, or `None` if more than
+/// `limit`. This is its first and dearest search, for the middle of the
+/// shortest edit script, without keeping the script. Each halving after it
+/// searches for a quarter of the steps twice over, plus runs of equal lines,
+/// which the last term covers.
+fn diff_cost(a: &[u32], b: &[u32], limit: u64) -> Option<u64> {
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[prefix..], &b[prefix..]);
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y);
+    let suffix = suffix.count();
+    let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+    let (n, m) = (a.len(), b.len());
+    if n == 0 || m == 0 {
+        return Some(0);
+    }
+    // At least this many lines are deleted or inserted, and a script of D
+    // edits is found after D/2 rounds: most hopeless merges end here.
+    if (lines_in_one_only(a, b) / 2).pow(2) > limit {
+        return None;
+    }
+    let delta = n as isize - m as isize;
+    let odd = delta & 1 == 1;
+    // No search goes past `sqrt(limit)` rounds: round d costs 2(d + 1).
+    let rounds = ((n + m).div_ceil(2) + 1).min(limit.isqrt() as usize + 2);
+    let mid = rounds as isize + 1;
+    let at = |k: isize| (k + mid) as usize;
+    // Furthest x reached on each diagonal, from the start and from the end.
+    let mut ahead = vec![0usize; 2 * rounds + 3];
+    let mut back = ahead.clone();
+    let mut cost = 0u64;
+    let done = |cost: u64, edits: isize| {
+        let runs = (n + m) as u64 * edits as u64 / 128;
+        Some(cost + runs).filter(|c| *c <= limit)
+    };
+    for d in 0..rounds as isize {
+        for k in (-d..=d).rev().step_by(2) {
+            let x = step(&ahead, at(k), k == -d, k == d);
+            let y = (x as isize - k) as usize;
+            let run = if x < n && y < m {
+                let pairs = a[x..].iter().zip(&b[y..]);
+                pairs.take_while(|(p, q)| p == q).count()
+            } else {
+                0
+            };
+            cost += run_cost(run);
+            ahead[at(k)] = x + run;
+            if odd && (k - delta).abs() < d && x + run + back[at(delta - k)] >= n {
+                return done(cost, 2 * d - 1);
+            }
+        }
+        for k in (-d..=d).rev().step_by(2) {
+            let x = step(&back, at(k), k == -d, k == d);
+            let y = (x as isize - k) as usize;
+            let run = if x < n && y < m {
+                let pairs = a[..n - x].iter().rev().zip(b[..m - y].iter().rev());
+                pairs.take_while(|(p, q)| p == q).count()
+            } else {
+                0
+            };
+            cost += run_cost(run);
+            back[at(k)] = x + run;
+            if !odd && (k - delta).abs() <= d && x + run + ahead[at(delta - k)] >= n {
+                return done(cost, 2 * d);
+            }
+        }
+        if cost > limit {
+            return None;
+        }
+    }
+    None
+}
+
+/// How many lines `a` and `b` have that the other lacks, in any order,
+/// counting repeats.
+fn lines_in_one_only(a: &[u32], b: &[u32]) -> u64 {
+    let ids = a.iter().chain(b).max().map_or(0, |&m| m as usize + 1);
+    let mut extra = vec![0i64; ids];
+    a.iter().for_each(|&l| extra[l as usize] += 1);
+    b.iter().for_each(|&l| extra[l as usize] -= 1);
+    extra.iter().map(|e| e.unsigned_abs()).sum()
+}
+
+/// Where the search enters diagonal `i`: from the neighbour that got
+/// further.
+fn step(reached: &[usize], i: usize, lowest: bool, highest: bool) -> usize {
+    if lowest || (!highest && reached[i - 1] < reached[i + 1]) {
+        reached[i + 1]
+    } else {
+        reached[i - 1] + 1
+    }
+}
+
+/// One step of the search, and the run of equal lines it follows: starting
+/// one costs far more than each line of it.
+fn run_cost(run: usize) -> u64 {
+    if run == 0 {
+        1
+    } else {
+        8 + run as u64 / 16
+    }
+}
+
 fn options(marker_len: usize) -> MergeOptions {
     let mut o = MergeOptions::new();
     o.set_conflict_style(ConflictStyle::Diff3)
@@ -52,21 +242,84 @@ fn options(marker_len: usize) -> MergeOptions {
 /// the text with diff3 conflict markers `marker_len` characters long
 /// (`<<<<<<< ours`, `||||||| original`, `=======`, `>>>>>>> theirs`).
 /// Regions the line-by-line pass resolves are merged in the marked text
-/// too, so it shows only real conflicts.
+/// too, so it shows only real conflicts. [`TooCostly`] when `work` cannot
+/// pay for the merge; nothing is merged then.
 pub(crate) fn merge3(
+    base: &str,
+    ours: &str,
+    theirs: &str,
+    marker_len: usize,
+    work: &MergeWork,
+) -> Result<Result<String, String>, TooCostly> {
+    work.charge(base, ours, theirs)?;
+    Ok(merge3_unpriced(base, ours, theirs, marker_len))
+}
+
+/// Most lines, and bytes, the three texts may have together to be merged on
+/// the async worker that asks: a few milliseconds at worst.
+const MAX_INLINE_LINES: usize = 2_000;
+const MAX_INLINE_BYTES: usize = 64 << 10;
+
+/// [`merge3`] for async callers: all but small merges run on a blocking
+/// thread under [`merge_permits`], so they hold no async worker.
+pub(crate) async fn merge3_async(
+    base: String,
+    ours: String,
+    theirs: String,
+    marker_len: usize,
+    work: &MergeWork,
+) -> CoreResult<Result<Result<String, String>, TooCostly>> {
+    let texts = [&base, &ours, &theirs];
+    let small = texts.iter().map(|t| t.len()).sum::<usize>() <= MAX_INLINE_BYTES
+        && texts.iter().flat_map(|t| t.lines()).count() <= MAX_INLINE_LINES;
+    if small {
+        return Ok(merge3(&base, &ours, &theirs, marker_len, work));
+    }
+    let permit = merge_permits()
+        .acquire_owned()
+        .await
+        .map_err(|e| Error::Other(format!("merge permits: {e}")))?;
+    let work = work.clone();
+    // The permit moves into the task, so a caller that gives up does not let
+    // another merge start beside this one.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        merge3(&base, &ours, &theirs, marker_len, &work)
+    })
+    .await
+    .map_err(|e| Error::Other(format!("text merge: {e}")))
+}
+
+/// Merges running at once, on blocking threads shared with other work
+/// (the filesystem blob store): half the cores, at least one.
+pub(crate) fn merge_permits() -> Arc<Semaphore> {
+    static PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    PERMITS
+        .get_or_init(|| {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            Arc::new(Semaphore::new((cores / 2).max(1)))
+        })
+        .clone()
+}
+
+fn merge3_unpriced(
     base: &str,
     ours: &str,
     theirs: &str,
     marker_len: usize,
 ) -> Result<String, String> {
     let texts = [base, ours, theirs];
+    let whole_lines = texts.iter().all(|t| t.is_empty() || t.ends_with('\n'));
     // Markers longer than any run in the texts parse unambiguously.
-    let len = marker_len.max(longest_marker_run(&texts) + 1);
+    let len = if whole_lines {
+        marker_len.max(longest_marker_run(&texts) + 1)
+    } else {
+        marker_len
+    };
     let marked = match options(len).merge(base, ours, theirs) {
         Ok(m) => return Ok(m),
         Err(marked) => marked,
     };
-    let whole_lines = texts.iter().all(|t| t.is_empty() || t.ends_with('\n'));
     let regions = if whole_lines {
         parse(&marked, len)
     } else {
@@ -293,7 +546,7 @@ mod tests {
     use super::*;
 
     fn m(base: &str, ours: &str, theirs: &str) -> Result<String, String> {
-        merge3(base, ours, theirs, DEFAULT_MARKER_LEN)
+        merge3(base, ours, theirs, DEFAULT_MARKER_LEN, &MergeWork::new()).unwrap()
     }
 
     #[test]
@@ -375,5 +628,110 @@ mod tests {
         let o = "1\n2x\n3x";
         let t = "1\n2x\n3";
         assert_eq!(m(b, o, t), diffy::merge(b, o, t));
+    }
+
+    fn numbered(n: usize, f: impl Fn(usize) -> String) -> String {
+        (0..n).map(|i| f(i) + "\n").collect()
+    }
+
+    fn xorshift(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+
+    /// S-10: two unrelated 40,000-line versions took 16 to 25 s.
+    #[test]
+    fn two_unrelated_huge_versions_are_refused() {
+        let b = numbered(40_000, |i| format!("b{i}"));
+        let o = numbered(40_000, |i| format!("o{i}"));
+        let t = numbered(40_000, |i| format!("t{i}"));
+        let work = MergeWork::new();
+        assert_eq!(
+            merge3(&b, &o, &t, DEFAULT_MARKER_LEN, &work),
+            Err(TooCostly)
+        );
+        // A small merge of the same operation still goes ahead.
+        let small = merge3("1\n2\n3\n", "0\n2\n3\n", "1\n2\n4\n", 7, &work);
+        assert_eq!(small, Ok(Ok("0\n2\n4\n".into())));
+    }
+
+    /// The same lines in another order: only the search itself can tell how
+    /// far apart the texts are.
+    #[test]
+    fn reordered_lines_are_refused_by_the_search() {
+        let n = 3_000;
+        let b = numbered(n, |i| i.to_string());
+        let o = numbered(n, |i| (i * 7 % n).to_string());
+        let cost = merge_cost(&b, &o, &b, u64::MAX >> 1).unwrap();
+        assert!(cost > 100_000, "{cost}");
+        assert_eq!(merge_cost(&b, &o, &b, cost / 2), None);
+        let work = MergeWork::with_steps(cost / 2);
+        assert_eq!(
+            merge3(&b, &o, &b, DEFAULT_MARKER_LEN, &work),
+            Err(TooCostly)
+        );
+    }
+
+    /// The limit is exact, so the answer never depends on how the search
+    /// was cut short.
+    #[test]
+    fn a_merge_is_refused_only_above_its_cost() {
+        let mut s = 0x9e37_79b9_7f4a_7c15;
+        for round in 0..300 {
+            let mut text = |max: u64| {
+                let (n, letters) = (xorshift(&mut s) % max, 1 + xorshift(&mut s) % 9);
+                (0..n)
+                    .map(|_| format!("{}\n", xorshift(&mut s) % letters))
+                    .collect::<String>()
+            };
+            let (b, o, t) = (text(60), text(60), text(60));
+            let cost = merge_cost(&b, &o, &t, MAX_FILE_STEPS).unwrap();
+            assert_eq!(merge_cost(&b, &o, &t, cost), Some(cost), "round {round}");
+            if cost > 0 {
+                assert_eq!(merge_cost(&b, &o, &t, cost - 1), None, "round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_operation_pays_for_all_its_files() {
+        let (b, o, t) = ("1\n2\n3\n4\n", "0\n2\n3\n4\n", "1\n2\n3\n5\n");
+        let cost = merge_cost(b, o, t, MAX_FILE_STEPS).unwrap();
+        let work = MergeWork::with_steps(2 * cost);
+        for _ in 0..2 {
+            assert!(merge3(b, o, t, 7, &work).is_ok());
+        }
+        assert_eq!(merge3(b, o, t, 7, &work), Err(TooCostly));
+    }
+
+    /// What people merge stays far below the limit.
+    #[test]
+    fn large_ordinary_merges_are_not_refused() {
+        // 100,000 lines, 1,000 edits a side.
+        let edit = |side: &str, at: usize| {
+            numbered(100_000, |i| {
+                if i % 100 == at {
+                    format!("{side}{i}")
+                } else {
+                    format!("line {i}")
+                }
+            })
+        };
+        let cost = merge_cost(
+            &edit("b", 100),
+            &edit("o", 0),
+            &edit("t", 50),
+            MAX_FILE_STEPS,
+        );
+        assert!(cost.unwrap() < MAX_FILE_STEPS / 8, "{cost:?}");
+        // A generated file both sides rebuilt: 10,000 lines, none kept.
+        let (b, o, t) = (
+            numbered(10_000, |i| format!("b{i}")),
+            numbered(10_000, |i| format!("o{i}")),
+            numbered(10_000, |i| format!("t{i}")),
+        );
+        assert!(merge_cost(&b, &o, &t, MAX_FILE_STEPS).is_some());
     }
 }
