@@ -842,7 +842,7 @@ enum Cmd {
         /// Delete only what was condemned at least this long ago. Must exceed
         /// the servers' --request-timeout plus their --meta-statement-timeout
         /// (Postgres) plus clock skew, and for --unreachable also a land
-        /// batch's 60 s and the index fence; give `gc` the servers' values of
+        /// batch's 60 s with the 60 s of its ref move, and the index fence; give `gc` the servers' values of
         /// those flags (or their LEEP_ variables). It refuses a fence that
         /// does not, unless --unsafe-fence.
         #[arg(long, global = true, default_value = "15m", value_parser = parse_grace)]

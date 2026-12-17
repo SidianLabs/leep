@@ -689,6 +689,18 @@ the next cron run may be refused once.
   safe: the deadline is checked again just before the swap, so the attempt
   moves nothing and answers 409, and a keyed land is then answered from its
   record when resent.
+- **A land's last step is bounded (amended 2026-12-17).** The deadline was
+  checked before the batch's flush, which takes as long as the store does,
+  and not after. A flush that stalled past the fence let a sweep that had
+  started meanwhile delete the unlanded stack, and the ref then moved onto
+  it. The ref move had no bound either: it waits for a connection and runs
+  several statements, where the fence allowed for one. Now the deadline is
+  checked after the flush, and a move is given up on after `MAX_MOVE_TIME`
+  (60 s), which rolls it back unless its commit was sent already. The land
+  batch term is `MAX_BATCH_LIFETIME + MAX_MOVE_TIME + statement timeout`,
+  which with the default timeouts stays below the request's. A move given up
+  on answers like any commit with an unknown outcome. Test:
+  `a_land_that_outlasts_the_fence_does_not_move_the_ref`.
 
 **The rest of the safety argument is section 3's.**
 - **Concurrent and forwarded lands.** Each batch attempt re-checks before

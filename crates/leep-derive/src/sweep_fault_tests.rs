@@ -995,11 +995,19 @@ async fn the_row_stamp_alone_keeps_a_changeset_condemned_during_a_slow_mark() {
     assert!(stored(&w, x).await);
 }
 
-/// A land whose blob writes stall past the sweep's fence: a sweep that
+/// A land whose blob writes, or whose ref move, stall past the sweep's fence: a sweep that
 /// started after the batch had looked for one deletes the changeset, which
 /// no ref reaches yet. The ref must not move onto it then.
 #[tokio::test(start_paused = true)]
-async fn a_land_whose_flush_outlasts_the_fence_does_not_move_the_ref() {
+async fn a_land_that_outlasts_the_fence_does_not_move_the_ref() {
+    for op in [Op::Put, Op::CasRef] {
+        for rebase_onto in [false, true] {
+            outlast_the_fence(op, rebase_onto).await;
+        }
+    }
+}
+
+async fn outlast_the_fence(op: Op, rebase_onto: bool) {
     let meta: Arc<dyn MetaStore> = Arc::new(leep_core::memory::MemoryMetaStore::new());
     let blobs: Arc<dyn BlobStore> = Arc::new(leep_core::memory::MemoryBlobStore::new());
     // As the server creates them: a land stores the trees.
@@ -1009,15 +1017,31 @@ async fn a_land_whose_flush_outlasts_the_fence_does_not_move_the_ref() {
     let cs = try_commit(&r, Some(base), "a", "1", None).await.unwrap();
     let o = opts();
     let plan = FaultPlan::new(1);
-    plan.script(Op::Put, 1, Fault::Delay(o.fence * 2));
+    plan.script(op, 1, Fault::Delay(o.fence * 2));
     let stalled = Repo::new(
         Arc::new(FaultyBlobStore::new(blobs, plan.clone())),
-        meta.clone(),
+        Arc::new(FaultyMetaStore::new(meta.clone(), plan.clone())),
     )
     .with_lazy_create_trees(true);
-    let land = tokio::spawn(async move { stalled.land(cs, "main").await });
+    if rebase_onto {
+        // Work of its own on the ref, to copy onto `cs`.
+        let own = try_commit(&r, Some(base), "own", "2", None).await.unwrap();
+        assert_eq!(try_land(&r, own, None).await, Some(own));
+    }
+    let land = tokio::spawn(async move {
+        if rebase_onto {
+            let moved = stalled.rebase_onto("main", cs, base, None, None).await;
+            moved.map(|m| format!("{m:?}"))
+        } else {
+            stalled.land(cs, "main").await.map(|l| format!("{l:?}"))
+        }
+    });
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(plan.calls(Op::Put), 1, "the land's flush is under way");
+    assert_eq!(
+        plan.calls(op),
+        1,
+        "{op:?} {rebase_onto}: the land is under way"
+    );
     let t = later();
     changeset_sweep::condemn(&r, &o, &TestClock::at(t))
         .await
@@ -1026,12 +1050,18 @@ async fn a_land_whose_flush_outlasts_the_fence_does_not_move_the_ref() {
     let swept = changeset_sweep::collect(&r, &o, &TestClock::at(t + o.fence.as_secs() as i64 + 1))
         .await
         .unwrap();
-    assert_eq!(swept.deleted, 1, "{swept:?}");
+    assert!(
+        meta.get_changeset(&cs).await.unwrap().is_none(),
+        "{swept:?}"
+    );
     let answer = land.await.unwrap();
     let head = meta.get_ref("main").await.unwrap().unwrap();
-    assert!(
-        meta.get_changeset(&head).await.unwrap().is_some(),
-        "main points at {head}, which the sweep deleted; the land answered {answer:?}"
-    );
+    for id in history(&r, head).await {
+        assert!(
+            meta.get_changeset(&id).await.unwrap().is_some(),
+            "main reaches {id}, which the sweep deleted; answered {answer:?}"
+        );
+    }
+    assert_ne!(head, cs);
     assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
 }

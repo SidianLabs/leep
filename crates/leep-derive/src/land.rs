@@ -55,6 +55,14 @@ pub const MIN_QUEUE_BATCHES: usize = 2;
 /// record, so none lands twice.
 pub const MAX_BATCH_LIFETIME: Duration = Duration::from_secs(60);
 
+/// How long one move of a ref may take from here, waiting for a connection
+/// and for other moves included: several statements, so the database's
+/// statement timeout does not bound it. A move given up on rolls back unless
+/// its commit was already sent. The last a batch can move a ref is therefore
+/// [`MAX_BATCH_LIFETIME`] and this after its fence read, plus that commit,
+/// and `gc --unreachable` checks its fence against the three.
+pub const MAX_MOVE_TIME: Duration = Duration::from_secs(60);
+
 /// Most unlanded changesets one land replays (#158). A replay runs on the
 /// ref's leader, ahead of every land queued behind it, and costs a rebase
 /// per member; a longer stack is refused up front, to be landed in pieces.
@@ -1132,7 +1140,7 @@ impl Repo {
     /// Two rescues, each of which may wait up to `DOOM_WAIT` (30 s) for a
     /// delete in progress, so one attempt can wait 60 s, past
     /// [`MAX_BATCH_LIFETIME`]. That is safe: the deadline is checked again
-    /// just before the swap, so a late attempt moves nothing and answers a
+    /// after the flush, just before the swap, so a late attempt moves nothing and answers a
     /// retryable error, and a keyed land is then answered from its record
     /// when resent (ADR 0059 section 11).
     async fn rescue_land(&self, cs: ChangesetId, head: Option<ChangesetId>) -> Result<()> {
@@ -1546,6 +1554,13 @@ impl Repo {
             // Whether an error came from the swap itself.
             let applied = match staging.flush(self).await {
                 Err(e) => Err((e, false)),
+                // A flush takes as long as the store does.
+                Ok(()) if started.elapsed() >= MAX_BATCH_LIFETIME => {
+                    for l in waiting.into_iter().map(|(l, _)| l).chain(lands) {
+                        l.answer(Err(past_deadline(target_ref)), attempt, false);
+                    }
+                    return;
+                }
                 Ok(()) => self
                     .commit_steps(target_ref, start, &steps)
                     .await
@@ -1785,16 +1800,27 @@ impl Repo {
         start: Option<ChangesetId>,
         steps: &[RefStep],
     ) -> Result<usize> {
-        if let [step] = steps {
-            self.meta()
-                .cas_ref_logged(target_ref, start, step.new, &step.ctx)
-                .await
-                .map(usize::from)
-        } else {
-            self.meta()
-                .cas_ref_logged_chain(target_ref, start, steps)
-                .await
-        }
+        let moved = async {
+            if let [step] = steps {
+                self.meta()
+                    .cas_ref_logged(target_ref, start, step.new, &step.ctx)
+                    .await
+                    .map(usize::from)
+            } else {
+                self.meta()
+                    .cas_ref_logged_chain(target_ref, start, steps)
+                    .await
+            }
+        };
+        // Not a `Conflict`, which would say that nothing moved.
+        tokio::time::timeout(MAX_MOVE_TIME, moved)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Storage(format!(
+                    "moving {target_ref:?} did not finish within {}s",
+                    MAX_MOVE_TIME.as_secs()
+                )))
+            })
     }
 
     /// What landing `cs` does on top of `head`: what one attempt of a lone
@@ -2478,6 +2504,9 @@ impl Repo {
             };
             let applied = match staging.flush(self).await {
                 Err(e) => Err(e),
+                Ok(()) if started.elapsed() >= MAX_BATCH_LIFETIME => {
+                    return Some(Err(past_deadline(target_ref)));
+                }
                 Ok(()) => self.commit_steps(target_ref, start, &[step]).await,
             };
             match applied {

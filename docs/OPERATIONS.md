@@ -2835,8 +2835,8 @@ condemns, waits `--fence` and collects.
   60 s, so the next run may be refused once.
 - **The fence is checked.** `gc` refuses a `--fence` that does not exceed
   the longest a writer can act on what it read: request timeout plus
-  statement timeout plus the flag's 10 s, a land batch's 60 s plus one
-  statement, and the index fence, plus a minute of skew. Blob GC checks
+  statement timeout plus the flag's 10 s, a land batch's 60 s plus the 60 s
+  its ref move may take plus one statement, and the index fence, plus a minute of skew. Blob GC checks
   the first term. `--unsafe-fence` overrides it, and is only safe while no
   server runs with those bounds. `--fence 0` still needs
   `--unsafe-no-fence`.
