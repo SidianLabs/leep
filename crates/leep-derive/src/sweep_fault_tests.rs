@@ -995,9 +995,10 @@ async fn the_row_stamp_alone_keeps_a_changeset_condemned_during_a_slow_mark() {
     assert!(stored(&w, x).await);
 }
 
-/// A land whose blob writes, or whose ref move, stall past the sweep's fence: a sweep that
-/// started after the batch had looked for one deletes the changeset, which
-/// no ref reaches yet. The ref must not move onto it then.
+/// A land whose blob writes, or whose ref move, stall past the sweep's
+/// fence: a sweep that started after the batch had looked for one deletes
+/// the changeset, which no ref reaches yet. The ref must not move onto it
+/// then.
 #[tokio::test(start_paused = true)]
 async fn a_land_that_outlasts_the_fence_does_not_move_the_ref() {
     for op in [Op::Put, Op::CasRef] {

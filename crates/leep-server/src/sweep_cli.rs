@@ -74,8 +74,7 @@ pub fn blob_fence_shortfall(fence: Duration, b: &ServerBounds) -> Option<String>
 /// Why `fence` does not cover the changeset sweep's bound (ADR 0059 §3 and
 /// §11): the longest of a request (timeout, statement, flag TTL), a land
 /// batch (its lifetime, one ref move and the commit that move had sent) and
-/// an index write window,
-/// plus skew.
+/// an index write window, plus skew.
 pub fn changeset_fence_shortfall(
     fence: Duration,
     b: &ServerBounds,
