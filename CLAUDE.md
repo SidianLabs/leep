@@ -59,9 +59,9 @@ For leaks, slow drift and long-history bugs, run a soak (`docs/OPERATIONS.md`,
   `#[serde(default)]` for new fields.
 - Silently resolve merge conflicts on the server.
 - Move Leep's `main` any other way than landing in Leep once the change's
-  checks pass. You may land your own finished work without waiting for a
-  review. Never merge a pull request on GitHub, and never push to GitHub
-  `main` or a `review/*` branch.
+  checks pass, and only after the coordinator says "land it" for the tip you
+  reported ("The review gate" below). Never merge a pull request on GitHub,
+  and never push to GitHub `main` or a `review/*` branch.
 - Delete a ref, change server settings or required checks, or land anything
   that touches auth, credentials or tokens, without the maintainer's
   agreement ([docs/PRODUCT.md](docs/PRODUCT.md), "How work is reviewed").
@@ -83,10 +83,24 @@ means the Leep ref unless it says GitHub. The flow, in full in
 1. `leep switch main`, then `leep switch -c review/<area>-<kebab-desc>`.
 2. Commit and `leep land` on the review ref. The mirror pushes it to the
    GitHub branch of the same name. A PR from it into `main` is optional.
-3. Answer any review by landing more commits on the review ref.
-4. Once the checks pass, squash and land on `main`, and close the PR, if
-   there is one, with `Landed as <sha>`. Delete the review ref
-   (`leep branch -D`) only when the maintainer agrees.
+3. Once the checks pass, report to the coordinator and leave the ref where
+   it is (below). Answer the review by landing more commits on the review
+   ref, then report the new tip.
+4. When the coordinator says "land it", squash and land on `main`, report
+   the changeset id, and close the PR, if there is one, with
+   `Landed as <sha>`. Delete the review ref (`leep branch -D`) only when the
+   maintainer agrees.
+
+**The review gate** ([docs/PRODUCT.md](docs/PRODUCT.md), "How work is
+reviewed"). Nothing lands on `main` without the coordinator's "land it",
+however small. The report names the ref, the full tip id, what ran and on
+which tree with cargo's own totals, what did not run, and `df -h /`. The
+coordinator checks the ref and its mirrored tip, and a reviewer agent reads
+the diff. Go on with other work meanwhile. If you must merge `main` before
+landing, say which paths it brought in and what you ran again. A change that
+describes a problem that is not public yet goes to the coordinator by mail
+and never onto the server before it lands, review refs, commit messages and
+notes included.
 
 **Squashing.** Use `leep land --squash` (`docs/CLI.md`, "Landing a branch as
 one changeset"):
