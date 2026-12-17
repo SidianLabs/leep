@@ -2160,7 +2160,10 @@ needs a rate. A file without them parses as before, and unknown fields are
 still refused. New flags and variables: `--rate-limit`/`LEEP_RATE_LIMIT`,
 `--rate-burst`/`LEEP_RATE_BURST`,
 `--max-concurrent-per-token`/`LEEP_MAX_CONCURRENT_PER_TOKEN`,
-`--read-max-body-bytes`/`LEEP_READ_MAX_BODY_BYTES`.
+`--read-max-body-bytes`/`LEEP_READ_MAX_BODY_BYTES`. A later optional field
+of entries with `"spawn": true` is `agents_limit_factor` (a whole number of at
+least 1, or `"unlimited"`), with the flag
+`--agents-limit-factor`/`LEEP_AGENTS_LIMIT_FACTOR`.
 
 ## Read class refusals (additive header, ADR 0060)
 

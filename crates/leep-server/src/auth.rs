@@ -193,6 +193,10 @@ pub struct TokenEntry {
     /// Largest request body, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_body: Option<Quota>,
+    /// What the agents below this entry may use together, in multiples of
+    /// the server-wide limits. Absent means `--agents-limit-factor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_limit_factor: Option<Quota>,
     /// When the token stops working: an RFC 3339 time with an offset, such
     /// as `2027-01-31T00:00:00Z`. Absent, it never expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -348,6 +352,7 @@ pub fn generate(name: &str, role: Role) -> Result<(String, TokenEntry), String> 
         burst: None,
         concurrency: None,
         max_body: None,
+        agents_limit_factor: None,
         expires: None,
         review: None,
         review_for: None,
@@ -411,7 +416,14 @@ impl Auth {
                 burst: t.burst,
                 concurrency: t.concurrency,
                 max_body: t.max_body,
+                agents_factor: t.agents_limit_factor,
             };
+            if t.agents_limit_factor.is_some() && t.spawn != Some(true) {
+                return Err(format!(
+                    "token {:?}: agents_limit_factor needs \"spawn\": true",
+                    t.name
+                ));
+            }
             limits
                 .validate()
                 .map_err(|e| format!("token {:?}: {e}", t.name))?;
@@ -627,6 +639,12 @@ impl Auth {
         }
         // A section of its own, only when used, so files without the field
         // keep the fingerprint they had before it existed.
+        let factors = all.iter().filter(|k| k.limits.agents_factor.is_some());
+        for k in factors {
+            c.section("token-agents-factor", 1)
+                .str(&k.name)
+                .opt_quota(k.limits.agents_factor);
+        }
         let expiring: Vec<&Known> = all
             .iter()
             .copied()
