@@ -255,3 +255,89 @@ fn author_falls_back_to_git_below_the_leep_settings() {
     assert!(home.git(wc, &["config", "--unset", "user.name"]));
     assert_eq!(home.effective(wc, &[]), pair("login", "login"));
 }
+
+#[test]
+fn land_require_ref_levels_and_refusal() {
+    let home = Home::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "base\n", FileKind::Regular)], &[]);
+    let dir = home.init(&mock);
+    let wc = dir.path();
+    let key = "land.require-ref";
+    let on = [("LEEP_LAND_REQUIRE_REF", "1")];
+    let off = [("LEEP_LAND_REQUIRE_REF", "0")];
+    let effective = |env: &[(&str, &str)]| {
+        let v: serde_json::Value =
+            serde_json::from_str(&home.ok_env(wc, env, &["--json", "config", key])).unwrap();
+        v["require_ref"].as_bool().unwrap()
+    };
+    let refused = |env: &[(&str, &str)]| {
+        let out = home.run_env(wc, env, &["land"]);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("does not name its ref"), "{err}");
+        assert!(err.contains("`leep land --ref main`"), "{err}");
+        err
+    };
+    home.commit_author(wc, 1);
+
+    // Off by default; each level wins over the ones below.
+    assert!(!effective(&[]) && effective(&on));
+    assert!(refused(&on).contains("LEEP_LAND_REQUIRE_REF"));
+    home.ok(wc, &["config", "--global", key, "true"]);
+    assert!(effective(&[]) && !effective(&off));
+    refused(&[]);
+    home.ok(wc, &["config", key, "false"]);
+    assert!(!effective(&[]) && effective(&on));
+    home.ok(wc, &["config", key, "true"]);
+    home.ok(wc, &["config", "--global", "--unset", key]);
+    assert!(refused(&[]).contains(".leep/config.json"));
+
+    // Not on or off is an error, never off.
+    for (env, args) in [
+        (&[("LEEP_LAND_REQUIRE_REF", "ture")][..], &["land"][..]),
+        (&[][..], &["config", key, "ture"][..]),
+    ] {
+        assert_eq!(home.run_env(wc, env, args).status.code(), Some(1));
+    }
+
+    // With the ref named it lands, and says where in both outputs.
+    let out = home.run_env(wc, &on, &["land", "--ref", "main"]);
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.lines()
+            .any(|l| l.starts_with("landing ") && l.ends_with(" on main")),
+        "{err}"
+    );
+    home.commit_author(wc, 2);
+    let v: serde_json::Value =
+        serde_json::from_str(&home.ok(wc, &["--json", "land", "--ref", "main"])).unwrap();
+    assert_eq!(v["target_ref"], "main");
+    assert_eq!(v["status"], "landed");
+}
+
+#[test]
+fn commit_warns_after_a_failed_switch() {
+    let home = Home::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "base\n", FileKind::Regular)], &[]);
+    let dir = home.init(&mock);
+    let wc = dir.path();
+    let commit = |n: &str| {
+        std::fs::write(wc.join("a.txt"), n).unwrap();
+        let out = home.run_env(wc, &[], &["commit", "-m", "m"]);
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let warning = "warning: the last switch, to review/x, failed; committing on main";
+    assert!(!commit("1\n").contains("warning"));
+    home.ok(wc, &["land"]);
+    assert_eq!(
+        home.run_env(wc, &[], &["switch", "review/x"]).status.code(),
+        Some(4)
+    );
+    assert_eq!(commit("2\n").lines().filter(|l| *l == warning).count(), 1);
+    home.ok(wc, &["land", "--ref", "main"]);
+    assert!(!commit("3\n").contains("warning"));
+}
