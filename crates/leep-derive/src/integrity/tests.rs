@@ -8,7 +8,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use leep_core::api::{Authorship, MergeRequest, MergeResponse, RebaseResponse};
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
-use leep_core::review::{Review, Verdict, REVIEW_KIND};
+use leep_core::review::{
+    Review, Verdict, DELEGATED_ANCESTORS_KIND, DELEGATED_REVIEWER_KIND, REVIEW_KIND,
+};
 use leep_core::signature::{key_id, Signature, SIGNATURE_KIND};
 use leep_core::{
     BlobStore, Changeset, ChangesetId, FileChange, FileKind, Hash, MetaStore, RepoPath, TreeEntry,
@@ -981,6 +983,15 @@ async fn attestations_and_bookkeeping_rows_are_checked_for_structure() {
     put_row(&w, REVIEW_KIND, &review_key, vec![0xFF]).await;
     put_row(&w, BLOB_CLAIM, &claim_key, vec![1, 2, 3]).await;
     put_row(&w, REBASED_ORIGIN_KIND, &w.copy.0, vec![5; 32]).await;
+    let good = leep_core::review::DelegatedReviewer {
+        name: "orch/rev".into(),
+        expires: 1,
+        jti: "id".into(),
+    };
+    let key = leep_core::review::delegated_reviewer_key(&good.name);
+    put_row(&w, DELEGATED_REVIEWER_KIND, &key, good.encode()).await;
+    put_row(&w, DELEGATED_REVIEWER_KIND, &review_key, good.encode()).await;
+    put_row(&w, DELEGATED_ANCESTORS_KIND, &key, vec![0xFF]).await;
     let r = run_verify(&w, &VerifyOptions::default()).await;
     let mut got: Vec<_> = r
         .problems
@@ -991,6 +1002,11 @@ async fn attestations_and_bookkeeping_rows_are_checked_for_structure() {
     assert_eq!(
         got,
         [
+            (
+                "bad_attestation",
+                "delegated-reviewer-ancestors-v1".to_string()
+            ),
+            ("bad_attestation", "delegated-reviewer-v1".to_string()),
             ("bad_attestation", "review-v1".to_string()),
             ("bad_attestation", "signature-v1".to_string()),
             ("bad_gc_row", "blob-claim-v1".to_string()),
