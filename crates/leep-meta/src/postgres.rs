@@ -1170,6 +1170,21 @@ pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> [String; 2] {
     }
 }
 
+/// How long setting or removing a write guard waits for its lock on
+/// `derived`, behind long writes, before it gives up.
+const GUARD_LOCK_TIMEOUT: &str = "5s";
+
+fn guard_lock_error(e: sqlx::Error) -> leep_core::Error {
+    // 55P03 lock_not_available: `lock_timeout` expired.
+    if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("55P03") {
+        return leep_core::Error::Conflict(format!(
+            "the write guard could not lock `derived` within {GUARD_LOCK_TIMEOUT}, behind a \
+             long write; nothing was changed, retry ({e})"
+        ));
+    }
+    storage(e)
+}
+
 #[async_trait]
 impl MetaStore for PostgresMetaStore {
     async fn put_changeset(&self, cs: &Changeset) -> Result<ChangesetId> {
@@ -1998,6 +2013,12 @@ impl MetaStore for PostgresMetaStore {
     /// [`put_derived_declared`](Self::put_derived_declared) makes.
     /// `CREATE TRIGGER` waits for the writes in progress, so once this
     /// returns every row of the kind is stored or will be refused.
+    ///
+    /// `CREATE TRIGGER` takes a SHARE ROW EXCLUSIVE lock on `derived`, which
+    /// waits for every write in progress and holds back the writes that come
+    /// after it; `DROP TRIGGER` takes ACCESS EXCLUSIVE, which holds back reads
+    /// too. So it waits for the lock [`GUARD_LOCK_TIMEOUT`] at most, and then
+    /// gives up having changed nothing.
     async fn set_write_guard(&self, kind: &str, on: bool) -> Result<WriteGuard> {
         let name = guard_name(kind)?;
         if (self.write_guard(kind).await? == WriteGuard::Set) != on {
@@ -2006,11 +2027,17 @@ impl MetaStore for PostgresMetaStore {
                 .begin()
                 .await
                 .map_err(storage)?;
+            sqlx::query(AssertSqlSafe(format!(
+                "SET LOCAL lock_timeout = '{GUARD_LOCK_TIMEOUT}'"
+            )))
+            .execute(&mut *tx)
+            .await
+            .map_err(storage)?;
             for s in guard_sql(kind, name, on) {
                 sqlx::query(AssertSqlSafe(s))
                     .execute(&mut *tx)
                     .await
-                    .map_err(storage)?;
+                    .map_err(guard_lock_error)?;
             }
             tx.commit().await.map_err(storage)?;
         }
