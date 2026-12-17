@@ -484,6 +484,10 @@ fn record_loaded(config: &RuntimeConfig, previous: Option<&str>) {
     for entry in impossible {
         tracing::warn!("signed.revoked: no token can match {entry}");
     }
+    // Not counted: an agent may really have such a name.
+    for id in config.auth.iter().flat_map(|a| a.bare_id_revocations()) {
+        tracing::warn!("signed.revoked: {id:?} looks like a token id; write \"jti:{id}\"");
+    }
 }
 
 /// Set `leep_tokens_expired` and `leep_tokens_expiring_soon` from the token

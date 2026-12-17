@@ -17,7 +17,7 @@ command's options with examples for the common ones.
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
 | Coordinate | `work` (`start`), `session` (`start`, `update`, `end`, `show`), `who`, `note` (`add`, `list`, `show`, `retract`, `report`, `endorse`), `watch`, `context`, `whoami`, `env` (`show`, `set`, `unset`, `export`), `agent` |
-| Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config`, `cache` (`status`, `prune`), `upgrade` |
+| Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config`, `cache` (`status`, `prune`), `completions`, `upgrade` |
 
 Global options, accepted by every command and listed only in `leep --help`:
 
@@ -1300,7 +1300,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_SERVER` | Server URL; `--server` overrides it, and it overrides `.leep/config.json`. |
   | `LEEP_TOKEN` | Bearer token; `--token` overrides it, and it overrides the agent environment's token file, `.leep/config.json` and the stored login. |
   | `LEEP_AGENT_ENV` | The agent environment file to use instead of the working copy's `.leep/agent.json` (see "The agent environment"). |
-  | `LEEP_EXTRA_HEADERS` | Extra headers sent on every request, one `Name: value` per line (for a server behind a gateway such as Cloudflare Access: `CF-Access-Client-Id` and `CF-Access-Client-Secret`). A malformed line fails every command with a user error naming the line; values are never printed. The token's `Authorization` wins over one given here. |
+  | `LEEP_EXTRA_HEADERS` | Extra headers sent on every request, one `Name: value` per line (for a server behind a gateway such as Cloudflare Access: `CF-Access-Client-Id` and `CF-Access-Client-Secret`). They and the token go only to the server's address and to what it redirects to on the same host and port, http to https included. A redirect to any other address is not followed; the command fails and names it, which usually means the gateway wants a login because its service token is missing or expired. `leep upgrade` follows a release site's redirects to another host, without them. A malformed line fails every command with a user error naming the line; values are never printed. The token's `Authorization` wins over one given here. |
   | `LEEP_AUTHOR` | Author of new changesets; `--author` overrides it, and it overrides `leep config author` (see "Author of new changesets"). |
   | `LEEP_LAND_REQUIRE_REF` | `1` refuses a `leep land` without `--ref`; `0` allows it. Overrides `leep config land.require-ref` (see "Naming the ref of every land"). Recommended for agents. |
   | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION`, `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Provenance recorded by `commit` and `amend` (`agent.*` metadata). `LEEP_AGENT_SESSION` is also the session key every request sends as `Leep-Session` (see "Sessions"). When `LEEP_AGENT_SESSION` or `LEEP_AGENT_MODEL` is unset, `leep env set` can keep a value for it. |

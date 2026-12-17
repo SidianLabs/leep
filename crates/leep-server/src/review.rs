@@ -65,9 +65,12 @@ struct LineageFile {
 /// Most candidates with reviews one judgement compares (ADR 0085).
 pub const MAX_CARRY_CHECKS: usize = 16;
 
-/// Reviews of carry candidates read once per status request or land check.
+/// What one review decision (a status request, a listing or a land check)
+/// reads once and then keeps: the live delegated reviewers, whose number has
+/// no limit, and the reviews of each carry candidate.
 #[derive(Default)]
 pub struct CarryCache {
+    delegated: Option<Vec<String>>,
     reviews: HashMap<ChangesetId, Vec<Review>>,
 }
 
@@ -192,38 +195,38 @@ impl ReviewService {
         })
     }
 
-    /// The tokens-file reviewers, then the delegated identities that posted
-    /// a review here with the `review` grant (ADR 0119's roster), while the
-    /// token they reviewed with is live and unrevoked and their root may
-    /// still write, review and spawn. Read on every call, so a revocation
-    /// or an expiry counts at once.
+    /// The tokens-file reviewers, then [`Self::delegated`].
     pub async fn all_reviewers(&self, repo: &Repo) -> Result<Vec<String>> {
         let mut out = self.reviewers.clone();
+        out.extend(self.delegated(repo).await?);
+        Ok(out)
+    }
+
+    /// The delegated identities that posted a review here with the `review`
+    /// grant (ADR 0119's roster), while the token they reviewed with is live
+    /// and unrevoked and their root may still write, review and spawn. Read
+    /// once for every decision, so a revocation or an expiry counts from the
+    /// next one.
+    async fn delegated(&self, repo: &Repo) -> Result<Vec<String>> {
         if self.roots.is_empty() {
-            return Ok(out);
+            return Ok(Vec::new());
         }
         let now = leep_core::store::unix_now();
-        let roster: Vec<_> = repo
-            .delegated_reviewers(leep_core::agent::MAX_DELEGATED_REVIEWERS)
-            .await?
-            .into_iter()
-            .filter(|r| now < r.expires && self.live_root(&r.name, now))
-            .collect();
+        let mut rows = repo.delegated_reviewers(now).await?;
+        rows.retain(|r| self.live_root(&r.name, now));
         // Only an id in the list makes what is above a token matter.
         let above = if self.revoked.iter().any(|r| r.starts_with("jti:")) {
-            let jtis: Vec<String> = roster.iter().map(|r| r.jti.clone()).collect();
+            let jtis: Vec<&str> = rows.iter().map(|r| r.jti.as_str()).collect();
             repo.delegated_ancestors(&jtis).await?
         } else {
             Default::default()
         };
-        for r in roster {
+        rows.retain(|r| {
             let mut ids = vec![r.jti.as_str()];
             ids.extend(above.get(&r.jti).into_iter().flatten().map(String::as_str));
-            if !self.revoked(&r.name, &ids) {
-                out.push(r.name);
-            }
-        }
-        Ok(out)
+            !self.revoked(&r.name, &ids)
+        });
+        Ok(rows.into_iter().map(|r| r.name).collect())
     }
 
     /// Whether `name` may be asked to review now: a tokens-file reviewer,
@@ -256,8 +259,13 @@ impl ReviewService {
 
     /// Stored reviews of exactly `id`, one lookup per principal, sorted by
     /// reviewer. A row that does not decode or names another reviewer counts
-    /// as absent.
-    pub async fn reviews_for(&self, repo: &Repo, id: ChangesetId) -> Result<Vec<Review>> {
+    /// as absent. `seen` is the decision's, which reads the roster once.
+    async fn reviews_for(
+        &self,
+        repo: &Repo,
+        id: ChangesetId,
+        seen: &mut CarryCache,
+    ) -> Result<Vec<Review>> {
         let mut out = Vec::new();
         for name in &self.reviewers {
             match repo.get_review(id, name).await {
@@ -266,15 +274,15 @@ impl ReviewService {
                 Err(e) => return Err(e),
             }
         }
-        if !self.roots.is_empty() {
-            // Delegated reviewers (ADR 0112), in batched lookups: there may
-            // be hundreds.
-            let all = self.all_reviewers(repo).await?;
-            let delegated = &all[self.reviewers.len()..];
-            if !delegated.is_empty() {
-                let mut found = repo.reviews_by(&[id], delegated).await?;
-                out.extend(found.remove(&id).unwrap_or_default());
-            }
+        // Delegated reviewers (ADR 0112), in batched lookups: there may be
+        // thousands.
+        if seen.delegated.is_none() {
+            seen.delegated = Some(self.delegated(repo).await?);
+        }
+        let delegated = seen.delegated.as_deref().unwrap_or_default();
+        if !delegated.is_empty() {
+            let mut found = repo.reviews_by(&[id], delegated).await?;
+            out.extend(found.remove(&id).unwrap_or_default());
         }
         out.sort_by(|a, b| a.reviewer.cmp(&b.reviewer));
         Ok(out)
@@ -282,9 +290,14 @@ impl ReviewService {
 
     /// [`Self::reviews_for`] with each review's `review-source-v1` row, when
     /// there is one.
-    async fn entries_for(&self, repo: &Repo, id: ChangesetId) -> Result<Vec<ReviewEntry>> {
+    async fn entries_for(
+        &self,
+        repo: &Repo,
+        id: ChangesetId,
+        seen: &mut CarryCache,
+    ) -> Result<Vec<ReviewEntry>> {
         let mut out = Vec::new();
-        for review in self.reviews_for(repo, id).await? {
+        for review in self.reviews_for(repo, id, seen).await? {
             let row = repo.get_review_source(id, &review.reviewer).await?;
             out.push(ReviewEntry {
                 source: row
@@ -306,7 +319,8 @@ impl ReviewService {
     /// that has some reports those, with `via` naming the original: they do
     /// not count, since the copy does not reproduce their change.
     pub async fn describe(&self, repo: &Repo, id: ChangesetId) -> Result<ReviewsResponse> {
-        let mut own = self.entries_for(repo, id).await?;
+        let mut seen = CarryCache::default();
+        let mut own = self.entries_for(repo, id, &mut seen).await?;
         let mine: Vec<Review> = own.iter().map(|e| e.review.clone()).collect();
         // A listing names no ref: judge as the server's default lands do,
         // with the policy's identical-only globs but no ref's `OWNERS`.
@@ -316,7 +330,7 @@ impl ReviewService {
                 id,
                 &mine,
                 &mut CarryScope::for_ref(repo.carry_merges(""), None),
-                &mut CarryCache::default(),
+                &mut seen,
                 None,
             )
             .await?;
@@ -341,7 +355,7 @@ impl ReviewService {
             });
         }
         for origin in repo.rebase_chain(id).await? {
-            let found = self.entries_for(repo, origin).await?;
+            let found = self.entries_for(repo, origin, &mut seen).await?;
             if !found.is_empty() {
                 return Ok(ReviewsResponse {
                     reviews: found,
@@ -357,8 +371,9 @@ impl ReviewService {
 
     /// Judge `id` for a land on `target_ref` with its own reviews and those
     /// carried from the changesets it names as its origins whose reviewed
-    /// changes it reproduces (ADR 0085, 0089). `seen` keeps each
-    /// candidate's reviews for the rest of the request or land check;
+    /// changes it reproduces (ADR 0085, 0089). `seen` keeps the
+    /// roster and each candidate's reviews for the rest of the request or land
+    /// check;
     /// `origins`, when given, gets what was found about each candidate.
     async fn judge(
         &self,
@@ -369,7 +384,7 @@ impl ReviewService {
         seen: &mut CarryCache,
         origins: Option<&mut Vec<OriginStatus>>,
     ) -> Result<ChangesetReview> {
-        let reviews = self.reviews_for(repo, id).await?;
+        let reviews = self.reviews_for(repo, id, seen).await?;
         let mut scope = CarryScope::for_ref(repo.carry_merges(target_ref), Some(&mut *owners));
         let carried = self
             .carried(repo, id, &reviews, &mut scope, seen, origins)
@@ -409,7 +424,7 @@ impl ReviewService {
             let reviews: Vec<Review> = match seen.reviews.get(&from) {
                 Some(r) => r.clone(),
                 None => {
-                    let r = self.reviews_for(repo, from).await?;
+                    let r = self.reviews_for(repo, from, seen).await?;
                     seen.reviews.insert(from, r.clone());
                     r
                 }

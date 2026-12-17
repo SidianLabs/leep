@@ -163,6 +163,15 @@ session key and model, and only the path of a token file: the token itself
 stays in an owner-only file outside the working copy. Flags and LEEP_AGENT_SESSION,
 LEEP_AGENT_MODEL and LEEP_TOKEN still win over it.";
 
+pub const COMPLETIONS: &str = "\
+Examples:
+  leep completions bash > ~/.local/share/bash-completion/completions/leep
+  leep completions zsh > ~/.zfunc/_leep      # with fpath+=~/.zfunc before compinit
+  leep completions fish > ~/.config/fish/completions/leep.fish
+  leep completions powershell >> $PROFILE
+Run it again after upgrading leep. It completes commands and options, the
+global ones too, but not branch names.";
+
 pub const CONFIG: &str = "\
 Examples:
   leep config author \"Ada Lovelace <ada@example.com>\"   # this working copy
@@ -374,7 +383,15 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Admin",
-        &["undo", "auth", "keygen", "config", "cache", "upgrade"],
+        &[
+            "undo",
+            "auth",
+            "keygen",
+            "config",
+            "cache",
+            "completions",
+            "upgrade",
+        ],
     ),
 ];
 
