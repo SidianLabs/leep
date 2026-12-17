@@ -386,8 +386,17 @@ What operators should know:
   in the log and counts in `leep_revocations_unmatchable`. A token id without
   its `jti:` is a warning too, unless the tokens file has that name, but is
   not counted, since an agent may really be called that. Any other
-  well-formed name that nobody has is not reported: servers store no names. Copy it from `leep whoami` or the
-  `agent.spawned` event.
+  well-formed name that nobody has is not reported: servers store no names.
+  Copy it from `leep whoami` or the `agent.spawned` event.
+- `jti:<id>` revokes one token and every token below it. A name revokes every
+  token of that name and below. Upgrade every server that issues or verifies
+  tokens before relying on an id to reach children, and list the name until
+  then: a server from before this version issues children that do not record
+  what is above them (they stay reachable by name only until they expire, a
+  day by default, 30 at most), and when it verifies a token it ignores the
+  record.
+- An id does not yet end the review verdicts already stored by the tokens
+  below it: they count until those tokens expire. List the name to end them.
 - Keep the signing key (`signing_key_file`) readable by the server's account
   only: `chmod 600`, or 640 for a mounted secret. The server warns at start
   and on reload when the file's permissions let other accounts read or write
@@ -697,6 +706,19 @@ from anyone where no `OWNERS` file applies), or an enabled auto rule, and no
 owner may have rejected it. Reviewers use `leep review approve|reject REV`;
 `leep review status REV` shows what is missing. It composes with
 `--require-signatures` (both must pass), and raw ref updates are checked too.
+A changeset made from others (`leep.rebased_from`, which every rebase by the
+server writes) is judged with the reviews of those origins: at most 64 of
+them, theirs in turn included, and at most 16 that others reviewed. With more,
+the land is refused, because a rejection of one could be missed, and
+`review status` says so too (ADR 0085). A ref whose changes were rebased more
+than 64 times meets this even if nobody reviewed the copies. Its author then
+lands the change as a new changeset, which names no origins, with
+`leep land --squash --ref main` from the ref, and has that one reviewed:
+earlier reviews do not count for it. `leep reset` and `leep commit` do not
+do it: after a conflicted land the new commit names the origins again. Merging `main` into a review ref instead
+of rebasing it adds no origins. A rejection or withdrawal takes back the same
+reviewer's approvals of up to 1,024 origins; on a changeset that names more
+it is refused, and the reviewer gives it on the changesets they approved.
 Review endpoints answer 400 on a server without a tokens file. Reviews are
 looked up once per write token, so removing a token drops its reviews.
 

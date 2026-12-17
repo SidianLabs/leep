@@ -343,6 +343,52 @@ fn a_squash_refused_for_review_is_the_one_that_lands_once_approved() {
     assert_eq!(env.head("main"), squash);
 }
 
+/// The way out of a land refused for its origins: after a conflicted land
+/// the commit names them, and so does one made again with `leep reset`, but
+/// the squash names none.
+#[test]
+fn a_squash_names_no_origins_where_a_commit_made_again_does() {
+    let env = Env::new();
+    env.write("a.txt", "a2\n");
+    env.ok(&["commit", "-m", "one"]);
+    env.mock
+        .seed(Some(env.head("main")), &[("a.txt", "theirs\n", REG)], &[]);
+    assert_eq!(env.run(&["land", "--ref", "main"]).status.code(), Some(5));
+    env.write("a.txt", "both\n");
+    env.ok(&["resolve", "a.txt"]);
+    env.ok(&["commit", "-m", "resolved"]);
+    {
+        let mut d = env.mock.data.lock().unwrap();
+        d.require_review.insert("main".into());
+        d.max_origins = Some(0);
+    }
+    let refused = |when: &str| {
+        let out = env.run(&["land", "--ref", "main"]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{when}: {err}");
+        assert!(err.contains("too many origins"), "{when}: {err}");
+        assert!(!err.contains("review request"), "{when}: {err}");
+    };
+    refused("resolved");
+    env.ok(&["reset"]);
+    env.ok(&["sync"]);
+    env.ok(&["switch", "-c", "review/y"]);
+    env.ok(&["commit", "-m", "again"]);
+    refused("reset, sync, switch -c, commit");
+
+    env.ok(&["land", "--ref", "review/y"]);
+    assert_eq!(env.run(&SQUASH).status.code(), Some(1));
+    let squash = {
+        let d = env.mock.data.lock().unwrap();
+        let mut found = d.changesets.iter();
+        *found.find(|(_, c)| c.message == "x: all of it").unwrap().0
+    };
+    assert_eq!(env.changeset(squash).extra.get(EXTRA_REBASED_FROM), None);
+    env.ok(&["review", "approve", &squash.to_string()]);
+    env.ok(&SQUASH);
+    assert_eq!(env.head("main"), squash);
+}
+
 /// The changeset comes from the server, so files a sparse copy does not
 /// have are in it too.
 #[test]
