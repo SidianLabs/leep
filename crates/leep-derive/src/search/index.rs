@@ -146,9 +146,9 @@ pub(super) const BATCH_BYTES: usize = 16 << 20;
 pub(super) const WRITE_ROWS: usize = 1024;
 /// Keys one batched read asks for.
 const READ_KEYS: usize = 1024;
-/// Blob rows [`Repo::recompute_tree_row`] reads at once. Small, as rows can
-/// be large and all of a batch is held.
-const RECOMPUTE_BATCH: usize = 256;
+/// Runs of files [`Repo::recompute_tree_row`] reads the rows of at once:
+/// about 256 files. Small, as rows can be large and all of a batch is held.
+const RECOMPUTE_RUNS: usize = 16;
 /// Bytes of filters a derivation keeps for the parents still to derive;
 /// past it, a parent reads its children's filters again.
 const KNOWN_BYTES: usize = 32 << 20;
@@ -1522,32 +1522,65 @@ impl<'a> Writes<'a> {
 }
 
 /// Rows `recompute_tree_row` has computed, so a scan over many directories
-/// computes each one once. Cleared when it outgrows its budget; a row is then
-/// computed again, which costs time and not correctness.
+/// computes each one once, and the unions of the runs of files they are made
+/// of ([`file_runs`]), so the next version of a directory decodes only the
+/// rows of the run that changed.
+#[derive(Default)]
 pub(crate) struct TreeRowMemo {
+    trees: RowMemo,
+    runs: RowMemo,
+}
+
+impl TreeRowMemo {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Filter rows by hash. Cleared when it outgrows its budget; a row is then
+/// computed again, which costs time and not correctness.
+#[derive(Default)]
+struct RowMemo {
     rows: std::collections::HashMap<Hash, Bytes>,
     bytes: usize,
 }
 
-/// Bytes of memoized filters to hold: a few hundred dense 64 KiB filters.
+/// Bytes of filters each memo holds: a few hundred dense 64 KiB ones.
 const MEMO_BUDGET: usize = 32 << 20;
 
-impl TreeRowMemo {
-    pub fn new() -> Self {
-        TreeRowMemo {
-            rows: Default::default(),
-            bytes: 0,
-        }
-    }
-
-    fn insert(&mut self, tree: Hash, row: Bytes) {
+impl RowMemo {
+    fn insert(&mut self, key: Hash, row: Bytes) {
         if self.bytes + row.len() > MEMO_BUDGET {
             self.rows.clear();
             self.bytes = 0;
         }
         self.bytes += row.len();
-        self.rows.insert(tree, row);
+        self.rows.insert(key, row);
     }
+}
+
+/// The most files in a run, whatever their hashes.
+const MAX_RUN: usize = 64;
+
+/// A directory's files in runs of about 16, each with the hash of its
+/// contents. A run ends where a content's hash says so, not at a count, so
+/// adding, removing or changing a file changes one run or two and leaves
+/// the rest of the directory's as they were.
+fn file_runs(files: &[(Hash, u64)]) -> Vec<(Hash, &[(Hash, u64)])> {
+    let mut runs = Vec::new();
+    let mut rest = files;
+    while !rest.is_empty() {
+        let ends = rest
+            .iter()
+            .take(MAX_RUN)
+            .position(|(h, _)| h.0[0] & 15 == 0);
+        let len = ends.map_or(rest.len().min(MAX_RUN), |i| i + 1);
+        let (run, after) = rest.split_at(len);
+        let contents: Vec<u8> = run.iter().flat_map(|(h, _)| h.0).collect();
+        runs.push((Hash::of_blob(&contents), run));
+        rest = after;
+    }
+    runs
 }
 
 impl Repo {
@@ -1564,7 +1597,7 @@ impl Repo {
         root: Hash,
         memo: &mut TreeRowMemo,
     ) -> Result<Bytes> {
-        if let Some(row) = memo.rows.get(&root) {
+        if let Some(row) = memo.trees.rows.get(&root) {
             return Ok(row.clone());
         }
         let c = Counters::default();
@@ -1574,7 +1607,7 @@ impl Repo {
             let mut missing = None;
             for (_, entry) in top.entries.by_ref() {
                 match entry {
-                    TreeEntry::Dir { tree } => match memo.rows.get(&tree) {
+                    TreeEntry::Dir { tree } => match memo.trees.rows.get(&tree) {
                         Some(row) => top.union.or_row(row, None)?,
                         None => {
                             missing = Some(tree);
@@ -1595,33 +1628,30 @@ impl Repo {
             }
             let mut done = stack.pop().expect("stack is non-empty");
             let files = std::mem::take(&mut done.files);
-            for batch in files.chunks(RECOMPUTE_BATCH) {
-                // One read for the batch: a row at a time, checking a large
-                // directory is a round trip per file for every version of it.
-                let keys: Vec<Hash> = batch.iter().map(|(h, _)| *h).collect();
-                let stored = self.stored_blob_rows(&keys, &c).await?;
-                let mut missing = Vec::new();
-                for (row, file) in stored.into_iter().zip(batch) {
-                    match row {
-                        Some(row) => {
-                            if let BlobRow::Trigrams(set) = row.set()? {
-                                done.union.insert_all(set);
-                            }
-                        }
-                        None => missing.push(*file),
-                    }
+            let mut missing = Vec::new();
+            for (key, run) in file_runs(&files) {
+                match memo.runs.rows.get(&key) {
+                    Some(row) => done.union.or_row(row, None)?,
+                    None => missing.push((key, run)),
                 }
-                let mut fresh = stream::iter(missing)
-                    .map(|(h, size)| self.blob_row(h, size, &c))
-                    .buffered(CONCURRENCY);
-                while let Some(row) = fresh.next().await {
-                    if let BlobRow::Trigrams(set) = row? {
-                        done.union.insert_all(set);
-                    }
+            }
+            // One read for many runs: a row at a time, checking a large
+            // directory is a round trip per file.
+            for batch in missing.chunks(RECOMPUTE_RUNS) {
+                let keys: Vec<Hash> = (batch.iter())
+                    .flat_map(|(_, run)| run.iter().map(|(h, _)| *h))
+                    .collect();
+                let mut stored = self.stored_blob_rows(&keys, &c).await?.into_iter();
+                for (key, run) in batch {
+                    let row = self
+                        .run_row(run, stored.by_ref().take(run.len()), &c)
+                        .await?;
+                    done.union.or_row(&row, None)?;
+                    memo.runs.insert(*key, row);
                 }
             }
             let row = Bytes::from(row_of(done.union.finish().as_ref()));
-            memo.insert(done.hash, row.clone());
+            memo.trees.insert(done.hash, row.clone());
             match stack.last_mut() {
                 Some(parent) => parent.union.or_row(&row, None)?,
                 None => return Ok(row),
@@ -1631,6 +1661,37 @@ impl Repo {
 }
 
 impl Repo {
+    /// The filter row over `run`, whose stored blob rows are `stored`;
+    /// those missing are derived.
+    async fn run_row(
+        &self,
+        run: &[(Hash, u64)],
+        stored: impl Iterator<Item = Option<StoredBlobRow>>,
+        c: &Counters,
+    ) -> Result<Bytes> {
+        let mut union = Union::default();
+        let mut missing = Vec::new();
+        for (row, file) in stored.zip(run) {
+            match row {
+                Some(row) => {
+                    if let BlobRow::Trigrams(set) = row.set()? {
+                        union.insert_all(set);
+                    }
+                }
+                None => missing.push(*file),
+            }
+        }
+        let mut fresh = stream::iter(missing)
+            .map(|(h, size)| self.blob_row(h, size, c))
+            .buffered(CONCURRENCY);
+        while let Some(row) = fresh.next().await {
+            if let BlobRow::Trigrams(set) = row? {
+                union.insert_all(set);
+            }
+        }
+        Ok(Bytes::from(row_of(union.finish().as_ref())))
+    }
+
     /// Whether the stored filter row `row` stands for the same filter as
     /// `expected`, a whole row: a patch is applied to its keyframe, read
     /// from the store. A row that cannot be read that way does not match.
