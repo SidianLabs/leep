@@ -33,6 +33,10 @@ pub struct CommitArgs {
     /// cherry-pick or revert, which supply their own.
     #[arg(short, long, value_name = "MESSAGE")]
     pub message: Vec<String>,
+    /// Read the message from this file, or from stdin for `-`. Trailing
+    /// blank space is dropped; `#` lines are kept.
+    #[arg(short = 'F', long, value_name = "FILE", conflicts_with = "message")]
+    pub file: Option<PathBuf>,
     /// Author (default: $LEEP_AUTHOR, else `leep config author`, else git's
     /// user.name and user.email, else the login name, else the token's name
     /// on the server).
@@ -116,6 +120,7 @@ fn resolving(ctx: &Ctx, plain: bool) -> Option<&ResolvingLand> {
 }
 
 pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
+    let from_file = args.file.as_deref().map(super::message_file).transpose()?;
     // Fail before uploading anything if the key cannot be used.
     let key = args
         .sign
@@ -145,7 +150,17 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
             ),
         });
     }
-    let message = super::paragraphs(&args.message)
+    if let Some(f) = args.file.as_deref().filter(|f| f.as_os_str() != "-") {
+        let spec = super::restore::repo_spec(ctx, &f.to_string_lossy()).ok();
+        if st.entries.iter().any(|e| Some(&e.path) == spec.as_ref()) {
+            eprintln!(
+                "note: the message file {} is in the working copy, so this commit records it too",
+                f.display()
+            );
+        }
+    }
+    let message = from_file
+        .or_else(|| super::paragraphs(&args.message))
         .or_else(|| merge.as_ref().map(|m| m.message.clone()))
         .or_else(|| pick.as_ref().map(|p| p.message.clone()))
         .or_else(|| {

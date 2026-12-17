@@ -192,6 +192,14 @@ every command that takes `-m`: `commit`, `amend`, `merge`, `stash`,
 `review approve`, `review reject`, `review withdraw` and `review request`.
 (`checks post -m` is a one-line summary and takes it once.)
 
+`leep commit -F FILE` and `leep amend -F FILE` read the message from a file,
+and `-F -` from stdin, so a script needs no `-m "$(cat FILE)"`. Trailing
+blank space is dropped; everything else is kept, lines starting with `#`
+too. A file that is missing, empty or not UTF-8 is refused (exit 1), and
+`-F` with `-m` is a usage error (exit 2). Keep the file outside the working
+copy: a commit records every change, so one inside is committed as well, and
+a note says so.
+
 ## Starting a branch with changes in hand
 
 `leep switch -c NAME` creates the branch at the working copy's base and
