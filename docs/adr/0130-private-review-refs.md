@@ -144,10 +144,10 @@ make a private ref.
 
 ### 4. Before it lands: can anyone learn that an id exists?
 **Not from the private tables.** For anyone who is not a reader, a private
-ref, a private changeset and an id that was never used give the same 404. An ordinary route never looks in
-the private tables, so the time an answer takes says nothing either. Under
-`/v1/private/`, an unknown ref id and one the caller may not read also give
-the same 404, from the same lookup.
+ref, a private changeset and an id that was never used give the same 404. An
+ordinary route never looks in the private tables, so the time an answer takes
+says nothing either. Under `/v1/private/`, an unknown ref id and one the
+caller may not read also give the same 404, from the same lookup.
 
 Two places need care:
 
