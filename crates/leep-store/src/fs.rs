@@ -635,14 +635,37 @@ impl BlobStore for FsBlobStore {
 
     /// Tombstones packed copies first, then removes the loose file, so a
     /// repack that finds the tombstone keeps the loose copy (see `repack`).
+    ///
+    /// Then looks at the packs again. A repack that read a copy before this
+    /// hid it may have published it in a new pack since, and checked for
+    /// deletes before this one showed; one that publishes after the last
+    /// look finds this delete itself (`late_deletes`). A later look hides
+    /// packed copies only. That is never the last copy of an upload GC must
+    /// keep: an upload that meets a delete writes the blob again, loose,
+    /// once the delete has returned (ADR 0012).
+    ///
+    /// Repacks run one at a time, and one that starts once the loose file is
+    /// gone finds nothing to copy, so those beside a delete end; uploads of
+    /// the same bytes might not. After [`MAX_DELETE_LOOKS`] looks it is an
+    /// error: GC leaves the delete announced, and its next run finishes it.
+    ///
+    /// [`MAX_DELETE_LOOKS`]: crate::MAX_DELETE_LOOKS
     async fn delete(&self, hash: &Hash) -> Result<()> {
         let h = *hash;
         self.blocking(move |p| p.tombstone(&h)).await?;
+        #[cfg(test)]
+        self.packs.run_delete_hook();
         match tokio::fs::remove_file(self.path_for(hash)).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(storage_err(e)),
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(storage_err(e)),
         }
+        for _ in 1..crate::MAX_DELETE_LOOKS {
+            if !self.blocking(move |p| p.tombstone(&h)).await? {
+                return Ok(());
+            }
+        }
+        Err(crate::packed_while_deleted(hash))
     }
 }
 
