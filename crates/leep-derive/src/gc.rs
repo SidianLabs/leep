@@ -3283,6 +3283,101 @@ mod tests {
         assert_no_dangling(&r).await;
     }
 
+    /// A collect whose store call stalls past its lease: another collect
+    /// deletes the same blob and says so, an upload that waited for it
+    /// stores the blob again and is answered, and then the first collect's
+    /// delete goes through. The answered upload must still be there.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_held_past_the_lease_spares_a_later_upload() {
+        use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
+        let origin = tokio::time::Instant::now();
+        let shared: Arc<dyn MetaStore> = Arc::new(
+            MemoryMetaStore::new()
+                .with_lease_clock(Arc::new(move || origin.elapsed().as_millis() as i64)),
+        );
+        // The first collect's own view of the stores: its renewals fail once
+        // it has the lease, and its delete waits for `go`.
+        let plan = FaultPlan::new(1);
+        for call in 2..100 {
+            plan.script(Op::Lease, call, Fault::Fail);
+        }
+        let mem = Arc::new(MemoryBlobStore::new());
+        let held = Arc::new(HeldDelete {
+            inner: mem.clone(),
+            reached: tokio::sync::Notify::new(),
+            go: tokio::sync::Notify::new(),
+        });
+        let stalled = Repo::new(
+            held.clone(),
+            Arc::new(FaultyMetaStore::new(shared.clone(), plan)),
+        );
+        let r = Repo::new(mem.clone(), shared);
+
+        let victim = mem.put(Bytes::from("victim")).await.unwrap();
+        age_all(&mem).await;
+        let t = now() + 1000;
+        condemn(&r, &opts(1, false), &TestClock::at(t))
+            .await
+            .unwrap();
+        let first = tokio::spawn(async move {
+            collect(&stalled, &opts(1, false), &TestClock::at(t + FENCE)).await
+        });
+        held.reached.notified().await;
+        // An upload meets the delete and waits for it.
+        let up = tokio::spawn({
+            let r = r.clone();
+            async move {
+                for _ in 0..10 {
+                    match r.put_blob(Bytes::from("victim")).await {
+                        Err(Error::Conflict(_)) => continue,
+                        done => return done,
+                    }
+                }
+                panic!("never answered")
+            }
+        });
+        tokio::time::sleep(crate::gc_lease::GC_LEASE_TTL + Duration::from_secs(1)).await;
+        let second = collect(&r, &opts(1, false), &TestClock::at(t + FENCE))
+            .await
+            .unwrap();
+        assert_eq!(up.await.unwrap().unwrap(), victim, "{second:?}");
+        assert!(mem.contains(&victim).await.unwrap());
+        held.go.notify_one();
+        let first = first.await.unwrap();
+        assert!(
+            mem.contains(&victim).await.unwrap(),
+            "an answered upload was deleted; first {first:?}, second {second:?}"
+        );
+    }
+
+    /// A store whose deletes say they were reached, then wait to go on.
+    struct HeldDelete {
+        inner: Arc<MemoryBlobStore>,
+        reached: tokio::sync::Notify,
+        go: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl BlobStore for HeldDelete {
+        async fn put_with_hash(&self, hash: Hash, data: Bytes) -> Result<()> {
+            self.inner.put_with_hash(hash, data).await
+        }
+        async fn get(&self, hash: &Hash) -> Result<Option<Bytes>> {
+            self.inner.get(hash).await
+        }
+        async fn contains(&self, hash: &Hash) -> Result<bool> {
+            self.inner.contains(hash).await
+        }
+        async fn list_page(&self, after: Option<Hash>, limit: usize) -> Result<Vec<BlobMeta>> {
+            self.inner.list_page(after, limit).await
+        }
+        async fn delete(&self, hash: &Hash) -> Result<()> {
+            self.reached.notify_one();
+            self.go.notified().await;
+            self.inner.delete(hash).await
+        }
+    }
+
     #[tokio::test]
     async fn acknowledged_upload_exists_after_a_racing_delete() {
         let (r, hooked, mem) = hooked_repo();
