@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -265,13 +266,21 @@ impl BlobStore for ObjectBlobStore {
     }
 
     /// Tombstones packed copies first, then deletes the loose object, so a
-    /// repack that finds the tombstone keeps the loose copy.
+    /// repack that finds the tombstone keeps the loose copy, then looks at
+    /// the packs again. Why, and what bounds it: see the filesystem store.
     async fn delete(&self, hash: &Hash) -> Result<()> {
-        self.packs.tombstone(hash).await?;
+        let mut hidden = HashSet::new();
+        self.packs.tombstone(hash, &mut hidden).await?;
         match self.store.delete(&Self::key(hash)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(storage_err(e)),
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(storage_err(e)),
         }
+        for _ in 1..crate::MAX_DELETE_LOOKS {
+            if !self.packs.tombstone(hash, &mut hidden).await? {
+                return Ok(());
+            }
+        }
+        Err(crate::packed_while_deleted(hash))
     }
 }
 
