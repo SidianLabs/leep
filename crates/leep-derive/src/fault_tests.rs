@@ -2897,10 +2897,12 @@ async fn every_land_of_a_batch_shares_its_unknown_move() {
         }
         w.meta.cas_ref("main", None, Some(head)).await.unwrap();
         let before = w.meta.list_changesets(None, 100).await.unwrap().len();
-        let (flushes, moves) = (w.plan.calls(Op::PutChangeset), w.plan.calls(Op::CasRef));
+        let moves = w.plan.calls(Op::CasRef);
+        // The batch's flush puts two copies; its second one waits here.
+        let second_flush = w.plan.calls(Op::PutChangeset) + 3;
         w.plan.script(Op::CasRef, moves + 1, swap).script(
             Op::PutChangeset,
-            flushes + 2,
+            second_flush,
             Fault::Delay(Duration::from_secs(2)),
         );
         let server = w.server();
@@ -2919,7 +2921,7 @@ async fn every_land_of_a_batch_shares_its_unknown_move() {
         let stored = w.meta.list_changesets(None, 100).await.unwrap().len();
         assert_eq!(stored, before + 2, "{swap:?}: one batch holds both lands");
         if swap == Fault::Fail {
-            while w.plan.calls(Op::PutChangeset) < flushes + 2 {
+            while w.plan.calls(Op::PutChangeset) < second_flush {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             let moved = w.meta.cas_ref("main", Some(head), Some(rival)).await;
