@@ -571,22 +571,20 @@ impl Auth {
     /// why: they revoke nothing. Servers store no signed names, so a
     /// well-formed name nobody has cannot be told from one somebody does.
     pub fn impossible_revocations(&self) -> Vec<String> {
-        let id = |s: &str| {
-            s.len() == 32
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        };
         let name = |s: &str| {
             let (root, rest) = s.split_once('/').map_or((s, None), |(r, c)| (r, Some(c)));
             let segment = |s: &str| leep_core::agent::check_segment(s).is_ok();
             (self.has_name(root) || segment(root)) && rest.is_none_or(|r| r.split('/').all(segment))
         };
-        let possible = |e: &str| e.strip_prefix("jti:").map_or_else(|| name(e), id);
+        let possible = |e: &str| e.strip_prefix("jti:").map_or_else(|| name(e), is_token_id);
         self.signed_revoked()
             .into_iter()
             .filter(|e| !possible(e))
             .map(|e| {
-                let fixed = e.trim().to_ascii_lowercase();
+                let mut fixed = e.trim().to_ascii_lowercase();
+                if is_token_id(&fixed) && !self.has_name(&fixed) {
+                    fixed = format!("jti:{fixed}");
+                }
                 if possible(&fixed) {
                     return format!("{e:?}: did you mean {fixed:?}?");
                 }
@@ -596,6 +594,16 @@ impl Auth {
                 )
             })
             .collect()
+    }
+
+    /// Entries of the revoked list that are a token's id without `jti:`,
+    /// unless a tokens-file entry has that name. Each is also a well-formed
+    /// name, so it may be meant and is not one of
+    /// [`Self::impossible_revocations`].
+    pub fn bare_id_revocations(&self) -> Vec<String> {
+        let mut entries = self.signed_revoked();
+        entries.retain(|e| is_token_id(e) && !self.has_name(e));
+        entries
     }
 
     /// The signed-token revocations (ADR 0117): names and `jti:<id>`s.
@@ -820,6 +828,13 @@ impl Auth {
     pub fn has_name(&self, name: &str) -> bool {
         self.by_name(name).is_some()
     }
+}
+
+/// Whether `s` has the form of a signed token's id (`jti`).
+fn is_token_id(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The index of the digest equal to `presented`, compared with every one
@@ -1134,15 +1149,17 @@ mod tests {
     fn revocations_no_token_can_match_are_named() {
         let (_, public) = crate::signed::generate_key().unwrap();
         let id = "0123456789abcdef0123456789abcdef";
-        let check = |revoked: &[&str]| {
+        let parse = |revoked: &[&str]| {
             let file = serde_json::json!({
-                "tokens": [{ "name": "CI bot", "role": "write", "hash": hash_token("a") }],
+                "tokens": [
+                    { "name": "CI bot", "role": "write", "hash": hash_token("a") },
+                    { "name": "f".repeat(32), "role": "write", "hash": hash_token("b") },
+                ],
                 "signed": { "keys": { "k1": public }, "revoked": revoked },
             });
-            Auth::parse(&file.to_string())
-                .unwrap()
-                .impossible_revocations()
+            Auth::parse(&file.to_string()).unwrap()
         };
+        let check = |revoked: &[&str]| parse(revoked).impossible_revocations();
         let by_id = format!("jti:{id}");
         let fine = ["alice", "alice/w-1/x", "CI bot", "CI bot/w1", &by_id];
         assert_eq!(check(&fine), Vec::<String>::new());
@@ -1152,17 +1169,23 @@ mod tests {
             (" alice/w1 ", "alice/w1"),
             ("alice/W1", "alice/w1"),
             (upper.as_str(), by_id.as_str()),
+            (&id.to_uppercase(), by_id.as_str()),
+            (&format!("{id} "), by_id.as_str()),
         ] {
             assert_eq!(
                 check(&[typo]),
                 [format!("{typo:?}: did you mean {meant:?}?")]
             );
         }
-        for bad in ["", "alice/", "alice//w1", "al_ice", "jti:", "jti:12", id] {
-            let said = check(&[bad]);
-            // A bare id is a well-formed name, so it cannot be told apart.
-            assert_eq!(said.is_empty(), bad == id, "{bad:?}: {said:?}");
+        for bad in ["", "alice/", "alice//w1", "al_ice", "jti:", "jti:12"] {
+            assert_eq!(check(&[bad]).len(), 1, "{bad:?}");
         }
+        // An id without its prefix is a well-formed name too, so it is named
+        // apart, and not at all when a file token has that name.
+        let hex_name = "f".repeat(32);
+        let entries = ["alice", &by_id, id, &hex_name];
+        assert_eq!(check(&entries), Vec::<String>::new());
+        assert_eq!(parse(&entries).bare_id_revocations(), [id]);
     }
 
     #[test]
