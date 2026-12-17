@@ -470,6 +470,18 @@ impl SqliteMetaStore {
         Ok(())
     }
 
+    /// Undo [`Self::add_feature`]; idempotent.
+    pub(crate) async fn remove_feature(&self, name: &str) -> Result<()> {
+        if self.has_features {
+            sqlx::query("DELETE FROM store_features WHERE name = ?")
+                .bind(name)
+                .execute(self.db_for("remove_feature"))
+                .await
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+
     /// Learn the changeset dictionaries added since this store last looked.
     pub(crate) async fn load_dicts(&self) -> Result<()> {
         if !self.has_dicts {
@@ -623,6 +635,19 @@ impl SqliteMetaStore {
             total: total.max(done),
             unit: "rows",
         })
+    }
+}
+
+/// What sets or removes the write guard `name` of `kind`.
+pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> String {
+    // The kind and the name are constants of this binary.
+    if on {
+        format!(
+            "CREATE TRIGGER IF NOT EXISTS leep_guard_{name} BEFORE INSERT ON derived \
+             WHEN NEW.kind = '{kind}' COLLATE leep_{name} BEGIN SELECT 1; END"
+        )
+    } else {
+        format!("DROP TRIGGER IF EXISTS leep_guard_{name}")
     }
 }
 
@@ -1365,16 +1390,7 @@ impl MetaStore for SqliteMetaStore {
     /// processes only: this one passes, declared or not.
     async fn set_write_guard(&self, kind: &str, on: bool) -> Result<WriteGuard> {
         let name = guard_name(kind)?;
-        // The kind and the name are constants of this binary.
-        let sql = if on {
-            format!(
-                "CREATE TRIGGER IF NOT EXISTS leep_guard_{name} BEFORE INSERT ON derived \
-                 WHEN NEW.kind = '{kind}' COLLATE leep_{name} BEGIN SELECT 1; END"
-            )
-        } else {
-            format!("DROP TRIGGER IF EXISTS leep_guard_{name}")
-        };
-        sqlx::query(AssertSqlSafe(sql))
+        sqlx::query(AssertSqlSafe(guard_sql(kind, name, on)))
             .execute(self.db_for("set_write_guard"))
             .await
             .map_err(storage)?;

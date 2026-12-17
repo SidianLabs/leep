@@ -6,6 +6,7 @@ use leep_core::check::CHECK_KIND;
 use leep_core::review::{
     DELEGATED_ANCESTORS_KIND, DELEGATED_REVIEWER_KIND, REVIEW_KIND, REVIEW_SOURCE_KIND,
 };
+use leep_core::review_index::{REVIEW_INDEX_COMPLETE_KIND, REVIEW_INDEX_KIND};
 use leep_core::review_request::CREATED_BY_KIND;
 use leep_core::signature::SIGNATURE_KIND;
 use leep_core::Error;
@@ -263,6 +264,22 @@ static KINDS: &[KindInfo] = &[
             "reviews are verdicts people recorded; they are not computed from history, \
              so a dropped row is gone for good",
         ),
+    },
+    KindInfo {
+        name: REVIEW_INDEX_KIND,
+        class: KindClass::Bookkeeping,
+        summary: "which reviewers reviewed a changeset, for a land to look up",
+        rederive: Rederive::No("written by `leep-server index-reviews`"),
+        drop: DropPolicy::Allowed {
+            also: &[REVIEW_INDEX_COMPLETE_KIND],
+        },
+    },
+    KindInfo {
+        name: REVIEW_INDEX_COMPLETE_KIND,
+        class: KindClass::Bookkeeping,
+        summary: "that every review has its review-by-changeset-v1 row",
+        rederive: Rederive::No("written by `leep-server index-reviews`"),
+        drop: DropPolicy::Refused("`leep-server index-reviews --undo` removes it"),
     },
     KindInfo {
         name: REVIEW_SOURCE_KIND,

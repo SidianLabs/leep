@@ -267,7 +267,14 @@ trait Sink: Send {
     async fn put_review_request_reviewers(&mut self, rows: &[ReviewerRow]) -> Result<()>;
     /// Rows keep their ids; later notes get higher ones.
     async fn put_notes(&mut self, rows: &[NoteRow]) -> Result<()>;
+    /// The write guard of the reviews (ADR 0128).
+    async fn set_review_guard(&mut self, on: bool) -> Result<()>;
     async fn commit(self: Box<Self>) -> Result<()>;
+}
+
+fn review_guard() -> Result<(&'static str, &'static str)> {
+    let kind = leep_core::review::REVIEW_KIND;
+    Ok((kind, leep_core::store::guard_name(kind)?))
 }
 
 /// Stream everything from `src` into `dst`, in a stable order, and report it.
@@ -283,8 +290,11 @@ async fn copy(src: &mut dyn Source, dst: &mut dyn Sink) -> Result<SnapshotInfo> 
         ref_log_last_seq: 0,
         notes: 0,
     };
+    // The rows go in undeclared, and clearing a store leaves its guard.
+    dst.set_review_guard(false).await?;
     // Features first: they say how to read the rows that follow.
-    dst.put_store_features(&src.store_features().await?).await?;
+    let features = src.store_features().await?;
+    dst.put_store_features(&features).await?;
     let dicts = src.changeset_dicts().await?;
     info.changeset_dicts = dicts.len() as u64;
     dst.put_changeset_dicts(&dicts).await?;
@@ -341,6 +351,11 @@ async fn copy(src: &mut dyn Source, dst: &mut dyn Sink) -> Result<SnapshotInfo> 
         after = last.id;
         info.notes += page.len() as u64;
         dst.put_notes(&page).await?;
+    }
+    // The index's marker came with the rows, and is trusted only with it.
+    let indexed = |(name, _): &FeatureRow| name == crate::features::REVIEW_BY_CHANGESET;
+    if features.iter().any(indexed) {
+        dst.set_review_guard(true).await?;
     }
     Ok(info)
 }
@@ -953,6 +968,15 @@ impl Sink for SqliteSink {
         Ok(())
     }
 
+    async fn set_review_guard(&mut self, on: bool) -> Result<()> {
+        let (kind, name) = review_guard()?;
+        sqlx::query(AssertSqlSafe(crate::sqlite::guard_sql(kind, name, on)))
+            .execute(&mut *self.0)
+            .await
+            .map_err(storage)?;
+        Ok(())
+    }
+
     async fn commit(self: Box<Self>) -> Result<()> {
         self.0.commit().await.map_err(storage)
     }
@@ -1338,6 +1362,17 @@ impl Sink for PgSink {
             .execute(&mut *self.0)
             .await
             .map_err(storage)?;
+        Ok(())
+    }
+
+    async fn set_review_guard(&mut self, on: bool) -> Result<()> {
+        let (kind, name) = review_guard()?;
+        for sql in crate::postgres::guard_sql(kind, name, on) {
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&mut *self.0)
+                .await
+                .map_err(storage)?;
+        }
         Ok(())
     }
 

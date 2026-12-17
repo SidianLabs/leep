@@ -56,7 +56,7 @@ is stored, and that is enough: a reader can meet an index row with no review,
 which counts as no review, or one whose `review` is of the verdict before, but
 never a review with no row. The order is part of the new method's contract, and
 its contract check stops a write half way to prove it. The database backends
-write both in one statement.
+write both at once.
 
 **How a decision reads.** (1) The marker below. (2) One range read per
 changeset. (3) For the delegated names found, and only those, their roster rows
@@ -208,8 +208,9 @@ set or remove the guard, never a migration.
   of this version that forgets to declare; the contract check on Postgres and
   `put_review` being the only writer cover that.
 
-A server tries a declared write in a transaction it rolls back when it starts,
-and refuses to start if that fails, so this is found before the first review.
+A server does not try a declared write when it starts. The write is one
+statement, proved by the contract check, and a trial would need a method of its
+own in `MetaStore` to find nothing that the first review would not say.
 
 **What the operator does.** Upgrade every server; then run `leep-server
 index-reviews` once. Not running it costs speed only.
@@ -235,13 +236,13 @@ Here that is `review-v1`.
 
 **Backups** copy `derived` whole, so the marker and the rows travel together.
 A backup from before has neither, and its restore uses the old lookup until
-the command is run. The guard is not in a backup. `restore` first removes the
-guard of the store it restores into, since clearing a store with `--force` does
-not drop a trigger and the rows go in with plain inserts. After them it sets the
-guard if the backup has the feature, whichever backend it came from, before it
-commits. A backup without the feature leaves none, so older servers can post to
-the restored store. Into a backend without a guard it restores a backup that has
-the feature without the marker, and says so.
+the command is run. Copying a store, for
+a backup as for a restore, first removes the guard of the one it writes, since
+clearing a store with `--force` does not drop a trigger and the rows go in with
+plain inserts. After them it sets the guard if the feature is among the rows,
+whichever backend they came from, before it commits. A backup without the
+feature leaves none, so older servers can post to the restored store. Both
+backends that can be restored into have a guard.
 
 ## Verify, repair and gc
 - `verify --full` already matches every `review-v1` row with its changeset. It

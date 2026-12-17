@@ -948,6 +948,18 @@ impl PostgresMetaStore {
         Ok(())
     }
 
+    /// Undo [`Self::add_feature`]; idempotent.
+    pub(crate) async fn remove_feature(&self, name: &str) -> Result<()> {
+        if self.has_features {
+            sqlx::query("DELETE FROM store_features WHERE name = $1")
+                .bind(name)
+                .execute(self.db_for("remove_feature"))
+                .await
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+
     /// Learn the changeset dictionaries added since this store last looked.
     pub(crate) async fn load_dicts(&self) -> Result<()> {
         if !self.has_dicts {
@@ -1128,6 +1140,33 @@ impl PostgresMetaStore {
             total: total.max(done),
             unit: "rows",
         })
+    }
+}
+
+/// What sets or removes the write guard `name` of `kind`.
+pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> [String; 2] {
+    if on {
+        // The kind and the name are constants of this binary.
+        [
+            format!(
+                "CREATE OR REPLACE FUNCTION leep_guard_{name}() RETURNS trigger \
+                 LANGUAGE plpgsql AS $$ BEGIN \
+                 IF current_setting('leep.{name}', true) IS DISTINCT FROM 'on' THEN \
+                   RAISE EXCEPTION 'this store needs a newer leep-server to write % rows', NEW.kind \
+                     USING HINT = 'upgrade this server (ADR 0128)'; \
+                 END IF; RETURN NEW; END $$"
+            ),
+            format!(
+                "CREATE OR REPLACE TRIGGER leep_guard_{name} \
+                 BEFORE INSERT OR UPDATE ON derived FOR EACH ROW \
+                 WHEN (NEW.kind = '{kind}') EXECUTE FUNCTION leep_guard_{name}()"
+            ),
+        ]
+    } else {
+        [
+            format!("DROP TRIGGER IF EXISTS leep_guard_{name} ON derived"),
+            format!("DROP FUNCTION IF EXISTS leep_guard_{name}()"),
+        ]
     }
 }
 
@@ -1967,30 +2006,7 @@ impl MetaStore for PostgresMetaStore {
                 .begin()
                 .await
                 .map_err(storage)?;
-            let sql = if on {
-                // The kind and the name are constants of this binary.
-                [
-                    format!(
-                        "CREATE OR REPLACE FUNCTION leep_guard_{name}() RETURNS trigger \
-                         LANGUAGE plpgsql AS $$ BEGIN \
-                         IF current_setting('leep.{name}', true) IS DISTINCT FROM 'on' THEN \
-                           RAISE EXCEPTION 'this store needs a newer leep-server to write % rows', NEW.kind \
-                             USING HINT = 'upgrade this server (ADR 0128)'; \
-                         END IF; RETURN NEW; END $$"
-                    ),
-                    format!(
-                        "CREATE OR REPLACE TRIGGER leep_guard_{name} \
-                         BEFORE INSERT OR UPDATE ON derived FOR EACH ROW \
-                         WHEN (NEW.kind = '{kind}') EXECUTE FUNCTION leep_guard_{name}()"
-                    ),
-                ]
-            } else {
-                [
-                    format!("DROP TRIGGER IF EXISTS leep_guard_{name} ON derived"),
-                    format!("DROP FUNCTION IF EXISTS leep_guard_{name}()"),
-                ]
-            };
-            for s in sql {
+            for s in guard_sql(kind, name, on) {
                 sqlx::query(AssertSqlSafe(s))
                     .execute(&mut *tx)
                     .await

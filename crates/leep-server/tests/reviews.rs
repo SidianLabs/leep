@@ -1925,6 +1925,7 @@ async fn put_at(api: &Api, id: ChangesetId, who: &str, v: Verdict, at: i64) {
                 comment: String::new(),
                 timestamp: at,
             },
+            leep_core::review_index::Posted::Listed,
         )
         .await
         .unwrap();

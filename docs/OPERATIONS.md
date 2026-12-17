@@ -1639,8 +1639,8 @@ server applies pending migrations itself, as it always created its tables.
 This is what a single-container deployment wants, and the same transaction and
 lock apply, so a fleet that starts together migrates once. Use `--no-migrate`
 whenever you want a change window or the server's database account may not
-alter the schema. `gc`, `derive-search`, `verify`, `repair` and `upgrade-index` follow the same
-flag.
+alter the schema. `gc`, `derive-search`, `verify`, `repair`, `upgrade-index` and `index-reviews`
+follow the same flag.
 
 **First start after the versioning release.** A database made by an older
 Leep has no `schema_migrations` table. The first server or `migrate` to open it
@@ -3550,12 +3550,14 @@ their patches read.
 
 Kinds that cannot be rederived (and so are refused by `drop` with an
 explanation and exit status 2): `signature-v1`, `review-v1` and `review-source-v1` (clients wrote
-them), `rebased-origin-v1` (written by rebase; `land`'s retry detection depends
+them), `review-by-changeset-complete-v1` (`index-reviews --undo` removes it), `rebased-origin-v1` (written by rebase; `land`'s retry detection depends
 on it), `blob-claim-v1`, `blob-condemned-v1`, `blob-rescue-v1`, `blob-doom-v1`, `blob-doom-seen-v1`, `gc-mark-v1`,
 `gc-mark-segments-v1` (the GC fence and marks, ADR 0012, 0033, 0103), `derived-segments-v1` (ADR 0104; drop `skiplist` or `history-tree-v4` instead), `history-node-v4` (or `-v3`, `-v2`, `-v1`) and
 `tree-trigrams-keyframe-v2` on their own, and the ref log. The full table
 with reasons is in ADR 0025. `blame-v2` can be dropped but not rederived: its rows
 are keyed by a hash of (changeset, path) and cannot be listed.
+`review-by-changeset-v1` can be dropped too: lands then look every reviewer up,
+and `leep-server index-reviews` writes it again (ADR 0128).
 
 **Restart servers after a repair of the search kinds.** A running server
 keeps the `tree-trigrams-v2` and `tree-trigrams-keyframe-v2` rows its

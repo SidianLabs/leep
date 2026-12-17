@@ -1017,6 +1017,20 @@ curl -s localhost:7070/v1/ready                                       # {"status
 sudo -u leep leep-env leep-server upgrade-index                       # indexes the new version still has to build
 ```
 
+Once every server runs the new version, also run this once, on a new install
+too (there it is instant):
+
+```sh
+sudo -u leep leep-env leep-server index-reviews                       # lands read only the reviews that exist
+```
+
+It indexes the reviews by changeset (ADR 0128), so a land's cost no longer grows
+with the number of reviewers. Not running it costs speed only. It is safe
+beside servers of this version and safe to repeat. **From then on older servers
+are locked out**: on Postgres one that is still running cannot post a review,
+on SQLite it cannot store a commit either, and none can start. To go back to an
+older version, first run `leep-server index-reviews --undo`.
+
 `upgrade-index` without `--yes` changes nothing and exits 1 when it has work to
 suggest. Read the release notes before `migrate`: they say when the old servers
 must be stopped first.

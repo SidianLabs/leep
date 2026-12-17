@@ -171,6 +171,7 @@ async fn world() -> World {
             comment: "ok".into(),
             timestamp: 3,
         },
+        leep_core::review_index::Posted::Listed,
     )
     .await
     .unwrap();

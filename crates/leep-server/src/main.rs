@@ -20,6 +20,7 @@ use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::EnvFilter;
 
 mod backup_cli;
+mod index_reviews_cli;
 mod repack_cli;
 mod repair;
 mod sweep_cli;
@@ -1026,6 +1027,13 @@ enum Cmd {
     /// Without --yes it only plans. Exit status 0 done or nothing to do, 1
     /// work to do, 2 could not run.
     UpgradeIndex(upgrade_cli::UpgradeIndexArgs),
+    /// Index the stored reviews by changeset, so a land reads the reviews
+    /// that exist and not every possible reviewer (ADR 0128; uses --meta and
+    /// --blobs). Once, after every server is upgraded: from then on an older
+    /// server cannot post a review here, and on SQLite cannot write at all.
+    /// Safe beside servers of this version, and safe to repeat. Exit status
+    /// 0 done, 1 not complete (the store works as before), 2 could not run.
+    IndexReviews(index_reviews_cli::IndexReviewsArgs),
 }
 
 #[derive(Subcommand, Clone, Copy)]
@@ -1955,7 +1963,8 @@ fn run_command(cmd: Cmd) -> anyhow::Result<()> {
         | Cmd::Backup(_)
         | Cmd::Restore(_)
         | Cmd::BackupVerify(_)
-        | Cmd::UpgradeIndex(_) => {
+        | Cmd::UpgradeIndex(_)
+        | Cmd::IndexReviews(_) => {
             unreachable!("handled in main")
         }
         Cmd::GenSigningKey { file } => {
@@ -2216,7 +2225,8 @@ fn check_settings(args: &Args) -> anyhow::Result<()> {
             | Cmd::Verify(_)
             | Cmd::Repair(_)
             | Cmd::Backup(_)
-            | Cmd::UpgradeIndex(_),
+            | Cmd::UpgradeIndex(_)
+            | Cmd::IndexReviews(_),
         ) => true,
     };
     let meta = args.default_stores.meta && !std::path::Path::new("./leep-data/meta.db").exists();
@@ -2303,6 +2313,7 @@ async fn run() -> anyhow::Result<()> {
                 | Cmd::Restore(_)
                 | Cmd::BackupVerify(_)
                 | Cmd::UpgradeIndex(_)
+                | Cmd::IndexReviews(_)
         )
     ) {
         (
@@ -2355,7 +2366,13 @@ async fn run() -> anyhow::Result<()> {
         // These report "could not run" as 2.
         if matches!(
             args.command,
-            Some(Cmd::Verify(_) | Cmd::Repair(_) | Cmd::Backup(_) | Cmd::UpgradeIndex(_))
+            Some(
+                Cmd::Verify(_)
+                    | Cmd::Repair(_)
+                    | Cmd::Backup(_)
+                    | Cmd::UpgradeIndex(_)
+                    | Cmd::IndexReviews(_)
+            )
         ) {
             eprintln!("error: {e:#}");
             std::process::exit(backup_cli::EXIT_COULD_NOT_RUN);
@@ -2588,6 +2605,9 @@ async fn run() -> anyhow::Result<()> {
         Some(Cmd::UpgradeIndex(u)) => {
             std::process::exit(upgrade_cli::run_upgrade_index(&args.meta, &args.blobs, u).await)
         }
+        Some(Cmd::IndexReviews(a)) => std::process::exit(
+            index_reviews_cli::run_index_reviews(&args.meta, &args.blobs, a).await,
+        ),
         Some(cmd) => return run_command(cmd),
         None => {}
     }
