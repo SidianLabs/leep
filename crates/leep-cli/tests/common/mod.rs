@@ -125,6 +125,13 @@ pub struct Data {
     pub batch_cap: Option<usize>,
     /// The hashes of every batch request received.
     pub batches: Vec<Vec<Hash>>,
+    /// Advertise `land-id`, and answer a land whose id was seen with that
+    /// land's result (ADR 0057).
+    pub land_ids: bool,
+    pub land_answers: HashMap<String, LandResponse>,
+    /// Apply this many more lands but answer them 500, like a server killed
+    /// between the two.
+    pub lose_land_answers: usize,
 }
 
 pub type Shared = Arc<Mutex<Data>>;
@@ -1205,9 +1212,31 @@ async fn merge(State(s): State<Shared>, Json(r): Json<MergeRequest>) -> Resp<Mer
     Ok(Json(MergeResponse::Merged { id }))
 }
 
+/// [`land_once`], with land ids and lost answers when the test asks.
+async fn land(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<LandResponse> {
+    let key = serde_json::to_string(&(&r.target_ref, &r.land_id)).unwrap();
+    let known = {
+        let d = s.lock().unwrap();
+        d.land_answers.get(&key).cloned()
+    };
+    let resp = match known {
+        Some(resp) => Json(resp),
+        None => land_once(State(s.clone()), Json(r)).await?,
+    };
+    let mut d = s.lock().unwrap();
+    if d.land_ids {
+        d.land_answers.insert(key, resp.0.clone());
+    }
+    if d.lose_land_answers > 0 {
+        d.lose_land_answers -= 1;
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "killed"));
+    }
+    Ok(resp)
+}
+
 /// Fast-forward when possible; otherwise replay the changes on the head,
 /// reporting a conflict when both sides touched the same path differently.
-async fn land(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<LandResponse> {
+async fn land_once(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<LandResponse> {
     let mut d = s.lock().unwrap();
     let cs = d
         .changesets
@@ -1797,16 +1826,24 @@ async fn list_notes(
     Ok(Json(NotesResponse { notes, next: None }))
 }
 
-/// 404 unless `batch` is on, like a server from before `/v1/ready` named
-/// features; with it, ready and naming `blob-batch`.
+/// 404 unless `batch` or `land_ids` is on, like a server from before
+/// `/v1/ready` named features; with one, ready and naming it.
 async fn ready(State(s): State<Shared>) -> Resp<ReadyResponse> {
-    if !s.lock().unwrap().batch {
+    let d = s.lock().unwrap();
+    let mut features = Vec::new();
+    if d.batch {
+        features.push(FEATURE_BLOB_BATCH.to_string());
+    }
+    if d.land_ids {
+        features.push(FEATURE_LAND_ID.to_string());
+    }
+    if features.is_empty() {
         return Err(err(StatusCode::NOT_FOUND, "no such route"));
     }
     Ok(Json(ReadyResponse {
         status: "ready".into(),
         failed: vec![],
-        features: vec![FEATURE_BLOB_BATCH.into()],
+        features,
     }))
 }
 

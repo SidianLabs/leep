@@ -759,6 +759,54 @@ changes: a.txt, new.txt`.
 answer of a land that had some; `error` is null unless they could not be
 moved.
 
+### Landing a branch as one changeset
+
+```sh
+leep switch review/x
+leep land --squash --ref main -m "area: what" -m "Why."     # or -F FILE
+```
+
+lands the branch as one changeset whose files are exactly those of the
+branch's head. `--ref` and a message are required. The changeset is made on
+the server from the branch's diff against its merge base with the target,
+and has that base as its parent: it holds the branch's changes and nothing
+else. The working copy's files are not read, so a stale copy cannot change
+what lands. Before anything is made, it refuses:
+
+| Refusal | Exit | What to do |
+|---|---|---|
+| Uncommitted changes, or a merge, pick or conflict in progress | 1 or 5 | finish them, or `leep stash` |
+| Local commits that are not on the branch | 1 | `leep land --ref BRANCH`, run the checks |
+| The branch has commits this copy lacks | 1 | `leep sync`, look at them |
+| With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
+| The target has moved, and the two have merged each other, or the branch has more than 64 changesets | 5 | the same; the branch's own changes cannot be told from the target's |
+| The branch changes no file | 6 | nothing to land |
+
+Then it compares the new changeset with the branch's head, and lands it only
+if no file differs.
+
+- **Credit and provenance.** `Co-Authored-By` trailers of the branch's
+  commits are copied, once each. `--trailer`, `--author`, `--sign`, the
+  `agent.*` flags and `commit.trailers` work as for `leep commit`.
+- **If the target has moved on**, the server rebases the changeset, as for
+  any land, so nothing that landed meanwhile is undone. A note names the
+  base, the head it was rebased onto and what landed: its files are not the
+  ones the checks ran on. `--exact` refuses instead. If it conflicts, nothing
+  lands (exit 5): merge the target into the branch, as above.
+- **A cherry-picked change** from the target counts as the branch's own. If
+  the target has reverted it since, landing the branch brings it back, as
+  merging the branch would.
+- **Afterwards** the working copy is on the landed changeset and targets the
+  ref it landed on. The branch is left as it was.
+- **Running it again** is safe. After a lost answer it sends the same land
+  again, which cannot land twice; after a refusal for review it uses the same
+  changeset, as long as the branch, the target and the message are the same.
+- **Reviews do not carry over.** The changeset is new, and it does not name
+  the ones it replaces. On a ref that requires reviews, have the squash
+  itself approved; the refusal prints its id.
+
+`--json` adds `squashed: {ref, head, changeset}` to the land's answer.
+
 ### After a switch that failed
 
 When `leep switch NAME` fails, the working copy still targets the ref it was
