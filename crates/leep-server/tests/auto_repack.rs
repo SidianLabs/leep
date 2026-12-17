@@ -2169,7 +2169,8 @@ async fn an_object_stores_full_repack_leaves_segment_blobs_loose() {
 /// the age rule they would wait.
 #[tokio::test]
 async fn deleted_bytes_under_the_ratio_are_dropped_after_the_age() {
-    for age in [None, Some(Duration::from_secs(2))] {
+    // An hour while the bytes must wait, so that a slow disk cannot use it up.
+    for age in [None, Some(Duration::from_secs(3600))] {
         let dir = tempfile::tempdir().unwrap();
         let (store, meta, repo) = heads_world(dir.path(), 0).await;
         // Uploads no ref reaches, hard to compress, packed by a delta run.
@@ -2182,7 +2183,7 @@ async fn deleted_bytes_under_the_ratio_are_dropped_after_the_age() {
             })
             .collect();
         let hashes = repo.put_blobs(junk).await.unwrap();
-        let aged = AutoRepackOptions {
+        let aged = |age| AutoRepackOptions {
             consolidate: Some(ConsolidateOptions {
                 // The ratio rule would need the whole packs back.
                 ratio: 1,
@@ -2192,7 +2193,7 @@ async fn deleted_bytes_under_the_ratio_are_dropped_after_the_age() {
             }),
             ..eager()
         };
-        let mut bg = task(&store, &meta, opts(aged));
+        let mut bg = task(&store, &meta, opts(aged(age)));
         ran(bg.tick().await.unwrap().auto);
         bg.finish_all().await.unwrap();
         for h in &hashes {
@@ -2207,7 +2208,11 @@ async fn deleted_bytes_under_the_ratio_are_dropped_after_the_age() {
             (None, ConsolidateOutcome::Nothing | ConsolidateOutcome::Below { .. }) => {}
             (_, other) => panic!("{age:?}: {other:?}"),
         }
-        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        // Started again with an age the packs have by then: their files'
+        // times say how long they waited.
+        let short = Duration::from_secs(1);
+        tokio::time::sleep(2 * short).await;
+        let mut bg = task(&store, &meta, opts(aged(age.map(|_| short))));
         let tick = bg.tick().await.unwrap();
         match age {
             None => assert!(
