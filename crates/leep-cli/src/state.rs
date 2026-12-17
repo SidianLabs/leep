@@ -195,6 +195,8 @@ pub struct PickState {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
+    /// Stays first: a build in a checkout reads it from there
+    /// (`leep_core::build::checkout_base`).
     pub base: Option<ChangesetId>,
     pub files: BTreeMap<String, FileState>,
     /// Paths where `leep land` wrote conflict markers.
