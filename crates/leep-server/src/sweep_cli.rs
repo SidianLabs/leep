@@ -264,26 +264,20 @@ fn print_collect(r: &SweepCollectReport) {
 
 /// The run's numbers as a Prometheus textfile (node_exporter's textfile
 /// collector), written atomically. Values are of the last run: the sweep
-/// is a cron job, not a server, so it has no counters of its own.
+/// is a cron job, not a server, so it has no counters of its own. When it
+/// last ran is the cron wrapper's to say (`leep_gc_unreachable_last_*`,
+/// docs/RUNBOOKS.md): one metric in two files is an error to node_exporter.
 fn write_metrics(
     path: &std::path::Path,
     condemned: Option<&SweepCondemnReport>,
     collected: Option<&SweepCollectReport>,
 ) -> std::io::Result<()> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
     let mut out = String::new();
     let mut put = |name: &str, help: &str, v: f64| {
         out.push_str(&format!(
             "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}\n"
         ));
     };
-    put(
-        "leep_gc_unreachable_last_run_timestamp_seconds",
-        "When the changeset sweep last finished a phase.",
-        now as f64,
-    );
     if let Some(r) = condemned {
         put(
             "leep_gc_changesets_condemned",

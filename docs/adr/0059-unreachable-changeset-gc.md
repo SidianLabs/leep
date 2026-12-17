@@ -731,8 +731,9 @@ the next cron run may be refused once.
   `leep_gc_changeset_doom_conflicts_total` and the gauge
   `leep_gc_fence_active`.
 - **The sweep.** It is a cron job with no scrape endpoint, so
-  `--metrics-file` writes a Prometheus textfile of the last run:
-  - `leep_gc_unreachable_last_run_timestamp_seconds`;
+  `--metrics-file` writes a Prometheus textfile of the last run (when it
+  ran, `leep_gc_unreachable_last_run_timestamp_seconds`, is the cron
+  wrapper's to write since 2026-12-17: two files may not carry one metric):
   - `leep_gc_changesets_condemned`, `leep_gc_changesets_deleted` and
     `leep_gc_changeset_bytes_deleted`;
   - `leep_gc_changesets_abandoned` and
