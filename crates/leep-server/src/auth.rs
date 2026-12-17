@@ -193,6 +193,10 @@ pub struct TokenEntry {
     /// Largest request body, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_body: Option<Quota>,
+    /// What the agents below this entry may use together, in multiples of
+    /// the server-wide limits. Absent means `--agents-limit-factor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_limit_factor: Option<Quota>,
     /// When the token stops working: an RFC 3339 time with an offset, such
     /// as `2027-01-31T00:00:00Z`. Absent, it never expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -348,6 +352,7 @@ pub fn generate(name: &str, role: Role) -> Result<(String, TokenEntry), String> 
         burst: None,
         concurrency: None,
         max_body: None,
+        agents_limit_factor: None,
         expires: None,
         review: None,
         review_for: None,
@@ -411,7 +416,14 @@ impl Auth {
                 burst: t.burst,
                 concurrency: t.concurrency,
                 max_body: t.max_body,
+                agents_factor: t.agents_limit_factor,
             };
+            if t.agents_limit_factor.is_some() && t.spawn != Some(true) {
+                return Err(format!(
+                    "token {:?}: agents_limit_factor needs \"spawn\": true",
+                    t.name
+                ));
+            }
             limits
                 .validate()
                 .map_err(|e| format!("token {:?}: {e}", t.name))?;
@@ -630,6 +642,12 @@ impl Auth {
         }
         // A section of its own, only when used, so files without the field
         // keep the fingerprint they had before it existed.
+        let factors = all.iter().filter(|k| k.limits.agents_factor.is_some());
+        for k in factors {
+            c.section("token-agents-factor", 1)
+                .str(&k.name)
+                .opt_quota(k.limits.agents_factor);
+        }
         let expiring: Vec<&Known> = all
             .iter()
             .copied()
@@ -1076,6 +1094,25 @@ mod tests {
         }
         // A file that cannot be read has its own error.
         assert_eq!(too_open(&dir.path().join("missing")), None);
+    }
+
+    #[test]
+    fn login_limits_change_the_fingerprint_only_when_set() {
+        let (_, public) = crate::signed::generate_key().unwrap();
+        let print = |limits: &str| {
+            let a = Auth::parse(&format!(
+                r#"{{ "signed": {{ "keys": {{ "k1": "{public}" }}, "github": {{
+                    "client_id": "c", "users": ["alice"] {limits} }} }} }}"#
+            ))
+            .unwrap();
+            let mut c = crate::fingerprint::Canon::new();
+            a.fingerprint_into(&mut c);
+            c.finish()
+        };
+        let plain = print("");
+        assert_eq!(plain, print(r#", "logins_per_minute": 60"#));
+        assert_ne!(plain, print(r#", "logins_per_minute": 61"#));
+        assert_ne!(plain, print(r#", "client_address_header": "X-Real-IP""#));
     }
 
     #[test]

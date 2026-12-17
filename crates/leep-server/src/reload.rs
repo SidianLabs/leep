@@ -152,6 +152,11 @@ fn fingerprint_parts(
         .opt_u64(defaults.burst.map(u64::from))
         .opt_u64(defaults.concurrency.map(|n| n as u64))
         .opt_u64(defaults.read_max_body.map(|n| n as u64));
+    // Only when set, so configs without it keep their fingerprint.
+    if defaults.agents_factor.is_some() {
+        c.str("agents-limit-factor")
+            .opt_quota(defaults.agents_factor);
+    }
     match signing {
         Some(k) => {
             c.u64(1);
