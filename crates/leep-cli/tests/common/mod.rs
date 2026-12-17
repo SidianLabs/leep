@@ -132,6 +132,10 @@ pub struct Data {
     /// Apply this many more lands but answer them 500, like a server killed
     /// between the two.
     pub lose_land_answers: usize,
+    /// What `GET /v1/undoes/{id}` answers; `None` is 404, an older server.
+    pub undoes: Option<UndoesResponse>,
+    /// `(changeset, ref)` of every such request.
+    pub undoes_asked: Vec<(String, String)>,
 }
 
 pub type Shared = Arc<Mutex<Data>>;
@@ -319,6 +323,7 @@ impl Mock {
             .route("/v1/resolve/{*rev}", get(resolve))
             .route("/v1/resolve-prefix/{prefix}", get(resolve_prefix))
             .route("/v1/merge-base", get(merge_base))
+            .route("/v1/undoes/{id}", get(undoes))
             .route("/v1/files/{id}", get(files))
             .route("/v1/log/{id}", get(log))
             .route("/v1/diff", get(diff))
@@ -925,6 +930,19 @@ struct BaseQuery {
 }
 
 /// The first of `a`'s ancestors (nearest first) that `b` also has.
+async fn undoes(
+    State(s): State<Shared>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Resp<UndoesResponse> {
+    let mut d = s.lock().unwrap();
+    d.undoes_asked.push((id, q["ref"].clone()));
+    let answer = d.undoes.clone();
+    answer
+        .map(Json)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such route"))
+}
+
 async fn merge_base(
     State(s): State<Shared>,
     Query(q): Query<BaseQuery>,

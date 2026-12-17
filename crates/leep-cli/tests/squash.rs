@@ -7,8 +7,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use common::Mock;
+use leep_core::api::{Undo, UndoesResponse, UndoneChange};
 use leep_core::changeset::{EXTRA_AGENT_MODEL, EXTRA_REBASED_FROM};
-use leep_core::{Changeset, ChangesetId, FileChange, FileKind};
+use leep_core::{Changeset, ChangesetId, FileChange, FileKind, RepoPath};
 
 struct Env {
     mock: Mock,
@@ -384,4 +385,63 @@ fn a_squash_can_be_signed() {
     env.ok(&[&SQUASH[..], &["--sign", key]].concat());
     let signed = env.mock.data.lock().unwrap().signatures[0].0;
     assert_eq!(env.head("main"), signed);
+}
+
+/// Plain and squash lands both warn of what they undo, and land anyway.
+#[test]
+fn a_land_that_undoes_landed_work_warns_and_lands() {
+    let env = Env::new();
+    let main = env.head("main");
+    let change = |title: &str| UndoneChange {
+        changeset: main,
+        title: title.into(),
+    };
+    env.mock.data.lock().unwrap().undoes = Some(UndoesResponse {
+        undoes: vec![Undo {
+            path: RepoPath::new("a.txt").unwrap(),
+            exact: true,
+            changes: vec![change("newer"), change("older")],
+        }],
+        truncated: false,
+    });
+    let older = format!(
+        "a.txt: exactly as it was before {} \"older\" (and 1 since)",
+        &main.to_string()[..12]
+    );
+
+    env.write("a.txt", "old copy\n");
+    let id = env.ok(&["commit", "-m", "one"]);
+    let out = env.run(&["land", "--ref", "review/x"]);
+    assert!(out.status.success());
+    assert!(text(&out.stderr).contains(&older), "{}", text(&out.stderr));
+    assert_eq!(env.head("review/x").to_string(), id.trim());
+
+    let out = env.run(&[&["--json"], &SQUASH[..]].concat());
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains(&older), "{}", text(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["undoes"][0]["path"], "a.txt", "{v}");
+    assert_eq!(v["undoes"][0]["changes"][1]["title"], "older", "{v}");
+    let asked = env.mock.data.lock().unwrap().undoes_asked.clone();
+    let refs: Vec<&str> = asked.iter().map(|(_, r)| r.as_str()).collect();
+    assert_eq!(refs, ["review/x", "main"]);
+    assert_eq!(asked[1].0, env.head("main").to_string());
+}
+
+/// A server that cannot say (older, busy) changes nothing about a land.
+#[test]
+fn a_land_says_nothing_when_the_server_cannot_tell() {
+    let env = Env::new();
+    env.write("a.txt", "b\n");
+    env.ok(&["commit", "-m", "one"]);
+    let out = env.run(&["--json", "land", "--ref", "review/x"]);
+    assert!(out.status.success());
+    assert!(
+        !text(&out.stderr).contains("takes back"),
+        "{}",
+        text(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v.get("undoes").is_none(), "{v}");
+    assert_eq!(env.mock.data.lock().unwrap().undoes_asked.len(), 1);
 }

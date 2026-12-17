@@ -646,6 +646,37 @@ fn sparse_checkout_and_cache_sharing() {
     assert!(!wc1.join("c").exists(), "cat must not materialize files");
 }
 
+/// An old copy of a file committed on a new base lands cleanly, and the
+/// land says what it takes back.
+#[test]
+fn a_stale_copy_of_a_file_lands_with_a_warning() {
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let server = Server::start(&Stores::sqlite(&root.join("data")), root);
+    let client = Client::new(&server.url, &root.join("cache"));
+    let wc = root.join("wc");
+    client.ok(root, &["init", "--ref", "main", wc.to_str().unwrap()]);
+    let land = |body: &str, message: &str| {
+        write(&wc, "src/f.rs", body);
+        client.ok(&wc, &["commit", "-m", message]);
+        let out = client.run(&wc, &["land", "--ref", "main"]);
+        assert_ok(&out, message);
+        stderr(&out)
+    };
+    let old = "fn first() {}\nfn second() {}\n";
+    assert!(!land(old, "start").contains("takes back"));
+    let new = format!("{old}fn third() {{}}\nfn fourth() {{}}\n");
+    assert!(!land(&new, "add two").contains("takes back"));
+    let warned = land(old, "an old copy");
+    assert!(
+        warned.contains("src/f.rs: exactly as it was before") && warned.contains("\"add two\""),
+        "{warned}"
+    );
+    let log = client.json(&wc, &["log", "main"]);
+    assert_eq!(log["entries"].as_array().unwrap().len(), 3);
+}
+
 #[test]
 fn server_restart_preserves_state() {
     let _g = serial();

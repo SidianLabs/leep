@@ -853,6 +853,27 @@ async fn log_diff_blame_merge_base() {
 }
 
 #[tokio::test]
+async fn undoes_names_the_change_a_land_takes_back() {
+    let c = Client::new();
+    let a = c.commit(&[], &[("f", Some("one\n"))], "a").await;
+    let b = c.commit(&[a], &[("f", Some("two\n"))], "b").await;
+    c.land(b, "main").await;
+    let back = c.commit(&[b], &[("f", Some("one\n"))], "back").await;
+    for q in ["", "?ref=main"] {
+        let r: UndoesResponse = c.get(&format!("/v1/undoes/{back}{q}")).await.json();
+        assert_eq!(r.undoes.len(), 1);
+        assert!(r.undoes[0].exact);
+        assert_eq!(r.undoes[0].changes[0].changeset, b);
+    }
+    for (path, want) in [
+        (format!("/v1/undoes/{back}?ref=nope"), StatusCode::NOT_FOUND),
+        ("/v1/undoes/zz".to_string(), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(c.get(&path).await.status, want, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn merge_clean_and_conflicts() {
     let c = Client::new();
     let base = c
