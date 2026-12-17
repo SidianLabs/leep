@@ -3060,6 +3060,24 @@ fn github_checks_on_a_pushed_commit_become_leep_checks_on_its_changeset() {
     );
     assert!(on(c1).contains(&("github.lint".to_string(), Outcome::Fail)));
     assert_eq!(*leep.check_posts.lock().unwrap(), posts + 2);
+
+    // Two GitHub names that fold into one Leep check: one failure holds
+    // it at fail, and the result stays put poll after poll.
+    gh.check(&main, "lint", GhCheckState::Pass);
+    gh.check(&main, "Lint", GhCheckState::Fail);
+    let posts = *leep.check_posts.lock().unwrap();
+    assert!(m.run_once());
+    assert!(on(c1).contains(&("github.lint".to_string(), Outcome::Fail)));
+    assert!(m.run_once());
+    assert!(m.run_once());
+    assert!(on(c1).contains(&("github.lint".to_string(), Outcome::Fail)));
+    assert!(
+        *leep.check_posts.lock().unwrap() <= posts + 1,
+        "no flip-flop"
+    );
+    gh.check(&main, "Lint", GhCheckState::Pass);
+    assert!(m.run_once());
+    assert!(on(c1).contains(&("github.lint".to_string(), Outcome::Pass)));
 }
 
 #[test]
