@@ -728,6 +728,52 @@ async fn scopes_are_enforced_at_land_ref_cas_and_checks() {
     );
 }
 
+/// The base a ref is replayed onto joins its history, so it is held to the
+/// path scope as a landed changeset is.
+#[tokio::test]
+async fn rebase_onto_is_held_to_the_path_scope() {
+    let app = app();
+    let base = commit(&app, PLAIN, vec![], "docs/readme").await;
+    let mine = commit(&app, SCOPED, vec![base], "src/mine").await;
+    let name = "review/lead-a";
+    assert_eq!(land(&app, SCOPED, mine, name).await.status, StatusCode::OK);
+    let onto = |token: &'static str, onto: ChangesetId| {
+        let req = RebaseOntoRequest {
+            onto,
+            expected_base: base,
+            land_id: None,
+        };
+        let (app, body) = (app.clone(), serde_json::to_vec(&req).unwrap());
+        async move {
+            let uri = format!("/v1/refs/{name}/rebase-onto");
+            call(&app, Method::POST, &uri, token, body).await
+        }
+    };
+
+    let wide = commit(&app, SCOPED, vec![base], "docs/wide").await;
+    let above = commit(&app, SCOPED, vec![wide], "src/above").await;
+    for id in [wide, above] {
+        let r = onto(SCOPED, id).await;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::FORBIDDEN, "out_of_scope"),
+            "{}",
+            r.body
+        );
+    }
+    // Somebody else's work, and its own in scope, as before.
+    let theirs = commit(&app, PLAIN, vec![base], "docs/theirs").await;
+    let fine = commit(&app, SCOPED, vec![theirs], "src/fine").await;
+    let r = onto(SCOPED, fine).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(matches!(
+        r.of::<RebaseOntoResponse>(),
+        RebaseOntoResponse::Moved { .. }
+    ));
+    let r = onto(PLAIN, fine).await;
+    assert_ne!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+}
+
 /// A merge the scoped worker makes may bring in others' paths unchanged;
 /// only what it writes itself is held to its scope.
 #[tokio::test]
