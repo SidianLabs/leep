@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, HttpBody};
 use axum::extract::{ConnectInfo, Request};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use http_body_util::{BodyExt, Limited};
@@ -637,6 +637,157 @@ impl Limiter {
     fn client_slot(&self, key: ClientKey) -> Option<Arc<Slot>> {
         Some(self.anonymous.as_ref()?.slot(key, self.clock.now()))
     }
+}
+
+/// Metrics label for logins, which have no token yet.
+const LOGIN: &str = "login";
+
+/// How many logins one server exchanges (`signed.github` in the tokens file).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginLimits {
+    /// Over all clients.
+    pub per_minute: u32,
+    /// In progress together, each waiting for GitHub.
+    pub at_once: u32,
+    /// The header a trusted proxy puts the client's address in. Without one,
+    /// all clients of a proxy look like one, so no address has its own limit.
+    pub address_header: Option<HeaderName>,
+    /// For one address; only with `address_header`.
+    pub per_minute_per_address: u32,
+}
+
+impl Default for LoginLimits {
+    /// A person logs in about once a month, with one exchange, so this is
+    /// room for a large team to start in the same minute.
+    fn default() -> Self {
+        LoginLimits {
+            per_minute: 60,
+            at_once: 32,
+            address_header: None,
+            per_minute_per_address: 20,
+        }
+    }
+}
+
+impl LoginLimits {
+    pub(crate) fn fingerprint_into(&self, c: &mut crate::fingerprint::Canon) {
+        c.section("login-limits", 4)
+            .str(&self.per_minute.to_string())
+            .str(&self.at_once.to_string())
+            .opt_str(self.address_header.as_ref().map(HeaderName::as_str))
+            .str(&self.per_minute_per_address.to_string());
+    }
+}
+
+struct LoginState {
+    limits: LoginLimits,
+    all: Arc<Slot>,
+    by_address: Option<Arc<Clients<ClientKey>>>,
+}
+
+/// The state behind [`LoginLimits`]: one per server, kept across reloads.
+pub(crate) struct LoginGate {
+    clock: Arc<dyn Clock>,
+    state: Mutex<Option<LoginState>>,
+}
+
+/// Held while a login is exchanged.
+pub(crate) struct LoginPermit(#[allow(dead_code)] InFlight);
+
+impl LoginGate {
+    pub(crate) fn new() -> Arc<LoginGate> {
+        Self::with_clock(Arc::new(SystemClock::new()))
+    }
+
+    fn with_clock(clock: Arc<dyn Clock>) -> Arc<LoginGate> {
+        Arc::new(LoginGate {
+            clock,
+            state: Mutex::new(None),
+        })
+    }
+
+    /// Admit one exchange, or answer the 429. Never waits.
+    pub(crate) fn enter(
+        &self,
+        limits: &LoginLimits,
+        headers: &HeaderMap,
+    ) -> Result<LoginPermit, Box<Response>> {
+        let now = self.clock.now();
+        let (all, address) = {
+            let mut state = lock(&self.state);
+            if state.as_ref().is_none_or(|s| s.limits != *limits) {
+                *state = Some(LoginState::new(limits, now));
+            }
+            let s = state.as_ref().expect("set above");
+            let address = s.by_address.as_ref().zip(limits.address_header.as_ref());
+            (
+                s.all.clone(),
+                address.map(|(c, h)| c.slot(forwarded_client(headers, h), now)),
+            )
+        };
+        // The address first: what it is refused does not count for the rest.
+        for slot in address.iter().chain([&all]) {
+            if let Err(wait) = slot.take(true, now) {
+                slot.limited("rate");
+                let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+                return Err(Box::new(too_many_logins(secs)));
+            }
+        }
+        InFlight::enter(&all).map(LoginPermit).ok_or_else(|| {
+            all.limited("concurrency");
+            Box::new(too_many_logins(1))
+        })
+    }
+}
+
+impl LoginState {
+    fn new(limits: &LoginLimits, now: Duration) -> LoginState {
+        let per_minute = |n: u32| {
+            Some(Rate {
+                per_sec: f64::from(n) / 60.0,
+                burst: n,
+            })
+        };
+        let all = Limits {
+            rate: per_minute(limits.per_minute),
+            concurrency: Some(limits.at_once as usize),
+            max_body: None,
+        };
+        let one = Limits {
+            rate: per_minute(limits.per_minute_per_address),
+            ..Default::default()
+        };
+        LoginState {
+            limits: limits.clone(),
+            all: Arc::new(Slot::new(LOGIN, all, now)),
+            by_address: limits
+                .address_header
+                .as_ref()
+                .and_then(|_| Clients::build(LOGIN, one, None, now)),
+        }
+    }
+}
+
+/// The address the proxy in front of the server saw: the last one, since a
+/// proxy appends to what the client sent. Requests without a readable one
+/// are one client together.
+fn forwarded_client(headers: &HeaderMap, name: &HeaderName) -> ClientKey {
+    let last = headers
+        .get_all(name)
+        .iter()
+        .next_back()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next());
+    ClientKey::of(last.and_then(|a| a.trim().parse().ok()))
+}
+
+fn too_many_logins(secs: u64) -> Response {
+    refuse(
+        StatusCode::TOO_MANY_REQUESTS,
+        leep_core::api::error_code::RATE_LIMITED,
+        &format!("too many logins at this server; retry after {secs}s"),
+        Some(secs),
+    )
 }
 
 fn content_length(req: &Request) -> Option<u64> {
@@ -1450,6 +1601,79 @@ mod tests {
             serde_json::json!({ "burst": 3 })
         )]));
         assert!(Limiter::reload(None, Some(&bad), &Defaults::default()).is_err());
+    }
+
+    fn forwarded(addresses: &[&str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for a in addresses {
+            h.append("x-forwarded-for", a.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn logins_are_capped_for_the_whole_server() {
+        let clock = Arc::new(ManualClock::new());
+        let gate = LoginGate::with_clock(clock.clone());
+        let l = LoginLimits {
+            per_minute: 3,
+            at_once: 2,
+            ..Default::default()
+        };
+        let none = HeaderMap::new();
+        let held: Vec<_> = (0..2)
+            .map(|_| gate.enter(&l, &none).expect("admitted"))
+            .collect();
+        assert!(gate.enter(&l, &none).is_err(), "two are in progress");
+        drop(held);
+        // That refusal took the minute's third.
+        assert!(gate.enter(&l, &none).is_err());
+        clock.advance(Duration::from_secs(20));
+        assert!(gate.enter(&l, &none).is_ok());
+        assert!(gate.enter(&l, &none).is_err());
+        // New limits start afresh, without a restart.
+        let more = LoginLimits {
+            per_minute: 4,
+            ..l.clone()
+        };
+        assert!(gate.enter(&more, &none).is_ok());
+    }
+
+    #[test]
+    fn a_forwarded_address_means_nothing_unless_configured() {
+        let gate = LoginGate::with_clock(Arc::new(ManualClock::new()));
+        let l = LoginLimits {
+            per_minute: 3,
+            per_minute_per_address: 1,
+            ..Default::default()
+        };
+        let ok = |a: &str| gate.enter(&l, &forwarded(&[a])).is_ok();
+        assert!(ok("192.0.2.1") && ok("192.0.2.1") && ok("192.0.2.1"));
+        assert!(!ok("192.0.2.2"));
+    }
+
+    #[test]
+    fn a_forwarded_address_has_its_own_cap() {
+        let gate = LoginGate::with_clock(Arc::new(ManualClock::new()));
+        let l = LoginLimits {
+            per_minute: 5,
+            address_header: Some(HeaderName::from_static("x-forwarded-for")),
+            per_minute_per_address: 1,
+            ..Default::default()
+        };
+        let ok = |h: &[&str]| gate.enter(&l, &forwarded(h)).is_ok();
+        assert!(ok(&["192.0.2.1"]));
+        // What a client puts before the proxy's own entry changes nothing.
+        assert!(!ok(&["198.51.100.7, 192.0.2.1"]));
+        assert!(!ok(&["198.51.100.8", "192.0.2.1"]));
+        assert!(ok(&["192.0.2.2"]));
+        // No readable address: one client together.
+        assert!(ok(&[]));
+        assert!(!ok(&["unknown"]));
+        // Those refusals left the server's own five alone.
+        assert!(ok(&["192.0.2.3"]));
+        assert!(ok(&["192.0.2.4"]));
+        assert!(!ok(&["192.0.2.5"]));
     }
 
     #[test]
