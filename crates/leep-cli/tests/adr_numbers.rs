@@ -196,6 +196,7 @@ case "$*" in
   "--json refs")
     if [ -n "${FAKE_NO_CLASH:-}" ]; then ab=""; else ab='"review/a&b":"x","review/draft":"x",'; fi
     echo "{\"refs\":{\"main\":\"x\",$ab\"review/mine\":\"x\",\"review/c\":\"x\",\"review/d\":\"x\",\"review/e\":\"x\",\"review/merged\":\"m\",\"review/squashed\":\"x\",\"tags/v1\":\"x\"}}" ;;
+  "--json diff @ main") echo "{\"entries\":[$(add docs/adr/${FAKE_BASE_ADDS:-0002-second}.md)]}" ;;
   "--json log --oneline -n 1000000 main") echo '{"entries":[{"id":"h"},{"id":"m"}]}' ;;
   "--json diff main review/merged") echo "{\"entries\":[$(add docs/adr/0002-merged.md)]}" ;;
   "--json diff main review/squashed"|"--json diff main review/draft") echo "{\"entries\":[$(add docs/adr/0002-first.md)]}" ;;
@@ -212,6 +213,15 @@ esac
 "#;
 
     fn run_refs(t: &Path, no_clash: bool) -> Option<Output> {
+        let env: &[_] = if no_clash {
+            &[("FAKE_NO_CLASH", "1")]
+        } else {
+            &[]
+        };
+        run_with_fake(t, &["--refs", "main"], env)
+    }
+
+    fn run_with_fake(t: &Path, args: &[&str], env: &[(&str, &str)]) -> Option<Output> {
         if Command::new("jq").arg("--version").output().is_err() {
             eprintln!("skipped: --refs needs jq");
             return None;
@@ -225,11 +235,9 @@ esac
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
         let mut c = Command::new("bash");
         c.arg(t.join("scripts/check-adr-numbers.sh"))
-            .args(["--refs", "main"])
-            .env("PATH", path);
-        if no_clash {
-            c.env("FAKE_NO_CLASH", "1");
-        }
+            .args(args)
+            .env("PATH", path)
+            .envs(env.iter().copied());
         Some(c.output().unwrap())
     }
 
@@ -294,6 +302,47 @@ esac
             out,
             "ok: 2 ADRs, numbers unique, none clashing with the ADRs 3 review ref(s) add over main\n\
              next free ADR number: 0006\n"
+        );
+    }
+
+    /// `--next` prints the number alone, clashes or not, and counts an ADR
+    /// that landed on main since this tree was synced.
+    #[test]
+    fn next_prints_only_the_next_free_number() {
+        let t = scratch();
+        for (env, want) in [
+            (&[][..], "0006\n"),
+            (
+                &[("FAKE_NO_CLASH", "1"), ("FAKE_BASE_ADDS", "0007-new")],
+                "0008\n",
+            ),
+        ] {
+            let Some(o) = run_with_fake(t.path(), &["--next"], env) else {
+                return;
+            };
+            assert!(o.status.success(), "{o:?}");
+            assert_eq!(String::from_utf8_lossy(&o.stdout), want);
+            assert_eq!(String::from_utf8_lossy(&o.stderr), "");
+        }
+        // No number to print: say why and fail.
+        fs::write(t.path().join("docs/adr/0002-third.md"), "# 0002. Third\n").unwrap();
+        let o = run_with_fake(t.path(), &["--next"], &[]).unwrap();
+        assert_eq!(o.status.code(), Some(1), "{o:?}");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("0002"), "{o:?}");
+    }
+
+    #[test]
+    fn refs_mode_fails_on_a_number_main_took_since_the_last_sync() {
+        let t = scratch();
+        let env = [("FAKE_NO_CLASH", "1"), ("FAKE_BASE_ADDS", "0002-landed")];
+        let Some(o) = run_with_fake(t.path(), &["--refs", "main"], &env) else {
+            return;
+        };
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("0002-second.md, and main adds docs/adr/0002-landed.md"),
+            "{err}"
         );
     }
 
