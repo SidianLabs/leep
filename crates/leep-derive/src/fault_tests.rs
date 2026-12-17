@@ -249,6 +249,11 @@ pub(crate) struct Agent {
     pub(crate) reported: Vec<ChangesetId>,
 }
 
+/// A ref move that took longer than one may: it may have applied.
+fn is_given_up(e: &Error) -> bool {
+    matches!(e, Error::Storage(m) if m.starts_with("moving ") && m.contains("did not finish"))
+}
+
 async fn run_agent(seed: u64, repo: Repo, n: usize, steps: usize, per_try: Duration) -> Agent {
     // Start from whatever main is now, like a fresh checkout.
     let mut parent = retry(seed, "read main", || repo.meta().get_ref("main")).await;
@@ -266,6 +271,8 @@ async fn run_agent(seed: u64, repo: Repo, n: usize, steps: usize, per_try: Durat
         .is_multiple_of(2)
         .then(|| LandId::from_bytes(&[n as u8 + 1; 16]).unwrap());
     let mut reported = Vec::new();
+    // Whether an earlier try may have landed without saying so.
+    let mut unclear = false;
     for _ in 0..1000 {
         // A client that gives up after `per_try` and asks again, which also
         // cancels the request wherever it happens to be.
@@ -278,9 +285,22 @@ async fn run_agent(seed: u64, repo: Repo, n: usize, steps: usize, per_try: Durat
             Ok(Ok(LandResponse::Conflicts { .. })) => {
                 panic!("seed {seed}: disjoint files conflict")
             }
-            Ok(Err(e)) if is_injected(&e) => {}
+            // Its batch ran out of time, such as behind one whose move was
+            // given up on. It says that nothing moved, which must be true.
+            Ok(Err(Error::Conflict(e))) if e.contains("did not finish within") => {
+                let path = rp(&files[0].0);
+                let head = retry(seed, "read main", || repo.meta().get_ref("main")).await;
+                if let Some(head) = head.filter(|_| !unclear) {
+                    let found = retry(seed, "read", || repo.read_file(head, &path)).await;
+                    assert!(
+                        found.is_none(),
+                        "seed {seed}: agent {n} was told nothing moved, but it landed"
+                    );
+                }
+            }
+            Ok(Err(e)) if is_injected(&e) || is_given_up(&e) => unclear = true,
             Ok(Err(e)) => panic!("seed {seed}: agent {n}: land failed for real: {e}"),
-            Err(_) => {}
+            Err(_) => unclear = true,
         }
     }
     assert!(!reported.is_empty(), "seed {seed}: agent {n} never landed");
@@ -2656,24 +2676,28 @@ async fn cancelled_land_whose_batch_commits_later_is_fenced() {
     assert_ref_log_replays(5, &*w.meta).await;
 }
 
-/// A batch still trying past `MAX_BATCH_LIFETIME` answers its lands with a
-/// retryable conflict and moves nothing; the keyed resend lands once.
-#[tokio::test(start_paused = true)]
-async fn batch_past_its_deadline_answers_retryably() {
+/// A keyed land whose flush is held for `flush` and whose swap then meets
+/// `swap`, while another move takes `main` first if `rival`. Its error, once
+/// nothing has moved and its resend has landed exactly once.
+async fn late_land(flush: Duration, swap: Fault, rival: bool) -> Error {
     let w = World::new(6);
     let clean = &w.clean;
     let base = commit_file(6, clean, None, "base.txt", "base\n", "base").await;
-    w.meta.cas_ref("main", None, Some(base)).await.unwrap();
     let feature = commit_file(6, clean, Some(base), "f.txt", "f\n", "feature").await;
+    // The land is a rebase, so its flush stores a changeset.
+    let mut head = commit_file(6, clean, Some(base), "o.txt", "o\n", "other").await;
+    let next = commit_file(6, clean, Some(head), "p.txt", "p\n", "rival").await;
+    w.meta.cas_ref("main", None, Some(head)).await.unwrap();
     let server = w.server();
     let id = LandId::from_bytes(&[6; 16]).unwrap();
-    // The first attempt's swap is held past the lifetime and loses.
     let calls = w.plan.calls(Op::CasRef);
-    w.plan.script(
-        Op::CasRef,
-        calls + 1,
-        Fault::Delay(crate::land::MAX_BATCH_LIFETIME + Duration::from_secs(1)),
-    );
+    w.plan
+        .script(
+            Op::PutChangeset,
+            w.plan.calls(Op::PutChangeset) + 1,
+            Fault::Delay(flush),
+        )
+        .script(Op::CasRef, calls + 1, swap);
     let land = {
         let (server, id) = (server.clone(), id.clone());
         tokio::spawn(async move {
@@ -2682,18 +2706,18 @@ async fn batch_past_its_deadline_answers_retryably() {
                 .await
         })
     };
-    while w.plan.calls(Op::CasRef) == calls {
-        tokio::task::yield_now().await;
+    if rival {
+        while w.plan.calls(Op::CasRef) == calls {
+            assert!(!land.is_finished(), "{:?} before its swap", land.await);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let moved = w.meta.cas_ref("main", Some(head), Some(next)).await;
+        assert!(moved.unwrap(), "the land's swap went first");
+        head = next;
     }
-    let other = commit_file(6, clean, Some(base), "o.txt", "o\n", "other").await;
-    w.meta
-        .cas_ref("main", Some(base), Some(other))
-        .await
-        .unwrap();
     let err = land.await.unwrap().unwrap_err();
-    assert!(matches!(err, Error::Conflict(_)), "{err}");
-    assert!(err.to_string().contains("retry"), "{err}");
-    assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(other));
+    assert_eq!(w.plan.calls(Op::CasRef), calls + 1);
+    assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(head));
     // The resend, under the same id, lands once.
     let again = server
         .land_keyed(feature, "main", None, true, Some(id.clone()))
@@ -2707,8 +2731,40 @@ async fn batch_past_its_deadline_answers_retryably() {
         .await
         .unwrap();
     assert!(matches!(resent, LandResponse::Landed { landed: l, .. } if l == landed));
-    assert_eq!(assert_ref_sound(6, clean, "main").await.len(), 3);
+    let history = assert_ref_sound(6, clean, "main").await;
+    assert_eq!(history.len(), 3 + usize::from(rival));
     assert_ref_log_replays(6, &*w.meta).await;
+    err
+}
+
+/// A batch still trying past `MAX_BATCH_LIFETIME`, whose swap was answered,
+/// answers its lands with a retryable conflict and moves nothing; the keyed
+/// resend lands once.
+#[tokio::test(start_paused = true)]
+async fn batch_past_its_deadline_answers_retryably() {
+    let half = crate::land::MAX_BATCH_LIFETIME / 2 + Duration::from_secs(1);
+    assert!(half < crate::MAX_MOVE_TIME);
+    let err = late_land(half, Fault::Delay(half), true).await;
+    assert!(matches!(err, Error::Conflict(_)), "{err}");
+    assert!(err.to_string().contains("retry"), "{err}");
+}
+
+/// A swap that took longer than a move may was given up on: the answer is
+/// not that nothing moved.
+#[tokio::test(start_paused = true)]
+async fn a_batch_with_a_move_given_up_on_does_not_answer_a_conflict() {
+    let swap = Fault::Delay(crate::MAX_MOVE_TIME + Duration::from_secs(1));
+    let err = late_land(Duration::ZERO, swap, true).await;
+    assert!(matches!(err, Error::Storage(_)), "{err}");
+}
+
+/// The same when the swap failed past the replay budget: the next attempt
+/// may not replay, and must not say that nothing moved either.
+#[tokio::test(start_paused = true)]
+async fn a_failed_move_past_the_replay_budget_does_not_answer_a_conflict() {
+    let late = crate::land::REPLAY_BUDGET + Duration::from_secs(1);
+    let err = late_land(late, Fault::Fail, false).await;
+    assert!(matches!(err, Error::Storage(_)), "{err}");
 }
 
 /// A store whose history keeps changing (commits, keyed and unkeyed lands,

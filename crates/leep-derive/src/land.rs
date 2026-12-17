@@ -108,6 +108,15 @@ fn out_of_time(target_ref: &str, unsettled: &Option<Error>) -> Error {
         .map_or_else(|| past_deadline(target_ref), duplicate)
 }
 
+/// What a replay's error answers after such a move: not a conflict (the
+/// replay budget, a delete in progress), which says that nothing moved.
+fn after_unsettled(e: Error, unsettled: &Option<Error>) -> Error {
+    match (e, unsettled) {
+        (Error::Conflict(_), Some(u)) => duplicate(u),
+        (e, _) => e,
+    }
+}
+
 /// The answer for the lands of a batch past [`MAX_BATCH_LIFETIME`].
 fn past_deadline(target_ref: &str) -> Error {
     metrics::counter!("leep_land_batch_deadline_total").increment(1);
@@ -1428,7 +1437,7 @@ impl Repo {
                         .stage_tree(&repo, new)
                         .await
                         .map(|()| Step::Move(new)),
-                    s => s,
+                    s => s.map_err(|e| after_unsettled(e, &unsettled)),
                 };
                 match step {
                     Ok(Step::Move(new)) => {
@@ -2510,7 +2519,7 @@ impl Repo {
             let (head, rebased) = match replayed {
                 Ok(Replayed::Move { head, rebased }) => (head, rebased),
                 Ok(Replayed::Done(resp)) => return Some(Ok(resp)),
-                Err(e) => return Some(Err(e)),
+                Err(e) => return Some(Err(after_unsettled(e, &unsettled))),
             };
             if started.elapsed() >= MAX_BATCH_LIFETIME {
                 return Some(Err(out_of_time(target_ref, &unsettled)));
