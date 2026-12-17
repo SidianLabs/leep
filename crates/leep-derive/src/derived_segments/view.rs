@@ -1123,6 +1123,18 @@ impl MetaStore for SegmentedMeta {
         self.inner.cas_derived(kind, key, expected, new).await
     }
 
+    async fn set_write_guard(&self, kind: &str, on: bool) -> Result<leep_core::WriteGuard> {
+        self.inner.set_write_guard(kind, on).await
+    }
+
+    async fn write_guard(&self, kind: &str) -> Result<leep_core::WriteGuard> {
+        self.inner.write_guard(kind).await
+    }
+
+    async fn put_derived_declared(&self, kind: &str, rows: &[DerivedRow]) -> Result<()> {
+        self.inner.put_derived_declared(kind, rows).await
+    }
+
     async fn put_derived_many(&self, rows: &[DerivedRow]) -> Result<()> {
         self.inner.put_derived_many(rows).await
     }
