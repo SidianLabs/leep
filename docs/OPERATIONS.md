@@ -293,6 +293,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_text_merges_refused_total` | counter | none | Merges, rebases and lands refused because merging a file both sides changed would cost too much CPU (ADR 0122). Each answers 400 and names the file. |
 | `leep_tokens_expiring_soon` | gauge | none | Tokens in the tokens file whose `expires` is within 7 days and not yet past. Refreshed every minute and on every load. |
 | `leep_tokens_expired` | gauge | none | Tokens still in the tokens file whose `expires` has passed; requests with them get 401. |
+| `leep_revocations_unmatchable` | gauge | none | Entries of `signed.revoked` that no token can have, so they revoke nothing; the log names them at each load. |
 | `leep_token_expired_requests_total` | counter | `token` | Requests refused because their token had expired: an agent still using a token that ran out. |
 | `leep_config_reload_total` | counter | `result` = `ok`, `error` | Config reloads (SIGHUP) by result; both series exist from startup (ADR 0024). |
 | `leep_config_generation` | gauge | none | **Per process:** 1 at startup, plus one per successful reload, even when nothing changed. It resets on restart, so it differs between healthy servers that run identical config; do not alert on it. Use `leep_config_info` to compare servers. |
