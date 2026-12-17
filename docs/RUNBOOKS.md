@@ -2684,9 +2684,17 @@ exit "$code"
 ```
 
 ```cron
-17 3 * * *  flock -n /run/leep-gc.lock  leep-cron gc leep-server gc
-20 5 * * 0  leep-cron backup_verify leep-server backup-verify --from /backups/leep --rehash
+# `sudo crontab -u leep -e`
+PATH=/usr/local/bin:/usr/bin:/bin
+17 3 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc leep-env leep-server gc
+20 5 * * 0  leep-cron backup_verify leep-env leep-server backup-verify --from /backups/leep --rehash
 ```
+
+Cron starts jobs without the server's settings, so each command goes through
+[`leep-env`](DEPLOY.md#subcommands-and-a-first-client), which loads them. The
+jobs run as the server's user, who must be able to write the text-file
+directory: `sudo install -d -o leep -g leep /var/lib/node_exporter/textfile`, or
+give that user write access to the one node_exporter's package made.
 
 The names matter: the rules read `leep_gc_*`, `leep_backup_verify_*` and
 `leep_restore_drill_*`. For the drill, put the steps of
