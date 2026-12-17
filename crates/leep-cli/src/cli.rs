@@ -755,7 +755,10 @@ fn run_with(
         Command::Rebase(a) => rebase::run(&mut ctx, a),
         Command::CherryPick(a) => pick::cherry_pick(&mut ctx, a),
         Command::Revert(a) => pick::revert(&mut ctx, a),
-        Command::Land(a) => land::run(&mut ctx, a),
+        Command::Land(a) => {
+            land::check_ref_named(&ctx.wc, a)?;
+            land::run(&mut ctx, a)
+        }
         Command::Sync(a) => checkout::sync(&mut ctx, a),
         Command::Branch(a) => branch::branch(&ctx, a),
         Command::Switch(a) => branch::switch(&mut ctx, a),

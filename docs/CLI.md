@@ -163,9 +163,9 @@ with the first author they find:
 Blank values count as unset. `amend` keeps the author unless given
 `--author`.
 
-`leep config` reads and writes Leep's own settings; only `author` exists so
-far, and any other key is a usage error (exit 2) that lists the supported
-ones. It needs no server.
+`leep config` reads and writes Leep's own settings: `author`, and
+`land.require-ref` (see "Naming the ref of every land"). Any other key is a
+usage error (exit 2) that lists the supported ones. It needs no server.
 
 | Command | Effect |
 |---|---|
@@ -175,7 +175,7 @@ ones. It needs no server.
 | `leep config --global author` | Print the user config file's value, if any. |
 | `leep config --unset author` | Remove it from `.leep/config.json` (with `--global`, from the user config file). |
 
-With `--json`, every form prints `{"author": ..., "source": ...}`. `source` is
+With `--json`, every `author` form prints `{"author": ..., "source": ...}`. `source` is
 one of `env`, `repo`, `user`, `git`, `login`, or `server` when nothing local
 names an author (then `author` is `null`); after a set or unset it is the
 level written (`repo` or `user`). A value with a line break or another
@@ -714,6 +714,50 @@ land ...`. To keep working, run `leep session start`
 again; flags you leave out keep their values, and the landed commit
 becomes the session's base ([ADR 0095](adr/0095-coordination-state.md)).
 
+`leep land` prints `landing ID on REF` on stderr before it sends anything,
+and its `--json` answer names the ref in `target_ref`.
+
+### After a switch that failed
+
+When `leep switch NAME` fails, the working copy still targets the ref it was
+on. A script that carries on would then commit and land there, often on
+`main`. So Leep remembers the failed switch, and until it is settled:
+
+- `leep commit` still commits, with a warning on stderr: `warning: the last
+  switch, to review/x, failed; committing on main`;
+- a plain `leep land` is refused (exit 1) before anything is sent.
+
+A switch that succeeds settles it, and so does `leep bisect reset`, which
+sets the target too. To land on the old target after all, name it: `leep
+land --ref main`. Landing on some other ref by name works but settles
+nothing, because a plain land would still go to the old target.
+
+### Naming the ref of every land
+
+With `land.require-ref` on, `leep land` without `--ref` is refused (exit 1)
+before anything is sent, and the message names the ref it would have landed
+on. It is off by default. **Turn it on for agents and scripts**, where
+nobody reads which ref the working copy targets:
+
+```sh
+export LEEP_LAND_REQUIRE_REF=1                    # this shell and what it starts
+leep config land.require-ref true                 # this working copy
+leep config --global land.require-ref true        # every working copy of this user
+leep config land.require-ref                      # the value in effect, and where it comes from
+```
+
+The variable wins over the working copy's setting, which wins over the
+`--global` one, so `LEEP_LAND_REQUIRE_REF=0` or `leep config
+land.require-ref false` turns it off again at that level; `leep config
+--unset land.require-ref` removes it. A value that is neither on (`1`,
+`true`, `yes`, `on`) nor off (`0`, `false`, `no`, `off`) is an error, so a
+typo cannot turn the guard off. With `--json`, `leep config
+land.require-ref` prints `{"require_ref": ..., "source": ...}`.
+
+Where a message or this page says to run `leep land` again, add the `--ref`
+you used. The setting is the `leep` command's own: the server and the MCP
+tools do not read it.
+
 ## The base against the target ref
 
 `leep status` says where the working copy's base stands against the head of
@@ -1130,6 +1174,10 @@ changeset yet (exit 1: commit first, or name a ref).
   `leep commit --agent-tests "<commands and results>"` (or
   `LEEP_AGENT_TESTS`), or in a note: `leep note add --changeset @ --kind
   finding -t "local checks" -b "..."`.
+- **Name the ref of every land.** Set `LEEP_LAND_REQUIRE_REF=1` and run
+  `leep land --ref REF`: a land that forgets the ref is then refused instead
+  of going wherever the working copy points (see "Naming the ref of every
+  land"). Stop a script at its first failure (`set -e`).
 - **Keep your environment with `leep env`.** `leep env set --new-session
   --model NAME` and `leep auth agent NAME | leep env set --token-stdin`
   once, and every later command in the working copy uses them, whatever
@@ -1151,6 +1199,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_AGENT_ENV` | The agent environment file to use instead of the working copy's `.leep/agent.json` (see "The agent environment"). |
   | `LEEP_EXTRA_HEADERS` | Extra headers sent on every request, one `Name: value` per line (for a server behind a gateway such as Cloudflare Access: `CF-Access-Client-Id` and `CF-Access-Client-Secret`). A malformed line fails every command with a user error naming the line; values are never printed. The token's `Authorization` wins over one given here. |
   | `LEEP_AUTHOR` | Author of new changesets; `--author` overrides it, and it overrides `leep config author` (see "Author of new changesets"). |
+  | `LEEP_LAND_REQUIRE_REF` | `1` refuses a `leep land` without `--ref`; `0` allows it. Overrides `leep config land.require-ref` (see "Naming the ref of every land"). Recommended for agents. |
   | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION`, `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Provenance recorded by `commit` and `amend` (`agent.*` metadata). `LEEP_AGENT_SESSION` is also the session key every request sends as `Leep-Session` (see "Sessions"). When `LEEP_AGENT_SESSION` or `LEEP_AGENT_MODEL` is unset, `leep env set` can keep a value for it. |
   | `LEEP_SIGNING_KEY` | Key file that `commit`, `amend`, `merge`, `cherry-pick` and `revert` sign with. |
   | `LEEP_CACHE_DIR` | Local blob cache, shared by every working copy (default `$XDG_CACHE_HOME/leep/objects`, else `~/.cache/leep/objects`). Point it at an empty directory to time a cold checkout. `leep cache` shows and prunes it (see "The object cache"). |

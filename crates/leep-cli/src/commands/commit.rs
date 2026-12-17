@@ -165,6 +165,13 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
         }
     }
 
+    if let Some(wanted) = &ctx.wc.state.failed_switch {
+        eprintln!(
+            "warning: the last switch, to {wanted}, failed; committing on {}",
+            ctx.wc.config.target_ref
+        );
+    }
+
     let changes = snapshot::upload_changes(ctx, &st)?;
 
     let mut parents: Vec<_> = ctx.wc.state.base.into_iter().collect();
