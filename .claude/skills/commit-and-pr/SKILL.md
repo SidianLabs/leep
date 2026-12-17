@@ -46,7 +46,7 @@ Wrap at 72 columns.>
 
 Work goes on a Leep ref `review/<area>-<short-kebab-description>`, for
 example `review/derive-blame-cache`, `review/server-land-endpoint`,
-`review/docs-adr-0007-auth`. Create it from the current `leep-main` with
+`review/docs-adr-0007-auth`. Create it from the current `main` with
 `leep switch -c`, commit, and `leep land` onto it. The git mirror pushes it
 to the GitHub branch of the same name; never push to GitHub yourself. No
 personal names, ticket-only names or tool-generated names.
@@ -56,7 +56,7 @@ personal names, ticket-only names or tool-generated names.
 - **Open it** from the review branch into `main` once the mirror has pushed
   it: `gh pr create --head review/<area>-<desc> --base main`.
 - **Title:** same format as a commit subject (`server: add /v1/land endpoint`).
-  The PR title becomes the subject of the squashed changeset on `leep-main`.
+  The PR title becomes the subject of the squashed changeset on `main`.
 - **Body:**
   ```
   ## Summary
@@ -92,27 +92,27 @@ personal names, ticket-only names or tool-generated names.
   maintainer reviews on GitHub.
 - **Squash and land**, never merge on GitHub. Once CI is green:
   1. Switch to the review ref's tip and require a clean status. Check
-     that the stack's base (the newest `leep-main` changeset in the review
-     ref's history) is the current `leep-main` head, capturing that id. If
-     it is not, `leep merge leep-main`, land on the review ref, wait for
+     that the stack's base (the newest `main` changeset in the review
+     ref's history) is the current `main` head, capturing that id. If
+     it is not, `leep merge main`, land on the review ref, wait for
      green CI again, and start over. `leep reset` keeps the working files,
      so a squash on a moved base silently reverts other work.
-  2. Reset to the captured id (never the name `leep-main`, which would be
+  2. Reset to the captured id (never the name `main`, which would be
      resolved again), commit, require an empty diff between the review ref
      and the squash, then land:
      ```sh
      x=review/<area>-<desc>
      leep switch "$x"        # the review ref's tip, not whatever is on disk
      leep --json status | jq -e '.changes == [] and .merging == null and .picking == null'
-     head=$(leep --json log -n 1 leep-main | jq -r '.entries[0].id')
+     head=$(leep --json log -n 1 main | jq -r '.entries[0].id')
      leep --json log -n 1000 "$x" | jq -e --arg h "$head" 'any(.entries[]; .id == $h)'
-     leep reset "$head"      # the id checked above, never the name leep-main
+     leep reset "$head"      # the id checked above, never the name main
      squash=$(leep commit -m "<PR title>")
      leep --json diff "$x" "$squash" | jq -e '.entries == []'
-     leep land --ref leep-main
+     leep land --ref main
      ```
 
-     If `leep-main` moved after the check, the server rebases the single
+     If `main` moved after the check, the server rebases the single
      squash commit (its diff is only the review's changes) or refuses on a
      conflict (exit 5); on a conflict, `leep reset --hard --force "$x"`
      and start over from the merge.

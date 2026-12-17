@@ -12,7 +12,7 @@
 # "# NNNN. Title" with its own number. It needs only bash, and CI and
 # `cargo test` run it.
 #
-# `--refs BASE` (for example `--refs leep-main`) asks the Leep server, with the
+# `--refs BASE` (for example `--refs main`) asks the Leep server, with the
 # `leep` CLI and jq, which ADRs each `review/*` ref adds over BASE, and fails
 # if one of them has the number of an ADR in this tree under another name.
 # Run it before landing a change that adds an ADR: it catches the clash while

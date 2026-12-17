@@ -12,7 +12,7 @@
    [deploy/prometheus/leep-alerts.yml](deploy/prometheus/leep-alerts.yml),
    give it a `## <AlertName>` runbook in [docs/RUNBOOKS.md](docs/RUNBOOKS.md) and
    run `scripts/check-runbooks.sh`, which CI runs too. If you add an ADR,
-   run `scripts/check-adr-numbers.sh --refs leep-main`: it fails when
+   run `scripts/check-adr-numbers.sh --refs main`: it fails when
    another review ref adds an ADR with the same number, and prints the next
    free one (CI and `cargo test` run it without `--refs`, on the tree
    alone). If you change
@@ -22,7 +22,8 @@
    Windows runs the unit and integration tests; Linux and macOS also run the e2e, soak and crash tests.
 4. Keep PRs to one logical change. Follow the commit, branch and PR
    conventions in [`.claude/skills/commit-and-pr/SKILL.md`](.claude/skills/commit-and-pr/SKILL.md).
-   Commits and PRs credit human authors only, never AI tools.
+   A commit made with an AI agent credits it with a `Co-Authored-By:`
+   trailer, as the skill describes.
 5. Anything that decodes bytes from outside (a stored row, a request body, a
    config file) gets a fuzz target; see [docs/FUZZING.md](docs/FUZZING.md).
 
@@ -36,8 +37,9 @@ moved into it at a release ([ADR 0088](docs/adr/0088-changelog-fragments.md)). R
 [SECURITY.md](SECURITY.md).
 
 Outside contributors sign the [Contributor License Agreement](CLA.md)
-before their first PR is merged. The maintainer reviews and merges every
-PR.
+before their first PR is accepted. The maintainer reviews every outside PR.
+Nothing is merged on GitHub: accepted work lands on the Leep ref `main`, and
+the mirror pushes it to GitHub `main`.
 
 Licensed under Apache-2.0; see [LICENSE](LICENSE).
 

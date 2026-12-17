@@ -900,7 +900,7 @@ done
 leep cache prune                                 # Leep's own object cache (docs/CLI.md)
 ```
 
-Run `scripts/check-adr-numbers.sh --refs leep-main` once, in any of the
+Run `scripts/check-adr-numbers.sh --refs main` once, in any of the
 checkouts, to compare ADR numbers across all the review refs. Refs may be
 checked in parallel, one subshell each, as far as the disk allows: each
 holds one target dir (a few GB with the settings below) only while it runs.
@@ -1279,17 +1279,19 @@ step; never set it in production.
 ## Dogfooding: Leep on Leep
 
 Leep's own development runs through a live Leep server. Leep ref
-`leep-main` is the source of truth, and GitHub `main` is its mirror. Agents
+`main` is the source of truth, and GitHub `main` is its mirror. Agents
 land work on Leep refs `review/<area>-<desc>`; the mirror pushes each one to
 the GitHub branch of the same name, where the pull request and CI run. When
-CI is green the agent squashes and lands on `leep-main`, and the mirror
-pushes that to `main` as a fast-forward. The maintainer reviews on GitHub.
-Nothing is merged on GitHub.
+CI is green the agent squashes and lands on `main`, and the mirror
+pushes that to GitHub `main` as a fast-forward. The maintainer reviews on GitHub.
+Nothing is merged on GitHub. Both trunks are called `main`: in this
+section `main` is the Leep ref unless it says GitHub. (Older records, such
+as ADRs 0061 to 0063, call the Leep ref `leep-main`.)
 
 ### Server and mirror
 
-Run `leep-server` with `--protect-ref leep-main` (or
-`LEEP_PROTECT_REFS=leep-main`), so `leep-main` only moves forward and cannot
+Run `leep-server` with `--protect-ref main` (or
+`LEEP_PROTECT_REFS=main`), so `main` only moves forward and cannot
 be deleted. Give the mirror its own write token named `git-mirror`.
 
 The mirror runs from the same image, as its own container:
@@ -1309,16 +1311,16 @@ docker run -d --name leep-mirror --restart unless-stopped \
   --token-file /run/secrets/leep_token \
   --remote git@github.com:OWNER/leep.git \
   --work-dir /var/lib/leep-mirror/leep \
-  --ref leep-main:refs/heads/main --import --on-divergence report \
+  --ref main:refs/heads/main --import --on-divergence report \
   --land-branches --ref-prefix review/ \
   --listen 0.0.0.0:9188
 ```
 
-- `--ref leep-main:refs/heads/main --import` mirrors `leep-main` both ways,
-  so a break-glass push to `main` comes back into Leep (below).
-- `--on-divergence report`: the mirror never merges `main` by itself.
+- `--ref main:refs/heads/main --import` mirrors `main` both ways,
+  so a break-glass push to GitHub `main` comes back into Leep (below).
+- `--on-divergence report`: the mirror never merges the two by itself.
 - `--land-branches`: people and bots hand work to Leep through
-  `leep-land/leep-main/<name>`.
+  `leep-land/main/<name>`.
 - `--ref-prefix review/`: every review ref appears on GitHub, and goes away
   when the Leep ref is deleted ([Prefix refs](#prefix-refs)).
 
@@ -1358,7 +1360,7 @@ need git credentials: they land in Leep and the mirror pushes.
 
 ### The land flow
 
-1. Start from a clean working copy on `leep-main` (`leep switch leep-main`)
+1. Start from a clean working copy on `main` (`leep switch main`)
    and create the review ref: `leep switch -c review/<area>-<desc>`.
 2. Commit, then `leep land`, which lands on the review ref. Within seconds
    the mirror pushes `review/<area>-<desc>` to GitHub. Put the
@@ -1366,50 +1368,50 @@ need git credentials: they land in Leep and the mirror pushes.
    `CHANGELOG.md` (ADR 0088): two review refs then never conflict over it.
    At a release the maintainer runs `scripts/changelog-assemble.sh`.
    A change that adds an ADR runs `scripts/check-adr-numbers.sh --refs
-   leep-main` before each land: another review ref may have taken the same
+   main` before each land: another review ref may have taken the same
    number under another file name, which no land conflict shows.
 3. Open the pull request from that branch into `main`
    (`gh pr create --head review/<area>-<desc> --base main`). The body uses
    the sections of the `commit-and-pr` skill. CI runs on it.
 4. Answer review comments by landing more commits on the review ref. A
    newer push cancels the PR's older CI run.
-5. When CI is green, squash and land on `leep-main`. Stop at the first
+5. When CI is green, squash and land on `main`. Stop at the first
    command that fails:
    ```sh
    x=review/<area>-<desc>
    leep switch "$x"        # the review ref's tip, not whatever is on disk
    leep --json status | jq -e '.changes == [] and .merging == null and .picking == null'
-   head=$(leep --json log -n 1 leep-main | jq -r '.entries[0].id')
+   head=$(leep --json log -n 1 main | jq -r '.entries[0].id')
    leep --json log -n 1000 "$x" | jq -e --arg h "$head" 'any(.entries[]; .id == $h)'
-   leep reset "$head"      # the id checked above, never the name leep-main
+   leep reset "$head"      # the id checked above, never the name main
    squash=$(leep commit -m "<PR title>")
    leep --json diff "$x" "$squash" | jq -e '.entries == []'
-   leep land --ref leep-main
+   leep land --ref main
    ```
 
    - **Switch first, and require a clean status.** The squash commits the
      working files, not the review ref. Without `leep switch` to the ref's
      tip, commits someone else landed on the review ref since your last
      sync would be dropped silently.
-   - **Check the base.** The stack's base is the newest `leep-main`
-     changeset in the review ref's history. If `leep-main`'s head is not in
-     that history, `leep merge leep-main`, resolve and commit, `leep land`
+   - **Check the base.** The stack's base is the newest `main`
+     changeset in the review ref's history. If `main`'s head is not in
+     that history, `leep merge main`, resolve and commit, `leep land`
      on the review ref, wait for CI to pass again, and start step 5 again.
      `leep reset` without `--hard` keeps the working files, so a squash on
      a stale base would hold the old base's files and silently revert
-     everything landed on `leep-main` since.
-   - **Reset to the checked id.** `leep reset leep-main` would resolve the
+     everything landed on `main` since.
+   - **Reset to the checked id.** `leep reset main` would resolve the
      name again, and an agent landing between the check and the reset
      would bring the hazard back.
    - **Diff before landing.** The squash must have exactly the review ref's
      tree: an empty `leep diff "$x" "$squash"`.
-   - If `leep-main` moved after the check, the server rebases the single
+   - If `main` moved after the check, the server rebases the single
      squash commit onto the new head (its diff is only the review's
      changes), or refuses on a conflict (exit 5). Then nothing landed: do
      not resolve it there, since CI never ran on that result. Run
-     `leep reset --hard --force "$x"`, merge `leep-main` into the review
+     `leep reset --hard --force "$x"`, merge `main` into the review
      ref as above, and start step 5 again.
-6. The mirror pushes `leep-main` to GitHub `main` as a fast-forward. Close
+6. The mirror pushes `main` to GitHub `main` as a fast-forward. Close
    the PR with the comment `Landed as <sha>`, the commit on GitHub `main`
    (its `Leep-Changeset:` trailer names the changeset).
 7. Delete the review ref (`leep branch -D review/<area>-<desc>`). The mirror
@@ -1421,18 +1423,18 @@ land that work in Leep, then delete the branch.
 
 ### Break-glass
 
-When Leep is down or wrong and `main` needs a fix now:
+When Leep is down or wrong and GitHub `main` needs a fix now:
 
-1. Pause the agents, so nothing lands on `leep-main`.
-2. Check that `leep-main` has not moved since the mirror's last push:
-   `leep-git mirror status` shows `leep-main` `in-sync`.
+1. Pause the agents, so nothing lands on `main`.
+2. Check that `main` has not moved since the mirror's last push:
+   `leep-git mirror status` shows `main` `in-sync`.
 3. The maintainer pushes the fix to GitHub `main` (a fast-forward, through
    the ruleset B bypass).
-4. With Leep unmoved, the mirror's `--import` fast-forwards `leep-main` to
+4. With Leep unmoved, the mirror's `--import` fast-forwards `main` to
    the pushed commit, through the land policy. Wait for `in-sync`.
 5. Resume the agents.
 
-If something landed in between, `leep-main` reports `diverged` and Leep's
+If something landed in between, `main` reports `diverged` and Leep's
 side is on `leep-diverged/main`. Merge it in git and push; the mirror lands
 the merge ([Mirror states](#mirror-states)).
 
@@ -1465,11 +1467,11 @@ branch:
 
 ```sh
 gh pr checkout NUMBER
-git push origin HEAD:refs/heads/leep-land/leep-main/dependabot-NUMBER
+git push origin HEAD:refs/heads/leep-land/main/dependabot-NUMBER
 ```
 
-The mirror lands it onto `leep-main` (rebased like an agent's land),
-deletes the land branch and pushes `main` ([Land branches](#land-branches)).
+The mirror lands it onto `main` (rebased like an agent's land),
+deletes the land branch and pushes GitHub `main` ([Land branches](#land-branches)).
 Close the pull request with `Landed as <sha>`. A branch that conflicts or
 holds a merge commit stays as a land branch with the reason in the status;
 ask Dependabot to rebase it and push again.
@@ -1478,7 +1480,7 @@ ask Dependabot to rebase it and push again.
 
 To go back to developing on GitHub alone:
 
-1. Pause the agents. Wait until `leep-git mirror status` shows `leep-main`
+1. Pause the agents. Wait until `leep-git mirror status` shows `main`
    `in-sync`, so GitHub `main` holds everything landed.
 2. Stop the mirror container (`docker stop leep-mirror`).
 3. In ruleset B, remove the deploy key from the bypass list, then remove
@@ -1489,8 +1491,8 @@ To go back to developing on GitHub alone:
    CLAUDE.md rules (restore them from git history).
 
 To come back, start the mirror again. With `--import`, commits merged on
-GitHub `main` meanwhile land in `leep-main` as a fast-forward if Leep did not
-move. If it did, `leep-main` reports `diverged`.
+GitHub `main` meanwhile land in Leep's `main` as a fast-forward if Leep did not
+move. If it did, `main` reports `diverged`.
 
 To roll back only the mirror binary to a version without `--ref-prefix`,
 drop that flag; the review branches stay on GitHub until deleted by hand.

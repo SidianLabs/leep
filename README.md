@@ -7,7 +7,7 @@ bridge. Agent provenance (`agent.model`, `agent.session`) is queryable:
 `leep log --agent-model M`, `leep blame --who`, `leep provenance`. Code is
 searchable on the server without a checkout: `leep search -i -E 'fn\s+main'`.
 
-Status: early development (v0.1).
+Status: early development (v0.0.1).
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Formats and compatibility](docs/FORMATS.md)
