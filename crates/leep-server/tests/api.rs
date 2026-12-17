@@ -2088,6 +2088,43 @@ async fn land_creates_a_missing_ref_only_when_allowed() {
     assert!(matches!(r.json(), LandResponse::Landed { landed, .. } if landed == b));
 }
 
+/// `expected_head` (ADR 0125): a land onto any other head is 409 with its
+/// own code and moves nothing; a client that does not send it is rebased.
+#[tokio::test]
+async fn land_refuses_a_head_it_does_not_expect() {
+    let c = Client::new();
+    let a = c.commit(&[], &[("a", Some("1\n"))], "a").await;
+    let b = c.commit(&[a], &[("b", Some("1\n"))], "b").await;
+    let d = c.commit(&[a], &[("d", Some("1\n"))], "d").await;
+    let land = |changeset, expected_head| LandRequest {
+        changeset,
+        target_ref: "main".into(),
+        create: None,
+        land_id: None,
+        expected_head,
+    };
+    c.post("/v1/land", &land(a, None)).await;
+    let r = c.post("/v1/land", &land(b, Some(a))).await;
+    assert!(matches!(r.json(), LandResponse::Landed { landed, rebased: false, .. } if landed == b));
+
+    let r = c.post("/v1/land", &land(d, Some(a))).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+    assert_eq!(r.code(), "head_moved");
+    let e: ErrorResponse = r.json();
+    assert!(
+        e.error.contains(&b.to_string()) && e.error.contains(&a.to_string()),
+        "names both heads: {}",
+        e.error
+    );
+    let head: RefResponse = c.get("/v1/refs/main").await.json();
+    assert_eq!(head.target, Some(b), "nothing landed");
+    let r = c.post("/v1/land", &land(d, None)).await;
+    assert!(matches!(
+        r.json(),
+        LandResponse::Landed { rebased: true, .. }
+    ));
+}
+
 /// `fields=summary`: the same entries without their changes, paged with the
 /// same cursors (either shape continues the other); without it, or with
 /// `fields=full`, the body is the full log byte for byte.

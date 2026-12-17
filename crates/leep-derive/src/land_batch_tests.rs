@@ -1320,6 +1320,20 @@ async fn queue_keyed(
     base: ChangesetId,
     lands: &[(ChangesetId, Option<leep_core::LandId>)],
 ) -> (Pending, Vec<Pending>) {
+    let lands: Vec<_> = lands
+        .iter()
+        .map(|(cs, id)| (*cs, crate::LandIf::default(), id.clone()))
+        .collect();
+    queue_if(r, gate, base, &lands).await
+}
+
+/// [`queue_keyed`] for lands that apply only on a condition.
+async fn queue_if(
+    r: &Repo,
+    gate: &Gate,
+    base: ChangesetId,
+    lands: &[(ChangesetId, crate::LandIf, Option<leep_core::LandId>)],
+) -> (Pending, Vec<Pending>) {
     whole_batches(r);
     // A leader still finishing an earlier land could take the blocker
     // onto that land's head without reading the ref (ADR 0072).
@@ -1331,10 +1345,10 @@ async fn queue_keyed(
     };
     wait_for(|| gate.waiting_reads.load(Ordering::SeqCst) == 1).await;
     let mut tasks = Vec::new();
-    for (i, (cs, id)) in lands.iter().cloned().enumerate() {
+    for (i, (cs, when, id)) in lands.iter().cloned().enumerate() {
         let r2 = r.clone();
         tasks.push(tokio::spawn(async move {
-            r2.land_keyed(cs, "main", None, true, id).await
+            r2.land_if(cs, "main", None, when, id).await
         }));
         wait_for(|| r.land_queues.pending("main") == i + 1).await;
     }
@@ -1930,4 +1944,108 @@ async fn a_batch_on_a_deep_history_reads_skiplists_a_level_at_a_time() {
         reads <= 2 * 13 + 4,
         "{reads} skiplist reads for {copies} copies"
     );
+}
+
+fn at(head: ChangesetId) -> crate::LandIf {
+    crate::LandIf {
+        expected_head: Some(head),
+        ..Default::default()
+    }
+}
+
+/// The head a land refused for its `expected_head` found.
+fn found_head(r: &Result<LandResponse>) -> Option<ChangesetId> {
+    match r {
+        Err(leep_core::Error::HeadMoved { actual, .. }) => *actual,
+        other => panic!("not refused for the head: {other:?}"),
+    }
+}
+
+/// `expected_head` in one batch (ADR 0125): it is compared with the head
+/// the lands before it leave, a refusal touches no other land, and a land
+/// the ref already recorded is answered whatever the head is now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expected_head_is_judged_per_land_in_a_batch() {
+    use Parent::*;
+    let script = vec![
+        spec(&[Base], &[("a", Some("a\n"))], "a"), // 0
+        spec(&[Base], &[("b", Some("b\n"))], "b"), // 1
+        spec(&[Base], &[("c", Some("c\n"))], "c"), // 2
+        spec(&[Base], &[("k", Some("k\n"))], "k"), // 3: landed before
+    ];
+    let (r, gate) = gated_repo();
+    let (first, ids) = build(&r, &script).await;
+    let key = leep_core::LandId::from_bytes(&[5; 16]).unwrap();
+    let earlier = r
+        .land_if(ids[3], "main", None, at(first), Some(key.clone()))
+        .await
+        .unwrap();
+    let base = r.meta().get_ref("main").await.unwrap().unwrap();
+    assert_eq!(base, ids[3], "a land on the expected head fast-forwards");
+
+    let any = crate::LandIf::default();
+    let lands = vec![
+        (ids[1], at(first), None), // the ref left that head before the batch
+        (ids[0], at(base), None),  // lands
+        (ids[1], at(base), None),  // the land before it moved the ref
+        (ids[2], any, None),
+        (ids[3], at(first), Some(key)), // recorded: its result, not a refusal
+    ];
+    let (blocker, tasks) = queue_if(&r, &gate, base, &lands).await;
+    release(&gate);
+    blocker.await.unwrap().unwrap();
+    let mut got = Vec::new();
+    for t in tasks {
+        got.push(t.await.unwrap());
+    }
+    let landed = |i: usize| match &got[i] {
+        Ok(LandResponse::Landed { landed, .. }) => *landed,
+        other => panic!("land {i}: {other:?}"),
+    };
+    assert_eq!(found_head(&got[0]), Some(base));
+    assert_eq!(found_head(&got[2]), Some(landed(1)));
+    assert!(matches!(&earlier, LandResponse::Landed { landed: l, .. } if *l == landed(4)));
+    let head = r.meta().get_ref("main").await.unwrap().unwrap();
+    assert_eq!(head, landed(3));
+    let batches = r.land_queues.batches.lock().unwrap().clone();
+    assert_eq!(batches.last().unwrap().len(), lands.len(), "one batch");
+    let log = r.meta().ref_log(Some("main"), None, 100).await.unwrap();
+    assert_eq!(log.len(), 4, "base, k, a and c: {:?}", log_steps(&log));
+}
+
+/// Another server wins the swap: the redone attempt finds a head the land
+/// does not expect, and refuses it where it would have rebased it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expected_head_lost_to_another_server_refuses_the_land() {
+    use Parent::*;
+    let script = vec![
+        spec(&[Base], &[("a", Some("a\n"))], "a"),
+        spec(&[Base], &[("other", Some("o\n"))], "other"),
+    ];
+    let (r, gate) = gated_repo();
+    let (base, ids) = build(&r, &script).await;
+    let (blocker, tasks) = queue_if(&r, &gate, base, &[(ids[0], at(base), None)]).await;
+    *gate.intruder.lock().unwrap() = Some((Some(base), ids[1]));
+    release(&gate);
+    blocker.await.unwrap().unwrap();
+    for t in tasks {
+        assert_eq!(found_head(&t.await.unwrap()), Some(ids[1]));
+    }
+    assert_eq!(r.meta().get_ref("main").await.unwrap(), Some(ids[1]));
+}
+
+/// A missing ref is at no head. `create: false` keeps its own 404.
+#[tokio::test]
+async fn an_expected_head_refuses_a_missing_ref() {
+    let r = plain_repo();
+    let (base, _) = build(&r, &[]).await;
+    assert_eq!(
+        found_head(&r.land_if(base, "new", None, at(base), None).await),
+        None
+    );
+    let mut when = at(base);
+    when.create = false;
+    let e = r.land_if(base, "new", None, when, None).await.unwrap_err();
+    assert!(matches!(e, leep_core::Error::NotFound(_)), "{e}");
+    assert_eq!(r.meta().get_ref("new").await.unwrap(), None);
 }

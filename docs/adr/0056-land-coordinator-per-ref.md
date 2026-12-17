@@ -72,7 +72,8 @@ leases(scope TEXT NOT NULL, repo_id BIGINT NOT NULL DEFAULT 1, name TEXT NOT NUL
 - `scope` names the kind of work. Land coordination uses `land`, with the
   ref as `name` and shard 0. Each scope picks its own timing per call (land:
   2 s TTL renewed every 500 ms; ADR 0058 plans 15 s and 3 s).
-- `meta` is free text a holder publishes for its scope; lands leave it empty.
+- `meta` is free text a holder publishes for its scope; lands left it empty
+  until ADR 0125, which lists there what the holder honours.
 - `holder` is random per process start.
 - `address` is the holder's `--advertise-url`.
 - Times are milliseconds by the store's clock: `clock_timestamp()` on

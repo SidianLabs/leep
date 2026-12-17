@@ -999,6 +999,10 @@ A land onto a ref that does not exist creates it, unless the request says
 `leep land` does unless given `--create` (or landing the first changeset onto
 `main` of an empty repository); then the step that finds no head answers 404
 and the ref stays absent. The check uses the head the batch read for its CAS.
+A land may name the head it expects (`expected_head`,
+[ADR 0125](adr/0125-lands-can-name-the-head-they-expect.md)): on any other it
+is refused with 409 `head_moved` instead of being rebased. In a batch the head
+is the one the lands before it leave.
 Replaying the whole stack matters: rebasing only `cs` would silently drop the
 changes of unlanded changesets below it. The stack also stops at an entry
 whose rebased copy already landed: an agent that landed `a` (landed as `a'`)

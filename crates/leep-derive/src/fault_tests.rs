@@ -2918,3 +2918,36 @@ async fn retention_keeps_every_head_row_under_faults() {
     }
     assert!(failures > 0, "no fault hit a pass");
 }
+
+/// The swap applies and its answer is lost, so the batch tries again and
+/// finds the ref past the expected head: by its own move. The land is
+/// answered as landed, not as refused with "nothing landed" (ADR 0125).
+#[tokio::test(start_paused = true)]
+async fn an_expected_head_survives_a_lost_answer() {
+    for ahead in [false, true] {
+        let w = World::new(4);
+        let base = commit_file(4, &w.clean, None, "base.txt", "base\n", "base").await;
+        let cs = commit_file(4, &w.clean, Some(base), "f.txt", "f\n", "feature").await;
+        let mut head = base;
+        if ahead {
+            // Not below `cs`, so the land makes a copy.
+            head = commit_file(4, &w.clean, Some(base), "o.txt", "o\n", "other").await;
+        }
+        w.meta.cas_ref("main", None, Some(head)).await.unwrap();
+        w.plan.script(Op::CasRef, 1, Fault::FailAfter);
+        let when = crate::LandIf {
+            expected_head: Some(head),
+            ..Default::default()
+        };
+        let got = w.server().land_if(cs, "main", None, when, None).await;
+        let Ok(LandResponse::Landed {
+            landed, attempts, ..
+        }) = got
+        else {
+            panic!("ahead {ahead}: {got:?}");
+        };
+        assert!(attempts > 1, "the first answer was lost");
+        assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(landed));
+        assert_eq!(landed == cs, !ahead);
+    }
+}

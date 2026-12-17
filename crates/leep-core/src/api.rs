@@ -3991,7 +3991,11 @@ mod tests {
             check_added::<LandRequest>(
                 "LandRequest",
                 json!({ "changeset": id("c") }),
-                &[("create", json!(false)), ("land_id", land_id_json())],
+                &[
+                    ("create", json!(false)),
+                    ("land_id", land_id_json()),
+                    ("expected_head", c()),
+                ],
                 true,
             );
             check_added::<RebaseOntoRequest>(

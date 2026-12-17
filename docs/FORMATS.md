@@ -1776,6 +1776,14 @@ gains `features`, a list of strings omitted when empty and absent from older
 servers; a server that records land ids lists `land-id`. No other response
 shape changed.
 
+`LandRequest` later gained the optional `expected_head` (a changeset id,
+omitted when unset, ADR 0125): the land applies only if `target_ref` is there,
+and is otherwise 409 `head_moved`. Old clients never send it. **Old servers
+ignore it and land anyway**, so a client that relies on it first checks that
+`features` lists `land-expected-head`. A land lease's `meta` (ADR 0056), empty
+before, is now a space-separated list of what its holder honours:
+`expected-head`. Older servers never read it.
+
 Stored as above ("SQL schema", migration 0005). `MetaStore` gains
 `find_lands(name, ids)`; `RefUpdateContext` gains `land`, which
 `cas_ref_logged` and `cas_ref_logged_chain` store with the entry, refusing a
@@ -2273,6 +2281,7 @@ client treats an unknown or absent code by its HTTP status.
 | 404 | `not_found` | anything else that does not exist |
 | 408 | `timeout` | the request timeout ran out; the request may or may not have applied |
 | 409 | `cas_lost` | a concurrent update won repeatedly (a land that kept losing); read again and retry |
+| 409 | `head_moved` | the ref is not at the land's `expected_head` (ADR 0125); nothing landed. Read the head and decide again: the same land cannot succeed while the ref is elsewhere |
 | 409 | `forward_failed` | the land could not reach the server coordinating its ref; nothing landed here, retry (ADR 0056) |
 | 410 | `cursor_expired` | an events cursor older than the events kept, or from another store (ADR 0099): resync and read on from `oldest` |
 | 413 | `too_large` | the body is over the server's or the token's limit (`--max-body-bytes`, `--max-blob-bytes`, `--max-json-body-bytes`, `max_body`) |

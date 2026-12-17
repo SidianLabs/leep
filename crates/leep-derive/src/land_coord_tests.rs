@@ -26,8 +26,11 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::fault_tests::{assert_lands_kept, commit_file, retry, seeds, Agent, World};
-use crate::land_coord::{Coordinated, CoordinatorConfig, Forwarded, LandCoordinator, LandForward};
-use crate::Repo;
+use crate::land_coord::{
+    Coordinated, CoordinatorConfig, Forwarded, LandCoordinator, LandForward, LAND_FORWARD_PROTOCOL,
+    LEASE_EXPECTED_HEAD,
+};
+use crate::{LandIf, Repo};
 
 pub(crate) const REF: &str = "main";
 /// An advertised address no forward reaches.
@@ -272,7 +275,7 @@ impl LandForward<Result<LandResponse>> for Fwd {
                 self.cs,
                 REF,
                 None,
-                crate::LandIf::default(),
+                LandIf::default(),
                 self.land_id.clone(),
                 true,
                 &NoForward,
@@ -404,7 +407,7 @@ async fn agent(seed: u64, net: Arc<Net>, w_clean: Repo, n: usize, steps: usize) 
             top,
             REF,
             None,
-            crate::LandIf::default(),
+            LandIf::default(),
             land_id.clone(),
             false,
             &fwd,
@@ -719,15 +722,7 @@ async fn a_wrong_advertise_url_does_not_flap_the_lease() {
     .await;
     match bad
         .repo
-        .land_coordinated(
-            first,
-            REF,
-            None,
-            crate::LandIf::default(),
-            None,
-            false,
-            &NoForward,
-        )
+        .land_coordinated(first, REF, None, LandIf::default(), None, false, &NoForward)
         .await
         .unwrap()
     {
@@ -745,7 +740,7 @@ async fn a_wrong_advertise_url_does_not_flap_the_lease() {
             other,
             REF,
             None,
-            crate::LandIf::default(),
+            LandIf::default(),
             None,
             false,
             &Fwd {
@@ -774,15 +769,7 @@ async fn a_wrong_advertise_url_does_not_flap_the_lease() {
     let mine = commit_file(seed, &w.clean, head, "z", "z\n", "z").await;
     assert!(matches!(
         bad.repo
-            .land_coordinated(
-                mine,
-                REF,
-                None,
-                crate::LandIf::default(),
-                None,
-                false,
-                &NoForward
-            )
+            .land_coordinated(mine, REF, None, LandIf::default(), None, false, &NoForward)
             .await
             .unwrap(),
         Coordinated::Landed(LandResponse::Landed { .. })
@@ -813,7 +800,7 @@ async fn leases_are_released_on_shutdown_and_when_idle() {
             };
             match n
                 .repo
-                .land_coordinated(cs, REF, None, crate::LandIf::default(), None, false, &fwd)
+                .land_coordinated(cs, REF, None, LandIf::default(), None, false, &fwd)
                 .await
                 .unwrap()
             {
@@ -824,6 +811,7 @@ async fn leases_are_released_on_shutdown_and_when_idle() {
         }
     };
     assert_eq!(land(a.clone(), "a1").await, "here");
+    assert_eq!(lease_now(&w).await.meta, LEASE_EXPECTED_HEAD);
     assert_eq!(land(b.clone(), "b1").await, "forwarded");
     let t = Instant::now();
     a.coord.shutdown().await;
@@ -875,7 +863,7 @@ async fn failing_lease_reads_keep_lands_on_the_leader() {
                 land_id: None,
             };
             n.repo
-                .land_coordinated(cs, REF, None, crate::LandIf::default(), None, false, &fwd)
+                .land_coordinated(cs, REF, None, LandIf::default(), None, false, &fwd)
                 .await
                 .unwrap();
         }
@@ -1002,7 +990,7 @@ async fn sweep_racing_a_forwarded_land() {
                                 top,
                                 REF,
                                 None,
-                                crate::LandIf::default(),
+                                LandIf::default(),
                                 None,
                                 false,
                                 &fwd,
@@ -1083,5 +1071,85 @@ async fn sweep_racing_a_forwarded_land() {
                 );
             }
         }
+    }
+}
+
+/// A land with an `expected_head` goes to the lease holder only if its lease
+/// says it honours the field. An older holder would drop the field and land
+/// anyway, so the land then runs here, guarded by the swap alone (ADR 0125).
+#[tokio::test(start_paused = true)]
+async fn an_expected_head_is_not_forwarded_to_a_server_that_ignores_it() {
+    let seed = 3;
+    let w = world(seed);
+    seed_main(seed, &w).await;
+    let b = node(&w, &w.plan, 1, "node-1".into(), |_| {});
+    let base = w.meta.get_ref(REF).await.unwrap();
+    let timing = b.coord.config().timing();
+    let claim = |meta: &'static str| {
+        let w = w.meta.clone();
+        async move {
+            w.acquire_lease(
+                &LeaseClaim {
+                    key: &LeaseKey::land(REF),
+                    holder: "holder-0",
+                    address: "node-0",
+                    protocol: LAND_FORWARD_PROTOCOL,
+                    meta,
+                },
+                timing,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let cs = commit_file(seed, &w.clean, base, "x", "x\n", "x").await;
+    for (meta, expect) in [("", "here"), (LEASE_EXPECTED_HEAD, "forwarded")] {
+        claim(meta).await;
+        // `b` may hold an earlier read of the lease.
+        tokio::time::sleep(timing.ttl / 2).await;
+        claim(meta).await;
+        // Stale, so nothing lands and both rounds start from one head.
+        let when = LandIf {
+            expected_head: Some(cs),
+            ..LandIf::default()
+        };
+        let fwd = Counting(AtomicUsize::new(0));
+        let got = b
+            .repo
+            .land_coordinated(cs, REF, None, when, None, false, &fwd)
+            .await;
+        let sent = fwd.0.load(Ordering::Relaxed);
+        match expect {
+            "here" => {
+                assert!(matches!(got, Err(Error::HeadMoved { .. })));
+                assert_eq!(sent, 0);
+            }
+            _ => {
+                assert!(matches!(got, Ok(Coordinated::Forwarded(()))));
+                assert_eq!(sent, 1);
+            }
+        }
+        assert_eq!(w.meta.get_ref(REF).await.unwrap(), base);
+    }
+    // Any other land is still sent to the older holder.
+    claim("").await;
+    tokio::time::sleep(timing.ttl / 2).await;
+    claim("").await;
+    let fwd = Counting(AtomicUsize::new(0));
+    let got = b
+        .repo
+        .land_coordinated(cs, REF, None, LandIf::default(), None, false, &fwd)
+        .await;
+    assert!(matches!(got, Ok(Coordinated::Forwarded(()))));
+}
+
+/// Counts the lands sent to it, and answers each.
+struct Counting(AtomicUsize);
+
+#[async_trait]
+impl LandForward<()> for Counting {
+    async fn forward(&self, _: &Lease) -> Forwarded<()> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Forwarded::Answered(())
     }
 }
