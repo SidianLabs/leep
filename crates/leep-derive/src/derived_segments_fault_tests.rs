@@ -510,11 +510,16 @@ async fn segments_under_faults(seed: u64) {
         }
     }
     let mut st = CompactState::default();
-    let small = CompactOptions::small(if !seed.is_multiple_of(3) {
-        Mode::Retire
-    } else {
-        Mode::Build
-    });
+    let small = CompactOptions {
+        // A lone row under `idle_rows` is never sealed, and the checks below
+        // want none left.
+        idle_rows: 1,
+        ..CompactOptions::small(if !seed.is_multiple_of(3) {
+            Mode::Retire
+        } else {
+            Mode::Build
+        })
+    };
     let opts = if expires(seed) {
         CompactOptions {
             content_keep: Some(Duration::ZERO),
