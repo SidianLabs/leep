@@ -478,6 +478,16 @@ fn record_loaded(config: &RuntimeConfig, previous: Option<&str>) {
     metrics::gauge!("leep_config_generation").set(config.generation as f64);
     metrics::gauge!("leep_config_last_reload_timestamp_seconds").set(now_secs());
     record_token_expiry(config, false);
+    let impossible = config.auth.as_ref().map(|a| a.impossible_revocations());
+    let impossible = impossible.unwrap_or_default();
+    metrics::gauge!("leep_revocations_unmatchable").set(impossible.len() as f64);
+    for entry in impossible {
+        tracing::warn!("signed.revoked: no token can match {entry}");
+    }
+    // Not counted: an agent may really have such a name.
+    for id in config.auth.iter().flat_map(|a| a.bare_id_revocations()) {
+        tracing::warn!("signed.revoked: {id:?} looks like a token id; write \"jti:{id}\"");
+    }
 }
 
 /// Set `leep_tokens_expired` and `leep_tokens_expiring_soon` from the token
