@@ -221,7 +221,7 @@ fn revs_and_paths(ctx: &Ctx, args: &DiffArgs) -> Result<(Vec<String>, Vec<String
 /// only: whoever gives an id, or `@`, means that changeset.
 fn one_revision_hint(rev: &str) -> Option<String> {
     let (name, _) = leep_core::revision::split(rev);
-    if name == "@" || super::branch::looks_like_prefix(name) {
+    if name == "@" || leep_core::prefix::looks_like_prefix(name) {
         return None;
     }
     Some(format!(
