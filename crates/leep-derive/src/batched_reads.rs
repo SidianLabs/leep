@@ -414,6 +414,17 @@ impl MetaStore for BatchedMeta {
         self.inner.put_changeset_with_derived(cs, rows).await
     }
 
+    async fn put_changeset_with_derived_if_new(
+        &self,
+        cs: &Changeset,
+        rows: &[DerivedRow],
+        if_new: &[DerivedRow],
+    ) -> Result<bool> {
+        self.inner
+            .put_changeset_with_derived_if_new(cs, rows, if_new)
+            .await
+    }
+
     async fn put_changesets_with_derived(
         &self,
         changesets: &[Changeset],

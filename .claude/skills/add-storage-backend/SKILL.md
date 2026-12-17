@@ -51,6 +51,10 @@ Backends implement `leep_core::BlobStore` (in `leep-store`) or
      `cas_derived` (required, no default; ADR 0103): one conditional
      statement, with "no row" as a valid expected state, and
      `check_cas_derived_contract` races it from a value and from no row.
+     And for `put_changeset_with_derived_if_new` (ADR 0086): its `if_new`
+     rows go in the transaction that inserts the changeset, and only if it
+     did. The default refuses them, so a server with tokens could store no
+     commit.
    - Values returned from `get_changeset` must decode, and their id must
      match the key. Otherwise return `Error::Storage`.
 3. Register a URL scheme in `open_blob_store` / `open_meta_store`. A
