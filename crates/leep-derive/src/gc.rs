@@ -68,14 +68,16 @@ pub const BLOB_RESCUE: &str = "blob-rescue-v1";
 /// Derived-data kind for the delete handshake (value: condemnation time,
 /// big-endian, then one state byte). Collect sets it before its final rescue
 /// check and uploads read it after writing their rescue, so one of the two
-/// always sees the other.
+/// always sees the other. `deleted` tells a waiting upload to store its bytes
+/// again, not that the blob is gone: a dead run's delete of a rescued blob is
+/// settled as `deleted` whether or not it took the bytes.
 pub const BLOB_DOOM: &str = "blob-doom-v1";
 
 /// Derived-data kind recording when a collect first saw a blob's doom say
 /// `deleted` (value: the condemnation time that doom answers, then the
 /// collect's start time, both 8-byte big-endian). Fence rows are pruned
-/// only [`FENCE_ROW_RETENTION`] after it, so their age counts from the
-/// delete, not the condemnation (ADR 0012). Read by no request path; an
+/// only [`FENCE_ROW_RETENTION`] after it, so their age counts from that
+/// doom, not the condemnation (ADR 0012). Read by no request path; an
 /// older binary ignores it.
 pub const BLOB_DOOM_SEEN: &str = "blob-doom-seen-v1";
 
@@ -532,12 +534,25 @@ impl Repo {
     /// deleting the blob (or before). The blob is listed, so a later upload
     /// stored it again and rescued it; the announcement would otherwise block
     /// the hash for good, because only listed blobs are revisited. Only
-    /// called for blobs this run will not delete, and runs never overlap.
-    async fn settle_doom(&self, hash: &Hash, state: &BlobFence) -> Result<()> {
+    /// called for blobs this run will not delete, after
+    /// [`Leftovers::wait`](crate::gc_lease::Leftovers::wait).
+    ///
+    /// "Deleted", not "abandoned": the dead run's delete may have come after
+    /// the bytes of an upload that still waits, which then writes them again.
+    ///
+    /// Into `deleted`, the blobs this run says are deleted, so that its prune
+    /// keeps the rows that upload is about to read.
+    async fn settle_doom(
+        &self,
+        hash: &Hash,
+        state: &BlobFence,
+        deleted: &mut HashSet<Hash>,
+    ) -> Result<()> {
         if let (Some(c), Some(Doom::Deleting)) = (state.condemned, state.doom_state()) {
             self.meta()
-                .put_derived(BLOB_DOOM, hash, doom_value(c, Doom::Abandoned))
+                .put_derived(BLOB_DOOM, hash, doom_value(c, Doom::Deleted))
                 .await?;
+            deleted.insert(*hash);
         }
         Ok(())
     }
@@ -1240,7 +1255,8 @@ pub async fn condemn_with(
     } else {
         crate::gc_lease::GcLease::acquire(repo.meta(), "blob-condemn").await?
     };
-    let result = condemn_leased(repo, opts, mode, clock, &lease).await;
+    let work = condemn_leased(repo, opts, mode, clock, &lease);
+    let result = crate::gc_lease::while_held(&lease, work).await;
     crate::gc_lease::release(lease, result).await
 }
 
@@ -1316,6 +1332,13 @@ async fn condemn_leased(
             let state = repo.fence_state(&blob.hash).await?;
             if state.is_condemned() {
                 report.already_condemned += u64::from(!segment);
+                continue;
+            }
+            // Rescued from a delete nobody settled: the upload still waits on
+            // it, and a new condemnation would end that wait while the delete
+            // may be in flight. The next collect settles it.
+            if state.doom_state() == Some(Doom::Deleting) {
+                report.kept_by_claim += u64::from(!segment);
                 continue;
             }
             if derived.keeps_unknown(repo, &blob.hash).await? {
@@ -1434,7 +1457,8 @@ pub async fn collect_with(
     } else {
         crate::gc_lease::GcLease::acquire(repo.meta(), "blob-collect").await?
     };
-    let result = collect_leased(repo, opts, mode, clock, &lease).await;
+    let work = collect_leased(repo, opts, mode, clock, &lease);
+    let result = crate::gc_lease::while_held(&lease, work).await;
     crate::gc_lease::release(lease, result).await
 }
 
@@ -1449,6 +1473,7 @@ async fn collect_leased(
     let started_at = clock.now();
     let eligible_before = started_at.saturating_sub(secs(opts.fence));
     let mut stats = MarkStats::default();
+    let mut leftovers = crate::gc_lease::Leftovers::new(opts.fence);
     let extra = backup_roots(repo, opts, started_at).await?;
     let mut marked = mark(repo, mode, !opts.dry_run, &mut stats, &extra, lease).await?;
     report.changesets_scanned = stats.changesets_scanned;
@@ -1502,7 +1527,11 @@ async fn collect_leased(
             if row.is_none() {
                 continue;
             }
-            let state = repo.fence_state(&blob.hash).await?;
+            let mut state = repo.fence_state(&blob.hash).await?;
+            if state.doom_state() == Some(Doom::Deleting) && !opts.dry_run {
+                leftovers.wait(clock).await;
+                state = repo.fence_state(&blob.hash).await?;
+            }
             let Some(c) = state.condemned else {
                 continue;
             };
@@ -1534,7 +1563,8 @@ async fn collect_leased(
                     report.rescued_by_claim += 1;
                 }
                 if !opts.dry_run {
-                    repo.settle_doom(&blob.hash, &state).await?;
+                    repo.settle_doom(&blob.hash, &state, &mut deleted_now)
+                        .await?;
                 }
                 continue;
             }
@@ -1550,7 +1580,8 @@ async fn collect_leased(
                     repo.meta()
                         .put_derived(BLOB_RESCUE, &blob.hash, time_value(c))
                         .await?;
-                    repo.settle_doom(&blob.hash, &state).await?;
+                    repo.settle_doom(&blob.hash, &state, &mut deleted_now)
+                        .await?;
                 }
                 report.rescued_by_reference += 1;
                 continue;
@@ -1558,7 +1589,8 @@ async fn collect_leased(
             if blob.modified.is_some_and(|t| t > c) {
                 report.rescued_by_upload += 1;
                 if !opts.dry_run {
-                    repo.settle_doom(&blob.hash, &state).await?;
+                    repo.settle_doom(&blob.hash, &state, &mut deleted_now)
+                        .await?;
                 }
                 continue;
             }
@@ -1633,19 +1665,19 @@ pub fn decode_seen(v: &[u8]) -> Option<(i64, i64)> {
 }
 
 /// Delete the fence rows (condemnation, rescue, doom, and the seen row) of
-/// blobs whose doom says a collect deleted them for their current
-/// condemnation, once a collect first saw that doom at least
+/// blobs whose doom says `deleted` for their current condemnation (a blob
+/// rescued from a dead run's delete may still be stored), once a collect first saw that doom at least
 /// [`FENCE_ROW_RETENTION`] before `now`. A doom seen for the first time is
-/// only recorded as seen at `now`; a blob this run (`deleted_now`) deleted
-/// is never pruned. Counting from the condemnation instead would prune the
-/// rows of a blob condemned long ago seconds after its delete, while an
-/// upload racing the delete still needs the condemnation to write the blob
-/// again. Every blob ever deleted left at least two rows for good; segment
-/// churn (ADR 0103, 0104) makes that steady. The condemnation goes first, so
-/// a reader in between finds no condemnation, which is what it finds after.
-/// Collect holds the `gc` lease, so no condemn writes a new condemnation
-/// meanwhile; a rescue an upload writes meanwhile may stay behind, inert
-/// without its condemnation.
+/// only recorded as seen at `now`; a blob this run deleted, or settled a
+/// dead run's delete of (`deleted_now`), is never pruned. Counting from the
+/// condemnation instead would prune the rows of a blob condemned long ago
+/// seconds after its delete, while an upload racing the delete still needs
+/// the condemnation to write the blob again. Every blob ever deleted left
+/// at least two rows for good; segment churn (ADR 0103, 0104) makes that
+/// steady. The condemnation goes first, so a reader in between finds no
+/// condemnation, which is what it finds after. Collect holds the `gc`
+/// lease, so no condemn writes a new condemnation meanwhile; a rescue an
+/// upload writes meanwhile may stay behind, inert without its condemnation.
 async fn prune_fence_rows(
     repo: &Repo,
     lease: &Option<crate::gc_lease::GcLease>,
@@ -3281,6 +3313,223 @@ mod tests {
         }
         assert!(mem.contains(&victim).await.unwrap());
         assert_no_dangling(&r).await;
+    }
+
+    /// A collect whose delete stalls past its lease, an upload of the same
+    /// bytes that waits for it, and the next collect, which settles the
+    /// announced delete and so answers the upload: the stalled delete must
+    /// not take the blob then. Either it never went out (an object store
+    /// client still retrying), or it did and is applied much later.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_held_past_the_lease_spares_a_later_upload() {
+        use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
+        let ttl = crate::gc_lease::GC_LEASE_TTL;
+        let fence = Duration::from_secs(FENCE as u64);
+        for (sent, after) in [
+            (false, ttl * 2),
+            (false, ttl + fence * 2),
+            (true, ttl * 2),
+            // As late as it can be and still be waited out.
+            (true, ttl + fence),
+        ] {
+            let origin = tokio::time::Instant::now();
+            let shared: Arc<dyn MetaStore> = Arc::new(
+                MemoryMetaStore::new()
+                    .with_lease_clock(Arc::new(move || origin.elapsed().as_millis() as i64)),
+            );
+            // The first collect has the lease, then cannot renew it.
+            let plan = FaultPlan::new(1);
+            for call in 2..100 {
+                plan.script(Op::Lease, call, Fault::Fail);
+            }
+            let mem = Arc::new(MemoryBlobStore::new());
+            let held = Arc::new(HeldDelete {
+                inner: mem.clone(),
+                reached: tokio::sync::Notify::new(),
+                sent,
+                after,
+            });
+            let stalled = Repo::new(
+                held.clone(),
+                Arc::new(FaultyMetaStore::new(shared.clone(), plan)),
+            );
+            let r = Repo::new(mem.clone(), shared);
+
+            let victim = mem.put(Bytes::from("victim")).await.unwrap();
+            age_all(&mem).await;
+            let t = now() + 1000;
+            condemn(&r, &opts(1, false), &TestClock::at(t))
+                .await
+                .unwrap();
+            let first = tokio::spawn(async move {
+                collect(&stalled, &opts(1, false), &TestClock::at(t + FENCE)).await
+            });
+            held.reached.notified().await;
+            let up = tokio::spawn({
+                let r = r.clone();
+                async move {
+                    loop {
+                        match r.put_blob(Bytes::from("victim")).await {
+                            Err(Error::Conflict(_)) => continue,
+                            done => return done,
+                        }
+                    }
+                }
+            });
+            tokio::time::sleep(ttl + Duration::from_secs(1)).await;
+            let next = Ticking(t + FENCE + 61, tokio::time::Instant::now());
+            let second = collect(&r, &opts(1, false), &next).await.unwrap();
+            assert_eq!(up.await.unwrap().unwrap(), victim);
+            let first = first.await.unwrap();
+            assert!(first.is_err(), "sent {sent}: {first:?}");
+            tokio::time::sleep(after + fence).await;
+            assert!(
+                mem.contains(&victim).await.unwrap(),
+                "sent {sent}, after {after:?}: an answered upload was deleted; second {second:?}"
+            );
+        }
+    }
+
+    /// A blob rescued from a delete nobody settled, and referenced by nothing
+    /// after all, is kept by one clean cycle and gone after the second.
+    #[tokio::test(start_paused = true)]
+    async fn a_rescued_orphan_is_gone_after_two_clean_cycles() {
+        let mem = Arc::new(MemoryBlobStore::new());
+        let r = Repo::new(mem.clone(), Arc::new(MemoryMetaStore::new()));
+        let orphan = mem.put(Bytes::from("orphan")).await.unwrap();
+        age_all(&mem).await;
+        let (mut t, o) = (now() + 1000, opts(1, false));
+        condemn(&r, &o, &TestClock::at(t)).await.unwrap();
+        for (kind, value) in [
+            (BLOB_DOOM, doom_value(t, Doom::Deleting)),
+            (BLOB_RESCUE, time_value(t)),
+        ] {
+            r.meta().put_derived(kind, &orphan, value).await.unwrap();
+        }
+        for (kept, deleted) in [(1, 0), (0, 1), (0, 0)] {
+            t += 2 * secs(o.grace);
+            let c = condemn(&r, &o, &TestClock::at(t)).await.unwrap();
+            t += FENCE + 1;
+            let d = collect(&r, &o, &TestClock::at(t)).await.unwrap();
+            assert_eq!((c.kept_by_claim, d.deleted), (kept, deleted), "{c:?} {d:?}");
+            assert_eq!(mem.contains(&orphan).await.unwrap(), kept == 1);
+        }
+    }
+
+    /// The blob was deleted for this condemnation before and seen so
+    /// more than the retention ago, then came back without an upload. The
+    /// collect that settles the second, dead delete as "deleted" must not
+    /// prune the rows the waiting upload still reads.
+    #[tokio::test(start_paused = true)]
+    async fn a_settled_delete_is_not_pruned_under_its_upload() {
+        let shared: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::new());
+        let mem = Arc::new(MemoryBlobStore::new());
+        let r = Repo::new(mem.clone(), shared.clone());
+        let victim = mem.put(Bytes::from("victim")).await.unwrap();
+        age_all(&mem).await;
+        let t = now() + 1000;
+        condemn(&r, &opts(1, false), &TestClock::at(t))
+            .await
+            .unwrap();
+        let o = opts(1, false);
+        collect(&r, &o, &TestClock::at(t + FENCE)).await.unwrap();
+        // Seen deleted, then back with its old time.
+        collect(&r, &o, &TestClock::at(t + FENCE + 1))
+            .await
+            .unwrap();
+        mem.put(Bytes::from("victim")).await.unwrap();
+        age_all(&mem).await;
+        // A collect announced its delete and died with it in flight.
+        let later = t + FENCE + secs(FENCE_ROW_RETENTION) + 100;
+        shared
+            .put_derived(BLOB_DOOM, &victim, doom_value(t, Doom::Deleting))
+            .await
+            .unwrap();
+        let up = tokio::spawn({
+            let r = r.clone();
+            async move {
+                loop {
+                    match r.put_blob(Bytes::from("victim")).await {
+                        Err(Error::Conflict(_)) => continue,
+                        done => return done,
+                    }
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // It takes effect while the next collect waits the fence.
+        let late = tokio::spawn({
+            let mem = mem.clone();
+            async move {
+                // After the upload's last retry stored the bytes again.
+                tokio::time::sleep(Duration::from_millis(FENCE as u64 * 1000 - 400)).await;
+                assert!(
+                    mem.contains(&victim).await.unwrap(),
+                    "the late delete has something to take"
+                );
+                mem.delete(&victim).await.unwrap();
+            }
+        });
+        let next = Ticking(later, tokio::time::Instant::now());
+        let report = collect(&r, &o, &next).await.unwrap();
+        assert!(late.is_finished(), "the late delete came before the settle");
+        late.await.unwrap();
+        up.await.unwrap().unwrap();
+        assert!(
+            mem.contains(&victim).await.unwrap(),
+            "answered upload is gone: {report:?}"
+        );
+    }
+
+    /// A clock that starts at `.0` and follows tokio's.
+    struct Ticking(i64, tokio::time::Instant);
+
+    #[async_trait]
+    impl Clock for Ticking {
+        fn now(&self) -> i64 {
+            self.0 + self.1.elapsed().as_secs() as i64
+        }
+        async fn sleep(&self, d: Duration) {
+            tokio::time::sleep(d).await;
+        }
+    }
+
+    /// A store whose deletes take effect `after` a while: if `sent`, also
+    /// when the caller has given up.
+    struct HeldDelete {
+        inner: Arc<MemoryBlobStore>,
+        reached: tokio::sync::Notify,
+        sent: bool,
+        after: Duration,
+    }
+
+    #[async_trait]
+    impl BlobStore for HeldDelete {
+        async fn put_with_hash(&self, hash: Hash, data: Bytes) -> Result<()> {
+            self.inner.put_with_hash(hash, data).await
+        }
+        async fn get(&self, hash: &Hash) -> Result<Option<Bytes>> {
+            self.inner.get(hash).await
+        }
+        async fn contains(&self, hash: &Hash) -> Result<bool> {
+            self.inner.contains(hash).await
+        }
+        async fn list_page(&self, after: Option<Hash>, limit: usize) -> Result<Vec<BlobMeta>> {
+            self.inner.list_page(after, limit).await
+        }
+        async fn delete(&self, hash: &Hash) -> Result<()> {
+            self.reached.notify_one();
+            let (inner, hash, after) = (self.inner.clone(), *hash, self.after);
+            let late = async move {
+                tokio::time::sleep(after).await;
+                inner.delete(&hash).await
+            };
+            if self.sent {
+                tokio::spawn(late).await.unwrap()
+            } else {
+                late.await
+            }
+        }
     }
 
     #[tokio::test]
