@@ -79,6 +79,7 @@ fn closed_stdout_exits_quietly() {
         &["--server", server, "log"],
         &["--server", server, "refs"],
         &["--server", server, "--json", "refs"],
+        &["completions", "bash"],
     ];
     for args in commands {
         let (status, stderr) = run_with_closed_stdout(leep(dir.path(), args));

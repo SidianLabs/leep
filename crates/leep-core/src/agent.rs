@@ -509,9 +509,6 @@ pub trait IdentityStore: Send + Sync {
     async fn live_reviewers(&self, now: i64, limit: usize) -> Result<Vec<String>>;
 }
 
-/// Most delegated reviewers a review judgement looks up.
-pub const MAX_DELEGATED_REVIEWERS: usize = 4096;
-
 /// [`IdentityStore`] in memory.
 #[derive(Default)]
 pub struct MemoryIdentityStore {

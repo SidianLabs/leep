@@ -119,7 +119,7 @@ upgrade it from the docs alone.
   policies (design: [ADR 0054](adr/0054-multiple-repositories-per-server.md))
 - Identity: OIDC or mTLS in addition to static tokens; per-repository roles
 - Client polish: clear errors, `leep status`/`diff` UX, conflict resolution
-  flow, shell completions
+  flow, shell completions (`leep completions`)
 - Named sparse profiles (`leep init --profile NAME`), so an agent checks out
   only the crates it edits and they still build (proposed:
   [ADR 0124](adr/0124-builds-and-tests-on-shared-runners.md), section 1)
