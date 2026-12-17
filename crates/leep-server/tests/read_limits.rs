@@ -436,6 +436,7 @@ async fn lands_and_cheap_reads_go_through_while_searches_are_refused() {
         target_ref: "main".into(),
         create: None,
         land_id: None,
+        expected_head: None,
     };
     let req = Request::builder()
         .method(Method::POST)
@@ -688,6 +689,7 @@ async fn lands_and_cheap_reads_go_through_while_blame_and_log_are_refused() {
         target_ref: "main".into(),
         create: None,
         land_id: None,
+        expected_head: None,
     };
     let req = Request::builder()
         .method(Method::POST)

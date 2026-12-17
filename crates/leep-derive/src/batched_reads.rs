@@ -192,6 +192,15 @@ fn copy(e: &Error) -> Error {
             refusal: refusal.clone(),
             requested: *requested,
         },
+        Error::HeadMoved {
+            target_ref,
+            expected,
+            actual,
+        } => Error::HeadMoved {
+            target_ref: target_ref.clone(),
+            expected: *expected,
+            actual: *actual,
+        },
         Error::NotFound(m) => Error::NotFound(m.clone()),
         Error::Encoding(m) => Error::Encoding(m.clone()),
         Error::Storage(m) => Error::Storage(m.clone()),

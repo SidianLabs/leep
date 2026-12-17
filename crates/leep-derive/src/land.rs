@@ -142,6 +142,7 @@ impl LandStats {
         let outcome = match result {
             Ok(LandResponse::Landed { .. }) => "landed",
             Ok(LandResponse::Conflicts { .. }) => "conflicts",
+            Err(Error::HeadMoved { .. }) => "head_moved",
             Err(_) if self.exhausted => "exhausted",
             Err(_) => "error",
         };
@@ -149,6 +150,25 @@ impl LandStats {
         metrics::histogram!("leep_land_duration_seconds").record(elapsed.as_secs_f64());
         if self.attempts > 0 {
             metrics::histogram!("leep_land_attempts").record(f64::from(self.attempts));
+        }
+    }
+}
+
+/// What must hold of the ref for a land to apply, judged on the head it is
+/// replayed onto: in a batch, the one the lands before it leave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LandIf {
+    /// Whether the land may create the ref.
+    pub create: bool,
+    /// The ref is at this changeset (ADR 0125).
+    pub expected_head: Option<ChangesetId>,
+}
+
+impl Default for LandIf {
+    fn default() -> Self {
+        LandIf {
+            create: true,
+            expected_head: None,
         }
     }
 }
@@ -472,8 +492,7 @@ struct Queued {
     /// arrived under.
     repo: Repo,
     cs: ChangesetId,
-    /// Whether the land may create the ref.
-    create: bool,
+    when: LandIf,
     ctx: RefUpdateContext,
     queued: Instant,
     reply: oneshot::Sender<Answer>,
@@ -587,6 +606,15 @@ fn duplicate(e: &Error) -> Error {
         Error::LandIdReused { refusal, requested } => Error::LandIdReused {
             refusal: refusal.clone(),
             requested: *requested,
+        },
+        Error::HeadMoved {
+            target_ref,
+            expected,
+            actual,
+        } => Error::HeadMoved {
+            target_ref: target_ref.clone(),
+            expected: *expected,
+            actual: *actual,
         },
         Error::NotFound(m) => Error::NotFound(m.clone()),
         Error::Encoding(m) => Error::Encoding(m.clone()),
@@ -842,7 +870,24 @@ impl Repo {
         create: bool,
         land_id: Option<LandId>,
     ) -> Result<LandResponse> {
-        self.land_queued(cs, target_ref, actor, create, land_id, false, false)
+        let when = LandIf {
+            create,
+            ..LandIf::default()
+        };
+        self.land_if(cs, target_ref, actor, when, land_id).await
+    }
+
+    /// [`land_keyed`](Self::land_keyed) that applies only if `when` holds of
+    /// the ref (ADR 0125).
+    pub async fn land_if(
+        &self,
+        cs: ChangesetId,
+        target_ref: &str,
+        actor: Option<&str>,
+        when: LandIf,
+        land_id: Option<LandId>,
+    ) -> Result<LandResponse> {
+        self.land_queued(cs, target_ref, actor, when, land_id, false, false)
             .await
             .unwrap_or_else(|| {
                 Err(Error::Other(
@@ -860,11 +905,11 @@ impl Repo {
         cs: ChangesetId,
         target_ref: &str,
         actor: Option<&str>,
-        create: bool,
+        when: LandIf,
         land_id: Option<LandId>,
         forwarded: bool,
     ) -> Option<Result<LandResponse>> {
-        self.land_queued(cs, target_ref, actor, create, land_id, true, forwarded)
+        self.land_queued(cs, target_ref, actor, when, land_id, true, forwarded)
             .await
     }
 
@@ -874,7 +919,7 @@ impl Repo {
         cs: ChangesetId,
         target_ref: &str,
         actor: Option<&str>,
-        create: bool,
+        when: LandIf,
         land_id: Option<LandId>,
         led: bool,
         forwarded: bool,
@@ -886,7 +931,7 @@ impl Repo {
             .message(format!("landed {cs}"))
             .land(land_id.map(|id| LandKey { id, changeset: cs }));
         match self
-            .land_inner(cs, target_ref, create, ctx, &mut stats, led, forwarded)
+            .land_inner(cs, target_ref, when, ctx, &mut stats, led, forwarded)
             .await
         {
             // Not admitted: counted by the admission metric alone.
@@ -904,14 +949,14 @@ impl Repo {
         &self,
         cs: ChangesetId,
         target_ref: &str,
-        create: bool,
+        when: LandIf,
         ctx: RefUpdateContext,
         stats: &mut LandStats,
         led: bool,
         forwarded: bool,
     ) -> Settled {
         match self
-            .land_enqueue(cs, target_ref, create, ctx, stats, led, forwarded)
+            .land_enqueue(cs, target_ref, when, ctx, stats, led, forwarded)
             .await
         {
             Ok(Some(answer)) => Settled::Answered(answer),
@@ -925,7 +970,7 @@ impl Repo {
         &self,
         cs: ChangesetId,
         target_ref: &str,
-        create: bool,
+        when: LandIf,
         ctx: RefUpdateContext,
         stats: &mut LandStats,
         led: bool,
@@ -968,7 +1013,7 @@ impl Repo {
         let start_leader = admitted.enqueue(Queued {
             repo: self.clone(),
             cs,
-            create,
+            when,
             ctx,
             queued: Instant::now(),
             reply,
@@ -1373,7 +1418,7 @@ impl Repo {
                         Ok(()) => {
                             repo.land_step(
                                 l.q.cs,
-                                l.q.create,
+                                l.q.when,
                                 head,
                                 target_ref,
                                 attempt,
@@ -1389,7 +1434,7 @@ impl Repo {
                     None => {
                         repo.land_step(
                             l.q.cs,
-                            l.q.create,
+                            l.q.when,
                             head,
                             target_ref,
                             attempt,
@@ -1750,7 +1795,7 @@ impl Repo {
         let step = self
             .land_step(
                 cs,
-                true,
+                LandIf::default(),
                 head,
                 target_ref,
                 1,
@@ -1803,7 +1848,7 @@ impl Repo {
     async fn land_step(
         &self,
         cs: ChangesetId,
-        create: bool,
+        when: LandIf,
         head: Option<ChangesetId>,
         target_ref: &str,
         attempt: u32,
@@ -1812,7 +1857,7 @@ impl Repo {
         fast: Option<&WriteMap>,
         deadline: tokio::time::Instant,
     ) -> Result<Step> {
-        if head.is_none() && !create {
+        if head.is_none() && !when.create {
             return Err(Error::NotFound(format!(
                 "ref {target_ref:?} {MISSING_REF_MARKER}"
             )));
@@ -1840,6 +1885,16 @@ impl Repo {
                     }));
                 }
             }
+        }
+        // After the answers for a land the ref already holds: an attempt
+        // whose commit applied and lost its answer comes back here, and must
+        // not say that nothing landed.
+        if let Some(expected) = when.expected_head.filter(|e| head != Some(*e)) {
+            return Err(Error::HeadMoved {
+                target_ref: target_ref.to_string(),
+                expected,
+                actual: head,
+            });
         }
         self.enforce_land_policy(cs, head, target_ref, checked)
             .await?;

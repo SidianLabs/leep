@@ -541,7 +541,7 @@ impl IntoResponse for ApiError {
             // clients treat any other 4xx as 400, by `code` and marker.
             Error::Policy(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
-            Error::Conflict(_) => StatusCode::CONFLICT,
+            Error::Conflict(_) | Error::HeadMoved { .. } => StatusCode::CONFLICT,
             Error::Indexing { .. } | Error::Refused { .. } => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -1985,11 +1985,14 @@ async fn land(
     let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     let actor = who.as_ref().map(|p| p.name.as_str());
     // Old clients send no `create` and keep the original behaviour.
-    let create = req.create.unwrap_or(true);
+    let when = leep_derive::LandIf {
+        create: req.create.unwrap_or(true),
+        expected_head: req.expected_head,
+    };
     let Some(Extension(coordination)) = coordination.filter(|_| repo.land_coordinator().is_some())
     else {
         let resp = repo
-            .land_keyed(req.changeset, &req.target_ref, actor, create, req.land_id)
+            .land_if(req.changeset, &req.target_ref, actor, when, req.land_id)
             .await?;
         // Notices first: the hook below ends the landing session.
         let answer = sessions::land_answer(&repo, req.changeset, actor, &headers, resp).await;
@@ -2014,7 +2017,7 @@ async fn land(
                 req.changeset,
                 &req.target_ref,
                 actor,
-                create,
+                when,
                 req.land_id,
                 from_peer.is_some(),
                 &forward,

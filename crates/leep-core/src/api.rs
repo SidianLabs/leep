@@ -118,6 +118,7 @@
 //! | 404 | `not_found` | anything else that does not exist |
 //! | 408 | `timeout` | the request timeout ran out; the request may or may not have applied |
 //! | 409 | `cas_lost` | a concurrent update won repeatedly; read again and retry |
+//! | 409 | `head_moved` | the ref is not at the land's `expected_head` (ADR 0125); nothing landed |
 //! | 409 | `forward_failed` | the land could not reach the server coordinating its ref; retry (ADR 0056) |
 //! | 413 | `too_large` | the body is over the server's or the token's limit (`--max-body-bytes`, `--max-blob-bytes`, `--max-json-body-bytes`, `max_body`) |
 //! | 429 | `rate_limited` | a request limit (rate or concurrency), or a token over its share of the body budget; see `Retry-After` |
@@ -381,6 +382,11 @@ pub mod error_code {
     /// 409: a concurrent update won (a land that kept losing its ref swap);
     /// reading again and retrying can succeed.
     pub const CAS_LOST: &str = "cas_lost";
+    /// 409: the ref was not at the land's
+    /// [`expected_head`](super::LandRequest::expected_head) (ADR 0125).
+    /// Nothing landed, and the same land cannot succeed while the ref is
+    /// elsewhere: read the new head and decide again.
+    pub const HEAD_MOVED: &str = "head_moved";
     /// 409: the land could not reach the server coordinating its ref
     /// ([`super::FORWARD_FAILED_MARKER`], ADR 0056). Nothing landed here;
     /// retrying can succeed once that server answers or another takes over.
@@ -430,6 +436,7 @@ pub mod error_code {
         NOT_FOUND,
         TIMEOUT,
         CAS_LOST,
+        HEAD_MOVED,
         FORWARD_FAILED,
         TOO_LARGE,
         RATE_LIMITED,
@@ -777,6 +784,10 @@ pub const FEATURE_LAND_CLEAN_BLOBS: &str = "land-clean-blobs";
 /// /v1/blobs/batch` (ADR 0111). A client asks only a server that names it,
 /// and fetches blob by blob from any other.
 pub const FEATURE_BLOB_BATCH: &str = "blob-batch";
+
+/// In [`ReadyResponse::features`]: the server honours
+/// [`LandRequest::expected_head`] (ADR 0125).
+pub const FEATURE_LAND_EXPECTED_HEAD: &str = "land-expected-head";
 
 /// One store that failed its readiness check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2725,6 +2736,13 @@ pub struct LandRequest {
     /// retry is recognised only while its rebased copy is near the head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub land_id: Option<LandId>,
+    /// Land only if `target_ref` is at this changeset when the land is
+    /// applied (ADR 0125); otherwise 409 [`error_code::HEAD_MOVED`] and
+    /// nothing lands. A land already in the ref is still answered with its
+    /// result. Older servers ignore it, so a client that relies on it asks
+    /// for [`FEATURE_LAND_EXPECTED_HEAD`] first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_head: Option<ChangesetId>,
 }
 
 fn default_ref() -> String {
@@ -3913,6 +3931,7 @@ mod tests {
                 target_ref: "main".into(),
                 create: Some(true),
                 land_id: None,
+                expected_head: None,
             })
             .unwrap();
             assert_has(&req, &["changeset", "target_ref", "create"], "LandRequest");

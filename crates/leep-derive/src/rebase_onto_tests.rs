@@ -347,9 +347,13 @@ async fn a_replay_is_forwarded_to_the_lease_holder() {
     let (leader, follower) = (server("a"), server("b"));
     let s = split(&leader).await;
     // The leader's own land takes the lease.
+    let when = crate::LandIf {
+        create: false,
+        expected_head: None,
+    };
     let c = commit(&leader, &[s.b], &[("c", Some("c\n"))], "c").await;
     leader
-        .land_coordinated::<()>(c, "main", None, false, None, false, &Never)
+        .land_coordinated::<()>(c, "main", None, when, None, false, &Never)
         .await
         .unwrap();
     assert!(leader

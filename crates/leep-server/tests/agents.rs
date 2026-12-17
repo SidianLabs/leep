@@ -195,6 +195,7 @@ async fn land(app: &Router, token: &str, id: ChangesetId, target: &str) -> Reply
             target_ref: target.into(),
             create: Some(true),
             land_id: None,
+            expected_head: None,
         })
         .unwrap(),
     )

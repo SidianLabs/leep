@@ -664,6 +664,7 @@ async fn agent(s: Arc<Shared>, who: usize, start_after: Duration) -> Tally {
             target_ref: target.clone(),
             create: None,
             land_id,
+            expected_head: None,
         })
         .expect("encodes");
         if s.measuring.load(Ordering::Relaxed) && !s.stop.load(Ordering::Relaxed) {

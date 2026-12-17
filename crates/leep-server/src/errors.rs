@@ -74,6 +74,7 @@ pub(crate) fn code_of(e: &Error) -> &'static str {
         Error::NotFound(_) => error_code::NOT_FOUND,
         Error::Conflict(m) if m.contains(FORWARD_FAILED_MARKER) => error_code::FORWARD_FAILED,
         Error::Conflict(_) => error_code::CAS_LOST,
+        Error::HeadMoved { .. } => error_code::HEAD_MOVED,
         Error::Indexing { .. } => error_code::INDEXING,
         Error::Refused { .. } => error_code::UNAVAILABLE,
         Error::Encoding(_) | Error::Storage(_) | Error::Other(_) => error_code::INTERNAL,

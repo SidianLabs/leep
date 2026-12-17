@@ -559,6 +559,7 @@ async fn landing_closes_the_request() {
         target_ref: "main".into(),
         create: None,
         land_id: None,
+        expected_head: None,
     };
     let _: LandResponse = api.post("/v1/land", Some("carol"), &land(other)).await.ok();
     let landed = match api.post("/v1/land", Some("alice"), &land(c)).await.ok() {

@@ -197,6 +197,7 @@ impl Api {
                 target_ref: target.into(),
                 create: None,
                 land_id: None,
+                expected_head: None,
             },
         )
         .await

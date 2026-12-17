@@ -966,6 +966,7 @@ async fn rebase_and_land() {
                 target_ref: "main".into(),
                 create: None,
                 land_id: None,
+                expected_head: None,
             },
         )
         .await;
@@ -989,6 +990,7 @@ async fn rebase_and_land() {
                 target_ref: "side".into(),
                 create: None,
                 land_id: None,
+                expected_head: None,
             },
         )
         .await;
@@ -1001,6 +1003,7 @@ async fn rebase_and_land() {
                 target_ref: "side".into(),
                 create: None,
                 land_id: None,
+                expected_head: None,
             },
         )
         .await;
@@ -1015,6 +1018,7 @@ async fn rebase_and_land() {
                 target_ref: "main".into(),
                 create: None,
                 land_id: None,
+                expected_head: None,
             },
         )
         .await;
@@ -1770,6 +1774,7 @@ async fn ref_writes_validate_names() {
                         .replace("%5E", "^"),
                     create: None,
                     land_id: None,
+                    expected_head: None,
                 },
             )
             .await;
@@ -1818,6 +1823,7 @@ async fn tags_are_created_and_deleted_but_never_moved() {
                     target_ref: name.into(),
                     create: None,
                     land_id: None,
+                    expected_head: None,
                 },
             )
             .await;
@@ -1875,6 +1881,7 @@ async fn reflog_records_lands_and_ref_writes_newest_first() {
         target_ref: "main".into(),
         create: None,
         land_id: None,
+        expected_head: None,
     };
     assert_eq!(c.post("/v1/land", &land(a)).await.status, StatusCode::OK);
     assert_eq!(c.post("/v1/land", &land(b)).await.status, StatusCode::OK);
@@ -2040,6 +2047,7 @@ async fn land_creates_a_missing_ref_only_when_allowed() {
         target_ref: target.into(),
         create,
         land_id: None,
+        expected_head: None,
     };
 
     let r = c.post("/v1/land", &land("typo", Some(false))).await;
@@ -2073,6 +2081,7 @@ async fn land_creates_a_missing_ref_only_when_allowed() {
                 target_ref: "asked".into(),
                 create: Some(false),
                 land_id: None,
+                expected_head: None,
             },
         )
         .await;
@@ -2566,6 +2575,7 @@ async fn a_reused_land_id_has_its_own_code() {
         target_ref: "main".into(),
         create: None,
         land_id: Some(id.clone()),
+        expected_head: None,
     };
     let first = c.post("/v1/land", &land(a)).await;
     assert_eq!(first.status, StatusCode::OK);
@@ -2763,6 +2773,7 @@ async fn reads_and_lands_answer_the_same_with_lazy_trees() {
                         target_ref: "main".into(),
                         create: None,
                         land_id: None,
+                        expected_head: None,
                     },
                 )
                 .await;

@@ -63,6 +63,7 @@ fn land(addr: SocketAddr, parent: Option<ChangesetId>, path: &str, body: &str) -
         target_ref: "main".into(),
         create: parent.is_none().then_some(true),
         land_id: None,
+        expected_head: None,
     };
     let (status, body) =
         http(addr, "POST", "/v1/land", &serde_json::to_vec(&req).unwrap()).unwrap();

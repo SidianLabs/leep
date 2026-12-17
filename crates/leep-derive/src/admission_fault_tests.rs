@@ -379,7 +379,15 @@ async fn forwarded_land_refused_by_full_leader() {
     // The leader takes the lease with a land of its own, then holds a batch.
     match leader
         .repo
-        .land_coordinated(ids[0], REF, None, true, None, false, &NoForward)
+        .land_coordinated(
+            ids[0],
+            REF,
+            None,
+            crate::LandIf::default(),
+            None,
+            false,
+            &NoForward,
+        )
         .await
         .unwrap()
     {
@@ -395,7 +403,15 @@ async fn forwarded_land_refused_by_full_leader() {
         tokio::spawn(async move {
             leader
                 .repo
-                .land_coordinated(cs, REF, None, true, None, false, &NoForward)
+                .land_coordinated(
+                    cs,
+                    REF,
+                    None,
+                    crate::LandIf::default(),
+                    None,
+                    false,
+                    &NoForward,
+                )
                 .await
         })
     };
@@ -414,7 +430,15 @@ async fn forwarded_land_refused_by_full_leader() {
     let started = Instant::now();
     let r = follower
         .repo
-        .land_coordinated(ids[2], REF, None, true, None, false, &fwd)
+        .land_coordinated(
+            ids[2],
+            REF,
+            None,
+            crate::LandIf::default(),
+            None,
+            false,
+            &fwd,
+        )
         .await
         .unwrap();
     let Coordinated::Forwarded(Err(e)) = r else {
@@ -435,7 +459,15 @@ async fn forwarded_land_refused_by_full_leader() {
     // Resent once the leader has room, it lands, through the leader.
     let r = follower
         .repo
-        .land_coordinated(ids[2], REF, None, true, None, false, &fwd)
+        .land_coordinated(
+            ids[2],
+            REF,
+            None,
+            crate::LandIf::default(),
+            None,
+            false,
+            &fwd,
+        )
         .await
         .unwrap();
     assert!(matches!(
@@ -490,7 +522,7 @@ async fn coordinated_agent(seed: u64, net: Arc<Net>, w_clean: Repo, n: usize) ->
             top,
             REF,
             None,
-            true,
+            crate::LandIf::default(),
             land_id.clone(),
             false,
             &fwd,

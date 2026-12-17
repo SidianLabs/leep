@@ -36,6 +36,7 @@ pub const FEATURES: &[&str] = &[
     api::FEATURE_LAND_CLEAN_BLOBS,
     api::FEATURE_BLOB_BATCH,
     FEATURE_VERSION_HEADERS,
+    api::FEATURE_LAND_EXPECTED_HEAD,
 ];
 
 /// [`FEATURES`] as one header value.

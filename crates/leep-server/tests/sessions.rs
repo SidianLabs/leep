@@ -423,6 +423,7 @@ async fn changesets_and_lands_drive_inferred_sessions() {
             target_ref: "main".into(),
             create: Some(true),
             land_id: None,
+            expected_head: None,
         })
         .unwrap()
     };
@@ -541,6 +542,7 @@ async fn a_server_without_sessions_answers_404_and_lands_as_ever() {
         target_ref: "main".into(),
         create: Some(true),
         land_id: None,
+        expected_head: None,
     })
     .unwrap();
     let r: LandResponse = api
@@ -704,6 +706,7 @@ async fn hanging_store_answers_the_same() {
                 target_ref: "main".into(),
                 create: Some(true),
                 land_id: None,
+                expected_head: None,
             })
             .unwrap();
             let r = api

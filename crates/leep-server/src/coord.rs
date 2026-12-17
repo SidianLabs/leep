@@ -596,6 +596,7 @@ mod tests {
             target_ref: "main".into(),
             create: None,
             land_id: None,
+            expected_head: None,
         })
         .unwrap();
         let forward = HttpForward::new(coord, &headers, Bytes::from(body));

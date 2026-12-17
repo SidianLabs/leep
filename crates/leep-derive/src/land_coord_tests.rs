@@ -272,7 +272,7 @@ impl LandForward<Result<LandResponse>> for Fwd {
                 self.cs,
                 REF,
                 None,
-                true,
+                crate::LandIf::default(),
                 self.land_id.clone(),
                 true,
                 &NoForward,
@@ -404,7 +404,7 @@ async fn agent(seed: u64, net: Arc<Net>, w_clean: Repo, n: usize, steps: usize) 
             top,
             REF,
             None,
-            true,
+            crate::LandIf::default(),
             land_id.clone(),
             false,
             &fwd,
@@ -719,7 +719,15 @@ async fn a_wrong_advertise_url_does_not_flap_the_lease() {
     .await;
     match bad
         .repo
-        .land_coordinated(first, REF, None, true, None, false, &NoForward)
+        .land_coordinated(
+            first,
+            REF,
+            None,
+            crate::LandIf::default(),
+            None,
+            false,
+            &NoForward,
+        )
         .await
         .unwrap()
     {
@@ -737,7 +745,7 @@ async fn a_wrong_advertise_url_does_not_flap_the_lease() {
             other,
             REF,
             None,
-            true,
+            crate::LandIf::default(),
             None,
             false,
             &Fwd {
@@ -766,7 +774,15 @@ async fn a_wrong_advertise_url_does_not_flap_the_lease() {
     let mine = commit_file(seed, &w.clean, head, "z", "z\n", "z").await;
     assert!(matches!(
         bad.repo
-            .land_coordinated(mine, REF, None, true, None, false, &NoForward)
+            .land_coordinated(
+                mine,
+                REF,
+                None,
+                crate::LandIf::default(),
+                None,
+                false,
+                &NoForward
+            )
             .await
             .unwrap(),
         Coordinated::Landed(LandResponse::Landed { .. })
@@ -797,7 +813,7 @@ async fn leases_are_released_on_shutdown_and_when_idle() {
             };
             match n
                 .repo
-                .land_coordinated(cs, REF, None, true, None, false, &fwd)
+                .land_coordinated(cs, REF, None, crate::LandIf::default(), None, false, &fwd)
                 .await
                 .unwrap()
             {
@@ -859,7 +875,7 @@ async fn failing_lease_reads_keep_lands_on_the_leader() {
                 land_id: None,
             };
             n.repo
-                .land_coordinated(cs, REF, None, true, None, false, &fwd)
+                .land_coordinated(cs, REF, None, crate::LandIf::default(), None, false, &fwd)
                 .await
                 .unwrap();
         }
@@ -982,10 +998,15 @@ async fn sweep_racing_a_forwarded_land() {
                             land_id: None,
                         };
                         let r = via
-                            .call(
-                                via.repo
-                                    .land_coordinated(top, REF, None, true, None, false, &fwd),
-                            )
+                            .call(via.repo.land_coordinated(
+                                top,
+                                REF,
+                                None,
+                                crate::LandIf::default(),
+                                None,
+                                false,
+                                &fwd,
+                            ))
                             .await;
                         let answer = match r {
                             Some(Ok(Coordinated::Landed(r))) => Ok(r),

@@ -35,6 +35,18 @@ pub enum Error {
         /// The changeset this land asked for.
         requested: ChangesetId,
     },
+    /// A land that named the head it expected found another (ADR 0125):
+    /// nothing landed. Maps to HTTP 409 with its own code, because sending
+    /// the same land again cannot succeed.
+    #[error(
+        "conflict: {target_ref:?} {}, not at {expected} as the land expects; nothing landed",
+        .actual.map_or("does not exist".to_string(), |h| format!("is at {h}"))
+    )]
+    HeadMoved {
+        target_ref: String,
+        expected: ChangesetId,
+        actual: Option<ChangesetId>,
+    },
     #[error("not found: {0}")]
     NotFound(String),
     /// The index a query needs is further behind than the query may scan

@@ -219,6 +219,7 @@ async fn agent(
             target_ref: target.clone(),
             create: None,
             land_id: None,
+            expected_head: None,
         })?;
         let t0 = Instant::now();
         let mut retried = 0;

@@ -727,6 +727,7 @@ fn land(
         target_ref: "main".into(),
         create: None,
         land_id: None,
+        expected_head: None,
     };
     let resp: LandResponse = serde_json::from_slice(&expect(
         "land",

@@ -2250,6 +2250,7 @@ mod tests {
             target_ref: "main".into(),
             create: None,
             land_id: Some(id.parse().unwrap()),
+            expected_head: None,
         };
         let e = Client::new(&url).land(&req).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::User);
@@ -2282,6 +2283,7 @@ mod tests {
             target_ref: "main".into(),
             create: None,
             land_id: None,
+            expected_head: None,
         };
         for (status, text, code) in [
             ("422 Unprocessable Entity", "", r#","code":"needs_review""#),
@@ -2697,6 +2699,7 @@ mod tests {
                 target_ref: "main".into(),
                 create: None,
                 land_id: None,
+                expected_head: None,
             })
             .unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Timeout, "{e}");
@@ -2726,6 +2729,7 @@ mod tests {
             target_ref: "main".into(),
             create: None,
             land_id: Some(new_land_id()),
+            expected_head: None,
         };
         let (url, seen) = stub(&[TIMED_OUT, TIMED_OUT, landed]);
         let resp = Client::new(&url).land_resending(&req).unwrap();
@@ -2991,6 +2995,7 @@ mod tests {
             target_ref: "main".into(),
             create: Some(false),
             land_id: keyed.then(new_land_id),
+            expected_head: None,
         }
     }
 

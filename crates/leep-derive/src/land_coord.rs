@@ -26,11 +26,20 @@ use leep_core::{
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use crate::Repo;
+use crate::{LandIf, Repo};
 
 /// The forwarding protocol this build speaks. A live lease naming another
 /// protocol is left alone: lands on its ref are batched where they arrive.
 pub const LAND_FORWARD_PROTOCOL: u32 = 1;
+
+/// In a land lease's `meta`, a space-separated list: the holder honours
+/// [`expected_head`](leep_core::api::LandRequest::expected_head) (ADR 0125).
+/// A holder that does not list it drops the field and would land anyway.
+pub const LEASE_EXPECTED_HEAD: &str = "expected-head";
+
+fn lists(meta: &str, what: &str) -> bool {
+    meta.split(' ').any(|w| w == what)
+}
 
 /// Lease timing and identity of one server process.
 #[derive(Clone, Debug)]
@@ -401,7 +410,7 @@ impl LandCoordinator {
             holder: &self.cfg.holder,
             address: &self.cfg.address,
             protocol: LAND_FORWARD_PROTOCOL,
-            meta: "",
+            meta: LEASE_EXPECTED_HEAD,
         };
         let sent = Instant::now();
         match self.meta.acquire_lease(&claim, self.cfg.timing()).await {
@@ -546,15 +555,14 @@ impl Repo {
         cs: ChangesetId,
         target_ref: &str,
         actor: Option<&str>,
-        create: bool,
+        when: LandIf,
         land_id: Option<LandId>,
         from_peer: bool,
         forward: &dyn LandForward<A>,
     ) -> Result<Coordinated<A>> {
         if self.land_coordinator.is_none() {
             return Ok(Coordinated::Landed(
-                self.land_keyed(cs, target_ref, actor, create, land_id)
-                    .await?,
+                self.land_if(cs, target_ref, actor, when, land_id).await?,
             ));
         }
         refname::validate(target_ref)?;
@@ -567,15 +575,16 @@ impl Repo {
         self.coordinate(
             target_ref,
             "land onto",
+            when.expected_head.map(|_| LEASE_EXPECTED_HEAD),
             from_peer,
             forward,
             |led| async move {
                 if led {
-                    self.land_led(cs, target_ref, actor, create, land_id.clone(), from_peer)
+                    self.land_led(cs, target_ref, actor, when, land_id.clone(), from_peer)
                         .await
                 } else {
                     Some(
-                        self.land_keyed(cs, target_ref, actor, create, land_id.clone())
+                        self.land_if(cs, target_ref, actor, when, land_id.clone())
                             .await,
                     )
                 }
@@ -610,6 +619,7 @@ impl Repo {
         self.coordinate(
             target_ref,
             "rebase-onto of",
+            None,
             from_peer,
             forward,
             |led| async move {
@@ -631,10 +641,13 @@ impl Repo {
     /// this server (`led` when it holds the lease; `None` back means the
     /// lease was lost and it is routed again), or `forward` to the holder.
     /// `what` names the request in the error of a forward that gave up.
+    /// A request that `needs` something its holder's lease does not list is
+    /// run here: the holder is an older server that would ignore it.
     async fn coordinate<A: Send, R, F, Fut>(
         &self,
         target_ref: &str,
         what: &str,
+        needs: Option<&str>,
         from_peer: bool,
         forward: &dyn LandForward<A>,
         here: F,
@@ -650,7 +663,13 @@ impl Repo {
         };
         let started = Instant::now();
         loop {
-            match coord.route(target_ref).await {
+            let route = match coord.route(target_ref).await {
+                Route::Forward(l) if !from_peer && needs.is_some_and(|n| !lists(&l.meta, n)) => {
+                    Route::Uncoordinated
+                }
+                route => route,
+            };
+            match route {
                 // Only the holder takes a forwarded land; the sender routes
                 // it again and may take the lease itself.
                 Route::Uncoordinated if from_peer => return Ok(Coordinated::NotLeader),
