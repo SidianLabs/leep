@@ -675,7 +675,14 @@ kept)`. Before the `diff:` line, each original the changeset names
 not carried: PATH differs (leep diff X; leep diff ID)` (or `PATH is
 identical-only (src/OWNERS)` where only identical changes carry, ADR
 0092), so a reviewer can compare the two and approve again
-([ADR 0089](adr/0089-review-verdicts-carry-across-client-rebases.md)). Once the ref
+([ADR 0089](adr/0089-review-verdicts-carry-across-client-rebases.md)). With
+more than 64 originals, or more than 16 that others reviewed, none carries
+and a `refused:` line gives the reason a land would: land the change with
+`leep land --squash`, whose changeset names none, and have that reviewed
+([ADR 0085](adr/0085-review-verdicts-carry-across-identical-rebases.md)).
+`leep reset` and `leep commit` are no way out: after a conflicted land the
+new commit names the originals again. A ref that requires no review refuses
+nothing, so status on it has no such line. Once the ref
 holds the changeset (the server's `on_refs` names it,
 [ADR 0087](adr/0087-review-requests-close-by-content.md)), the first line
 says `landed on main` instead of `not approved` and the exit status is 0:
@@ -969,8 +976,11 @@ the same, or exactly what the server's own rebase of them onto the new head
 would have made, or keep both sides' lines where both only added lines at
 one place ([ADR 0089](adr/0089-review-verdicts-carry-across-client-rebases.md));
 the ids are only a hint, and the server checks content. The conflict report
-says so: other paths need review again. Any
-checkout, `sync`, `switch` or `reset --hard` forgets the land.
+says so: other paths need review again. Moving the
+working copy forgets the land: `checkout`, `switch` to an existing branch,
+`reset --hard`, or a `sync` that finds something new. A plain `reset`,
+`switch -c` at the same changeset and a `sync` with nothing to fetch keep it,
+so a commit made again after one of them names the same originals.
 
 A land the server replays onto a moved head gives the copy a new id and
 prints `Landed ID on REF (N attempts)` and then `rebased from ORIGINAL onto
