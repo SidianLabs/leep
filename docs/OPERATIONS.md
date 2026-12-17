@@ -2774,8 +2774,10 @@ ever lost (ADR 0012, "Pruning claims").
 
 Signals: a burst of 400 "missing blob" right after a condemn is normal (clients
 retry by re-uploading); 409 on `PUT /v1/blobs/{hash}` means a collect was
-killed mid-delete of that blob, so run `leep-server gc collect` again; 408
-means a request exceeded `--request-timeout`.
+killed mid-delete of that blob, so run `leep-server gc collect` again. That
+run waits up to one `--fence` before it settles the delete, since the killed
+run's last request may still be on its way; until then uploads of the blob keep
+getting 409. A 408 means a request exceeded `--request-timeout`.
 
 Upgrade note: servers built before ADR 0012 ignore condemnations. Upgrade every
 server before the first `condemn`.

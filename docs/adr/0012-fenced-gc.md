@@ -349,9 +349,22 @@ What stays exposed is in OPERATIONS.md, under "Choosing durations".
 
 **Blobs already gone.** Only listed blobs were revisited, so the announcement
 of a blob that a dead collect had deleted stood until an upload of it had been
-refused, leaving a copy that a later collect listed. Collect now ends by
-settling every *deleting* row left, after the same wait (the count is "deletes
-an earlier run left unsettled"). One more listing of the doom rows per collect,
-which `prune_fence_rows` makes already. Test:
-`the_next_collect_settles_deletes_of_blobs_already_gone`. Their rows, too, are
-kept from that run's prune: `a_settled_delete_of_a_gone_blob_keeps_its_rows`.
+refused, leaving a copy that a later collect listed. Collect now ends with a
+pass over the *deleting* rows its listing left, after the same wait:
+
+- The blob is gone: settled as *deleted*. Test:
+  `the_next_collect_settles_deletes_of_blobs_already_gone`.
+- The blob is stored and rescued, by an upload that came after the listing:
+  settled as *deleted*, as above. Test:
+  `an_upload_during_the_wait_is_answered_and_kept`.
+- The blob is stored and still condemned: left for the next collect's listing,
+  which deletes it. Test:
+  `an_announced_blob_still_stored_is_left_to_the_listing`.
+- The row answers an older condemnation than the one that stands: ignored,
+  with no wait, since it refuses nobody. Test:
+  `an_announcement_for_an_older_condemnation_costs_no_wait`.
+
+The report counts the settled ones as "deletes an earlier run left unsettled".
+Their rows, too, are kept from that run's prune:
+`a_settled_delete_of_a_gone_blob_keeps_its_rows`. The pass lists the doom rows
+itself, so a collect now lists them twice: here and in `prune_fence_rows`.

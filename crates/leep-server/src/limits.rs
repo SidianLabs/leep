@@ -839,15 +839,24 @@ impl LoginGate {
                 address.map(|(c, h)| c.slot(forwarded_client(headers, h), now)),
             )
         };
-        // The address first: what it is refused does not count for the rest.
-        for slot in address.iter().chain([&all]) {
-            if let Err(wait) = slot.take(true, now) {
-                slot.limited("rate");
-                let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
-                return Err(Box::new(too_many_logins(secs)));
-            }
+        // The address first, and what a later one refuses is given back:
+        // a refused login costs neither its address nor the server's cap.
+        let over_rate = |slot: &Slot, wait: Duration| {
+            slot.limited("rate");
+            let secs = wait.as_secs_f64().ceil().max(1.0) as u64;
+            Box::new(too_many_logins(secs))
+        };
+        if let Some(a) = &address {
+            a.take(true, now).map_err(|wait| over_rate(a, wait))?;
+        }
+        let give_back = || address.iter().for_each(|a| a.give_back(true));
+        if let Err(wait) = all.take(true, now) {
+            give_back();
+            return Err(over_rate(&all, wait));
         }
         InFlight::enter(&all).map(LoginPermit).ok_or_else(|| {
+            all.give_back(true);
+            give_back();
             all.limited("concurrency");
             Box::new(too_many_logins(1))
         })
@@ -1024,8 +1033,8 @@ async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response
     // requests.
     let counted =
         !(from_peer || crate::events::is_waiter(&req) || crate::review_requests::is_waiter(&req));
-    // All of the caller's own first, then the shared one; what the shared one
-    // refuses is given back, so no refusal costs an agent or the others.
+    // All of the caller's own first, then the shared one; what was taken is
+    // given back on a refusal, which did no work and so costs nothing.
     let mut guard = Vec::with_capacity(2);
     if let Err(wait) = slot.take(write, now) {
         return over_rate(&slot, wait);
@@ -1033,7 +1042,10 @@ async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response
     if counted {
         match InFlight::enter(&slot) {
             Some(held) => guard.push(held),
-            None => return over_concurrency(&slot),
+            None => {
+                slot.give_back(write);
+                return over_concurrency(&slot);
+            }
         }
     }
     if let Some(s) = &shared {
@@ -1781,8 +1793,10 @@ mod tests {
             .map(|_| gate.enter(&l, &none).expect("admitted"))
             .collect();
         assert!(gate.enter(&l, &none).is_err(), "two are in progress");
+        assert!(gate.enter(&l, &none).is_err());
         drop(held);
-        // That refusal took the minute's third.
+        // Those refusals left the minute's third.
+        assert!(gate.enter(&l, &none).is_ok());
         assert!(gate.enter(&l, &none).is_err());
         clock.advance(Duration::from_secs(20));
         assert!(gate.enter(&l, &none).is_ok());
@@ -1793,6 +1807,29 @@ mod tests {
             ..l.clone()
         };
         assert!(gate.enter(&more, &none).is_ok());
+    }
+
+    /// Refused because the server is busy or over its cap, a login costs
+    /// its address nothing either.
+    #[test]
+    fn a_refused_login_costs_its_address_nothing() {
+        let clock = Arc::new(ManualClock::new());
+        let gate = LoginGate::with_clock(clock.clone());
+        let l = LoginLimits {
+            per_minute: 2,
+            at_once: 1,
+            address_header: Some(HeaderName::from_static("x-forwarded-for")),
+            per_minute_per_address: 1,
+        };
+        let enter = |a: &str| gate.enter(&l, &forwarded(&[a]));
+        let held = enter("192.0.2.1").expect("admitted");
+        assert!(enter("192.0.2.2").is_err(), "one is in progress");
+        drop(held);
+        assert!(enter("192.0.2.2").is_ok());
+        // The server's two are spent; 192.0.2.3 keeps its one.
+        assert!(enter("192.0.2.3").is_err());
+        clock.advance(Duration::from_secs(30));
+        assert!(enter("192.0.2.3").is_ok());
     }
 
     #[test]

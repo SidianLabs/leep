@@ -38,7 +38,11 @@ list asks for size, rate and concurrency limits per token.
   list of hashes.
 - **Order.** Authentication, then limits, then the handler. Size is checked
   first (a request that can never succeed should not spend budget), then rate,
-  then concurrency. Unauthenticated requests spend nobody's budget.
+  then concurrency. A request refused for concurrency did no work, so the rate
+  it had taken is given back (amended 2026-12-17): a client that retries while
+  its slow requests run finds its rate whole when they end. The price is that
+  such retries are not slowed by the rate limit while they go on; each is
+  refused before its handler. Unauthenticated requests spend nobody's budget.
   `GET /v1/health` is never limited, so probes and load balancers keep
   working.
 - **Configuration.** Server-wide defaults are flags with environment
@@ -77,9 +81,8 @@ list asks for size, rate and concurrency limits per token.
   under the root's name: the defaults times `--agents-limit-factor` (10), or
   the entry's `agents_limit_factor`. 10 leaves the limits of a small fleet
   alone and is a starting point, not a measurement of one. An agent's own
-  budget is spent first, and what the shared one refuses is given back, so a
-  refused request, for rate or concurrency, costs no agent anything from the
-  shared budget. The shared one is looked at before that, so a root that is
+  budget is spent first, and what was taken is given back when either refuses,
+  so a refused request costs neither the agent nor the others anything. The shared one is looked at before that, so a root that is
   past it adds no names to the table.
 - **What a root can do to the table of names.** A name stays until its own
   budget has refilled, and there is no cap on names per root. Within its
