@@ -46,6 +46,35 @@ ones: it reads its own first and then the ordinary ones, and it writes only
 its own. `Repo` runs on it unchanged, as ADR 0054 plans for a scoped store.
 The ordinary store never knows that the view exists.
 
+**Each private ref is served by a `Repo` of its own, which shares nothing
+with the ordinary one:** not its caches (tree nodes, history, ancestry,
+search filters, blobs), not its blob store layer, and it has no coordination
+store. That is the single guard for what is not a table:
+
+- **Hooks.** A create or a land runs hooks that write ordinary state:
+  sessions and their notices, events, notes, review requests. All of them
+  hang off the coordination store, and today's code already skips them where
+  there is none. The private `Repo` has none, so none of them runs. What a
+  hook writes as a derived row, such as `created-by-v1`, goes to
+  `private_derived` like every other derived row.
+- **Caches keyed by a hash.** The ordinary `Repo` never reads a private
+  object, so none of its caches can hold one, and an ordinary
+  `GET /v1/blobs/{hash}` cannot be answered from one. Changeset ids are
+  content hashes, so an id names the same changeset on both sides; shared
+  ancestry caches would be correct, but nothing is shared anyway.
+- **Derived segments** belong to the ordinary store. The view writes derived
+  rows only to `private_derived`, never to `derived`, so no segment pass,
+  merge or retirement sees them, including rows keyed by content (trigrams,
+  history nodes, log-filter names). A private read of an ordinary key reads
+  the ordinary rows and segments; a row derived anew is written to
+  `private_derived`.
+- **Gc's own rows** (claims, dooms, condemned blobs) only ever name ordinary
+  blobs (section 6).
+
+A contract test proves it, beside the one in Consequences: after random
+private creates, lands, reviews and reads, every ordinary table and every
+blob key outside `private/` is byte for byte what it was.
+
 Two rules follow from this:
 
 - A private changeset may have ordinary parents. An ordinary changeset never
@@ -59,12 +88,20 @@ CLI finds it from the name.
 
 ### 2. Who may read, and who decides
 
-- **Who may make one:** an identity whose tokens-file entry says
-  `"private": true`. The operator gives it. A spawned child gets it only if
-  its parent has it and asks for it.
+- **Who may make one:** an identity whose grants include `private`. It is a
+  new field of the grants of ADR 0112: in the tokens file, in the spawn
+  request and in the identity table, `false` when absent. The table is
+  persisted, so the change follows the `change-persistent-format` skill. The
+  operator gives it to a root. A spawned child gets it only if it asks and its
+  parent has it, and the intersection narrows it like `spawn`, so a root that
+  loses it takes it from its whole lineage.
 - **Who may read one:** its owner, the readers its owner named, and the
-  readers the operator set for the whole server (`--private-readers`). Names
-  are exact. `alice` does not stand for `alice/worker-1`.
+  readers the operator set for the whole server (`--private-readers`).
+- **Names are exact,** on purpose, unlike the review lineage rule, where
+  `alice` stands for her descendants. Reading is given to one identity at a
+  time. An agent that needs it is named itself, and revoking it changes
+  nothing else. With the lineage relation, naming a person would also open
+  the ref to every agent they spawn later.
 - **Who may change it:** the owner, and those readers the owner named as
   writers.
 - **Who decides:** the owner, for their own ref. The server-wide readers exist
@@ -74,6 +111,16 @@ CLI finds it from the name.
   It does not take back what was read.
 - Each change of readers, and each reader's first read, is a row in
   `private_ref_log`. Every reader can see it.
+- **When the owner goes:** if the owner's identity is revoked or expires, or
+  its entry leaves the tokens file (a spawned owner goes with its root), the
+  ref keeps its data and becomes read-only. Readers go on reading, and nobody
+  writes. Only the server-wide readers may then change readers or delete it,
+  with the maintainer's agreement. A tokens-file entry added again under the
+  same name gets the ref back, as it gets back everything else that name has.
+- **Upgrade order.** A server too old for the field refuses the tokens file at
+  start (`deny_unknown_fields`) and, on SIGHUP, keeps its old tokens without a
+  word. So `private` goes into the tokens file only when every server reads
+  it. The store feature in section 6 keeps older servers off the store anyway.
 
 A server without authentication has no identities to name, so it refuses to
 make a private ref.
@@ -86,17 +133,18 @@ make a private ref.
 | Ref list, ref log, `resolve`, short ids | Nothing. The private log does not use the ordinary log's sequence, so there is no gap to notice. A short id is never ambiguous because of a private changeset. |
 | Event feed | Nothing is emitted, not even a bare "something moved". An event carries paths, and paths can say enough. |
 | Sessions, `who`, overlap notices | Nothing. A create on a private ref does not update the caller's session, or its paths would show which files it is in. The cost: nobody is warned that they are editing the same file. |
-| Notes | None can be left on a private changeset. Reviews do that job. A note on a path stays an ordinary note, and everyone reads it. |
+| Notes | None can be left on a private changeset. Reviews do that job. A note on a path stays an ordinary note, and everyone reads it, so a reader can publish private content in one, as in any ordinary write. That channel is open. |
 | Context packs | Nothing. For a reader who asks about the private ref, the pack is made through the view. |
 | Search, log, blame, diff, files | Nothing. A reader asks through the view and gets the private tree. |
 | Review requests | Nothing. A reader lists the private refs they may read with `leep private list`. |
 | A web UI | Leep has none today. One would be an HTTP client with a person's token and would see what that person may see. It must mark a private ref clearly. |
 | Server logs | The operator sees the random ref id and the caller, never the ref's name. |
 | Metrics | One count of private refs, with no names. |
+| Limits | A private route takes the class of its tail (the prefix is stripped before `limits.rs` classifies a path), so a search under a private ref takes a search permit. |
 
 ### 4. Before it lands: can anyone learn that an id exists?
-**No.** For anyone who is not a reader, a private ref, a private changeset and
-an id that was never used give the same 404. An ordinary route never looks in
+**Not from the private tables.** For anyone who is not a reader, a private
+ref, a private changeset and an id that was never used give the same 404. An ordinary route never looks in
 the private tables, so the time an answer takes says nothing either. Under
 `/v1/private/`, an unknown ref id and one the caller may not read also give
 the same 404, from the same lookup.
@@ -111,6 +159,8 @@ Two places need care:
   make private refs can try it, and they would learn that the name is in use.
   Keep names neutral.
 
+The copy that lands is another matter (section 5).
+
 ### 5. When it lands
 **A private changeset never becomes public. A copy does.**
 `leep land --squash --ref main` makes a new ordinary changeset from the
@@ -123,18 +173,22 @@ From that moment the change is public. Its diff shows what was fixed, and the
 mirror has it on GitHub within seconds. Everything that should happen first,
 such as updating a server, has to happen before the land.
 
-The new changeset exists for a moment before `main` moves. Nothing lists it,
-and its id cannot be guessed. Creating it must not update the caller's
-session, as in section 3, or the event feed would name its files early.
-
-- **Reviews.** A review belongs to the private changeset, and the land policy
-  judges the ordinary one. A reader whose approval is required has to give it
-  on the new changeset, which then exists before it lands. So the server
-  carries an approval over if the two have the same files and the same base.
-  It shows the reviewer and the verdict, not the text and not where it came
-  from.
-- **Checks.** They carry over under the same rule. CI that runs on the mirror
-  never sees a private ref, so a reader has to run the checks and post them.
+- **Reviews do not carry.** The landed copy is reviewed on its own. Its
+  creator is the identity that made it, recorded by `POST /v1/changesets` as
+  for any create, and the lineage rule judges every verdict on it against
+  that identity. The reviewer who approved the private changeset looks at the
+  copy again before it lands. A carry would need the copy to name the private
+  changeset in `leep.rebased_from`, which would publish the private id.
+- **Checks** are posted on the copy too. CI that runs on the mirror never sees
+  a private ref, so a reader runs them and posts them.
+- **The copy before it lands.** It is an ordinary changeset from its create.
+  Any read token can read it by id, and ids are not secret:
+  `GET /v1/resolve-prefix` answers four hex digits with up to ten ids, so
+  65,536 requests list every changeset on the server. So the change is
+  readable from the copy's create until the land, and the mirror publishes it
+  at the land. Keep that time short: make the copy when its reviewer is
+  ready, and land it when the verdict is in. Creating it must not update the
+  caller's session, as in section 3, or the event feed would name its files.
 - **The link back.** The private ref's log records the id it landed as. The
   landed changeset records nothing about the private ref. The row that
   [0129](0129-merges-know-what-a-squash-holds.md) proposes for a squash would
@@ -143,10 +197,25 @@ session, as in section 3, or the event feed would name its files early.
 
 ### 6. Garbage collection and backup
 
-- **Garbage collection** treats the ordinary parents of every private
-  changeset as roots, or the base of a private ref could be swept away. The
-  operator's gc therefore reads the private tables. Its report gives a count,
-  not ids.
+- **A store feature.** The first private ref records the store feature
+  `private-refs` ([0055](0055-store-format-features.md)). A binary that knows
+  ADR 0055 but not this feature refuses the store, so an older gc, backup,
+  verify or server never runs on it. Binaries from before ADR 0055 do not
+  check features, and the operator rule of ADR 0055 applies: none of them
+  runs against the store once it is upgraded.
+- **Roots.** Garbage collection takes the ordinary parents of every private
+  changeset as roots, beside refs and the ref log, so the base of a private
+  ref is never swept, however old. Its report gives a count, not ids.
+- **Private blobs are not ordinary blobs.** Gc lists, marks and deletes only
+  blobs outside `private/`, and its claim, doom and condemned rows never name
+  a private one. A private changeset names ordinary blobs only in the trees it
+  inherits from its ordinary parents, which those roots keep live, because a
+  private upload always stores its own copy (section 4). So private writers
+  take no part in the fence.
+- **Packs.** The ordinary repack never reads `private/`. A private object is
+  never packed with ordinary ones, nor stored as a delta of one: it stays
+  loose, or is packed only under its own prefix. Deleting the ref then
+  deletes one prefix, and a backup without private refs skips one prefix.
 - A private ref's own data is not collected piece by piece. It goes as a
   whole, with the ref: its rows, then its blobs. Deleting one is the owner's
   act, and follows the same rule as deleting any ref.
@@ -179,7 +248,8 @@ token, the log cannot tell who read what.
 - **A stolen token** of a reader, until it is revoked.
 - **The working copy.** The files are plain files on the reader's disk.
 - **The land itself.** The diff tells an attentive person what was wrong, and
-  it is public before others have updated.
+  it is public before others have updated. The copy can be read from its
+  create (section 5).
 - **Guesses from outside.** A person who can see disk use, database size or
   traffic can tell that something private is being worked on.
 
@@ -218,6 +288,13 @@ which is the part to design.
 - A fix can have history, review and a list of who read it before it is
   public.
 - Ordinary requests cost what they cost today. Gc reads one more table.
+  Private reads derive again what ordinary rows already hold for ordinary
+  keys they miss in the private cache, and a private `Repo` has caches of its
+  own, which a server's memory plan has to allow for.
+- Limits: at most 16 private refs per owner and 64 readers per ref, and
+  `--private-max-bytes` per ref (1 GiB by default), counted on upload. The
+  private ref log is never pruned; it holds a row per reader change and per
+  first read.
 - It is a large change for a rare need: four tables on two databases, a second
   layer in the blob store, a route prefix, a grant, and work in gc, backup,
   verify and the CLI. It touches sign-in and stores, so the maintainer agrees
@@ -231,7 +308,3 @@ which is the part to design.
 
 1. Is `leep apply` with mail enough for now?
 2. Who are the server-wide readers of Leep's own server?
-3. Should an approval carry from the private changeset to the landed one, as
-   section 5 says, or should the reviewer look at the final changeset again?
-   Looking again is safer and means the change is on the server, unlisted, for
-   as long as that takes.
