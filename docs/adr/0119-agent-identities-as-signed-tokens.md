@@ -69,15 +69,21 @@ token, so while old and new servers both verify, an id stops children on the
 new ones only. Upgrade all of them before relying on it, and list the name
 until then.
 
-The same goes for the verdicts of those tokens. The `delegated-reviewer-v1`
-row has no room for the ids and postcard cannot add a field, so a second
-row, `delegated-reviewer-ancestors-v1`, holds them, keyed by the reviewing
-token's `jti` and not by its name: a row is then true of its token for good,
-and a crash after writing one for a newer token of the same name leaves the
-older token's in place. It is written first, so a crash between the two leaves
-a row nobody reads.
+**What an id ends of stored verdicts.** The server holds one token for each
+name, the `delegated-reviewer-v1` row's: of those the name has reviewed with,
+the one that expires last. An id ends the name's verdicts only when it is that
+token's, or one above it. To be sure of ending a name's verdicts, list the
+name.
 
-A verdict stops counting when its token expires, so the row is of no use
+That row has no room for the ids above its token and postcard cannot add a
+field, so a second row, `delegated-reviewer-ancestors-v1`, holds them, keyed
+by the token's `jti`, not by the name. It says what is above that one token
+and is never changed, so a crash after writing one for a newer token of the
+same name leaves the older token's in place. It is written first: a crash
+between the two leaves a row nobody reads. One that does not decode, or names
+more than 8 ids, counts as absent and is logged, and `verify` reports it.
+
+A verdict stops counting when that token expires, so the row is of no use
 after that. It carries the expiry, and each new row removes those among the
 next 100 keys whose token expired more than a day ago, as the roster's rows
 are removed and on the same assumption about clocks (below): a row removed
@@ -85,10 +91,12 @@ too early is one whose ancestors, revoked by id, no longer end its verdicts.
 What stays is about a row per token that reviewed and expired less than a day
 ago or not yet: at 10,000 reviewing agents a day with tokens of a day, some
 20,000 rows of about 75 bytes plus the key, and 33 bytes more for each further
-ancestor. A verdict stored by an older server has no such row, so revoking an
-ancestor by id does not end it; its name does. An older server does not read
-the rows either, so while one still judges lands, list the name. Like the first row, it speaks for the token of that
-name that expires last.
+ancestor.
+
+An older server neither writes this row nor reads it, and may replace a name's
+`delegated-reviewer-v1` row with one for a token whose ancestors nobody
+recorded. So while any server that stores or judges reviews is older, list the
+name.
 
 **Delegated reviewers.** A delegated identity's verdict is stored like any
 review, keyed by its name. When one is posted with a token holding the

@@ -18,7 +18,9 @@ use futures_util::{stream, StreamExt};
 use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::check::{Check, CHECK_KIND};
 use leep_core::review::{
-    check_comment, check_source, Review, ReviewSource, REVIEW_KIND, REVIEW_SOURCE_KIND,
+    check_comment, check_source, delegated_ancestors_key, delegated_reviewer_key,
+    DelegatedAncestors, DelegatedReviewer, Review, ReviewSource, DELEGATED_ANCESTORS_KIND,
+    DELEGATED_REVIEWER_KIND, REVIEW_KIND, REVIEW_SOURCE_KIND,
 };
 use leep_core::review_request::{CreatedBy, CREATED_BY_KIND};
 use leep_core::signature::{key_id as signature_key_id, Signature, SIGNATURE_KIND};
@@ -1301,6 +1303,24 @@ impl Verifier<'_> {
                 self.tick();
             }
         }
+        for kind in [DELEGATED_REVIEWER_KIND, DELEGATED_ANCESTORS_KIND] {
+            if !self.has(kind) {
+                continue;
+            }
+            let mut scan = RowScan::new(kind, full, self.opts.sample);
+            while let Some(page) = scan.next(&*meta).await? {
+                for (key, value) in page {
+                    self.kstats(kind).checked += 1;
+                    let why = match delegated_row_key(kind, &value) {
+                        Err(e) => format!("does not decode: {e}"),
+                        Ok(k) if k != key => "is not under the key of what it names".into(),
+                        Ok(_) => continue,
+                    };
+                    self.attestation_problem(kind, &key, format!("{kind} row {key} {why}"));
+                }
+                self.tick();
+            }
+        }
         let mut check_rows: HashSet<Hash> = HashSet::new();
         let mut check_names: HashSet<String> = HashSet::new();
         if self.has(CHECK_KIND) {
@@ -2093,5 +2113,15 @@ impl Unreadable for Verifier<'_> {
         }
         self.log.push(p);
         Ok(())
+    }
+}
+
+/// The key a row of one of the two delegated-reviewer kinds belongs under:
+/// a hash of what it names.
+fn delegated_row_key(kind: &str, value: &[u8]) -> Result<Hash> {
+    if kind == DELEGATED_REVIEWER_KIND {
+        DelegatedReviewer::decode(value).map(|r| delegated_reviewer_key(&r.name))
+    } else {
+        DelegatedAncestors::decode(value).map(|a| delegated_ancestors_key(&a.jti))
     }
 }

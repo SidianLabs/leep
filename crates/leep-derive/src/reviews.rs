@@ -177,7 +177,8 @@ impl Repo {
 
     /// The ids of the tokens above each of the tokens `jtis`, where a row
     /// says: none for a token with nothing above it, or whose review an
-    /// older server stored. Rows that do not decode count as absent.
+    /// older server stored. A row that does not decode counts as absent and
+    /// is logged: without it, an id above its token does not end a verdict.
     pub async fn delegated_ancestors(&self, jtis: &[&str]) -> Result<HashMap<String, Vec<String>>> {
         let mut out = HashMap::new();
         for chunk in jtis.chunks(LOOKUP_BATCH) {
@@ -186,11 +187,19 @@ impl Repo {
                 .meta()
                 .get_derived_many(DELEGATED_ANCESTORS_KIND, &keys)
                 .await?;
-            let rows = rows.into_iter().flatten();
-            out.extend(
-                rows.filter_map(|b| DelegatedAncestors::decode(&b).ok())
-                    .map(|a| (a.jti, a.ancestors)),
-            );
+            for (jti, row) in chunk.iter().zip(rows) {
+                match row.map(|b| DelegatedAncestors::decode(&b)) {
+                    Some(Ok(a)) => {
+                        out.insert(a.jti, a.ancestors);
+                    }
+                    Some(Err(e)) => tracing::warn!(
+                        jti,
+                        error = %e,
+                        "a {DELEGATED_ANCESTORS_KIND} row does not decode"
+                    ),
+                    None => {}
+                }
+            }
         }
         Ok(out)
     }
@@ -334,6 +343,81 @@ mod tests {
             let old = count("old/");
             assert!(old <= 10, "{old} of 2000 expired {what} rows are left");
         }
+    }
+
+    /// A crash after the ancestors of a newer token were written leaves the
+    /// older token's record whole, and its ancestors are still its own.
+    #[tokio::test]
+    async fn a_half_written_record_leaves_the_one_before_it() {
+        use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
+        let plan = FaultPlan::new(1);
+        let repo = Repo::new(
+            Arc::new(leep_core::memory::MemoryBlobStore::new()),
+            Arc::new(FaultyMetaStore::new(
+                Arc::new(leep_core::memory::MemoryMetaStore::new()),
+                plan.clone(),
+            )),
+        );
+        let now = unix_now();
+        let first = reviewer("a/rev".into(), now + 600);
+        let newer = DelegatedReviewer {
+            jti: "newer".into(),
+            expires: now + 3600,
+            ..first.clone()
+        };
+        let note = |r: DelegatedReviewer, above: &'static str| {
+            let repo = repo.clone();
+            async move { repo.note_delegated_reviewer(&r, &[above.into()]).await }
+        };
+        note(first.clone(), "x").await.unwrap();
+        // Its ancestors are written, its own row is not.
+        plan.script(Op::PutDerived, plan.calls(Op::PutDerived) + 2, Fault::Fail);
+        note(newer.clone(), "y").await.unwrap_err();
+        let above = repo.delegated_ancestors(&["a/rev", "newer"]).await.unwrap();
+        assert_eq!(
+            (&*above["a/rev"], &*above["newer"]),
+            (&["x".to_string()][..], &["y".to_string()][..])
+        );
+        assert_eq!(repo.delegated_reviewers(now).await.unwrap(), [first]);
+        note(newer.clone(), "y").await.unwrap();
+        assert_eq!(repo.delegated_reviewers(now).await.unwrap(), [newer]);
+    }
+
+    #[tokio::test]
+    async fn an_ancestors_row_that_does_not_decode_counts_as_absent() {
+        let repo = Repo::new(
+            Arc::new(leep_core::memory::MemoryBlobStore::new()),
+            Arc::new(leep_core::memory::MemoryMetaStore::new()),
+        );
+        let row = |n: usize| DelegatedAncestors {
+            jti: format!("{n}"),
+            expires: i64::MAX,
+            ancestors: vec!["above".into(); n],
+        };
+        let most = leep_core::agent::MAX_DEPTH;
+        let rows = [
+            ("8", row(most).encode()),
+            ("9", row(most + 1).encode()),
+            ("bad", vec![0xFF]),
+        ];
+        for (jti, value) in rows {
+            repo.meta()
+                .put_derived(
+                    DELEGATED_ANCESTORS_KIND,
+                    &delegated_ancestors_key(jti),
+                    value.into(),
+                )
+                .await
+                .unwrap();
+        }
+        let above = repo
+            .delegated_ancestors(&["8", "9", "bad", "none"])
+            .await
+            .unwrap();
+        assert_eq!(
+            above.into_iter().collect::<Vec<_>>(),
+            [("8".into(), row(most).ancestors)]
+        );
     }
 
     /// Removing old rows is housekeeping: a store that refuses it does not

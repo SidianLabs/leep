@@ -104,7 +104,7 @@ impl DelegatedReviewer {
 }
 
 /// Derived-data kind holding the tokens a delegated reviewer's token
-/// descends from, so that revoking one of them by id ends its verdicts too.
+/// descends from, so that revoking one of them by id reaches the verdicts held under it.
 /// Keyed by the reviewing token's id ([`delegated_ancestors_key`]) and never
 /// changed: a row is true of its token whatever becomes of the
 /// [`DelegatedReviewer`] row naming it.
@@ -128,8 +128,17 @@ impl DelegatedAncestors {
         postcard::to_stdvec(self).expect("delegated ancestors encoding cannot fail")
     }
 
+    /// More ids than identities nest deep are no row a server wrote.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        Ok(postcard::from_bytes(bytes)?)
+        let row: Self = postcard::from_bytes(bytes)?;
+        if row.ancestors.len() > crate::agent::MAX_DEPTH {
+            return Err(Error::Invalid(format!(
+                "names {} ancestors; the most is {}",
+                row.ancestors.len(),
+                crate::agent::MAX_DEPTH
+            )));
+        }
+        Ok(row)
     }
 }
 
