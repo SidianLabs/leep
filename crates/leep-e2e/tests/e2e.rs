@@ -1308,7 +1308,11 @@ fn review_owners_and_auto_approval_gate_landing_on_a_protected_ref() {
             && err.contains("PENDING  src/lib.rs  needs one of: alice (from OWNERS)"),
         "{err}"
     );
-    assert!(!err.contains("422") && !err.contains("request id"), "{err}");
+    // Not a bare "422": a changeset id holds those digits once in 400 runs.
+    assert!(
+        !err.contains("(422") && !err.contains("request id"),
+        "{err}"
+    );
     let out = bob.run(&wc_b, &["--json", "land"]);
     let e: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(e["error"]["server_code"], "needs_review");
