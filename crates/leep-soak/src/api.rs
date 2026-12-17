@@ -95,6 +95,8 @@ impl Api {
     pub fn new(sh: Arc<Shared>, base: &str, token: Option<String>, who: &str) -> Api {
         let client = Client::builder()
             .no_proxy()
+            // The server's token goes nowhere else.
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))
             .tcp_nodelay(true)
             // Below the server's default --header-read-timeout (30 s).

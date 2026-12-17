@@ -112,7 +112,7 @@ which is why a name, once used, is never used again (409).
   whose root entry may still write, review and spawn is a reviewer like a
   tokens-file entry (`ReviewService::all_reviewers`, read on every
   judgement, so a revoke counts at once). Its verdicts are looked up in
-  batches; at most 4096 delegated reviewers are considered. Who may
+  batches, for every live delegated reviewer (amended 2026-12-17). Who may
   approve whose changeset across a lineage (not its own, its ancestors'
   or its descendants') is ADR 0113's rule.
 - Tokens-file names may no longer contain `/`, which is reserved for

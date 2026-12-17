@@ -1056,3 +1056,127 @@ async fn delegated_reviewers_count_until_revoked() {
     let narrowed = server(&repo, auth_with(true, &[], true, false));
     assert!(listed(call(&narrowed, Method::GET, &uri, PLAIN, vec![]).await).is_empty());
 }
+
+/// The reviewers the server counts are those whose token is live, however
+/// many have come and gone before them.
+#[tokio::test]
+async fn live_reviewers_count_after_many_have_expired() {
+    use leep_core::review::{
+        delegated_reviewer_key, DelegatedReviewer, Verdict, DELEGATED_REVIEWER_KIND,
+    };
+    use leep_server::review::{RequireReview, ReviewPolicy, ReviewService};
+    let policy = ReviewPolicy::parse(r#"{"refs": ["main"]}"#).unwrap();
+    let svc = Arc::new(
+        ReviewService::new(auth().reviewers(), policy.rules)
+            .with_delegated_roots(auth().review_roots()),
+    );
+    let repo = fresh_repo();
+    let repo = repo.with_land_policy(Arc::new(RequireReview::new(svc.clone(), policy.refs)));
+    let app = leep_server::router_with_review(repo.clone(), 1 << 20, Some(auth()), None, Some(svc));
+
+    let id = commit(&app, PLAIN, vec![], "f").await;
+    let uri = format!("/v1/changesets/{id}/reviews");
+    let post = |token: String, verdict: Verdict| {
+        let body = serde_json::to_vec(&AddReviewRequest {
+            verdict,
+            comment: String::new(),
+            reviewer: None,
+            source: None,
+        })
+        .unwrap();
+        let (app, uri) = (app.clone(), uri.clone());
+        async move {
+            let r = call(&app, Method::POST, &uri, &token, body).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        }
+    };
+    let grant = serde_json::json!({ "name": "rev", "review": true });
+    let rev = child(&app, ORCH, grant).await;
+    post(rev, Verdict::Reject).await;
+    post(ORCH.into(), Verdict::Approve).await;
+    let r = land(&app, PLAIN, id, "main").await;
+    assert!(r.msg().contains("rejected by orch/rev"), "{}", r.body);
+
+    // Those that came before, all ahead of it in key order.
+    let mine = delegated_reviewer_key("orch/rev");
+    let gone = (0..)
+        .map(|i| format!("orch/w{i}"))
+        .filter(|n| delegated_reviewer_key(n) < mine)
+        .take(4096);
+    for name in gone {
+        let key = delegated_reviewer_key(&name);
+        let row = DelegatedReviewer {
+            jti: name.clone(),
+            name,
+            expires: 1,
+        };
+        repo.meta()
+            .put_derived(DELEGATED_REVIEWER_KIND, &key, row.encode().into())
+            .await
+            .unwrap();
+    }
+    let r = land(&app, PLAIN, id, "main").await;
+    assert!(r.msg().contains("rejected by orch/rev"), "{}", r.body);
+}
+
+/// The live delegated reviewers have no limit on their number, so one
+/// decision reads their list once, however many origins it compares.
+#[tokio::test]
+async fn a_decision_reads_the_delegated_reviewers_once() {
+    use leep_core::review::Verdict;
+    use leep_server::review::{RequireReview, ReviewPolicy, ReviewService};
+    use leep_testkit::budget::Budget;
+    let budget = Budget::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let policy = ReviewPolicy::parse(r#"{"refs": ["main"]}"#).unwrap();
+    let svc = Arc::new(
+        ReviewService::new(auth().reviewers(), policy.rules)
+            .with_delegated_roots(auth().review_roots()),
+    );
+    let repo = Repo::new(budget.clone(), budget.clone())
+        .with_land_policy(Arc::new(RequireReview::new(svc.clone(), policy.refs)));
+    let app = leep_server::router_with_review(repo.clone(), 1 << 20, Some(auth()), None, Some(svc));
+    let grant = serde_json::json!({ "name": "rev", "review": true });
+    let rev = child(&app, ORCH, grant).await;
+    let approve = serde_json::to_vec(&AddReviewRequest {
+        verdict: Verdict::Approve,
+        comment: String::new(),
+        reviewer: None,
+        source: None,
+    })
+    .unwrap();
+
+    // Ten reviewed copies of one change, all named by the one that lands.
+    let first = commit(&app, PLAIN, vec![], "f").await;
+    let mut cs = repo.get_changeset(first).await.unwrap();
+    let mut origins = Vec::new();
+    for i in 0..10 {
+        cs.message = format!("copy {i}");
+        let id = repo.create_changeset(cs.clone()).await.unwrap();
+        let uri = format!("/v1/changesets/{id}/reviews");
+        let r = call(&app, Method::POST, &uri, &rev, approve.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+        origins.push(id.to_string());
+    }
+    cs.message = "last".into();
+    cs.extra
+        .insert("leep.rebased_from".into(), origins.join(","));
+    let id = repo.create_changeset(cs.clone()).await.unwrap();
+
+    let list = || format!("/v1/changesets/{id}/reviews");
+    let status = || format!("/v1/changesets/{id}/review-status?ref=main");
+    for uri in [list(), status()] {
+        budget.start();
+        let r = call(&app, Method::GET, &uri, PLAIN, vec![]).await;
+        let used = budget.stop();
+        assert!(r.body.to_string().contains("orch/rev"), "{}", r.body);
+        assert_eq!(used.calls("meta.list_derived"), 1, "{uri}");
+    }
+    budget.start();
+    let r = land(&app, PLAIN, id, "main").await;
+    let used = budget.stop();
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(used.calls("meta.list_derived"), 1, "land");
+}
