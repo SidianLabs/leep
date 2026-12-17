@@ -1,5 +1,5 @@
 ### Batched import writes
-- **Changed.** `leep-git import` stores changesets in batches (ADR 0115): one
+- **Changed.** `leep-git import` stores changesets in batches (ADR 0122): one
   metadata transaction and about one pack of tree nodes per 512 commits,
   instead of one transaction and a durable write per tree node for every
   commit. `--batch-commits N` sets the batch size; `--batch-commits 1`

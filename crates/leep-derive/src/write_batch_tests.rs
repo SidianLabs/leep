@@ -1,4 +1,4 @@
-//! Tests of batched changeset creation (ADR 0115).
+//! Tests of batched changeset creation (ADR 0122).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,7 +8,9 @@ use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
 use leep_core::store::DerivedRow;
 use leep_core::{Changeset, ChangesetId, Error, FileChange, FileKind, Hash, RepoPath};
 
+use crate::changeset_gc::{condemn_for_test, doom_for_test, is_condemned_for_test};
 use crate::derived::{DerivedKind, Generation, LastMerge, RootTree, Skiplist};
+use crate::gc::Doom;
 use crate::Repo;
 
 fn repo() -> Repo {
@@ -245,4 +247,47 @@ async fn a_missing_content_is_refused_when_staged() {
             .await,
         Err(Error::Invalid(_))
     ));
+}
+
+/// A lone create rescues the changeset it stores as well as its parents: a
+/// client may store again one a sweep has condemned, and success promises it
+/// stays stored.
+#[tokio::test]
+async fn storing_a_condemned_changeset_again_rescues_it() {
+    let r = repo();
+    let c = changes(&r, &[("f".into(), Some("1\n".into()))]).await;
+    let one = cs(&[], c, 1);
+    let id = r
+        .create_changeset_with_rows(one.clone(), mapping(1))
+        .await
+        .unwrap();
+    condemn_for_test(&r, &[id], 100).await;
+    let mut b = r.write_batch();
+    b.create_changeset_with_rows(one, mapping(1)).await.unwrap();
+    b.flush().await.unwrap();
+    assert!(!is_condemned_for_test(&r, id).await);
+}
+
+/// The staged create saw the parent, and a sweep deleted it before the
+/// flush: storing the child would leave a history with a hole.
+#[tokio::test]
+async fn a_parent_deleted_before_the_flush_is_refused() {
+    let r = repo();
+    let c = changes(&r, &[("f".into(), Some("1\n".into()))]).await;
+    let parent = r
+        .create_changeset_with_rows(cs(&[], c, 1), mapping(1))
+        .await
+        .unwrap();
+    condemn_for_test(&r, &[parent], 100).await;
+    let mut b = r.write_batch();
+    let c = changes(&r, &[("f".into(), Some("2\n".into()))]).await;
+    let child = b
+        .create_changeset_with_rows(cs(&[parent], c, 2), mapping(2))
+        .await
+        .unwrap();
+    doom_for_test(&r, parent, Doom::Deleted).await;
+    r.meta().delete_changesets(&[parent], &[]).await.unwrap();
+    assert!(matches!(b.flush().await, Err(Error::Invalid(_))));
+    assert!(r.meta().get_changeset(&child).await.unwrap().is_none());
+    assert!(b.is_empty(), "a failed flush starts over");
 }

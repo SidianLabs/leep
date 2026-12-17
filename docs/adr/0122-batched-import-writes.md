@@ -1,4 +1,4 @@
-# 0115. Batched changeset writes for imports
+# 0122. Batched changeset writes for imports
 Status: Accepted
 Date: 2026-12-12
 
@@ -36,9 +36,10 @@ in memory until `flush`.
    create's own flush does nothing.
 2. The contents checked against blob GC again, with one batched read of
    their condemnation rows: the staged check may be a batch old.
-3. The batch's parents that were stored before it rescued from changeset
-   GC (ADR 0059). Staged handles skip the per-create rescue, as land
-   replays do.
+3. The batch's changesets, and their parents stored before it, rescued
+   from changeset GC (ADR 0059), and those parents checked to be stored
+   still. Staged handles skip the per-create rescue, as land replays do,
+   so a sweep may have condemned or deleted one since it was staged.
 4. The staged tree nodes, one pack when there are enough (ADR 0029).
 5. The changesets with all their rows in one metadata write.
 

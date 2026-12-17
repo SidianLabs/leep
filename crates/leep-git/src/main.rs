@@ -41,7 +41,7 @@ enum Cmd {
         /// Fast-forward this Leep ref to the imported head.
         #[arg(long)]
         set_ref: Option<String>,
-        /// Commits stored per transaction (ADR 0115); 1 stores each alone.
+        /// Commits stored per transaction (ADR 0122); 1 stores each alone.
         #[arg(long, default_value_t = leep_git::DEFAULT_BATCH_COMMITS as u64, value_parser = clap::value_parser!(u64).range(1..))]
         batch_commits: u64,
     },

@@ -1,5 +1,5 @@
 //! Batched changeset creation for bulk writers such as `leep-git import`
-//! (ADR 0115). Creating a changeset alone costs a transaction and a durable
+//! (ADR 0122). Creating a changeset alone costs a transaction and a durable
 //! write of every tree node it changes; an import of a long history pays
 //! that once per commit. A [`WriteBatch`] stages the creates of many
 //! changesets in memory, with the land batch's staging (ADR 0043), and
@@ -110,17 +110,27 @@ impl WriteBatch {
     /// Store everything staged since the last flush, then start a new
     /// staging. In the order a lone create keeps: the named contents made
     /// durable and checked against blob GC again (the staged checks may be
-    /// a batch old), the batch's parents rescued from changeset GC, the
-    /// staged tree nodes written (one pack once there are enough), and the
-    /// changesets with all their rows in one metadata write. An error
-    /// leaves only unreferenced objects; the caller may create the same
-    /// changesets again, to the same ids.
+    /// a batch old), the batch's changesets and their parents rescued from
+    /// changeset GC, the staged tree nodes written (one pack once there are
+    /// enough), and the changesets with all their rows in one metadata
+    /// write. An error leaves only unreferenced objects and an empty batch;
+    /// the caller may create the same changesets again, to the same ids.
     pub async fn flush(&mut self) -> Result<()> {
         if self.ids.is_empty() {
             return Ok(());
         }
+        // Taken whole before anything can fail: after an error nothing
+        // staged may be read back as if stored, or stored by a later flush
+        // without the checks below.
+        let ids = std::mem::take(&mut self.ids);
         let contents = std::mem::take(&mut self.contents);
         self.seen_contents.clear();
+        let mut outside = std::mem::take(&mut self.outside_parents);
+        outside.sort_unstable_by_key(|id| id.0);
+        outside.dedup();
+        let staging = std::mem::take(&mut self.staging);
+        self.staged = self.staging.repo(&self.base);
+
         if !contents.is_empty() {
             // The contents were uploaded through the base stores, durable
             // file by file; their directories are synced here (ADR 0044),
@@ -128,22 +138,34 @@ impl WriteBatch {
             self.base.blobs().flush_blobs(&contents).await?;
             self.recheck_contents(&contents).await?;
         }
-        let mut outside = std::mem::take(&mut self.outside_parents);
-        outside.sort_unstable_by_key(|id| id.0);
-        outside.dedup();
-        self.base
-            .rescue_changesets(&outside, RescueBy::Create)
-            .await?;
-        let flushed = self.staging.flush(&self.base).await;
-        let staged = std::mem::take(&mut self.ids);
-        // A fresh staging either way: after an error nothing staged may be
-        // read back as if stored.
-        self.staging = Arc::new(Staging::default());
-        self.staged = self.staging.repo(&self.base);
-        flushed?;
-        metrics::counter!("leep_write_batch_changesets_total").increment(staged.len() as u64);
+        self.rescue(&ids, &outside).await?;
+        staging.flush(&self.base).await?;
+        metrics::counter!("leep_write_batch_changesets_total").increment(ids.len() as u64);
         metrics::counter!("leep_write_batch_flushes_total").increment(1);
         Ok(())
+    }
+
+    /// What a lone create does before it checks its parents, for the batch:
+    /// rescue the changesets (one stored before may be condemned now) and
+    /// the parents from outside it, then check those parents are stored. A
+    /// sweep may have deleted one since its child was staged.
+    async fn rescue(&self, ids: &[ChangesetId], outside: &[ChangesetId]) -> Result<()> {
+        let named: Vec<ChangesetId> = outside.iter().chain(ids).copied().collect();
+        self.base
+            .rescue_changesets(&named, RescueBy::Create)
+            .await?;
+        let stored = self.base.meta().get_changesets(outside).await?;
+        if stored.len() != outside.len() {
+            return Err(Error::Storage(format!(
+                "get_changesets answered {} of {} ids",
+                stored.len(),
+                outside.len()
+            )));
+        }
+        match outside.iter().zip(stored).find(|(_, cs)| cs.is_none()) {
+            Some((p, _)) => Err(Error::Invalid(format!("unknown parent {p}"))),
+            None => Ok(()),
+        }
     }
 
     /// Refuse the flush if blob GC condemned a named content since its
