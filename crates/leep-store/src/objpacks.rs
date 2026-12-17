@@ -810,22 +810,26 @@ impl RemotePackSet {
         }
     }
 
-    /// Hide every packed copy of `hash`. Lists the packs first, so one
-    /// another process published is not missed; a copy already tombstoned
-    /// is tombstoned again, which is idempotent.
-    pub async fn tombstone(&self, hash: &Hash) -> Result<()> {
+    /// Hide every packed copy of `hash` but those in the packs `hidden`
+    /// names, add the packs it hid one in to `hidden`, and return whether
+    /// there was one. Lists the packs first, so one another process
+    /// published is not missed; a copy already tombstoned is tombstoned
+    /// again, which is idempotent.
+    pub async fn tombstone(&self, hash: &Hash, hidden: &mut HashSet<String>) -> Result<bool> {
         let ids: Vec<String> = self
             .packs_now()
             .await?
             .iter()
-            .filter(|p| p.index.find(hash).is_some())
+            .filter(|p| !hidden.contains(&p.id) && p.index.find(hash).is_some())
             .map(|p| p.id.clone())
             .collect();
         if ids.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         self.write_tombstones(ids.iter().map(|id| (id.as_str(), *hash)))
-            .await
+            .await?;
+        hidden.extend(ids);
+        Ok(true)
     }
 
     /// Write tombstones, then hide them in the cached view too.

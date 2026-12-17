@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -265,13 +266,17 @@ impl BlobStore for ObjectBlobStore {
     }
 
     /// Tombstones packed copies first, then deletes the loose object, so a
-    /// repack that finds the tombstone keeps the loose copy.
+    /// repack that finds the tombstone keeps the loose copy. Then lists the
+    /// packs again, for one published meanwhile (see the filesystem store).
     async fn delete(&self, hash: &Hash) -> Result<()> {
-        self.packs.tombstone(hash).await?;
+        let mut hidden = HashSet::new();
+        self.packs.tombstone(hash, &mut hidden).await?;
         match self.store.delete(&Self::key(hash)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-            Err(e) => Err(storage_err(e)),
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(storage_err(e)),
         }
+        while self.packs.tombstone(hash, &mut hidden).await? {}
+        Ok(())
     }
 }
 

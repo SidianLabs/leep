@@ -10,7 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use leep_core::memory::check_blob_store_contract;
 use leep_core::{BlobStore, Error, Hash, TreeNode};
 use object_store::local::LocalFileSystem;
@@ -1040,4 +1040,132 @@ async fn a_failed_sniff_of_one_object_keeps_the_others() {
         assert!(reader.contains(h).await.unwrap());
     }
     assert_eq!(reader.get(&plain_hash).await.unwrap().unwrap(), plain);
+}
+
+/// A bucket that runs `hook` once, before the first tombstone PUT or the
+/// first delete of a loose object.
+struct BeforeDelete {
+    inner: Arc<dyn ObjectStore>,
+    hook: Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+}
+
+impl std::fmt::Debug for BeforeDelete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BeforeDelete({})", self.inner)
+    }
+}
+
+impl std::fmt::Display for BeforeDelete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BeforeDelete({})", self.inner)
+    }
+}
+
+#[async_trait]
+impl ObjectStore for BeforeDelete {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let hook = self.hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook.await;
+        }
+        self.inner.put_opts(location, payload, opts).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        let hook = self.hook.lock().unwrap().take();
+        let inner = self.inner.clone();
+        Box::pin(
+            futures::stream::once(async move {
+                if let Some(hook) = hook {
+                    hook.await;
+                }
+                inner.delete_stream(locations)
+            })
+            .flatten(),
+        )
+    }
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// The same as `a_delete_covers_a_pack_published_while_it_ran` in
+/// `pack_tests`, for a bucket.
+#[tokio::test]
+async fn a_delete_covers_a_pack_published_while_it_ran() {
+    for packed in [true, false] {
+        for (name, objects, _dir) in backends() {
+            let store = handle(&objects);
+            let vs = versions(6);
+            let mut hashes = Vec::new();
+            for v in &vs {
+                hashes.push(store.put(v.clone()).await.unwrap());
+            }
+            if packed {
+                repack(&store, chain_hints(&hashes)).await;
+                store.put(Bytes::from_static(b"new\n")).await.unwrap();
+            }
+            let victim = hashes[2];
+            let published = Arc::new(Mutex::new(None));
+            let (out, hints) = (published.clone(), chain_hints(&hashes));
+            let beside = store.clone();
+            let gc = ObjectBlobStore::new(Arc::new(BeforeDelete {
+                inner: objects.clone(),
+                hook: Mutex::new(Some(Box::pin(async move {
+                    let p = beside
+                        .repack_publish(hints, RepackOptions::default())
+                        .await
+                        .unwrap();
+                    *out.lock().unwrap() = Some(p);
+                }))),
+            }));
+            gc.delete(&victim).await.unwrap();
+            let p = published.lock().unwrap().take().expect("the repack ran");
+            let what = format!("{name}, packed: {packed}");
+            assert_eq!(p.report().late_tombstones, 0, "{what}");
+            let reader = fresh(&objects);
+            for (h, v) in hashes.iter().zip(&vs) {
+                let want = (*h != victim).then(|| v.clone());
+                assert_eq!(reader.get(h).await.unwrap(), want, "{what}");
+                assert_eq!(reader.contains(h).await.unwrap(), want.is_some(), "{what}");
+            }
+            p.finish().await.unwrap();
+            assert!(!fresh(&objects).contains(&victim).await.unwrap(), "{what}");
+            gc.put(vs[2].clone()).await.unwrap();
+            let reader = fresh(&objects);
+            assert_eq!(reader.get(&victim).await.unwrap().unwrap(), vs[2], "{what}");
+        }
+    }
 }

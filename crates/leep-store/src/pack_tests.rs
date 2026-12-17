@@ -1842,3 +1842,54 @@ async fn segment_blobs_stay_loose_and_a_delete_removes_their_bytes() {
         check_blob_store_contract(&FsBlobStore::new(dir.path())).await;
     }
 }
+
+/// A repack that publishes inside a delete, after the delete looked for
+/// copies and before it hid or removed one: the repack's own check for late
+/// deletes finds nothing yet, so the delete has to find the new pack.
+#[tokio::test]
+async fn a_delete_covers_a_pack_published_while_it_ran() {
+    for packed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsBlobStore::new(dir.path());
+        let vs = versions(6);
+        let mut hashes = Vec::new();
+        for v in &vs {
+            hashes.push(store.put(v.clone()).await.unwrap());
+        }
+        if packed {
+            repack(&store, chain_hints(&hashes)).await;
+            // Something new to pack, so the next one is another pack.
+            store.put(Bytes::from_static(b"new\n")).await.unwrap();
+        }
+        let victim = hashes[2];
+        let gc = FsBlobStore::new(dir.path());
+        let beside = store.clone();
+        let hints = chain_hints(&hashes);
+        let published = Arc::new(Mutex::new(None));
+        let out = published.clone();
+        *gc.packs.delete_hook.lock().unwrap() = Some(Box::new(move || {
+            let p = beside
+                .repack_publish_blocking(hints, RepackOptions::default())
+                .unwrap();
+            *out.lock().unwrap() = Some(p);
+        }));
+        gc.delete(&victim).await.unwrap();
+        let p = published.lock().unwrap().take().expect("the repack ran");
+        assert_eq!(p.report().late_tombstones, 0, "packed: {packed}");
+        let fresh = FsBlobStore::new(dir.path());
+        for (h, v) in hashes.iter().zip(&vs) {
+            let want = (*h != victim).then(|| v.clone());
+            assert_eq!(fresh.get(h).await.unwrap(), want, "packed: {packed}");
+            assert_eq!(fresh.contains(h).await.unwrap(), want.is_some());
+        }
+        p.finish().await.unwrap();
+        // Finishing brings nothing back, and an upload still does.
+        assert!(!FsBlobStore::new(dir.path())
+            .contains(&victim)
+            .await
+            .unwrap());
+        gc.put(vs[2].clone()).await.unwrap();
+        let fresh = FsBlobStore::new(dir.path());
+        assert_eq!(fresh.get(&victim).await.unwrap().unwrap(), vs[2]);
+    }
+}

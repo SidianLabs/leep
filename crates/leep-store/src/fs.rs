@@ -635,14 +635,21 @@ impl BlobStore for FsBlobStore {
 
     /// Tombstones packed copies first, then removes the loose file, so a
     /// repack that finds the tombstone keeps the loose copy (see `repack`).
+    /// Then looks at the packs again: a repack that read either copy before
+    /// and published since checked for deletes before this one showed. One
+    /// that publishes after the last look finds this delete itself.
     async fn delete(&self, hash: &Hash) -> Result<()> {
         let h = *hash;
         self.blocking(move |p| p.tombstone(&h)).await?;
+        #[cfg(test)]
+        self.packs.run_delete_hook();
         match tokio::fs::remove_file(self.path_for(hash)).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(storage_err(e)),
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(storage_err(e)),
         }
+        while self.blocking(move |p| p.tombstone(&h)).await? {}
+        Ok(())
     }
 }
 
