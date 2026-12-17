@@ -165,6 +165,9 @@ unchanged.
 - A branch that is further behind the trunk than the limit has to merge in
   steps, even if it holds no squash: the server cannot know that without the
   walk.
+- The git mirror's `landed_elsewhere` could read the same row to see that a
+  squashed review ref has landed. Today the mirror closes the pull request of
+  such a ref as "deleted without landing".
 - **Registrations.** `PER_CHANGESET_KINDS` in `gc_unreachable.rs`, so that a
   sweep takes the row with its changeset; a `KindInfo` in `integrity/kinds.rs`,
   an attestation like `created-by-v1`, neither rederived nor dropped
@@ -215,6 +218,9 @@ on a long trunk.
 - Test that a changeset stored without a claim never gets a row, in a create
   and in a land batch.
 - Measure merges on a trunk of 10,000 squashes and set the limit of the walk.
+- Find out whether the refusal at the limit can be kept to merges where a
+  squash row could apply, so that a branch far behind with no squash in play
+  still merges as today.
 
 ## Related
 A private review ref, readable by named identities only, has been suggested. A
