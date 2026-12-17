@@ -2,15 +2,16 @@ name: Rust
 
 on:
   push:
-    branches: ["main"]
+    # Review refs too: the mirror pushes them, often with no pull request open.
+    branches: ["main", "review/**"]
   pull_request:
 
-# A newer push to a pull request cancels its older runs. Every push to main
-# gets a group of its own (the run id), so those runs are never cancelled or
-# replaced while queued.
+# A newer push to a pull request or a review ref cancels its older runs.
+# Every push to main gets a group of its own (the run id), so those runs are
+# never cancelled or replaced while queued.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || startsWith(github.ref, 'refs/heads/review/') && github.ref || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/review/') }}
 
 # Read-only token: the jobs check out, build and test, and write nothing.
 permissions:
