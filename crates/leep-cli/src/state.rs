@@ -223,6 +223,10 @@ pub struct State {
     /// answers with the earlier result instead of landing twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_land: Option<PendingLand>,
+    /// The changeset the last `leep land --squash` made, until it lands:
+    /// running the command again uses it instead of making another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_squash: Option<PendingSquash>,
     /// Set while files are being moved to this changeset and saved before
     /// the first write, so a checkout killed part-way is not mistaken for
     /// local edits: commands refuse until it is run again.
@@ -281,6 +285,17 @@ pub struct PendingLand {
     pub changeset: ChangesetId,
     pub target_ref: String,
     pub land_id: LandId,
+}
+
+/// See [`State::pending_squash`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSquash {
+    pub changeset: ChangesetId,
+    /// The branch's head it has the tree of.
+    pub tip: ChangesetId,
+    /// Its parent: the target's head when it was made.
+    pub onto: ChangesetId,
+    pub target_ref: String,
 }
 
 #[derive(Debug)]
@@ -814,6 +829,7 @@ mod tests {
         let out = serde_json::to_string(&st).unwrap();
         assert!(!out.contains("in_progress"), "unset fields are not written");
         assert!(st.pending_land.is_none() && !out.contains("pending_land"));
+        assert!(st.pending_squash.is_none() && !out.contains("pending_squash"));
         assert!(st.materializing.is_none() && !out.contains("materializing"));
     }
 

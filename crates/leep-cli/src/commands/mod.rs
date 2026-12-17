@@ -33,6 +33,7 @@ pub mod review_request;
 pub mod review_show;
 pub mod search;
 pub mod session;
+pub mod squash;
 pub mod stash;
 pub mod status;
 pub mod upgrade;
@@ -281,6 +282,29 @@ pub fn paragraphs(parts: &[String]) -> Option<String> {
                 .join("\n\n"),
         ),
     }
+}
+
+/// The message in the file `path` (`-`: stdin), for `-F`. An empty one is
+/// refused: the file was meant to hold a message.
+pub fn message_file(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    let (bytes, name) = if path.as_os_str() == "-" {
+        let mut b = Vec::new();
+        std::io::stdin().read_to_end(&mut b)?;
+        (b, "stdin".to_string())
+    } else {
+        let name = path.display().to_string();
+        let b = std::fs::read(path)
+            .map_err(|e| CliError::user(format!("cannot read the message file {name}: {e}")))?;
+        (b, name)
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| CliError::user(format!("the message in {name} is not UTF-8")))?;
+    let text = text.trim_end();
+    if text.is_empty() {
+        return Err(CliError::user(format!("the message in {name} is empty")));
+    }
+    Ok(text.to_string())
 }
 
 #[cfg(test)]

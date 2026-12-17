@@ -32,6 +32,7 @@ pub const COMMIT: &str = "\
 Examples:
   leep commit -m \"parse: accept empty input\"
   leep commit -m \"cli: x\" -m \"Why it changed.\"   # repeated -m: paragraphs, blank line between
+  leep commit -F ../message.txt         # the message from a file; `-F -` reads stdin
   leep commit src/parse docs/parse.md -m \"parse: accept empty input\"   # only these paths
   id=$(leep commit -m wip)              # the full id is printed on stdout
   leep commit -m \"retry on 503\" --agent-model M --agent-session S
@@ -44,6 +45,7 @@ Examples:
   leep land                             # onto the working copy's target ref
   leep land --ref release/1.0
   leep land --ref feature/x --create    # the ref does not exist yet
+  leep land --squash --ref main -m \"cli: x\" -m \"Why.\"   # the branch as one changeset
 After a `leep switch` that failed, a land must name its ref. With
 LEEP_LAND_REQUIRE_REF=1 or `leep config land.require-ref true`, always.
 Uncommitted changes are not landed; they stay in the working copy.
