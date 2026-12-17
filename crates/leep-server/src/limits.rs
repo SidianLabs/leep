@@ -6,12 +6,14 @@
 //! route, and a budget of body bytes all requests in flight hold together, so
 //! many large uploads at once cannot exhaust the server's memory.
 //!
-//! A principal is a token name, or in anonymous mode (no tokens file) the
-//! client address. State lives in memory per server instance, so with several
+//! A principal is a token name (of a tokens-file entry, or of a signed token,
+//! which gets the server-wide defaults), or in anonymous mode (no tokens file)
+//! the client address. State lives in memory per server instance, so with several
 //! instances behind a balancer each one enforces its own limits. A config
 //! reload keeps the state of every token whose limits did not change.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -32,8 +34,11 @@ use crate::reload::RuntimeConfig;
 /// Metrics label for every client address in anonymous mode: addresses are
 /// unbounded, so they never become label values.
 const ANONYMOUS: &str = "anonymous";
-/// Most client addresses tracked at once in anonymous mode.
-const MAX_ANONYMOUS_CLIENTS: usize = 4096;
+/// Metrics label for every signed token: whoever may spawn names them, so
+/// the names are unbounded too.
+const SIGNED: &str = "signed";
+/// Most client addresses, or signed tokens, tracked at once.
+const MAX_CLIENTS: usize = 4096;
 /// Idle entries are looked for at most this often, so a flood of new
 /// addresses cannot make every request scan the table.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(1);
@@ -418,17 +423,66 @@ impl ClientKey {
     }
 }
 
-struct Anonymous {
+/// Principals no file lists, each made a slot of the same limits when first
+/// seen.
+struct Clients<K> {
+    label: &'static str,
     limits: Limits,
-    table: Mutex<Table>,
+    table: Mutex<Table<K>>,
 }
 
-struct Table {
-    by_client: HashMap<ClientKey, Arc<Slot>>,
+struct Table<K> {
+    by_client: HashMap<K, Arc<Slot>>,
     last_sweep: Duration,
     /// Shared by clients that arrive while the table is full of active ones,
     /// so memory stays bounded and the failure mode is over-limiting.
     overflow: Arc<Slot>,
+}
+
+impl<K: Eq + Hash> Clients<K> {
+    /// `None` when `limits` limits nothing; `prev` itself, with its state,
+    /// when its limits are the same.
+    fn build(
+        label: &'static str,
+        limits: Limits,
+        prev: Option<&Arc<Self>>,
+        now: Duration,
+    ) -> Option<Arc<Self>> {
+        if limits.is_empty() {
+            return None;
+        }
+        if let Some(old) = prev.filter(|p| p.limits == limits) {
+            return Some(old.clone());
+        }
+        Some(Arc::new(Clients {
+            label,
+            limits,
+            table: Mutex::new(Table {
+                by_client: HashMap::new(),
+                last_sweep: now,
+                overflow: Arc::new(Slot::new(label, limits, now)),
+            }),
+        }))
+    }
+
+    fn slot(&self, key: K, now: Duration) -> Arc<Slot> {
+        let mut t = lock(&self.table);
+        if let Some(s) = t.by_client.get(&key) {
+            return s.clone();
+        }
+        if t.by_client.len() >= MAX_CLIENTS && now.saturating_sub(t.last_sweep) >= SWEEP_INTERVAL {
+            t.last_sweep = now;
+            // Count 1 means only the table holds it, so nothing is in flight.
+            t.by_client
+                .retain(|_, s| Arc::strong_count(s) > 1 || !s.is_idle(now));
+        }
+        if t.by_client.len() >= MAX_CLIENTS {
+            return t.overflow.clone();
+        }
+        let slot = Arc::new(Slot::new(self.label, self.limits, now));
+        t.by_client.insert(key, slot.clone());
+        slot
+    }
 }
 
 /// What a reload did to limiter state, by token name.
@@ -446,7 +500,11 @@ pub struct LimiterChange {
 pub struct Limiter {
     clock: Arc<dyn Clock>,
     tokens: HashMap<String, Arc<Slot>>,
-    anonymous: Option<Arc<Anonymous>>,
+    /// Signed tokens by name (ADR 0117), which have no entry to set limits
+    /// in: the defaults, for those that may write and those that only read.
+    signed_write: Option<Arc<Clients<String>>>,
+    signed_read: Option<Arc<Clients<String>>>,
+    anonymous: Option<Arc<Clients<ClientKey>>>,
 }
 
 impl Limiter {
@@ -490,7 +548,7 @@ impl Limiter {
         let now = clock.now();
         let mut change = LimiterChange::default();
         let mut tokens = HashMap::new();
-        let mut anonymous = None;
+        let (mut signed_write, mut signed_read, mut anonymous) = (None, None, None);
         match auth {
             Some(a) => {
                 for (name, role, tl) in a.token_limits() {
@@ -518,32 +576,45 @@ impl Limiter {
                     .cloned()
                     .collect();
                 change.dropped.sort();
+                if a.signed().is_some() {
+                    let limits = |role| resolve(Some(role), &TokenLimits::default(), defaults);
+                    signed_write = Clients::build(
+                        SIGNED,
+                        limits(Role::Write)?,
+                        prev.and_then(|p| p.signed_write.as_ref()),
+                        now,
+                    );
+                    signed_read = Clients::build(
+                        SIGNED,
+                        limits(Role::Read)?,
+                        prev.and_then(|p| p.signed_read.as_ref()),
+                        now,
+                    );
+                }
             }
             None => {
-                let limits = resolve(None, &TokenLimits::default(), defaults)?;
-                if !limits.is_empty() {
-                    anonymous = match prev.and_then(|p| p.anonymous.as_ref()) {
-                        Some(old) if old.limits == limits => Some(old.clone()),
-                        _ => Some(Arc::new(Anonymous {
-                            limits,
-                            table: Mutex::new(Table {
-                                by_client: HashMap::new(),
-                                last_sweep: now,
-                                overflow: Arc::new(Slot::new(ANONYMOUS, limits, now)),
-                            }),
-                        })),
-                    };
-                }
+                anonymous = Clients::build(
+                    ANONYMOUS,
+                    resolve(None, &TokenLimits::default(), defaults)?,
+                    prev.and_then(|p| p.anonymous.as_ref()),
+                    now,
+                );
             }
         }
         change.reset.sort();
-        if tokens.is_empty() && anonymous.is_none() {
+        if tokens.is_empty()
+            && signed_write.is_none()
+            && signed_read.is_none()
+            && anonymous.is_none()
+        {
             return Ok((None, change));
         }
         Ok((
             Some(Limiter {
                 clock,
                 tokens,
+                signed_write,
+                signed_read,
                 anonymous,
             }),
             change,
@@ -562,7 +633,14 @@ impl Limiter {
 
     fn slot_for(&self, req: &Request) -> Option<Arc<Slot>> {
         if let Some(p) = req.extensions().get::<Principal>() {
-            return self.tokens.get(&p.name).cloned();
+            if p.jti.is_none() {
+                return self.tokens.get(&p.name).cloned();
+            }
+            let signed = match p.role {
+                Role::Read => &self.signed_read,
+                _ => &self.signed_write,
+            };
+            return Some(signed.as_ref()?.slot(p.name.clone(), self.clock.now()));
         }
         let ip = req
             .extensions()
@@ -572,26 +650,7 @@ impl Limiter {
     }
 
     fn client_slot(&self, key: ClientKey) -> Option<Arc<Slot>> {
-        let anon = self.anonymous.as_ref()?;
-        let now = self.clock.now();
-        let mut t = lock(&anon.table);
-        if let Some(s) = t.by_client.get(&key) {
-            return Some(s.clone());
-        }
-        if t.by_client.len() >= MAX_ANONYMOUS_CLIENTS
-            && now.saturating_sub(t.last_sweep) >= SWEEP_INTERVAL
-        {
-            t.last_sweep = now;
-            // Count 1 means only the table holds it, so nothing is in flight.
-            t.by_client
-                .retain(|_, s| Arc::strong_count(s) > 1 || !s.is_idle(now));
-        }
-        if t.by_client.len() >= MAX_ANONYMOUS_CLIENTS {
-            return Some(t.overflow.clone());
-        }
-        let slot = Arc::new(Slot::new(ANONYMOUS, anon.limits, now));
-        t.by_client.insert(key, slot.clone());
-        Some(slot)
+        Some(self.anonymous.as_ref()?.slot(key, self.clock.now()))
     }
 }
 
@@ -1289,21 +1348,21 @@ mod tests {
         let l = anonymous(clock.clone());
         // Fill the table with clients that each spent their one request.
         let mut held = Vec::new();
-        for i in 0..MAX_ANONYMOUS_CLIENTS as u32 {
+        for i in 0..MAX_CLIENTS as u32 {
             let s = l.client_slot(client(i)).unwrap();
             assert!(s.take(false, clock.now()).is_ok());
             if i == 0 {
                 held.push(s); // simulates a request still in flight
             }
         }
-        assert_eq!(tracked(&l), MAX_ANONYMOUS_CLIENTS);
+        assert_eq!(tracked(&l), MAX_CLIENTS);
 
         // Nothing has refilled and the sweep interval has not passed: a new
         // client lands on the shared overflow slot and the table does not grow.
         let o1 = l.client_slot(client(100_000)).unwrap();
         let o2 = l.client_slot(client(100_001)).unwrap();
         assert!(Arc::ptr_eq(&o1, &o2));
-        assert_eq!(tracked(&l), MAX_ANONYMOUS_CLIENTS);
+        assert_eq!(tracked(&l), MAX_CLIENTS);
 
         // After the buckets refill, a new client triggers a sweep that drops
         // every idle entry except the one still held.
@@ -1403,6 +1462,31 @@ mod tests {
             serde_json::json!({ "burst": 3 })
         )]));
         assert!(Limiter::reload(None, Some(&bad), &Defaults::default()).is_err());
+    }
+
+    #[test]
+    fn signed_state_survives_a_reload_unless_the_limits_change() {
+        let (_, public) = crate::signed::generate_key().unwrap();
+        let auth =
+            Auth::parse(&serde_json::json!({ "signed": { "keys": { "k1": public } } }).to_string())
+                .unwrap();
+        let d = |rate| Defaults {
+            rate: Some(rate),
+            ..Default::default()
+        };
+        let slot = |l: &Limiter| {
+            let signed = l.signed_write.as_ref().unwrap();
+            signed.slot("alice".into(), l.clock.now())
+        };
+        let l = Limiter::build(Some(&auth), &d(1.0)).unwrap().unwrap();
+        let first = slot(&l);
+        let (same, _) = Limiter::reload(Some(&l), Some(&auth), &d(1.0)).unwrap();
+        assert!(Arc::ptr_eq(&first, &slot(&same.unwrap())));
+        let (other, _) = Limiter::reload(Some(&l), Some(&auth), &d(2.0)).unwrap();
+        assert!(!Arc::ptr_eq(&first, &slot(&other.unwrap())));
+        // Nothing to limit: no limiter at all.
+        let none = Limiter::build(Some(&auth), &Defaults::default()).unwrap();
+        assert!(none.is_none());
     }
 
     #[test]
