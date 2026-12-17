@@ -2648,6 +2648,7 @@ dependencies = [
  "libc",
  "metrics",
  "metrics-exporter-prometheus",
+ "object_store",
  "postcard",
  "reqwest 0.12.28",
  "serde",

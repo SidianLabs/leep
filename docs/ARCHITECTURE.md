@@ -1513,7 +1513,8 @@ name, since the changeset sweep can delete changesets (ADR 0026, ADR 0039,
 issue #155). A restore copies the pool's own tombstones, if any. A read
 decodes the chain iteratively and checks the result against its hash. GC
 deletes a packed object by appending a tombstone; the next full repack leaves
-it out. A store reads a pack published by another process on its next miss
+it out. Having removed its copies, a delete looks at the packs once more, for
+one a repack running beside it published meanwhile (ADR 0029). A store reads a pack published by another process on its next miss
 (ADR 0070): the view records stamps of `packs/` (inode, modification time)
 and of the retired record and the tombstones file, taken before its scan,
 and a miss `stat`s all three and rescans only if one changed, or if the view is unconfirmed (its
@@ -1778,8 +1779,9 @@ tokens-file entry (claim `fr`) is narrowed again by that entry on every
 request and stops when the entry is gone, expired or loses `spawn`.
 Revocation is the tokens file's `signed.revoked` list; the
 `agent_identities` table of migration 0012 is no longer used. Ref patterns are enforced at land, ref CAS and checks post; path
-scopes at land and ref CAS, over the changesets the caller's lineage
-created. Spawns and revokes are `agent.*` events.
+scopes at land and ref CAS, over the changesets created under the
+caller's root, so a scope holds for a root and everything it spawns
+([ADR 0126](adr/0126-path-scopes-hold-for-a-root.md)). Spawns and revokes are `agent.*` events.
 
 **Signed changesets** ([ADR 0010](adr/0010-signed-changesets.md)). A changeset's
 id covers its whole encoding, so a signature cannot live inside it. Ed25519
