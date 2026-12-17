@@ -45,7 +45,10 @@ remain, for CI and servers without a GitHub app.
 The GitHub token must have been issued to the operator's own app (amended
 2026-12-17): GitHub's answer to `/user` names the app in
 `X-OAuth-Client-Id`, and the server refuses the login unless that is
-`github.client_id`. It costs no extra request and no secret. If GitHub drops
+`github.client_id`. It costs no extra request and no secret. What is known of
+the header is one observation, on 2026-12-17: the answer to `GET /user` for a
+token of the GitHub CLI's OAuth app carried it. Other kinds of token, and
+Leep's own app, were not tried. If GitHub drops
 the header, the fallback is its documented check, `POST
 /applications/{client_id}/token`, which needs the app's client secret on every
 server that issues tokens.
@@ -63,7 +66,11 @@ per address unless the operator names the header their proxy sets
 (`github.client_address_header`); each address then gets
 `github.logins_per_minute_per_address`, 20 by default, and what it is refused
 does not count against the server's cap. Trusting such a header unasked would
-let a client choose its own address.
+let a client choose its own address. The cost: an attempt counts before GitHub
+has judged it, so on a server without that header one client can use up the
+cap and hold off everyone's logins while it goes on. Tokens already issued are
+not affected. Naming the header, or a limit by address at the proxy, is what
+prevents it.
 
 **Agents.** `POST /v1/auth/agent` (`leep auth agent <name>`) issues a child
 token `<caller>/<name>` to any authenticated caller, signed tokens and file

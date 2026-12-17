@@ -394,7 +394,9 @@ What operators should know:
   not by the id of a token above.
 - Keep the signing key (`signing_key_file`) readable by the server's account
   only: `chmod 600`, or 640 for a mounted secret. The server warns at start
-  and on reload when other accounts can read or change it.
+  and on reload when the file's permissions let other accounts read or write
+  it. It does not look at the directory: whoever can write there can replace
+  the file, so keep that to the server's account too.
 - Removing the root entry from the tokens file, letting it expire, or
   taking away its `spawn` ends every identity below it on the next request
   (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.
@@ -451,9 +453,13 @@ Who may log in: members of `org`, people with write access to `repo`
 - **Only your own app's tokens are accepted.** GitHub names the app a token
   was issued to in the `X-OAuth-Client-Id` header of its answers, and the
   server refuses a login when that is missing or is not `client_id`. So a
-  personal access token cannot be exchanged. The header has been checked for
-  OAuth apps, not for GitHub Apps. After upgrading to a server with this
-  check, log in once through your own app.
+  personal access token cannot be exchanged. What is
+  known of the header is one observation, on 2026-12-17, on the answer to
+  `GET /user` for a token of one OAuth app, the GitHub CLI's; no token of
+  Leep's own app, personal token or GitHub App's token was tried. So the real
+  test is yours: after upgrading to a server with this check, log in once
+  through your own app before relying on it. People with a Leep token are not
+  affected.
 - **Servers that share a signing key accept each other's logins.** A person
   admitted by one of them can use them all, so the most open `github` rule
   among them is the rule for all. Give a server its own key if it must admit
@@ -504,7 +510,7 @@ burst and concurrency above, 10 by default. With the example's 20 a second,
 burst 40 and 8 at once, that is 200, 400 and 80. A request must fit both
 budgets; the root's own requests do not count for the
 shared one. `"agents_limit_factor": 30`
-on an entry sets it for that root, and `"unlimited"` lifts it. Upgrade every
+on an entry with `"spawn": true` sets it for that root, and `"unlimited"` lifts it. Upgrade every
 server before a tokens file uses the field: older ones refuse it.
 
 A token that sets `rate` but not `burst` uses `--rate-burst` if given, else its
@@ -528,9 +534,17 @@ tokens file, under `signed.github`; they reload with it:
 | `logins_per_minute` | 60 | Logins from all clients together, and how many may come at once after a quiet minute. |
 | `logins_at_once` | 32 | Logins in progress together. |
 | `client_address_header` | none | The header in which your proxy gives the client's address, such as `X-Forwarded-For`. Its last address is used. Name one only if every request passes a proxy that sets it; otherwise clients can write it themselves. |
-| `logins_per_minute_per_address` | 20 | Logins from one address. Needs `client_address_header`. People behind one office address share it. |
+| `logins_per_minute_per_address` | 20 | Logins from one address (for IPv6, from one /64). Needs `client_address_header`. People behind one office address share it. |
 
-A login over a limit gets `429` with `Retry-After`. A person logs in about once
+A login over a limit gets `429` with `Retry-After`. An attempt counts before
+GitHub has said whether its token is good, so failed ones count too. Without
+`client_address_header`, one client that sends enough of them keeps everyone
+else's logins at `429` for as long as it goes on; tokens already issued keep
+working. With the header set, such a client is held to its own address's
+limit, so set it on a server that strangers can reach, or limit this endpoint
+by address at the proxy.
+
+A person logs in about once
 a month (`human_ttl_days`), and agents do not use this endpoint. Servers from
 before these fields refuse a tokens file that has them, so upgrade first.
 
