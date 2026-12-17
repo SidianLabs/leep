@@ -319,6 +319,24 @@ Two rules close it, for blobs and changesets:
    does not condemn again what was rescued from such a delete, which would end
    the writer's wait early.
 
+Dropping the run is not the same as stopping its last step. What can still be
+applied after the drop, and only the wait covers:
+
+- *Filesystem.* Each step (hide the packed copies, unlink the loose one, look
+  again) is one task on tokio's blocking pool. A started one runs to its end;
+  one still queued runs too unless the process exits first, which a gc's does
+  once its started tasks have ended. A collect deletes one blob at a time, so
+  its pool does not fill up. A disk call that hangs is the case that can take
+  long.
+- *Object store.* The retries belong to the dropped call, so there are none
+  after it. One request may be with the bucket already.
+- *Postgres.* A transaction without its `COMMIT` sent rolls back. A single
+  statement already running finishes.
+
+A delete dropped between two of its steps leaves the blob announced, and
+whole, partly hidden or gone. The next collect deletes it again or, if it was
+rescued, settles it; both work from any of these states.
+
 Nobody can call back a request already sent, so a margin in the lease alone
 would not do: it would have to exceed the longest a bucket or a disk can take.
 The wait costs a run one fence, only after a run died or stalled inside a
