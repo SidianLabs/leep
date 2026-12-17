@@ -473,6 +473,12 @@ fn record_loaded(config: &RuntimeConfig, previous: Option<&str>) {
     metrics::gauge!("leep_config_generation").set(config.generation as f64);
     metrics::gauge!("leep_config_last_reload_timestamp_seconds").set(now_secs());
     record_token_expiry(config, false);
+    let impossible = config.auth.as_ref().map(|a| a.impossible_revocations());
+    let impossible = impossible.unwrap_or_default();
+    metrics::gauge!("leep_revocations_unmatchable").set(impossible.len() as f64);
+    for entry in impossible {
+        tracing::warn!("signed.revoked: no token can match {entry}");
+    }
 }
 
 /// Set `leep_tokens_expired` and `leep_tokens_expiring_soon` from the token

@@ -381,7 +381,11 @@ What operators should know:
 
 - The identities live in their tokens only (ADR 0119): every server with
   the public key accepts them, and a revocation in `signed.revoked` takes
-  effect on each server when it reloads its tokens file.
+  effect on each server when it reloads its tokens file. An entry no token
+  can have, such as one with capitals, is a warning in the log and counts in
+  `leep_revocations_unmatchable`. A well-formed name that nobody has is not
+  reported: servers store no names. Copy it from `leep whoami` or the
+  `agent.spawned` event.
 - Removing the root entry from the tokens file, letting it expire, or
   taking away its `spawn` ends every identity below it on the next request
   (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.

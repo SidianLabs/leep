@@ -552,6 +552,37 @@ impl Auth {
             .collect()
     }
 
+    /// Entries of the revoked list that no signed token can have, each with
+    /// why: they revoke nothing. Servers store no signed names, so a
+    /// well-formed name nobody has cannot be told from one somebody does.
+    pub fn impossible_revocations(&self) -> Vec<String> {
+        let id = |s: &str| {
+            s.len() == 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        let name = |s: &str| {
+            let (root, rest) = s.split_once('/').map_or((s, None), |(r, c)| (r, Some(c)));
+            let segment = |s: &str| leep_core::agent::check_segment(s).is_ok();
+            (self.has_name(root) || segment(root)) && rest.is_none_or(|r| r.split('/').all(segment))
+        };
+        let possible = |e: &str| e.strip_prefix("jti:").map_or_else(|| name(e), id);
+        self.signed_revoked()
+            .into_iter()
+            .filter(|e| !possible(e))
+            .map(|e| {
+                let fixed = e.trim().to_ascii_lowercase();
+                if possible(&fixed) {
+                    return format!("{e:?}: did you mean {fixed:?}?");
+                }
+                format!(
+                    "{e:?}: expected a token's name as `leep whoami` shows it, or `jti:` and \
+                     the 32 hex digits of its id"
+                )
+            })
+            .collect()
+    }
+
     /// The signed-token revocations (ADR 0117): names and `jti:<id>`s.
     pub fn signed_revoked(&self) -> Vec<String> {
         self.signed
@@ -1028,6 +1059,41 @@ mod tests {
             c.finish()
         };
         assert_ne!(print(&plain), print(&mirror));
+    }
+
+    #[test]
+    fn revocations_no_token_can_match_are_named() {
+        let (_, public) = crate::signed::generate_key().unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let check = |revoked: &[&str]| {
+            let file = serde_json::json!({
+                "tokens": [{ "name": "CI bot", "role": "write", "hash": hash_token("a") }],
+                "signed": { "keys": { "k1": public }, "revoked": revoked },
+            });
+            Auth::parse(&file.to_string())
+                .unwrap()
+                .impossible_revocations()
+        };
+        let by_id = format!("jti:{id}");
+        let fine = ["alice", "alice/w-1/x", "CI bot", "CI bot/w1", &by_id];
+        assert_eq!(check(&fine), Vec::<String>::new());
+        let upper = format!("jti:{}", id.to_uppercase());
+        for (typo, meant) in [
+            ("Alice", "alice"),
+            (" alice/w1 ", "alice/w1"),
+            ("alice/W1", "alice/w1"),
+            (upper.as_str(), by_id.as_str()),
+        ] {
+            assert_eq!(
+                check(&[typo]),
+                [format!("{typo:?}: did you mean {meant:?}?")]
+            );
+        }
+        for bad in ["", "alice/", "alice//w1", "al_ice", "jti:", "jti:12", id] {
+            let said = check(&[bad]);
+            // A bare id is a well-formed name, so it cannot be told apart.
+            assert_eq!(said.is_empty(), bad == id, "{bad:?}: {said:?}");
+        }
     }
 
     #[test]
