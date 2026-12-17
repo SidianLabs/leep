@@ -1,4 +1,4 @@
-# 0122. Batched changeset writes for imports
+# 0123. Batched changeset writes for imports
 Status: Accepted
 Date: 2026-12-12
 
@@ -68,6 +68,10 @@ changeset. `--batch-commits 1` stores each commit alone.
   with batches of 512 against 7 min 15 s one commit at a time, both ending
   on the same head; 168% CPU against 110%; peak memory 575 MB against
   349 MB; 7.8 GB of blobs against 8.5 GB.
+- Measured again on git/git v1.7.0 (21,205 commits, 4 cores, local Postgres
+  16, two runs each): 48 to 54 s against 114 to 115 s, peak memory about
+  262 MB against 155 MB. Every changeset id, root tree, generation,
+  skiplist, last-merge and git mapping row was the same from both.
 - Batches publish more, smaller packs (1,018 against 789 for git/git). The
   file store keeps every pack open, so the importer and the server now
   raise their soft open-file limit to the hard limit at start

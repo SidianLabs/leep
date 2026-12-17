@@ -209,7 +209,7 @@ already holds other history is refused (`refusing non-fast-forward`). Run it
 again after new git commits: commits already imported are skipped. Policies
 (`--protect-ref`, signatures, review) do not apply to it.
 
-Changesets are stored in batches of 512 commits (ADR 0122): one
+Changesets are stored in batches of 512 commits (ADR 0123): one
 transaction and about one pack of tree nodes per batch. `--batch-commits N`
 changes the size; larger batches hold more tree nodes in memory. An import
 that stops keeps every batch it stored, so running it again carries on.

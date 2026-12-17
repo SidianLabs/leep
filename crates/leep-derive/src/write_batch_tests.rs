@@ -1,4 +1,4 @@
-//! Tests of batched changeset creation (ADR 0122).
+//! Tests of batched changeset creation (ADR 0123).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

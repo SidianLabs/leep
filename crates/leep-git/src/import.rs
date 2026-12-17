@@ -33,7 +33,7 @@ const UPLOAD_SLICE_BYTES: usize = 8 << 20;
 /// whole multi-gigabyte pack: page cache the kernel can reclaim, but
 /// counted in the importer's resident memory.
 const COMMITS_PER_HANDLE: usize = 20_000;
-/// Changesets written per batch by default (ADR 0122): one transaction and
+/// Changesets written per batch by default (ADR 0123): one transaction and
 /// one pack of tree nodes for this many commits instead of one each. Memory
 /// grows with the tree nodes the batch changes, a few directories a commit.
 pub const DEFAULT_BATCH_COMMITS: usize = 512;
@@ -522,7 +522,7 @@ pub async fn import(
             })?
         };
         // The mapping goes in the changeset's own write (its batch's, ADR
-        // 0122), so it never names a changeset that is not stored; a crash
+        // 0123), so it never names a changeset that is not stored; a crash
         // before it only means a rerun imports the batch again, to the same
         // ids.
         let cid = cs.id();

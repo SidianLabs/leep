@@ -1,5 +1,5 @@
 //! Batched changeset creation for bulk writers such as `leep-git import`
-//! (ADR 0122). Creating a changeset alone costs a transaction and a durable
+//! (ADR 0123). Creating a changeset alone costs a transaction and a durable
 //! write of every tree node it changes; an import of a long history pays
 //! that once per commit. A [`WriteBatch`] stages the creates of many
 //! changesets in memory, with the land batch's staging (ADR 0043), and
