@@ -629,6 +629,12 @@ struct Args {
     /// seconds.
     #[arg(long, hide = true)]
     debug_derived_segments_quick: bool,
+    /// Testing only: how long a segment is live before its rows are deleted,
+    /// over what the two flags above say. At once is safe only while no
+    /// other process reads the store: one that does misses a newer segment
+    /// for up to a minute.
+    #[arg(long, hide = true, value_parser = parse_interval)]
+    debug_derived_segments_retire_after: Option<std::time::Duration>,
     /// Testing only: stop the derived segments task for good at a point of
     /// a pass (`seal-stored`, `seal-swapped`, `merge-stored`,
     /// `retire-deleted`; `changeset-v2:` or `content-v1:` before one of those families), printing
@@ -1510,6 +1516,9 @@ fn start_derived_segments(args: &Args, repo: &Repo) {
         pass.idle = std::time::Duration::ZERO;
         pass.lone_wait = std::time::Duration::ZERO;
         pass.retire_after = std::time::Duration::ZERO;
+    }
+    if let Some(after) = args.debug_derived_segments_retire_after {
+        pass.retire_after = after;
     }
     if !args.debug_derived_segments_small {
         pass.drop_failing_after = match args.derived_segments_drop_failing_after {

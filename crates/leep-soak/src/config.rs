@@ -184,7 +184,8 @@ pub struct Args {
     /// The server's `--derived-segments` (ADR 0104). Not `off`, the harness
     /// also gives it small limits and passes every 5 s, so seals, merges and
     /// (in `retire`) row deletions happen under load; a run of a minute or
-    /// more fails unless a pass sealed and, in `retire`, deleted rows.
+    /// more fails unless a pass sealed, and one of three minutes or more in
+    /// `retire` unless rows were deleted.
     #[arg(long, default_value = "retire")]
     pub derived_segments: String,
     /// An earlier report.json to compare against.

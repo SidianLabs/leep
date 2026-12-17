@@ -221,7 +221,9 @@ pub fn write(i: Inputs) -> Result<bool> {
             crate::metrics::sum_prefix(m, "leep_derived_segments_live")
         });
         let retired = sum("leep_derived_segment_rows_retired_total");
-        let retire = args.derived_segments == "retire";
+        // Rows go 75 s after their segment is published, and a merge starts
+        // the wait again.
+        let retire = args.derived_segments == "retire" && run_secs >= 180.0;
         // Per family: the last scrape's live segments, rows retired over
         // every incarnation.
         let of_family = |m: &BTreeMap<String, f64>, p: &str, family: &str| -> f64 {

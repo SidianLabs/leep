@@ -114,6 +114,8 @@ impl CliAgent {
                 .env("LEEP_AGENT_PROMPT", "soak cli task")
                 .env_remove("LEEP_AGENT_TESTS")
                 .env_remove("LEEP_SIGNING_KEY")
+                // The agents land without `--ref`.
+                .env_remove("LEEP_LAND_REQUIRE_REF")
                 .env("NO_PROXY", "127.0.0.1,localhost")
                 .stdin(Stdio::null())
                 .kill_on_drop(true);

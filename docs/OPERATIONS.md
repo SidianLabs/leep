@@ -3879,7 +3879,10 @@ target/release/leep-soak --duration 10m --seed 0x2a --out replay   # the plan of
 The soak's server runs derived segments (ADR 0104) in `--derived-segments
 retire` with small limits and a pass every 5 s (`--derived-segments build`
 or `off` to change it); a run of a minute or more fails unless passes
-sealed segments and, in `retire`, deleted rows.
+sealed segments, and one of three minutes or more in `retire` unless they
+deleted rows. Rows are deleted 75 s after their segment is published, not at
+once: `gc` and `verify` run beside the server as processes of their own, and
+read the list of segments again only every 60 s.
 
 It creates a throwaway Postgres database in the admin URL (`--postgres-url`,
 `LEEP_SOAK_POSTGRES_URL`, else `LEEP_TEST_POSTGRES_URL`; `--sqlite` or no URL

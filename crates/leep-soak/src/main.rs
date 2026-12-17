@@ -307,6 +307,11 @@ async fn run(args: Args) -> Result<bool> {
             extra.extend(
                 [
                     "--debug-derived-segments-small",
+                    // Not at once: the soak's `gc` and `verify` are other
+                    // processes, which read the list of segments again only
+                    // every 60 s and would miss rows deleted sooner.
+                    "--debug-derived-segments-retire-after",
+                    "75s",
                     "--debug-derived-segments-first",
                     "5s",
                     "--derived-segments-interval",
@@ -656,6 +661,12 @@ async fn drive(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let run_secs = sh.now_secs();
+    if sh.stopped() && run_secs < deadline {
+        eprintln!(
+            "stopped early by a violation, after {run_secs:.0}s of {deadline:.0}s; \
+             the server is idle from here on"
+        );
+    }
     sh.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     for t in tasks {
         let _ = tokio::time::timeout(Duration::from_secs(200), t).await;
