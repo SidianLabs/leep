@@ -162,7 +162,8 @@ async fn index_undo_and_restore(url: &str, into: &str) {
         .list_derived(REVIEW_INDEX_KIND, None, 10)
         .await
         .unwrap();
-    assert_eq!(rows.len(), 1);
+    // Ann's, replaced, and bob's.
+    assert_eq!(rows.len(), 2);
     ok(d, url, &["verify", "--derived", "none"]);
 }
 

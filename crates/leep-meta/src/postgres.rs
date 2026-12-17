@@ -2032,7 +2032,9 @@ impl MetaStore for PostgresMetaStore {
     /// gives up having changed nothing.
     async fn set_write_guard(&self, kind: &str, on: bool) -> Result<WriteGuard> {
         let name = guard_name(kind)?;
-        if (self.write_guard(kind).await? == WriteGuard::Set) != on {
+        // Removal always takes the lock: write_guard does not see a
+        // disabled trigger.
+        if !on || self.write_guard(kind).await? != WriteGuard::Set {
             let mut tx = self
                 .db_for("set_write_guard")
                 .begin()
