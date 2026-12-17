@@ -790,6 +790,23 @@ one. Names so far:
 
 Binaries from before migration 0004 do not read the table.
 
+### Write guards (ADR 0128)
+
+A store can refuse rows of a derived kind from a server that does not know the
+kind's rules, also from one that is already running. The kinds that can have a
+guard are `leep_core::store::GUARDED_KINDS`; today that is `review-v1`, under
+the name `review_index`. Nothing sets a guard yet. No migration ever does.
+
+| Backend | Objects | Who passes |
+|---|---|---|
+| Postgres (14 or newer, for `CREATE OR REPLACE TRIGGER`) | trigger `leep_guard_review_index` on `derived`, for inserts and updates, and the function of the same name | a statement that sets `leep.review_index` to `on` for itself, which only `MetaStore::put_derived_declared` makes |
+| SQLite | triggers `leep_guard_review_index` (inserts) and `leep_guard_review_index_update` (updates) on `derived`, which name the collation `leep_review_index` | any process that registers the collation, which every binary with this section does; an older one cannot insert into or update `derived` at all, whatever the kind |
+
+Reads and deletes pass on both. The triggers are made and removed at run time,
+not by a migration, so they are not part of the schema version (ADR 0023): a
+migration would raise the version and shut out the older servers the guard is
+meant to work beside until they stop. A snapshot does not hold a guard.
+
 ### Schema versioning (ADR 0023)
 
 ```
@@ -887,9 +904,10 @@ No changeset, tree or hash changed. Added:
   (defaults refuse), checked by `check_review_request_contract`; and
   `put_changeset_with_derived_if_new(cs, rows, if_new) -> bool`, which
   writes `if_new` only in the store write that inserts the changeset
-  (default: writes no `if_new` row and returns false), checked by
-  `check_insert_once_contract`. A request needs its target ref to exist (or a land policy to cover it),
-  and a requester may have at most 100 open (`too_many_review_requests`).
+  (the default refuses `if_new` rows), checked by
+  `check_insert_once_contract`, which `check_meta_store_contract` includes. A
+  request needs its target ref to exist (or a land policy to cover it), and a
+  requester may have at most 100 open (`too_many_review_requests`).
 - The derived kind `created-by-v1` (table above), an attestation for verify
   and repair (checked to decode; `repair drop` refuses it) that the
   changeset sweep deletes with its changeset.

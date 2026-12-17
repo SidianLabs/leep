@@ -402,6 +402,18 @@ impl MetaStore for BatchedMeta {
         self.inner.cas_derived(kind, key, expected, new).await
     }
 
+    async fn set_write_guard(&self, kind: &str, on: bool) -> Result<leep_core::WriteGuard> {
+        self.inner.set_write_guard(kind, on).await
+    }
+
+    async fn write_guard(&self, kind: &str) -> Result<leep_core::WriteGuard> {
+        self.inner.write_guard(kind).await
+    }
+
+    async fn put_derived_declared(&self, kind: &str, rows: &[DerivedRow]) -> Result<()> {
+        self.inner.put_derived_declared(kind, rows).await
+    }
+
     async fn put_derived_many(&self, rows: &[DerivedRow]) -> Result<()> {
         self.inner.put_derived_many(rows).await
     }
@@ -412,6 +424,17 @@ impl MetaStore for BatchedMeta {
         rows: &[DerivedRow],
     ) -> Result<ChangesetId> {
         self.inner.put_changeset_with_derived(cs, rows).await
+    }
+
+    async fn put_changeset_with_derived_if_new(
+        &self,
+        cs: &Changeset,
+        rows: &[DerivedRow],
+        if_new: &[DerivedRow],
+    ) -> Result<bool> {
+        self.inner
+            .put_changeset_with_derived_if_new(cs, rows, if_new)
+            .await
     }
 
     async fn put_changesets_with_derived(
