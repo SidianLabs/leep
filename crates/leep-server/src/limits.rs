@@ -1768,7 +1768,7 @@ mod tests {
         };
         let none = HeaderMap::new();
         let held: Vec<_> = (0..2)
-            .map(|_| gate.enter(&l, &none).ok().expect("admitted"))
+            .map(|_| gate.enter(&l, &none).expect("admitted"))
             .collect();
         assert!(gate.enter(&l, &none).is_err(), "two are in progress");
         drop(held);
