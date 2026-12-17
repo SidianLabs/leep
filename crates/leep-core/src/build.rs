@@ -94,7 +94,10 @@ mod tests {
             describe("0.0.1", Some("f47f7c6806b9"), Some("2026-12-12"), None),
             "0.0.1 (source f47f7c6806b9, built 2026-12-12)"
         );
-        assert_eq!(describe("0.0.1", Some(" abc "), None, None), "0.0.1 (source abc)");
+        assert_eq!(
+            describe("0.0.1", Some(" abc "), None, None),
+            "0.0.1 (source abc)"
+        );
         assert_eq!(
             describe("0.0.1", None, Some("2026-12-12"), None),
             "0.0.1 (built 2026-12-12)"
