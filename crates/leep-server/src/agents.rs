@@ -129,7 +129,9 @@ pub(crate) fn ref_scope(who: Option<&auth::Principal>, name: &str, verb: &str) -
 /// (ADR 0112). Walks back from `tip` through the changesets the caller's
 /// lineage created and stops at any other creator's: work already on the
 /// server, which this caller did not write. A path a merge takes unchanged
-/// from one of its other parents was not written by the merge.
+/// from one of its other parents was not written by the merge. A copy the
+/// server made by rebasing is its original's creator's work until a ref
+/// holds it: then it landed, and was judged when it did.
 pub(crate) async fn path_scope(
     repo: &leep_derive::Repo,
     who: Option<&auth::Principal>,
@@ -158,7 +160,13 @@ pub(crate) async fn path_scope(
         let creators = repo.meta().get_derived_many(CREATED_BY_KIND, &keys).await?;
         let mut next = Vec::new();
         for (id, created) in frontier.iter().zip(creators) {
-            let by = created.and_then(|b| CreatedBy::decode(&b).ok());
+            let mut by = created.and_then(|b| CreatedBy::decode(&b).ok());
+            if by.is_none() {
+                by = copied_from(repo, *id).await?;
+                if by.as_ref().is_some_and(|c| mine(&c.principal)) && on_a_ref(repo, *id).await? {
+                    continue;
+                }
+            }
             if !by.is_some_and(|c| mine(&c.principal)) {
                 continue;
             }
@@ -201,4 +209,43 @@ pub(crate) async fn path_scope(
         frontier = next;
     }
     Ok(None)
+}
+
+/// The creator of the changeset the copy `id` was rebased from, through as
+/// many rebases as there were; `None` when `id` is no copy or nobody was
+/// recorded.
+async fn copied_from(
+    repo: &leep_derive::Repo,
+    id: leep_core::ChangesetId,
+) -> ApiResult<Option<leep_core::review_request::CreatedBy>> {
+    let mut at = id;
+    let mut walked = 0;
+    // `rebase_chain` answers a bounded stretch at a time.
+    loop {
+        if let Some(by) = repo.created_by_through_rebases(at).await? {
+            return Ok(Some(by));
+        }
+        let chain = repo.rebase_chain(at).await?;
+        let Some(&last) = chain.last() else {
+            return Ok(None);
+        };
+        walked += chain.len();
+        if walked > MAX_SCOPE_WALK {
+            return Err(leep_core::Error::Invalid(format!(
+                "{id} was rebased more than {MAX_SCOPE_WALK} times; commit the change again"
+            ))
+            .into());
+        }
+        at = last;
+    }
+}
+
+/// Whether some ref's history holds `id`.
+async fn on_a_ref(repo: &leep_derive::Repo, id: leep_core::ChangesetId) -> ApiResult<bool> {
+    for head in repo.meta().list_refs().await?.into_values() {
+        if repo.is_ancestor(id, head).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
