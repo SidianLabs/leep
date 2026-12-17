@@ -1360,10 +1360,11 @@ step; never set it in production.
 Leep's own development runs through a live Leep server. Leep ref
 `main` is the source of truth, and GitHub `main` is its mirror. Agents
 land work on Leep refs `review/<area>-<desc>`; the mirror pushes each one to
-the GitHub branch of the same name. When the checks pass the agent squashes
-and lands its own work on `main`, and the mirror pushes that to GitHub `main`
-as a fast-forward. Nothing is merged on GitHub, and a pull request there is
-optional. What stays with the maintainer is in
+the GitHub branch of the same name. When the checks pass the agent reports to
+the coordinator, who has the diff reviewed; on the coordinator's "land it" the
+agent squashes and lands it on `main`, and the mirror pushes that to GitHub
+`main` as a fast-forward. Nothing is merged on GitHub, and a pull request there is
+optional. The review, and what stays with the maintainer, are in
 [PRODUCT.md](PRODUCT.md#how-work-is-reviewed). Both trunks are called `main`: in this
 section `main` is the Leep ref unless it says GitHub. (Older records, such
 as ADRs 0061 to 0063, call the Leep ref `leep-main`.)
@@ -1450,14 +1451,18 @@ need git credentials: they land in Leep and the mirror pushes.
    A change that adds an ADR runs `scripts/check-adr-numbers.sh --refs
    main` before each land: another review ref may have taken the same
    number under another file name, which no land conflict shows.
-3. If you want GitHub's CI or a review before landing, open a pull request
+3. If you want GitHub's CI before landing, open a pull request
    from that branch into `main`
    (`gh pr create --head review/<area>-<desc> --base main`). The body uses
    the sections of the `commit-and-pr` skill. CI runs on it. Otherwise run
    the checks in `CLAUDE.md` yourself.
-4. Answer any review comments by landing more commits on the review ref. A
-   newer push cancels the PR's older CI run.
-5. When the checks pass, squash and land on `main` in one command
+4. When the checks pass, report the ref, the full tip id, what ran and on
+   which tree, what did not run, and `df -h /` to the coordinator, and leave
+   the ref where it is. Answer the review by landing more commits on the
+   review ref, then report the new tip. A newer push cancels the PR's older
+   CI run.
+5. When the coordinator says "land it" for the reported tip, squash and land
+   on `main` in one command
    ([CLI.md](CLI.md#landing-a-branch-as-one-changeset)):
    ```sh
    leep switch review/<area>-<desc>
@@ -1505,7 +1510,8 @@ need git credentials: they land in Leep and the mirror pushes.
      not resolve it there, since CI never ran on that result. Run
      `leep reset --hard --force "$x"`, merge `main` into the review
      ref as above, and start step 5 again.
-6. The mirror pushes `main` to GitHub `main` as a fast-forward. Close
+6. Report the changeset id to the coordinator. The mirror pushes `main` to
+   GitHub `main` as a fast-forward. Close
    the PR, if there is one, with the comment `Landed as <sha>`, the commit on GitHub `main`
    (its `Leep-Changeset:` trailer names the changeset).
 7. Once the maintainer agrees, delete the review ref
@@ -3694,6 +3700,13 @@ PATH=/usr/local/bin:/usr/bin:/bin
 20 5 * * 0  leep-env leep-server backup-verify --from /backups/leep --rehash
 ```
 
+- **`--no-check` needs a `backup-verify`.** `restore` refuses a snapshot taken
+  with `backup --no-check` until a `backup-verify` of that snapshot has passed
+  (or with `--accept-failed-check`). `backup-verify` checks the newest snapshot
+  unless given `--snapshot`, so a weekly one proves one snapshot in seven:
+  with `--no-check` every night, run it after every backup. If the backup used
+  `--blobs-to URL`, give both `backup-verify` and `restore` the same
+  `--blobs-from URL`: the proof covers only the blobs it checked.
 - **RPO** (data you can lose): everything landed after the newest sealed
   snapshot's instant (`snapshot_taken_at` in the manifest), so the backup
   interval plus the duration of the run is the worst case. The ref log shows
@@ -3769,7 +3782,7 @@ Refusals, which are the point:
 | `destination blob store is not empty` | Blobs already there | `--resume` continues an interrupted restore (metadata must still be empty); `--force` allows it anyway |
 | `newer than this server (vN)` | The backup's schema is newer than this binary | Restore with the newer `leep-server` (ADR 0023); never edit the backup |
 | `does not match its manifest` | `meta.db` was damaged or replaced | Use another snapshot |
-| `closure check failed` / `was skipped` | The backup was sealed with problems, or without a check | Use another snapshot, or `--accept-failed-check` after reading the problems |
+| `closure check failed` / `was skipped` | The backup was sealed with problems, or without a check, and no `backup-verify` of it against these blobs passed since | Run `backup-verify` with the same `--from`, `--snapshot` and `--blobs-from`, then restore again; use another snapshot; or `--accept-failed-check` after reading the problems |
 | `manifest format N` | Written by a newer Leep | Use a newer `leep-server` |
 
 An older schema is not a refusal: it is migrated on a scratch copy and loaded
@@ -3794,7 +3807,13 @@ leep-server backup-verify --from /backups/leep --rehash      # also re-read and 
 Exit `0` clean, `1` problems (with the first ones named), `2` could not run. Run
 it after copying a backup elsewhere, after a `--no-blobs` run, and from cron
 against the backup directory: bit rot in the pool shows up here, not during the
-disaster.
+disaster. A pass is recorded beside the manifest (`verified.json`), so
+`restore` accepts a snapshot whose own check was skipped, though not with
+`--no-check`: a pass says what the pool held then. Each run withdraws the earlier
+pass before it checks. On a medium it cannot write to it still exits `0`, with a
+warning, or `2` if an earlier pass there cannot be withdrawn. Without `--rehash`
+it checks that every blob is there, not its bytes; `restore` hashes what it
+copies.
 
 ### The restore drill
 
@@ -3853,8 +3872,8 @@ point), `duration`, `check_problems`, `changesets`, `blobs_copied`,
 A run is ok (`leep_backup_last_run_ok 1`, last-success time advanced) when it
 sealed and its closure check, if it ran, found nothing. `--no-check` skips the
 check by choice, so it is not a failure: `leep_backup_last_run_checked` is 0
-instead, and `restore` still refuses that snapshot unless given
-`--accept-failed-check`. If your backups skip the check, the weekly
+instead, and `restore` refuses that snapshot until a `backup-verify` of it
+passes, unless given `--accept-failed-check`. If your backups skip the check, the weekly
 `backup-verify` ([LeepBackupVerifyFailed](RUNBOOKS.md#leepbackupverifyfailed))
 is what proves them; if every backup must be checked, alert on
 `leep_backup_last_run_checked == 0` too (the comment on LeepBackupCheckFailed
@@ -3862,10 +3881,11 @@ shows how).
 
 The gap to know about: a deployment whose backups all use `--no-check` gets
 neither LeepBackupStale nor LeepBackupCheckFailed, yet `restore` refuses every
-one of those snapshots (`this snapshot's closure check was skipped`) without `--accept-failed-check`.
+one of those snapshots (`this snapshot's closure check was skipped`) that no
+`backup-verify` has passed, without `--accept-failed-check`.
 `leep_backup_last_checked_success_timestamp_seconds` moves only when the check
-ran and passed, so it is the age of the newest snapshot restore accepts by
-default; point LeepBackupStale at it if that is the recovery point you
+ran and passed, so it is the age of the newest snapshot restore accepts
+without a `backup-verify`; point LeepBackupStale at it if that is the recovery point you
 promise, or check a snapshot now and then without `--no-check`.
 
 ## Crash and fault tests

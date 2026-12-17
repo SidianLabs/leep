@@ -178,6 +178,7 @@ fn restore_opts(from: &Path, dest: &Site) -> RestoreOptions {
             from.join("blobs").display()
         ))
         .unwrap(),
+        source_location: backup::POOL_LOCATION.into(),
         force: false,
         resume: false,
         accept_failed_check: false,
@@ -348,6 +349,156 @@ async fn a_referenced_blob_lost_between_the_halves_fails_the_check_and_blocks_re
     assert!(!r.report.unwrap().ok());
 }
 
+async fn verify_at(out: &Path, location: &str) -> backup::VerifyBackupOutcome {
+    backup::verify_backup(
+        VerifyBackupOptions {
+            from: out.to_path_buf(),
+            snapshot: None,
+            blobs: leep_store::open_blob_store(&format!("file://{}", out.join("blobs").display()))
+                .unwrap(),
+            blobs_location: location.into(),
+            rehash: false,
+            max_problems: 10,
+        },
+        &Quiet,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restore_accepts_an_unchecked_snapshot_after_a_passed_backup_verify() {
+    let root = tempfile::tempdir().unwrap();
+    let site = Site::new(root.path(), "src").await;
+    let (tip, _, _) = site.populate().await;
+    let out = root.path().join("backup");
+    let mut o = opts(&site, &out);
+    o.name = Some("20260101T000000Z".into());
+    o.check = false;
+    o.rehash = false;
+    backup::backup(o, &NoHooks, quiet()).await.unwrap();
+    let snap = out.join("snapshots/20260101T000000Z");
+    let sealed = std::fs::read(snap.join("manifest.json")).unwrap();
+    let record = snap.join(backup::VERIFIED_FILE);
+    let dest = Site::new(root.path(), "restored").await;
+    let refusal = || async {
+        backup::restore(restore_opts(&out, &dest), quiet())
+            .await
+            .err()
+            .expect("restore must refuse")
+            .to_string()
+    };
+
+    // Nothing proves it: refused, naming both ways on.
+    let err = refusal().await;
+    assert!(err.contains("closure check was skipped"), "{err}");
+    assert!(err.contains("leep-server backup-verify"), "{err}");
+    assert!(err.contains("--accept-failed-check"), "{err}");
+
+    // Proof about other blobs is not proof about these.
+    assert!(verify_at(&out, "s3://elsewhere").await.report.ok());
+    let err = refusal().await;
+    assert!(err.contains("s3://elsewhere, not pool"), "{err}");
+
+    // A record of another metadata file, or one that cannot be read, is none.
+    assert!(verify_at(&out, backup::POOL_LOCATION).await.report.ok());
+    let good = std::fs::read_to_string(&record).unwrap();
+    let mut v: backup::Verified = serde_json::from_str(&good).unwrap();
+    v.meta_blake3 = "0".repeat(64);
+    std::fs::write(&record, serde_json::to_vec(&v).unwrap()).unwrap();
+    assert!(refusal().await.contains("was skipped"));
+    std::fs::write(&record, "{").unwrap();
+    assert!(refusal().await.contains("was skipped"));
+    std::fs::write(&record, format!("{good}{}", " ".repeat(1 << 20))).unwrap();
+    assert!(refusal().await.contains("was skipped"), "an endless record");
+
+    // A later failure withdraws the pass; a pass against the repaired pool
+    // gives it back.
+    std::fs::write(&record, &good).unwrap();
+    let pool =
+        leep_store::open_blob_store(&format!("file://{}", out.join("blobs").display())).unwrap();
+    let victim = Hash::of_blob(b"fn b() {}\n");
+    pool.delete(&victim).await.unwrap();
+    assert!(!verify_at(&out, backup::POOL_LOCATION).await.report.ok());
+    assert!(!record.exists());
+    assert!(refusal().await.contains("was skipped"));
+    pool.put(Bytes::from_static(b"fn b() {}\n")).await.unwrap();
+    let v = verify_at(&out, backup::POOL_LOCATION).await;
+    assert!(v.report.ok() && v.not_recorded.is_none());
+
+    let r = backup::restore(restore_opts(&out, &dest), quiet())
+        .await
+        .unwrap();
+    assert!(r.report.unwrap().ok());
+    assert_eq!(dest.repo.meta().get_ref("main").await.unwrap(), Some(tip));
+    // The seal is never touched.
+    assert_eq!(std::fs::read(snap.join("manifest.json")).unwrap(), sealed);
+}
+
+/// A record says what the pool held when it was written. A blob lost since is
+/// found by the check of the restored stores, so a restore that only the
+/// record allows cannot go without it; nor can one from a copy of the
+/// snapshot beside an empty pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recorded_pass_does_not_hide_a_blob_lost_since() {
+    let root = tempfile::tempdir().unwrap();
+    let site = Site::new(root.path(), "src").await;
+    site.populate().await;
+    let out = root.path().join("backup");
+    let mut o = opts(&site, &out);
+    o.name = Some("20260101T000000Z".into());
+    o.check = false;
+    o.rehash = false;
+    backup::backup(o, &NoHooks, quiet()).await.unwrap();
+    assert!(verify_at(&out, backup::POOL_LOCATION).await.report.ok());
+
+    let copy = root.path().join("copy");
+    let snap = "snapshots/20260101T000000Z";
+    std::fs::create_dir_all(copy.join(snap)).unwrap();
+    std::fs::create_dir_all(copy.join("blobs")).unwrap();
+    for f in ["manifest.json", "meta.db", backup::VERIFIED_FILE] {
+        std::fs::copy(out.join(snap).join(f), copy.join(snap).join(f)).unwrap();
+    }
+    leep_store::open_blob_store(&format!("file://{}", out.join("blobs").display()))
+        .unwrap()
+        .delete(&Hash::of_blob(b"fn b() {}\n"))
+        .await
+        .unwrap();
+
+    for (from, name) in [(&out, "lost"), (&copy, "empty")] {
+        let dest = Site::new(root.path(), &format!("{name}-unchecked")).await;
+        let mut o = restore_opts(from, &dest);
+        o.check = false;
+        let err = backup::restore(o, quiet())
+            .await
+            .err()
+            .expect("restore must refuse")
+            .to_string();
+        assert!(err.contains("without --no-check"), "{name}: {err}");
+        assert!(dest.repo.meta().list_refs().await.unwrap().is_empty());
+        // Said out loud, it is the operator's.
+        let mut o = restore_opts(from, &dest);
+        o.check = false;
+        o.accept_failed_check = true;
+        assert!(backup::restore(o, quiet()).await.unwrap().report.is_none());
+
+        let dest = Site::new(root.path(), &format!("{name}-checked")).await;
+        let r = backup::restore(restore_opts(from, &dest), quiet())
+            .await
+            .unwrap();
+        assert!(!r.report.unwrap().ok(), "{name}: the check finds it");
+    }
+}
+
+#[test]
+fn the_pool_has_one_name_wherever_the_backup_is() {
+    let snap = Path::new("/b/leep/snapshots/x");
+    for url in ["file:///b/leep/blobs", "file:///b/leep/blobs/"] {
+        assert_eq!(backup::blobs_location(snap, url), backup::POOL_LOCATION);
+    }
+    assert_eq!(backup::blobs_location(snap, "s3://b/p/"), "s3://b/p");
+}
+
 fn metric(file: &Path, name: &str) -> Option<String> {
     let text = std::fs::read_to_string(file).unwrap();
     text.lines()
@@ -490,6 +641,7 @@ async fn backups_are_incremental_and_snapshots_independent() {
             snapshot: None,
             blobs: leep_store::open_blob_store(&format!("file://{}", out.join("blobs").display()))
                 .unwrap(),
+            blobs_location: backup::POOL_LOCATION.into(),
             rehash: true,
             max_problems: 10,
         },
@@ -605,6 +757,7 @@ async fn restore_refuses_what_it_should() {
             snapshot: None,
             blobs: leep_store::open_blob_store(&format!("file://{}", out.join("blobs").display()))
                 .unwrap(),
+            blobs_location: backup::POOL_LOCATION.into(),
             rehash: false,
             max_problems: 10,
         },
@@ -785,6 +938,7 @@ async fn packed_sources_back_up_packs_whole_and_old_loose_pools_still_restore() 
                 from: out.clone(),
                 snapshot: Some(snapshot.into()),
                 blobs: pool(),
+                blobs_location: backup::POOL_LOCATION.into(),
                 rehash: true,
                 max_problems: 10,
             },
@@ -905,6 +1059,7 @@ async fn a_packed_object_deleted_at_the_source_stays_in_the_pool_for_older_snaps
             from: out.clone(),
             snapshot: Some("20260101T000000Z".into()),
             blobs: pool(),
+            blobs_location: backup::POOL_LOCATION.into(),
             rehash: true,
             max_problems: 10,
         },
