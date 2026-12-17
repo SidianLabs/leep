@@ -414,7 +414,9 @@ fn build_then_retire(stores: Stores, root: &Path) {
     // everything still reads.
     let server = segment_server(&stores, root, "retire");
     wait_for("retire deletes the rows", &server, || {
-        rows(&stores) == (0, 0, 0, 0) && content_rows(&stores, &head).0 == 0
+        // Keyframe rows go in a later step than the head's.
+        let (held, other) = content_rows(&stores, &head);
+        rows(&stores) == (0, 0, 0, 0) && held == 0 && other < search_before.1
     });
     server.kill_and_lapse(&stores);
     // Of the search rows, those of the head and every keyframe went; the
