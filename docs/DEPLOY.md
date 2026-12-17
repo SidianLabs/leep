@@ -386,8 +386,8 @@ What operators should know:
   in the log and counts in `leep_revocations_unmatchable`. A token id without
   its `jti:` is a warning too, unless the tokens file has that name, but is
   not counted, since an agent may really be called that. Any other
-  well-formed name that nobody has is not reported: servers store no names. Copy it from `leep whoami` or the
-  `agent.spawned` event.
+  well-formed name that nobody has is not reported: servers store no names.
+  Copy it from `leep whoami` or the `agent.spawned` event.
 - `jti:<id>` revokes one token and every token below it. A name revokes every
   token of that name and below. Children issued before every server was
   upgraded to a version that records this are reached by name only, until
