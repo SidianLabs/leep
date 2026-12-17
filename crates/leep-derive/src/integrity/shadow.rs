@@ -42,6 +42,44 @@ impl ShadowMeta {
             .unwrap()
             .insert((kind.to_string(), *key), value);
     }
+
+    /// The overriding row of each key, and the keys without one.
+    fn overrides(&self, kind: &str, keys: &[Hash]) -> (Vec<Option<Bytes>>, Vec<Hash>) {
+        let over = self.over.lock().unwrap();
+        if over.is_empty() {
+            return (vec![None; keys.len()], keys.to_vec());
+        }
+        let mut probe = (kind.to_string(), Hash([0; 32]));
+        let mut rest = Vec::new();
+        let rows = keys
+            .iter()
+            .map(|key| {
+                probe.1 = *key;
+                let row = over.get(&probe).cloned();
+                if row.is_none() {
+                    rest.push(*key);
+                }
+                row
+            })
+            .collect();
+        (rows, rest)
+    }
+}
+
+/// Put `got`, the answers for the slots of `rows` still empty, in their
+/// places, in order.
+fn fill<T>(rows: &mut [Option<T>], got: Vec<Option<T>>, asked: usize) -> Result<()> {
+    if got.len() != asked {
+        return Err(Error::Storage(format!(
+            "a batched read answered {} of {asked} keys",
+            got.len()
+        )));
+    }
+    let empty = rows.iter_mut().filter(|r| r.is_none());
+    for (slot, row) in empty.zip(got) {
+        *slot = row;
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -52,6 +90,10 @@ impl MetaStore for ShadowMeta {
 
     async fn get_changeset(&self, id: &ChangesetId) -> Result<Option<Changeset>> {
         self.inner.get_changeset(id).await
+    }
+
+    async fn get_changesets(&self, ids: &[ChangesetId]) -> Result<Vec<Option<Changeset>>> {
+        self.inner.get_changesets(ids).await
     }
 
     async fn list_changesets(
@@ -119,6 +161,38 @@ impl MetaStore for ShadowMeta {
         self.inner.get_derived(kind, key).await
     }
 
+    async fn get_derived_many(&self, kind: &str, keys: &[Hash]) -> Result<Vec<Option<Bytes>>> {
+        let (mut rows, rest) = self.overrides(kind, keys);
+        if !rest.is_empty() {
+            let got = self.inner.get_derived_many(kind, &rest).await?;
+            fill(&mut rows, got, rest.len())?;
+        }
+        Ok(rows)
+    }
+
+    async fn get_derived_kinds(
+        &self,
+        reads: &[(&str, &[Hash])],
+    ) -> Result<Vec<Vec<Option<Bytes>>>> {
+        let (mut out, rest): (Vec<_>, Vec<_>) = reads
+            .iter()
+            .map(|(kind, keys)| self.overrides(kind, keys))
+            .unzip();
+        let asked: Vec<(&str, &[Hash])> = reads
+            .iter()
+            .zip(&rest)
+            .map(|((kind, _), keys)| (*kind, keys.as_slice()))
+            .collect();
+        let got = self.inner.get_derived_kinds(&asked).await?;
+        if got.len() != reads.len() {
+            return Err(Error::Storage("get_derived_kinds answered short".into()));
+        }
+        for ((rows, got), asked) in out.iter_mut().zip(got).zip(&rest) {
+            fill(rows, got, asked.len())?;
+        }
+        Ok(out)
+    }
+
     async fn put_derived(&self, kind: &str, key: &Hash, value: Bytes) -> Result<()> {
         self.set(kind, key, value);
         Ok(())
@@ -168,6 +242,23 @@ impl BlobStore for ShadowBlobs {
         self.inner.get(hash).await
     }
 
+    async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Bytes>>> {
+        let (mut blobs, rest) = {
+            let writes = self.writes.lock().unwrap();
+            let blobs: Vec<Option<Bytes>> = hashes.iter().map(|h| writes.get(h).cloned()).collect();
+            let rest: Vec<Hash> = (hashes.iter().zip(&blobs))
+                .filter(|(_, b)| b.is_none())
+                .map(|(h, _)| *h)
+                .collect();
+            (blobs, rest)
+        };
+        if !rest.is_empty() {
+            let got = self.inner.get_many(&rest).await?;
+            fill(&mut blobs, got, rest.len())?;
+        }
+        Ok(blobs)
+    }
+
     async fn contains(&self, hash: &Hash) -> Result<bool> {
         if self.writes.lock().unwrap().contains_key(hash) {
             return Ok(true);
@@ -188,5 +279,61 @@ impl BlobStore for ShadowBlobs {
 
     async fn delete(&self, _: &Hash) -> Result<()> {
         Err(read_only())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+
+    use super::*;
+
+    /// A batch answers as its single reads do, in order, with overriding
+    /// and stored values, absent keys and repeats mixed.
+    #[tokio::test]
+    async fn batched_reads_answer_as_single_reads_do() {
+        let key = |n: u8| Hash([n; 32]);
+        let text = |s: &'static str| Bytes::from_static(s.as_bytes());
+        let inner = Arc::new(MemoryMetaStore::new());
+        for (n, v) in [(1, "stored 1"), (2, "stored 2"), (4, "stored 4")] {
+            inner.put_derived("k", &key(n), text(v)).await.unwrap();
+        }
+        inner.put_derived("j", &key(1), text("j 1")).await.unwrap();
+        let shadow = ShadowMeta::new(inner);
+        let keys = [4, 2, 3, 1, 5, 2].map(key);
+        for overridden in [false, true] {
+            if overridden {
+                shadow.set("k", &key(2), text("other 2"));
+                shadow.set("k", &key(3), text("other 3"));
+            }
+            let mut single = Vec::new();
+            for k in &keys {
+                single.push(shadow.get_derived("k", k).await.unwrap());
+            }
+            assert_eq!(shadow.get_derived_many("k", &keys).await.unwrap(), single);
+            let one = [key(1)];
+            let reads: [(&str, &[Hash]); 3] = [("k", &keys), ("k", &[]), ("j", &one)];
+            assert_eq!(
+                shadow.get_derived_kinds(&reads).await.unwrap(),
+                [single, vec![], vec![Some(text("j 1"))]]
+            );
+        }
+
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let stored = blobs.put(text("stored")).await.unwrap();
+        let shadow = ShadowBlobs::new(blobs);
+        let written = shadow.put(text("written")).await.unwrap();
+        assert_eq!(
+            shadow
+                .get_many(&[written, key(9), stored, written])
+                .await
+                .unwrap(),
+            [
+                Some(text("written")),
+                None,
+                Some(text("stored")),
+                Some(text("written"))
+            ]
+        );
     }
 }

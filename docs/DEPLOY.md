@@ -31,7 +31,12 @@ docker build -t leep:dev \
 docker run --rm leep:dev --version   # leep-server 0.0.1 (source f47f7c6806b9, built 2026-12-12)
 ```
 
-Outside Docker, set the same variables for `cargo build`.
+Outside Docker, set the same variables for `cargo build`. A `leep` built in a
+Leep checkout without `LEEP_BUILD_SOURCE` names the
+checkout's base changeset instead: `leep 0.0.1 (checkout f47f7c6806b9)`. It
+does not say whether the checkout had uncommitted changes, so label what you
+distribute. `leep merge-base f47f7c6806b9 REV` tells whether the build holds
+changeset REV (it prints REV's id when it does).
 
 ## Single container (SQLite + files)
 
@@ -233,8 +238,17 @@ one) and lists their distinct paths on stderr, up to 1,000 and then
 `and N more`. Those paths are missing from the Leep snapshots, and an
 export (`leep-git export`, the git mirror) will not contain them, so the
 commits that had them do not come out the same; vendor the code or fetch
-it in your build instead. For a long history,
-see
+it in your build instead.
+
+File modes can change ids too. Leep records a file as regular, executable or
+a symlink, so the group-writable mode `100664` that early git versions wrote
+comes back as `100644`. The files are the same, but such a tree, every
+commit that holds it and every later commit get other git ids in an export.
+Old repositories have some: in git's own history up to v1.7.0, 98 trees.
+`git fsck` lists them as `badFilemode`; `git ls-tree` does not, because it
+shows them as `100644`.
+
+For a long history, see
 [OPERATIONS.md](OPERATIONS.md#indexing-a-large-history); to keep a git remote
 in step continuously, use the [git mirror](OPERATIONS.md#git-mirror).
 

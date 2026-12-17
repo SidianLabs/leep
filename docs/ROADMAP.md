@@ -120,6 +120,9 @@ upgrade it from the docs alone.
 - Identity: OIDC or mTLS in addition to static tokens; per-repository roles
 - Client polish: clear errors, `leep status`/`diff` UX, conflict resolution
   flow, shell completions
+- Named sparse profiles (`leep init --profile NAME`), so an agent checks out
+  only the crates it edits and they still build (proposed:
+  [ADR 0124](adr/0124-builds-and-tests-on-shared-runners.md), section 1)
 - Installable releases: prebuilt binaries, a published container image,
   `cargo install`
 - A read-only web view of history, diffs and reviews
@@ -135,6 +138,9 @@ and Leep's own development has run on a Leep server since M5.
 - Regional read-through cache tier
 - Distributed SQL `MetaStore` backend
 - FUSE virtual filesystem (`leep mount`)
+- Builds and tests on shared, isolated runners, with results recorded in Leep
+  (`leep run`; proposed:
+  [ADR 0124](adr/0124-builds-and-tests-on-shared-runners.md))
 - Published performance targets (land latency, read latency, repository
   size) with benchmarks that check them
 
