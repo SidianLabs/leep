@@ -382,6 +382,9 @@ What operators should know:
 - The identities live in their tokens only (ADR 0119): every server with
   the public key accepts them, and a revocation in `signed.revoked` takes
   effect on each server when it reloads its tokens file.
+- Keep the signing key (`signing_key_file`) readable by the server's account
+  only: `chmod 600`, or 640 for a mounted secret. The server warns at start
+  and on reload when other accounts can read or change it.
 - Removing the root entry from the tokens file, letting it expire, or
   taking away its `spawn` ends every identity below it on the next request
   (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.

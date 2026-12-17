@@ -507,6 +507,9 @@ impl Auth {
                 None => s,
                 Some(f) => {
                     let p = path.parent().unwrap_or(Path::new(".")).join(f);
+                    if let Some(why) = too_open(&p) {
+                        tracing::warn!("signing key {}: {why}", p.display());
+                    }
                     let text = std::fs::read_to_string(&p)
                         .map_err(|e| format!("cannot read signing key {}: {e}", p.display()))?;
                     crate::signed::parse_secret(&text)
@@ -905,6 +908,26 @@ fn expired_token(name: &str, at: &str) -> Response {
     )
 }
 
+/// Why a private key's file is open to more accounts than it should be.
+/// Only a warning: refusing would stop servers that run this way today. Its
+/// group may read it, which is how orchestrators mount secrets.
+#[cfg(unix)]
+fn too_open(file: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(file).ok()?.permissions().mode() & 0o777;
+    (mode & 0o027 != 0).then(|| {
+        format!(
+            "permissions {mode:o} let other accounts read or change it, and whoever reads it \
+             can issue tokens; run `chmod 600` on it"
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn too_open(_file: &Path) -> Option<String> {
+    None
+}
+
 fn file_principal(known: &Known) -> Result<Principal, Box<Response>> {
     if known.expired(jiff::Timestamp::now()) {
         let at = known.expires.map(|e| e.to_string()).unwrap_or_default();
@@ -1028,6 +1051,31 @@ mod tests {
             c.finish()
         };
         assert_ne!(print(&plain), print(&mirror));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_open_to_other_accounts_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("signing.key");
+        std::fs::write(&key, "x").unwrap();
+        for (mode, open) in [
+            (0o600, false),
+            (0o400, false),
+            (0o640, false),
+            (0o440, false),
+            (0o644, true),
+            (0o660, true),
+            (0o604, true),
+            (0o602, true),
+        ] {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+            let said = too_open(&key);
+            assert_eq!(said.is_some(), open, "{mode:o}: {said:?}");
+        }
+        // A file that cannot be read has its own error.
+        assert_eq!(too_open(&dir.path().join("missing")), None);
     }
 
     #[test]
