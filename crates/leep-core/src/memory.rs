@@ -816,10 +816,10 @@ impl MetaStore for MemoryMetaStore {
     }
 }
 
-/// Conformance checks for [`MetaStore::put_changeset_with_derived_if_new`]
-/// (ADR 0086), part of [`check_meta_store_contract`]: of concurrent
-/// stores of one new changeset exactly one inserts and writes its `if_new`
-/// rows, and a store of a changeset already present writes none.
+/// Checks that [`MetaStore::put_changeset_with_derived_if_new`] writes its
+/// `if_new` rows with exactly one of several concurrent stores of a new
+/// changeset, and never for one already stored (ADR 0086).
+/// [`check_meta_store_contract`] runs it.
 pub async fn check_insert_once_contract(store: &dyn MetaStore) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static RUN: AtomicU64 = AtomicU64::new(0);
