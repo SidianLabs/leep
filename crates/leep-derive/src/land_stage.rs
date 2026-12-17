@@ -98,6 +98,14 @@ impl NodeMemo {
         own.or_else(|| self.parent()?.get_derived(hash))
     }
 
+    /// Every node this attempt and those it builds on derived.
+    pub(crate) fn derived_nodes(&self) -> Vec<(Hash, Arc<TreeNode>)> {
+        let mut out = self.parent().map_or_else(Vec::new, |p| p.derived_nodes());
+        let own = self.derived.lock().unwrap_or_else(|e| e.into_inner());
+        out.extend(own.iter().map(|(h, n)| (*h, n.clone())));
+        out
+    }
+
     pub(crate) fn insert_derived(&self, nodes: &HashMap<Hash, Arc<TreeNode>>) {
         let mut d = self.derived.lock().unwrap_or_else(|e| e.into_inner());
         for (h, n) in nodes {

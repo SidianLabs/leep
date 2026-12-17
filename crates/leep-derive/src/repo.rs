@@ -616,13 +616,10 @@ impl<V, const BUDGET: usize> SizedCache<V, BUDGET> {
         self.budget
     }
 
-    /// Every entry, with the size it was counted at.
-    #[cfg(test)]
+    /// Every entry, with the size it was counted at, marking none as used.
     pub(crate) fn entries(&self) -> Vec<(Hash, Arc<V>, usize)> {
         let m = self.inner.lock().unwrap();
-        m.new
-            .iter()
-            .chain(m.old.iter())
+        (m.new.iter().chain(m.old.iter()))
             .map(|(h, (v, s))| (*h, v.clone(), *s))
             .collect()
     }

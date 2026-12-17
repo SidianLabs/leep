@@ -422,6 +422,9 @@ impl PackLike for Pack {
     }
 }
 
+#[cfg(test)]
+pub(crate) type DeleteHook = Arc<dyn Fn() + Send + Sync>;
+
 pub(crate) struct PackSet {
     dir: PathBuf,
     view: RwLock<Option<Arc<View>>>,
@@ -434,6 +437,10 @@ pub(crate) struct PackSet {
     /// copies are always copied; GC's deletes are tombstoned there too), so
     /// reads here skip them. Other processes read them until the deletion.
     superseded: Mutex<HashSet<String>>,
+    /// Run by a delete each time it has looked for copies and is about to
+    /// hide or remove some.
+    #[cfg(test)]
+    pub delete_hook: Mutex<Option<DeleteHook>>,
 }
 
 impl PackSet {
@@ -445,6 +452,16 @@ impl PackSet {
             scans: AtomicU64::new(0),
             decoded: DecodedCache::new(decoded_capacity),
             superseded: Mutex::default(),
+            #[cfg(test)]
+            delete_hook: Mutex::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn run_delete_hook(&self) {
+        let hook = self.delete_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 
@@ -797,9 +814,10 @@ impl PackSet {
             .finish(&pack.id, entry, chain, |e| pack.frame(e))
     }
 
-    /// Hide packed copies of `hash` from every pack that has one. Durable
-    /// before it returns.
-    pub fn tombstone(&self, hash: &Hash) -> Result<()> {
+    /// Hide packed copies of `hash` in every pack that has one now, and
+    /// return whether there was one. Durable before it returns. A repack can
+    /// publish another copy meanwhile: see `FsBlobStore`'s `delete`.
+    pub fn tombstone(&self, hash: &Hash) -> Result<bool> {
         let v = self.refresh()?;
         let lines: String = v
             .packs
@@ -808,11 +826,12 @@ impl PackSet {
             .map(|(p, _)| tombstone_line(&p.id, hash))
             .collect();
         if lines.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        #[cfg(test)]
+        self.run_delete_hook();
         self.append_tombstones(&lines)?;
-        self.refresh()?;
-        Ok(())
+        Ok(true)
     }
 
     pub fn append_tombstones(&self, lines: &str) -> Result<()> {

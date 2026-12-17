@@ -1302,7 +1302,13 @@ changeset of the ref's unlanded stack, through a `review_for` token; it
 recognises its own reviews by their `source` and never changes one a
 person posted directly, and keeps no record, so a failure is made good by
 the next poll. The review gate of ADR 0011 then holds without a second
-approval.
+approval. With `--github-pulls` and `--github-checks`
+([ADR 0114](adr/0114-github-native-sync.md)) the mirror also opens, updates
+and closes (on landing or deletion) a pull request for each pushed prefix
+ref, owning only those carrying its body marker, and posts the finished
+GitHub check runs and statuses of each pushed commit as Leep checks
+(`github.<name>`) on its changeset. Each ref is asked about less often the
+longer nothing changes, under a cap on requests per hour.
 
 **Rebase onto** (`POST /v1/refs/{name}/rebase-onto`, the server half of
 ADR 0062's replay; the mirror half is not built yet). It queues on the
@@ -1507,7 +1513,8 @@ name, since the changeset sweep can delete changesets (ADR 0026, ADR 0039,
 issue #155). A restore copies the pool's own tombstones, if any. A read
 decodes the chain iteratively and checks the result against its hash. GC
 deletes a packed object by appending a tombstone; the next full repack leaves
-it out. A store reads a pack published by another process on its next miss
+it out. Having removed its copies, a delete looks at the packs once more, for
+one a repack running beside it published meanwhile (ADR 0029). A store reads a pack published by another process on its next miss
 (ADR 0070): the view records stamps of `packs/` (inode, modification time)
 and of the retired record and the tombstones file, taken before its scan,
 and a miss `stat`s all three and rescans only if one changed, or if the view is unconfirmed (its
