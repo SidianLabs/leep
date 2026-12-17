@@ -1,8 +1,6 @@
 //! `leep completions <shell>`: a completion script on stdout, made from the
 //! command definitions, so it always matches this binary.
 
-use std::io::Write as _;
-
 use clap::{Args, ValueEnum};
 
 use crate::error::Result;
@@ -36,6 +34,6 @@ pub fn script(shell: Shell) -> Vec<u8> {
 }
 
 pub fn run(args: &CompletionsArgs) -> Result<i32> {
-    std::io::stdout().write_all(&script(args.shell))?;
+    leep_core::stdout::write_all(&script(args.shell))?;
     Ok(0)
 }
