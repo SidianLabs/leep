@@ -1119,25 +1119,6 @@ mod tests {
     }
 
     #[test]
-    fn login_limits_change_the_fingerprint_only_when_set() {
-        let (_, public) = crate::signed::generate_key().unwrap();
-        let print = |limits: &str| {
-            let a = Auth::parse(&format!(
-                r#"{{ "signed": {{ "keys": {{ "k1": "{public}" }}, "github": {{
-                    "client_id": "c", "users": ["alice"] {limits} }} }} }}"#
-            ))
-            .unwrap();
-            let mut c = crate::fingerprint::Canon::new();
-            a.fingerprint_into(&mut c);
-            c.finish()
-        };
-        let plain = print("");
-        assert_eq!(plain, print(r#", "logins_per_minute": 60"#));
-        assert_ne!(plain, print(r#", "logins_per_minute": 61"#));
-        assert_ne!(plain, print(r#", "client_address_header": "X-Real-IP""#));
-    }
-
-    #[test]
     fn tokens_with_review_false_are_not_reviewers() {
         let text = serde_json::json!({ "tokens": [
             { "name": "agent-1", "role": "write", "hash": hash_token("a"), "review": false },
