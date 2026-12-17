@@ -72,7 +72,9 @@ promoted only for policy refs it covers). Path scopes are enforced at land
 and ref CAS over the changesets the new head brings that the caller or one
 of its descendants created (the `created-by` record, ADR 0086): the walk
 from the head stops at any other creator's changeset, which is work already
-on the server that this caller did not write. A merge the caller made may
+on the server that this caller did not write. A copy the server made by
+rebasing counts as its original's creator's until some ref holds it
+(amended 2026-12-17). A merge the caller made may
 take a path unchanged from one of its other parents. Refusals are 403
 `out_of_scope` and name the identity, the scope and the path or ref.
 

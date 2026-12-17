@@ -728,6 +728,62 @@ async fn scopes_are_enforced_at_land_ref_cas_and_checks() {
     );
 }
 
+async fn rebase(app: &Router, token: &str, id: ChangesetId, onto: ChangesetId) -> ChangesetId {
+    let req = RebaseRequest {
+        changeset: id,
+        onto,
+    };
+    let body = serde_json::to_vec(&req).unwrap();
+    let r = call(app, Method::POST, "/v1/rebase", token, body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    match r.of::<RebaseResponse>() {
+        RebaseResponse::Rebased { id } => id,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A copy the server made of a changeset is held to the path scope like the
+/// changeset itself, until it has landed.
+#[tokio::test]
+async fn path_scope_covers_rebased_copies() {
+    let app = app();
+    let base = commit(&app, PLAIN, vec![], "docs/readme").await;
+    let next = commit(&app, PLAIN, vec![base], "docs/next").await;
+    assert_eq!(land(&app, PLAIN, next, "main").await.status, StatusCode::OK);
+
+    let wide = commit(&app, SCOPED, vec![base], "docs/wide").await;
+    let mut copy = wide;
+    for onto in [next, base, next] {
+        copy = rebase(&app, SCOPED, copy, onto).await;
+        let top = commit(&app, SCOPED, vec![copy], "src/top").await;
+        for id in [copy, top] {
+            let r = land(&app, SCOPED, id, "review/lead-a").await;
+            assert_eq!(
+                (r.status, r.code()),
+                (StatusCode::FORBIDDEN, "out_of_scope"),
+                "{}",
+                r.body
+            );
+        }
+    }
+    // In scope, and somebody else's: both as before.
+    let fine = commit(&app, SCOPED, vec![base], "src/fine").await;
+    let fine = rebase(&app, SCOPED, fine, next).await;
+    let r = land(&app, SCOPED, fine, "review/lead-b").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let theirs = commit(&app, PLAIN, vec![base], "docs/theirs").await;
+    let theirs = rebase(&app, SCOPED, theirs, next).await;
+    let r = land(&app, SCOPED, theirs, "review/lead-c").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Landed by an identity that may, the copy is history to build on.
+    let r = land(&app, PLAIN, copy, "main").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let on_top = commit(&app, SCOPED, vec![copy], "src/on_top").await;
+    let r = land(&app, SCOPED, on_top, "review/lead-d").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
 /// A merge the scoped worker makes may bring in others' paths unchanged;
 /// only what it writes itself is held to its scope.
 #[tokio::test]
