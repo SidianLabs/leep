@@ -63,7 +63,11 @@ per address unless the operator names the header their proxy sets
 (`github.client_address_header`); each address then gets
 `github.logins_per_minute_per_address`, 20 by default, and what it is refused
 does not count against the server's cap. Trusting such a header unasked would
-let a client choose its own address.
+let a client choose its own address. The cost: an attempt counts before GitHub
+has judged it, so on a server without that header one client can use up the
+cap and hold off everyone's logins while it goes on. Tokens already issued are
+not affected. Naming the header, or a limit by address at the proxy, is what
+prevents it.
 
 **Agents.** `POST /v1/auth/agent` (`leep auth agent <name>`) issues a child
 token `<caller>/<name>` to any authenticated caller, signed tokens and file

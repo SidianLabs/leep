@@ -68,8 +68,8 @@ list asks for size, rate and concurrency limits per token.
   over-limiting. `--read-max-body-bytes` does not apply (no roles).
 - **Signed tokens (amended 2026-12-17).** A signed token (ADR 0117) has no
   tokens-file entry, so it gets the server-wide defaults, a `read` one the
-  read body limit too. Each name has its own state and does not share its
-  parent's. Whoever may spawn chooses the names, so they are kept in a table
+  read body limit too. Each name has its own state, shared by its tokens
+  whatever their role, and does not share its parent's. Whoever may spawn chooses the names, so they are kept in a table
   bounded like the anonymous one, and the metrics label is `signed` for all.
 - **Metrics and logs.** `leep_requests_limited_total{reason, token}` with
   `reason` of `rate`, `concurrency` or `size`, and `leep_requests_in_flight
