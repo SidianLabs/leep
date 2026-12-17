@@ -1123,6 +1123,46 @@ mod tests {
         assert_eq!(refused(&other), None);
     }
 
+    #[test]
+    fn revoking_the_root_reaches_the_deepest_child() {
+        let mut s = setup(&[]);
+        let (_, root) = human(&s, "alice", 1000);
+        let spawns = SpawnAsk {
+            spawn: Some(true),
+            ..SpawnAsk::default()
+        };
+        let mut c = root.clone();
+        for i in 0..leep_core::agent::MAX_DEPTH {
+            c = s
+                .delegate(&p(&c), &format!("l{i}"), &spawns, 1000, false)
+                .unwrap();
+        }
+        assert_eq!(c.ancestors.len(), leep_core::agent::MAX_DEPTH);
+        assert_eq!(c.ancestors[0], root.jti);
+        let deepest = s.issue(&c).unwrap();
+        assert!(s.verify(&deepest, 1001).is_ok());
+        s.revoked = vec![format!("jti:{}", root.jti)];
+        let refused = s.verify(&deepest, 1001).err().map(|e| e.0);
+        assert_eq!(refused, Some(error_code::TOKEN_REVOKED));
+    }
+
+    /// What a server from before `ancestors` issues.
+    #[test]
+    fn a_child_without_the_claim_is_reached_by_name_only() {
+        let mut s = setup(&[]);
+        let (_, c) = human(&s, "alice", 1000);
+        let mut child = s
+            .delegate(&p(&c), "w1", &SpawnAsk::default(), 1000, false)
+            .unwrap();
+        child.ancestors.clear();
+        let token = s.issue(&child).unwrap();
+        s.revoked = vec![format!("jti:{}", c.jti)];
+        assert!(s.verify(&token, 1001).is_ok());
+        s.revoked = vec!["alice".into()];
+        let refused = s.verify(&token, 1001).err().map(|e| e.0);
+        assert_eq!(refused, Some(error_code::TOKEN_REVOKED));
+    }
+
     /// Servers from before `ancestors` read the claims with this type.
     #[test]
     fn the_ancestors_claim_is_optional_both_ways() {

@@ -62,9 +62,12 @@ revoke, and `leep whoami` shows a token's own grants and lineage.
 **Revoking by id reaches children (amended 2026-12-17).** A child's token
 carries `ancestors`, the `jti`s of the signed tokens above it, root first (at
 most 8, the nesting limit), and a token is revoked when any of them is
-listed. The claim is optional: a token with nothing above it has none, older
-servers ignore it, and a child issued before it, or by a server that does not
-write it yet, is reached by name only, until it expires. The
+listed. The claim is optional: a token with nothing above it has none, and a
+child issued by a server that does not write it yet is reached by name only,
+until it expires. A server from before the claim ignores it when it verifies a
+token, so while old and new servers both verify, an id stops children on the
+new ones only. Upgrade all of them before relying on it, and list the name
+until then. The
 `delegated-reviewer-v1` row still holds the reviewing token's own `jti`
 alone, so to end the verdicts of a whole subtree, list its name.
 

@@ -389,10 +389,14 @@ What operators should know:
   well-formed name that nobody has is not reported: servers store no names.
   Copy it from `leep whoami` or the `agent.spawned` event.
 - `jti:<id>` revokes one token and every token below it. A name revokes every
-  token of that name and below. Children issued before every server was
-  upgraded to a version that records this are reached by name only, until
-  they expire (a day by default, 30 at most). To end the review verdicts of
-  a token's children too, list the name.
+  token of that name and below. Upgrade every server that issues or verifies
+  tokens before relying on an id to reach children, and list the name until
+  then: a server from before this version issues children that do not record
+  what is above them (they stay reachable by name only until they expire, a
+  day by default, 30 at most), and when it verifies a token it ignores the
+  record.
+- An id does not yet end the review verdicts already stored by the tokens
+  below it: they count until those tokens expire. List the name to end them.
 - Keep the signing key (`signing_key_file`) readable by the server's account
   only: `chmod 600`, or 640 for a mounted secret. The server warns at start
   and on reload when the file's permissions let other accounts read or write
