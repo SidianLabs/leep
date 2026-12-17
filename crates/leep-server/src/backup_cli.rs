@@ -20,6 +20,8 @@ use serde::Serialize;
 pub const EXIT_CLEAN: i32 = 0;
 pub const EXIT_PROBLEMS: i32 = 1;
 pub const EXIT_COULD_NOT_RUN: i32 = 2;
+/// The snapshot is sealed and good; only the metrics file was not written.
+pub const EXIT_METRICS_NOT_WRITTEN: i32 = 3;
 
 #[derive(Args)]
 pub struct BackupArgs {
@@ -241,6 +243,14 @@ pub async fn run_backup(meta: &str, blobs: &str, args: BackupArgs) -> i32 {
 
 async fn backup_inner(meta: &str, blobs: &str, args: BackupArgs) -> anyhow::Result<i32> {
     backup::check_source_exists(meta, blobs)?;
+    if let Some(path) = &args.metrics_file {
+        backup::check_metrics_path(path).with_context(|| {
+            format!(
+                "cannot write --metrics-file {}, so nothing was backed up",
+                path.display()
+            )
+        })?;
+    }
     let source = leep_store::open_blob_store(blobs).context("opening the source blob store")?;
     let source_packs = leep_store::open_pack_files(blobs)?;
     let (dest, dest_packs, location) = if args.no_blobs {
@@ -285,20 +295,26 @@ async fn backup_inner(meta: &str, blobs: &str, args: BackupArgs) -> anyhow::Resu
         Arc::new(Stderr),
     )
     .await?;
+    let good = outcome.ok() || args.no_check;
+    let mut code = if good { EXIT_CLEAN } else { EXIT_PROBLEMS };
     if let Some(path) = &args.metrics_file {
-        backup::write_textfile_metrics(path, &outcome)
-            .with_context(|| format!("writing {}", path.display()))?;
+        if let Err(e) = backup::write_textfile_metrics(path, &outcome) {
+            eprintln!(
+                "error: snapshot {} is sealed, but its metrics could not be written to {}: {e}",
+                outcome.manifest.name,
+                path.display()
+            );
+            // A failed check is the worse news and keeps its code.
+            if good {
+                code = EXIT_METRICS_NOT_WRITTEN;
+            }
+        }
     }
-    let code = if outcome.ok() || args.no_check {
-        EXIT_CLEAN
-    } else {
-        EXIT_PROBLEMS
-    };
     if args.json {
         outln!(
             "{}",
             serde_json::to_string_pretty(&BackupJson {
-                ok: code == EXIT_CLEAN,
+                ok: good,
                 exit_code: code,
                 snapshot_dir: outcome.snapshot_dir.display().to_string(),
                 manifest: &outcome.manifest,
@@ -307,12 +323,12 @@ async fn backup_inner(meta: &str, blobs: &str, args: BackupArgs) -> anyhow::Resu
             })?
         );
     } else {
-        print_backup(&outcome, code);
+        print_backup(&outcome, good);
     }
     Ok(code)
 }
 
-fn print_backup(o: &BackupOutcome, code: i32) {
+fn print_backup(o: &BackupOutcome, good: bool) {
     let m = &o.manifest;
     print_manifest(m);
     if m.blobs.included {
@@ -365,13 +381,15 @@ fn print_backup(o: &BackupOutcome, code: i32) {
     outln!("elapsed: {:.1}s", m.elapsed_secs);
     outln!(
         "result: {}",
-        match code {
-            EXIT_CLEAN if m.check.mode == "skipped" => "sealed, not checked".to_string(),
-            EXIT_CLEAN => "sealed and checked".to_string(),
-            _ => format!(
+        if !good {
+            format!(
                 "sealed, but the check found {} problem(s): this snapshot is not safe to rely on",
                 m.check.problems
-            ),
+            )
+        } else if m.check.mode == "skipped" {
+            "sealed, not checked".to_string()
+        } else {
+            "sealed and checked".to_string()
         }
     );
 }

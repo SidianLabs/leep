@@ -2745,9 +2745,7 @@ PATH=/usr/local/bin:/usr/bin:/bin
 ```
 
 The sweep's metrics file must not be `leep_gc_unreachable.prom`: the wrapper
-writes that one. Both files carry
-`leep_gc_unreachable_last_run_timestamp_seconds`, so node_exporter logs an
-error at each scrape; it still serves every metric.
+writes that one, with when the job last ran and succeeded.
 
 Defaults: `--changeset-grace 7d`, `--fence 15m`, `--batch 500`,
 `--rate 500` (changesets deleted a second), `--max-delete 100000` (the rest
@@ -3474,8 +3472,8 @@ Run every command here with the server's settings and as the server's user, for
 example `sudo -u leep leep-env leep-server backup ...` ([the `leep-env`
 wrapper](DEPLOY.md#subcommands-and-a-first-client)). The parent of `--out` must
 exist and that user must be able to write there: `sudo install -d -m 0700 -o
-leep -g leep /backups/leep`. The directory of `--metrics-file` must exist too;
-the backup does not create it.
+leep -g leep /backups/leep`. The directory of `--metrics-file` must exist and
+be writable too; a backup checks that first and does not start without it.
 
 ```sh
 leep-server backup --out /backups/leep                 # uses LEEP_META and LEEP_BLOBS as the source
@@ -3524,7 +3522,9 @@ store that was already damaged) the backup is sealed as failed, prints the
 problems, exits 1 and `restore` refuses it.
 
 Exit status: `0` sealed and the check clean, `1` sealed but the check found
-problems (do not rely on that snapshot), `2` could not run (nothing sealed).
+problems (do not rely on that snapshot), `2` could not run (nothing sealed),
+`3` sealed and the check clean, but the metrics file could not be written (the
+snapshot is good; fix the metrics path, or the alerts will call it stale).
 `--json` prints the manifest and problems as one object. Progress goes to
 stderr. The `applying schema migration` lines a run logs are the snapshot's
 own new `meta.db` being created at the current schema; the source store is

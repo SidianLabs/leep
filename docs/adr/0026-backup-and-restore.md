@@ -42,7 +42,9 @@ leep-server backup-verify --from DIR [--snapshot NAME] [--blobs-from URL] [--reh
 `backup` reads `--meta`/`--blobs` as the source; `restore` writes them as the
 target. Like `gc`, `verify` and `repair`, they open the stores directly, need
 no downtime, and never create a source that is missing. Exit status: 0 done
-and clean, 1 done but the check found problems, 2 could not run.
+and clean, 1 done but the check found problems, 2 could not run. (Amended
+2026-12-17: `backup` exits 3 when it sealed a clean snapshot but could not
+write `--metrics-file`, whose path it now checks before it starts.)
 
 ### Layout
 ```

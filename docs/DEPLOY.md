@@ -178,7 +178,7 @@ goes live.
 Every `leep-server` subcommand (`backup`, `restore`, `migrate`, `gc`, ...)
 and `leep-git import` read the same `LEEP_META` and `LEEP_BLOBS`, so run them
 with the server's environment file, as the server's user. Without the file they
-look for `./leep-data` and fail; run as root, they can leave files in the blob
+stop with `LEEP_META and LEEP_BLOBS are not set`; run as root, they can leave files in the blob
 store that the server cannot write. This small wrapper loads the file, and the
 cron examples in these docs use it:
 
