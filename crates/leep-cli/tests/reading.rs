@@ -77,6 +77,18 @@ fn diff_of_one_revision_is_its_own_change() {
     assert!(one.contains("-one\n+two\n"), "{one}");
     // `main` resolves like any revision, and a root diffs against nothing.
     assert_eq!(leep.ok(wc.path(), &["diff", "main"]), one);
+    // A name may have been meant as "against main"; an id or `@` is not.
+    let hint = |args: &[&str]| text(&leep.run(wc.path(), args).stderr).contains("`leep diff");
+    let id = second.to_string();
+    assert!(hint(&["diff", "main"]) && hint(&["diff", "main~0", "--stat"]));
+    for quiet in [
+        &["diff", &id[..12]][..],
+        &["diff", "@"],
+        &["diff", "main", "@"],
+        &["--json", "diff", "main"],
+    ] {
+        assert!(!hint(quiet), "{quiet:?}");
+    }
     let first = leep.ok(wc.path(), &["diff", &root.to_string()]);
     assert!(
         first.contains("--- /dev/null") && first.contains("+one"),

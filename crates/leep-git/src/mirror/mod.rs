@@ -179,6 +179,9 @@ pub enum MergeOutcome {
     Clean(ChangesetId),
     /// The conflicting paths.
     Conflicts(Vec<String>),
+    /// The server refused (400): the text merge costs too much (ADR 0122).
+    /// The same two sides get the same answer.
+    Refused(String),
 }
 
 /// How a land ended.
@@ -277,7 +280,13 @@ impl Leep for Client {
     }
 
     fn merge(&self, req: &MergeRequest) -> Result<MergeOutcome> {
-        Ok(match Client::merge(self, req)? {
+        let answer = match Client::merge(self, req) {
+            Err(e) if e.kind() == ErrorKind::User => {
+                return Ok(MergeOutcome::Refused(e.message().to_string()))
+            }
+            r => r?,
+        };
+        Ok(match answer {
             MergeResponse::Merged { id } => MergeOutcome::Clean(id),
             MergeResponse::Conflicts { conflicts, .. } => MergeOutcome::Conflicts(
                 conflicts
@@ -1781,6 +1790,13 @@ impl<'a> Mirror<'a> {
             MergeOutcome::Conflicts(paths) => {
                 self.refs[i].st.merges.conflicts += 1;
                 let why = format!("{} conflicting {}", paths.len(), list_paths(&paths));
+                return Ok(Some(self.memo_merge(i, l, g, None, why)));
+            }
+            // Asking again costs the server the same work for the same
+            // answer, so wait until a side moves.
+            MergeOutcome::Refused(why) => {
+                self.refs[i].st.merges.refused += 1;
+                let why = format!("Leep refused the merge: {why}");
                 return Ok(Some(self.memo_merge(i, l, g, None, why)));
             }
         };

@@ -52,9 +52,10 @@ check (ADR 0089).
   files of ordinary size that is well under a millisecond.
 - The limits are part of what a merge answers, so they are constants, not
   flags: servers of one deployment must agree.
-- To the git mirror (`--on-divergence merge`) a refusal is a failed request,
-  not a divergence: the ref shows `error` with the reason, and it retries
-  with backoff.
+- To the git mirror (`--on-divergence merge`) a refusal is a divergence it
+  cannot merge: it asks once for each pair of heads and reports `diverged`
+  with the reason until a side moves. (At first it was a failed request,
+  retried with backoff: the costly merge again, for the same answer.)
 
 ## Alternatives
 - **A line limit**, as the carry check has: refuses large files with small
