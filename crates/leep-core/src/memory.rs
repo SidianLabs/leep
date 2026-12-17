@@ -742,13 +742,14 @@ impl MetaStore for MemoryMetaStore {
 
     async fn set_write_guard(&self, kind: &str, on: bool) -> Result<WriteGuard> {
         crate::store::guard_name(kind)?;
-        let mut unguarded = self.unguarded.lock().unwrap();
-        if on {
-            unguarded.remove(kind);
-        } else {
-            unguarded.insert(kind.to_string());
+        {
+            let mut unguarded = self.unguarded.lock().unwrap();
+            if on {
+                unguarded.remove(kind);
+            } else {
+                unguarded.insert(kind.to_string());
+            }
         }
-        drop(unguarded);
         self.write_guard(kind).await
     }
 

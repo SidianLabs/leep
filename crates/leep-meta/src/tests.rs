@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use leep_core::memory::{check_lease_contract, check_meta_store_contract};
-use leep_core::{Changeset, MetaStore, RefUpdateContext};
+use leep_core::{Changeset, Hash, MetaStore, RefUpdateContext};
 
 use super::*;
 use crate::drop::{Cursor, KEY_BATCH};
