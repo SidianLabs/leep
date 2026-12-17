@@ -70,7 +70,7 @@ fn refuse_after_failed_switch(wanted: &str, target: &str) -> CliError {
 
 /// The answer as `--json` prints it, with the ref added: the server's answer
 /// does not name it.
-fn land_json(resp: &LandResponse, target_ref: &str) -> Result<serde_json::Value> {
+pub(super) fn land_json(resp: &LandResponse, target_ref: &str) -> Result<serde_json::Value> {
     let mut v = serde_json::to_value(resp)?;
     v["target_ref"] = target_ref.into();
     Ok(v)
@@ -166,10 +166,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                         &target_ref,
                     );
                 }
-                if let Some(line) = landed_session(ctx, base)
-                    .and_then(|key| session_of(ctx, &key))
-                    .and_then(|s| session_ended_line(&s, base, landed))
-                {
+                if let Some(line) = session_line(ctx, base, landed) {
                     outln!("{line}");
                 }
                 if let Some(line) = still_targets_line(&ctx.wc.config.target_ref, &target_ref) {
@@ -411,6 +408,12 @@ fn still_targets_line(wc_target: &str, landed_on: &str) -> Option<String> {
     })
 }
 
+/// What a land of `base` as `landed` did to the session `base` records.
+pub(super) fn session_line(ctx: &Ctx, base: ChangesetId, landed: ChangesetId) -> Option<String> {
+    let key = landed_session(ctx, base)?;
+    session_ended_line(&session_of(ctx, &key)?, base, landed)
+}
+
 /// The agent session the landed commit records: the server ends that
 /// session when its newest commit lands (ADR 0095), best effort.
 fn landed_session(ctx: &Ctx, base: ChangesetId) -> Option<String> {
@@ -553,7 +556,7 @@ fn resolving_names(ctx: &Ctx) -> String {
 /// Land, creating the ref only if asked to or if this is the first land onto
 /// `main` of an empty repository (ADR 0036). Returns whether the ref was
 /// created.
-fn land_creating(
+pub(super) fn land_creating(
     ctx: &mut Ctx,
     base: ChangesetId,
     target_ref: &str,
@@ -732,7 +735,7 @@ fn needs_review(e: &CliError) -> bool {
 /// paths wait for whom and which `OWNERS` files named them, without the
 /// HTTP status and request id (`--json` keeps both). Asks the server for the
 /// refused changeset's review status; without it, the server's own words.
-fn review_guidance(ctx: &Ctx, e: CliError, target_ref: &str) -> CliError {
+pub(super) fn review_guidance(ctx: &Ctx, e: CliError, target_ref: &str) -> CliError {
     if !needs_review(&e) {
         return e;
     }

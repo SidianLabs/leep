@@ -378,7 +378,7 @@ of the operator's and no server stores it
 | Command | Effect |
 |---|---|
 | `leep whoami` | The principal on the first line alone, then `kind`, `role`, `lineage` (root `>` ... `>` you, for a delegated identity), the grants (`refs`, `paths`: `any` when unrestricted; `checks`; `may review`, `may spawn`), `expires` (UTC and how long from now, or `never`), then what is known here: `server: URL (from --server \| LEEP_SERVER \| this working copy's .leep/config.json)`, `token: from SOURCE` (see below; `none` when no token is sent), `working copy: DIR, ref REF, base ID`, and the session key and model in force with where each comes from. When the server cannot be asked or refuses the token, it prints the local lines on stderr before the error, so the server asked and the token sent are always named. `--json` prints `GET /v1/whoami` plus `local: {server, server_source, token_source, token_file?, working_copy, target_ref, base, session, model}`. Works outside a working copy. |
-| `leep agent spawn NAME [--ttl D] [--role read\|write] [--ref P]... [--path P]... [--check C]... [--review] [--spawn] [--token-file F]` | Make `<you>/NAME` with at most your own grants (the server refuses wider ones). `--ttl` takes seconds or a number with `s`, `m`, `h` or `d`. Prints the grants and `token: ...` once; no server keeps it. The same identity works on every server that lists the operator's signing key. A server without the signing key spawns nothing (exit 1, `login_unavailable`). With `--token-file F` the token goes to a new file of mode 0600 instead (an existing file is refused before anything is made) and is printed nowhere. `--json` prints the answer, with `token` (or `token_file`). |
+| `leep agent spawn NAME [--ttl D] [--role read\|write] [--ref P]... [--path P]... [--check C]... [--review] [--spawn] [--token-file F]` | Make `<you>/NAME` with at most your own grants (the server refuses wider ones). `--ttl` takes seconds or a number with `s`, `m`, `h` or `d`. Prints the name, grants, expiry and `token: ...` once; no server keeps it. The same identity works on every server that lists the operator's signing key. A server without the signing key spawns nothing (exit 1, `login_unavailable`). With `--token-file F` the token goes to a new file of mode 0600 instead (an existing file is refused before anything is made) and is printed nowhere. `--json` prints the server's answer: `agent` (`name`, `grants`, `expires`), `lineage` and `token` (or `token_file`). |
 | `leep agent list [--all]` | Since ADR 0119 no server stores identities, so the server refuses (exit 1) and says so; `leep whoami` with a child's token shows its grants. |
 | `leep agent revoke NAME` | Refused likewise (exit 1): the operator revokes a name, and everything under it, in the tokens file's `signed.revoked`. Tokens are short-lived (an hour by default). |
 
@@ -759,6 +759,54 @@ changes: a.txt, new.txt`.
 answer of a land that had some; `error` is null unless they could not be
 moved.
 
+### Landing a branch as one changeset
+
+```sh
+leep switch review/x
+leep land --squash --ref main -m "area: what" -m "Why."     # or -F FILE
+```
+
+lands the branch as one changeset whose files are exactly those of the
+branch's head. `--ref` and a message are required. The changeset is made on
+the server from the branch's diff against its merge base with the target,
+and has that base as its parent: it holds the branch's changes and nothing
+else. The working copy's files are not read, so a stale copy cannot change
+what lands. Before anything is made, it refuses:
+
+| Refusal | Exit | What to do |
+|---|---|---|
+| Uncommitted changes, or a merge, pick or conflict in progress | 1 or 5 | finish them, or `leep stash` |
+| Local commits that are not on the branch | 1 | `leep land --ref BRANCH`, run the checks |
+| The branch has commits this copy lacks | 1 | `leep sync`, look at them |
+| With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
+| The target has moved, and the two have merged each other, or the branch has more than 64 changesets | 5 | the same; the branch's own changes cannot be told from the target's |
+| The branch changes no file | 6 | nothing to land |
+
+Then it compares the new changeset with the branch's head, and lands it only
+if no file differs.
+
+- **Credit and provenance.** `Co-Authored-By` trailers of the branch's
+  commits are copied, once each. `--trailer`, `--author`, `--sign`, the
+  `agent.*` flags and `commit.trailers` work as for `leep commit`.
+- **If the target has moved on**, the server rebases the changeset, as for
+  any land, so nothing that landed meanwhile is undone. A note names the
+  base, the head it was rebased onto and what landed: its files are not the
+  ones the checks ran on. `--exact` refuses instead. If it conflicts, nothing
+  lands (exit 5): merge the target into the branch, as above.
+- **A cherry-picked change** from the target counts as the branch's own. If
+  the target has reverted it since, landing the branch brings it back, as
+  merging the branch would.
+- **Afterwards** the working copy is on the landed changeset and targets the
+  ref it landed on. The branch is left as it was.
+- **Running it again** is safe. After a lost answer it sends the same land
+  again, which cannot land twice; after a refusal for review it uses the same
+  changeset, as long as the branch, the target and the message are the same.
+- **Reviews do not carry over.** The changeset is new, and it does not name
+  the ones it replaces. On a ref that requires reviews, have the squash
+  itself approved; the refusal prints its id.
+
+`--json` adds `squashed: {ref, head, changeset}` to the land's answer.
+
 ### After a switch that failed
 
 When `leep switch NAME` fails, the working copy still targets the ref it was
@@ -830,6 +878,13 @@ naming the local commits it would leave behind. `--discard`, which needs
 `--no-rebase`, syncs anyway and prints the abandoned base's id on stderr;
 `leep checkout ID` returns to it and `leep branch NAME ID` keeps it, until
 then no ref points at it.
+
+`leep switch` and `leep checkout` print the same kind of note when they leave
+a commit that is on no branch, and the working copy remembers the last 50.
+`leep branch --left` lists those still on no branch, each with the command
+that returns to it (`--json`: `left`, with `id`, `target_ref`, `timestamp` and
+`subject`). A commit that `leep reset` or `sync --discard` dropped is not
+listed.
 
 ## Conflict markers
 

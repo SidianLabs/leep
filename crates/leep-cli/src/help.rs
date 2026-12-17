@@ -45,6 +45,7 @@ Examples:
   leep land                             # onto the working copy's target ref
   leep land --ref release/1.0
   leep land --ref feature/x --create    # the ref does not exist yet
+  leep land --squash --ref main -m \"cli: x\" -m \"Why.\"   # the branch as one changeset
 After a `leep switch` that failed, a land must name its ref. With
 LEEP_LAND_REQUIRE_REF=1 or `leep config land.require-ref true`, always.
 Uncommitted changes are not landed; they stay in the working copy.

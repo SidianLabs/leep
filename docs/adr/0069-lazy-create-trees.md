@@ -94,6 +94,16 @@ diff) derives each changeset's tree once for all of them, and a node that
 was the cached ancestor a derivation started from, evicted meanwhile, is
 found by deriving again from stored trees.
 
+(Amended.) Both maps are bounded, and a changeset's root can stay cached
+after the entry of a directory it inherits from an unstored ancestor was
+pushed out. Such a node was answered as missing: a soak with small caches
+saw a search of an existing changeset return 404. A read that misses a
+node of unknown origin now climbs from it through the cached directories
+that name it to one whose origin is known, at the latest the root the read
+began with, and derives that changeset from stored trees
+(`Repo::lost_origin`). It does so only if that changeset's root is
+unstored, so a lost node of a stored tree is still reported missing.
+
 `Repo::derive_tree` walks first parents iteratively until a stored tree
 (or one derived earlier and still cached), at most `MAX_LAZY_CHAIN`, then
 builds each tree up the chain in memory with the create's own code,

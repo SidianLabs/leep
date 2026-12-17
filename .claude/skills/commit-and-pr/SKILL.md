@@ -96,13 +96,22 @@ help. Changes from outside contributors always get a maintainer review.
   `main` or ask for a review.
 - Answer review comments by landing more commits on the review ref.
 - **Squash and land**, never merge on GitHub. Once the checks pass:
-  1. Switch to the review ref's tip and require a clean status. Check
-     that the stack's base (the newest `main` changeset in the review
+  1. `leep switch review/<area>-<desc>`, then
+     `leep land --squash --ref main -F message.txt` (or `-m "<PR title>"
+     -m "<why>"`). Co-author trailers of the branch's commits are copied.
+     Use `--exact` for any change to gc, land, a store backend or the ref
+     log; the server's rebase is fine for the rest.
+     If it notes that `main` had moved, run the checks for what you touched
+     again on the landed changeset; on exit 5 nothing landed, so
+     `leep merge main`, land on the review ref, run the checks and try
+     again. Then go to step 4.
+  2. Only with a `leep` that has no `--squash`, do it by hand. Switch to the
+     review ref's tip and require a clean status. Check that the stack's base (the newest `main` changeset in the review
      ref's history) is the current `main` head, capturing that id. If
      it is not, `leep merge main`, land on the review ref, wait for
      green CI again, and start over. `leep reset` keeps the working files,
      so a squash on a moved base silently reverts other work.
-  2. Reset to the captured id (never the name `main`, which would be
+  3. Reset to the captured id (never the name `main`, which would be
      resolved again), commit, require an empty diff between the review ref
      and the squash, then land:
      ```sh
@@ -121,8 +130,8 @@ help. Changes from outside contributors always get a maintainer review.
      squash commit (its diff is only the review's changes) or refuses on a
      conflict (exit 5); on a conflict, `leep reset --hard --force "$x"`
      and start over from the merge.
-  3. Close the PR, if there is one, with the comment `Landed as <sha>`, the commit the mirror
+  4. Close the PR, if there is one, with the comment `Landed as <sha>`, the commit the mirror
      pushed to GitHub `main`.
-  4. Once the maintainer agrees, delete the review ref (`leep branch -D review/<area>-<desc>`); the
+  5. Once the maintainer agrees, delete the review ref (`leep branch -D review/<area>-<desc>`); the
      mirror deletes the GitHub branch.
 - Agent-written PRs carry the attribution described at the top of this skill.

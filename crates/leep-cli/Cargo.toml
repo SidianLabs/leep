@@ -30,9 +30,6 @@ sha2 = "0.10"
 flate2 = "1"
 tar = "0.4"
 
-[build-dependencies]
-serde_json.workspace = true
-
 [dev-dependencies]
 axum = "0.8"
 tempfile = "3"
