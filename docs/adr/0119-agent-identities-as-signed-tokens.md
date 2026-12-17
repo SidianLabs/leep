@@ -97,8 +97,24 @@ is left for that change.
 - A server without a signing key verifies agent tokens but spawns none:
   `/v1/agents` answers 404 `login_unavailable` there, as `/v1/auth/agent`
   does.
-- The reviewer roster is one row per delegated reviewer that ever reviewed
-  a repository; rows of expired tokens are skipped, not deleted, and at
-  most 4096 are read per judgement.
+- The reviewer roster is one row per delegated reviewer whose token is live
+  or expired less than a day ago. Each new row removes the older ones among
+  the next 100 keys, which are hashes, so no job scans the table. The day is
+  by the clock of the server that writes the new row, and assumes servers
+  over one database agree to within it: a writer more than a day ahead, or
+  one whose clock is later stepped back by more than a day, can remove the
+  row of a reviewer whose token is still live, and that reviewer's verdicts
+  then do not count until they post again. A day is far more than clocks
+  that are kept in step differ by, and costs only a day's rows. A row that
+  does not decode is never removed, and is read and skipped each time: a
+  newer server may have written it.
+- A judgement reads every live reviewer, however many, and once for all the
+  origins it compares (amended 2026-12-17; it read at most 4096 rows, again
+  for each origin, and none were removed). Medians on a local Postgres 16,
+  release build, with 1, 4096 and 10,000 live delegated reviewers: a land
+  onto a ref that requires review took 3, 14 and 33 ms, one that compares 16
+  reviewed origins 14, 136 and 352 ms, and listing 50 review requests 47,
+  454 and 1,058 ms. The last two look up each reviewer's verdict on each
+  changeset, so they grow with both.
 - Signed GitHub logins and their agents are still not reviewers for review
   policies (0117); only lineages under tokens-file entries are.

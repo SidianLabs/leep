@@ -1474,6 +1474,12 @@ async fn run_gc(
             "collect: fence rows of long-deleted blobs pruned: {}",
             r.fence_rows_pruned
         );
+        if r.finished_from_earlier > 0 {
+            outln!(
+                "collect: deletes an earlier run left unsettled, finished: {}",
+                r.finished_from_earlier
+            );
+        }
         if r.kept_derived_unknown > 0 {
             outln!(
                 "collect: kept as possibly live derived segments (a manifest does not \

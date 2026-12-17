@@ -1107,3 +1107,68 @@ async fn held_changeset_delete(sent: bool) {
         );
     }
 }
+
+/// A sweep killed after it announced a delete and before it made it leaves
+/// the changeset refusing writers, on its own and as a parent. The next
+/// collect, with no condemn before it (`--collect-only`), lets them go on.
+/// The sweep always did this; the test pins it beside the blob side, whose
+/// collect did not.
+#[tokio::test(start_paused = true)]
+async fn a_collect_alone_clears_the_delete_of_a_killed_sweep() {
+    for child in [false, true] {
+        let origin = tokio::time::Instant::now();
+        let shared: Arc<dyn MetaStore> = Arc::new(
+            leep_core::memory::MemoryMetaStore::new()
+                .with_lease_clock(Arc::new(move || origin.elapsed().as_millis() as i64)),
+        );
+        let blobs: Arc<dyn BlobStore> = Arc::new(leep_core::memory::MemoryBlobStore::new());
+        let plan = FaultPlan::new(1);
+        plan.script(
+            Op::DeleteChangesets,
+            1,
+            Fault::Delay(Duration::from_secs(40)),
+        );
+        let killed = Repo::new(
+            blobs.clone(),
+            Arc::new(FaultyMetaStore::new(shared.clone(), plan)),
+        );
+        let r = Repo::new(blobs, shared.clone());
+        let victim = try_commit(&r, None, "a", "1", None).await.unwrap();
+        let write = || async {
+            match child {
+                true => try_commit(&r, Some(victim), "b", "2", None).await,
+                false => try_commit(&r, None, "a", "1", None).await,
+            }
+        };
+        let (t, o) = (later(), opts());
+        let fence = o.fence.as_secs() as i64;
+        changeset_sweep::condemn(&r, &o, &TestClock::at(t))
+            .await
+            .unwrap();
+        tokio::time::sleep(o.fence).await;
+        let run = tokio::spawn({
+            let o = o.clone();
+            async move { changeset_sweep::collect(&killed, &o, &TestClock::at(t + fence + 1)).await }
+        });
+        let doom = || async { shared.get_derived(CS_DOOM, &victim.0).await.unwrap() };
+        while doom().await.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        assert_eq!(doom().await.unwrap().last(), Some(&0), "still announced");
+        assert!(shared.get_changeset(&victim).await.unwrap().is_some());
+
+        assert_eq!(write().await, None, "child {child}: refused until settled");
+
+        tokio::time::sleep(crate::gc_lease::GC_LEASE_TTL + Duration::from_secs(1)).await;
+        let clock = Ticking(t + fence + 62, tokio::time::Instant::now());
+        let report = changeset_sweep::collect(&r, &o, &clock).await.unwrap();
+        assert_eq!(report.deleted, 0, "child {child}: {report:?}");
+        assert_eq!(doom().await.unwrap().last(), Some(&1), "abandoned");
+        let id = write().await.expect("the writer goes on");
+        for id in [victim, id] {
+            assert!(shared.get_changeset(&id).await.unwrap().is_some());
+        }
+    }
+}
