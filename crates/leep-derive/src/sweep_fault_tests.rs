@@ -1111,6 +1111,8 @@ async fn held_changeset_delete(sent: bool) {
 /// A sweep killed after it announced a delete and before it made it leaves
 /// the changeset refusing writers, on its own and as a parent. The next
 /// collect, with no condemn before it (`--collect-only`), lets them go on.
+/// The sweep always did this; the test pins it beside the blob side, whose
+/// collect did not.
 #[tokio::test(start_paused = true)]
 async fn a_collect_alone_clears_the_delete_of_a_killed_sweep() {
     for child in [false, true] {
