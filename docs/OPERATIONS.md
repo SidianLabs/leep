@@ -1279,8 +1279,11 @@ case with anything outside `a-z 0-9 - _ .` as `-`: `Unit tests` becomes
   0091](adr/0091-known-good-refs-and-check-attestations.md)). `leep checks`
   shows them, and a known-good ref moves on those its policy names.
 - The mirror's Leep token needs each name in its `checks` grant, for example
-  `"checks": ["github.unit-tests", "github.lint"]`. A refused name is
-  counted, logged with the fix and tried again after ten minutes.
+  `"checks": ["github.unit-tests", "github.lint"]`. A refused result is
+  counted, logged with the server's reason and tried again no sooner than
+  ten minutes later.
+- No token may post a check on a changeset it created, so commits the mirror
+  itself imported from git (`--import`) show no GitHub checks in Leep.
 - The GitHub token needs `checks: read` and `statuses: read`.
 - GitHub names that map to one Leep name (`Lint` and `lint`) count as one
   check, which passes only when all of them did. This is logged once.

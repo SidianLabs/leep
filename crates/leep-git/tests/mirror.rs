@@ -97,6 +97,8 @@ struct Local {
     fail_posts_after: std::sync::Mutex<Option<usize>>,
     /// Checks posted, newest per (changeset, name), as the server keeps them.
     checks: std::sync::Mutex<BTreeMap<(ChangesetId, String), CheckEntry>>,
+    /// A changeset the mirror's own token made: no check is taken on it.
+    own: std::sync::Mutex<Option<ChangesetId>>,
     /// Check names the mirror's token may post (its `checks` grant).
     check_grant: std::sync::Mutex<Vec<String>>,
     /// Every accepted check post, oldest first.
@@ -127,6 +129,7 @@ impl Local {
             posted: std::sync::Mutex::new(Vec::new()),
             fail_posts_after: std::sync::Mutex::new(None),
             checks: Default::default(),
+            own: Default::default(),
             check_grant: Default::default(),
             check_posts: Default::default(),
         }
@@ -447,6 +450,9 @@ impl Leep for Local {
     }
 
     fn post_check(&self, id: ChangesetId, req: &PostCheckRequest) -> Result<CheckPost> {
+        if *self.own.lock().unwrap() == Some(id) {
+            return Ok(CheckPost::Refused("a changeset it created".into()));
+        }
         if !self.check_grant.lock().unwrap().contains(&req.check) {
             return Ok(CheckPost::Refused(format!(
                 "token \"mirror\" may not post check {:?}",
@@ -3098,4 +3104,26 @@ fn a_quiet_ref_costs_no_github_requests() {
     assert!(m.run_once());
     assert!(m.run_once());
     assert!(gh.pull("review/git-a").is_none(), "closed on landing");
+}
+
+/// An imported commit takes no checks from the mirror's token. The same
+/// check on another ref is still posted, and at once.
+#[test]
+fn a_check_refused_on_one_changeset_is_posted_on_the_others() {
+    let f = fixture();
+    let leep = Local::new();
+    let (c1, r1) = main_and_review(&leep, "review/git-a");
+    let gh = fake_github(&f);
+    *leep.check_grant.lock().unwrap() = vec!["github.lint".to_string()];
+    *leep.own.lock().unwrap() = Some(c1);
+    let mut m = mirror::Mirror::open(sync_config(&f, false, true), &leep).unwrap();
+    m.set_github(Box::new(SharedGitHub(gh.clone())));
+    assert!(m.run_once());
+    for branch in ["main", "review/git-a"] {
+        let sha = remote_head(&f, &format!("refs/heads/{branch}")).unwrap();
+        gh.check(&sha, "lint", GhCheckState::Pass);
+    }
+    assert!(m.run_once());
+    let posted: Vec<_> = leep.checks.lock().unwrap().keys().cloned().collect();
+    assert_eq!(posted, [(r1, "github.lint".to_string())]);
 }

@@ -29,7 +29,7 @@ use super::github::{leep_check_name, GhCheckState, GitHubConfig, NewPull, Pull};
 use super::pace::Pace;
 use super::{log, CheckPost, Mirror};
 
-/// How long a check name the server refused is left before trying again
+/// How long a result the server refused is left before trying again
 /// (a token reload may have granted it meanwhile).
 const REFUSED_RETRY: Duration = Duration::from_secs(600);
 /// Changesets listed in a pull request body.
@@ -445,7 +445,7 @@ impl Mirror<'_> {
             }
             if self
                 .refused_checks
-                .get(&check)
+                .get(&(l, check.clone()))
                 .is_some_and(|until| Instant::now() < *until)
             {
                 continue;
@@ -458,7 +458,7 @@ impl Mirror<'_> {
             };
             match self.leep.post_check(l, &req)? {
                 CheckPost::Posted => {
-                    self.refused_checks.remove(&check);
+                    self.refused_checks.remove(&(l, check.clone()));
                     let counts = &mut self.refs[i].st.github_checks;
                     match outcome {
                         Outcome::Pass => counts.passed += 1,
@@ -472,11 +472,12 @@ impl Mirror<'_> {
                 }
                 CheckPost::Refused(why) => {
                     self.refs[i].st.github_checks.refused += 1;
+                    let now = Instant::now();
+                    self.refused_checks.retain(|_, until| *until > now);
                     self.refused_checks
-                        .insert(check.clone(), Instant::now() + REFUSED_RETRY);
+                        .insert((l, check.clone()), now + REFUSED_RETRY);
                     log(format!(
-                        "{name}: the server refused Leep check {check} (from GitHub {}): {why}; \
-                         give the mirror token a checks grant that names it",
+                        "{name}: the server refused Leep check {check} (from GitHub {}): {why}",
                         f.members.join(", ")
                     ));
                 }

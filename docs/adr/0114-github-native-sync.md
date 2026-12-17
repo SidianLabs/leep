@@ -68,7 +68,9 @@ mended by the next one.
   0091, and ADR 0112 for a delegated token: a child's grant is never wider
   than its parent's). A refusal is counted
   (`leep_mirror_github_checks_total{result="refused"}`), logged with the
-  fix, and that name is not tried again for ten minutes.
+  server's reason, and not tried again for ten minutes. A refusal counts
+  for one changeset: the server takes no check from the token that made the
+  changeset (an import), which says nothing about the other refs.
 
 ### How often GitHub is asked
 GitHub allows a token 5,000 requests an hour, shared with everything else

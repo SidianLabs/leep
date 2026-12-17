@@ -891,8 +891,10 @@ pub struct Mirror<'a> {
     collisions_told: std::collections::BTreeSet<String>,
     /// The pause of GitHub requests was logged, so it is once each.
     github_pause_told: bool,
-    /// Check names the server refused, and when to try them again.
-    refused_checks: BTreeMap<String, Instant>,
+    /// Results the server refused, and when to try them again. By changeset
+    /// too: it refuses any check on a changeset the mirror's own token made
+    /// (an import), which says nothing about the others.
+    refused_checks: BTreeMap<(ChangesetId, String), Instant>,
     _lock: std::fs::File,
 }
 
