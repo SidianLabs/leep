@@ -440,6 +440,7 @@ mod tests {
                 token: None,
                 author: None,
                 commit: Default::default(),
+                land: Default::default(),
             },
         )
         .unwrap()

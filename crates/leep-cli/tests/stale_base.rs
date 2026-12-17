@@ -103,6 +103,7 @@ fn status_on_a_base_ahead_of_its_target_has_no_behind() {
     let st = leep.json(wc.path(), &["status"]);
     assert_eq!(st["on_target"], false, "{st}");
     assert_eq!(st["ahead"], 1, "{st}");
+    assert!(st.get("ahead_not_on_main").is_none(), "{st}");
     assert!(st.get("behind").is_none(), "{st}");
     let out = leep.ok(wc.path(), &["status"]);
     assert!(out.contains("base is 1 commit ahead of main\n"), "{out}");
@@ -187,4 +188,56 @@ fn sync_discard_needs_no_rebase() {
     let out = leep.run(wc.path(), &["sync", "--discard"]);
     assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
     assert_eq!(base_of(&leep, wc.path()), local);
+}
+
+#[test]
+fn status_on_a_branch_counts_what_main_lacks() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let root = mock.seed(None, &file("0\n"), &[]);
+    let own = |parent, body| mock.seed(Some(parent), &[("b.txt", body, FileKind::Regular)], &[]);
+    let old_tip = own(root, "mine\n");
+    let mut main = root;
+    for body in ["1\n", "2\n", "3\n"] {
+        main = mock.seed(Some(main), &file(body), &[]);
+    }
+    let rebased = own(main, "mine\n");
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.refs.insert("main".into(), main);
+        d.refs.insert("review/x".into(), old_tip);
+    }
+    let wc = tempfile::tempdir().unwrap();
+    let w = wc.path();
+    leep.ok(
+        w,
+        &["--server", &mock.url, "init", "--ref", "review/x", "."],
+    );
+
+    leep.ok(w, &["checkout", &rebased.to_string()]);
+    let out = leep.ok(w, &["status"]);
+    assert!(
+        out.contains("base is 4 commits ahead (1 not on main), 1 commit behind review/x"),
+        "{out}"
+    );
+    let st = leep.json(w, &["status"]);
+    assert_eq!(st["ahead"], 4, "{st}");
+    assert_eq!(st["ahead_not_on_main"], 1, "{st}");
+
+    leep.ok(w, &["checkout", "main"]);
+    let out = leep.ok(w, &["status"]);
+    assert!(out.contains("3 commits ahead (all on main),"), "{out}");
+
+    // Nothing to tell apart: every commit ahead is the branch's own.
+    mock.data
+        .lock()
+        .unwrap()
+        .refs
+        .insert("review/x".into(), main);
+    leep.ok(w, &["checkout", &rebased.to_string()]);
+    let out = leep.ok(w, &["status"]);
+    assert!(
+        out.contains("base is 1 commit ahead of review/x\n"),
+        "{out}"
+    );
 }

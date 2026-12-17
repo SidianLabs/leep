@@ -25,6 +25,13 @@ mod repair;
 mod sweep_cli;
 mod upgrade_cli;
 
+/// Which store settings came from neither a flag nor the environment.
+#[derive(Clone, Copy, Debug, Default)]
+struct DefaultStores {
+    meta: bool,
+    blobs: bool,
+}
+
 #[derive(Parser)]
 #[command(version = leep_core::build_version!(), about = "Leep HTTP server")]
 struct Args {
@@ -47,6 +54,9 @@ struct Args {
         default_value = "file://./leep-data/blobs"
     )]
     blobs: String,
+    /// Whether `meta` and `blobs` are the built-in defaults, set by nobody.
+    #[arg(skip)]
+    default_stores: DefaultStores,
     /// Refuse to start (or run gc, derive-search) when schema migrations are
     /// pending, instead of applying them; run `leep-server migrate` first. A
     /// database newer than this binary is refused either way.
@@ -991,7 +1001,8 @@ enum Cmd {
     /// snapshot first, then the blobs the backup lacks, then a check that
     /// every blob the snapshot needs was copied (ADR 0026). Uses --meta and
     /// --blobs as the source. Exit status 0 sealed and clean, 1 sealed but
-    /// the check found problems, 2 could not run.
+    /// the check found problems, 2 could not run (nothing sealed), 3 sealed
+    /// and clean but --metrics-file could not be written.
     Backup(backup_cli::BackupArgs),
     /// Restore a backup into empty stores (--meta and --blobs); refuses a
     /// non-empty target unless --force, and a backup from a newer schema.
@@ -2158,7 +2169,61 @@ where
 {
     let mut cmd = cli();
     let matches = cmd.try_get_matches_from_mut(argv)?;
-    <Args as clap::FromArgMatches>::from_arg_matches(&matches).map_err(|e| e.format(&mut cmd))
+    let unset = |id| matches.value_source(id) == Some(clap::parser::ValueSource::DefaultValue);
+    let default_stores = DefaultStores {
+        meta: unset("meta"),
+        blobs: unset("blobs"),
+    };
+    let mut args = <Args as clap::FromArgMatches>::from_arg_matches(&matches)
+        .map_err(|e| e.format(&mut cmd))?;
+    args.default_stores = default_stores;
+    Ok(args)
+}
+
+/// Fail when a subcommand would open a default store that is not here. The
+/// defaults suit a server tried out in a directory; a command run without
+/// the server's settings (from cron, say) would name a path nobody chose.
+fn check_settings(args: &Args) -> anyhow::Result<()> {
+    let needs_blobs = match &args.command {
+        // The server creates its stores, `restore` fills new ones, and the
+        // others open none.
+        None | Some(Cmd::Restore(_) | Cmd::BackupVerify(_)) => return Ok(()),
+        Some(Cmd::HashToken | Cmd::GenToken { .. } | Cmd::GenSigningKey { .. }) => return Ok(()),
+        // `migrate` may create the database, in a directory that exists.
+        Some(Cmd::Migrate { .. }) => {
+            if args.default_stores.meta && !std::path::Path::new("./leep-data").is_dir() {
+                anyhow::bail!(missing_settings("LEEP_META is"));
+            }
+            return Ok(());
+        }
+        Some(Cmd::CompactChangesets { .. } | Cmd::Notes { .. }) => false,
+        Some(
+            Cmd::Gc { .. }
+            | Cmd::Repack(_)
+            | Cmd::DeriveSearch { .. }
+            | Cmd::Verify(_)
+            | Cmd::Repair(_)
+            | Cmd::Backup(_)
+            | Cmd::UpgradeIndex(_),
+        ) => true,
+    };
+    let meta = args.default_stores.meta && !std::path::Path::new("./leep-data/meta.db").exists();
+    let blobs = needs_blobs
+        && args.default_stores.blobs
+        && !std::path::Path::new("./leep-data/blobs").is_dir();
+    match (meta, blobs) {
+        (false, false) => Ok(()),
+        (true, false) => anyhow::bail!(missing_settings("LEEP_META is")),
+        (false, true) => anyhow::bail!(missing_settings("LEEP_BLOBS is")),
+        (true, true) => anyhow::bail!(missing_settings("LEEP_META and LEEP_BLOBS are")),
+    }
+}
+
+fn missing_settings(which: &str) -> String {
+    format!(
+        "{which} not set, and there is no default store (./leep-data) in this directory; run \
+         this with the server's settings (its environment file), or pass --meta and --blobs"
+    )
 }
 
 /// Colour text logs only on a terminal: escapes in a log file or a
@@ -2274,6 +2339,17 @@ async fn run() -> anyhow::Result<()> {
         args.derive_cache_bytes,
         std::sync::atomic::Ordering::Relaxed,
     );
+    if let Err(e) = check_settings(&args) {
+        // These report "could not run" as 2.
+        if matches!(
+            args.command,
+            Some(Cmd::Verify(_) | Cmd::Repair(_) | Cmd::Backup(_) | Cmd::UpgradeIndex(_))
+        ) {
+            eprintln!("error: {e:#}");
+            std::process::exit(backup_cli::EXIT_COULD_NOT_RUN);
+        }
+        return Err(e);
+    }
     match args.command {
         Some(Cmd::Migrate { dry_run, status }) => {
             return run_migrate(&args.meta, dry_run, status).await

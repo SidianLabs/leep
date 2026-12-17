@@ -9,7 +9,7 @@ use common::Mock;
 use leep_cli::cache::Cache;
 use leep_cli::commands::amend::{self, AmendArgs};
 use leep_cli::commands::branch::{self, SwitchArgs};
-use leep_cli::commands::checkout::{sync, SyncArgs};
+use leep_cli::commands::checkout::{checkout, sync, CheckoutArgs, SyncArgs};
 use leep_cli::commands::commit::{self, CommitArgs};
 use leep_cli::commands::init::{self, InitArgs};
 use leep_cli::commands::land::{self, LandArgs};
@@ -1633,4 +1633,280 @@ fn switch_create_at_the_base_keeps_uncommitted_changes() {
     assert!(!env.mock.data.lock().unwrap().refs.contains_key("topic3"));
     assert_eq!(ctx.wc.config.target_ref, "topic2");
     assert_eq!(read(&ctx, "a.txt"), "a edited\n");
+}
+
+// ---- a land after a switch that failed ----
+
+fn switch_args(name: &str, create: bool) -> SwitchArgs {
+    SwitchArgs {
+        name: name.into(),
+        rev: None,
+        create,
+    }
+}
+
+fn land_on(target_ref: Option<&str>) -> LandArgs {
+    LandArgs {
+        target_ref: target_ref.map(Into::into),
+        create: false,
+    }
+}
+
+/// A working copy on main with a landed-ready commit, made after a switch
+/// to `review/x` failed.
+fn after_failed_switch(env: &mut Env) -> Ctx {
+    seed_two(env);
+    let mut ctx = env.wc();
+    branch::switch(&mut ctx, &switch_args("review/x", false)).unwrap_err();
+    let mut ctx = env.reopen(&ctx);
+    assert_eq!(ctx.wc.state.failed_switch.as_deref(), Some("review/x"));
+    write(&ctx, "a.txt", "mine\n");
+    commit::run(&mut ctx, &commit_args("m")).unwrap();
+    env.reopen(&ctx)
+}
+
+#[test]
+fn a_plain_land_after_a_failed_switch_is_refused() {
+    let mut env = Env::new();
+    let mut ctx = after_failed_switch(&mut env);
+    let head = env.main();
+
+    let e = land::run(&mut ctx, &land_on(None)).unwrap_err();
+    assert_eq!(
+        e.hint(),
+        Some(
+            "retry `leep switch review/x`, or name the ref if you mean it: `leep land --ref main`"
+        )
+    );
+    assert_eq!(
+        user_err(e),
+        "the last switch, to review/x, failed, so this would land on main"
+    );
+    assert_eq!(env.main(), head, "nothing landed");
+    // It still holds on a second try.
+    let mut ctx = env.reopen(&ctx);
+    assert!(land::run(&mut ctx, &land_on(None)).is_err());
+
+    // Naming the target settles it, for later plain lands too.
+    assert_eq!(land::run(&mut ctx, &land_on(Some("main"))).unwrap(), 0);
+    assert_ne!(env.main(), head);
+    let mut ctx = env.reopen(&ctx);
+    assert_eq!(ctx.wc.state.failed_switch, None);
+    write(&ctx, "a.txt", "more\n");
+    commit::run(&mut ctx, &commit_args("m2")).unwrap();
+    assert_eq!(land::run(&mut ctx, &land_on(None)).unwrap(), 0);
+}
+
+#[test]
+fn landing_elsewhere_by_name_keeps_the_guard_for_a_plain_land() {
+    let mut env = Env::new();
+    let mut ctx = after_failed_switch(&mut env);
+    let head = env.main();
+    env.mock
+        .data
+        .lock()
+        .unwrap()
+        .refs
+        .insert("review/y".into(), head);
+    assert_eq!(land::run(&mut ctx, &land_on(Some("review/y"))).unwrap(), 0);
+    assert!(land::run(&mut ctx, &land_on(None)).is_err());
+    assert_eq!(env.main(), head);
+}
+
+#[test]
+fn a_later_switch_clears_the_failed_one() {
+    let mut env = Env::new();
+    let mut ctx = after_failed_switch(&mut env);
+    branch::switch(&mut ctx, &switch_args("review/x", true)).unwrap();
+    assert_eq!(env.reopen(&ctx).wc.state.failed_switch, None);
+    assert_eq!(land::run(&mut ctx, &land_on(None)).unwrap(), 0);
+
+    // Failing to switch to the ref it is already on leaves no doubt.
+    branch::switch(&mut ctx, &switch_args("gone", false)).unwrap_err();
+    write(&ctx, "a.txt", "dirty\n");
+    branch::switch(&mut ctx, &switch_args("review/x", false)).unwrap_err();
+    assert_eq!(env.reopen(&ctx).wc.state.failed_switch, None);
+}
+
+#[test]
+fn a_failed_switch_saves_nothing_but_the_record() {
+    let mut env = Env::new();
+    seed_two(&env);
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "edited\n");
+    let (before, changed) = (ctx.wc.state.clone(), changes(&ctx));
+    // Refused for the uncommitted change; the branch exists.
+    let head = env.main();
+    env.mock
+        .data
+        .lock()
+        .unwrap()
+        .refs
+        .insert("review/x".into(), head);
+    let e = branch::switch(&mut ctx, &switch_args("review/x", false)).unwrap_err();
+    assert!(user_err(e).contains("uncommitted changes"));
+    let mut saved = saved_state(&ctx.wc.root, &before);
+    assert_eq!(saved.failed_switch.take().as_deref(), Some("review/x"));
+    assert_eq!(saved, before);
+    assert_eq!(changes(&ctx), changed);
+}
+
+// ---- land with uncommitted changes ----
+
+fn land_main(ctx: &mut Ctx) -> Result<i32, CliError> {
+    let args = LandArgs {
+        target_ref: None,
+        create: false,
+    };
+    land::run(ctx, &args)
+}
+
+/// A commit to b.txt, then an uncommitted edit to a.txt and a new file.
+fn commit_then_edit(ctx: &mut Ctx) -> ChangesetId {
+    write(ctx, "b.txt", "b committed\n");
+    commit::run(ctx, &commit_args("b")).unwrap();
+    write(ctx, "a.txt", "a edited\n");
+    write(ctx, "new.txt", "new\n");
+    ctx.wc.state.base.unwrap()
+}
+
+fn edits() -> [(String, Change); 2] {
+    [
+        ("a.txt".to_string(), Change::Modified),
+        ("new.txt".to_string(), Change::Added),
+    ]
+}
+
+#[test]
+fn a_fast_forward_land_leaves_uncommitted_changes_alone() {
+    let mut env = Env::new();
+    seed_two(&env);
+    let mut ctx = env.wc();
+    let base = commit_then_edit(&mut ctx);
+    assert_eq!(land_main(&mut ctx).unwrap(), 0);
+    assert_eq!(env.main(), base);
+    assert_eq!(changes(&ctx), edits());
+    assert_eq!(read(&ctx, "a.txt"), "a edited\n");
+    assert_eq!(snapshots(&env, "land"), 0, "nothing had to move");
+    assert!(!env.mock.data.lock().unwrap().files[&base].contains_key("new.txt"));
+}
+
+#[test]
+fn a_rebased_land_carries_uncommitted_changes_along() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    let base = commit_then_edit(&mut ctx);
+    env.mock
+        .seed(Some(cs1), &[("c.txt", "c\n", FileKind::Regular)], &[]);
+    assert_eq!(land_main(&mut ctx).unwrap(), 0);
+
+    let landed = env.main();
+    assert_ne!(landed, base);
+    assert_eq!(ctx.wc.state.base, Some(landed));
+    assert_eq!(read(&ctx, "c.txt"), "c\n");
+    assert_eq!(read(&ctx, "a.txt"), "a edited\n");
+    assert_eq!(changes(&ctx), edits());
+    assert_eq!(changes(&env.reopen(&ctx)), edits());
+    // The rest can be committed and landed as usual.
+    commit::run(&mut ctx, &commit_args("rest")).unwrap();
+    assert_eq!(land_main(&mut ctx).unwrap(), 0);
+    assert_eq!(env.main(), ctx.wc.state.base.unwrap());
+}
+
+#[test]
+fn a_rebased_land_marks_uncommitted_changes_that_conflict() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    commit_then_edit(&mut ctx);
+    env.mock.seed(
+        Some(cs1),
+        &[("a.txt", "a theirs\n", FileKind::Regular)],
+        &[],
+    );
+    assert_eq!(land_main(&mut ctx).unwrap(), 0, "the land itself is done");
+
+    assert_eq!(ctx.wc.state.base, Some(env.main()));
+    let a = read(&ctx, "a.txt");
+    assert!(
+        a.contains("<<<<<<<") && a.contains("a edited") && a.contains("a theirs"),
+        "{a}"
+    );
+    assert_eq!(changes(&ctx)[0], ("a.txt".to_string(), Change::Conflicted));
+    assert_eq!(read(&ctx, "new.txt"), "new\n");
+}
+
+#[test]
+fn a_land_whose_edits_cannot_follow_still_succeeds() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    let base = commit_then_edit(&mut ctx);
+    env.mock
+        .seed(Some(cs1), &[("c.txt", "c\n", FileKind::Regular)], &[]);
+    env.mock.data.lock().unwrap().fail_rebase = true;
+    assert_eq!(land_main(&mut ctx).unwrap(), 0);
+    let landed = env.main();
+    assert_ne!(landed, base);
+    assert_eq!(ctx.wc.state.base, Some(base));
+    assert_eq!(changes(&ctx), edits());
+
+    // The way out the warning names.
+    env.mock.data.lock().unwrap().fail_rebase = false;
+    stash_push(&mut ctx, None).unwrap();
+    let args = CheckoutArgs {
+        rev: landed.to_string(),
+        prefixes: vec![],
+        add_prefixes: vec![],
+        force: false,
+    };
+    checkout(&mut ctx, &args).unwrap();
+    stash_cmd(&mut ctx, StashCmd::Pop(IndexArg { index: None })).unwrap();
+    assert_eq!(ctx.wc.state.base, Some(landed));
+    assert_eq!(changes(&ctx), edits());
+}
+
+#[test]
+fn a_conflicted_land_with_uncommitted_changes_touches_nothing() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    let base = commit_then_edit(&mut ctx);
+    let head = env.mock.seed(
+        Some(cs1),
+        &[("b.txt", "b theirs\n", FileKind::Regular)],
+        &[],
+    );
+    let m = conflict_err(land_main(&mut ctx).unwrap_err());
+    assert!(
+        m.contains("conflicts in b.txt") && m.contains("a.txt, new.txt"),
+        "{m}"
+    );
+    assert_eq!(env.main(), head);
+    assert_eq!(ctx.wc.state.base, Some(base));
+    assert!(ctx.wc.state.resolving.is_none());
+    assert_eq!(read(&ctx, "b.txt"), "b committed\n");
+    assert_eq!(changes(&ctx), edits());
+
+    // Set aside, the same land writes its markers.
+    stash_push(&mut ctx, None).unwrap();
+    assert_eq!(land_main(&mut ctx).unwrap(), 5);
+    assert!(read(&ctx, "b.txt").contains("<<<<<<<"));
+}
+
+#[test]
+fn a_land_with_only_uncommitted_changes_is_refused() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "a edited\n");
+    // With the base at the ref's head, and behind it.
+    for _ in 0..2 {
+        let m = user_err(land_main(&mut ctx).unwrap_err());
+        assert!(m.contains("nothing to land"), "{m}");
+        env.mock
+            .seed(Some(cs1), &[("c.txt", "c\n", FileKind::Regular)], &[]);
+    }
+    assert_eq!(changes(&ctx), [("a.txt".to_string(), Change::Modified)]);
 }

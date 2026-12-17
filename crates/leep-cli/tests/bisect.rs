@@ -394,6 +394,8 @@ fn reset_restores_the_start_and_commit_refuses_meanwhile() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("a.txt"));
     ok(&wc.run(&["restore", "a.txt"]));
+    // A switch that fails meanwhile is forgotten once reset sets the target.
+    assert_eq!(wc.run(&["switch", "gone"]).status.code(), Some(4));
 
     let v = wc.json(&["bisect", "reset"]);
     assert_eq!(id_of(&v["base"]), c[8]);
@@ -410,7 +412,10 @@ fn reset_restores_the_start_and_commit_refuses_meanwhile() {
     std::fs::remove_file(wc.path().join("new.txt")).unwrap();
     // Committing works again.
     std::fs::write(wc.path().join("b.txt"), "b\n").unwrap();
-    ok(&wc.run(&["commit", "-m", "after bisect"]));
+    let out = wc.run(&["commit", "-m", "after bisect"]);
+    ok(&out);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("last switch"));
+    ok(&wc.run(&["land"]));
 }
 
 #[test]

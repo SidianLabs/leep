@@ -392,6 +392,9 @@ fn reset(ctx: &mut Ctx) -> Result<i32> {
         ctx.wc.config.target_ref = bs.original_ref.clone();
         ctx.wc.save_config()?;
     }
+    if ctx.wc.state.failed_switch.take().is_some() {
+        ctx.wc.save_state()?;
+    }
     BisectState::remove(&ctx.wc.root)?;
     if ctx.json {
         print_json(&serde_json::json!({

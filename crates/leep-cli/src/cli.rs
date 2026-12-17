@@ -135,6 +135,10 @@ pub enum Command {
     Blame(history::BlameArgs),
     /// Summarize which agents and authors made the changesets.
     Provenance(history::ProvenanceArgs),
+    /// Print the newest changeset that two revisions both have in their
+    /// history.
+    #[command(after_help = help::MERGE_BASE)]
+    MergeBase(history::MergeBaseArgs),
     /// List refs.
     Refs,
     /// Show how refs moved: who, when, and from where to where.
@@ -670,6 +674,7 @@ fn run_with(
             | Command::Blame(_)
             | Command::Search(_)
             | Command::Provenance(_)
+            | Command::MergeBase(_)
             | Command::Refs
             | Command::Reflog(_)
             | Command::Undo(_)
@@ -750,7 +755,10 @@ fn run_with(
         Command::Rebase(a) => rebase::run(&mut ctx, a),
         Command::CherryPick(a) => pick::cherry_pick(&mut ctx, a),
         Command::Revert(a) => pick::revert(&mut ctx, a),
-        Command::Land(a) => land::run(&mut ctx, a),
+        Command::Land(a) => {
+            land::check_ref_named(&ctx.wc, a)?;
+            land::run(&mut ctx, a)
+        }
         Command::Sync(a) => checkout::sync(&mut ctx, a),
         Command::Branch(a) => branch::branch(&ctx, a),
         Command::Switch(a) => branch::switch(&mut ctx, a),
@@ -768,6 +776,7 @@ fn read_only_cmd(cmd: &Command, r: &Remote) -> Result<i32> {
         Command::Blame(a) => history::blame(r, a),
         Command::Search(a) => search::run(r, a),
         Command::Provenance(a) => history::provenance(r, a),
+        Command::MergeBase(a) => history::merge_base(r, a),
         Command::Refs => history::refs(r),
         Command::Reflog(a) => reflog::reflog(r, a),
         Command::Undo(a) => reflog::undo(r, a),

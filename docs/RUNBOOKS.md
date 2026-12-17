@@ -1969,8 +1969,8 @@ its check passes or was skipped: unchecked (`--no-check`) runs count, shown by
 unless given `--accept-failed-check`, so if every backup skips the check this
 alert does not track a recovery point restore accepts by default; alert on
 `leep_backup_last_checked_success_timestamp_seconds` instead (it moves only
-when the check ran and passed). A run that exits 2 (nothing sealed) writes nothing, so staleness is
-how that failure shows. `absent()` also catches a backup that never succeeded, or a
+when the check ran and passed). A run that exits 2 (nothing sealed) or 3 (sealed, but this file could not be
+written) writes nothing, so staleness is how those failures show. `absent()` also catches a backup that never succeeded, or a
 textfile collector that is not reading the file.
 
 **Impact.** None for users. Your recovery point (RPO) is the last good snapshot, and
@@ -1985,9 +1985,14 @@ grows by the hour; a disaster now loses everything since.
    say whether it is read).
 2. Is the job running, and what did it say? Cron logs, and the job's own output.
    Exit status 0 sealed and clean, 1 sealed but the check found problems
-   ([LeepBackupCheckFailed](#leepbackupcheckfailed)), 2 could not run. Run it by hand:
+   ([LeepBackupCheckFailed](#leepbackupcheckfailed)), 2 could not run, 3 sealed and
+   clean but the metrics file was not written (the backup is good; fix the path).
+   Run it by hand:
    `leep-server backup --out /backups/leep --metrics-file /var/lib/node_exporter/textfile/leep_backup.prom`.
 3. Messages of a run that could not run (`error:` on stderr):
+   - `LEEP_META and LEEP_BLOBS are not set`: the job runs without the server's
+     settings; see [Cron wrappers](#cron-wrappers);
+   - `cannot write --metrics-file PATH`: its directory is missing or not writable;
    - `metadata database PATH does not exist (backup never creates one)` or `blob
      directory DIR does not exist (backup never creates one)`: wrong `LEEP_META` or
      `LEEP_BLOBS` in the cron environment;
@@ -2002,7 +2007,7 @@ grows by the hour; a disaster now loses everything since.
      supported`;
    - errors from `starting the snapshot read`, `copying rows`, `creating the
      snapshot file` (database, permissions, scratch space: `TMPDIR` needs room for
-     the metadata), or `writing PATH` (the metrics file);
+     the metadata);
    - blob copy errors (S3 credentials, permissions on `--out`, a full disk).
 4. Free space and permissions where `--out` lives: `df -h /backups`.
 5. The newest sealed snapshot: `ls /backups/leep/snapshots | tail -3` and `jq

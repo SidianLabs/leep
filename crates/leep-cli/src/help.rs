@@ -21,11 +21,12 @@ Examples:
 pub const DIFF: &str = "\
 Examples:
   leep diff                             # uncommitted changes
+  leep diff src docs/x.md               # only these paths (relative to here)
   leep diff 2a954d8ef7c7                # what one changeset changed (against its first parent)
   leep diff main feature                # two revisions, computed on the server
   leep diff 2a954d8e 30f9056d --no-renames
   leep diff --stat main feature         # per-file line counts, as git diff --stat
-  leep diff 2a954d8e -- src docs/x.md   # only these paths (relative to here)";
+  leep diff 2a954d8e -- src docs/x.md   # after --, everything is a path";
 
 pub const COMMIT: &str = "\
 Examples:
@@ -43,6 +44,9 @@ Examples:
   leep land                             # onto the working copy's target ref
   leep land --ref release/1.0
   leep land --ref feature/x --create    # the ref does not exist yet
+After a `leep switch` that failed, a land must name its ref. With
+LEEP_LAND_REQUIRE_REF=1 or `leep config land.require-ref true`, always.
+Uncommitted changes are not landed; they stay in the working copy.
 Exit 5 means conflicts: resolve them, `leep commit`, then `leep land` again.
 That commit records the changesets it replaces in `leep.rebased_from`.";
 
@@ -163,6 +167,7 @@ Examples:
   leep config --global author \"Ada Lovelace <ada@example.com>\"
   leep config author                    # the author in effect, and where it comes from
   leep config --unset author
+  leep config land.require-ref true     # refuse a `leep land` without --ref
 The author of a new changeset is the first of: --author, LEEP_AUTHOR, this
 working copy's setting, the --global one, git's user.name and user.email,
 the login name, the server's name for the token.";
@@ -299,6 +304,13 @@ Examples:
 `leep session start` and `leep context` in one: declare the session, then
 show the context for its title, scope and claims.";
 
+pub const MERGE_BASE: &str = "\
+Examples:
+  leep merge-base main review/x         # where the two parted
+  leep merge-base main @                # is main's head in my history?
+It prints one full changeset id, and exits 4 when the two share no history.
+A is in B's history when the answer is A itself.";
+
 /// Shown under the top-level help; the full contract is docs/CLI.md.
 pub const EXIT_CODES: &str = "\
 Exit codes (ADR 0034):
@@ -346,6 +358,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "last-change",
             "search",
             "provenance",
+            "merge-base",
             "refs",
             "reflog",
         ],

@@ -30,6 +30,27 @@ pub struct Config {
     /// Defaults for `leep commit`, edited by hand.
     #[serde(default, skip_serializing_if = "CommitConfig::is_empty")]
     pub commit: CommitConfig,
+    /// Set by `leep config land.require-ref`.
+    #[serde(default, skip_serializing_if = "LandConfig::is_empty")]
+    pub land: LandConfig,
+}
+
+/// `land` in `.leep/config.json` and in the user config file.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandConfig {
+    /// Refuse a `leep land` without `--ref`. `None` leaves it to the level
+    /// below, so a working copy can turn off what the user config turns on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_ref: Option<bool>,
+    /// Keys this version does not know, kept when the file is rewritten.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
+}
+
+impl LandConfig {
+    pub fn is_empty(&self) -> bool {
+        self.require_ref.is_none() && self.other.is_empty()
+    }
 }
 
 /// `commit` in `.leep/config.json`.
@@ -58,6 +79,7 @@ impl std::fmt::Debug for Config {
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("author", &self.author)
             .field("commit", &self.commit)
+            .field("land", &self.land)
             .finish()
     }
 }
@@ -215,6 +237,13 @@ pub struct State {
     /// `Leep-Session` when `LEEP_AGENT_SESSION` is not set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// The branch the last `leep switch` asked for and did not reach, so the
+    /// target is still the old one. In a script that ran on, a plain `leep
+    /// land` would land there; it refuses while this is set. Cleared by
+    /// whatever settles the target: a switch, a bisect reset, or a land that
+    /// names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_switch: Option<String>,
 }
 
 /// See [`State::resolving`]. The commit made on `onto` records `from` as
@@ -592,6 +621,7 @@ mod tests {
                 token: None,
                 author: None,
                 commit: Default::default(),
+                land: Default::default(),
             },
         )
         .unwrap();
@@ -691,6 +721,7 @@ mod tests {
                 token: None,
                 author: None,
                 commit: Default::default(),
+                land: Default::default(),
             },
         )
         .unwrap();
@@ -744,6 +775,7 @@ mod tests {
                 token: Some("s3cret".into()),
                 author: None,
                 commit: Default::default(),
+                land: Default::default(),
             },
         )
         .unwrap();
