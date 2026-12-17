@@ -42,6 +42,22 @@ person gets a human token named after their lowercased login, with role
 GitHub token is discarded by both sides. `--with-token` and `--paste`
 remain, for CI and servers without a GitHub app.
 
+The GitHub token must have been issued to the operator's own app (amended
+2026-12-17): GitHub's answer to `/user` names the app in
+`X-OAuth-Client-Id`, and the server refuses the login unless that is
+`github.client_id`. It costs no extra request and no secret. What is known of
+the header is one observation, on 2026-12-17: the answer to `GET /user` for a
+token of the GitHub CLI's OAuth app carried it. Other kinds of token, and
+Leep's own app, were not tried. If GitHub drops
+the header, the fallback is its documented check, `POST
+/applications/{client_id}/token`, which needs the app's client secret on every
+server that issues tokens.
+
+A login is good on every server that shares the key, whatever that server's
+own `github` rule says. A possible later step is an audience: a name in the
+`signed` section, carried as an optional claim, that a server with another
+name refuses.
+
 The exchange needs no token and calls GitHub, so the server caps it as a
 whole (amended 2026-12-17): 60 a minute and 32 at once, then 429 with
 `Retry-After`. `github.logins_per_minute` and `github.logins_at_once` change
