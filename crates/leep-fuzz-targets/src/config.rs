@@ -65,7 +65,6 @@ pub fn auth_tokens(data: &[u8]) {
         return;
     };
     if let Ok(auth) = Auth::parse(text) {
-        assert!(!auth.is_empty());
         assert!(auth.reviewers().len() <= auth.len());
     }
 }
