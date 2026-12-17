@@ -491,3 +491,224 @@ async fn a_delete_that_keeps_finding_new_packs_gives_up_with_an_error() {
         assert!(!open().contains(&victim).await.unwrap(), "{name}");
     }
 }
+
+/// Review: a second repack between the delete's tombstone and its loose
+/// delete rewrites the same pack under the same id (the loose copies of the
+/// first are still there), drops the tombstone, and finds the loose copy
+/// present, so it adds none back.
+#[tokio::test]
+async fn review_a_pack_republished_under_its_id_during_a_delete() {
+    for (name, objects, _dir) in buckets() {
+        let store = ObjectBlobStore::new(objects.clone());
+        let vs = versions(6);
+        let mut hashes = Vec::new();
+        for v in &vs {
+            hashes.push(store.put(v.clone()).await.unwrap());
+        }
+        let mut first = store
+            .repack_publish(chain_hints(&hashes), full())
+            .await
+            .unwrap();
+        first.unlock().await;
+        let victim = hashes[2];
+        let second = Arc::new(Mutex::new(None));
+        let calls = Arc::new(Mutex::new(0));
+        let (out, beside, hints) = (second.clone(), store.clone(), chain_hints(&hashes));
+        let gc = hooked(&objects, move || {
+            let n = {
+                let mut c = calls.lock().unwrap();
+                *c += 1;
+                *c
+            };
+            let (out, beside, hints) = (out.clone(), beside.clone(), hints.clone());
+            async move {
+                // 1 is the tombstone PUT, 2 the delete of the loose copy.
+                if n == 2 {
+                    let mut p = beside.repack_publish(hints, full()).await.unwrap();
+                    p.unlock().await;
+                    *out.lock().unwrap() = Some(p.report().clone());
+                }
+            }
+        });
+        gc.delete(&victim).await.unwrap();
+        let second = second.lock().unwrap().take().expect("the repack ran");
+        assert_eq!(second.pack_id, first.report().pack_id, "{name}: same id");
+        let reader = ObjectBlobStore::new(objects.clone());
+        assert!(
+            !reader.contains(&victim).await.unwrap(),
+            "{name}: deleted, still stored; late {}",
+            second.late_tombstones
+        );
+    }
+}
+
+/// The same on the filesystem, which skips nothing.
+#[tokio::test]
+async fn review_a_pack_republished_under_its_id_during_a_delete_fs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::new(dir.path());
+    let mut hashes = Vec::new();
+    for v in versions(6) {
+        hashes.push(store.put(v).await.unwrap());
+    }
+    let mut first = store
+        .repack_publish(chain_hints(&hashes), full())
+        .await
+        .unwrap();
+    first.unlock();
+    let gc = FsBlobStore::new(dir.path());
+    let calls = Mutex::new(0);
+    let second = Arc::new(Mutex::new(None));
+    let (out, beside, hints) = (second.clone(), store.clone(), chain_hints(&hashes));
+    *gc.packs.delete_hook.lock().unwrap() = Some(Arc::new(move || {
+        let mut c = calls.lock().unwrap();
+        *c += 1;
+        if *c == 2 {
+            let p = beside
+                .repack_publish_blocking(hints.clone(), full())
+                .unwrap();
+            *out.lock().unwrap() = Some(p.report().clone());
+        }
+    }));
+    gc.delete(&hashes[2]).await.unwrap();
+    let second = second.lock().unwrap().take().expect("the repack ran");
+    assert_eq!(second.pack_id, first.report().pack_id, "same id");
+    assert!(!FsBlobStore::new(dir.path())
+        .contains(&hashes[2])
+        .await
+        .unwrap());
+}
+
+/// Review: a delete while the repack's cleanup has the loose copy aside.
+#[tokio::test]
+async fn review_a_delete_while_cleanup_holds_the_loose_copy_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::new(dir.path());
+    let mut hashes = Vec::new();
+    for v in versions(6) {
+        hashes.push(store.put(v).await.unwrap());
+    }
+    let (root, all) = (dir.path().to_path_buf(), hashes.clone());
+    let opts = RepackOptions {
+        hook: Some(Arc::new(move |s| {
+            if s == crate::RepackStep::LooseMovedAside(1) {
+                let (root, all) = (root.clone(), all.clone());
+                std::thread::spawn(move || {
+                    tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap()
+                        .block_on(FsBlobStore::new(root).delete_many(&all))
+                })
+                .join()
+                .unwrap()?;
+            }
+            Ok(())
+        })),
+        ..full()
+    };
+    let p = store
+        .repack_publish(chain_hints(&hashes), opts)
+        .await
+        .unwrap();
+    p.finish().await.unwrap();
+    let mut back = Vec::new();
+    for h in &hashes {
+        if FsBlobStore::new(dir.path()).contains(h).await.unwrap() {
+            back.push(*h);
+        }
+    }
+    assert!(back.is_empty(), "deleted, then put back: {back:?}");
+}
+
+struct DiesPartway {
+    inner: leep_core::memory::MemoryBlobStore,
+    die: Mutex<bool>,
+}
+
+#[async_trait]
+impl BlobStore for DiesPartway {
+    async fn put_with_hash(&self, h: Hash, d: Bytes) -> leep_core::Result<()> {
+        self.inner.put_with_hash(h, d).await
+    }
+    async fn get(&self, h: &Hash) -> leep_core::Result<Option<Bytes>> {
+        self.inner.get(h).await
+    }
+    async fn contains(&self, h: &Hash) -> leep_core::Result<bool> {
+        self.inner.contains(h).await
+    }
+    async fn list_page(
+        &self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, h: &Hash) -> leep_core::Result<()> {
+        self.inner.delete(h).await
+    }
+    async fn delete_many(&self, hashes: &[Hash]) -> leep_core::Result<()> {
+        if *self.die.lock().unwrap() {
+            for h in &hashes[..hashes.len() / 2] {
+                self.inner.delete(h).await?;
+            }
+            return Err(leep_core::Error::Storage("died".into()));
+        }
+        self.inner.delete_many(hashes).await
+    }
+}
+
+/// Review: what a collect that stops inside a batch leaves.
+#[tokio::test]
+async fn review_a_collect_that_dies_inside_a_batch() {
+    let blobs = Arc::new(DiesPartway {
+        inner: leep_core::memory::MemoryBlobStore::new(),
+        die: Mutex::new(true),
+    });
+    let meta = Arc::new(MemoryMetaStore::new());
+    let repo = Repo::new(blobs.clone(), meta.clone());
+    let mut all = Vec::new();
+    for i in 0..64 {
+        let d = Bytes::from(format!("orphan {i}\n"));
+        all.push((blobs.put(d.clone()).await.unwrap(), d));
+    }
+    gc::condemn(&repo, &gc_opts(), &Ahead).await.unwrap();
+    gc::collect(&repo, &gc_opts(), &Ahead).await.unwrap_err();
+    async fn tally(all: &[(Hash, Bytes)], repo: &Repo) -> (usize, usize) {
+        let (mut stored, mut deleting) = (0, 0);
+        for (h, _) in all {
+            stored += usize::from(repo.blobs().contains(h).await.unwrap());
+            let doom = repo.meta().get_derived(gc::BLOB_DOOM, h).await.unwrap();
+            deleting += usize::from(doom.unwrap()[8] == 0);
+        }
+        (stored, deleting)
+    }
+    println!(
+        "after the death: stored, deleting {:?}",
+        tally(&all, &repo).await
+    );
+    *blobs.die.lock().unwrap() = false;
+    let r = gc::collect(&repo, &gc_opts(), &Ahead).await.unwrap();
+    println!(
+        "next collect deleted {}: {:?}",
+        r.deleted,
+        tally(&all, &repo).await
+    );
+    let (mut conflict, mut ok) = (0, 0);
+    let puts = all.iter().map(|(_, d)| repo.put_blob(d.clone()));
+    for r in futures::future::join_all(puts).await {
+        match r {
+            Ok(_) => ok += 1,
+            Err(e) => {
+                assert!(e.to_string().contains("being garbage collected"), "{e}");
+                conflict += 1
+            }
+        }
+    }
+    println!("uploads after it: {ok} ok, {conflict} conflict");
+    gc::collect(&repo, &gc_opts(), &Ahead).await.unwrap();
+    println!("a third collect: {:?}", tally(&all, &repo).await);
+    for (_, d) in &all {
+        repo.put_blob(d.clone()).await.unwrap();
+    }
+    assert_eq!(tally(&all, &repo).await.0, 64);
+}
