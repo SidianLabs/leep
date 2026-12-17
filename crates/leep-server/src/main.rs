@@ -227,6 +227,12 @@ struct Args {
     /// a token entry's `concurrency` overrides it.
     #[arg(long, env = "LEEP_MAX_CONCURRENT_PER_TOKEN")]
     max_concurrent_per_token: Option<usize>,
+    /// What all the agents spawned below one token may use together, in
+    /// multiples of --rate-limit, --rate-burst and
+    /// --max-concurrent-per-token, or `unlimited`; a token entry's
+    /// `agents_limit_factor` overrides it. Default 10.
+    #[arg(long, env = "LEEP_AGENTS_LIMIT_FACTOR")]
+    agents_limit_factor: Option<leep_server::limits::Quota>,
     /// Maximum request body size in bytes for `read` tokens, which should not
     /// upload; a token entry's `max_body` overrides it. Needs --tokens-file.
     /// Defaults to 1 MiB when there is one.
@@ -2625,6 +2631,7 @@ async fn run() -> anyhow::Result<()> {
             burst: args.rate_burst,
             concurrency: args.max_concurrent_per_token,
             read_max_body,
+            agents_factor: args.agents_limit_factor,
         },
         require_signatures: args.require_signatures.clone(),
         require_review: args.require_review.clone(),
