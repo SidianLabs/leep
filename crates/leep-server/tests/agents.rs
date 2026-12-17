@@ -830,6 +830,52 @@ async fn rebase_onto_is_held_to_the_path_scope() {
     assert_ne!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
 }
 
+/// A path scope holds for a root and everything it spawns (ADR 0125): what
+/// another identity of the caller's root created counts as the caller's
+/// own, until a ref holds it.
+#[tokio::test]
+async fn path_scope_covers_the_callers_whole_root() {
+    let app = app();
+    let refused = |r: &Reply| {
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::FORBIDDEN, "out_of_scope"),
+            "{}",
+            r.body
+        );
+    };
+    let base = commit(&app, PLAIN, vec![], "src/base").await;
+    let one = child(&app, SCOPED, serde_json::json!({ "name": "one" })).await;
+    let two = child(&app, SCOPED, serde_json::json!({ "name": "two" })).await;
+    // Its parent's, its sibling's, and its own on top of its sibling's.
+    let parents = commit(&app, SCOPED, vec![base], "docs/parent").await;
+    let siblings = commit(&app, &two, vec![base], "docs/sibling").await;
+    let on_top = commit(&app, &one, vec![siblings], "src/on-top").await;
+    for id in [parents, siblings, on_top] {
+        refused(&land(&app, &one, id, "review/lead-a").await);
+    }
+    // In scope, each lands the others' work.
+    let shared = commit(&app, &two, vec![base], "src/shared").await;
+    let r = land(&app, &one, shared, "review/lead-b").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // A root without a path scope, and a child with one: the root's wider
+    // work is the child's to build on once a ref holds it, not before.
+    let narrow = serde_json::json!({ "name": "narrow", "paths": ["src"] });
+    let narrow = child(&app, ORCH, narrow).await;
+    let wide = commit(&app, ORCH, vec![base], "docs/wide").await;
+    let built = commit(&app, &narrow, vec![wide], "src/built").await;
+    refused(&land(&app, &narrow, built, "review/n").await);
+    let r = land(&app, ORCH, wide, "main").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = land(&app, &narrow, built, "review/n").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // Another root's work is not the caller's, landed or not.
+    let theirs = commit(&app, PLAIN, vec![base], "docs/theirs").await;
+    let r = land(&app, &narrow, theirs, "review/t").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
 /// A merge the scoped worker makes may bring in others' paths unchanged;
 /// only what it writes itself is held to its scope.
 #[tokio::test]
