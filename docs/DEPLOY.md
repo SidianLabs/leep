@@ -454,6 +454,16 @@ entry of their own, so each one gets the server-wide defaults, in a budget of
 its own: it does not share its parent's, and an entry's overrides do not pass
 to the agents it spawns.
 
+All agents below one root (a tokens-file entry or a GitHub login) also share a
+second budget, so that a root cannot get around the limits by making more of
+them: `--agents-limit-factor` / `LEEP_AGENTS_LIMIT_FACTOR` times the rate,
+burst and concurrency above, 10 by default. With the example's 20 a second,
+burst 40 and 8 at once, that is 200, 400 and 80. A request must fit both
+budgets; the root's own requests do not count for the
+shared one. `"agents_limit_factor": 30`
+on an entry sets it for that root, and `"unlimited"` lifts it. Upgrade every
+server before a tokens file uses the field: older ones refuse it.
+
 A token that sets `rate` but not `burst` uses `--rate-burst` if given, else its
 rate rounded up. Bad values (zero, negative, a burst without a rate, a read body
 limit without a tokens file) stop the server at startup with a message naming
@@ -764,6 +774,7 @@ every variable with its default (a test keeps it in step with the flags).
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | none | S3 credentials (standard AWS variables). |
 | `LEEP_RATE_LIMIT`, `LEEP_RATE_BURST` | none | Per-token request rate and burst; see [Request limits](#request-limits). |
 | `LEEP_MAX_CONCURRENT_PER_TOKEN` | none | Requests in flight per token. |
+| `LEEP_AGENTS_LIMIT_FACTOR` | 10 | What all agents below one root may use together, in multiples of the three limits above, or `unlimited`. |
 | `LEEP_READ_MAX_BODY_BYTES` | 1 MiB with a tokens file | Body size cap for read tokens; needs the tokens file. |
 | `LEEP_MAX_BLOB_BYTES` | 256 MiB | Largest blob upload; see [Body limits](#body-limits). |
 | `LEEP_MAX_JSON_BODY_BYTES` | 32 MiB | Largest body of any other request. |
