@@ -202,10 +202,17 @@ pub fn command() -> clap::Command {
     help::decorate(Cli::command())
 }
 
-pub fn main() -> ExitCode {
+/// `checkout` is the base of the checkout the binary was built in, if any.
+pub fn main(checkout: Option<&str>) -> ExitCode {
     // Before parsing: flags that read LEEP_AGENT_* see the file's values.
     crate::agent_env::apply();
     let parsed = command()
+        .version(leep_core::build::describe(
+            env!("CARGO_PKG_VERSION"),
+            option_env!("LEEP_BUILD_SOURCE"),
+            option_env!("LEEP_BUILD_DATE"),
+            checkout,
+        ))
         .try_get_matches_from(join_wait_values(std::env::args_os().collect()))
         .and_then(|m| Cli::from_arg_matches(&m));
     let cli = match parsed {
