@@ -1180,3 +1180,105 @@ async fn a_decision_reads_the_delegated_reviewers_once() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(used.calls("meta.list_derived"), 1, "land");
 }
+
+fn claims_of(token: &str) -> serde_json::Value {
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1).unwrap();
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .unwrap();
+    serde_json::from_slice(&raw).unwrap()
+}
+
+/// Revoking a token by its id ends the verdicts of the tokens below it, as
+/// revoking its name does.
+#[tokio::test]
+async fn revoking_an_id_ends_the_verdicts_below_it() {
+    use leep_core::review::*;
+    let (app, repo) = app_and_repo();
+    let grants = |name: &str| serde_json::json!({ "name": name, "review": true, "spawn": true });
+    let lead = child(&app, ORCH, grants("lead")).await;
+    let below = child(&app, &lead, grants("rev")).await;
+    let beside = child(&app, ORCH, grants("rev")).await;
+    let base = commit(&app, PLAIN, vec![], "base").await;
+    assert_eq!(land(&app, PLAIN, base, "main").await.status, StatusCode::OK);
+    let id = commit(&app, PLAIN, vec![base], "f").await;
+    let uri = format!("/v1/changesets/{id}/reviews");
+    let approve = serde_json::json!({ "verdict": "approve", "comment": "" });
+    for t in [&below, &beside] {
+        let body = approve.to_string().into_bytes();
+        let r = call(&app, Method::POST, &uri, t, body).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    let jti = |t: &str| claims_of(t)["jti"].as_str().unwrap().to_string();
+    let counted = |revoked: Vec<String>| {
+        let list: Vec<&str> = revoked.iter().map(String::as_str).collect();
+        let next = server(&repo, auth_with(true, &list, true, true));
+        let uri = uri.clone();
+        async move {
+            let r = call(&next, Method::GET, &uri, PLAIN, vec![]).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+            let mut names: Vec<String> = r
+                .of::<ReviewsResponse>()
+                .reviews
+                .into_iter()
+                .map(|e| e.review.reviewer)
+                .collect();
+            names.sort();
+            names
+        }
+    };
+    let by_lead = vec![format!("jti:{}", jti(&lead))];
+    let both = ["orch/lead/rev", "orch/rev"];
+    assert_eq!(counted(vec![]).await, both);
+    assert_eq!(counted(by_lead.clone()).await, ["orch/rev"]);
+    // Ids of live tokens that are not above a reviewer: one beside them, and
+    // one below.
+    let idle = child(&app, ORCH, grants("idle")).await;
+    let under = child(&app, &below, grants("under")).await;
+    for t in [&idle, &under] {
+        assert_eq!(counted(vec![format!("jti:{}", jti(t))]).await, both);
+    }
+
+    // Known limit (ADR 0119): a reviewer row an older server wrote names a
+    // token whose ancestors no row holds, so the verdict ends by that
+    // token's own id or by name only.
+    let older = DelegatedReviewer {
+        name: "orch/lead/rev".into(),
+        expires: i64::MAX,
+        jti: "older".into(),
+    };
+    let key = delegated_reviewer_key(&older.name);
+    repo.meta()
+        .put_derived(DELEGATED_REVIEWER_KIND, &key, older.encode().into())
+        .await
+        .unwrap();
+    assert_eq!(counted(by_lead).await, both);
+    assert_eq!(counted(vec!["jti:older".into()]).await, ["orch/rev"]);
+    assert_eq!(counted(vec!["orch/lead".into()]).await, ["orch/rev"]);
+}
+
+/// Old rows that cannot be removed do not cost a reviewer their review.
+#[tokio::test]
+async fn a_review_is_stored_when_old_reviewer_rows_cannot_be_removed() {
+    use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
+    let plan = FaultPlan::new(1);
+    let meta = FaultyMetaStore::new(Arc::new(MemoryMetaStore::new()), plan.clone());
+    let repo = Repo::new(Arc::new(MemoryBlobStore::new()), Arc::new(meta));
+    let app = server(&repo, auth());
+    let grants = |name: &str| serde_json::json!({ "name": name, "review": true, "spawn": true });
+    let lead = child(&app, ORCH, grants("lead")).await;
+    let rev = child(&app, &lead, grants("rev")).await;
+    let id = commit(&app, PLAIN, vec![], "f").await;
+    let uri = format!("/v1/changesets/{id}/reviews");
+    let before = plan.calls(Op::ListDerived);
+    plan.rate(&[Op::ListDerived], 1000, Fault::Fail);
+    let body = br#"{"verdict":"approve","comment":""}"#.to_vec();
+    let r = call(&app, Method::POST, &uri, &rev, body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(plan.calls(Op::ListDerived) - before, 2);
+    plan.clear();
+    let r = call(&app, Method::GET, &uri, PLAIN, vec![]).await;
+    let reviews = r.of::<ReviewsResponse>().reviews;
+    assert_eq!(reviews[0].review.reviewer, "orch/lead/rev");
+}

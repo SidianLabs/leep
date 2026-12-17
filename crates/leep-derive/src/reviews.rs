@@ -11,7 +11,8 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use leep_core::review::{
-    check_comment, check_source, delegated_reviewer_key, DelegatedReviewer, Review, ReviewSource,
+    check_comment, check_source, delegated_ancestors_key, delegated_reviewer_key,
+    DelegatedAncestors, DelegatedReviewer, Review, ReviewSource, DELEGATED_ANCESTORS_KIND,
     DELEGATED_REVIEWER_KIND, REVIEW_KIND, REVIEW_SOURCE_KIND,
 };
 use leep_core::store::unix_now;
@@ -27,6 +28,9 @@ const EXPIRED_MARGIN_SECS: i64 = 24 * 3600;
 /// write, yet expired rows settle at about one for every hundred live ones:
 /// there a new row removes one on average, as fast as they come.
 const EXPIRED_PAGE: usize = 100;
+
+/// Rows one lookup of many names.
+const LOOKUP_BATCH: usize = 512;
 
 pub(crate) fn storage_key(id: ChangesetId, reviewer: &str) -> Hash {
     let mut bytes = Vec::with_capacity(32 + reviewer.len());
@@ -96,7 +100,12 @@ impl Repo {
 
     /// Record that delegated identity `r.name` reviewed here (ADR 0119),
     /// keeping the later-expiring of this and any earlier record.
-    pub async fn note_delegated_reviewer(&self, r: &DelegatedReviewer) -> Result<()> {
+    /// `ancestors` are the ids of the tokens above its token.
+    pub async fn note_delegated_reviewer(
+        &self,
+        r: &DelegatedReviewer,
+        ancestors: &[String],
+    ) -> Result<()> {
         let key = delegated_reviewer_key(&r.name);
         let meta = self.meta();
         if let Some(old) = meta.get_derived(DELEGATED_REVIEWER_KIND, &key).await? {
@@ -104,23 +113,47 @@ impl Repo {
                 return Ok(());
             }
         }
+        // First: a crash between the two leaves a row nobody reads, never a
+        // reviewer whose ancestors are unknown.
+        if !ancestors.is_empty() {
+            let row = DelegatedAncestors {
+                jti: r.jti.clone(),
+                expires: r.expires,
+                ancestors: ancestors.to_vec(),
+            };
+            let key = delegated_ancestors_key(&r.jti);
+            meta.put_derived(DELEGATED_ANCESTORS_KIND, &key, Bytes::from(row.encode()))
+                .await?;
+            self.drop_expired_rows(DELEGATED_ANCESTORS_KIND, key, |v| {
+                DelegatedAncestors::decode(v).ok().map(|a| a.expires)
+            })
+            .await;
+        }
         meta.put_derived(DELEGATED_REVIEWER_KIND, &key, Bytes::from(r.encode()))
             .await?;
-        // Housekeeping, which must not fail the review.
-        let expires = |v: &[u8]| DelegatedReviewer::decode(v).ok().map(|r| r.expires);
-        if let Err(e) = self
-            .drop_expired_rows(DELEGATED_REVIEWER_KIND, key, expires)
-            .await
-        {
-            tracing::warn!(error = %e, "could not remove expired reviewer rows");
-        }
+        self.drop_expired_rows(DELEGATED_REVIEWER_KIND, key, |v| {
+            DelegatedReviewer::decode(v).ok().map(|r| r.expires)
+        })
+        .await;
         Ok(())
     }
 
     /// Remove the rows of `kind` among the next [`EXPIRED_PAGE`] after `key`
     /// whose token, by `expires`, expired long ago. Keys are hashes, so each
     /// new row looks at another part of the table, and no job has to scan it.
+    /// Housekeeping: a failure is logged and does not fail the review.
     async fn drop_expired_rows(
+        &self,
+        kind: &str,
+        key: Hash,
+        expires: impl Fn(&[u8]) -> Option<i64>,
+    ) {
+        if let Err(e) = self.try_drop_expired_rows(kind, key, expires).await {
+            tracing::warn!(kind, error = %e, "could not remove expired reviewer rows");
+        }
+    }
+
+    async fn try_drop_expired_rows(
         &self,
         kind: &str,
         key: Hash,
@@ -140,6 +173,35 @@ impl Repo {
             meta.delete_derived_values(kind, &page).await?;
         }
         Ok(())
+    }
+
+    /// The ids of the tokens above each of the tokens `jtis`, where a row
+    /// says: none for a token with nothing above it, or whose review an
+    /// older server stored. A row that does not decode counts as absent and
+    /// is logged: without it, an id above its token does not end a verdict.
+    pub async fn delegated_ancestors(&self, jtis: &[&str]) -> Result<HashMap<String, Vec<String>>> {
+        let mut out = HashMap::new();
+        for chunk in jtis.chunks(LOOKUP_BATCH) {
+            let keys: Vec<_> = chunk.iter().map(|j| delegated_ancestors_key(j)).collect();
+            let rows = self
+                .meta()
+                .get_derived_many(DELEGATED_ANCESTORS_KIND, &keys)
+                .await?;
+            for (jti, row) in chunk.iter().zip(rows) {
+                match row.map(|b| DelegatedAncestors::decode(&b)) {
+                    Some(Ok(a)) => {
+                        out.insert(a.jti, a.ancestors);
+                    }
+                    Some(Err(e)) => tracing::warn!(
+                        jti,
+                        error = %e,
+                        "a {DELEGATED_ANCESTORS_KIND} row does not decode"
+                    ),
+                    None => {}
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The delegated identities that have reviewed here with a token that is
@@ -176,13 +238,12 @@ impl Repo {
         ids: &[ChangesetId],
         reviewers: &[String],
     ) -> Result<HashMap<ChangesetId, Vec<Review>>> {
-        const BATCH: usize = 512;
         let mut out: HashMap<ChangesetId, Vec<Review>> = HashMap::new();
         // The pairs are numbered, not collected: a page of requests times
         // thousands of reviewers.
         let total = ids.len() * reviewers.len();
-        for start in (0..total).step_by(BATCH) {
-            let chunk: Vec<(ChangesetId, &String)> = (start..total.min(start + BATCH))
+        for start in (0..total).step_by(LOOKUP_BATCH) {
+            let chunk: Vec<(ChangesetId, &String)> = (start..total.min(start + LOOKUP_BATCH))
                 .map(|i| (ids[i / reviewers.len()], &reviewers[i % reviewers.len()]))
                 .collect();
             let keys: Vec<Hash> = chunk.iter().map(|(id, r)| storage_key(*id, r)).collect();
@@ -203,7 +264,6 @@ impl Repo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     fn reviewer(name: String, expires: i64) -> DelegatedReviewer {
@@ -237,24 +297,152 @@ mod tests {
                     .put_derived(DELEGATED_REVIEWER_KIND, &key, row.encode().into())
                     .await
                     .unwrap();
+                let row = DelegatedAncestors {
+                    jti: row.jti,
+                    expires,
+                    ancestors: vec!["parent".into()],
+                };
+                let key = delegated_ancestors_key(&row.jti);
+                repo.meta()
+                    .put_derived(DELEGATED_ANCESTORS_KIND, &key, row.encode().into())
+                    .await
+                    .unwrap();
             }
         }
         assert_eq!(repo.delegated_reviewers(now).await.unwrap().len(), 5000);
         for i in 0..500 {
             let r = reviewer(format!("new/{i}"), now + 3600);
-            repo.note_delegated_reviewer(&r).await.unwrap();
+            let above = ["parent".to_string()];
+            repo.note_delegated_reviewer(&r, &above).await.unwrap();
         }
         assert_eq!(repo.delegated_reviewers(now).await.unwrap().len(), 5500);
-        let mut left = BTreeMap::new();
-        for r in repo.delegated_reviewers(i64::MIN).await.unwrap() {
-            let kind = r.name.split('/').next().unwrap().to_string();
-            *left.entry(kind).or_insert(0) += 1;
+        // One with nothing above it leaves no ancestors row.
+        let bare = reviewer("bare/0".into(), now + 3600);
+        repo.note_delegated_reviewer(&bare, &[]).await.unwrap();
+
+        let reviewers = repo.delegated_reviewers(i64::MIN).await.unwrap();
+        let rows = repo
+            .meta()
+            .list_derived(DELEGATED_ANCESTORS_KIND, None, 10_000)
+            .await
+            .unwrap();
+        let above = rows
+            .iter()
+            .map(|(_, v)| DelegatedAncestors::decode(v).unwrap().jti);
+        let names = reviewers.into_iter().map(|r| r.name);
+        for (what, names, bare) in [
+            ("reviewer", names.collect::<Vec<_>>(), 1),
+            ("ancestors", above.collect(), 0),
+        ] {
+            let count = |kind: &str| names.iter().filter(|n| n.starts_with(kind)).count();
+            assert_eq!(
+                ["just/", "live/", "new/", "bare/"].map(count),
+                [20, 5000, 500, bare],
+                "{what}"
+            );
+            let old = count("old/");
+            assert!(old <= 10, "{old} of 2000 expired {what} rows are left");
         }
-        assert_eq!((left["just"], left["live"], left["new"]), (20, 5000, 500));
-        let old = left.get("old").copied().unwrap_or(0);
-        assert!(
-            old <= 10,
-            "{old} of 2000 rows of expired reviewers are left"
+    }
+
+    /// A crash after the ancestors of a newer token were written leaves the
+    /// older token's record whole, and its ancestors are still its own.
+    #[tokio::test]
+    async fn a_half_written_record_leaves_the_one_before_it() {
+        use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
+        let plan = FaultPlan::new(1);
+        let repo = Repo::new(
+            Arc::new(leep_core::memory::MemoryBlobStore::new()),
+            Arc::new(FaultyMetaStore::new(
+                Arc::new(leep_core::memory::MemoryMetaStore::new()),
+                plan.clone(),
+            )),
         );
+        let now = unix_now();
+        let first = reviewer("a/rev".into(), now + 600);
+        let newer = DelegatedReviewer {
+            jti: "newer".into(),
+            expires: now + 3600,
+            ..first.clone()
+        };
+        let note = |r: DelegatedReviewer, above: &'static str| {
+            let repo = repo.clone();
+            async move { repo.note_delegated_reviewer(&r, &[above.into()]).await }
+        };
+        note(first.clone(), "x").await.unwrap();
+        // Its ancestors are written, its own row is not.
+        plan.script(Op::PutDerived, plan.calls(Op::PutDerived) + 2, Fault::Fail);
+        note(newer.clone(), "y").await.unwrap_err();
+        let above = repo.delegated_ancestors(&["a/rev", "newer"]).await.unwrap();
+        assert_eq!(
+            (&*above["a/rev"], &*above["newer"]),
+            (&["x".to_string()][..], &["y".to_string()][..])
+        );
+        assert_eq!(repo.delegated_reviewers(now).await.unwrap(), [first]);
+        note(newer.clone(), "y").await.unwrap();
+        assert_eq!(repo.delegated_reviewers(now).await.unwrap(), [newer]);
+    }
+
+    #[tokio::test]
+    async fn an_ancestors_row_that_does_not_decode_counts_as_absent() {
+        let repo = Repo::new(
+            Arc::new(leep_core::memory::MemoryBlobStore::new()),
+            Arc::new(leep_core::memory::MemoryMetaStore::new()),
+        );
+        let row = |n: usize| DelegatedAncestors {
+            jti: format!("{n}"),
+            expires: i64::MAX,
+            ancestors: vec!["above".into(); n],
+        };
+        let most = leep_core::agent::MAX_DEPTH;
+        let rows = [
+            ("8", row(most).encode()),
+            ("9", row(most + 1).encode()),
+            ("bad", vec![0xFF]),
+        ];
+        for (jti, value) in rows {
+            repo.meta()
+                .put_derived(
+                    DELEGATED_ANCESTORS_KIND,
+                    &delegated_ancestors_key(jti),
+                    value.into(),
+                )
+                .await
+                .unwrap();
+        }
+        let above = repo
+            .delegated_ancestors(&["8", "9", "bad", "none"])
+            .await
+            .unwrap();
+        assert_eq!(
+            above.into_iter().collect::<Vec<_>>(),
+            [("8".into(), row(most).ancestors)]
+        );
+    }
+
+    /// Removing old rows is housekeeping: a store that refuses it does not
+    /// cost the reviewer their review.
+    #[tokio::test]
+    async fn a_review_is_noted_when_old_rows_cannot_be_removed() {
+        use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
+        let plan = FaultPlan::new(1);
+        let repo = Repo::new(
+            Arc::new(leep_core::memory::MemoryBlobStore::new()),
+            Arc::new(FaultyMetaStore::new(
+                Arc::new(leep_core::memory::MemoryMetaStore::new()),
+                plan.clone(),
+            )),
+        );
+        plan.rate(&[Op::ListDerived], 1000, Fault::Fail);
+        let r = reviewer("new/0".into(), unix_now() + 3600);
+        repo.note_delegated_reviewer(&r, &["parent".into()])
+            .await
+            .unwrap();
+        assert_eq!(plan.calls(Op::ListDerived), 2);
+        plan.clear();
+        let noted = repo.delegated_reviewers(unix_now()).await.unwrap();
+        assert_eq!(noted, [r]);
+        let above = repo.delegated_ancestors(&["new/0"]).await.unwrap();
+        assert_eq!(above["new/0"], ["parent"]);
     }
 }
