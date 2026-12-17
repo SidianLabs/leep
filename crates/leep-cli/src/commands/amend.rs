@@ -24,6 +24,10 @@ pub struct AmendArgs {
     /// paragraphs, joined with a blank line.
     #[arg(short, long, value_name = "MESSAGE")]
     pub message: Vec<String>,
+    /// Read the message from this file, or from stdin for `-`. Trailing
+    /// blank space is dropped; `#` lines are kept.
+    #[arg(short = 'F', long, value_name = "FILE", conflicts_with = "message")]
+    pub file: Option<PathBuf>,
     /// Replace the author (default: keep it).
     #[arg(long)]
     pub author: Option<String>,
@@ -46,6 +50,10 @@ pub struct AmendArgs {
 }
 
 pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
+    let message = match &args.file {
+        Some(f) => Some(super::message_file(f)?),
+        None => super::paragraphs(&args.message),
+    };
     let key = args
         .sign
         .as_deref()
@@ -76,7 +84,7 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
         &args.agent_prompt,
         &args.agent_tests,
     );
-    if st.is_clean() && args.message.is_empty() && extra_given.is_empty() && args.author.is_none() {
+    if st.is_clean() && message.is_none() && extra_given.is_empty() && args.author.is_none() {
         return Err(CliError::nothing_to_do(
             "nothing to amend: no uncommitted changes and no new message",
         ));
@@ -91,7 +99,7 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
         parents: old.parents.clone(),
         author: args.author.clone().unwrap_or_else(|| old.author.clone()),
         timestamp: snapshot::now_secs(),
-        message: super::paragraphs(&args.message).unwrap_or_else(|| old.message.clone()),
+        message: message.unwrap_or_else(|| old.message.clone()),
         changes,
         extra,
     };
