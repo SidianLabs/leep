@@ -107,7 +107,6 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
             "`leep switch BRANCH` first, then `leep land --squash --ref {target}`"
         )));
     }
-    let cargs = args.as_commit();
     let given = match &args.file {
         Some(f) => Some(super::message_file(f)?),
         None => super::paragraphs(&args.message).filter(|m| !m.trim().is_empty()),
@@ -139,8 +138,19 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
             );
             id
         }
-        None => prepare(ctx, &branch, tip, target, &given, args, key.as_ref())?,
+        None => prepare(ctx, &branch, tip, target, &given, args)?,
     };
+    // A changeset made by an earlier try is signed too: that try may have been
+    // refused for want of a signature.
+    if let Some(k) = &key {
+        let s = ctx.client.add_signature(&id, &k.sign(&id)).map_err(|e| {
+            CliError::user(format!(
+                "could not sign {}: {e}; not landed, run it again",
+                short(id)
+            ))
+        })?;
+        eprintln!("signed as {} (key {})", s.name, s.key_id);
+    }
     if !ctx.json {
         eprintln!("landing {} on {target}", short(id));
     }
@@ -217,7 +227,6 @@ fn prepare(
     target: &str,
     message: &str,
     args: &SquashArgs,
-    key: Option<&AuthorKey>,
 ) -> Result<ChangesetId> {
     let cargs = &args.as_commit();
     check_at_branch_head(ctx, branch, tip)?;
@@ -279,15 +288,6 @@ fn prepare(
             short(id),
             plural(left.len(), "file")
         )));
-    }
-    if let Some(k) = key {
-        let s = ctx.client.add_signature(&id, &k.sign(&id)).map_err(|e| {
-            CliError::user(format!(
-                "made {} but could not sign it: {e}; nothing landed",
-                short(id)
-            ))
-        })?;
-        eprintln!("signed as {} (key {})", s.name, s.key_id);
     }
     ctx.wc.state.pending_squash = Some(PendingSquash {
         changeset: id,

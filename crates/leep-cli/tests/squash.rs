@@ -342,3 +342,46 @@ fn a_squash_refused_for_review_is_the_one_that_lands_once_approved() {
     env.ok(&SQUASH);
     assert_eq!(env.head("main"), squash);
 }
+
+/// The changeset comes from the server, so files a sparse copy does not
+/// have are in it too.
+#[test]
+fn a_sparse_working_copy_squashes_the_whole_branch() {
+    let env = Env::new();
+    env.mock.seed_on(
+        "review/y",
+        Some(env.head("main")),
+        &[("in/a.txt", "a\n", REG), ("out/b.txt", "b\n", REG)],
+        &[],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let url = env.mock.url.clone();
+    let init = [
+        "--server", &url, "init", "--ref", "review/y", "--prefix", "in", ".",
+    ];
+    assert!(env.run_in(dir.path(), &init).status.success());
+    let out = env.run_in(dir.path(), &SQUASH);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(env.files(env.head("main")), env.files(env.head("review/y")));
+    assert!(dir.path().join("in/a.txt").exists());
+    assert!(!dir.path().join("out").exists());
+}
+
+#[test]
+fn a_squash_can_be_signed() {
+    let env = Env::new();
+    env.write("a.txt", "a2\n");
+    env.commit("one");
+    let keys = tempfile::tempdir().unwrap();
+    let key = keys.path().join("key");
+    let key = key.to_str().unwrap();
+    env.ok(&["keygen", "--out", key]);
+    {
+        let mut d = env.mock.data.lock().unwrap();
+        d.require_signed.insert("main".into());
+    }
+    assert_eq!(env.run(&SQUASH).status.code(), Some(1));
+    env.ok(&[&SQUASH[..], &["--sign", key]].concat());
+    let signed = env.mock.data.lock().unwrap().signatures[0].0;
+    assert_eq!(env.head("main"), signed);
+}
