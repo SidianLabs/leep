@@ -810,22 +810,30 @@ impl RemotePackSet {
         }
     }
 
-    /// Hide every packed copy of `hash`. Lists the packs first, so one
-    /// another process published is not missed; a copy already tombstoned
-    /// is tombstoned again, which is idempotent.
-    pub async fn tombstone(&self, hash: &Hash) -> Result<()> {
-        let ids: Vec<String> = self
-            .packs_now()
-            .await?
-            .iter()
-            .filter(|p| p.index.find(hash).is_some())
-            .map(|p| p.id.clone())
-            .collect();
+    /// Hide every packed copy of `hash`, add the packs it hid one in to
+    /// `hidden`, and return whether there was one. A copy in a pack `hidden`
+    /// already names counts only if its tombstone is gone: a repack that
+    /// publishes a pack again under its id drops the tombstones written for
+    /// it before. Lists the packs first, so one another process published
+    /// is not missed; a copy already tombstoned is tombstoned again, which
+    /// is idempotent.
+    pub async fn tombstone(&self, hash: &Hash, hidden: &mut HashSet<String>) -> Result<bool> {
+        let mut ids = Vec::new();
+        for p in self.packs_now().await? {
+            if p.index.find(hash).is_some()
+                && !(hidden.contains(&p.id)
+                    && exists(&*self.store, &tombstone_key(&p.id, hash)).await?)
+            {
+                ids.push(p.id.clone());
+            }
+        }
         if ids.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         self.write_tombstones(ids.iter().map(|id| (id.as_str(), *hash)))
-            .await
+            .await?;
+        hidden.extend(ids);
+        Ok(true)
     }
 
     /// Write tombstones, then hide them in the cached view too.

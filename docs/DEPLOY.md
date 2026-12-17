@@ -477,6 +477,11 @@ and any entry in the tokens file can override them, or opt out with
 | Concurrency | `--max-concurrent-per-token` / `LEEP_MAX_CONCURRENT_PER_TOKEN` | `concurrency` | Requests in flight, reads and writes together. More are refused, not queued. |
 | Body size | `--read-max-body-bytes` / `LEEP_READ_MAX_BODY_BYTES` (read tokens only; default 1 MiB) | `max_body` | Largest request body in bytes. `--max-body-bytes` still caps everyone. |
 
+Signed tokens (GitHub logins, and the agents `leep agent spawn` makes) have no
+entry of their own, so each one gets the server-wide defaults, in a budget of
+its own: it does not share its parent's, and an entry's overrides do not pass
+to the agents it spawns.
+
 A token that sets `rate` but not `burst` uses `--rate-burst` if given, else its
 rate rounded up. Bad values (zero, negative, a burst without a rate, a read body
 limit without a tokens file) stop the server at startup with a message naming
@@ -486,6 +491,23 @@ flags need a restart. A request over the rate or concurrency limit gets `429` wi
 body. `GET /v1/health` and `GET /v1/ready` are never limited. The `leep` CLI retries a throttled
 `GET` a few times and then prints the server's message. Tuning and metrics are
 in [OPERATIONS.md](OPERATIONS.md#request-limits).
+
+### Login limits
+
+Logging in with GitHub (`POST /v1/auth/github`, ADR 0117) needs no token, so
+it has limits of its own, always on, for the whole server. Set them in the
+tokens file, under `signed.github`; they reload with it:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `logins_per_minute` | 60 | Logins from all clients together, and how many may come at once after a quiet minute. |
+| `logins_at_once` | 32 | Logins in progress together. |
+| `client_address_header` | none | The header in which your proxy gives the client's address, such as `X-Forwarded-For`. Its last address is used. Name one only if every request passes a proxy that sets it; otherwise clients can write it themselves. |
+| `logins_per_minute_per_address` | 20 | Logins from one address. Needs `client_address_header`. People behind one office address share it. |
+
+A login over a limit gets `429` with `Retry-After`. A person logs in about once
+a month (`human_ttl_days`), and agents do not use this endpoint. Servers from
+before these fields refuse a tokens file that has them, so upgrade first.
 
 ### Body limits
 
