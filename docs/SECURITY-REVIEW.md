@@ -54,7 +54,7 @@ change with a regression test.
 | S-07 | Review | Low | `docs_only` could auto-approve an `OWNERS` file under a docs glob | Fixed |
 | S-08 | CLI | Low | The private config temp file could keep a wider mode from a leftover file | Fixed |
 | S-09 | Refs | Medium | Rewinding a protected ref (raw CAS or `leep undo`) dropped reviewed or signed history without review | Fixed |
-| S-10 | Resource use | Medium | Server three-way text merge is quadratic and cannot be interrupted | Deferred, ADR 0019 and 0020 |
+| S-10 | Resource use | Medium | Server three-way text merge is quadratic and cannot be interrupted | Fixed, ADR 0122 |
 | S-11 | GC | Low | Read tokens write blob claims, which can keep known orphans from collection | Accepted risk, ADR 0007 and 0012 |
 | S-12 | Refs | Low | Any writer can delete and recreate an unprotected tag; protection is by exact name | Accepted risk, ADR 0015 |
 | S-13 | Resource use | Low | A filtered `log` scans history until it finds `limit` matches | Accepted risk, ADR 0020 |
@@ -429,15 +429,16 @@ which goes through review and signing like any change. Tests:
 `raw_ref_cas_cannot_rewind_a_protected_ref` (server) and the ref log
 end-to-end test (`leep undo` under `--require-signatures`).
 
-### S-10: merge CPU (Medium, deferred)
+### S-10: merge CPU (Medium, fixed)
 
 `diffy::merge` has the same quadratic worst case as the blame diff (25 s for
-40,000 differing lines) and no deadline. It runs inside `merge`, `rebase` and
-`land`, all of which need a write token. A deterministic cost bound is needed
-first: a wall-clock deadline would make merge results depend on load, which a
-version control system should not do. Until then, per-token concurrency limits
-(ADR 0020) bound how many workers one token can tie up. Recorded in ADRs 0019
-and 0020.
+40,000 differing lines) and no deadline. It ran inside `merge`, `rebase` and
+`land`, all of which need a write token. A wall-clock deadline would make
+merge results depend on load, which a version control system should not do,
+so each merge is now priced from its texts alone and refused above a fixed
+limit, per file and per operation, and runs on a blocking thread (ADR 0122).
+Tests: `a_huge_text_merge_is_refused_everywhere`,
+`two_unrelated_huge_versions_are_refused` (derive).
 
 ### S-11: read tokens and GC claims (Low, accepted)
 

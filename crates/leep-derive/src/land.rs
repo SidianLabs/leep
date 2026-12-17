@@ -21,6 +21,7 @@ use tokio::sync::oneshot;
 use crate::changeset_gc::RescueBy;
 use crate::land_fast::{ConflictPolicy, Lookup, WriteMap};
 use crate::land_stage::Staging;
+use crate::text_merge::MergeWork;
 use crate::Repo;
 
 /// Lands within one process are batched per ref, so losses only come from
@@ -2242,6 +2243,8 @@ impl Repo {
         policy: ConflictPolicy,
         deadline: ReplayDeadline<'_>,
     ) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, LandResponse>> {
+        // The whole stack's, so a long one cannot multiply the limit.
+        let work = MergeWork::new();
         // Strict judges a stack as a whole: a member that made the head's
         // own change passes alone, and a later member could then change the
         // path again on top of it.
@@ -2252,6 +2255,7 @@ impl Repo {
                     self.root_tree(head).await?,
                     self.root_tree(cs).await?,
                     policy,
+                    &work,
                 )
                 .await?;
             if !m.conflicts.is_empty() {
@@ -2266,7 +2270,7 @@ impl Repo {
         let mut pairs = Vec::with_capacity(stack.len());
         for &id in stack.iter().rev() {
             deadline.check()?;
-            match self.rebase_as(id, onto, policy).await? {
+            match self.rebase_as(id, onto, policy, &work).await? {
                 RebaseResponse::Rebased { id: copy } => {
                     pairs.push((id, copy));
                     onto = copy;
@@ -2278,6 +2282,7 @@ impl Repo {
                             self.root_tree(head).await?,
                             self.root_tree(cs).await?,
                             policy,
+                            &work,
                         )
                         .await?;
                     if m.conflicts.is_empty() {

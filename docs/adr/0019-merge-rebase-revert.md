@@ -130,7 +130,8 @@ merge that stopped on conflicts, and an inverse of a change.
   paths outside their prefixes rather than half-apply them.
 
 ## Security review 2026-10
-See [SECURITY-REVIEW.md](../SECURITY-REVIEW.md). Deferred (S-10): the
+See [SECURITY-REVIEW.md](../SECURITY-REVIEW.md). Deferred then, fixed since by
+[ADR 0122](0122-text-merges-have-a-cost-limit.md) (S-10): the
 server's three-way text merge (`diffy`) is quadratic in differing lines (about
 25 s for two unrelated 40,000-line versions) and synchronous, so a write
 token can tie up a worker in `merge`, `rebase` or `land` for longer than the

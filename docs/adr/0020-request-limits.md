@@ -120,7 +120,7 @@ See [SECURITY-REVIEW.md](../SECURITY-REVIEW.md).
 - The request timeout drops a request's future, so it stops work only at an
   await point. Synchronous CPU work runs to the end on its async worker.
   `blame`'s line diff now has a 500 ms deadline (S-05, fixed); the
-  server-side text merge does not yet (S-10, deferred; ADR 0019).
+  server-side text merge has a cost limit (S-10, fixed; ADR 0122).
 - A `log` filtered by `author` or `extra` walks history until it finds
   `limit` matches, so a filter that matches nothing walks all of it. It awaits
   storage between steps, so the timeout stops it, and these limits bound

@@ -101,6 +101,8 @@ mod land_stack_tests;
 #[cfg(test)]
 mod lazy_tree_tests;
 #[cfg(test)]
+mod merge_limit_tests;
+#[cfg(test)]
 mod no_false_conflicts_tests;
 #[cfg(test)]
 mod notes_view_tests;
