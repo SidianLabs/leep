@@ -419,6 +419,14 @@ impl Slot {
         }
     }
 
+    /// Undo a [`take`](Self::take) for a request refused after it.
+    fn give_back(&self, write: bool) {
+        if let Some(b) = if write { &self.write } else { &self.read } {
+            let mut b = lock(b);
+            b.tokens = (b.tokens + 1.0).min(f64::from(b.rate.burst));
+        }
+    }
+
     /// Whether [`take`](Self::take) would succeed.
     fn check(&self, write: bool, now: Duration) -> Result<(), Duration> {
         match if write { &self.write } else { &self.read } {
@@ -967,6 +975,16 @@ fn over_rate(slot: &Slot, wait: Duration) -> Response {
     )
 }
 
+fn over_concurrency(slot: &Slot) -> Response {
+    slot.limited("concurrency");
+    refuse(
+        StatusCode::TOO_MANY_REQUESTS,
+        leep_core::api::error_code::RATE_LIMITED,
+        "too many concurrent requests; retry after 1s",
+        Some(1),
+    )
+}
+
 /// The per-principal half of [`enforce`]. `route_cap` is the server-wide
 /// cap of the route, which wins over a larger token `max_body`.
 async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response {
@@ -977,9 +995,7 @@ async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response
     let write = auth::needs_write(req.method(), req.uri().path());
     let now = limiter.clock.now();
     // Looked at before the caller's own state is made, so that a root past
-    // its budget cannot fill the table with new names, and spent after the
-    // caller's own, so that what one agent is refused costs the others
-    // nothing.
+    // its budget adds no names to the table.
     let shared = limiter.shared_slot(&req);
     if let Some(s) = &shared {
         if let Err(wait) = s.check(write, now) {
@@ -998,11 +1014,6 @@ async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response
             return too_large(&slot, max);
         }
     }
-    for s in [&slot].into_iter().chain(&shared) {
-        if let Err(wait) = s.take(write, now) {
-            return over_rate(s, wait);
-        }
-    }
     // A land forwarded by a peer server (ADR 0056) holds its concurrency
     // permit there; counting it again here would cap a shared token's lands
     // at one server's permits for every server that forwards them.
@@ -1011,25 +1022,36 @@ async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response
     // events waiter class, which caps waiters per server and per principal:
     // holding a permit for its whole wait would starve the token's other
     // requests.
-    let guard =
-        if from_peer || crate::events::is_waiter(&req) || crate::review_requests::is_waiter(&req) {
-            None
-        } else {
-            let mut held = Vec::with_capacity(2);
-            for s in [&slot].into_iter().chain(&shared) {
-                let Some(guard) = InFlight::enter(s) else {
-                    s.limited("concurrency");
-                    return refuse(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        leep_core::api::error_code::RATE_LIMITED,
-                        "too many concurrent requests; retry after 1s",
-                        Some(1),
-                    );
-                };
-                held.push(guard);
+    let counted =
+        !(from_peer || crate::events::is_waiter(&req) || crate::review_requests::is_waiter(&req));
+    // All of the caller's own first, then the shared one; what the shared one
+    // refuses is given back, so no refusal costs an agent or the others.
+    let mut guard = Vec::with_capacity(2);
+    if let Err(wait) = slot.take(write, now) {
+        return over_rate(&slot, wait);
+    }
+    if counted {
+        match InFlight::enter(&slot) {
+            Some(held) => guard.push(held),
+            None => return over_concurrency(&slot),
+        }
+    }
+    if let Some(s) = &shared {
+        if let Err(wait) = s.take(write, now) {
+            slot.give_back(write);
+            return over_rate(s, wait);
+        }
+        if counted {
+            match InFlight::enter(s) {
+                Some(held) => guard.push(held),
+                None => {
+                    s.give_back(write);
+                    slot.give_back(write);
+                    return over_concurrency(s);
+                }
             }
-            Some(held)
-        };
+        }
+    }
     // The check above sees only a declared length; this catches chunked bodies.
     let req = match max_body {
         Some(max) => req.map(|b| Body::new(Limited::new(b, max))),
@@ -1921,7 +1943,7 @@ mod tests {
             admitted += usize::from(answer.status() == StatusCode::OK);
         }
         let l = limiter.unwrap();
-        let names = || lock(&l.signed_read.as_ref().unwrap().table).by_client.len();
+        let names = || lock(&l.signed.as_ref().unwrap().table).by_client.len();
         assert_eq!((admitted, names()), (3, 3));
         // Another root's agents are tracked and served as before.
         let other = ask("other/a".into()).await.unwrap();

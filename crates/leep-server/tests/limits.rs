@@ -1170,6 +1170,43 @@ async fn the_agents_below_one_root_share_a_budget() {
     assert_eq!(statuses(&r.app, &two, 3).await, [200, 200, 429]);
 }
 
+/// An agent over its own concurrency, or refused because the root's agents
+/// are over theirs together, takes no requests from the shared rate.
+#[tokio::test]
+async fn a_refusal_for_concurrency_costs_the_other_agents_nothing() {
+    for (factor, refused_by_own) in [(2.0, true), (1.0, false)] {
+        let r = signing_rig(Defaults {
+            rate: Some(1.0),
+            burst: Some(3),
+            concurrency: Some(1),
+            agents_factor: Some(Quota::Limit(factor)),
+            ..Default::default()
+        });
+        let busy: &'static str = child(&r.app, "busy", "write").await.leak();
+        let other = child(&r.app, "other", "write").await;
+        let third = child(&r.app, "third", "write").await;
+        let (tx, req) = held_put(busy);
+        let held = spawn_request(&r.app, req);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        if refused_by_own {
+            assert_eq!(statuses(&r.app, busy, 5).await, [429; 5]);
+            // The six the agents have together are all still there.
+            assert_eq!(statuses(&r.app, &other, 3).await, [200; 3]);
+            assert_eq!(statuses(&r.app, &third, 4).await, [200, 200, 200, 429]);
+        } else {
+            assert_eq!(statuses(&r.app, &other, 5).await, [429; 5]);
+        }
+        tx.send(Bytes::from_static(b"x")).await.unwrap();
+        drop(tx);
+        assert_eq!(held.await.unwrap().status, StatusCode::NO_CONTENT);
+        if !refused_by_own {
+            assert_eq!(statuses(&r.app, &other, 4).await, [200, 200, 200, 429]);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_tokens_file_entry_sets_its_agents_factor() {
     let defaults = Defaults {

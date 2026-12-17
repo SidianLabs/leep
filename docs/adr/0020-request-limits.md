@@ -77,9 +77,20 @@ list asks for size, rate and concurrency limits per token.
   under the root's name: the defaults times `--agents-limit-factor` (10), or
   the entry's `agents_limit_factor`. 10 leaves the limits of a small fleet
   alone and is a starting point, not a measurement of one. An agent's own
-  budget is spent first, so one that is refused costs its siblings nothing.
-  The shared one is looked at before that, so a root that is past it adds no
-  names to the table.
+  budget is spent first, and what the shared one refuses is given back, so a
+  refused request, for rate or concurrency, costs no agent anything from the
+  shared budget. The shared one is looked at before that, so a root that is
+  past it adds no names to the table.
+- **What a root can do to the table of names.** A name stays until its own
+  budget has refilled, and there is no cap on names per root. Within its
+  budget a root can hold about one name per request it may make at once: the
+  shared burst, for reads and for writes, so 20 times the default burst at
+  the default factor. With a default burst above about 200 one root can fill
+  the 4096 entries for a moment, about as long as one request takes to
+  refill. New names of other roots then share the one overflow budget and may
+  be refused too early; names already in the table are not affected. With an
+  `"unlimited"` factor there is no such bound. Keep the default burst under
+  200, or lower the factor, where roots do not trust each other.
 - **Metrics and logs.** `leep_requests_limited_total{reason, token}` with
   `reason` of `rate`, `concurrency` or `size`, and `leep_requests_in_flight
   {token}`. `token` is the token's name (`anonymous` for every client address:

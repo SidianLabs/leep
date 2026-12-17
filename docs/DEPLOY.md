@@ -495,7 +495,7 @@ burst and concurrency above, 10 by default. With the example's 20 a second,
 burst 40 and 8 at once, that is 200, 400 and 80. A request must fit both
 budgets; the root's own requests do not count for the
 shared one. `"agents_limit_factor": 30`
-on an entry sets it for that root, and `"unlimited"` lifts it. Upgrade every
+on an entry with `"spawn": true` sets it for that root, and `"unlimited"` lifts it. Upgrade every
 server before a tokens file uses the field: older ones refuse it.
 
 A token that sets `rate` but not `burst` uses `--rate-burst` if given, else its
