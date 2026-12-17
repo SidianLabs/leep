@@ -411,10 +411,13 @@ What operators should know:
   (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.
 - `refs` and `paths` on any entry, delegated or not, are enforced at land,
   ref moves and checks posts (403 `out_of_scope`). A path scope applies to
-  changesets the identity or its descendants created, and to those any other
-  identity under the same root created until a ref holds them (ADR 0126). It
-  does not apply to other history the identity merely carries, or to work of
-  another root.
+  changesets any identity under the same root created, and to merges among
+  them, which must be clean outside the scope (ADR 0126). It does not apply
+  to work of another root, or to what the target ref already holds. Unless a
+  land policy applies to the target, it does not apply to what the default
+  ref holds either.
+- Give a release ref a land policy (`--protect-ref`) if a path scope is meant
+  to hold on it: without one, what the default ref holds may be landed there.
 - A child with `"review": true` (only if its parent may review) is a
   reviewer while it lives, provided its root entry may write, review and
   spawn. Tokens-file names may not contain `/`.

@@ -1486,12 +1486,12 @@ async fn rebase_onto(
     body: Bytes,
 ) -> ApiResult<Response> {
     let req: RebaseOntoRequest = parse_json(&body)?;
-    // The new base joins the ref's history; its own changesets passed when
-    // they landed (ADR 0112).
-    if let Some(refused) = agents::path_scope(&repo, who.as_ref(), req.onto).await? {
+    let repo = repo.with_land_policy_replaced(config.land_policy.clone());
+    // The new base joins the ref's history, so it is held to the path scope
+    // like a land of it (ADR 0126).
+    if let Some(refused) = agents::path_scope(&repo, who.as_ref(), name, req.onto).await? {
         return Ok(refused);
     }
-    let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     let actor = who.as_ref().map(|p| p.name.as_str());
     let Some(Extension(coordination)) = coordination.filter(|_| repo.land_coordinator().is_some())
     else {
@@ -1532,14 +1532,14 @@ async fn cas_ref(
     body: Bytes,
 ) -> ApiResult<Response> {
     let req: CasRefRequest = parse_json(&body)?;
+    // One policy snapshot for the whole move: protection, forward-only, checks.
+    let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     if let Some(new) = req.new {
-        if let Some(refused) = agents::path_scope(&repo, who.as_ref(), new).await? {
+        if let Some(refused) = agents::path_scope(&repo, who.as_ref(), name, new).await? {
             return Ok(refused);
         }
     }
     let ctx = ref_context(who.as_ref(), &req)?;
-    // One policy snapshot for the whole move: protection, forward-only, checks.
-    let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     let won = repo
         .cas_ref_checked(name, req.expected, req.new, &ctx)
         .await?;
@@ -1995,16 +1995,18 @@ async fn land(
     body: Bytes,
 ) -> ApiResult<Response> {
     let req: LandRequest = parse_json(&body)?;
+    // The policy the request arrived under, even if the body took a while or
+    // a reload happened since; `land` keeps it across its retries.
+    let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     // Scopes (ADR 0112) before any work, on whichever server takes it.
     if let Some(refused) = agents::ref_scope(who.as_ref(), &req.target_ref, "land on") {
         return Ok(refused);
     }
-    if let Some(refused) = agents::path_scope(&repo, who.as_ref(), req.changeset).await? {
+    if let Some(refused) =
+        agents::path_scope(&repo, who.as_ref(), &req.target_ref, req.changeset).await?
+    {
         return Ok(refused);
     }
-    // The policy the request arrived under, even if the body took a while or
-    // a reload happened since; `land` keeps it across its retries.
-    let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     let actor = who.as_ref().map(|p| p.name.as_str());
     // Old clients send no `create` and keep the original behaviour.
     let create = req.create.unwrap_or(true);
