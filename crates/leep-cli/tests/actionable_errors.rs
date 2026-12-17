@@ -214,7 +214,7 @@ fn setup_and_working_copy_failures_name_the_next_command() {
             next: "leep commit -m",
         },
         Case {
-            what: "11 land with uncommitted changes",
+            what: "11 land when the only changes are uncommitted",
             out: dirty_land,
             exit: 1,
             next: "leep commit -m",

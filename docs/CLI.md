@@ -14,7 +14,7 @@ command's options with examples for the common ones.
 |---|---|
 | Work | `init`, `checkout`, `status`, `diff`, `commit`, `amend`, `stash`, `restore`, `resolve`, `reset`, `sync`, `land` |
 | Branches | `branch`, `switch`, `tag`, `merge`, `rebase`, `cherry-pick`, `revert` |
-| History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `refs`, `reflog` |
+| History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
 | Coordinate | `work` (`start`), `session` (`start`, `update`, `end`, `show`), `who`, `note` (`add`, `list`, `show`, `retract`, `report`, `endorse`), `watch`, `context`, `whoami`, `env` (`show`, `set`, `unset`, `export`), `agent` |
 | Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config`, `cache` (`status`, `prune`), `upgrade` |
@@ -109,6 +109,22 @@ Any of these may be followed by git-style suffixes
 Walking past the first changeset, or asking for a parent that does not exist,
 fails with exit 4. A malformed suffix (`main~x`, `main^{commit}`) and git's
 reflog syntax (`main@{1}`; use `leep reflog`) fail with exit 1.
+
+### Where two revisions parted
+
+`leep merge-base A B` prints the full id of the newest changeset both have in
+their history (`--json`: `{"base": "ID"}`). When they share no history it
+exits 4. `A` is in `B`'s history exactly when the answer is `A`'s own id, so
+a script can check that a branch holds all of `main`:
+
+```sh
+head=$(leep merge-base main main)                       # main's id, read once
+[ "$(leep merge-base "$head" review/x)" = "$head" ]     # true: review/x is up to date
+```
+
+When two branches have merged each other there can be several newest common
+changesets; this prints one of them, the same one each time. `leep merge`
+takes all of them into account.
 
 ## Ignored files
 
@@ -620,7 +636,14 @@ insertions, deletions}`, `added` and `removed` null for a binary file.
 
 Paths after `--` limit the diff to those files or directories, as in
 `leep diff REV -- crates/leep-cli docs/CLI.md`; `--path PATH` (repeatable)
-does the same. They are relative to the current directory, `..` included,
+does the same. The `--` can be left out: `leep diff src/main.rs` shows the
+uncommitted changes to that file, and `leep diff main src` what `main`'s
+head changed there. An argument is read as a revision first and as a path
+when no revision has that name (after two revisions or a path, only as a
+path); a path must then be in the working copy. A name that is both is the
+revision, with a note on stderr; `./NAME` or `-- NAME` means the path. An
+argument that is neither fails with exit 4. Without a revision, a path that
+the working copy does not have gets a note on stderr. Paths are relative to the current directory, `..` included,
 and `.` is the whole tree; they are plain paths, not globs. Renames are
 paired only among the paths shown, so a file moved in from outside them
 shows as added (git does the same). One path also narrows the server's
@@ -701,6 +724,30 @@ becomes the session's base ([ADR 0095](adr/0095-coordination-state.md)).
 `leep land` prints `landing ID on REF` on stderr before it sends anything,
 and its `--json` answer names the ref in `target_ref`.
 
+### Landing with uncommitted changes
+
+A land sends only commits, so uncommitted changes do not stop it. They stay
+in the working copy, and stderr names them: `not landing 2 uncommitted
+changes: a.txt, new.txt`.
+
+- **The land fast-forwards:** no file changes.
+- **The server rebases it:** the working copy moves to the landed copy and
+  the uncommitted changes are carried along, as `leep sync` does. Where one
+  conflicts with what others landed, its file gets
+  [conflict markers](#conflict-markers). The exit code is still 0, because
+  the land is done. If the changes cannot be moved at all, a warning says
+  so and how to move them; the working copy stays as it was.
+- **The land conflicts:** it is refused with exit 5, naming the conflicting
+  and the uncommitted files. Nothing lands and no file changes, because the
+  resolution would mix the two. `leep stash`, then `leep land` again, writes
+  the markers.
+- **The base is already on the ref:** refused (exit 1), because only the
+  uncommitted changes are new. Commit them first.
+
+`--json` adds `uncommitted: {paths, conflicts, unmerged, error}` to the
+answer of a land that had some; `error` is null unless they could not be
+moved.
+
 ### After a switch that failed
 
 When `leep switch NAME` fails, the working copy still targets the ref it was
@@ -755,6 +802,12 @@ its target ref. `leep --json status` carries the same in `on_target`,
 | Each side has commits the other lacks | `base is N commits ahead, M commits behind main` | `false` | N | M |
 | No common ancestor | `base shares no history with main` | `false` | `null` | absent |
 | Server unreachable, or no such ref | (nothing) | `null` | `null` | absent |
+
+When the target is not `main` and some of the commits ahead are on `main`,
+the line says how many are not: `base is 11 commits ahead (1 not on main), 1
+commit behind review/x` after a rebase onto `main`, or `(all on main)`.
+`--json` has that count in `ahead_not_on_main`, absent when the target is
+`main`.
 
 The counts are generation differences from the merge base, exact for a
 linear history. `leep sync` moves the local commits onto the head in the
@@ -1126,7 +1179,7 @@ silently go missing.
 | 8 | No server given outside a working copy | 1 | `--server URL` or `LEEP_SERVER` |
 | 9 | Nothing to commit | 6 | `leep status`; `leep land` for commits already made |
 | 10 | No commit message | 1 | `leep commit -m "area: what and why"` |
-| 11 | Land with uncommitted changes | 1 | `leep commit -m ...` or `leep stash`, then `leep land` |
+| 11 | Land when the only changes are uncommitted | 1 | `leep commit -m ...`, then `leep land` |
 | 12 | Land onto a ref that does not exist | 4 | `leep land --ref REF --create` |
 | 13 | Server error (5xx) | 3 | run the command again; report the request id if it persists |
 | 14 | Unknown revision | 4 | `leep refs`, `leep log` |

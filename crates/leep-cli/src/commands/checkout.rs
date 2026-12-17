@@ -234,11 +234,26 @@ fn finish(
     if snapshot.is_some() {
         outln!("Your uncommitted changes were carried over.");
     }
+    report_conflicts(new_base, conflicts, unmerged, &ctx.wc.config.target_ref);
+    Ok(code)
+}
+
+/// Say which carried-over files need a decision, and how to make it. `sync`
+/// and `land` move uncommitted changes the same way, so they say it alike.
+pub fn report_conflicts(
+    new_base: leep_core::ChangesetId,
+    conflicts: &[String],
+    unmerged: &[String],
+    target_ref: &str,
+) {
+    if conflicts.is_empty() && unmerged.is_empty() {
+        return;
+    }
     for p in conflicts {
         outln!("  C {p} (markers written)");
     }
     if !conflicts.is_empty() {
-        let labels = crate::markers::Labels::landed(&ctx.wc.config.target_ref);
+        let labels = crate::markers::Labels::landed(target_ref);
         outln!("{}", crate::markers::explain(&labels));
     }
     for p in unmerged {
@@ -247,13 +262,10 @@ fn finish(
             short(new_base)
         );
     }
-    if code == exit::CONFLICT {
-        outln!(
-            "Resolve the conflicts (`leep resolve PATH` when you have chosen, \
-             `leep resolve --ours|--theirs PATH` for one side whole, or `leep restore PATH`), then `leep commit`."
-        );
-    }
-    Ok(code)
+    outln!(
+        "Resolve the conflicts (`leep resolve PATH` when you have chosen, \
+         `leep resolve --ours|--theirs PATH` for one side whole, or `leep restore PATH`), then `leep commit`."
+    );
 }
 
 fn report(

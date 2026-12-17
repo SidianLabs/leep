@@ -84,6 +84,79 @@ fn diff_of_one_revision_is_its_own_change() {
 }
 
 #[test]
+fn diff_takes_paths_where_no_revision_has_the_name() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let files = |a: &'static str| {
+        [
+            ("src/a.txt", a, FileKind::Regular),
+            ("docs/b.txt", "b\n", FileKind::Regular),
+        ]
+    };
+    let root = mock.seed(None, &files("one\n"), &[]);
+    mock.seed(Some(root), &files("two\n"), &[]);
+    let wc = init(&leep, &mock);
+    let w = wc.path();
+    std::fs::write(w.join("src/a.txt"), "mine\n").unwrap();
+    std::fs::remove_file(w.join("docs/b.txt")).unwrap();
+
+    let src = leep.ok(w, &["diff", "--", "src"]);
+    assert!(
+        src.contains("-two\n+mine\n") && !src.contains("b.txt"),
+        "{src}"
+    );
+    for args in [
+        &["diff", "src"][..],
+        &["diff", "src/"],
+        &["diff", "./src"],
+        &["diff", "src/a.txt"],
+    ] {
+        assert_eq!(leep.ok(w, args), src, "{args:?}");
+    }
+    assert_eq!(leep.ok(&w.join("src"), &["diff", "a.txt"]), src);
+    assert_eq!(leep.ok(&w.join("src"), &["diff", "."]), src);
+    // A deleted file is still a path, and several work at once.
+    assert!(leep.ok(w, &["diff", "docs/b.txt"]).contains("-b\n"));
+    let all = leep.ok(w, &["diff"]);
+    assert_eq!(leep.ok(w, &["diff", "src", "docs/b.txt"]), all);
+    assert_eq!(leep.ok(w, &["diff", "src", "docs", "src/a.txt"]), all);
+    // After a revision, a path limits that revision's own change.
+    assert_eq!(
+        leep.ok(w, &["diff", "main", "src"]),
+        leep.ok(w, &["diff", "main", "--", "src"])
+    );
+
+    // Neither a revision nor a path, and a revision after a path.
+    for args in [&["diff", "nope"][..], &["diff", "src", "main"]] {
+        let out = leep.run(w, args);
+        assert_eq!(out.status.code(), Some(4), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn diff_says_so_when_a_name_is_ambiguous_or_a_path_is_missing() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("main/a.txt", "one\n", FileKind::Regular)], &[]);
+    let wc = init(&leep, &mock);
+    let w = wc.path();
+    std::fs::write(w.join("main/a.txt"), "mine\n").unwrap();
+
+    let out = leep.run(w, &["diff", "main"]);
+    assert!(text(&out.stdout).contains("+one"), "the revision wins");
+    assert!(text(&out.stderr).contains("`leep diff -- main`"));
+    assert!(leep.ok(w, &["diff", "./main"]).contains("+mine"));
+
+    // Relative to the current directory, so this names main/main.
+    let out = leep.run(&w.join("main"), &["diff", "--", "main"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let err = text(&out.stderr);
+    assert!(err.contains("has no main/main"), "{err}");
+}
+
+#[test]
 fn show_puts_the_parent_in_the_header_and_p_adds_the_patch() {
     let leep = Leep::new();
     let mock = Mock::start();
