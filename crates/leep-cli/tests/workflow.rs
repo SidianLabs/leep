@@ -19,7 +19,9 @@ use leep_cli::commands::restore::{self, RestoreArgs};
 use leep_cli::commands::stash::{self, ApplyArg, IndexArg, PushArgs, StashArgs, StashCmd};
 use leep_cli::commands::Ctx;
 use leep_cli::error::CliError;
-use leep_cli::state::{pin_fs_clock, State, WorkCopy, RACY_MTIME_NS};
+use leep_cli::state::{
+    pin_fs_clock, MergeState, PickState, ResolvingLand, State, WorkCopy, RACY_MTIME_NS,
+};
 use leep_cli::status::{status, Change};
 use leep_core::changeset::{EXTRA_AGENT_MODEL, EXTRA_REBASED_FROM, EXTRA_SNAPSHOT};
 use leep_core::{ChangesetId, FileKind};
@@ -1422,4 +1424,175 @@ fn reset_soft_sees_a_same_size_difference_at_any_mtime() {
         changes(&env.reopen(&ctx)),
         [("a.txt".to_string(), Change::Modified)]
     );
+}
+
+// ---- commit PATH... ----
+
+fn commit_paths(ctx: &mut Ctx, paths: &[&str], msg: &str) -> Result<i32, CliError> {
+    commit::run(
+        ctx,
+        &CommitArgs {
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+            ..commit_args(msg)
+        },
+    )
+}
+
+/// The paths changeset `id` changes.
+fn recorded(env: &Env, id: ChangesetId) -> Vec<String> {
+    let d = env.mock.data.lock().unwrap();
+    d.changesets[&id]
+        .changes
+        .keys()
+        .map(|p| p.as_str().to_string())
+        .collect()
+}
+
+#[test]
+fn commit_with_paths_records_only_them_and_leaves_the_rest() {
+    let mut env = Env::new();
+    let cs1 = env.mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", FileKind::Regular),
+            ("b.txt", "b\n", FileKind::Regular),
+            ("src/x", "x\n", FileKind::Regular),
+            ("src/y", "y\n", FileKind::Regular),
+            ("srcs", "not under src\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "a edited\n");
+    fs::remove_file(ctx.wc.abs("b.txt")).unwrap();
+    write(&ctx, "src/x", "x edited\n");
+    fs::remove_file(ctx.wc.abs("src/y")).unwrap();
+    write(&ctx, "src/new", "new\n");
+    write(&ctx, "srcs", "edited\n");
+
+    // A directory takes the edits, adds and deletes below it, and nothing
+    // that only shares its name's start.
+    commit_paths(&mut ctx, &["src"], "src only").unwrap();
+    let first = ctx.wc.state.base.unwrap();
+    assert_eq!(recorded(&env, first), ["src/new", "src/x", "src/y"]);
+    let left = [
+        ("a.txt".to_string(), Change::Modified),
+        ("b.txt".to_string(), Change::Deleted),
+        ("srcs".to_string(), Change::Modified),
+    ];
+    assert_eq!(changes(&ctx), left);
+    assert_eq!(read(&ctx, "a.txt"), "a edited\n");
+    // What a later process sees.
+    let mut ctx = env.reopen(&ctx);
+    assert_eq!(changes(&ctx), left);
+
+    // A deleted file can be named though it is gone from disk.
+    commit_paths(&mut ctx, &["b.txt", "srcs"], "two files").unwrap();
+    let second = ctx.wc.state.base.unwrap();
+    assert_eq!(recorded(&env, second), ["b.txt", "srcs"]);
+    // No paths: everything left, as before.
+    commit::run(&mut ctx, &commit_args("the rest")).unwrap();
+    let third = ctx.wc.state.base.unwrap();
+    assert_eq!(recorded(&env, third), ["a.txt"]);
+    assert!(changes(&ctx).is_empty());
+    let d = env.mock.data.lock().unwrap();
+    assert_eq!(d.changesets[&first].parents, [cs1]);
+    assert_eq!(d.changesets[&third].parents, [second]);
+}
+
+#[test]
+fn commit_refuses_a_path_with_nothing_to_commit() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "a edited\n");
+    write(&ctx, ".leepignore", "*.log\n");
+    write(&ctx, "x.log", "ignored\n");
+
+    let e = commit_paths(&mut ctx, &["a.txt", "b.txt"], "m").unwrap_err();
+    assert!(exits(6, e).contains("b.txt has no changes to commit"));
+    let e = commit_paths(&mut ctx, &["typo.txt"], "m").unwrap_err();
+    assert!(exits(4, e).contains("typo.txt does not match"));
+    let e = commit_paths(&mut ctx, &["x.log"], "m").unwrap_err();
+    assert!(user_err(e).contains("ignored"));
+    assert_eq!(ctx.wc.state.base, Some(cs1), "nothing was committed");
+    assert_eq!(changes(&ctx).len(), 2);
+}
+
+#[test]
+fn commit_takes_one_side_of_a_rename() {
+    let mut env = Env::new();
+    seed_two(&env);
+    let mut ctx = env.wc();
+    fs::rename(ctx.wc.abs("a.txt"), ctx.wc.abs("moved.txt")).unwrap();
+
+    commit_paths(&mut ctx, &["moved.txt"], "the copy").unwrap();
+    let id = ctx.wc.state.base.unwrap();
+    assert_eq!(recorded(&env, id), ["moved.txt"]);
+    assert_eq!(changes(&ctx), [("a.txt".to_string(), Change::Deleted)]);
+    commit_paths(&mut ctx, &["a.txt"], "the delete").unwrap();
+    assert!(changes(&ctx).is_empty());
+}
+
+#[test]
+fn commit_refuses_half_of_a_file_turned_directory() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    fs::remove_file(ctx.wc.abs("a.txt")).unwrap();
+    write(&ctx, "a.txt/inner", "now a directory\n");
+
+    let e = commit_paths(&mut ctx, &["a.txt/inner"], "m").unwrap_err();
+    assert!(user_err(e).contains("without the delete of a.txt"));
+    assert_eq!(ctx.wc.state.base, Some(cs1));
+    commit_paths(&mut ctx, &["a.txt"], "both").unwrap();
+    let id = ctx.wc.state.base.unwrap();
+    assert_eq!(recorded(&env, id), ["a.txt", "a.txt/inner"]);
+}
+
+#[test]
+fn commit_refuses_to_split_a_merge_pick_or_land_resolution() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let other = env.mock.seed(None, &[("z", "z\n", FileKind::Regular)], &[]);
+    let mut ctx = env.wc();
+    let base = ctx.wc.state.base.unwrap();
+    assert_ne!(cs1, other);
+    write(&ctx, "a.txt", "resolved\n");
+    write(&ctx, "b.txt", "resolved\n");
+
+    let merge = MergeState {
+        other,
+        message: "merge".into(),
+        added: vec![],
+    };
+    ctx.wc.state.merge_in_progress = Some(merge);
+    let e = commit_paths(&mut ctx, &["a.txt"], "m").unwrap_err();
+    assert!(user_err(e).contains("a merge is committed whole"));
+    ctx.wc.state.merge_in_progress = None;
+
+    let pick = PickState {
+        from: other,
+        message: "pick".into(),
+        revert: false,
+        added: vec![],
+    };
+    ctx.wc.state.pick_in_progress = Some(pick);
+    let e = commit_paths(&mut ctx, &["a.txt"], "m").unwrap_err();
+    assert!(user_err(e).contains("a cherry-pick is committed whole"));
+    // Paths that leave nothing out split nothing.
+    commit_paths(&mut ctx, &["a.txt", "b.txt"], "m").unwrap();
+    assert!(ctx.wc.state.pick_in_progress.is_none());
+    assert_ne!(ctx.wc.state.base, Some(base));
+
+    write(&ctx, "a.txt", "again\n");
+    write(&ctx, "b.txt", "again\n");
+    ctx.wc.state.resolving = Some(ResolvingLand {
+        from: vec![other],
+        target_ref: "main".into(),
+        onto: ctx.wc.state.base.unwrap(),
+        message: None,
+    });
+    let e = commit_paths(&mut ctx, &["b.txt"], "m").unwrap_err();
+    assert!(user_err(e).contains("a land's conflicts is committed whole"));
 }

@@ -12,16 +12,22 @@ use leep_core::changeset::{
 use leep_core::outln;
 use leep_core::{Changeset, ChangesetId};
 
+use super::restore::{check_scope, repo_spec, within};
 use super::{print_json, Ctx};
 use crate::error::{CliError, Result};
 use crate::fmt::{plural, short};
 use crate::sign::AuthorKey;
 use crate::snapshot;
 use crate::state::ResolvingLand;
-use crate::status::status;
+use crate::status::{status, Change, Status, StatusEntry};
 
 #[derive(Args, Debug, Default, Clone)]
 pub struct CommitArgs {
+    /// Record only changes to these files and directories (relative to the
+    /// current directory) and leave every other change in the working copy
+    /// as it is. Default: every change.
+    #[arg(value_name = "PATH")]
+    pub paths: Vec<String>,
     /// Commit message; repeat for more paragraphs (`-m SUBJECT -m BODY`),
     /// joined with a blank line. Optional only when finishing a merge,
     /// cherry-pick or revert, which supply their own.
@@ -118,10 +124,11 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
         .map(AuthorKey::load)
         .transpose()?;
     ctx.refuse_interrupted()?;
-    let st = status(&ctx.wc)?;
+    let mut st = status(&ctx.wc)?;
     st.refuse_conflicts()?;
     let merge = ctx.wc.state.merge_in_progress.clone();
     let pick = ctx.wc.state.pick_in_progress.clone();
+    let left = select(ctx, &args.paths, &mut st)?;
     // A merge may resolve every conflict in favour of the base and still has
     // a second parent to record.
     if st.is_clean() && merge.is_none() {
@@ -227,6 +234,7 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
             plural(cs.changes.len(), "file"),
             match cs.parents.get(1) {
                 Some(other) => format!(", merge of {}", short(other)),
+                None if left > 0 => format!("; {} left uncommitted", plural(left, "change")),
                 None => String::new(),
             }
         );
@@ -244,6 +252,148 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
     Ok(0)
 }
 
+/// Narrow `st` to the changes `raw` paths name and return how many are left
+/// out. Refused before anything is uploaded: a path with nothing to commit
+/// (a typo would otherwise leave its change behind unsaid), a selection that
+/// splits a merge, pick or land resolution, and one whose tree could not
+/// exist.
+fn select(ctx: &Ctx, raw: &[String], st: &mut Status) -> Result<usize> {
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    let mut specs = Vec::with_capacity(raw.len());
+    for r in raw {
+        let spec = repo_spec(ctx, r)?;
+        check_scope(ctx, &spec)?;
+        if !st.entries.iter().any(|e| within(&e.path, &spec)) {
+            return Err(no_change(ctx, r, &spec));
+        }
+        specs.push(spec);
+    }
+    let (picked, left): (Vec<StatusEntry>, Vec<StatusEntry>) = std::mem::take(&mut st.entries)
+        .into_iter()
+        .partition(|e| specs.iter().any(|s| within(&e.path, s)));
+    st.entries = picked;
+    if left.is_empty() {
+        return Ok(0);
+    }
+    let state = &ctx.wc.state;
+    let whole = if state.merge_in_progress.is_some() {
+        Some("a merge")
+    } else if let Some(p) = &state.pick_in_progress {
+        Some(if p.revert {
+            "a revert"
+        } else {
+            "a cherry-pick"
+        })
+    } else if resolving(ctx, true).is_some() {
+        Some("the resolution of a land's conflicts")
+    } else {
+        None
+    };
+    if let Some(what) = whole {
+        return Err(CliError::user(format!(
+            "{what} is committed whole, and these paths leave out {}",
+            some_paths(&left)
+        ))
+        .with_hint("run `leep commit` without paths; `leep status` lists what it records"));
+    }
+    check_tree(ctx, st, &left)?;
+    for (from, to, kept) in split_renames(ctx, st, &left) {
+        eprintln!(
+            "note: {from} looks renamed to {to}, and {kept} is left out: this commit records \
+             only the other half"
+        );
+    }
+    Ok(left.len())
+}
+
+/// The error for a path given to commit that has no change.
+fn no_change(ctx: &Ctx, raw: &str, spec: &str) -> CliError {
+    let tracked = ctx.wc.state.files.keys().any(|p| within(p, spec));
+    if tracked {
+        return CliError::nothing_to_do(format!("{raw} has no changes to commit"))
+            .with_hint("`leep status` shows what changed; nothing was committed");
+    }
+    if std::fs::symlink_metadata(ctx.wc.abs(spec)).is_ok() {
+        return CliError::user(format!(
+            "{raw} holds nothing to commit: it is empty or ignored (.gitignore, .leepignore)"
+        ));
+    }
+    CliError::not_found(format!("{raw} does not match any file or change")).with_hint(
+        "words after the message are read as paths: quote the whole message, \
+         `leep commit -m \"area: what and why\"`",
+    )
+}
+
+/// A few of `entries`' paths, for a message.
+fn some_paths(entries: &[StatusEntry]) -> String {
+    let mut s: Vec<&str> = entries.iter().take(3).map(|e| e.path.as_str()).collect();
+    let more = format!("{} more", entries.len().saturating_sub(3));
+    if entries.len() > 3 {
+        s.push(&more);
+    }
+    s.join(", ")
+}
+
+/// Refuse a selection that adds a path while a file it replaces stays: a
+/// file that became a directory, or a directory that became a file, is two
+/// changes the tree can only hold together.
+fn check_tree(ctx: &Ctx, st: &Status, left: &[StatusEntry]) -> Result<()> {
+    // Only an uncommitted delete can clash: without it the disk could not
+    // hold the new path.
+    let kept: Vec<&str> = left
+        .iter()
+        .filter(|e| e.now.is_none() && ctx.wc.state.files.contains_key(&e.path))
+        .map(|e| e.path.as_str())
+        .collect();
+    for e in st.entries.iter().filter(|e| e.now.is_some()) {
+        if let Some(k) = kept
+            .iter()
+            .find(|k| within(&e.path, k) || within(k, &e.path))
+        {
+            return Err(CliError::user(format!(
+                "cannot commit {} without the delete of {k}: one is a file where the other \
+                 needs a directory",
+                e.path
+            ))
+            .with_hint(format!("name both: `leep commit {} {k} -m ...`", e.path)));
+        }
+    }
+    Ok(())
+}
+
+/// Exact renames with only one side in `st`: (old path, new path, the side
+/// left out). Content alone decides, so it costs no reads.
+fn split_renames(ctx: &Ctx, st: &Status, left: &[StatusEntry]) -> Vec<(String, String, String)> {
+    let old = |e: &StatusEntry| {
+        (e.change == Change::Deleted)
+            .then(|| ctx.wc.state.files.get(&e.path))
+            .flatten()
+            .filter(|f| f.size > 0)
+            .map(|f| f.content)
+    };
+    let new = |e: &StatusEntry| {
+        (e.change == Change::Added)
+            .then(|| e.now.as_ref().map(|n| n.content))
+            .flatten()
+    };
+    let mut out = Vec::new();
+    for (a, b, picked_is_old) in [
+        (&st.entries[..], left, true),
+        (left, &st.entries[..], false),
+    ] {
+        let news: BTreeMap<_, _> = b.iter().filter_map(|e| Some((new(e)?, &e.path))).collect();
+        for e in a {
+            if let Some(to) = old(e).and_then(|h| news.get(&h)) {
+                let kept = if picked_is_old { *to } else { &e.path };
+                out.push((e.path.clone(), (*to).clone(), kept.clone()));
+            }
+        }
+    }
+    out
+}
+
 /// Largest file the conflict marker check reads.
 const MAX_MARKER_SCAN: u64 = 8 << 20;
 
@@ -251,8 +401,7 @@ const MAX_MARKER_SCAN: u64 = 8 << 20;
 /// with the line of its `<<<<<<< `: likely a resolution that kept its
 /// markers. Symlinks, binary files and very large ones are not read; a
 /// file that cannot be read is skipped (the upload reports it).
-fn leftover_markers(ctx: &Ctx, st: &crate::status::Status) -> Vec<(String, usize)> {
-    use crate::status::Change;
+fn leftover_markers(ctx: &Ctx, st: &Status) -> Vec<(String, usize)> {
     let mut out = Vec::new();
     for e in &st.entries {
         let Some(now) = &e.now else { continue };

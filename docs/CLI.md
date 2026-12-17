@@ -176,6 +176,31 @@ every command that takes `-m`: `commit`, `amend`, `merge`, `stash`,
 `review approve`, `review reject`, `review withdraw` and `review request`.
 (`checks post -m` is a one-line summary and takes it once.)
 
+## Committing part of the working copy
+
+`leep commit PATH... -m MESSAGE` records only the changes to those files and
+directories (relative to the current directory) and leaves every other
+change in the working copy as it is, still in `leep status`. So several
+finished pieces in one working copy can be committed one by one:
+
+```sh
+leep commit crates/parse docs/parse.md -m "parse: accept empty input"
+leep commit -m "cli: say which input was empty"      # the rest
+```
+
+- A directory takes the edits, new files and deletes below it. A deleted
+  file is named by its old path.
+- Every path must have a change: one without is refused (exit 6), one that
+  matches nothing is exit 4, and then nothing is committed. Paths are whole
+  files; there is no way to commit part of one.
+- Naming one side of a rename records that side alone (the add, or the
+  delete); when the content is unchanged a note on stderr names the other.
+- While a merge, cherry-pick, revert or the resolution of a land's conflicts
+  waits to be committed, paths that leave a change out are refused (exit 1):
+  those are committed whole.
+- The commit holds files that were never built or tested without the rest
+  of the working copy. `leep stash` after it leaves only what was committed.
+
 ## Commit trailers
 
 `leep commit --trailer KEY=VALUE` (repeatable; `KEY: VALUE` works too)

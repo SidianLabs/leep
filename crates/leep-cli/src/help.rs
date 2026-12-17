@@ -31,6 +31,7 @@ pub const COMMIT: &str = "\
 Examples:
   leep commit -m \"parse: accept empty input\"
   leep commit -m \"cli: x\" -m \"Why it changed.\"   # repeated -m: paragraphs, blank line between
+  leep commit src/parse docs/parse.md -m \"parse: accept empty input\"   # only these paths
   id=$(leep commit -m wip)              # the full id is printed on stdout
   leep commit -m \"retry on 503\" --agent-model M --agent-session S
   leep commit -m \"cli: x\" --trailer \"Co-Authored-By=Claude <noreply@anthropic.com>\"

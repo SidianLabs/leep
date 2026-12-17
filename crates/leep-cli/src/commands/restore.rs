@@ -106,7 +106,7 @@ fn join_parts(joined: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn check_scope(ctx: &Ctx, spec: &str) -> Result<()> {
+pub fn check_scope(ctx: &Ctx, spec: &str) -> Result<()> {
     if spec.is_empty() || ctx.wc.in_scope(spec) || ctx.wc.prefixes().iter().any(|p| within(p, spec))
     {
         Ok(())
