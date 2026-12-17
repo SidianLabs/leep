@@ -154,7 +154,28 @@ silent, or where implementing it changed it:
 - **Deletes during a repack.** After publishing, repack tombstones in the new
   pack every object whose loose file GC removed, or whose old packed copy GC
   tombstoned, while the pack was written. A delete that starts after the
-  publish finds the new pack itself.
+  publish finds the new pack itself. A delete under way as the pack is
+  published could fall between the two (amended 2026-12-17): it had looked
+  for packed copies before the publish, and wrote its tombstone or unlinked
+  the loose file after the repack's check, so the new pack kept the object
+  until the next collect. So a delete looks at the packs again once its
+  copies are hidden or gone, and hides what it finds. Either that look comes
+  after the publish and finds the pack, or the publish, and so the repack's
+  check, comes after the delete's writes and finds those.
+  - *It never takes the last copy of an upload that must stay.* A later look
+    can find a fresh copy of the same bytes: an upload's own pack, or a pack
+    a repack merged that into. It hides packed copies only, and an upload
+    that meets a delete waits for it to return and then writes the blob
+    again, loose (ADR 0012), whatever the delete hid.
+  - *It ends.* One repack runs at a time, and one that starts once the
+    loose copy is gone finds nothing to copy, so the repacks beside a delete
+    end. Only uploads of the same bytes that keep landing in packs during the
+    delete could go on. After 8 looks the delete is an error; the collect
+    stops with the delete still announced, and the next one finishes it.
+  - *A pack may come back under its id.* A repack that finds only the same
+    objects again writes the same pack and drops the tombstones its earlier
+    copy had. So a later look counts a copy as hidden only while its
+    tombstone is there.
 - **One repack at a time**, enforced with a lock on `packs/repack.lock`
   (released by the kernel if the process dies); a second one fails with a
   conflict. Temp files and packs without an index are deleted only under it.
