@@ -386,13 +386,18 @@ What operators should know:
   `leep_revocations_unmatchable`. A well-formed name that nobody has is not
   reported: servers store no names. Copy it from `leep whoami` or the
   `agent.spawned` event.
+- Keep the signing key (`signing_key_file`) readable by the server's account
+  only: `chmod 600`, or 640 for a mounted secret. The server warns at start
+  and on reload when other accounts can read or change it.
 - Removing the root entry from the tokens file, letting it expire, or
   taking away its `spawn` ends every identity below it on the next request
   (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.
 - `refs` and `paths` on any entry, delegated or not, are enforced at land,
   ref moves and checks posts (403 `out_of_scope`). A path scope applies to
-  changesets the identity or its descendants created, not to history it
-  merely carries.
+  changesets the identity or its descendants created, and to those any other
+  identity under the same root created until a ref holds them (ADR 0126). It
+  does not apply to other history the identity merely carries, or to work of
+  another root.
 - A child with `"review": true` (only if its parent may review) is a
   reviewer while it lives, provided its root entry may write, review and
   spawn. Tokens-file names may not contain `/`.
@@ -419,6 +424,34 @@ Every request body declares its type: `Content-Type: application/json` on
 `Authorization` header, so `leep` builds from before this check, which sent
 blob uploads without one, keep working against a server with tokens; against
 a server without tokens, upgrade them.
+
+## Login with GitHub
+
+People can log in with `leep auth login` instead of a token you hand out
+(ADR 0117). Create a GitHub OAuth app with device flow enabled, make a key
+with `leep-server gen-signing-key signing.key`, and add a `signed` section to
+the tokens file:
+
+```json
+{ "signed": {
+    "keys": { "k1": "<the public key it printed>" },
+    "key_id": "k1", "signing_key_file": "signing.key",
+    "github": { "client_id": "<your app's client id>", "org": "your-org" } } }
+```
+
+Who may log in: members of `org`, people with write access to `repo`
+(`owner/name`), or the logins in `users`. Any one of these is enough.
+
+- **Only your own app's tokens are accepted.** GitHub names the app a token
+  was issued to in the `X-OAuth-Client-Id` header of its answers, and the
+  server refuses a login when that is missing or is not `client_id`. So a
+  personal access token cannot be exchanged. The header has been checked for
+  OAuth apps, not for GitHub Apps. After upgrading to a server with this
+  check, log in once through your own app.
+- **Servers that share a signing key accept each other's logins.** A person
+  admitted by one of them can use them all, so the most open `github` rule
+  among them is the rule for all. Give a server its own key if it must admit
+  fewer people.
 
 ## Request limits
 
@@ -457,6 +490,16 @@ Signed tokens (GitHub logins, and the agents `leep agent spawn` makes) have no
 entry of their own, so each one gets the server-wide defaults, in a budget of
 its own: it does not share its parent's, and an entry's overrides do not pass
 to the agents it spawns.
+
+All agents below one root (a tokens-file entry or a GitHub login) also share a
+second budget, so that a root cannot get around the limits by making more of
+them: `--agents-limit-factor` / `LEEP_AGENTS_LIMIT_FACTOR` times the rate,
+burst and concurrency above, 10 by default. With the example's 20 a second,
+burst 40 and 8 at once, that is 200, 400 and 80. A request must fit both
+budgets; the root's own requests do not count for the
+shared one. `"agents_limit_factor": 30`
+on an entry sets it for that root, and `"unlimited"` lifts it. Upgrade every
+server before a tokens file uses the field: older ones refuse it.
 
 A token that sets `rate` but not `burst` uses `--rate-burst` if given, else its
 rate rounded up. Bad values (zero, negative, a burst without a rate, a read body
@@ -785,6 +828,7 @@ every variable with its default (a test keeps it in step with the flags).
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | none | S3 credentials (standard AWS variables). |
 | `LEEP_RATE_LIMIT`, `LEEP_RATE_BURST` | none | Per-token request rate and burst; see [Request limits](#request-limits). |
 | `LEEP_MAX_CONCURRENT_PER_TOKEN` | none | Requests in flight per token. |
+| `LEEP_AGENTS_LIMIT_FACTOR` | 10 | What all agents below one root may use together, in multiples of the three limits above, or `unlimited`. |
 | `LEEP_READ_MAX_BODY_BYTES` | 1 MiB with a tokens file | Body size cap for read tokens; needs the tokens file. |
 | `LEEP_MAX_BLOB_BYTES` | 256 MiB | Largest blob upload; see [Body limits](#body-limits). |
 | `LEEP_MAX_JSON_BODY_BYTES` | 32 MiB | Largest body of any other request. |

@@ -677,7 +677,18 @@ struct GhPermissions {
     push: bool,
 }
 
-async fn gh_get(api: &str, path: &str, token: &str) -> Result<(StatusCode, String), String> {
+/// GitHub's answer to a request made with an OAuth app's token names the app
+/// in this header.
+const GITHUB_APP_HEADER: &str = "x-oauth-client-id";
+
+struct GhAnswer {
+    status: StatusCode,
+    /// The client id of the app the token was issued to, if GitHub said.
+    app: Option<String>,
+    body: String,
+}
+
+async fn gh_get(api: &str, path: &str, token: &str) -> Result<GhAnswer, String> {
     let resp = reqwest::Client::new()
         .get(format!("{api}{path}"))
         .bearer_auth(token)
@@ -688,7 +699,16 @@ async fn gh_get(api: &str, path: &str, token: &str) -> Result<(StatusCode, Strin
         .await
         .map_err(|e| format!("cannot reach GitHub: {e}"))?;
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    Ok((status, resp.text().await.unwrap_or_default()))
+    let app = resp
+        .headers()
+        .get(GITHUB_APP_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    Ok(GhAnswer {
+        status,
+        app,
+        body: resp.text().await.unwrap_or_default(),
+    })
 }
 
 /// `POST /v1/auth/github`, public: a GitHub user token for a Leep token.
@@ -723,11 +743,20 @@ pub(crate) async fn auth_github(
     };
     let denied = |m: String| reject(StatusCode::UNAUTHORIZED, error_code::UNAUTHORIZED, &m);
     let user: GhUser = match gh_get(&gh.api_url, "/user", &req.access_token).await {
-        Ok((StatusCode::OK, body)) => match serde_json::from_str(&body) {
+        Ok(a) if a.status != StatusCode::OK => {
+            return denied(format!("GitHub refused the token ({})", a.status))
+        }
+        Ok(a) if a.app.as_deref() != Some(gh.client_id.as_str()) => {
+            return denied(
+                "a login needs a GitHub token issued to this server's own GitHub app; \
+                 run `leep auth login`"
+                    .into(),
+            )
+        }
+        Ok(a) => match serde_json::from_str(&a.body) {
             Ok(u) => u,
             Err(e) => return denied(format!("unexpected answer from GitHub: {e}")),
         },
-        Ok((s, _)) => return denied(format!("GitHub refused the token ({s})")),
         Err(e) => return reject(StatusCode::BAD_GATEWAY, error_code::INTERNAL, &e),
     };
     let login = user.login.to_ascii_lowercase();
@@ -736,9 +765,11 @@ pub(crate) async fn auth_github(
         if let Some(org) = &gh.org {
             let path = format!("/user/memberships/orgs/{org}");
             allowed = match gh_get(&gh.api_url, &path, &req.access_token).await {
-                Ok((StatusCode::OK, body)) => serde_json::from_str::<GhMembership>(&body)
-                    .map(|m| m.state == "active")
-                    .unwrap_or(false),
+                Ok(a) if a.status == StatusCode::OK => {
+                    serde_json::from_str::<GhMembership>(&a.body)
+                        .map(|m| m.state == "active")
+                        .unwrap_or(false)
+                }
                 Ok(_) => false,
                 Err(e) => return reject(StatusCode::BAD_GATEWAY, error_code::INTERNAL, &e),
             };
@@ -750,7 +781,7 @@ pub(crate) async fn auth_github(
             // they may do there.
             allowed = match gh_get(&gh.api_url, &format!("/repos/{repo}"), &req.access_token).await
             {
-                Ok((StatusCode::OK, body)) => serde_json::from_str::<GhRepo>(&body)
+                Ok(a) if a.status == StatusCode::OK => serde_json::from_str::<GhRepo>(&a.body)
                     .map(|r| r.permissions.is_some_and(|p| p.push || p.admin))
                     .unwrap_or(false),
                 Ok(_) => false,
