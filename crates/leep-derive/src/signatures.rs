@@ -54,6 +54,13 @@ pub trait LandPolicy: Send + Sync + 'static {
         false
     }
 
+    /// Whether a land on `target_ref` needs its changesets reviewed, so that
+    /// `review-status` names a refusal only where a land would give it.
+    fn requires_review(&self, target_ref: &str) -> bool {
+        let _ = target_ref;
+        false
+    }
+
     /// Called before `land` moves `target_ref`, which is at `head`.
     /// `new_history` lists the changesets the ref would gain that the caller
     /// submitted (never the server-made rebased copies), nearest to the tip
@@ -93,6 +100,10 @@ impl LandPolicy for PolicySet {
 
     fn promotion_only(&self, target_ref: &str) -> bool {
         self.0.iter().any(|p| p.promotion_only(target_ref))
+    }
+
+    fn requires_review(&self, target_ref: &str) -> bool {
+        self.0.iter().any(|p| p.requires_review(target_ref))
     }
 
     async fn check_land(

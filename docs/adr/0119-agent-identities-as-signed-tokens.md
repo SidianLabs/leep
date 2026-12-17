@@ -62,9 +62,12 @@ revoke, and `leep whoami` shows a token's own grants and lineage.
 **Revoking by id reaches children (amended 2026-12-17).** A child's token
 carries `ancestors`, the `jti`s of the signed tokens above it, root first (at
 most 8, the nesting limit), and a token is revoked when any of them is
-listed. The claim is optional: a token with nothing above it has none, older
-servers ignore it, and a child issued before it, or by a server that does not
-write it yet, is reached by name only, until it expires.
+listed. The claim is optional: a token with nothing above it has none, and a
+child issued by a server that does not write it yet is reached by name only,
+until it expires. A server from before the claim ignores it when it verifies a
+token, so while old and new servers both verify, an id stops children on the
+new ones only. Upgrade all of them before relying on it, and list the name
+until then.
 
 The same goes for the verdicts of those tokens. The `delegated-reviewer-v1`
 row has no room for the ids and postcard cannot add a field, so a second
@@ -78,12 +81,13 @@ A verdict stops counting when its token expires, so the row is of no use
 after that. It carries the expiry, and each new row removes those among the
 next 100 keys whose token expired more than a day ago, as the roster's rows
 are removed and on the same assumption about clocks (below): a row removed
-too early is one whose ancestors, revoked by id, no longer end its verdicts. What stays is about a row per token that
-reviewed and expired less than a day ago or not yet: at 10,000 reviewing
-agents a day with tokens of a day, some 20,000 rows of about 75 bytes plus the
-key, and 33 bytes more for each further ancestor. A verdict
-stored by an older server has no such row, so revoking an ancestor by id does
-not end it; its name does. Like the first row, it speaks for the token of that
+too early is one whose ancestors, revoked by id, no longer end its verdicts.
+What stays is about a row per token that reviewed and expired less than a day
+ago or not yet: at 10,000 reviewing agents a day with tokens of a day, some
+20,000 rows of about 75 bytes plus the key, and 33 bytes more for each further
+ancestor. A verdict stored by an older server has no such row, so revoking an
+ancestor by id does not end it; its name does. An older server does not read
+the rows either, so while one still judges lands, list the name. Like the first row, it speaks for the token of that
 name that expires last.
 
 **Delegated reviewers.** A delegated identity's verdict is stored like any

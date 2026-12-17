@@ -156,7 +156,7 @@ async fn default_reviewers(
         return Ok(Vec::new());
     };
     let status = service
-        .status(repo, req.changeset, &req.target_ref, &[])
+        .status(repo, req.changeset, &req.target_ref, false, &[])
         .await?;
     let owners: BTreeSet<String> = status
         .paths
