@@ -351,4 +351,5 @@ refused, leaving a copy that a later collect listed. Collect now ends by
 settling every *deleting* row left, after the same wait (the count is "deletes
 an earlier run left unsettled"). One more listing of the doom rows per collect,
 which `prune_fence_rows` makes already. Test:
-`the_next_collect_settles_deletes_of_blobs_already_gone`.
+`the_next_collect_settles_deletes_of_blobs_already_gone`. Their rows, too, are
+kept from that run's prune: `a_settled_delete_of_a_gone_blob_keeps_its_rows`.

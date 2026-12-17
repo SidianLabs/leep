@@ -1637,7 +1637,7 @@ async fn collect_leased(
             .prune_retired(repo, lease, |h| retired_stored.contains(h))
             .await?;
         report.finished_from_earlier =
-            finish_earlier_deletes(repo, lease, clock, &mut leftovers).await?;
+            finish_earlier_deletes(repo, lease, clock, &mut leftovers, &mut deleted_now).await?;
         report.fence_rows_pruned = prune_fence_rows(repo, lease, started_at, &deleted_now).await?;
     }
     Ok(report)
@@ -1656,6 +1656,7 @@ async fn finish_earlier_deletes(
     lease: &Option<crate::gc_lease::GcLease>,
     clock: &dyn Clock,
     leftovers: &mut crate::gc_lease::Leftovers,
+    deleted: &mut HashSet<Hash>,
 ) -> Result<u64> {
     let mut finished = 0;
     let mut after = None;
@@ -1682,7 +1683,7 @@ async fn finish_earlier_deletes(
             }
             crate::gc_lease::check(lease)?;
             finished += u64::from(state.doom_state() == Some(Doom::Deleting));
-            repo.settle_doom(hash, &state).await?;
+            repo.settle_doom(hash, &state, deleted).await?;
         }
         if short {
             break;
@@ -3410,6 +3411,34 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((again.finished_from_earlier, again.deleted), (0, 0));
+    }
+
+    /// The same content was deleted for this condemnation once before, longer
+    /// ago than the retention. The collect that settles the second delete must
+    /// leave the rows: an upload waiting on it has yet to read them.
+    #[tokio::test(start_paused = true)]
+    async fn a_settled_delete_of_a_gone_blob_keeps_its_rows() {
+        let mem = Arc::new(MemoryBlobStore::new());
+        let r = Repo::new(mem.clone(), Arc::new(MemoryMetaStore::new()));
+        let victim = mem.put(Bytes::from("victim")).await.unwrap();
+        age_all(&mem).await;
+        let (t, o) = (now() + 1000, opts(1, false));
+        condemn(&r, &o, &TestClock::at(t)).await.unwrap();
+        for at in [t + FENCE, t + FENCE + 1] {
+            collect(&r, &o, &TestClock::at(at)).await.unwrap();
+        }
+        r.meta()
+            .put_derived(BLOB_DOOM, &victim, doom_value(t, Doom::Deleting))
+            .await
+            .unwrap();
+        let later = t + FENCE + secs(FENCE_ROW_RETENTION) + 100;
+        let report = collect(&r, &o, &Ticking(later, tokio::time::Instant::now()))
+            .await
+            .unwrap();
+        assert_eq!(report.finished_from_earlier, 1);
+        let state = r.fence_state(&victim).await.unwrap();
+        assert!(state.is_condemned(), "{report:?}");
+        assert_eq!(state.doom_state(), Some(Doom::Deleted));
     }
 
     /// A collect whose delete stalls past its lease, an upload of the same
