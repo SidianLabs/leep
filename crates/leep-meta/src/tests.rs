@@ -761,6 +761,69 @@ async fn sqlite_leases() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_write_guard() {
+    let Some((s, _schema)) = pg_store("write_guard").await else {
+        return;
+    };
+    leep_core::memory::check_write_guard_contract(&s, true).await;
+}
+
+/// A process that knows the guards passes them on every way into a store; one
+/// from before them, which is a connection without the collation, cannot
+/// insert at all, and still reads and deletes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_write_guard_stops_older_processes() {
+    use sqlx::Connection;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("meta.db");
+    let url = format!("sqlite://{}?mode=rwc", file.display());
+    let s = SqliteMetaStore::connect(&url).await.unwrap();
+    leep_core::memory::check_write_guard_contract(&s, false).await;
+    let m = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
+    leep_core::memory::check_write_guard_contract(&m, false).await;
+
+    let kind = leep_core::review::REVIEW_KIND;
+    let mut old = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    let insert = |kind: &'static str, key: u8| {
+        sqlx::query("INSERT INTO derived (kind, key, value) VALUES (?, ?, x'00')")
+            .bind(kind)
+            .bind(vec![key; 32])
+    };
+    insert(kind, 1).execute(&mut old).await.unwrap();
+    s.set_write_guard(kind, true).await.unwrap();
+    // The connection open before the guard and one opened after it.
+    for mut c in [old, sqlx::SqliteConnection::connect(&url).await.unwrap()] {
+        for k in [kind, "root_tree"] {
+            let e = insert(k, 2).execute(&mut c).await.unwrap_err();
+            assert!(e.to_string().contains("leep_review_index"), "{e}");
+        }
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM derived")
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        assert!(n > 0);
+        sqlx::query("DELETE FROM derived WHERE kind = 'guard-free'")
+            .execute(&mut c)
+            .await
+            .unwrap();
+        c.close().await.unwrap();
+    }
+    // This version, opening the guarded store anew, still writes.
+    let again = SqliteMetaStore::connect(&url).await.unwrap();
+    assert_eq!(
+        again.write_guard(kind).await.unwrap(),
+        leep_core::WriteGuard::Set
+    );
+    again
+        .put_derived("root_tree", &Hash::of_blob(b"k"), Bytes::from_static(b"v"))
+        .await
+        .unwrap();
+    s.set_write_guard(kind, false).await.unwrap();
+    let mut old = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    insert(kind, 3).execute(&mut old).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_review_requests() {
     let Some((s, _schema)) = pg_store("review_requests").await else {
         return;

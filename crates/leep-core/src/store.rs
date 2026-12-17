@@ -327,6 +327,31 @@ impl DerivedRow {
     }
 }
 
+/// The kinds a store can guard against writers that do not declare that they
+/// know the kind's rules ([`MetaStore::set_write_guard`]), each with the name
+/// the database backends use for its guard. Append only: a name is part of
+/// the databases that have the guard.
+pub const GUARDED_KINDS: &[(&str, &str)] = &[(crate::review::REVIEW_KIND, "review_index")];
+
+/// The guard name of `kind`, for a backend.
+pub fn guard_name(kind: &str) -> Result<&'static str> {
+    GUARDED_KINDS
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, name)| *name)
+        .ok_or_else(|| Error::Invalid(format!("derived kind `{kind}` has no write guard")))
+}
+
+/// What a store answers about the write guard of a kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteGuard {
+    /// The store has no guards: only the operator can keep older servers
+    /// from writing.
+    Unsupported,
+    Unset,
+    Set,
+}
+
 /// What [`MetaStore::estimate_derived`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowCount {
@@ -929,6 +954,39 @@ pub trait MetaStore: Send + Sync + 'static {
             self.put_derived(&r.kind, &r.key, r.value.clone()).await?;
         }
         Ok(())
+    }
+
+    /// Set or remove the write guard of `kind`, one of [`GUARDED_KINDS`]: with
+    /// it, writing a row of the kind without declaring it
+    /// ([`put_derived_declared`](Self::put_derived_declared)) fails, so a
+    /// server from before the kind's rules cannot break them, not even one
+    /// that is already running (ADR 0128). Returns the state afterwards.
+    /// Idempotent. Any other kind is `Error::Invalid`.
+    ///
+    /// The default changes nothing and answers [`WriteGuard::Unsupported`], so
+    /// a wrapper that does not forward it is never taken for guarded.
+    async fn set_write_guard(&self, kind: &str, on: bool) -> Result<WriteGuard> {
+        let _ = (kind, on);
+        Ok(WriteGuard::Unsupported)
+    }
+
+    /// Whether the write guard of `kind` is set now.
+    async fn write_guard(&self, kind: &str) -> Result<WriteGuard> {
+        let _ = kind;
+        Ok(WriteGuard::Unsupported)
+    }
+
+    /// [`put_derived_many`](Self::put_derived_many) by a writer that knows
+    /// the rules of `kind`, one of [`GUARDED_KINDS`], whose rows may be among
+    /// `rows`. The declaration holds for this write only.
+    ///
+    /// After an error, the rows stored are always the first ones of `rows`:
+    /// the caller puts a row that others depend on before them. The default
+    /// keeps that order, and must write the rows: a store without a guard has
+    /// nothing to declare to.
+    async fn put_derived_declared(&self, kind: &str, rows: &[DerivedRow]) -> Result<()> {
+        let _ = kind;
+        self.put_derived_many(rows).await
     }
 
     /// Store a changeset together with derived rows computed for it, in one

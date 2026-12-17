@@ -9,10 +9,10 @@ use leep_core::prefix::IdPrefix;
 use leep_core::review_request::{
     NewReviewRequest, ReviewRequest, ReviewRequestFilter, ReviewRequestState,
 };
-use leep_core::store::unix_now;
+use leep_core::store::{guard_name, unix_now};
 use leep_core::{
     check_land_key, check_ref_chain, Changeset, ChangesetId, DeleteStep, DerivedRow, Hash, LandId,
-    LandRecord, MetaStore, RefLogEntry, RefStep, RefUpdateContext, Result, RowCount,
+    LandRecord, MetaStore, RefLogEntry, RefStep, RefUpdateContext, Result, RowCount, WriteGuard,
 };
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{AssertSqlSafe, PgConnection, PgPool, Row};
@@ -1950,6 +1950,97 @@ impl MetaStore for PostgresMetaStore {
         .bind(keys)
         .bind(values)
         .execute(self.db_for("put_derived_many"))
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+
+    /// A trigger that looks for a setting only
+    /// [`put_derived_declared`](Self::put_derived_declared) makes.
+    /// `CREATE TRIGGER` waits for the writes in progress, so once this
+    /// returns every row of the kind is stored or will be refused.
+    async fn set_write_guard(&self, kind: &str, on: bool) -> Result<WriteGuard> {
+        let name = guard_name(kind)?;
+        if (self.write_guard(kind).await? == WriteGuard::Set) != on {
+            let mut tx = self
+                .db_for("set_write_guard")
+                .begin()
+                .await
+                .map_err(storage)?;
+            let sql = if on {
+                // The kind and the name are constants of this binary.
+                [
+                    format!(
+                        "CREATE OR REPLACE FUNCTION leep_guard_{name}() RETURNS trigger \
+                         LANGUAGE plpgsql AS $$ BEGIN \
+                         IF current_setting('leep.{name}', true) IS DISTINCT FROM 'on' THEN \
+                           RAISE EXCEPTION 'this store needs a newer leep-server to write % rows', NEW.kind \
+                             USING HINT = 'upgrade this server (ADR 0128)'; \
+                         END IF; RETURN NEW; END $$"
+                    ),
+                    format!(
+                        "CREATE OR REPLACE TRIGGER leep_guard_{name} \
+                         BEFORE INSERT OR UPDATE ON derived FOR EACH ROW \
+                         WHEN (NEW.kind = '{kind}') EXECUTE FUNCTION leep_guard_{name}()"
+                    ),
+                ]
+            } else {
+                [
+                    format!("DROP TRIGGER IF EXISTS leep_guard_{name} ON derived"),
+                    format!("DROP FUNCTION IF EXISTS leep_guard_{name}()"),
+                ]
+            };
+            for s in sql {
+                sqlx::query(AssertSqlSafe(s))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+            }
+            tx.commit().await.map_err(storage)?;
+        }
+        self.write_guard(kind).await
+    }
+
+    /// A disabled trigger is no guard.
+    async fn write_guard(&self, kind: &str) -> Result<WriteGuard> {
+        let set: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_trigger \
+             WHERE tgrelid = 'derived'::regclass AND tgname = $1 AND tgenabled IN ('O', 'A'))",
+        )
+        .bind(format!("leep_guard_{}", guard_name(kind)?))
+        .fetch_one(self.db_for("write_guard"))
+        .await
+        .map_err(storage)?;
+        Ok(if set {
+            WriteGuard::Set
+        } else {
+            WriteGuard::Unset
+        })
+    }
+
+    /// One statement, whose `WITH` makes the setting the guard looks for
+    /// before the first row is inserted. It ends with the statement's
+    /// transaction, so nothing stays on the connection and a pooler in
+    /// transaction mode changes nothing.
+    async fn put_derived_declared(&self, kind: &str, rows: &[DerivedRow]) -> Result<()> {
+        let setting = format!("leep.{}", guard_name(kind)?);
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let (kinds, keys, values) = derived_columns(rows);
+        sqlx::query(
+            "WITH g AS MATERIALIZED (SELECT set_config($4, 'on', true) AS v) \
+             INSERT INTO derived (kind, key, value) \
+             SELECT u.* FROM g, UNNEST($1::text[], $2::bytea[], $3::bytea[]) u \
+             WHERE g.v = 'on' ORDER BY 1, 2 \
+             ON CONFLICT (kind, key) DO UPDATE SET value = excluded.value \
+             WHERE derived.value IS DISTINCT FROM excluded.value",
+        )
+        .bind(kinds)
+        .bind(keys)
+        .bind(values)
+        .bind(setting)
+        .execute(self.db_for("put_derived_declared"))
         .await
         .map_err(storage)?;
         Ok(())

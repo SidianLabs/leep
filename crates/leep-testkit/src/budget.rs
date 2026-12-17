@@ -936,6 +936,35 @@ impl MetaStore for Budget {
         Ok(won)
     }
 
+    async fn set_write_guard(&self, kind: &str, on: bool) -> Result<leep_core::WriteGuard> {
+        self.meta(
+            "meta.set_write_guard",
+            1,
+            0,
+            self.meta.set_write_guard(kind, on),
+            none,
+        )
+        .await
+    }
+
+    async fn write_guard(&self, kind: &str) -> Result<leep_core::WriteGuard> {
+        self.meta("meta.write_guard", 1, 0, self.meta.write_guard(kind), none)
+            .await
+    }
+
+    async fn put_derived_declared(&self, kind: &str, rows: &[DerivedRow]) -> Result<()> {
+        self.meta(
+            "meta.put_derived_declared",
+            n(rows.len()),
+            rows_len(rows),
+            self.meta.put_derived_declared(kind, rows),
+            none,
+        )
+        .await?;
+        self.kind_rows(rows);
+        Ok(())
+    }
+
     async fn put_derived_many(&self, rows: &[DerivedRow]) -> Result<()> {
         self.meta(
             "meta.put_derived_many",

@@ -857,6 +857,14 @@ impl MetaStore for StagedMeta {
         ))
     }
 
+    /// Staged rows are written with the batch's others, which declares
+    /// nothing; a land never writes a guarded kind.
+    async fn put_derived_declared(&self, _: &str, _: &[DerivedRow]) -> Result<()> {
+        Err(Error::Other(
+            "a staged land batch cannot write rows of a guarded kind".into(),
+        ))
+    }
+
     async fn put_derived_many(&self, rows: &[DerivedRow]) -> Result<()> {
         let mut s = self.staging.lock();
         for r in rows {
