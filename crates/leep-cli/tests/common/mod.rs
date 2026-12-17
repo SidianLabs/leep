@@ -102,6 +102,9 @@ pub struct Data {
     /// Refs that refuse (422 `needs_review`) to land a changeset whose
     /// newest review is not an approval, like a server with a review policy.
     pub require_review: HashSet<String>,
+    /// Most origins (`leep.rebased_from`) those refs read: a changeset that
+    /// names more is refused (422 `invalid`) whatever its reviews.
+    pub max_origins: Option<usize>,
     /// Owners, and the `OWNERS` files naming them, that review status
     /// reports for every path.
     pub review_owners: (Vec<String>, Vec<String>),
@@ -1266,6 +1269,19 @@ async fn land_once(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<
         .rev()
         .find(|(c, _)| *c == r.changeset)
         .is_some_and(|(_, v)| *v == leep_core::review::Verdict::Approve);
+    let origins = cs
+        .extra
+        .get(leep_core::changeset::EXTRA_REBASED_FROM)
+        .map_or(0, |ids| ids.split(',').count());
+    if d.require_review.contains(&r.target_ref) && d.max_origins.is_some_and(|max| origins > max) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(
+                ErrorResponse::new(format!("changeset {} names too many origins", r.changeset))
+                    .with_code(error_code::INVALID),
+            ),
+        ));
+    }
     if d.require_review.contains(&r.target_ref) && !approved {
         let path = cs
             .changes

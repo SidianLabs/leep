@@ -3021,6 +3021,12 @@ mod review {
         );
         assert!(!got.contains(&tip));
         assert_eq!(got[3], chain[chain.len() - 2]);
+        // It says when it left some out, and not at exactly the bound.
+        assert!(r.carry_walk(tip).await.unwrap().1);
+        let max = crate::review::MAX_CARRY_CANDIDATES;
+        let (all, more) = r.carry_walk(chain[max]).await.unwrap();
+        assert_eq!((all.len(), more), (max, false));
+        assert!(r.carry_walk(chain[max + 1]).await.unwrap().1);
     }
 
     #[tokio::test]
