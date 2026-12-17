@@ -438,9 +438,13 @@ Who may log in: members of `org`, people with write access to `repo`
 - **Only your own app's tokens are accepted.** GitHub names the app a token
   was issued to in the `X-OAuth-Client-Id` header of its answers, and the
   server refuses a login when that is missing or is not `client_id`. So a
-  personal access token cannot be exchanged. The header has been checked for
-  OAuth apps, not for GitHub Apps. After upgrading to a server with this
-  check, log in once through your own app.
+  personal access token cannot be exchanged. What is
+  known of the header is one observation, on 2026-12-17, on the answer to
+  `GET /user` for a token of one OAuth app, the GitHub CLI's; no token of
+  Leep's own app, personal token or GitHub App's token was tried. So the real
+  test is yours: after upgrading to a server with this check, log in once
+  through your own app before relying on it. People with a Leep token are not
+  affected.
 - **Servers that share a signing key accept each other's logins.** A person
   admitted by one of them can use them all, so the most open `github` rule
   among them is the rule for all. Give a server its own key if it must admit
