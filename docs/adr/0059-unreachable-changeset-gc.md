@@ -666,7 +666,11 @@ and both sweep phases hold the ADR 0056 lease scope `gc`, name `store`
 (repository 0), with a 60 s TTL renewed every 10 s. Each refuses, naming
 the other job, while another holder is live. A run that cannot renew
 stops before its next write. A killed run's lease lapses after 60 s, so
-the next cron run may be refused once.
+the next cron run may be refused once. Amended 2026-12-17: a run stops
+inside a stalled store call too, and the next run waits a fence before it
+settles a delete it finds announced; its condemn leaves a changeset rescued
+from such a delete to that collect (ADR 0012, "Deletes that outlive their
+run").
 
 **Fence.**
 - **Measured from the row write.** A condemnation is stamped when it is
