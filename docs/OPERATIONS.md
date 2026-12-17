@@ -2628,7 +2628,7 @@ Choosing durations:
 
 | Setting | Must exceed | Default |
 |---|---|---|
-| `--fence` (gc) | the servers' `--request-timeout` plus clock skew between hosts plus a margin | 10m |
+| `--fence` (gc) | the servers' `--request-timeout` plus `--meta-statement-timeout` (Postgres) plus clock skew between hosts plus a margin; and the longest a delete already sent can still take effect (below) | 15m |
 | `--request-timeout` (server, `LEEP_REQUEST_TIMEOUT`) | the longest legitimate request, for example a large blob upload on a slow link | 5m |
 | `--grace` (gc) | the time a client takes from upload to commit, and the request timeout; and 1h, the longest a derived segment filter round holds a stored blob before its manifest names it (ADR 0109), with a margin: `gc` warns under 2h, safe then only while no server runs derived segment passes | 24h |
 
@@ -2636,6 +2636,26 @@ If you raise `--request-timeout`, raise `--fence` with it. `--request-timeout
 0` removes the bound the fence relies on; GC is then not safe beside servers.
 `gc` refuses `--fence 0` unless `--unsafe-no-fence` is given, which is only
 valid with every server stopped.
+
+**A gc that is killed or stalls inside a delete.** A run that cannot renew its
+lease for 50 s stops where it is, whatever the store's own timeouts and
+retries. A request it had already sent can still take effect. So the next
+`gc` that finds an unsettled delete waits one `--fence`, counted from when it
+took the lease, before it settles it, and says so in its log; expect such a
+run to take that much longer. Uploads of the content are told to retry until
+then.
+
+- *Clocks.* On Postgres the database's clock decides when a lease has lapsed
+  (with SQLite, the host's). A run judges its own lease, and that wait, by its
+  own monotonic clock. Clocks of two hosts are never compared, so their skew
+  does not matter here.
+- *What is left exposed.* A delete that takes effect more than a fence after
+  the next run started: a disk call hung that long, or a bucket that applies a
+  request that late (S3 refuses one signed over 15 minutes ago, so keep the
+  default fence or a longer one). And a gc host that is suspended in the middle
+  of a delete and resumed after another gc finished: its clock stood still, so
+  it can send requests until its next renewal, at most 10 s. Don't suspend or
+  snapshot a host while gc runs on it.
 
 Run one GC at a time. A cron job such as `17 3 * * *  leep-env leep-server gc`
 works, in the server user's crontab (see [Packing blobs](#packing-blobs) for

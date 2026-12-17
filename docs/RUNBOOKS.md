@@ -2383,7 +2383,8 @@ the next collect either finishes the delete or abandons it.
 2. Was one killed? The cron log.
 
 **Mitigate / fix.** Run `leep-server gc --unreachable --collect-only` now,
-once the killed run's lease has lapsed (60 s). Do not edit `cs-doom-v1`
+once the killed run's lease has lapsed (60 s). It waits one `--fence` before
+it settles the delete (ADR 0012, "Deletes that outlive their run"). Do not edit `cs-doom-v1`
 rows by hand.
 
 **Escalate / collect.** The cron log, the collect's output, and

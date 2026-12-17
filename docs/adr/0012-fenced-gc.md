@@ -5,7 +5,8 @@ section 11): `gc` refuses, rather than warns about, a `--fence` the request
 and statement timeouts it is given do not cover, unless `--unsafe-fence`;
 and condemn and collect hold the store-wide `gc` lease, so "no two GC runs
 overlap" is enforced instead of assumed. Amended 2026-12-12: condemn
-prunes expired `blob-claim-v1` rows (see "Pruning claims")
+prunes expired `blob-claim-v1` rows (see "Pruning claims"). Amended
+2026-12-17: "Deletes that outlive their run"
 Date: 2026-10-15
 
 ## Context
@@ -288,3 +289,39 @@ settings, which `gc` can only be told. Deployments that want a shorter fence can
 set a short `--meta-statement-timeout` instead (a request's statements take
 milliseconds; `30s` gives `fence > 5m 30s + skew`). `repack --fence` keeps its
 10m default: it guards reads of loose copies, which statements do not make.
+
+## Deletes that outlive their run, 2026-12-17
+
+The argument above assumes that no two runs overlap. The lease enforced that
+only between steps: a run checked it, then called the store. A delete that
+stalled in that call past the 60 s TTL (an object store client retries for
+three minutes) was applied after the next run had settled the announcement,
+and so after an upload waiting on it had been answered: the blob was lost. The
+changeset sweep had the same gap around `delete_changesets`. Found in review;
+tests: `a_delete_held_past_the_lease_spares_a_later_upload`,
+`a_changeset_delete_held_past_the_lease_spares_a_later_child`.
+
+Two rules close it, for blobs and changesets:
+
+1. **A run sends nothing once its lease is in doubt.** The whole of condemn and
+   collect runs under the lease (`gc_lease::while_held`): it is checked each
+   time the run would go on, and the run is dropped, inside a store call if it
+   is in one, 50 s after its last successful renewal was sent. The store
+   client's timeouts and retries therefore do not enter the argument.
+2. **The next run waits a fence before it settles what it finds announced.** A
+   *deleting* row found by a collect belongs to a run that stopped, since the
+   lease is exclusive. That run sent its last request before this one took the
+   lease, so a fence from then (`Leftovers`) is the bound on how late a sent
+   request may take effect, as it already is for a server's request. Only then
+   does collect delete, abandon or finish. It settles a rescued blob as
+   *deleted*, not *abandoned*: the late delete may have followed the waiting
+   upload's bytes, and *deleted* makes that upload write them again. Condemn
+   does not condemn again what was rescued from such a delete, which would end
+   the writer's wait early.
+
+Nobody can call back a request already sent, so a margin in the lease alone
+would not do: it would have to exceed the longest a bucket or a disk can take.
+The wait costs a run one fence, only after a run died or stalled inside a
+delete. Clocks of two hosts are never compared: the TTL is judged by the
+store's clock, and the 50 s and the wait by each run's own monotonic clock.
+What stays exposed is in OPERATIONS.md, under "Choosing durations".
