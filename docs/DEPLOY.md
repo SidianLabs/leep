@@ -477,9 +477,17 @@ tokens file, under `signed.github`; they reload with it:
 | `logins_per_minute` | 60 | Logins from all clients together, and how many may come at once after a quiet minute. |
 | `logins_at_once` | 32 | Logins in progress together. |
 | `client_address_header` | none | The header in which your proxy gives the client's address, such as `X-Forwarded-For`. Its last address is used. Name one only if every request passes a proxy that sets it; otherwise clients can write it themselves. |
-| `logins_per_minute_per_address` | 20 | Logins from one address. Needs `client_address_header`. People behind one office address share it. |
+| `logins_per_minute_per_address` | 20 | Logins from one address (for IPv6, from one /64). Needs `client_address_header`. People behind one office address share it. |
 
-A login over a limit gets `429` with `Retry-After`. A person logs in about once
+A login over a limit gets `429` with `Retry-After`. An attempt counts before
+GitHub has said whether its token is good, so failed ones count too. Without
+`client_address_header`, one client that sends enough of them keeps everyone
+else's logins at `429` for as long as it goes on; tokens already issued keep
+working. With the header set, such a client is held to its own address's
+limit, so set it on a server that strangers can reach, or limit this endpoint
+by address at the proxy.
+
+A person logs in about once
 a month (`human_ttl_days`), and agents do not use this endpoint. Servers from
 before these fields refuse a tokens file that has them, so upgrade first.
 

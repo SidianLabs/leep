@@ -671,7 +671,7 @@ impl Default for LoginLimits {
 
 impl LoginLimits {
     pub(crate) fn fingerprint_into(&self, c: &mut crate::fingerprint::Canon) {
-        c.section("login-limits", 1)
+        c.section("login-limits", 4)
             .str(&self.per_minute.to_string())
             .str(&self.at_once.to_string())
             .opt_str(self.address_header.as_ref().map(HeaderName::as_str))
@@ -1637,6 +1637,19 @@ mod tests {
             ..l.clone()
         };
         assert!(gate.enter(&more, &none).is_ok());
+    }
+
+    #[test]
+    fn a_forwarded_address_means_nothing_unless_configured() {
+        let gate = LoginGate::with_clock(Arc::new(ManualClock::new()));
+        let l = LoginLimits {
+            per_minute: 3,
+            per_minute_per_address: 1,
+            ..Default::default()
+        };
+        let ok = |a: &str| gate.enter(&l, &forwarded(&[a])).is_ok();
+        assert!(ok("192.0.2.1") && ok("192.0.2.1") && ok("192.0.2.1"));
+        assert!(!ok("192.0.2.2"));
     }
 
     #[test]
