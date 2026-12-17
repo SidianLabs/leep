@@ -728,6 +728,154 @@ async fn scopes_are_enforced_at_land_ref_cas_and_checks() {
     );
 }
 
+async fn rebase(app: &Router, token: &str, id: ChangesetId, onto: ChangesetId) -> ChangesetId {
+    let req = RebaseRequest {
+        changeset: id,
+        onto,
+    };
+    let body = serde_json::to_vec(&req).unwrap();
+    let r = call(app, Method::POST, "/v1/rebase", token, body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    match r.of::<RebaseResponse>() {
+        RebaseResponse::Rebased { id } => id,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A copy the server made of a changeset is held to the path scope like the
+/// changeset itself, until it has landed.
+#[tokio::test]
+async fn path_scope_covers_rebased_copies() {
+    let app = app();
+    let base = commit(&app, PLAIN, vec![], "docs/readme").await;
+    let next = commit(&app, PLAIN, vec![base], "docs/next").await;
+    assert_eq!(land(&app, PLAIN, next, "main").await.status, StatusCode::OK);
+
+    let wide = commit(&app, SCOPED, vec![base], "docs/wide").await;
+    let mut copy = wide;
+    for onto in [next, base, next] {
+        copy = rebase(&app, SCOPED, copy, onto).await;
+        let top = commit(&app, SCOPED, vec![copy], "src/top").await;
+        for id in [copy, top] {
+            let r = land(&app, SCOPED, id, "review/lead-a").await;
+            assert_eq!(
+                (r.status, r.code()),
+                (StatusCode::FORBIDDEN, "out_of_scope"),
+                "{}",
+                r.body
+            );
+        }
+    }
+    // In scope, and somebody else's: both as before.
+    let fine = commit(&app, SCOPED, vec![base], "src/fine").await;
+    let fine = rebase(&app, SCOPED, fine, next).await;
+    let r = land(&app, SCOPED, fine, "review/lead-b").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let theirs = commit(&app, PLAIN, vec![base], "docs/theirs").await;
+    let theirs = rebase(&app, SCOPED, theirs, next).await;
+    let r = land(&app, SCOPED, theirs, "review/lead-c").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // Landed by an identity that may, the copy is history to build on.
+    let r = land(&app, PLAIN, copy, "main").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let on_top = commit(&app, SCOPED, vec![copy], "src/on_top").await;
+    let r = land(&app, SCOPED, on_top, "review/lead-d").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+/// The base a ref is replayed onto joins its history, so it is held to the
+/// path scope as a landed changeset is.
+#[tokio::test]
+async fn rebase_onto_is_held_to_the_path_scope() {
+    let app = app();
+    let base = commit(&app, PLAIN, vec![], "docs/readme").await;
+    let mine = commit(&app, SCOPED, vec![base], "src/mine").await;
+    let name = "review/lead-a";
+    assert_eq!(land(&app, SCOPED, mine, name).await.status, StatusCode::OK);
+    let onto = |token: &'static str, onto: ChangesetId| {
+        let req = RebaseOntoRequest {
+            onto,
+            expected_base: base,
+            land_id: None,
+        };
+        let (app, body) = (app.clone(), serde_json::to_vec(&req).unwrap());
+        async move {
+            let uri = format!("/v1/refs/{name}/rebase-onto");
+            call(&app, Method::POST, &uri, token, body).await
+        }
+    };
+
+    let wide = commit(&app, SCOPED, vec![base], "docs/wide").await;
+    let above = commit(&app, SCOPED, vec![wide], "src/above").await;
+    for id in [wide, above] {
+        let r = onto(SCOPED, id).await;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::FORBIDDEN, "out_of_scope"),
+            "{}",
+            r.body
+        );
+    }
+    // Somebody else's work, and its own in scope, as before.
+    let theirs = commit(&app, PLAIN, vec![base], "docs/theirs").await;
+    let fine = commit(&app, SCOPED, vec![theirs], "src/fine").await;
+    let r = onto(SCOPED, fine).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert!(matches!(
+        r.of::<RebaseOntoResponse>(),
+        RebaseOntoResponse::Moved { .. }
+    ));
+    let r = onto(PLAIN, fine).await;
+    assert_ne!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
+}
+
+/// A path scope holds for a root and everything it spawns (ADR 0126): what
+/// another identity of the caller's root created counts as the caller's
+/// own, until a ref holds it.
+#[tokio::test]
+async fn path_scope_covers_the_callers_whole_root() {
+    let app = app();
+    let refused = |r: &Reply| {
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::FORBIDDEN, "out_of_scope"),
+            "{}",
+            r.body
+        );
+    };
+    let base = commit(&app, PLAIN, vec![], "src/base").await;
+    let one = child(&app, SCOPED, serde_json::json!({ "name": "one" })).await;
+    let two = child(&app, SCOPED, serde_json::json!({ "name": "two" })).await;
+    // Its parent's, its sibling's, and its own on top of its sibling's.
+    let parents = commit(&app, SCOPED, vec![base], "docs/parent").await;
+    let siblings = commit(&app, &two, vec![base], "docs/sibling").await;
+    let on_top = commit(&app, &one, vec![siblings], "src/on-top").await;
+    for id in [parents, siblings, on_top] {
+        refused(&land(&app, &one, id, "review/lead-a").await);
+    }
+    // In scope, each lands the others' work.
+    let shared = commit(&app, &two, vec![base], "src/shared").await;
+    let r = land(&app, &one, shared, "review/lead-b").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+
+    // A root without a path scope, and a child with one: the root's wider
+    // work is the child's to build on once a ref holds it, not before.
+    let narrow = serde_json::json!({ "name": "narrow", "paths": ["src"] });
+    let narrow = child(&app, ORCH, narrow).await;
+    let wide = commit(&app, ORCH, vec![base], "docs/wide").await;
+    let built = commit(&app, &narrow, vec![wide], "src/built").await;
+    refused(&land(&app, &narrow, built, "review/n").await);
+    let r = land(&app, ORCH, wide, "main").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    let r = land(&app, &narrow, built, "review/n").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    // Another root's work is not the caller's, landed or not.
+    let theirs = commit(&app, PLAIN, vec![base], "docs/theirs").await;
+    let r = land(&app, &narrow, theirs, "review/t").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
 /// A merge the scoped worker makes may bring in others' paths unchanged;
 /// only what it writes itself is held to its scope.
 #[tokio::test]

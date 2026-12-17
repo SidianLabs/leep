@@ -20,11 +20,13 @@ const FILE_TOKEN: &str = "file-token-for-tests";
 
 /// GitHub as the server sees it: `gh-member` is octocat, an active member
 /// of SidianLabs; `gh-outsider` is not a member; `gh-ci` is a member whose
-/// login collides with a tokens-file name.
+/// login collides with a tokens-file name. Their tokens were issued to the
+/// app `Ov23test`; `gh-other-app` and `gh-no-app` are octocat's too, issued
+/// to another app and to none.
 async fn fake_github() -> String {
     fn login(h: &HeaderMap) -> Option<&'static str> {
         match h.get(header::AUTHORIZATION)?.to_str().ok()? {
-            "Bearer gh-member" => Some("Octocat"),
+            "Bearer gh-member" | "Bearer gh-other-app" | "Bearer gh-no-app" => Some("Octocat"),
             "Bearer gh-outsider" => Some("stranger"),
             "Bearer gh-ci" => Some("ci"),
             "Bearer gh-collab" => Some("Collab"),
@@ -37,12 +39,22 @@ async fn fake_github() -> String {
         .route(
             "/user",
             get(|h: HeaderMap| async move {
-                match login(&h) {
-                    Some(l) => Ok(Json(serde_json::json!({
-                        "login": l, "id": 42, "name": "The Octocat", "email": null
-                    }))),
-                    None => Err(StatusCode::UNAUTHORIZED),
+                let Some(l) = login(&h) else {
+                    return Err(StatusCode::UNAUTHORIZED);
+                };
+                let mut answer = HeaderMap::new();
+                let app = match h[header::AUTHORIZATION].to_str().unwrap() {
+                    "Bearer gh-other-app" => Some("Ov23other"),
+                    "Bearer gh-no-app" => None,
+                    _ => Some("Ov23test"),
+                };
+                if let Some(app) = app {
+                    answer.insert("x-oauth-client-id", app.parse().unwrap());
                 }
+                let user = serde_json::json!({
+                    "login": l, "id": 42, "name": "The Octocat", "email": null
+                });
+                Ok((answer, Json(user)))
             }),
         )
         .route(
@@ -431,5 +443,94 @@ async fn repo_collaborators_and_listed_users_may_log_in() {
                 "{body}"
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn a_login_takes_a_token_of_the_servers_own_app() {
+    let api = fake_github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (secret, public) = generate_key().unwrap();
+    let issuer = app(auth(dir.path(), &public, &secret, &api, true, &[]));
+    for (token, want) in [
+        ("gh-member", StatusCode::OK),
+        ("gh-other-app", StatusCode::UNAUTHORIZED),
+        ("gh-no-app", StatusCode::UNAUTHORIZED),
+    ] {
+        let (s, body) = call(
+            &issuer,
+            Method::POST,
+            "/v1/auth/github",
+            None,
+            serde_json::json!({ "access_token": token }),
+        )
+        .await;
+        assert_eq!(s, want, "{token}: {body}");
+        if want != StatusCode::OK {
+            let said = body["error"].as_str().unwrap();
+            assert!(said.contains("this server's own GitHub app"), "{said}");
+        }
+    }
+}
+
+/// The exchange needs no token, so the server caps it as a whole.
+#[tokio::test]
+async fn logins_over_the_servers_cap_are_told_when_to_retry() {
+    let api = fake_github().await;
+    let (secret, public) = generate_key().unwrap();
+    let parse = |limits: serde_json::Value| {
+        let mut github = serde_json::json!({
+            "client_id": "Ov23test", "org": "SidianLabs", "api_url": api,
+        });
+        let fields = limits.as_object().unwrap().clone();
+        github.as_object_mut().unwrap().extend(fields);
+        let file = serde_json::json!({
+            "signed": { "keys": { "k1": public }, "key_id": "k1", "github": github },
+        });
+        Auth::parse(&file.to_string())
+    };
+    let signing = parse(serde_json::json!({ "logins_per_minute": 2 })).unwrap();
+    let issuer = app(signing.with_signing_key(&secret).unwrap());
+    let login = |token: &'static str| {
+        let body = serde_json::json!({ "access_token": token }).to_string();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/auth/github")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        issuer.clone().oneshot(req)
+    };
+    assert_eq!(login("nope").await.unwrap().status(), 401);
+    assert_eq!(login("gh-member").await.unwrap().status(), 200);
+    let refused = login("gh-member").await.unwrap();
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    let wait = refused.headers()[header::RETRY_AFTER].to_str().unwrap();
+    assert!((1..=30).contains(&wait.parse::<u64>().unwrap()), "{wait}");
+    // Everything else answers as before.
+    let (s, _) = call(
+        &issuer,
+        Method::GET,
+        "/v1/auth/config",
+        None,
+        serde_json::Value::Null,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    for (bad, why) in [
+        (serde_json::json!({ "logins_per_minute": 0 }), "at least 1"),
+        (serde_json::json!({ "logins_at_once": 0 }), "at least 1"),
+        (
+            serde_json::json!({ "client_address_header": "not a name" }),
+            "bad name",
+        ),
+        (
+            serde_json::json!({ "logins_per_minute_per_address": 5 }),
+            "needs client_address_header",
+        ),
+    ] {
+        let e = parse(bad).err().expect("refused");
+        assert!(e.contains(why), "{e}");
     }
 }
