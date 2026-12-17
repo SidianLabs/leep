@@ -13,7 +13,7 @@ use crate::client::Client;
 use crate::commands::{
     agent, amend, auth, bisect, branch, cache as cache_cmd, checkout, checks, commit, config,
     context, diff, env, history, init, keygen, land, merge, note, pick, rebase, reflog, reset,
-    resolve, restore, review, search, session, stash, status, upgrade, watch, Ctx, Remote,
+    resolve, restore, review, search, session, squash, stash, status, upgrade, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -54,6 +54,15 @@ pub struct Cli {
     pub color: term::ColorChoice,
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// `leep land`, and with `--squash` what the one changeset is made with.
+#[derive(clap::Args, Debug)]
+pub struct LandCmd {
+    #[command(flatten)]
+    pub land: land::LandArgs,
+    #[command(flatten)]
+    pub squash: squash::SquashArgs,
 }
 
 #[derive(Subcommand, Debug)]
@@ -102,7 +111,7 @@ pub enum Command {
     Revert(pick::RevertArgs),
     /// Land the current changeset on the target ref.
     #[command(after_help = help::LAND)]
-    Land(land::LandArgs),
+    Land(LandCmd),
     /// Move to the head of the target ref, keeping uncommitted work.
     #[command(after_help = help::SYNC)]
     Sync(checkout::SyncArgs),
@@ -763,8 +772,12 @@ fn run_with(
         Command::CherryPick(a) => pick::cherry_pick(&mut ctx, a),
         Command::Revert(a) => pick::revert(&mut ctx, a),
         Command::Land(a) => {
-            land::check_ref_named(&ctx.wc, a)?;
-            land::run(&mut ctx, a)
+            land::check_ref_named(&ctx.wc, &a.land)?;
+            if a.squash.squash {
+                squash::run(&mut ctx, a.land.target_ref.as_deref(), &a.squash)
+            } else {
+                land::run(&mut ctx, &a.land)
+            }
         }
         Command::Sync(a) => checkout::sync(&mut ctx, a),
         Command::Branch(a) => branch::branch(&ctx, a),

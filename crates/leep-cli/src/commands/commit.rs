@@ -66,14 +66,14 @@ pub struct CommitArgs {
     pub allow_markers: bool,
 }
 
-fn author(ctx: &Ctx, args: &CommitArgs) -> Result<String> {
+pub(super) fn author(ctx: &Ctx, args: &CommitArgs) -> Result<String> {
     snapshot::author(ctx, args.author.as_deref())
 }
 
 /// The `agent.*` keys of the commit. Without `--agent-session` (or
 /// `LEEP_AGENT_SESSION`), the session `leep session start` made here, so
 /// the server joins the changeset to it (ADR 0095).
-fn extra(ctx: &Ctx, args: &CommitArgs) -> BTreeMap<String, String> {
+pub(super) fn extra(ctx: &Ctx, args: &CommitArgs) -> BTreeMap<String, String> {
     let session = args
         .agent_session
         .clone()
@@ -448,7 +448,7 @@ fn leftover_markers(ctx: &Ctx, st: &Status) -> Vec<(String, usize)> {
 
 /// The trailers to append: `commit.trailers` from `.leep/config.json`, then
 /// `--trailer`s, as `Key: value` lines.
-fn trailers(ctx: &Ctx, args: &CommitArgs) -> Result<Vec<String>> {
+pub(super) fn trailers(ctx: &Ctx, args: &CommitArgs) -> Result<Vec<String>> {
     let from_config = ctx.wc.config.commit.trailers.iter().map(|t| {
         parse_trailer(t)
             .map_err(|why| CliError::user(format!("`commit.trailers` in .leep/config.json: {why}")))
