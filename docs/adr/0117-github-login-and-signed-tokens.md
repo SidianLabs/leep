@@ -65,7 +65,8 @@ that. Behind a proxy all clients share one peer address, so there is no limit
 per address unless the operator names the header their proxy sets
 (`github.client_address_header`); each address then gets
 `github.logins_per_minute_per_address`, 20 by default, and what it is refused
-does not count against the server's cap. Trusting such a header unasked would
+does not count against the server's cap, nor does a login refused because too
+many are in progress count against either. Trusting such a header unasked would
 let a client choose its own address. The cost: an attempt counts before GitHub
 has judged it, so on a server without that header one client can use up the
 cap and hold off everyone's logins while it goes on. Tokens already issued are

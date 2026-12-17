@@ -1207,6 +1207,42 @@ async fn a_refusal_for_concurrency_costs_the_other_agents_nothing() {
     }
 }
 
+/// The root's agents are over their rate together: what that refuses costs
+/// the agent nothing of its own.
+#[tokio::test]
+async fn a_refusal_by_the_shared_rate_costs_the_agent_nothing() {
+    let r = signing_rig(Defaults {
+        rate: Some(1.0),
+        burst: Some(2),
+        agents_factor: Some(Quota::Limit(1.0)),
+        ..Default::default()
+    });
+    let one = child(&r.app, "one", "write").await;
+    let two = child(&r.app, "two", "write").await;
+    assert_eq!(statuses(&r.app, &one, 2).await, [200, 200]);
+    assert_eq!(statuses(&r.app, &two, 5).await, [429; 5]);
+    // Both refill by two; `two` still has its whole burst.
+    r.clock.advance(Duration::from_secs(2));
+    assert_eq!(statuses(&r.app, &two, 3).await, [200, 200, 429]);
+}
+
+/// A request over the concurrency limit did no work, so it costs no rate.
+#[tokio::test]
+async fn a_refusal_for_concurrency_costs_no_rate() {
+    let limits = serde_json::json!({ "rate": 1, "burst": 3, "concurrency": 1 });
+    let r = rig_with(&[("a", limits)]);
+    let (tx, req) = held_put(A);
+    let held = spawn_request(&r.app, req);
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(statuses(&r.app, A, 5).await, [429; 5]);
+    tx.send(Bytes::from_static(b"x")).await.unwrap();
+    drop(tx);
+    assert_eq!(held.await.unwrap().status, StatusCode::NO_CONTENT);
+    assert_eq!(statuses(&r.app, A, 4).await, [200, 200, 200, 429]);
+}
+
 #[tokio::test]
 async fn a_tokens_file_entry_sets_its_agents_factor() {
     let defaults = Defaults {
