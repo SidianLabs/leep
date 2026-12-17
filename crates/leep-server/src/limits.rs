@@ -1822,7 +1822,7 @@ mod tests {
             per_minute_per_address: 1,
         };
         let enter = |a: &str| gate.enter(&l, &forwarded(&[a]));
-        let held = enter("192.0.2.1").ok().expect("admitted");
+        let held = enter("192.0.2.1").expect("admitted");
         assert!(enter("192.0.2.2").is_err(), "one is in progress");
         drop(held);
         assert!(enter("192.0.2.2").is_ok());
