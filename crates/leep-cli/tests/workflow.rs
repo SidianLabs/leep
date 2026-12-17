@@ -1596,3 +1596,41 @@ fn commit_refuses_to_split_a_merge_pick_or_land_resolution() {
     let e = commit_paths(&mut ctx, &["b.txt"], "m").unwrap_err();
     assert!(user_err(e).contains("a land's conflicts is committed whole"));
 }
+
+// ---- switch -c with uncommitted changes ----
+
+#[test]
+fn switch_create_at_the_base_keeps_uncommitted_changes() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "a edited\n");
+    write(&ctx, "new.txt", "new\n");
+    fs::remove_file(ctx.wc.abs("b.txt")).unwrap();
+    let before = changes(&ctx);
+    let create = |name: &str, rev: Option<&str>| SwitchArgs {
+        name: name.into(),
+        rev: rev.map(Into::into),
+        create: true,
+    };
+
+    branch::switch(&mut ctx, &create("topic", None)).unwrap();
+    assert_eq!(ctx.wc.config.target_ref, "topic");
+    assert_eq!(changes(&ctx), before);
+    assert_eq!(read(&ctx, "a.txt"), "a edited\n");
+    // The same when the base is named another way.
+    branch::switch(&mut ctx, &create("topic2", Some("main"))).unwrap();
+    assert_eq!(changes(&ctx), before);
+    let mut ctx = env.reopen(&ctx);
+    assert_eq!(ctx.wc.config.target_ref, "topic2");
+    assert_eq!(changes(&ctx), before);
+
+    // Elsewhere would overwrite them: refused, and no branch is made.
+    env.mock
+        .seed(Some(cs1), &[("a.txt", "landed\n", FileKind::Regular)], &[]);
+    let e = branch::switch(&mut ctx, &create("topic3", Some("main"))).unwrap_err();
+    assert!(user_err(e).contains("uncommitted changes"));
+    assert!(!env.mock.data.lock().unwrap().refs.contains_key("topic3"));
+    assert_eq!(ctx.wc.config.target_ref, "topic2");
+    assert_eq!(read(&ctx, "a.txt"), "a edited\n");
+}

@@ -176,6 +176,19 @@ every command that takes `-m`: `commit`, `amend`, `merge`, `stash`,
 `review approve`, `review reject`, `review withdraw` and `review request`.
 (`checks post -m` is a one-line summary and takes it once.)
 
+## Starting a branch with changes in hand
+
+`leep switch -c NAME` creates the branch at the working copy's base and
+moves no file, so uncommitted changes come along, as in git; stderr says how
+many. The same holds for `leep switch -c NAME REV` when `REV` is the base.
+Any other switch needs a clean working copy (exit 1), because it would
+overwrite them: `leep commit` or `leep stash` first. No branch is created
+when a switch is refused.
+
+The git commands `fetch`, `pull`, `push`, `clone` and `add` do not exist;
+each prints what to run instead (exit 2). There is nothing to fetch: refs
+are read from the server each time.
+
 ## Committing part of the working copy
 
 `leep commit PATH... -m MESSAGE` records only the changes to those files and

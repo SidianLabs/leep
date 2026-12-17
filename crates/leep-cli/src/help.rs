@@ -72,7 +72,7 @@ Examples:
 pub const SWITCH: &str = "\
 Examples:
   leep switch feature/x
-  leep switch -c feature/y              # create it at the base and switch
+  leep switch -c feature/y              # create it at the base; uncommitted changes come along
   leep switch -c hotfix main";
 
 pub const LOG: &str = "\
