@@ -124,8 +124,10 @@ the changeset insert's `RETURNING`). So posting the bytes of a changeset
 that is already stored (an old commit, a server-made one, one stored
 without authentication) never makes the poster its creator, and of
 concurrent posts exactly the inserting one records itself. The default of
-the method writes no such row, so a backend without it records no creators
-rather than wrong ones. `check_insert_once_contract` checks backends.
+the method refuses such rows, so a backend without it stores no
+authenticated commit, rather than one with no creator.
+`check_insert_once_contract`, part of `check_meta_store_contract`, checks
+backends.
 Without authentication nothing is recorded. Server-made changesets (merges,
 rebased copies) get no row. `GET /v1/changesets/{id}` answers it as
 `ChangesetInfo::created_by` (optional; omitted when absent, so the shape is

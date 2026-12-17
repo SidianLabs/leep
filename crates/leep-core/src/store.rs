@@ -1014,16 +1014,23 @@ pub trait MetaStore: Send + Sync + 'static {
     /// in the same atomic step: never for a changeset that was already
     /// stored, and for exactly one of several concurrent calls. Returns
     /// whether it inserted. Rows that record who first stored a changeset
-    /// (ADR 0086) depend on that. The default writes the changeset and
-    /// `rows`, never `if_new`, and returns false: without an atomic insert
-    /// it cannot tell.
+    /// (ADR 0086) depend on that.
+    ///
+    /// Every backend must implement this. The default cannot tell whether it
+    /// inserted, so it refuses `if_new` rows instead of dropping them; with
+    /// none it writes the changeset and `rows`, and returns false.
     async fn put_changeset_with_derived_if_new(
         &self,
         cs: &Changeset,
         rows: &[DerivedRow],
         if_new: &[DerivedRow],
     ) -> Result<bool> {
-        let _ = if_new;
+        if !if_new.is_empty() {
+            // Not `Invalid`: the request is fine, the server's store is not.
+            return Err(Error::Other(
+                "this metadata store cannot write rows only for a changeset it inserts".into(),
+            ));
+        }
         self.put_changeset_with_derived(cs, rows).await?;
         Ok(false)
     }

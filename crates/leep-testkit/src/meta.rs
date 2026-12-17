@@ -8,8 +8,8 @@ use leep_core::review_request::{
     NewReviewRequest, ReviewRequest, ReviewRequestFilter, ReviewRequestState,
 };
 use leep_core::{
-    Changeset, ChangesetId, DeleteStep, Hash, LandId, LandRecord, Lease, LeaseClaim, LeaseKey,
-    LeaseTiming, MetaStore, RefLogEntry, RefStep, RefUpdateContext, Result,
+    Changeset, ChangesetId, DeleteStep, DerivedRow, Hash, LandId, LandRecord, Lease, LeaseClaim,
+    LeaseKey, LeaseTiming, MetaStore, RefLogEntry, RefStep, RefUpdateContext, Result,
 };
 
 use crate::plan::{FaultPlan, Op};
@@ -37,6 +37,23 @@ impl MetaStore for FaultyMetaStore {
     async fn put_changeset(&self, cs: &Changeset) -> Result<ChangesetId> {
         self.plan
             .run(Op::PutChangeset, self.inner.put_changeset(cs), |_, v| v)
+            .await
+    }
+
+    /// One faultable call, because a store must do it in one atomic step.
+    async fn put_changeset_with_derived_if_new(
+        &self,
+        cs: &Changeset,
+        rows: &[DerivedRow],
+        if_new: &[DerivedRow],
+    ) -> Result<bool> {
+        self.plan
+            .run(
+                Op::PutChangeset,
+                self.inner
+                    .put_changeset_with_derived_if_new(cs, rows, if_new),
+                |_, v| v,
+            )
             .await
     }
 

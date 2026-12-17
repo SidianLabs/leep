@@ -817,7 +817,7 @@ impl MetaStore for MemoryMetaStore {
 }
 
 /// Conformance checks for [`MetaStore::put_changeset_with_derived_if_new`]
-/// (ADR 0086), for stores that implement it atomically: of concurrent
+/// (ADR 0086), part of [`check_meta_store_contract`]: of concurrent
 /// stores of one new changeset exactly one inserts and writes its `if_new`
 /// rows, and a store of a changeset already present writes none.
 pub async fn check_insert_once_contract(store: &dyn MetaStore) {
@@ -1650,6 +1650,7 @@ pub async fn check_meta_store_contract(store: &dyn MetaStore) {
 
     check_put_derived_if_absent(store).await;
     check_cas_derived_contract(store).await;
+    check_insert_once_contract(store).await;
     check_list_derived(store).await;
     check_delete_derived_steps(store).await;
     check_batched_reads(store).await;
@@ -3050,11 +3051,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn memory_insert_once_passes_contract() {
-        check_insert_once_contract(&MemoryMetaStore::new()).await;
-    }
-
-    #[tokio::test]
     async fn the_memory_store_is_guarded_from_the_start() {
         let s = MemoryMetaStore::new();
         for (kind, _) in crate::store::GUARDED_KINDS {
@@ -3219,6 +3215,33 @@ mod tests {
         let e = store.delete_changesets(&[id], &[]).await.unwrap_err();
         assert!(matches!(e, crate::Error::Invalid(_)), "{e}");
         assert!(store.delete_derived_keys(&["k"], &[id.0]).await.is_err());
+        assert!(store.get_changeset(&id).await.unwrap().is_some());
+    }
+
+    /// Without an atomic insert a store cannot say who was first, so it
+    /// refuses such rows and stores nothing. It takes a changeset with none.
+    #[tokio::test]
+    async fn a_store_that_cannot_insert_once_refuses_such_rows() {
+        let store = DefaultChain(MemoryMetaStore::new());
+        let cs = Changeset {
+            parents: vec![],
+            author: "t".into(),
+            timestamp: 0,
+            message: "once".into(),
+            changes: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        };
+        let (id, row) = (cs.id(), DerivedRow::new("k", cs.id().0, Bytes::new()));
+        let e = store
+            .put_changeset_with_derived_if_new(&cs, &[], &[row])
+            .await
+            .unwrap_err();
+        assert!(matches!(e, crate::Error::Other(_)), "{e}");
+        assert!(store.get_changeset(&id).await.unwrap().is_none());
+        store
+            .put_changeset_with_derived_if_new(&cs, &[], &[])
+            .await
+            .unwrap();
         assert!(store.get_changeset(&id).await.unwrap().is_some());
     }
 
