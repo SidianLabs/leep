@@ -53,6 +53,11 @@ personal names, ticket-only names or tool-generated names.
 
 ## Pull requests
 
+You land your own finished work once its checks pass; a pull request is
+optional, for GitHub's CI or a review (`docs/PRODUCT.md`, "How work is
+reviewed"). Without one, use the same sections in the commit body where they
+help. Changes from outside contributors always get a maintainer review.
+
 - **Open it** from the review branch into `main` once the mirror has pushed
   it: `gh pr create --head review/<area>-<desc> --base main`.
 - **Title:** same format as a commit subject (`server: add /v1/land endpoint`).
@@ -87,10 +92,10 @@ personal names, ticket-only names or tool-generated names.
   at a release. Check yours with `scripts/changelog-assemble.sh --check`
   (`cargo test` runs the same check). Answering review, edit your
   fragment rather than adding another.
-- CI (fmt, clippy `-D warnings`, tests) must be green before review.
-- Answer review comments by landing more commits on the review ref. The
-  maintainer reviews on GitHub.
-- **Squash and land**, never merge on GitHub. Once CI is green:
+- The checks (fmt, clippy `-D warnings`, tests) must pass before you land on
+  `main` or ask for a review.
+- Answer review comments by landing more commits on the review ref.
+- **Squash and land**, never merge on GitHub. Once the checks pass:
   1. Switch to the review ref's tip and require a clean status. Check
      that the stack's base (the newest `main` changeset in the review
      ref's history) is the current `main` head, capturing that id. If
@@ -116,8 +121,8 @@ personal names, ticket-only names or tool-generated names.
      squash commit (its diff is only the review's changes) or refuses on a
      conflict (exit 5); on a conflict, `leep reset --hard --force "$x"`
      and start over from the merge.
-  3. Close the PR with the comment `Landed as <sha>`, the commit the mirror
+  3. Close the PR, if there is one, with the comment `Landed as <sha>`, the commit the mirror
      pushed to GitHub `main`.
-  4. Delete the review ref (`leep branch -D review/<area>-<desc>`); the
+  4. Once the maintainer agrees, delete the review ref (`leep branch -D review/<area>-<desc>`); the
      mirror deletes the GitHub branch.
 - Agent-written PRs carry the attribution described at the top of this skill.

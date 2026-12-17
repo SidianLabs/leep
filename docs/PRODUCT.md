@@ -68,7 +68,16 @@ M7 (identity, the web view, integrations) is shaped by what those teams need.
 
 ## How work is reviewed
 
-- The maintainer reviews and merges every pull request.
-- Agents, including AI coding agents, open PRs, drive them to green CI and
-  answer review comments, but never merge.
-- Every PR is small enough to review in one sitting.
+The maintainer changed this section on 2026-12-17. Before that, the
+maintainer reviewed and merged every pull request.
+
+- Agents, including AI coding agents, land their own finished work on Leep's
+  `main` once its checks pass. Nobody has to approve it first.
+- GitHub is a mirror, and nothing is merged there. A pull request is
+  optional: it is a place to run CI or to ask for a review.
+- The maintainer reviews every change from an outside contributor before it
+  lands.
+- These stay with the maintainer, and an agent asks first: releases and
+  version changes, closing milestones, server settings and required checks,
+  anything that touches auth, credentials or tokens, and deleting refs.
+- Every change is small enough to review in one sitting.
