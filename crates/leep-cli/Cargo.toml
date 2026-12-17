@@ -19,7 +19,8 @@ leep-core.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 hex.workspace = true
-clap = { version = "4", features = ["derive", "env"] }
+clap.workspace = true
+clap_complete.workspace = true
 ignore = "0.4"
 reqwest.workspace = true
 rpassword = "7"

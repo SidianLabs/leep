@@ -17,7 +17,7 @@ command's options with examples for the common ones.
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
 | Coordinate | `work` (`start`), `session` (`start`, `update`, `end`, `show`), `who`, `note` (`add`, `list`, `show`, `retract`, `report`, `endorse`), `watch`, `context`, `whoami`, `env` (`show`, `set`, `unset`, `export`), `agent` |
-| Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config`, `cache` (`status`, `prune`), `upgrade` |
+| Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config`, `cache` (`status`, `prune`), `completions`, `upgrade` |
 
 Global options, accepted by every command and listed only in `leep --help`:
 

@@ -11,9 +11,10 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::cache::Cache;
 use crate::client::Client;
 use crate::commands::{
-    agent, amend, auth, bisect, branch, cache as cache_cmd, checkout, checks, commit, config,
-    context, diff, env, history, init, keygen, land, merge, note, pick, rebase, reflog, reset,
-    resolve, restore, review, search, session, squash, stash, status, upgrade, watch, Ctx, Remote,
+    agent, amend, auth, bisect, branch, cache as cache_cmd, checkout, checks, commit, completions,
+    config, context, diff, env, history, init, keygen, land, merge, note, pick, rebase, reflog,
+    reset, resolve, restore, review, search, session, squash, stash, status, upgrade, watch, Ctx,
+    Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -194,6 +195,9 @@ pub enum Command {
     /// in each shell.
     #[command(after_help = help::ENV)]
     Env(env::EnvArgs),
+    /// Print a shell completion script.
+    #[command(after_help = help::COMPLETIONS)]
+    Completions(completions::CompletionsArgs),
     /// Make, list and revoke the child identities of agents you start.
     #[command(subcommand, after_help = help::AGENT)]
     Agent(agent::AgentCmd),
@@ -561,6 +565,9 @@ fn run_with(
     if let Command::Config(args) = &cli.command {
         return config::run(args, cli.json);
     }
+    if let Command::Completions(args) = &cli.command {
+        return completions::run(args);
+    }
     if let Command::Env(args) = &cli.command {
         return env::run(args, cli.json);
     }
@@ -754,6 +761,7 @@ fn run_with(
         | Command::Config(_)
         | Command::Auth(_)
         | Command::Env(_)
+        | Command::Completions(_)
         | Command::Whoami
         | Command::Upgrade(_) => {
             unreachable!("handled above")
