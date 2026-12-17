@@ -1122,9 +1122,11 @@ async fn a_full_run_matches_attestations_to_changesets_and_checks_signatures() {
     .await;
     opts.signature_check = None;
     let r = run_verify(&w, &opts).await;
+    // The review index, trusted in a memory store, would not see the
+    // review were its changeset stored again.
     assert_eq!(
         codes(&r),
-        ["bad_attestation", "bad_attestation"],
+        ["bad_attestation", "bad_attestation", "bad_attestation"],
         "{:#?}",
         r.problems
     );

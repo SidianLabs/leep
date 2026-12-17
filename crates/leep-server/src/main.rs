@@ -1159,6 +1159,19 @@ async fn run_migrate(meta: &str, dry_run: bool, status: bool) -> anyhow::Result<
             outln!("{}", m.sql.trim_end());
         }
     }
+    // Made at run time, not by migrations, so not in the history above
+    // (ADR 0128).
+    if status && r.is_current() {
+        let store = open_meta(meta).await.context("opening meta store")?;
+        for (kind, name) in leep_core::store::GUARDED_KINDS {
+            let state = match store.write_guard(kind).await? {
+                leep_core::WriteGuard::Set => "set",
+                leep_core::WriteGuard::Unset => "not set",
+                leep_core::WriteGuard::Unsupported => "not supported by this database",
+            };
+            outln!("write guard {name} ({kind}): {state}");
+        }
+    }
     if r.is_current() && !r.performed {
         outln!("schema is up to date at v{}", r.from);
     } else if r.performed {

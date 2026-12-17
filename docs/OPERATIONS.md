@@ -1604,6 +1604,8 @@ The metadata schema is versioned (ADR 0023). Each database records the
 migrations applied to it in the `schema_migrations` table; the server knows
 the list that was compiled into it. The newest applied version is the
 `leep_schema_version` gauge, and `leep-server migrate --status` prints it.
+After the history it prints whether each write guard is set (ADR 0128): those
+are made by `index-reviews`, not by a migration.
 
 **Procedure.** For every upgrade, whether or not it changes the schema:
 

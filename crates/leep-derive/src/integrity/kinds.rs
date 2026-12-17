@@ -698,6 +698,9 @@ mod tests {
                     && ![GIT_BLOB_KIND, GIT_TREE_KIND, GIT_OID_KIND].contains(&k.name)
                     // The one choice that may be undone, with every id under it.
                     || k.name == GIT_STYLE_KIND
+                    // Written again by `index-reviews`, and only read with
+                    // its marker, which a drop removes first.
+                    || k.name == leep_core::review_index::REVIEW_INDEX_KIND
             );
         }
         assert!(check_droppable("ref_log").is_err());

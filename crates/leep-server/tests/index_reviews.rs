@@ -102,6 +102,11 @@ async fn index_undo_and_restore(url: &str, into: &str) {
     let out = ok(d, url, &["index-reviews"]);
     assert!(out.contains("2 review(s), 1 row(s) added"), "{out}");
     assert_eq!(state(&repo, url).await, (true, true, true));
+    let status = ok(d, url, &["migrate", "--status"]);
+    assert!(
+        status.contains("write guard review_index (review-v1): set"),
+        "{status}"
+    );
     let complete = repo.review_index_complete().await.unwrap().unwrap();
     let found = repo
         .indexed_reviewers(&complete, &[id, gone])
@@ -129,6 +134,8 @@ async fn index_undo_and_restore(url: &str, into: &str) {
     ok(d, url, &["index-reviews", "--undo"]);
     ok(d, url, &["index-reviews", "--undo"]);
     assert_eq!(state(&repo, url).await, (false, false, false));
+    let status = ok(d, url, &["migrate", "--status"]);
+    assert!(status.contains("(review-v1): not set"), "{status}");
     old_server(&*meta, id, Verdict::Reject).await.unwrap();
     clean(ok(d, url, &["backup", "--out", "without"]));
     clean(ok(d, into, &restore("without")));

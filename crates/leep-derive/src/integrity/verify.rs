@@ -53,7 +53,7 @@ use crate::search::{
     KEYFRAME_KIND as TREE_KEYFRAMES, RETIRED_BLOB_KIND, TREE_KIND as TREE_TRIGRAMS,
 };
 use crate::signatures::{storage_key as signature_storage_key, REBASED_ORIGIN_KIND};
-use crate::{reviews, Repo};
+use crate::Repo;
 
 /// Blobs read at once while checking them.
 const BLOB_CONCURRENCY: usize = 8;
@@ -1433,8 +1433,8 @@ impl Verifier<'_> {
                     REVIEW_INDEX_COMPLETE_KIND,
                     &complete_key(),
                     format!(
-                        "the review index does not list review row {key}, whose changeset is \
-                         not stored; run `leep-server index-reviews`"
+                        "review row {key} belongs to no stored changeset, and the review \
+                         index does not list it; run `leep-server index-reviews`"
                     ),
                 );
             }

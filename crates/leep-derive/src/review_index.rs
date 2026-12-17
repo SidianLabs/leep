@@ -337,7 +337,7 @@ mod tests {
 
     use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
     use leep_core::review::Verdict;
-    use leep_core::{Changeset, MetaStore};
+    use leep_core::Changeset;
 
     use super::*;
     use crate::integrity::{drop_kinds, verify, Quiet, VerifyOptions};

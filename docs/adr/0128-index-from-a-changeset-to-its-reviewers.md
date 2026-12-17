@@ -10,6 +10,9 @@ Amends:
   reviewed. Which verdicts count does not change.
 - [0055](0055-store-format-features.md): a tool may remove a feature in one
   case (below).
+- [0023](0023-schema-migrations.md): the write guards below are made and
+  removed at run time, outside the versioned migrations, and are not part of
+  the schema version.
 - The costs given in
   [0085](0085-review-verdicts-carry-across-identical-rebases.md). Its limits, as
   amended on 2026-12-17, stay: raising them is proposed here and not decided.
@@ -186,7 +189,12 @@ In `MetaStore` that is three methods:
 
 Both database backends implement all three, with a contract check, and a store
 that wraps another passes them on. Only `index-reviews`, its undo and `restore`
-set or remove the guard, never a migration.
+set or remove the guard, never a migration. That departs from ADR 0023, which
+puts every schema change in a versioned migration: a migration raises the
+schema version, and a server older than it refuses to start, while the guard
+exists to work beside older servers until they are stopped, and goes again with
+`--undo`. So the triggers are in no checksum, and `migrate --status` prints
+each guard's state after the history.
 
 - **Postgres.** A trigger on `derived`, `WHEN (NEW.kind = 'review-v1')`, raises
   unless the setting `leep.review_index` is on. `put_review` turns it on for
