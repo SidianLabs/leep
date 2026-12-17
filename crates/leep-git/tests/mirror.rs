@@ -74,6 +74,8 @@ struct Local {
     rt: tokio::runtime::Runtime,
     /// Merges asked for.
     merges: std::sync::Mutex<u32>,
+    /// Refuse every merge with this text, as a 400.
+    refuse_merges: std::sync::Mutex<Option<String>>,
     /// Replays (`rebase-onto`) asked for.
     replays: std::sync::Mutex<u32>,
     /// Ref lists `refs` answers before the real one, oldest first: a list
@@ -106,6 +108,7 @@ impl Local {
                 .build()
                 .unwrap(),
             merges: std::sync::Mutex::new(0),
+            refuse_merges: std::sync::Mutex::new(None),
             replays: std::sync::Mutex::new(0),
             stale_refs: std::sync::Mutex::new(Vec::new()),
             down: std::sync::Mutex::new(false),
@@ -259,6 +262,9 @@ impl Leep for Local {
 
     fn merge(&self, req: &MergeRequest) -> Result<MergeOutcome> {
         *self.merges.lock().unwrap() += 1;
+        if let Some(why) = self.refuse_merges.lock().unwrap().clone() {
+            return Ok(MergeOutcome::Refused(why));
+        }
         Ok(match self.on(self.repo.merge(req.clone()))? {
             MergeResponse::Merged { id } => MergeOutcome::Clean(id),
             MergeResponse::Conflicts { conflicts, .. } => MergeOutcome::Conflicts(
@@ -991,6 +997,47 @@ fn merge_mode_lands_a_clean_merge_and_pushes_it_as_a_fast_forward() {
         }))
         .unwrap();
     assert_eq!(again, MergeResponse::Merged { id: head });
+}
+
+#[test]
+fn merge_mode_asks_once_for_a_merge_the_server_refuses() {
+    let f = fixture();
+    let leep = Local::new();
+    let one = leep.file("a", "1\n", FileKind::Regular);
+    let c1 = leep.native(vec![], "one", vec![one]);
+    leep.set_ref("main", c1);
+    let mut m = mirror::Mirror::open(merge_config(&f), &leep).unwrap();
+    assert!(m.run_once());
+    clone_human(&f);
+    write(&f.human, "b", "git\n");
+    commit(&f.human, "human adds b");
+    git(&f.human, &["push", "-q", "origin", "main"]);
+    let two = leep.file("c", "leep\n", FileKind::Regular);
+    let agent = leep.native(vec![c1], "agent adds c", vec![two]);
+    leep.set_ref("main", agent);
+    *leep.refuse_merges.lock().unwrap() = Some("cannot merge a: too many lines".into());
+
+    assert!(!m.run_once());
+    let (st, detail) = state(&m, "main");
+    assert_eq!(st, RefState::Diverged, "{detail}");
+    assert!(
+        detail.contains("cannot merge a: too many lines"),
+        "{detail}"
+    );
+    assert!(remote_head(&f, "refs/heads/leep-diverged/main").is_some());
+    assert_eq!(leep.get_ref("main"), Some(agent));
+    assert!(!m.run_once());
+    assert_eq!(*leep.merges.lock().unwrap(), 1, "not asked for again");
+    assert_eq!(merges(&m).refused, 1);
+
+    // A side that moves is another question.
+    *leep.refuse_merges.lock().unwrap() = None;
+    let three = leep.file("c", "leep 2\n", FileKind::Regular);
+    let agent = leep.native(vec![agent], "agent edits c", vec![three]);
+    leep.set_ref("main", agent);
+    assert!(m.run_once(), "{:?}", state(&m, "main"));
+    assert_eq!(state(&m, "main").0, RefState::InSync);
+    assert_eq!(merges(&m).landed, 1);
 }
 
 #[test]
