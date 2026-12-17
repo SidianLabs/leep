@@ -325,3 +325,11 @@ The wait costs a run one fence, only after a run died or stalled inside a
 delete. Clocks of two hosts are never compared: the TTL is judged by the
 store's clock, and the 50 s and the wait by each run's own monotonic clock.
 What stays exposed is in OPERATIONS.md, under "Choosing durations".
+
+**Blobs already gone.** Only listed blobs were revisited, so the announcement
+of a blob that a dead collect had deleted stood until an upload of it had been
+refused, leaving a copy that a later collect listed. Collect now ends by
+settling every *deleting* row left, after the same wait (the count is "deletes
+an earlier run left unsettled"). One more listing of the doom rows per collect,
+which `prune_fence_rows` makes already. Test:
+`the_next_collect_settles_deletes_of_blobs_already_gone`.
