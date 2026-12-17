@@ -2613,10 +2613,11 @@ pub struct ReviewStatusResponse {
     /// why an approval of the original did not carry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub origins: Vec<OriginStatus>,
-    /// Why a land of the changeset is refused whatever its reviews say,
-    /// such as an `OWNERS` line that starts with `carry` but is no
-    /// directive (ADR 0092); `approved` is then false. Older servers leave
-    /// it out.
+    /// Why a land of the changeset on `target_ref` is refused whatever its
+    /// reviews say: an `OWNERS` line that starts with `carry` but is no
+    /// directive (ADR 0092), or more origins than a land reads (ADR 0085).
+    /// `approved` is then false. Unset when `target_ref` requires no review
+    /// or already holds the changeset. Older servers leave it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
 }
