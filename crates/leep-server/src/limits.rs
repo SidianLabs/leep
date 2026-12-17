@@ -501,9 +501,9 @@ pub struct Limiter {
     clock: Arc<dyn Clock>,
     tokens: HashMap<String, Arc<Slot>>,
     /// Signed tokens by name (ADR 0117), which have no entry to set limits
-    /// in: the defaults, for those that may write and those that only read.
-    signed_write: Option<Arc<Clients<String>>>,
-    signed_read: Option<Arc<Clients<String>>>,
+    /// in: the defaults. One name is one budget, whatever the role of its
+    /// tokens; the body limit in here is only for those that read.
+    signed: Option<Arc<Clients<String>>>,
     anonymous: Option<Arc<Clients<ClientKey>>>,
 }
 
@@ -548,7 +548,7 @@ impl Limiter {
         let now = clock.now();
         let mut change = LimiterChange::default();
         let mut tokens = HashMap::new();
-        let (mut signed_write, mut signed_read, mut anonymous) = (None, None, None);
+        let (mut signed, mut anonymous) = (None, None);
         match auth {
             Some(a) => {
                 for (name, role, tl) in a.token_limits() {
@@ -577,17 +577,10 @@ impl Limiter {
                     .collect();
                 change.dropped.sort();
                 if a.signed().is_some() {
-                    let limits = |role| resolve(Some(role), &TokenLimits::default(), defaults);
-                    signed_write = Clients::build(
+                    signed = Clients::build(
                         SIGNED,
-                        limits(Role::Write)?,
-                        prev.and_then(|p| p.signed_write.as_ref()),
-                        now,
-                    );
-                    signed_read = Clients::build(
-                        SIGNED,
-                        limits(Role::Read)?,
-                        prev.and_then(|p| p.signed_read.as_ref()),
+                        resolve(Some(Role::Read), &TokenLimits::default(), defaults)?,
+                        prev.and_then(|p| p.signed.as_ref()),
                         now,
                     );
                 }
@@ -602,19 +595,14 @@ impl Limiter {
             }
         }
         change.reset.sort();
-        if tokens.is_empty()
-            && signed_write.is_none()
-            && signed_read.is_none()
-            && anonymous.is_none()
-        {
+        if tokens.is_empty() && signed.is_none() && anonymous.is_none() {
             return Ok((None, change));
         }
         Ok((
             Some(Limiter {
                 clock,
                 tokens,
-                signed_write,
-                signed_read,
+                signed,
                 anonymous,
             }),
             change,
@@ -636,11 +624,8 @@ impl Limiter {
             if p.jti.is_none() {
                 return self.tokens.get(&p.name).cloned();
             }
-            let signed = match p.role {
-                Role::Read => &self.signed_read,
-                _ => &self.signed_write,
-            };
-            return Some(signed.as_ref()?.slot(p.name.clone(), self.clock.now()));
+            let signed = self.signed.as_ref()?;
+            return Some(signed.slot(p.name.clone(), self.clock.now()));
         }
         let ip = req
             .extensions()
@@ -720,7 +705,10 @@ async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response
     let Some(slot) = limiter.slot_for(&req) else {
         return next.run(req).await;
     };
-    let max_body = slot.limits.max_body;
+    let max_body = slot.limits.max_body.filter(|_| {
+        let caller = req.extensions().get::<Principal>();
+        caller.is_none_or(|p| p.jti.is_none() || p.role == Role::Read)
+    });
     if let Some(max) = max_body {
         if content_length(&req).is_some_and(|n| n > max as u64) {
             return too_large(&slot, max);
@@ -1475,7 +1463,7 @@ mod tests {
             ..Default::default()
         };
         let slot = |l: &Limiter| {
-            let signed = l.signed_write.as_ref().unwrap();
+            let signed = l.signed.as_ref().unwrap();
             signed.slot("alice".into(), l.clock.now())
         };
         let l = Limiter::build(Some(&auth), &d(1.0)).unwrap().unwrap();
