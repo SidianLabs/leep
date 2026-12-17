@@ -5,7 +5,8 @@ section 11): `gc` refuses, rather than warns about, a `--fence` the request
 and statement timeouts it is given do not cover, unless `--unsafe-fence`;
 and condemn and collect hold the store-wide `gc` lease, so "no two GC runs
 overlap" is enforced instead of assumed. Amended 2026-12-12: condemn
-prunes expired `blob-claim-v1` rows (see "Pruning claims")
+prunes expired `blob-claim-v1` rows (see "Pruning claims"). Amended
+2026-12-17: "Deletes that outlive their run"
 Date: 2026-10-15
 
 ## Context
@@ -288,3 +289,67 @@ settings, which `gc` can only be told. Deployments that want a shorter fence can
 set a short `--meta-statement-timeout` instead (a request's statements take
 milliseconds; `30s` gives `fence > 5m 30s + skew`). `repack --fence` keeps its
 10m default: it guards reads of loose copies, which statements do not make.
+
+## Deletes that outlive their run, 2026-12-17
+
+The argument above assumes that no two runs overlap. The lease enforced that
+only between steps: a run checked it, then called the store. A delete that
+stalled in that call past the 60 s TTL (an object store client retries for
+three minutes) was applied after the next run had settled the announcement,
+and so after an upload waiting on it had been answered: the blob was lost. The
+changeset sweep had the same gap around `delete_changesets`. Found in review;
+tests: `a_delete_held_past_the_lease_spares_a_later_upload`,
+`a_changeset_delete_held_past_the_lease_spares_a_later_child`.
+
+Two rules close it, for blobs and changesets:
+
+1. **A run sends nothing once its lease is in doubt.** The whole of condemn and
+   collect runs under the lease (`gc_lease::while_held`): it is checked each
+   time the run would go on, and the run is dropped, inside a store call if it
+   is in one, 50 s after its last successful renewal was sent. The store
+   client's timeouts and retries therefore do not enter the argument.
+2. **The next run waits a fence before it settles what it finds announced.** A
+   *deleting* row found by a collect belongs to a run that stopped, since the
+   lease is exclusive. That run sent its last request before this one took the
+   lease, so a fence from then (`Leftovers`) is the bound on how late a sent
+   request may take effect, as it already is for a server's request. Only then
+   does collect delete, abandon or finish. It settles a rescued blob as
+   *deleted*, not *abandoned*: the late delete may have followed the waiting
+   upload's bytes, and *deleted* makes that upload write them again. It does not
+   prune the rows of a blob it settled, which that upload is about to read.
+   Condemn does not condemn again what was rescued from such a delete, which
+   would end the writer's wait early.
+
+Dropping the run is not the same as stopping its last step. What can still be
+applied after the drop, and only the wait covers:
+
+- *Filesystem.* Each step (hide the packed copies, unlink the loose one, look
+  again) is one task on tokio's blocking pool. A started one runs to its end;
+  one still queued runs too unless the process exits first, which a gc's does
+  once its started tasks have ended. A collect deletes one blob at a time, so
+  its pool does not fill up. A disk call that hangs is the case that can take
+  long.
+- *Object store.* The retries belong to the dropped call, so there are none
+  after it. One request may be with the bucket already.
+- *Postgres.* A transaction without its `COMMIT` sent rolls back. A single
+  statement already running finishes.
+
+A delete dropped between two of its steps leaves the blob announced, and
+whole, partly hidden or gone. The next collect deletes it again or, if it was
+rescued, settles it; both work from any of these states.
+
+Nobody can call back a request already sent, so a margin in the lease alone
+would not do: it would have to exceed the longest a bucket or a disk can take.
+The wait costs a run one fence, only after a run died or stalled inside a
+delete. Clocks of two hosts are never compared: the TTL is judged by the
+store's clock, and the 50 s and the wait by each run's own monotonic clock.
+What stays exposed is in OPERATIONS.md, under "Choosing durations".
+
+**Blobs already gone.** Only listed blobs were revisited, so the announcement
+of a blob that a dead collect had deleted stood until an upload of it had been
+refused, leaving a copy that a later collect listed. Collect now ends by
+settling every *deleting* row left, after the same wait (the count is "deletes
+an earlier run left unsettled"). One more listing of the doom rows per collect,
+which `prune_fence_rows` makes already. Test:
+`the_next_collect_settles_deletes_of_blobs_already_gone`. Their rows, too, are
+kept from that run's prune: `a_settled_delete_of_a_gone_blob_keeps_its_rows`.

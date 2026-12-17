@@ -4,11 +4,13 @@
 //! that; this makes it hold rather than leaving it to the operator.
 //!
 //! The lease is renewed in the background. A run that loses it (a pause
-//! longer than the TTL, a store outage) stops before its next destructive
-//! step instead of deleting beside another holder.
+//! longer than the TTL, a store outage) stops where it is ([`while_held`])
+//! instead of deleting beside another holder.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use leep_core::{Error, LeaseClaim, LeaseKey, LeaseTiming, MetaStore, Result};
@@ -159,10 +161,9 @@ impl GcLease {
     /// take the lease.
     ///
     /// Two residual caveats, both outside what the lease can promise:
-    /// - A destructive statement that starts just before the deadline can
-    ///   commit after the lease lapses. That is bounded by one statement
-    ///   and benign: deletes are idempotent and ordered by the doom
-    ///   handshake, so a new holder finishes or abandons what it finds.
+    /// - A request already sent when the deadline passes can still be applied
+    ///   after it. [`while_held`] starts nothing later, and the next holder
+    ///   waits it out ([`Leftovers`]).
     /// - The deadline is measured on this host's monotonic clock, while the
     ///   store judges the TTL by its wall clock. A suspended host (a VM
     ///   paused, a laptop asleep) may not advance the monotonic clock while
@@ -232,6 +233,88 @@ static ABANDONED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new
 /// [`GcLease::check`] on an optional lease.
 pub fn check(lease: &Option<GcLease>) -> Result<()> {
     lease.as_ref().map_or(Ok(()), GcLease::check)
+}
+
+/// Run `work` only while `lease` is held: the lease is checked each time
+/// `work` would go on, and `work` is dropped once the lease cannot be
+/// vouched for, a renewal period before another holder can take it.
+///
+/// A [`check`] before a step does not cover a step that stalls: a delete
+/// retried past the TTL (an object store client retries for minutes) went
+/// through after the next holder had answered the upload that rescued the
+/// blob, and deleted it. However long a store call's own timeouts are, it
+/// ends here. What can still take effect is a request already sent, which
+/// nobody can call back: the next holder waits it out ([`Leftovers`]).
+pub async fn while_held<T>(
+    lease: &Option<GcLease>,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    let Some(lease) = lease else {
+        return work.await;
+    };
+    let mut work = std::pin::pin!(work);
+    loop {
+        let until = *lease.last_ok.lock().unwrap() + (GC_LEASE_TTL - GC_LEASE_RENEW);
+        let mut lapse = std::pin::pin!(tokio::time::sleep_until(until));
+        let done = std::future::poll_fn(|cx| {
+            // Before `work`, not beside it: after a pause of the whole
+            // process both are ready, and `work` must not take a step.
+            if let Err(e) = lease.check() {
+                return Poll::Ready(Some(Err(e)));
+            }
+            if let Poll::Ready(r) = work.as_mut().poll(cx) {
+                return Poll::Ready(Some(r));
+            }
+            lapse.as_mut().poll(cx).map(|()| None)
+        })
+        .await;
+        // `None`: renewed since, or the next turn's check fails.
+        if let Some(r) = done {
+            return r;
+        }
+    }
+}
+
+/// Waits out what a run before this one may still have in flight.
+///
+/// A delete announced and not settled belongs to a run that stopped or lost
+/// its lease: under the lease no other run is at work. Its last request may
+/// not have been applied yet, so nobody may be told the delete is over. That
+/// run sent nothing after this one took the lease ([`while_held`]), so a
+/// fence from then is enough: the fence is already the longest a request may
+/// act on what it read (ADR 0012). It is counted on this process's own clock,
+/// so clocks of two hosts are never compared.
+pub(crate) struct Leftovers {
+    since: tokio::time::Instant,
+    fence: Duration,
+    waited: bool,
+}
+
+impl Leftovers {
+    /// Make this once the lease is held.
+    pub(crate) fn new(fence: Duration) -> Self {
+        Leftovers {
+            since: tokio::time::Instant::now(),
+            fence,
+            waited: false,
+        }
+    }
+
+    /// Call on finding an announced delete, before settling it or anything
+    /// it blocks; what was read before may have changed since. Waits once.
+    pub(crate) async fn wait(&mut self, clock: &dyn crate::gc::Clock) {
+        if std::mem::replace(&mut self.waited, true) {
+            return;
+        }
+        let left = self.fence.saturating_sub(self.since.elapsed());
+        if !left.is_zero() {
+            tracing::info!(
+                wait = ?left,
+                "an earlier run stopped inside a delete; waiting a fence before settling it"
+            );
+            clock.sleep(left).await;
+        }
+    }
 }
 
 /// Release an optional lease, keeping `result`'s error if it has one.
