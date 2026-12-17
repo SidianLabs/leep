@@ -24,6 +24,13 @@ fn every_shell_gets_the_commands_and_no_secrets() {
             assert!(s.contains(want), "{shell}: {want}");
         }
         assert!(!s.contains("not-for-the-script"), "{shell}");
+        let registers = match shell {
+            "bash" => "complete -F _leep -o nosort -o bashdefault -o default leep\n",
+            "zsh" => "#compdef leep\n",
+            "fish" => "complete -c leep ",
+            _ => "Register-ArgumentCompleter -Native -CommandName 'leep' ",
+        };
+        assert!(s.contains(registers), "{shell}: not for `leep`");
     }
 }
 
@@ -75,8 +82,12 @@ fn bash_completes_a_command_and_an_option() {
         };
         Some(String::from_utf8(out.stdout).unwrap().trim().to_string())
     };
-    if let Some(s) = offered("leep mer", 1) {
-        assert_eq!(s, "merge merge-base");
-        assert_eq!(offered("leep land --squ", 2).unwrap(), "--squash");
-    }
+    let Some(s) = offered("leep mer", 1) else {
+        eprintln!("SKIPPED: bash is not installed");
+        return;
+    };
+    assert_eq!(s, "merge merge-base");
+    assert_eq!(offered("leep land --squ", 2).unwrap(), "--squash");
+    // Global options are hidden from each command's help, not from here.
+    assert_eq!(offered("leep land --serv", 2).unwrap(), "--server");
 }

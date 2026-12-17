@@ -169,8 +169,8 @@ Examples:
   leep completions zsh > ~/.zfunc/_leep      # with fpath+=~/.zfunc before compinit
   leep completions fish > ~/.config/fish/completions/leep.fish
   leep completions powershell >> $PROFILE
-Run it again after upgrading leep. It completes commands and options, not
-branch names.";
+Run it again after upgrading leep. It completes commands and options, the
+global ones too, but not branch names.";
 
 pub const CONFIG: &str = "\
 Examples:
