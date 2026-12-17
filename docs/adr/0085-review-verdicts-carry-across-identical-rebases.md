@@ -72,7 +72,7 @@ with skewed clocks, a clock stepped back) is taken back all the same, and the
 row written on X is stamped one second past that approval when the approval
 is not older, so the judge never ranks the approval above it. Taking back is
 not capped by `MAX_CARRY_CHECKS`: every approval it skipped would stay live.
-Its work is bounded by the 64-candidate walk, and it runs only on an
+Its work is bounded by the candidate walk (64, since raised, see the amendment), and it runs only on an
 authenticated review post.
 
 Limits of taking back, accepted:
@@ -92,7 +92,7 @@ Limits of taking back, accepted:
 one `rebased-origin-v1` read for each that has a hint); reviews are read
 once per candidate per status request or land check; at most 16 candidates
 with reviews by others are compared (`MAX_CARRY_CHECKS`), and with a 17th
-nothing carries at all, since stopping early could drop a newer reject. This
+nothing carries at all (and, as amended below, the land is refused), since stopping early could drop a newer reject. This
 holds for a resolved stack too: one with more than 16 entries reviewed by
 others carries nothing, by design, and is reviewed again. A
 comparison needs no judgement of X: a path whose new content differs is
@@ -193,3 +193,50 @@ alternative stays rejected. `PathReview` gains `carried_rule`, and
 `OWNERS` `carry identical` line or the policy's `identical_only_globs`
 declare carry identical changes only, on every ref; taking back is
 unchanged.
+
+*Amended 2026-12-17: more origins than a judgement reads refuse the land.*
+With more than 64 candidates the rest were left out, and with a 17th that
+others reviewed nothing carried. Either way only an info line in the log, or
+the origins in `review-status`, said so, and a fresh approval of Y was enough
+to land it. That loses a rejection with nobody meaning to: a change copied
+onto a new base and reviewed again many times, whose first reviewer rejected
+it. Now a land of such a Y onto a ref that requires review is refused (422)
+with the limit passed and the way out, and `review-status` answers
+`approved: false` with the same text in `refused`. The limits stay 64 and 16
+(`MAX_CARRY_CANDIDATES`, `MAX_CARRY_CHECKS`), and nothing past them is read,
+so the text says "more than 64" and not how many there are.
+
+- **The way out** is a changeset that names no origins, reviewed as it
+  stands: `leep land --squash` makes one. `leep reset` and `leep commit` do
+  not always: after a conflicted land the commit names the origins again.
+- **Who meets it.** The server's rebase adds one origin each time, reviewed or
+  not, so a ref rebased more than 64 times is refused even though no review is
+  lost. Merging the target into the ref adds none.
+- **Where `review-status` says it.** Exactly where a land on the ref asked
+  about would be refused: not for a ref that requires no review or already
+  holds Y, but also when only another ref (a release branch) holds Y.
+- **Taking back reads further.** The same 64-candidate walk bounded taking
+  back, so an approval behind more origins stayed live and a later copy naming
+  only that one carried it. A rejection or withdrawal now reads up to 1,024
+  candidates (`MAX_TAKE_BACK_ORIGINS`), two reads each, and their verdicts in
+  batches. Past that it is refused (422) before anything is stored, and the
+  reviewer gives the verdict on what they approved. Nothing is lost: Y cannot
+  land where review is required, and neither can a copy that names it.
+- **The error code** is `invalid`, not `needs_review`: clients answer the
+  second by asking for a review, which cannot help.
+- **What it does not do.** Someone who leaves an origin out still sheds its
+  rejection, as accepted above: the hints are the author's. This closes the
+  accident only.
+- **Why not higher limits.** Each candidate is looked up for every live
+  delegated reviewer (ADR 0119). Medians in ms of a land onto a ref that
+  requires review (release build, local Postgres 16, 7 lands each; the 256
+  with the limits raised):
+
+  | origins | with reviews | 1 live reviewer | 10,000 |
+  |---|---|---|---|
+  | 16 | 16 | 20 | 394 |
+  | 64 | 64 | 73 | 1,485 |
+  | 256 | 1 | 234 | 5,852 |
+  | 256 | 64 | 288 | 5,778 |
+
+This was decided by the coordinating agent in the owner's absence.
