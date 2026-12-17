@@ -72,7 +72,7 @@ fn the_repositorys_adr_numbers_are_unique() {
     assert!(
         p.is_empty(),
         "{p:#?}\nrenumber the newer ADR to the next free number \
-         (`scripts/check-adr-numbers.sh --refs leep-main` names it) and fix the links to it"
+         (`scripts/check-adr-numbers.sh --refs main` names it) and fix the links to it"
     );
 }
 
