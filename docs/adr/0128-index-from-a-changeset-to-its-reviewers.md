@@ -19,19 +19,33 @@ misses. That is why a land reads at most 64 origins, 16 of them reviewed (ADR
 0085), and why listing 100 review requests takes two seconds.
 
 ## Decision
-**One row per review, saying only that it exists.** Kind
+**One row per review, saying that it exists and who posted it.** Kind
 `review-by-changeset-v1`:
 
 - key: the first 16 bytes of the changeset id, then the first 16 bytes of the
   review's own `review-v1` key;
-- value: postcard `ReviewRef { changeset: ChangesetId, reviewer: String }`.
+- value: postcard `ReviewRef { changeset: ChangesetId, reviewer: String,
+  review: Hash, posted: Posted }`.
+
+`review` is the hash of the `review-v1` value the row was written with. It ties
+the two together: if it is not the hash of the stored review, `posted` is about
+another verdict and is read as `Unknown`. `posted` records which token the
+verdict was posted with, so a decision can use it:
+
+- `Unknown`: the row does not say;
+- `Listed`: a tokens-file entry, for itself or for another reviewer;
+- `Signed { jti: String, expires: i64, ancestors: Vec<String> }`: a delegated
+  identity (ADR 0119), with the token's id and expiry and the ids of the tokens
+  above it, root first.
+
+This ADR only records it. Decisions judge a verdict as ADR 0119 says.
 
 The rows of one changeset are neighbours, so one range read lists its
 reviewers. The verdict is not in the row. It stays in `review-v1`, so there is
 one copy of it and nothing can disagree with it. `put_review` writes both rows
 in one `put_derived_many`, the index row first, so a reader can meet a row with
-no review (read as none) but never a review with no row. A row written late or
-twice does no harm.
+no review (read as none) but never a review with no row. A pair can be half
+written only on a store without atomic writes; `review` then shows it.
 
 **How a decision reads.** (1) The marker below. (2) One range read per
 changeset. (3) For the delegated names found, and only those, their roster
@@ -68,8 +82,11 @@ not remembered, so a restore or an undo counts from the next decision.
 2. Set the guard below.
 3. List the `review-v1` rows. A row names its reviewer but not its changeset,
    so hash each stored changeset with each name that occurs, as `verify --full`
-   does, and write the index row for each match. Review requests name
-   changesets, so those are tried first; it stops when no row is left over.
+   does, and write the index row for each match, with `posted` as
+   `Unknown`. It never writes over a row for the same review, which may know
+   more, and writes by compare-and-swap, so a review posted meanwhile keeps its
+   own row. Review requests name changesets, so those are tried first; it stops
+   when no row is left over.
 4. Write the marker, unless a review matched no stored changeset. Those are
    listed, and `--allow-orphans` writes the marker anyway.
 
@@ -81,11 +98,12 @@ feature, the guard and the marker.
 
 **What the fill costs.** At worst a hash for each changeset and name. One
 takes 146 ns, so a million changesets with 10,000 names take about 24 minutes
-on one core, or 3 on eight (calculated from the one hash, not run at that
-size). It drops a name once all its reviews are matched, so the usual case is
-far below that. In memory it holds the 32-byte key of each review not yet
-matched, under each name: about 100 MB for a million reviews. Changesets are
-read in pages of ids, never whole.
+on one core, or 3 on eight. That is calculated from the one hash, not run at
+that size; until the marker is written the servers use the old lookup. It
+drops a name once all its reviews are matched, so the usual case is far below
+that. In memory it holds the 32-byte key of each review not yet matched, under
+each name: about 100 MB for a million reviews. Changesets are read in pages of
+ids, never whole.
 
 ## Servers of mixed versions
 Before the command runs, versions mix freely. Older servers ignore the rows
@@ -120,6 +138,7 @@ migration.
   insert, so an older process fails with "no such collation sequence" on *any*
   insert into `derived`, not only a review: it can store no commit either. That
   is louder than Postgres but errs the same way. Reads and deletes still work.
+  `docs/DEPLOY.md` names this as the effect of the command on SQLite.
 
 A server tries a declared write in a transaction it rolls back when it starts,
 and refuses to start if that fails, so this is found before the first review.
@@ -128,8 +147,9 @@ and refuses to start if that fails, so this is found before the first review.
 index-reviews` once. Not running it costs speed only. To go back to an older
 version after it, run `leep-server index-reviews --undo`, which removes the
 marker, then the guard, then the feature. Rows left behind may then be
-incomplete: nothing reads them without the marker, and the next
-`index-reviews` fills them. `upgrade-index` prints one line saying the command
+incomplete, or be about a verdict an older server has since replaced: nothing
+reads them without the marker, `review` shows the second kind, and the next
+`index-reviews` mends both. `upgrade-index` prints one line saying the command
 is there and what it gains, and never runs it, because it locks older servers
 out of the store.
 
@@ -150,7 +170,8 @@ when the backup has the feature, whichever backend the backup came from.
   counted. A store with the feature and the marker but no guard is an error too.
   Only `--full` can find it: a review row alone does not say its
   changeset. Rows that do not decode, or whose key is not the one their value
-  makes, are errors in either mode.
+  makes, are errors in either mode. One whose `review` is not the hash of the
+  stored review is counted, not an error.
 - `index-reviews` can be run again at any time and adds what is missing.
 - `repair drop --kind review-by-changeset-v1` removes the marker first.
 - `gc` keeps every changeset that has a review, and no clean-up removes a
@@ -161,12 +182,13 @@ when the backup has the feature, whichever backend the backup came from.
 ## Consequences
 - A decision's cost follows the reviews that exist, not the reviewers who
   could have written one.
-- One more row per review, about 60 bytes of value and the key.
+- One more row per review, some 90 bytes of value and the key, and for a
+  delegated identity about 40 more and 33 for each token above its own.
 - One trigger on `derived`, whose condition is checked on every insert.
-  On Postgres 16, medians with and without it: a commit 2.52 and 2.41 ms, a
-  land 1.99 and 1.96 ms, 5,000 rows in one statement 35.8 and 35.7 ms. The runs
-  vary by 5 to 10%, more than these differences. Postgres' own CPU time shows
-  none for the 5,000 rows and about 2 µs for a statement with one row.
+  Wall time could not resolve the cost: on Postgres 16 a commit took 2.52 ms
+  with it and 2.41 without, a land 1.99 and 1.96, 5,000 rows in one statement
+  35.8 and 35.7, and runs vary by 5 to 10%. Postgres' own CPU time does: about
+  2 µs for a statement with one row, nothing measurable for the 5,000.
 - Without the marker but with the rows (after an undo, or a restore of an older
   backup) a decision costs what it does today and one more read.
 - **256 range reads.** Release build, local Postgres 16, a table of a million
@@ -203,5 +225,3 @@ when the backup has the feature, whichever backend the backup came from.
   changeset. One that is on the target only through the other side of a merge
   still shows as pending or refused there, though a land of it has nothing to
   check. Not changed by this ADR.
-- What else the row should hold is still being settled, so its value is not
-  final. No code is written before this ADR is accepted.
