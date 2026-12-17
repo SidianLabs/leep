@@ -3015,7 +3015,7 @@ mod tests {
             .put_changeset_with_derived_if_new(&cs, &[], &[row])
             .await
             .unwrap_err();
-        assert!(matches!(e, crate::Error::Invalid(_)), "{e}");
+        assert!(matches!(e, crate::Error::Other(_)), "{e}");
         assert!(store.get_changeset(&id).await.unwrap().is_none());
         store
             .put_changeset_with_derived_if_new(&cs, &[], &[])

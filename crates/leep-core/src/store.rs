@@ -968,7 +968,8 @@ pub trait MetaStore: Send + Sync + 'static {
         if_new: &[DerivedRow],
     ) -> Result<bool> {
         if !if_new.is_empty() {
-            return Err(Error::Invalid(
+            // Not `Invalid`: the request is fine, the server's store is not.
+            return Err(Error::Other(
                 "this metadata store cannot write rows only for a changeset it inserts".into(),
             ));
         }
