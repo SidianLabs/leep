@@ -196,6 +196,13 @@ exists to work beside older servers until they are stopped, and goes again with
 `--undo`. So the triggers are in no checksum, and `migrate --status` prints
 each guard's state after the history.
 
+The guard stops servers, not the operator. On Postgres a role or database
+setting of `leep.review_index` (`ALTER ROLE ... SET`, or `-c` options in the
+connection URL), `session_replication_role = replica`, or `ALTER TABLE derived
+DISABLE TRIGGER` lets every write through; `write_guard` reports the last as
+unset, and the others not at all. On SQLite any process that registers the
+collation passes.
+
 - **Postgres.** A trigger on `derived`, `WHEN (NEW.kind = 'review-v1')`, raises
   unless the setting `leep.review_index` is on. `put_review` turns it on for
   its own transaction only, in the statement that writes the two rows

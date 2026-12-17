@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use leep_core::review::{review_key, Review, Verdict, REVIEW_KIND};
-use leep_core::review_index::REVIEW_INDEX_KIND;
+use leep_core::review_index::{Posted, REVIEW_INDEX_KIND};
 use leep_core::store::WriteGuard;
 use leep_core::{Changeset, ChangesetId, Hash, MetaStore};
 use leep_derive::Repo;
@@ -118,6 +118,20 @@ async fn index_undo_and_restore(url: &str, into: &str) {
         let e = old_server(&*meta, id, Verdict::Reject).await.unwrap_err();
         assert!(e.to_string().contains("newer leep-server"), "{e}");
     }
+    // This version posts through the guard, and the index sees it.
+    let mut review = Review {
+        reviewer: "bob".into(),
+        verdict: Verdict::Reject,
+        comment: String::new(),
+        timestamp: 8,
+    };
+    repo.put_review(id, &review, Posted::Listed).await.unwrap();
+    review.verdict = Verdict::Approve;
+    repo.put_review(id, &review, Posted::Listed).await.unwrap();
+    let found = repo.indexed_reviewers(&complete, &[id]).await.unwrap();
+    assert!(found[&id].contains("bob"), "{found:?}");
+    let stored = repo.get_review(id, "bob").await.unwrap().unwrap();
+    assert_eq!(stored.verdict, Verdict::Approve);
 
     // The guard goes with the index into a store that had none, and out of
     // one whose backup has none.

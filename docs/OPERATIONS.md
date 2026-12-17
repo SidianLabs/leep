@@ -3779,6 +3779,13 @@ after losing the stores:
    their refs behind: they `leep sync` and land again; nothing else changes.
    The ref log continues from the snapshot's last entry.
 
+**Write guards (ADR 0128).** In the transaction that loads the metadata,
+`restore` first removes the review guard of the target, whether `index-reviews`
+or an operator set it there before, and sets it again at the end only if the
+backup records the feature `review-by-changeset`. So a restore never fails on
+the guard, and the restored store is guarded exactly when its index is in use.
+A backup's own `meta.db` carries the guard the same way.
+
 Refusals, which are the point:
 
 | Message | Meaning | What to do |
