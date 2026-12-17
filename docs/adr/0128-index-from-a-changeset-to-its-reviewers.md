@@ -109,6 +109,8 @@ not remembered, so a restore or an undo counts from the next decision.
 
    Both writes are `cas_derived`, expecting no row or the row it read, so a
    review posted meanwhile keeps its own row.
+   A review that does not decode names nobody and is skipped and reported; the
+   old lookup does not count it either.
 4. Read back that the guard is set, and refuse to go on if it is not, unless the
    backend has none and step 2 was let through. So a store handle that does not
    pass the guard on cannot end in success.
