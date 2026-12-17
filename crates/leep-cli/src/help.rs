@@ -45,6 +45,7 @@ Examples:
   leep land --ref feature/x --create    # the ref does not exist yet
 After a `leep switch` that failed, a land must name its ref. With
 LEEP_LAND_REQUIRE_REF=1 or `leep config land.require-ref true`, always.
+Uncommitted changes are not landed; they stay in the working copy.
 Exit 5 means conflicts: resolve them, `leep commit`, then `leep land` again.
 That commit records the changesets it replaces in `leep.rebased_from`.";
 
