@@ -166,7 +166,12 @@ pub fn run(ctx: &Ctx, args: &DiffArgs) -> Result<i32> {
             }
             working_copy(ctx, &view)
         }
-        [rev] => changeset(&ctx.remote(), rev, &view),
+        [rev] => {
+            if let (false, Some(hint)) = (ctx.json, one_revision_hint(&args.revs[0])) {
+                eprintln!("{hint}");
+            }
+            changeset(&ctx.remote(), rev, &view)
+        }
         [from, to] => revisions(&ctx.remote(), from, to, &view),
         _ => Err(CliError::user("diff takes at most two revisions")),
     }
@@ -210,6 +215,18 @@ fn revs_and_paths(ctx: &Ctx, args: &DiffArgs) -> Result<(Vec<String>, Vec<String
         }
     }
     Ok((revs, paths))
+}
+
+/// git users read `diff main` as "my work against main". Said for names
+/// only: whoever gives an id, or `@`, means that changeset.
+fn one_revision_hint(rev: &str) -> Option<String> {
+    let (name, _) = leep_core::revision::split(rev);
+    if name == "@" || super::branch::looks_like_prefix(name) {
+        return None;
+    }
+    Some(format!(
+        "note: this is what {rev} itself changed; `leep diff {rev} @` compares it with your base"
+    ))
 }
 
 /// Spelled as no revision can be, so the server need not be asked.

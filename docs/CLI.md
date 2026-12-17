@@ -618,7 +618,10 @@ the raw response is printed.
 
 `leep diff REV` shows what changeset REV changed: its diff against its first
 parent (a root changeset against the empty tree), the same as
-`leep diff REV^ REV`. `leep show REV` prints the header with a `Parent:` line
+`leep diff REV^ REV`. It is not git's comparison with the working copy:
+`leep diff main @` compares `main` with your base (uncommitted changes are
+in neither), and a note on stderr says so when `REV` is a name.
+`leep show REV` prints the header with a `Parent:` line
 per parent, the signers and the changed paths; `leep show -p REV` adds the
 patch, and with `--json` puts it in a `patch` field beside the changeset.
 
