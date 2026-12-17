@@ -200,6 +200,51 @@ async fn merge_commit() {
 }
 
 #[tokio::test]
+async fn batched_import_matches_one_commit_at_a_time() {
+    let d = init();
+    let p = d.path();
+    for i in 0..9 {
+        write(p, &format!("dir/f{}", i % 4), &format!("{i}\n"));
+        commit(p, &format!("main {i}"));
+        if i == 3 {
+            git(p, &["checkout", "-q", "-b", "side"]);
+            write(p, "side/s.txt", "side\n");
+            commit(p, "side");
+            git(p, &["checkout", "-q", "-"]);
+        }
+        if i == 6 {
+            git(p, &["merge", "-q", "--no-ff", "-m", "merge side", "side"]);
+        }
+    }
+    let lone = new_repo();
+    let one = ImportOptions {
+        set_ref: Some("main".into()),
+        batch_commits: 1,
+    };
+    let r1 = import(&lone, &p.join(".git"), "HEAD", &one).await.unwrap();
+    // Batches of three end inside the side branch and across the merge.
+    let batched = new_repo();
+    let three = ImportOptions {
+        set_ref: Some("main".into()),
+        batch_commits: 3,
+    };
+    let r3 = import(&batched, &p.join(".git"), "HEAD", &three)
+        .await
+        .unwrap();
+    assert_eq!(r1.commits_imported, 11);
+    assert_eq!(r3.commits_imported, r1.commits_imported);
+    assert_eq!(r3.head, r1.head);
+    let head = r3.head.unwrap();
+    assert_eq!(batched.resolve("main").await.unwrap(), head);
+    assert_matches_git(&batched, head, p, "HEAD").await;
+    // A rerun finds every commit mapped and stores nothing.
+    let again = import(&batched, &p.join(".git"), "HEAD", &three)
+        .await
+        .unwrap();
+    assert_eq!((again.commits_imported, again.blobs_uploaded), (0, 0));
+}
+
+#[tokio::test]
 async fn incremental_import_and_set_ref() {
     let d = init();
     let p = d.path();
@@ -210,6 +255,7 @@ async fn incremental_import_and_set_ref() {
     let repo = new_repo();
     let opts = ImportOptions {
         set_ref: Some("main".into()),
+        ..Default::default()
     };
     let r1 = import(&repo, &p.join(".git"), "HEAD", &opts).await.unwrap();
     assert_eq!((r1.commits_imported, r1.commits_skipped), (2, 0));

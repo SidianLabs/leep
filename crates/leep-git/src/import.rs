@@ -33,11 +33,18 @@ const UPLOAD_SLICE_BYTES: usize = 8 << 20;
 /// whole multi-gigabyte pack: page cache the kernel can reclaim, but
 /// counted in the importer's resident memory.
 const COMMITS_PER_HANDLE: usize = 20_000;
+/// Changesets written per batch by default (ADR 0123): one transaction and
+/// one pack of tree nodes for this many commits instead of one each. Memory
+/// grows with the tree nodes the batch changes, a few directories a commit.
+pub const DEFAULT_BATCH_COMMITS: usize = 512;
 
 #[derive(Clone, Debug, Default)]
 pub struct ImportOptions {
     /// Leep ref to fast-forward to the imported head.
     pub set_ref: Option<String>,
+    /// Changesets written per batch; 0 means [`DEFAULT_BATCH_COMMITS`], 1
+    /// writes each commit on its own.
+    pub batch_commits: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -470,8 +477,20 @@ pub async fn import(
         })
     };
 
+    let batch_commits = match opts.batch_commits {
+        0 => DEFAULT_BATCH_COMMITS,
+        n => n,
+    };
+    let mut batch = repo.write_batch();
     while let Some(next) = rx.recv().await {
-        let (oid, p, uploaded) = next?;
+        let (oid, p, uploaded) = match next {
+            Ok(n) => n,
+            Err(e) => {
+                // Keep what is staged: a rerun then starts after it.
+                batch.flush().await?;
+                return Err(e);
+            }
+        };
         report.blobs_uploaded += uploaded;
         let mut parents = Vec::new();
         for gp in &p.parents {
@@ -502,9 +521,10 @@ pub async fn import(
                     .ok_or_else(|| Error::Other(format!("blob {blob} of {oid} was not uploaded")))
             })?
         };
-        // The mapping goes in the changeset's own write, so it never names a
-        // changeset that is not stored; a crash before it only means a rerun
-        // imports this commit again, to the same id.
+        // The mapping goes in the changeset's own write (its batch's, ADR
+        // 0123), so it never names a changeset that is not stored; a crash
+        // before it only means a rerun imports the batch again, to the same
+        // ids.
         let cid = cs.id();
         let mapping = vec![
             DerivedRow::new(
@@ -514,10 +534,14 @@ pub async fn import(
             ),
             DerivedRow::new(LEEP_TO_GIT, cid.0, Bytes::copy_from_slice(oid.as_bytes())),
         ];
-        let id = repo.create_changeset_with_rows(cs, mapping).await?;
+        let id = batch.create_changeset_with_rows(cs, mapping).await?;
         mapped.insert(oid, id);
         report.commits_imported += 1;
+        if batch.len() >= batch_commits {
+            batch.flush().await?;
+        }
     }
+    batch.flush().await?;
     producer
         .await
         .map_err(|e| Error::Other(format!("prepare task: {e}")))?;

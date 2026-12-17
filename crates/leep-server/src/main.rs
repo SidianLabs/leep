@@ -2192,8 +2192,12 @@ fn limit_malloc_arenas() {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 fn limit_malloc_arenas() {}
 
+static OPEN_FILE_LIMIT: std::sync::OnceLock<Option<(u64, u64)>> = std::sync::OnceLock::new();
+
 fn main() -> anyhow::Result<()> {
     limit_malloc_arenas();
+    // The file store keeps every pack open (see leep_store::fdlimit).
+    let _ = OPEN_FILE_LIMIT.set(leep_store::raise_open_file_limit());
     std::thread::Builder::new()
         .name("main".into())
         .stack_size(MAIN_STACK_BYTES)
@@ -2254,6 +2258,9 @@ async fn run() -> anyhow::Result<()> {
             .with_env_filter(filter)
             .with_writer(writer)
             .init(),
+    }
+    if let Some(Some((before, after))) = OPEN_FILE_LIMIT.get() {
+        tracing::debug!(before, after, "open file limit");
     }
     NO_MIGRATE.store(args.no_migrate, std::sync::atomic::Ordering::Relaxed);
     META_POOL_SIZE.store(args.meta_pool_size, std::sync::atomic::Ordering::Relaxed);

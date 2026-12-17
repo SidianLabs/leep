@@ -61,6 +61,7 @@ mod signatures;
 mod text_merge;
 mod tree_ops;
 pub mod warm;
+pub mod write_batch;
 
 #[cfg(test)]
 mod blame_tests;
@@ -118,6 +119,8 @@ mod rebase_onto_tests;
 mod sessions_equivalence_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod write_batch_tests;
 
 pub use blame_flight::BlameHold;
 /// The comment lexer, public only so the fuzz harness can check it directly.
@@ -136,6 +139,7 @@ pub use repo::{
 };
 pub use search::{SearchIndexReport, SearchQuery};
 pub use signatures::{LandPolicy, PolicySet, REBASED_ORIGIN_KIND};
+pub use write_batch::WriteBatch;
 
 /// The byte prefixes of the segment blobs this crate writes to the blob
 /// store (`leep:<kind>\0` of derived-segment index and data blobs and of
