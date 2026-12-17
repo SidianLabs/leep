@@ -38,14 +38,22 @@ fn every_shell_gets_the_commands_and_no_secrets() {
 #[test]
 fn the_scripts_parse() {
     for shell in ["bash", "zsh", "fish"] {
+        // Windows has a `bash` that only says WSL is not installed.
+        let works = Command::new(shell)
+            .args(["-c", "exit 0"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !works {
+            eprintln!("SKIPPED: {shell} is not installed");
+            continue;
+        }
         let Ok(mut child) = Command::new(shell)
             .arg("-n")
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
         else {
-            eprintln!("SKIPPED: {shell} is not installed");
-            continue;
+            panic!("{shell} did not start");
         };
         let text = script(shell);
         child
