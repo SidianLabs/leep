@@ -1057,6 +1057,11 @@ leep-git mirror run \
 | `--github-reviews` | off | Bring pull request reviews on the branches of two-way prefix refs into Leep as reviews for the mapped principal ([ADR 0063](adr/0063-github-reviews.md)); see "GitHub reviews" below. Needs `--import`, a `--ref-prefix`, `--github-users` and a Leep token with `"review_for": true`. |
 | `--github-users FILE` | – | `login = principal` lines: which GitHub logins count as which Leep reviewers. Only mapped logins count. |
 | `--github-api-token-file FILE` | – | A GitHub token with read access to pull requests (`LEEP_GITHUB_TOKEN` also works). Not the deploy key. |
+| `--github-pulls` | off | Open, update and close a pull request for each prefix ref; see "GitHub pull requests and checks" below. |
+| `--github-pull-base BRANCH` | `main` | The branch those pull requests go into. |
+| `--github-checks` | off | Post GitHub check runs and commit statuses as Leep checks; see below. |
+| `--github-check-prefix` | `github.` | Start of those checks' names in Leep. |
+| `--github-calls-per-hour N` | `3000` | The most requests to GitHub in any hour, for all `--github-*` flags together. |
 | `--github-repo OWNER/REPO` | from `--remote` | The repository on GitHub, when the remote URL does not say. |
 | `--github-api-url` | `https://api.github.com` | A GitHub Enterprise server's API root. |
 | `--provenance-trailers`, `--no-changeset-trailer` | off | Change commit messages, and so commit ids. Choose once, before the first push: the first start records them as the store's git commit style (ADR 0090), and a mirror started later with other flags refuses to start. |
@@ -1135,6 +1140,8 @@ when there is no status file.
 | `leep_mirror_restores_total` | counter | `ref` | Times a git-primary ref Leep moved back was moved forward again to the remote's tip. |
 | `leep_mirror_refs_deleted_total` | counter | none | Two-way prefix refs deleted in Leep after their branch was deleted on the remote with the work landed. |
 | `leep_mirror_github_reviews_total` | counter | `ref`, `result` = `approved`, `rejected`, `withdrawn`, `unmapped` | Reviews posted to Leep from the ref's pull request (`--github-reviews`); `unmapped` counts reviews by logins `--github-users` does not map, per poll. |
+| `leep_mirror_github_pulls_total` | counter | `ref`, `result` = `opened`, `updated`, `closed` | Pull requests changed by `--github-pulls`. |
+| `leep_mirror_github_checks_total` | counter | `ref`, `result` = `passed`, `failed`, `refused` | GitHub results posted as Leep checks (`--github-checks`); `refused` are names the mirror token's `checks` grant does not list. |
 | `leep_mirror_land_branches_total` | counter | `ref`, `result` = `landed`, `conflicts`, `refused` | Land branches tried, counted once per pushed commit. |
 | `leep_mirror_land_branches_failing` | gauge | `ref` | Land branches left on the remote because they conflict or were refused (`ref=""` for a name that matches no mirrored ref). |
 | `leep_mirror_branches_deleted_total` | counter | none | Branches under a `--ref-prefix` deleted because their Leep ref was deleted. |
@@ -1232,6 +1239,63 @@ changeset of the ref that is not yet on the pull request's base ref:
   logged; they never change a ref's state.
 - A pull request whose base is not a mirrored `--ref` is logged and
   skipped: the mirror cannot tell which changesets it covers.
+
+### GitHub pull requests and checks
+
+[ADR 0114](adr/0114-github-native-sync.md). Two flags, both off by default,
+make the mirror do the GitHub side of the review flow, so nobody runs `gh`:
+
+```sh
+leep-git mirror run --server "$LEEP" --token-file mirror.token \
+  --remote https://github.com/acme/app.git --ref main \
+  --ref-prefix review/ \
+  --github-pulls --github-checks \
+  --github-api-token-file gh.token
+```
+
+**`--github-pulls`.** For every prefix ref whose branch holds Leep's head,
+the mirror opens a pull request into `--github-pull-base` (default `main`).
+The title is the oldest unlanded changeset's subject; the body is the rest
+of its message and the ref's changesets, ending in the marker
+`<!-- leep-mirror ref=review/... -->`. Both follow the ref as it moves. Once
+the ref's head (or a rebased copy) is on a configured `--ref`, or the ref is
+deleted in Leep, the pull request is closed with a comment saying which.
+
+- Only pull requests with the marker are touched. If a person opened one
+  for the branch first, it stays theirs.
+- A pull request a person closes stays closed until the ref moves.
+- The GitHub token needs `pull_requests: write`.
+
+**`--github-checks`.** For every mirrored ref whose remote commit is Leep's
+head, the mirror reads the commit's check runs and commit statuses and posts
+each finished one as a Leep check on that changeset: `pass` for `success`,
+`neutral` and `skipped`; `fail` for `failure`, `cancelled`, `timed_out`,
+`action_required`, `startup_failure` and `error`. The Leep name is
+`--github-check-prefix` (default `github.`) plus the GitHub name in lower
+case with anything outside `a-z 0-9 - _ .` as `-`: `Unit tests` becomes
+`github.unit-tests`.
+
+- **Checks never hold back a land** ([ADR
+  0091](adr/0091-known-good-refs-and-check-attestations.md)). `leep checks`
+  shows them, and a known-good ref moves on those its policy names.
+- The mirror's Leep token needs each name in its `checks` grant, for example
+  `"checks": ["github.unit-tests", "github.lint"]`. A refused result is
+  counted, logged with the server's reason and tried again no sooner than
+  ten minutes later.
+- No token may post a check on a changeset it created, so commits the mirror
+  itself imported from git (`--import`) show no GitHub checks in Leep.
+- The GitHub token needs `checks: read` and `statuses: read`.
+- GitHub names that map to one Leep name (`Lint` and `lint`) count as one
+  check, which passes only when all of them did. This is logged once.
+
+**How much GitHub is asked.** Checks are read 30 s after a push, then less
+and less often: up to every 15 minutes while some are unfinished, up to
+every hour once all are finished. A pull request is looked at when its ref
+moves or lands, and hourly. So a result can arrive up to 15 minutes late, and
+one run again on GitHub up to an hour late. `--github-calls-per-hour`
+(default 3000; GitHub allows 5000 per token) caps all requests, those of
+`--github-reviews` included. At the cap the mirror logs it once and waits.
+`--github-reviews` still asks about every ref at every poll.
 
 ### Land branches
 
