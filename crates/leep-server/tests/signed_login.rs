@@ -473,6 +473,31 @@ async fn a_login_takes_a_token_of_the_servers_own_app() {
     }
 }
 
+/// Space around the app's id in the file is not part of it.
+#[tokio::test]
+async fn the_client_id_is_trimmed() {
+    let api = fake_github().await;
+    let (secret, public) = generate_key().unwrap();
+    let file = serde_json::json!({ "signed": {
+        "keys": { "k1": public }, "key_id": "k1",
+        "github": { "client_id": " Ov23test\n", "org": "SidianLabs", "api_url": api },
+    } });
+    let auth = Auth::parse(&file.to_string()).unwrap();
+    let app = app(auth.with_signing_key(&secret).unwrap());
+    let config = call(
+        &app,
+        Method::GET,
+        "/v1/auth/config",
+        None,
+        serde_json::Value::Null,
+    );
+    let (_, body) = config.await;
+    assert!(body.to_string().contains("\"Ov23test\""), "{body}");
+    let login = serde_json::json!({ "access_token": "gh-member" });
+    let (s, body) = call(&app, Method::POST, "/v1/auth/github", None, login).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+}
+
 /// The exchange needs no token, so the server caps it as a whole.
 #[tokio::test]
 async fn logins_over_the_servers_cap_are_told_when_to_retry() {
