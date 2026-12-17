@@ -9,7 +9,12 @@
 //! - `LEEP_BUILD_DATE`: when, such as `2026-12-12` or an RFC 3339 time.
 //!
 //! Both are optional and taken verbatim: the build never runs git or touches
-//! the network. Without them the version is the bare workspace version.
+//! the network. Without them the version is the bare workspace version, or
+//! for a `leep` built in release mode in a Leep checkout the checkout's base,
+//! `0.0.1 (checkout f47f7c6806b9)`: `leep-cli`'s build script passes it in
+//! `LEEP_BUILD_CHECKOUT`. That is a weaker claim than a source (the checkout
+//! may have had uncommitted changes), so it has its own name and `leep
+//! upgrade`, which compares sources, does not take it for one.
 
 /// The version string for the calling crate: `0.0.1`, or
 /// `0.0.1 (source f47f7c6806b9, built 2026-12-12)` when the build was
@@ -25,6 +30,7 @@ macro_rules! build_version {
                     env!("CARGO_PKG_VERSION"),
                     option_env!("LEEP_BUILD_SOURCE"),
                     option_env!("LEEP_BUILD_DATE"),
+                    option_env!("LEEP_BUILD_CHECKOUT"),
                 )
             })
             .as_str()
@@ -40,11 +46,19 @@ macro_rules! build_source {
     };
 }
 
-/// Format a version from its parts; empty labels count as absent.
-pub fn describe(version: &str, source: Option<&str>, date: Option<&str>) -> String {
+/// Format a version from its parts; empty labels count as absent, and a
+/// source makes the checkout redundant.
+pub fn describe(
+    version: &str,
+    source: Option<&str>,
+    date: Option<&str>,
+    checkout: Option<&str>,
+) -> String {
     let mut parts = Vec::new();
     if let Some(s) = label(source) {
         parts.push(format!("source {s}"));
+    } else if let Some(c) = label(checkout) {
+        parts.push(format!("checkout {c}"));
     }
     if let Some(d) = label(date) {
         parts.push(format!("built {d}"));
@@ -70,27 +84,39 @@ mod tests {
 
     #[test]
     fn unlabelled_build_is_the_bare_version() {
-        assert_eq!(describe("0.0.1", None, None), "0.0.1");
-        assert_eq!(describe("0.0.1", Some(""), Some("  ")), "0.0.1");
+        assert_eq!(describe("0.0.1", None, None, None), "0.0.1");
+        assert_eq!(describe("0.0.1", Some(""), Some("  "), Some("")), "0.0.1");
     }
 
     #[test]
     fn labels_are_shown_in_order() {
         assert_eq!(
-            describe("0.0.1", Some("f47f7c6806b9"), Some("2026-12-12")),
+            describe("0.0.1", Some("f47f7c6806b9"), Some("2026-12-12"), None),
             "0.0.1 (source f47f7c6806b9, built 2026-12-12)"
         );
-        assert_eq!(describe("0.0.1", Some(" abc "), None), "0.0.1 (source abc)");
+        assert_eq!(describe("0.0.1", Some(" abc "), None, None), "0.0.1 (source abc)");
         assert_eq!(
-            describe("0.0.1", None, Some("2026-12-12")),
+            describe("0.0.1", None, Some("2026-12-12"), None),
             "0.0.1 (built 2026-12-12)"
+        );
+    }
+
+    #[test]
+    fn a_checkout_shows_only_without_a_source() {
+        assert_eq!(
+            describe("0.0.1", Some(" "), None, Some("f47f7c6806b9")),
+            "0.0.1 (checkout f47f7c6806b9)"
+        );
+        assert_eq!(
+            describe("0.0.1", Some("abc"), None, Some("f47f7c6806b9")),
+            "0.0.1 (source abc)"
         );
     }
 
     #[test]
     fn control_characters_drop_the_label() {
         assert_eq!(
-            describe("0.0.1", Some("abc\ndef"), Some("x\u{1b}[31m")),
+            describe("0.0.1", Some("abc\ndef"), Some("x\u{1b}[31m"), None),
             "0.0.1"
         );
         assert_eq!(label(Some("abc\tdef")), None);
@@ -107,7 +133,8 @@ mod tests {
             describe(
                 env!("CARGO_PKG_VERSION"),
                 option_env!("LEEP_BUILD_SOURCE"),
-                option_env!("LEEP_BUILD_DATE")
+                option_env!("LEEP_BUILD_DATE"),
+                option_env!("LEEP_BUILD_CHECKOUT")
             )
         );
         let s = crate::build_source!();
