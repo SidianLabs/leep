@@ -26,6 +26,14 @@ pub fn owners(data: &[u8]) {
         if file.noparent {
             out.push_str("noparent\n");
         }
+        if let Some(carry) = file.carry {
+            out.push_str(carry.line());
+            out.push('\n');
+        }
+        for line in &file.unknown {
+            out.push_str(line);
+            out.push('\n');
+        }
         assert_eq!(parse_owners(&out), file);
     }
 }
