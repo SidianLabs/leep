@@ -31,7 +31,7 @@ use bytes::Bytes;
 use leep_core::{ChangesetId, DerivedRow, Error, Hash, Result};
 
 use crate::changeset_gc::{
-    ancestors_first, fence_flag_key, CS_CONDEMNED, CS_DOOM, CS_RESCUE, GC_FENCE_ACTIVE,
+    ancestors_first, fence_flag_key, CsFence, CS_CONDEMNED, CS_DOOM, CS_RESCUE, GC_FENCE_ACTIVE,
 };
 use crate::changeset_reach::{self, ReachOptions};
 use crate::gc::{decode_time, doom_value, time_value, Clock, Doom};
@@ -150,6 +150,8 @@ pub struct SweepCondemnReport {
     pub condemned: u64,
     /// Condemned by an earlier run and not rescued since.
     pub already_condemned: u64,
+    /// Rescued from a delete no run settled: left to the next collect.
+    pub unsettled: u64,
     pub reach_rows_written: u64,
 }
 
@@ -263,7 +265,7 @@ pub async fn condemn(
     clock: &dyn Clock,
 ) -> Result<SweepCondemnReport> {
     let lease = GcLease::acquire(repo.meta(), "changeset-condemn").await?;
-    let result = condemn_leased(repo, opts, clock, &lease).await;
+    let result = gc_lease::while_held(&lease, condemn_leased(repo, opts, clock, &lease)).await;
     gc_lease::release(lease, result).await
 }
 
@@ -311,6 +313,13 @@ async fn condemn_leased(
                 report.already_condemned += 1;
                 continue;
             }
+            // Rescued from a delete nobody settled: its writer still waits,
+            // and a new condemnation would end that wait while the delete may
+            // be in flight. Collect settles it.
+            if f.doom_state() == Some(Doom::Deleting) {
+                report.unsettled += 1;
+                continue;
+            }
             // When the row is written, not when the run started: the fence
             // must run from the moment a writer could first see it. A long
             // mark would otherwise backdate it by the mark's duration.
@@ -348,7 +357,7 @@ pub async fn collect(
 ) -> Result<SweepCollectReport> {
     check_fence(opts)?;
     let lease = GcLease::acquire(repo.meta(), "changeset-collect").await?;
-    let result = collect_leased(repo, opts, clock, &lease).await;
+    let result = gc_lease::while_held(&lease, collect_leased(repo, opts, clock, &lease)).await;
     gc_lease::release(lease, result).await
 }
 
@@ -378,6 +387,7 @@ async fn collect_leased(
             )));
         }
     }
+    let mut leftovers = gc_lease::Leftovers::new(opts.fence);
     let reach = changeset_reach::mark(
         repo,
         &ReachOptions {
@@ -400,7 +410,8 @@ async fn collect_leased(
         .collect();
     for chunk in condemned_ids.chunks(PAGE) {
         gc_lease::check(lease)?;
-        let (fences, here) = (repo.cs_fences(chunk).await?, stored(repo, chunk).await?);
+        let fences = settled_fences(repo, chunk, &mut leftovers, clock).await?;
+        let here = stored(repo, chunk).await?;
         let mut rows = Vec::new();
         for ((id, f), here) in chunk.iter().zip(fences).zip(here) {
             let Some(c) = f.condemned else { continue };
@@ -432,8 +443,9 @@ async fn collect_leased(
     let mut sizes: HashMap<ChangesetId, u64> = HashMap::with_capacity(ids.len());
     let mut condemned_at: HashMap<ChangesetId, i64> = HashMap::new();
     for chunk in ids.chunks(PAGE) {
+        let fences = settled_fences(repo, chunk, &mut leftovers, clock).await?;
         let found = repo.meta().get_changesets(chunk).await?;
-        let fences = repo.cs_fences(chunk).await?;
+        let mut rows = Vec::new();
         for ((id, cs), f) in chunk.iter().zip(found).zip(fences) {
             // Listed by the mark, gone since: nothing to do.
             let Some(cs) = cs else { continue };
@@ -444,9 +456,16 @@ async fn collect_leased(
                     condemned_at.insert(*id, c);
                 }
                 Some(_) if f.is_condemned() => report.fence_pending += 1,
+                // Rescued, and its writer waits to make it reachable.
+                Some(c) if f.doom_state() == Some(Doom::Deleting) => rows.push(DerivedRow::new(
+                    CS_DOOM,
+                    id.0,
+                    doom_value(c, Doom::Abandoned),
+                )),
                 _ => {}
             }
         }
+        repo.meta().put_derived_many(&rows).await?;
     }
 
     // Keep every condemned ancestor of anything this run will not delete,
@@ -601,6 +620,25 @@ async fn collect_leased(
             (blame.rows as u128 * report.deleted as u128 / report.stored as u128) as u64;
     }
     Ok(report)
+}
+
+/// The fences of `ids`, read after an earlier run's unsettled deletes among
+/// them can no longer take effect. Read whether they are stored after this.
+async fn settled_fences(
+    repo: &Repo,
+    ids: &[ChangesetId],
+    leftovers: &mut gc_lease::Leftovers,
+    clock: &dyn Clock,
+) -> Result<Vec<CsFence>> {
+    let fences = repo.cs_fences(ids).await?;
+    if !fences
+        .iter()
+        .any(|f| f.doom_state() == Some(Doom::Deleting))
+    {
+        return Ok(fences);
+    }
+    leftovers.wait(clock).await;
+    repo.cs_fences(ids).await
 }
 
 /// Add every changeset reachable from `stack` through `parents` to `kept`,
