@@ -11,9 +11,10 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::cache::Cache;
 use crate::client::Client;
 use crate::commands::{
-    agent, amend, auth, bisect, branch, cache as cache_cmd, checkout, checks, commit, completions, config,
-    context, diff, env, history, init, keygen, land, merge, note, pick, rebase, reflog, reset,
-    resolve, restore, review, search, session, squash, stash, status, upgrade, watch, Ctx, Remote,
+    agent, amend, auth, bisect, branch, cache as cache_cmd, checkout, checks, commit, completions,
+    config, context, diff, env, history, init, keygen, land, merge, note, pick, rebase, reflog,
+    reset, resolve, restore, review, search, session, squash, stash, status, upgrade, watch, Ctx,
+    Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;

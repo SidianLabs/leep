@@ -383,7 +383,15 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Admin",
-        &["undo", "auth", "keygen", "config", "cache", "completions", "upgrade"],
+        &[
+            "undo",
+            "auth",
+            "keygen",
+            "config",
+            "cache",
+            "completions",
+            "upgrade",
+        ],
     ),
 ];
 

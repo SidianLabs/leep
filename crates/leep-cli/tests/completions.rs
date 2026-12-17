@@ -41,9 +41,17 @@ fn the_scripts_parse() {
             continue;
         };
         let text = script(shell);
-        child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
         let out = child.wait_with_output().unwrap();
-        assert!(out.status.success() && out.stderr.is_empty(), "{shell}: {out:?}");
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{shell}: {out:?}"
+        );
     }
 }
 
