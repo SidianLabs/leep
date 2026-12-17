@@ -386,8 +386,21 @@ What operators should know:
   in the log and counts in `leep_revocations_unmatchable`. A token id without
   its `jti:` is a warning too, unless the tokens file has that name, but is
   not counted, since an agent may really be called that. Any other
-  well-formed name that nobody has is not reported: servers store no names. Copy it from `leep whoami` or the
-  `agent.spawned` event.
+  well-formed name that nobody has is not reported: servers store no names.
+  Copy it from `leep whoami` or the `agent.spawned` event.
+- `jti:<id>` revokes one token and every token below it. A name revokes every
+  token of that name and below. Upgrade every server that issues or verifies
+  tokens before relying on an id to reach children, and list the name until
+  then: a server from before this version issues children that do not record
+  what is above them (they stay reachable by name only until they expire, a
+  day by default, 30 at most), and when it verifies a token it ignores the
+  record.
+- For review verdicts already stored, the server holds one token for each
+  name: of those the name has reviewed with, the one that expires last. An id
+  ends the name's verdicts only when it is that token's, or the id of one
+  above it. To be sure of ending a name's verdicts, list the name. Do so too
+  while any server that stores or judges reviews is older than this version:
+  it neither records nor reads what is above a token.
 - Keep the signing key (`signing_key_file`) readable by the server's account
   only: `chmod 600`, or 640 for a mounted secret. The server warns at start
   and on reload when the file's permissions let other accounts read or write
@@ -398,10 +411,13 @@ What operators should know:
   (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.
 - `refs` and `paths` on any entry, delegated or not, are enforced at land,
   ref moves and checks posts (403 `out_of_scope`). A path scope applies to
-  changesets the identity or its descendants created, and to those any other
-  identity under the same root created until a ref holds them (ADR 0126). It
-  does not apply to other history the identity merely carries, or to work of
-  another root.
+  changesets any identity under the same root created, and to merges among
+  them, which must be clean outside the scope (ADR 0126). It does not apply
+  to work of another root, or to what the target ref already holds. Unless a
+  land policy applies to the target, it does not apply to what the default
+  ref holds either.
+- Give a release ref a land policy (`--protect-ref`) if a path scope is meant
+  to hold on it: without one, what the default ref holds may be landed there.
 - A child with `"review": true` (only if its parent may review) is a
   reviewer while it lives, provided its root entry may write, review and
   spawn. Tokens-file names may not contain `/`.
@@ -697,6 +713,19 @@ from anyone where no `OWNERS` file applies), or an enabled auto rule, and no
 owner may have rejected it. Reviewers use `leep review approve|reject REV`;
 `leep review status REV` shows what is missing. It composes with
 `--require-signatures` (both must pass), and raw ref updates are checked too.
+A changeset made from others (`leep.rebased_from`, which every rebase by the
+server writes) is judged with the reviews of those origins: at most 64 of
+them, theirs in turn included, and at most 16 that others reviewed. With more,
+the land is refused, because a rejection of one could be missed, and
+`review status` says so too (ADR 0085). A ref whose changes were rebased more
+than 64 times meets this even if nobody reviewed the copies. Its author then
+lands the change as a new changeset, which names no origins, with
+`leep land --squash --ref main` from the ref, and has that one reviewed:
+earlier reviews do not count for it. `leep reset` and `leep commit` do not
+do it: after a conflicted land the new commit names the origins again. Merging `main` into a review ref instead
+of rebasing it adds no origins. A rejection or withdrawal takes back the same
+reviewer's approvals of up to 1,024 origins; on a changeset that names more
+it is refused, and the reviewer gives it on the changesets they approved.
 Review endpoints answer 400 on a server without a tokens file. Reviews are
 looked up once per write token, so removing a token drops its reviews.
 

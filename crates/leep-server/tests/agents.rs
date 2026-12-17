@@ -876,6 +876,415 @@ async fn path_scope_covers_the_callers_whole_root() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 }
 
+/// Store a changeset that sets or deletes each of `files`.
+async fn write(
+    app: &Router,
+    token: &str,
+    parents: &[ChangesetId],
+    files: &[(&str, Option<&str>)],
+) -> ChangesetId {
+    let mut changes = std::collections::BTreeMap::new();
+    for (path, body) in files {
+        let change = match body {
+            Some(b) => {
+                let h = Hash::of_blob(b.as_bytes());
+                let uri = format!("/v1/blobs/{h}");
+                let r = call(app, Method::PUT, &uri, token, b.as_bytes().to_vec()).await;
+                assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+                FileChange::Modify {
+                    content: h,
+                    kind: FileKind::Regular,
+                    size: b.len() as u64,
+                }
+            }
+            None => FileChange::Delete,
+        };
+        changes.insert(RepoPath::new(*path).unwrap(), change);
+    }
+    let cs = Changeset {
+        parents: parents.to_vec(),
+        author: "t".into(),
+        timestamp: 3,
+        message: format!("{files:?}"),
+        changes,
+        extra: Default::default(),
+    };
+    let body = serde_json::to_vec(&cs).unwrap();
+    let r = call(app, Method::POST, "/v1/changesets", token, body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    r.of::<CreateChangesetResponse>().id
+}
+
+async fn merged(app: &Router, token: &str, ours: ChangesetId, theirs: ChangesetId) -> ChangesetId {
+    let req = MergeRequest {
+        parents: [ours, theirs],
+        message: "merge".into(),
+        authorship: Authorship {
+            author: "t".into(),
+            timestamp: Some(4),
+        },
+        extra: Default::default(),
+    };
+    let body = serde_json::to_vec(&req).unwrap();
+    let r = call(app, Method::POST, "/v1/merge", token, body).await;
+    match r.of::<MergeResponse>() {
+        MergeResponse::Merged { id } => id,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[track_caller]
+fn landed(r: &Reply) {
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[track_caller]
+fn out_of_scope(r: &Reply) {
+    assert_eq!(
+        (r.status, r.code()),
+        (StatusCode::FORBIDDEN, "out_of_scope"),
+        "{}",
+        r.body
+    );
+}
+
+/// Whoever asks for a copy chooses its parent, so that is checked too.
+#[tokio::test]
+async fn path_scope_covers_what_a_copy_is_based_on() {
+    let app = app();
+    let base = write(&app, PLAIN, &[], &[("docs/a", Some("a"))]).await;
+    let head = write(&app, PLAIN, &[base], &[("docs/b", Some("b"))]).await;
+    for name in ["main", "review/lead-a"] {
+        landed(&land(&app, PLAIN, head, name).await);
+    }
+    let wide = write(&app, SCOPED, &[head], &[("docs/wide", Some("w"))]).await;
+    let theirs = write(&app, PLAIN, &[head], &[("docs/theirs", Some("t"))]).await;
+    // Of a landed change and of one that has not.
+    for original in [head, theirs] {
+        let copy = rebase(&app, SCOPED, original, wide).await;
+        out_of_scope(&land(&app, SCOPED, copy, "review/lead-a").await);
+        out_of_scope(&land(&app, SCOPED, copy, "review/lead-new").await);
+        let req = RebaseOntoRequest {
+            onto: copy,
+            expected_base: head,
+            land_id: None,
+        };
+        let uri = "/v1/refs/review/lead-a/rebase-onto";
+        let body = serde_json::to_vec(&req).unwrap();
+        out_of_scope(&call(&app, Method::POST, uri, SCOPED, body).await);
+    }
+    // On its own work in scope, somebody else's copy is as before.
+    let fine = write(&app, SCOPED, &[head], &[("src/fine", Some("f"))]).await;
+    let copy = rebase(&app, SCOPED, theirs, fine).await;
+    landed(&land(&app, SCOPED, copy, "review/lead-a").await);
+}
+
+/// What the target ref or the trunk holds is history; what only some other
+/// ref holds is not.
+#[tokio::test]
+async fn path_scope_starts_where_the_target_ref_ends() {
+    let app = app();
+    let base = write(&app, PLAIN, &[], &[("docs/a", Some("a"))]).await;
+    let next = write(&app, PLAIN, &[base], &[("src/n", Some("n"))]).await;
+    for name in ["main", "review/lead-a", "review/lead-b"] {
+        landed(&land(&app, PLAIN, base, name).await);
+    }
+    let narrow = serde_json::json!({ "name": "narrow", "paths": ["src"] });
+    let narrow = child(&app, ORCH, narrow).await;
+    let wide = write(&app, SCOPED, &[base], &[("docs/wide", Some("w"))]).await;
+    let copy = rebase(&app, SCOPED, wide, next).await;
+    let roots = write(&app, ORCH, &[base], &[("docs/root", Some("r"))]).await;
+    for id in [wide, copy, roots] {
+        landed(&land(&app, PLAIN, id, &format!("review/other-{id}")).await);
+    }
+    out_of_scope(&land(&app, SCOPED, copy, "review/lead-a").await);
+    out_of_scope(&land(&app, SCOPED, copy, "review/lead-new").await);
+    out_of_scope(&land(&app, &narrow, roots, "main").await);
+
+    // Landed there as it is by an identity that may, it is built on.
+    landed(&land(&app, PLAIN, wide, "review/lead-a").await);
+    let on_top = write(&app, SCOPED, &[wide], &[("src/on-top", Some("o"))]).await;
+    landed(&land(&app, SCOPED, on_top, "review/lead-a").await);
+    out_of_scope(&land(&app, SCOPED, on_top, "review/lead-b").await);
+    // On the trunk, any branch may take it in, behind or new.
+    landed(&land(&app, PLAIN, wide, "main").await);
+    landed(&land(&app, SCOPED, on_top, "review/lead-b").await);
+    landed(&land(&app, SCOPED, on_top, "review/lead-c").await);
+}
+
+/// A land policy on one ref that lets everything through.
+struct Guards(&'static str);
+
+#[async_trait::async_trait]
+impl leep_derive::LandPolicy for Guards {
+    fn applies_to(&self, target_ref: &str) -> bool {
+        target_ref == self.0
+    }
+
+    async fn check_land(
+        &self,
+        _: &Repo,
+        _: &str,
+        _: Option<ChangesetId>,
+        _: &[ChangesetId],
+    ) -> leep_core::Result<()> {
+        Ok(())
+    }
+}
+
+/// A child narrower than its orchestrator brings its branch up to date with
+/// the trunk the orchestrator lands on, but does not take that on to a ref
+/// with rules of its own.
+#[tokio::test]
+async fn a_branch_is_brought_up_to_date_with_the_trunk() {
+    for trunk in ["main", "trunk"] {
+        let repo = fresh_repo()
+            .with_default_ref(trunk)
+            .with_land_policy(Arc::new(Guards("release")));
+        let app = server(&repo, auth());
+        let narrow = serde_json::json!({ "name": "narrow", "paths": ["src"] });
+        let narrow = child(&app, ORCH, narrow).await;
+        let base = write(&app, PLAIN, &[], &[("docs/a", Some("a"))]).await;
+        for name in [trunk, "release", "review/m", "review/r"] {
+            landed(&land(&app, PLAIN, base, name).await);
+        }
+        let mine = write(&app, &narrow, &[base], &[("src/mine", Some("m"))]).await;
+        let wide = write(&app, ORCH, &[base], &[("docs/wide", Some("w"))]).await;
+        landed(&land(&app, ORCH, wide, trunk).await);
+
+        let by_merge = merged(&app, &narrow, mine, wide).await;
+        let by_rebase = rebase(&app, &narrow, mine, wide).await;
+        for (id, branch) in [(by_merge, "review/m"), (by_rebase, "review/r")] {
+            out_of_scope(&land(&app, &narrow, id, "release").await);
+            landed(&land(&app, &narrow, id, branch).await);
+            landed(&land(&app, &narrow, id, &format!("{branch}-new")).await);
+        }
+        // Once that ref holds it, it is history there as well.
+        landed(&land(&app, ORCH, wide, "release").await);
+        landed(&land(&app, &narrow, by_merge, "release").await);
+    }
+}
+
+/// Work in scope lands after the target moved through other paths, however
+/// it is brought up to date.
+#[tokio::test]
+async fn work_in_scope_follows_a_moving_target() {
+    let app = app();
+    let a = write(&app, PLAIN, &[], &[("docs/a", Some("1\n2\n3\n4\n5\n"))]).await;
+    let name = "review/lead-a";
+    landed(&land(&app, PLAIN, a, name).await);
+    let mine = |n: &'static str| {
+        let app = app.clone();
+        async move { write(&app, SCOPED, &[a], &[(n, Some(n))]).await }
+    };
+    let (by_land, by_rebase, by_merge) = (
+        mine("src/l").await,
+        mine("src/r").await,
+        mine("src/m").await,
+    );
+    let b = write(&app, PLAIN, &[a], &[("docs/a", Some("1\n2\n3\n4\nfive\n"))]).await;
+    landed(&land(&app, PLAIN, b, name).await);
+    let m = merged(&app, SCOPED, by_merge, b).await;
+    landed(&land(&app, SCOPED, m, name).await);
+    landed(&land(&app, SCOPED, by_land, name).await);
+    let copy = rebase(&app, SCOPED, by_rebase, b).await;
+    landed(&land(&app, SCOPED, copy, name).await);
+    // Both sides of this one changed docs/a, in different lines.
+    let side = write(&app, PLAIN, &[a], &[("docs/a", Some("one\n2\n3\n4\n5\n"))]).await;
+    let m = merged(&app, SCOPED, side, b).await;
+    let top = write(&app, SCOPED, &[m], &[("src/top", Some("t"))]).await;
+    landed(&land(&app, SCOPED, top, "review/lead-b").await);
+}
+
+/// Outside its scope, a merge must hold what a clean merge of its parents
+/// does, whichever parent comes first and whatever it records.
+#[tokio::test]
+async fn a_scoped_merge_is_a_clean_merge_outside_its_scope() {
+    let app = app();
+    let root = write(&app, PLAIN, &[], &[("src/r", Some("r"))]).await;
+    let a = write(&app, PLAIN, &[root], &[("docs/a", Some("v1"))]).await;
+    let both = [("docs/a", Some("v2")), ("docs/b", Some("b"))];
+    let head = write(&app, PLAIN, &[a], &both).await;
+    let x = write(&app, PLAIN, &[a], &[("docs/a", Some("x"))]).await;
+    let name = "review/lead-a";
+    landed(&land(&app, PLAIN, head, name).await);
+    landed(&land(&app, PLAIN, head, "main").await);
+    type Files<'a> = &'a [(&'a str, Option<&'a str>)];
+    let cases: [(&[ChangesetId], Files); 8] = [
+        (&[head, a], &[("docs/a", Some("v1"))]),
+        (&[head, root], &[("docs/a", None), ("docs/b", None)]),
+        (&[a, head], &[("src/x", Some("x"))]),
+        (&[a, head], &[("docs/a", Some("v2"))]),
+        (&[head, head], &[("docs/a", Some("v1"))]),
+        // The parents conflict there: either side is a choice.
+        (&[head, x], &[]),
+        (&[head, x], &[("docs/a", Some("x"))]),
+        (&[head, a, root], &[("docs/a", Some("v1"))]),
+    ];
+    for (parents, files) in cases {
+        let m = write(&app, SCOPED, parents, files).await;
+        out_of_scope(&land(&app, SCOPED, m, name).await);
+        let top = write(&app, SCOPED, &[m], &[("src/top", Some("t"))]).await;
+        out_of_scope(&land(&app, SCOPED, top, name).await);
+    }
+    // The same merges, clean; a change that repeats the parent is none.
+    let fine: [(&[ChangesetId], Files); 4] = [
+        (&[a, head], &both),
+        (&[head, a], &[("src/y", Some("y"))]),
+        (&[head, a], &[("docs/a", Some("v2"))]),
+        (&[head, head, head], &[("src/z", Some("z"))]),
+    ];
+    for (i, (parents, files)) in fine.into_iter().enumerate() {
+        let m = write(&app, SCOPED, parents, files).await;
+        landed(&land(&app, SCOPED, m, &format!("review/lead-m{i}")).await);
+    }
+}
+
+/// A changeset nothing recorded the creator of, as an older server or an
+/// import leaves it.
+async fn unrecorded(repo: &Repo, parents: &[ChangesetId], path: &str) -> ChangesetId {
+    let content = Hash::of_blob(b"u");
+    repo.put_blob(bytes::Bytes::from_static(b"u"))
+        .await
+        .unwrap();
+    let change = FileChange::Modify {
+        content,
+        kind: FileKind::Regular,
+        size: 1,
+    };
+    let cs = Changeset {
+        parents: parents.to_vec(),
+        author: "t".into(),
+        timestamp: 5,
+        message: path.into(),
+        changes: [(RepoPath::new(path).unwrap(), change)].into(),
+        extra: Default::default(),
+    };
+    repo.create_changeset(cs).await.unwrap()
+}
+
+/// Work of others, or of nobody known, is not the caller's to answer for,
+/// but it does not hide what lies below it.
+#[tokio::test]
+async fn path_scope_looks_below_the_work_of_others() {
+    let (app, repo) = app_and_repo();
+    let base = write(&app, PLAIN, &[], &[("docs/a", Some("a"))]).await;
+    landed(&land(&app, PLAIN, base, "main").await);
+    landed(&land(&app, PLAIN, base, "review/lead-a").await);
+    let wide = write(&app, SCOPED, &[base], &[("docs/wide", Some("w"))]).await;
+    let fine = write(&app, SCOPED, &[base], &[("src/fine", Some("f"))]).await;
+    for (below, ok) in [(wide, false), (fine, true)] {
+        let others = write(&app, PLAIN, &[below], &[("docs/o", Some("o"))]).await;
+        let old = unrecorded(&repo, &[below], "docs/old").await;
+        for id in [others, old] {
+            let top = write(&app, SCOPED, &[id], &[("src/top", Some("t"))]).await;
+            for id in [id, top] {
+                let r = land(&app, SCOPED, id, &format!("review/lead-{id}")).await;
+                if ok {
+                    landed(&r);
+                } else {
+                    out_of_scope(&r);
+                }
+            }
+        }
+    }
+}
+
+/// The caller asked for the copy, or cannot show who did.
+#[tokio::test]
+async fn a_copy_of_unrecorded_work_is_the_callers() {
+    let (app, repo) = app_and_repo();
+    let base = write(&app, PLAIN, &[], &[("docs/a", Some("a"))]).await;
+    let next = write(&app, PLAIN, &[base], &[("docs/b", Some("b"))]).await;
+    landed(&land(&app, PLAIN, next, "main").await);
+    for (path, ok) in [("docs/old", false), ("src/old", true)] {
+        let old = unrecorded(&repo, &[base], path).await;
+        let once = rebase(&app, SCOPED, old, next).await;
+        let twice = rebase(&app, SCOPED, once, base).await;
+        for id in [once, twice] {
+            let r = land(&app, SCOPED, id, &format!("review/lead-{id}")).await;
+            if ok {
+                landed(&r);
+            } else {
+                out_of_scope(&r);
+            }
+        }
+    }
+}
+
+/// Where no ref bounds the walk it goes down to the first changeset, and
+/// the trunk is no shortcut to itself or to a guarded ref.
+#[tokio::test]
+async fn path_scope_without_a_ref_to_start_from() {
+    let repo = fresh_repo().with_land_policy(Arc::new(Guards("release")));
+    let app = server(&repo, auth());
+    let narrow = serde_json::json!({ "name": "narrow", "paths": ["src"] });
+    let narrow = child(&app, ORCH, narrow).await;
+    let wide = write(&app, ORCH, &[], &[("docs/wide", Some("w"))]).await;
+    let top = write(&app, &narrow, &[wide], &[("src/top", Some("t"))]).await;
+    let fine = write(&app, &narrow, &[], &[("src/fine", Some("f"))]).await;
+    // Neither the target nor the default ref exists.
+    out_of_scope(&land(&app, &narrow, top, "review/new").await);
+    out_of_scope(&land(&app, &narrow, top, "main").await);
+    landed(&land(&app, &narrow, fine, "review/fine").await);
+    // The default ref does, and is the target.
+    landed(&land(&app, ORCH, wide, "main").await);
+    let more = write(&app, ORCH, &[wide], &[("docs/more", Some("m"))]).await;
+    let over = write(&app, &narrow, &[more], &[("src/over", Some("o"))]).await;
+    out_of_scope(&land(&app, &narrow, over, "main").await);
+    // A guarded ref that does not exist yet.
+    out_of_scope(&land(&app, &narrow, top, "release").await);
+    landed(&land(&app, &narrow, top, "review/new").await);
+    landed(&land(&app, &narrow, top, "main").await);
+}
+
+/// The merge bases of a criss-cross are several; what Leep's merge makes of
+/// them is what counts.
+#[tokio::test]
+async fn a_scoped_criss_cross_merge_is_a_clean_merge_too() {
+    let app = app();
+    let root = write(&app, PLAIN, &[], &[("docs/a", Some("v1"))]).await;
+    landed(&land(&app, PLAIN, root, "main").await);
+    let one = write(&app, PLAIN, &[root], &[("docs/one", Some("1"))]).await;
+    let two = write(&app, PLAIN, &[root], &[("docs/a", Some("v2"))]).await;
+    let (l, r) = (
+        merged(&app, PLAIN, one, two).await,
+        merged(&app, PLAIN, two, one).await,
+    );
+    let l = write(&app, PLAIN, &[l], &[("docs/l", Some("l"))]).await;
+    let r = write(&app, PLAIN, &[r], &[("docs/r", Some("r"))]).await;
+    let m = merged(&app, SCOPED, l, r).await;
+    landed(&land(&app, SCOPED, m, "review/lead-a").await);
+    let r_too = ("docs/r", Some("r"));
+    for files in [
+        vec![("docs/a", Some("v1")), r_too],
+        vec![("docs/one", None), r_too],
+        vec![("docs/new", Some("n")), r_too],
+        vec![],
+    ] {
+        let m = write(&app, SCOPED, &[l, r], &files).await;
+        out_of_scope(&land(&app, SCOPED, m, "review/lead-b").await);
+    }
+}
+
+/// One request checks so many merges; the next goes on from there.
+#[tokio::test]
+async fn a_long_line_of_merges_is_checked_in_steps() {
+    let app = app();
+    let mut trunk = write(&app, PLAIN, &[], &[("docs/a", Some("a"))]).await;
+    landed(&land(&app, PLAIN, trunk, "main").await);
+    let mut mine = write(&app, SCOPED, &[trunk], &[("src/m", Some("m"))]).await;
+    for i in 0..300 {
+        let n = i.to_string();
+        trunk = write(&app, PLAIN, &[trunk], &[("docs/n", Some(&n))]).await;
+        mine = merged(&app, SCOPED, mine, trunk).await;
+    }
+    let r = land(&app, SCOPED, mine, "review/lead-a").await;
+    out_of_scope(&r);
+    assert!(r.body.to_string().contains("smaller steps"), "{}", r.body);
+    landed(&land(&app, SCOPED, mine, "review/lead-a").await);
+}
+
 /// A merge the scoped worker makes may bring in others' paths unchanged;
 /// only what it writes itself is held to its scope.
 #[tokio::test]
@@ -1179,4 +1588,106 @@ async fn a_decision_reads_the_delegated_reviewers_once() {
     let used = budget.stop();
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(used.calls("meta.list_derived"), 1, "land");
+}
+
+fn claims_of(token: &str) -> serde_json::Value {
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1).unwrap();
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .unwrap();
+    serde_json::from_slice(&raw).unwrap()
+}
+
+/// Revoking a token by its id ends the verdicts of the tokens below it, as
+/// revoking its name does.
+#[tokio::test]
+async fn revoking_an_id_ends_the_verdicts_below_it() {
+    use leep_core::review::*;
+    let (app, repo) = app_and_repo();
+    let grants = |name: &str| serde_json::json!({ "name": name, "review": true, "spawn": true });
+    let lead = child(&app, ORCH, grants("lead")).await;
+    let below = child(&app, &lead, grants("rev")).await;
+    let beside = child(&app, ORCH, grants("rev")).await;
+    let base = commit(&app, PLAIN, vec![], "base").await;
+    assert_eq!(land(&app, PLAIN, base, "main").await.status, StatusCode::OK);
+    let id = commit(&app, PLAIN, vec![base], "f").await;
+    let uri = format!("/v1/changesets/{id}/reviews");
+    let approve = serde_json::json!({ "verdict": "approve", "comment": "" });
+    for t in [&below, &beside] {
+        let body = approve.to_string().into_bytes();
+        let r = call(&app, Method::POST, &uri, t, body).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    let jti = |t: &str| claims_of(t)["jti"].as_str().unwrap().to_string();
+    let counted = |revoked: Vec<String>| {
+        let list: Vec<&str> = revoked.iter().map(String::as_str).collect();
+        let next = server(&repo, auth_with(true, &list, true, true));
+        let uri = uri.clone();
+        async move {
+            let r = call(&next, Method::GET, &uri, PLAIN, vec![]).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+            let mut names: Vec<String> = r
+                .of::<ReviewsResponse>()
+                .reviews
+                .into_iter()
+                .map(|e| e.review.reviewer)
+                .collect();
+            names.sort();
+            names
+        }
+    };
+    let by_lead = vec![format!("jti:{}", jti(&lead))];
+    let both = ["orch/lead/rev", "orch/rev"];
+    assert_eq!(counted(vec![]).await, both);
+    assert_eq!(counted(by_lead.clone()).await, ["orch/rev"]);
+    // Ids of live tokens that are not above a reviewer: one beside them, and
+    // one below.
+    let idle = child(&app, ORCH, grants("idle")).await;
+    let under = child(&app, &below, grants("under")).await;
+    for t in [&idle, &under] {
+        assert_eq!(counted(vec![format!("jti:{}", jti(t))]).await, both);
+    }
+
+    // Known limit (ADR 0119): a reviewer row an older server wrote names a
+    // token whose ancestors no row holds, so the verdict ends by that
+    // token's own id or by name only.
+    let older = DelegatedReviewer {
+        name: "orch/lead/rev".into(),
+        expires: i64::MAX,
+        jti: "older".into(),
+    };
+    let key = delegated_reviewer_key(&older.name);
+    repo.meta()
+        .put_derived(DELEGATED_REVIEWER_KIND, &key, older.encode().into())
+        .await
+        .unwrap();
+    assert_eq!(counted(by_lead).await, both);
+    assert_eq!(counted(vec!["jti:older".into()]).await, ["orch/rev"]);
+    assert_eq!(counted(vec!["orch/lead".into()]).await, ["orch/rev"]);
+}
+
+/// Old rows that cannot be removed do not cost a reviewer their review.
+#[tokio::test]
+async fn a_review_is_stored_when_old_reviewer_rows_cannot_be_removed() {
+    use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
+    let plan = FaultPlan::new(1);
+    let meta = FaultyMetaStore::new(Arc::new(MemoryMetaStore::new()), plan.clone());
+    let repo = Repo::new(Arc::new(MemoryBlobStore::new()), Arc::new(meta));
+    let app = server(&repo, auth());
+    let grants = |name: &str| serde_json::json!({ "name": name, "review": true, "spawn": true });
+    let lead = child(&app, ORCH, grants("lead")).await;
+    let rev = child(&app, &lead, grants("rev")).await;
+    let id = commit(&app, PLAIN, vec![], "f").await;
+    let uri = format!("/v1/changesets/{id}/reviews");
+    let before = plan.calls(Op::ListDerived);
+    plan.rate(&[Op::ListDerived], 1000, Fault::Fail);
+    let body = br#"{"verdict":"approve","comment":""}"#.to_vec();
+    let r = call(&app, Method::POST, &uri, &rev, body).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(plan.calls(Op::ListDerived) - before, 2);
+    plan.clear();
+    let r = call(&app, Method::GET, &uri, PLAIN, vec![]).await;
+    let reviews = r.of::<ReviewsResponse>().reviews;
+    assert_eq!(reviews[0].review.reviewer, "orch/lead/rev");
 }

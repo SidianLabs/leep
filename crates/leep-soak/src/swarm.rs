@@ -1152,6 +1152,8 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let client = Client::builder()
         .no_proxy()
+        // The server's token goes nowhere else.
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(args.request_timeout))
         .tcp_nodelay(true)
         // Below the server's default --header-read-timeout (30 s).

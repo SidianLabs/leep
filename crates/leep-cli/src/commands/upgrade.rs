@@ -7,11 +7,13 @@ use std::time::Duration;
 use clap::Args;
 use leep_core::outln;
 use leep_core::version::Version;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+use reqwest::blocking::Response;
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, LOCATION};
 use serde::Serialize;
 
 use crate::client::{parse_extra_headers, EXTRA_HEADERS_ENV};
 use crate::error::{CliError, ErrorKind, Result};
+use crate::redirect;
 use crate::release::{self, Manifest};
 
 #[derive(Args, Debug)]
@@ -226,13 +228,29 @@ fn origin_of(url: &reqwest::Url) -> (String, String, Option<u16>) {
     )
 }
 
+/// `e`'s text without the address a redirect led to, whose query may hold a
+/// signature.
+fn without_url(e: std::io::Error) -> String {
+    let text = e.to_string();
+    match e.into_inner().map(|e| e.downcast::<reqwest::Error>()) {
+        Some(Ok(e)) => e.without_url().to_string(),
+        _ => text,
+    }
+}
+
+fn http() -> Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .user_agent(concat!("leep/", env!("CARGO_PKG_VERSION"), " upgrade"))
+        // Followed by hand: the credentials must stay behind.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| CliError::user(format!("cannot start an HTTP client: {e}")))
+}
+
 impl Fetcher {
     fn new(server: Option<&str>, token: Option<&str>) -> Result<Fetcher> {
-        let http = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(600))
-            .user_agent(concat!("leep/", env!("CARGO_PKG_VERSION"), " upgrade"))
-            .build()
-            .map_err(|e| CliError::user(format!("cannot start an HTTP client: {e}")))?;
+        let http = http()?;
         let origin = server
             .and_then(|s| reqwest::Url::parse(s).ok())
             .filter(|u| {
@@ -254,15 +272,39 @@ impl Fetcher {
         Ok(Fetcher { http, origin, auth })
     }
 
+    /// GET `url` and what it redirects to: release sites keep their files on
+    /// another host. The credentials go to the server's origin only, and not
+    /// once a redirect has left it.
+    fn follow(&self, mut url: reqwest::Url) -> std::result::Result<Response, String> {
+        let mut trusted = true;
+        for _ in 0..=redirect::MAX_HOPS {
+            trusted = trusted && self.origin.as_ref() == Some(&origin_of(&url));
+            let mut req = self.http.get(url.clone());
+            if trusted {
+                req = req.headers(self.auth.clone());
+            }
+            // Named without its query, where release sites put signatures.
+            let resp = req
+                .send()
+                .map_err(|e| format!("{} at {}", e.without_url(), redirect::shown(&url)))?;
+            let to = match resp.status().as_u16() {
+                301 | 302 | 303 | 307 | 308 => resp.headers().get(LOCATION),
+                _ => None,
+            };
+            let Some(to) = to else {
+                return Ok(resp);
+            };
+            let to = to.to_str().map_err(|e| e.to_string())?;
+            url = url.join(to).map_err(|e| format!("bad redirect: {e}"))?;
+        }
+        Err("too many redirects".into())
+    }
+
     /// GET `url` whole; `size`, when known, caps and checks the length.
     fn get(&self, url: &str, size: Option<u64>) -> Result<Vec<u8>> {
         let parsed = reqwest::Url::parse(url)
             .map_err(|e| CliError::user(format!("bad release URL {url}: {e}")))?;
-        let mut req = self.http.get(parsed.clone());
-        if self.origin.as_ref() == Some(&origin_of(&parsed)) {
-            req = req.headers(self.auth.clone());
-        }
-        let resp = req.send().map_err(|e| {
+        let resp = self.follow(parsed).map_err(|e| {
             CliError::new(
                 ErrorKind::Unreachable,
                 format!("cannot download {url}: {e}"),
@@ -296,7 +338,7 @@ impl Fetcher {
         resp.take(cap + 1).read_to_end(&mut body).map_err(|e| {
             CliError::new(
                 ErrorKind::Unreachable,
-                format!("download of {url} broke off: {e}"),
+                format!("download of {url} broke off: {}", without_url(e)),
             )
         })?;
         if body.len() as u64 > cap || size.is_some_and(|s| s != body.len() as u64) {
@@ -316,6 +358,85 @@ impl Fetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers each request with the next of `answers` and says what it was
+    /// sent.
+    fn site(answers: Vec<String>) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for answer in answers {
+                let (mut c, _) = listener.accept().unwrap();
+                let (mut got, mut buf) = (Vec::new(), [0; 4096]);
+                while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = c.read(&mut buf).unwrap();
+                    got.extend_from_slice(&buf[..n]);
+                }
+                let _ = tx.send(String::from_utf8_lossy(&got).to_lowercase());
+                c.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        (url, rx)
+    }
+
+    fn answer(status: &str, to: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nlocation: {to}\r\ncontent-length: 2\r\n\
+             connection: close\r\n\r\nok"
+        )
+    }
+
+    /// A failure past a redirect names the address without its query.
+    #[test]
+    fn a_failed_download_does_not_show_a_signed_address() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let cut = "HTTP/1.1 200 OK\r\ncontent-length: 9\r\nconnection: close\r\n\r\nok";
+        let (short, _a) = site(vec![cut.to_string()]);
+        for (to, says) in [(&dead, dead.as_str()), (&short, "broke off")] {
+            let (server, _b) = site(vec![answer("302 Found", &format!("{to}/a?sig=one-time"))]);
+            let f = Fetcher::new(None, None).unwrap();
+            let e = f.get(&format!("{server}/x"), None).unwrap_err().to_string();
+            assert!(e.contains(says) && !e.contains("one-time"), "{e}");
+        }
+    }
+
+    /// Release sites redirect downloads to another host, which gets no
+    /// credentials, nor does a site it sends the download back to.
+    #[test]
+    fn a_download_is_followed_without_the_credentials() {
+        let (store, stored) = site(vec![answer("302 Found", "/b"), answer("200 OK", "/")]);
+        let (server, asked) = site(vec![
+            answer("302 Found", "/a"),
+            answer("302 Found", &format!("{store}/a")),
+        ]);
+        let mut auth = HeaderMap::new();
+        auth.insert("x-test-gate", HeaderValue::from_static("gate-secret"));
+        auth.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer leep-secret"),
+        );
+        let f = Fetcher {
+            http: http().unwrap(),
+            origin: Some(origin_of(&reqwest::Url::parse(&server).unwrap())),
+            auth,
+        };
+        assert_eq!(f.get(&format!("{server}/x"), None).unwrap(), b"ok");
+        for _ in 0..2 {
+            let r = asked.recv().unwrap();
+            assert!(
+                r.contains("gate-secret") && r.contains("leep-secret"),
+                "{r}"
+            );
+        }
+        for _ in 0..2 {
+            let r = stored.recv().unwrap();
+            assert!(!r.contains("secret"), "{r}");
+        }
+    }
 
     #[test]
     fn newer_means_a_higher_version_or_another_build_of_it() {
