@@ -1067,7 +1067,6 @@ async fn outlast_the_fence(op: Op, rebase_onto: bool) {
     assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
 }
 
-
 /// A clock that starts at `.0` and follows tokio's.
 struct Ticking(i64, tokio::time::Instant);
 
