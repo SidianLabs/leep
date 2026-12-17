@@ -1,0 +1,154 @@
+//! The run's throwaway Postgres database. `leep_meta::pg_test` has one like
+//! it, but the harness depends on no leep crate but `leep-core`: it must see
+//! the server from outside, as a client does.
+
+use std::future::Future;
+
+use anyhow::{Context, Result};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
+
+/// Dropped when the guard goes out of scope unless [`keep`](PgDb::keep) was
+/// called, so a run that stops on an error before its end leaves nothing
+/// behind either.
+pub struct PgDb {
+    admin: String,
+    pub name: String,
+    pub url: String,
+    keep: bool,
+}
+
+impl PgDb {
+    /// A fresh `{prefix}_{pid}` database on the server of `admin`.
+    pub fn create_in(admin: &str, prefix: &str) -> Result<PgDb> {
+        let name = format!("{prefix}_{}", std::process::id());
+        let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+        anyhow::ensure!(
+            name.len() <= 63 && name.bytes().all(plain),
+            "not a plain Postgres identifier: {name}"
+        );
+        exec(admin, format!("CREATE DATABASE {name}"))?;
+        Ok(PgDb {
+            admin: admin.to_string(),
+            url: replace_db(admin, &name),
+            name,
+            keep: false,
+        })
+    }
+
+    /// Leaves the database in place when the guard drops, for a failed run
+    /// kept for inspection.
+    pub fn keep(&mut self) {
+        self.keep = true;
+    }
+
+    /// Drops the database now, so the caller sees the error.
+    pub fn close(mut self) -> Result<()> {
+        self.keep = true;
+        self.drop_now()
+    }
+
+    fn drop_now(&self) -> Result<()> {
+        // FORCE ends the connections the server left open.
+        let sql = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name);
+        exec(&self.admin, sql)
+    }
+}
+
+impl Drop for PgDb {
+    fn drop(&mut self) {
+        if !self.keep {
+            if let Err(e) = self.drop_now() {
+                eprintln!("could not drop database {}: {e:#}", self.name);
+            }
+        }
+    }
+}
+
+/// Runs one statement, on a thread and runtime of its own so that it works
+/// from `Drop` inside the harness's runtime.
+fn exec(admin: &str, sql: String) -> Result<()> {
+    let admin = admin.to_string();
+    blocking(async move {
+        let mut c = PgConnection::connect(&admin).await?;
+        sqlx::query(AssertSqlSafe(sql)).execute(&mut c).await?;
+        c.close().await
+    })
+}
+
+fn blocking(f: impl Future<Output = Result<(), sqlx::Error>> + Send + 'static) -> Result<()> {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        Ok(rt.block_on(f)?)
+    })
+    .join()
+    .ok()
+    .context("the database thread panicked")?
+}
+
+/// `admin` with only the database name swapped: user, host, port and query
+/// parameters (a Unix-socket `host=`) carry over. A `dbname=` parameter,
+/// which sqlx lets override the path, is replaced too.
+fn replace_db(admin: &str, db: &str) -> String {
+    let (base, query) = match admin.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (admin, None),
+    };
+    let host = base.find("://").map_or(0, |i| i + 3);
+    let end = base[host..].find('/').map_or(base.len(), |i| host + i);
+    let mut out = format!("{}/{db}", &base[..end]);
+    for (i, kv) in query.iter().flat_map(|q| q.split('&')).enumerate() {
+        out.push(if i == 0 { '?' } else { '&' });
+        match kv.split_once('=') {
+            Some(("dbname", _)) => out.push_str(&format!("dbname={db}")),
+            _ => out.push_str(kv),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_database_name_is_swapped() {
+        for (admin, want) in [
+            (
+                "postgres://u:p@h:5432/postgres?sslmode=disable",
+                "postgres://u:p@h:5432/x?sslmode=disable",
+            ),
+            ("postgres://h", "postgres://h/x"),
+            (
+                "postgres:///a?host=/tmp&dbname=a",
+                "postgres:///x?host=/tmp&dbname=x",
+            ),
+        ] {
+            assert_eq!(replace_db(admin, "x"), want);
+        }
+    }
+
+    #[test]
+    fn the_database_goes_with_its_guard() {
+        let Some(admin) = std::env::var("LEEP_TEST_POSTGRES_URL")
+            .ok()
+            .filter(|u| !u.is_empty())
+        else {
+            eprintln!("SKIPPED: postgres (set LEEP_TEST_POSTGRES_URL)");
+            return;
+        };
+        let reachable = |url: &str| exec(url, "SELECT 1".into()).is_ok();
+        let db = PgDb::create_in(&admin, "leep_soak_guard").unwrap();
+        let url = db.url.clone();
+        assert!(reachable(&url));
+        drop(db);
+        assert!(!reachable(&url));
+        let mut kept = PgDb::create_in(&admin, "leep_soak_kept").unwrap();
+        kept.keep();
+        let (url, name) = (kept.url.clone(), kept.name.clone());
+        drop(kept);
+        assert!(reachable(&url));
+        exec(&admin, format!("DROP DATABASE {name}")).unwrap();
+    }
+}
