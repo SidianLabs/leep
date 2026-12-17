@@ -3376,6 +3376,71 @@ mod tests {
         }
     }
 
+    /// Review: the blob was deleted for this condemnation before and seen so
+    /// more than the retention ago, then came back without an upload. The
+    /// collect that settles the second, dead delete as "deleted" must not
+    /// prune the rows the waiting upload still reads.
+    #[tokio::test(start_paused = true)]
+    async fn review_a_settled_delete_is_not_pruned_under_its_upload() {
+        let shared: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::new());
+        let mem = Arc::new(MemoryBlobStore::new());
+        let r = Repo::new(mem.clone(), shared.clone());
+        let victim = mem.put(Bytes::from("victim")).await.unwrap();
+        age_all(&mem).await;
+        let t = now() + 1000;
+        condemn(&r, &opts(1, false), &TestClock::at(t))
+            .await
+            .unwrap();
+        let o = opts(1, false);
+        collect(&r, &o, &TestClock::at(t + FENCE)).await.unwrap();
+        // Seen deleted, then back with its old time.
+        collect(&r, &o, &TestClock::at(t + FENCE + 1))
+            .await
+            .unwrap();
+        mem.put(Bytes::from("victim")).await.unwrap();
+        age_all(&mem).await;
+        // A collect announced its delete and died with it in flight.
+        let later = t + FENCE + secs(FENCE_ROW_RETENTION) + 100;
+        shared
+            .put_derived(BLOB_DOOM, &victim, doom_value(t, Doom::Deleting))
+            .await
+            .unwrap();
+        let up = tokio::spawn({
+            let r = r.clone();
+            async move {
+                loop {
+                    match r.put_blob(Bytes::from("victim")).await {
+                        Err(Error::Conflict(_)) => continue,
+                        done => return done,
+                    }
+                }
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // It takes effect while the next collect waits the fence.
+        let late = tokio::spawn({
+            let mem = mem.clone();
+            async move {
+                // After the upload's last retry stored the bytes again.
+                tokio::time::sleep(Duration::from_millis(FENCE as u64 * 1000 - 400)).await;
+                assert!(
+                    mem.contains(&victim).await.unwrap(),
+                    "the late delete has something to take"
+                );
+                mem.delete(&victim).await.unwrap();
+            }
+        });
+        let next = Ticking(later, tokio::time::Instant::now());
+        let report = collect(&r, &o, &next).await.unwrap();
+        assert!(late.is_finished(), "the late delete came before the settle");
+        late.await.unwrap();
+        up.await.unwrap().unwrap();
+        assert!(
+            mem.contains(&victim).await.unwrap(),
+            "answered upload is gone: {report:?}"
+        );
+    }
+
     /// A clock that starts at `.0` and follows tokio's.
     struct Ticking(i64, tokio::time::Instant);
 
