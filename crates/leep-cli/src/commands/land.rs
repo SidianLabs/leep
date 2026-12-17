@@ -6,7 +6,7 @@ use std::fs;
 use clap::Args;
 use leep_core::api::{
     error_code, Conflict, LandId, LandRequest, LandResponse, ReviewStatusResponse, SessionEntry,
-    FEATURE_LAND_ID,
+    Undo, FEATURE_LAND_ID,
 };
 use leep_core::changeset::EXTRA_AGENT_SESSION;
 use leep_core::outln;
@@ -113,6 +113,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             eprintln!("{}", not_landing_line(&st));
         }
     }
+    let undoes = warn_of_undoes(ctx, base, &target_ref);
     let (resp, created) = land_creating(ctx, base, &target_ref, args.create)
         .map_err(|e| review_guidance(ctx, e, &target_ref))?;
     if created {
@@ -131,6 +132,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
     };
     if ctx.json {
         let mut v = land_json(&resp, &target_ref)?;
+        add_undoes(&mut v, &undoes)?;
         if dirty {
             v["uncommitted"] = uncommitted_json(&st, carried.as_ref());
         }
@@ -580,6 +582,67 @@ pub(super) fn land_creating(
         ctx.wc.save_state()?;
     }
     result
+}
+
+/// Files a warning about undone changes names before it only counts them.
+const MAX_UNDOES_SHOWN: usize = 5;
+
+/// Warn on stderr when landing `id` would put files back to what they were
+/// before a recent change, which an old copy committed on a new base does.
+/// Never more than a warning: most reverts are meant. Nothing is said when
+/// the server cannot tell.
+pub(super) fn warn_of_undoes(ctx: &Ctx, id: ChangesetId, target_ref: &str) -> Vec<Undo> {
+    // Asked before that land was first sent; by now it may have landed.
+    let pending = ctx.wc.state.pending_land.as_ref();
+    if pending.is_some_and(|p| p.changeset == id && p.target_ref == target_ref) {
+        return Vec::new();
+    }
+    let undoes = match ctx.client.undoes(&id, target_ref) {
+        Ok(r) => r.undoes,
+        Err(_) => return Vec::new(),
+    };
+    if !undoes.is_empty() {
+        eprintln!("{}", undoes_text(id, target_ref, &undoes));
+    }
+    undoes
+}
+
+fn undoes_text(id: ChangesetId, target_ref: &str, undoes: &[Undo]) -> String {
+    let mut out = format!(
+        "warning: {} takes back recent changes in {}:",
+        short(id),
+        plural(undoes.len(), "file")
+    );
+    for u in undoes.iter().take(MAX_UNDOES_SHOWN) {
+        let how = if u.exact {
+            "exactly as it was before"
+        } else {
+            "undoes most of"
+        };
+        // The oldest is the one the file went back past.
+        if let Some(c) = u.changes.last() {
+            out.push_str(&format!("\n  {}: {how} {} {:?}", u.path, short(c.changeset), c.title));
+        }
+        if u.changes.len() > 1 {
+            out.push_str(&format!(" (and {} since)", u.changes.len() - 1));
+        }
+    }
+    if undoes.len() > MAX_UNDOES_SHOWN {
+        out.push_str(&format!("\n  and {} more", undoes.len() - MAX_UNDOES_SHOWN));
+    }
+    out.push_str(&format!(
+        "\nThis does not stop the land. If you did not mean it, an old copy of the file was \
+         committed: `leep show {}` shows what it changes on {target_ref}",
+        short(id)
+    ));
+    out
+}
+
+pub(super) fn add_undoes(v: &mut serde_json::Value, undoes: &[Undo]) -> Result<()> {
+    if !undoes.is_empty() {
+        v["undoes"] = serde_json::to_value(undoes)?;
+    }
+    Ok(())
 }
 
 /// What to do about a land an earlier run sent without a final answer.

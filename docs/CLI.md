@@ -807,6 +807,33 @@ if no file differs.
 
 `--json` adds `squashed: {ref, head, changeset}` to the land's answer.
 
+### A land that undoes landed work
+
+Committing an old copy of a file on a new base lands cleanly and silently
+takes back what others landed in it. So before a land, `leep land` asks the
+server whether the files it changes go back to what they were, and says so on
+stderr:
+
+```
+warning: 1f0c2ab94d17 takes back recent changes in 1 file:
+  src/gc.rs: exactly as it was before 8b8c42210813 "gc: keep leased packs" (and 1 since)
+This does not stop the land. If you did not mean it, an old copy of the file was committed: ...
+```
+
+It is only a warning: the land goes on, and the exit code is the land's own.
+A file is named when, looking back over its last 20 changes on the target,
+it would be
+
+- exactly what it was before one of them, or
+- without at least 80% of one of them (4 lines or more): the lines it added
+  are gone and the lines it removed are back.
+
+On a ref other than `main`, only changes that `main` holds count, so undoing
+your own commit on a branch is quiet. Deleting a file is never named. Nothing
+is said if the server is older, busy or still indexing, or after the first
+100 files. `--json` adds `undoes: [{path, exact, changes: [{changeset,
+title}]}]` when there are any.
+
 ### After a switch that failed
 
 When `leep switch NAME` fails, the working copy still targets the ref it was

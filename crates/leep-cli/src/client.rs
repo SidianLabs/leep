@@ -56,6 +56,8 @@ const ADMISSION_WAIT: Duration = Duration::from_secs(60);
 /// it again cannot do anything twice.
 const BLOB_BUSY_ATTEMPTS: u32 = 3;
 const BLOB_BUSY_WAIT: Duration = Duration::from_secs(10);
+/// How long a land waits for what it would undo: the server stops after 2 s.
+const UNDOES_TIMEOUT: Duration = Duration::from_secs(4);
 /// Longest pause between tries. A longer `Retry-After` means the server wants
 /// the caller gone for a while, so fail with that advice instead of hanging.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
@@ -1736,6 +1738,23 @@ impl Client {
                 .get(self.url("/v1/merge-base"))
                 .query(&[("a", a.to_string()), ("b", b.to_string())]),
         )
+    }
+
+    /// `GET /v1/undoes/{id}`, asked once and not for long: it only feeds a
+    /// warning, so a busy or older server must not hold up the land.
+    pub fn undoes(&self, id: &ChangesetId, target_ref: &str) -> Result<UndoesResponse> {
+        self.usable()?;
+        let req = self
+            .http
+            .get(self.url(&format!("/v1/undoes/{id}")))
+            .query(&[("ref", target_ref)])
+            .header(INDEXING_HEADER, INDEXING_RETRY)
+            .timeout(UNDOES_TIMEOUT);
+        let resp = self.named(req).send().map_err(|e| self.unreachable(e))?;
+        if !resp.status().is_success() {
+            return Err(self.error_from(resp));
+        }
+        resp.json().map_err(bad_response)
     }
 
     /// `GET /v1/git/style` (ADR 0090).

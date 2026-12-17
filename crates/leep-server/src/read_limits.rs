@@ -374,6 +374,7 @@ impl ReadLimits {
         } else if path.starts_with("/v1/blame/") {
             &self.blame
         } else if path.starts_with("/v1/last-change/")
+            || path.starts_with("/v1/undoes/")
             || (path.starts_with("/v1/log/") && log_is_filtered(uri))
             || is_ref_history_walk(path)
         {
@@ -611,6 +612,7 @@ mod tests {
             (Method::GET, "/v1/log/x?author=al", "log_filtered"),
             (Method::GET, "/v1/log/x?extra=k%3Dv", "log_filtered"),
             (Method::GET, "/v1/last-change/x?path=a.txt", "log_filtered"),
+            (Method::GET, "/v1/undoes/x?ref=main", "log_filtered"),
             (Method::GET, "/v1/refs/main/checks", "log_filtered"),
             (Method::POST, "/v1/context", "search"),
             (

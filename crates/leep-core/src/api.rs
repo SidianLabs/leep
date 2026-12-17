@@ -32,6 +32,7 @@
 //! | GET  | `/v1/provenance/{id}?path=prefix&limit=n` | – | [`ProvenanceResponse`] (who and what made the changesets reachable from `id`; `limit` defaults to 10000, capped at 10000) |
 //! | GET  | `/v1/search/{rev}?q=text&regex=bool&i=bool&path=dir&glob=g&limit=n&after=cursor` | – | [`SearchResponse`] (`rev` = ref name or full id; `limit` defaults to 100, capped at 1000; booleans are `true` or `false`; a bad regex is 400, an unknown `rev` 404; `after` is a page cursor) |
 //! | GET  | `/v1/merge-base?a=x&b=y` | – | [`MergeBaseResponse`] |
+//! | GET  | `/v1/undoes/{id}?ref=main` | – | [`UndoesResponse`] (the files landing `id` on `ref` would put back, or nearly, to what they were before a recent change; a hint to warn by, which no land waits for; `ref` defaults to `main`; 404 if the ref does not exist) |
 //! | POST | `/v1/changesets/{id}/signatures` | [`AddSignatureRequest`] | [`AddSignatureResponse`] (400 if the signature is bad or the key is not trusted; 404 if the changeset is unknown) |
 //! | GET  | `/v1/changesets/{id}/signatures` | – | [`SignaturesResponse`] (trusted signatures, re-verified on read) |
 //! | POST | `/v1/changesets/{id}/reviews` | [`AddReviewRequest`] | [`AddReviewResponse`] (the reviewer is the token's name, or the body's `reviewer` for a `review_for` token and 403 for any other; 400 without authentication; 404 if the changeset is unknown) |
@@ -2632,6 +2633,34 @@ pub struct MergeBaseResponse {
     pub base: Option<ChangesetId>,
 }
 
+/// What a land would take back of recent changes to the same files.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoesResponse {
+    pub undoes: Vec<Undo>,
+    /// The land has more files, or their history took longer, than one
+    /// answer looks at: `undoes` may be missing some.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// One file a land would put back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Undo {
+    pub path: RepoPath,
+    /// The file would be exactly what it was before the oldest of `changes`;
+    /// otherwise most lines of each of them are taken back.
+    pub exact: bool,
+    /// The changes undone, newest first.
+    pub changes: Vec<UndoneChange>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoneChange {
+    pub changeset: ChangesetId,
+    /// The first line of its message.
+    pub title: String,
+}
+
 /// Fields the server needs to author a changeset it creates (merge/rebase).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Authorship {
@@ -4609,6 +4638,32 @@ mod git_style_shape {
     use super::*;
 
     /// `/v1/git/style` (ADR 0090): field names are part of `/v1`.
+    #[test]
+    fn undoes_json_shape() {
+        let id = ChangesetId(Hash::of(b"c"));
+        let r = UndoesResponse {
+            undoes: vec![Undo {
+                path: RepoPath::new("a/f").unwrap(),
+                exact: true,
+                changes: vec![UndoneChange {
+                    changeset: id,
+                    title: "t".into(),
+                }],
+            }],
+            truncated: false,
+        };
+        let v = serde_json::json!({
+            "undoes": [{
+                "path": "a/f",
+                "exact": true,
+                "changes": [{ "changeset": id, "title": "t" }],
+            }],
+            "truncated": false,
+        });
+        assert_eq!(serde_json::to_value(&r).unwrap(), v);
+        assert_eq!(serde_json::from_value::<UndoesResponse>(v).unwrap(), r);
+    }
+
     #[test]
     fn git_style_json_shape() {
         let none = serde_json::to_value(GitStyleResponse { style: None }).unwrap();

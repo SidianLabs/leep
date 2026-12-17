@@ -375,6 +375,7 @@ pub fn router_with_read_classes(
         .route("/v1/provenance/{id}", get(provenance))
         .route("/v1/search/{*rev}", get(search_rev))
         .route("/v1/merge-base", get(merge_base))
+        .route("/v1/undoes/{id}", get(undoes))
         .route("/v1/git/style", get(git_style).post(set_git_style))
         .route("/v1/merge", post(merge))
         .route("/v1/rebase", post(rebase))
@@ -748,6 +749,12 @@ impl DiffQuery {
         }
         Ok(opts)
     }
+}
+
+#[derive(Deserialize)]
+struct UndoesQuery {
+    #[serde(rename = "ref")]
+    target_ref: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1928,6 +1935,17 @@ async fn merge_base(
 ) -> ApiResult<Json<MergeBaseResponse>> {
     let base = repo.merge_base(cid(&q.a)?, cid(&q.b)?).await?;
     Ok(Json(MergeBaseResponse { base }))
+}
+
+async fn undoes(
+    State(repo): S,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<UndoesQuery>,
+) -> ApiResult<Json<leep_core::api::UndoesResponse>> {
+    let target = q.target_ref.as_deref().unwrap_or("main");
+    let got = repo.undoes(cid(&id)?, target, freshness(&headers)).await?;
+    Ok(Json(got))
 }
 
 async fn git_style(State(repo): S) -> ApiResult<Json<leep_core::api::GitStyleResponse>> {

@@ -60,6 +60,7 @@ pub mod sessions;
 mod signatures;
 mod text_merge;
 mod tree_ops;
+mod undoes;
 pub mod warm;
 pub mod write_batch;
 

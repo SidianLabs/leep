@@ -16,7 +16,9 @@ use leep_core::api::LandResponse;
 use leep_core::{outln, Changeset, ChangesetId, FileChange};
 
 use super::commit::{self, with_trailers, CommitArgs};
-use super::land::{land_creating, land_json, review_guidance, session_line};
+use super::land::{
+    add_undoes, land_creating, land_json, review_guidance, session_line, warn_of_undoes,
+};
 use super::review_range::{landing_range, RANGE_CAP};
 use super::{print_json, Ctx};
 use crate::error::{CliError, Result};
@@ -154,6 +156,7 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
     if !ctx.json {
         eprintln!("landing {} on {target}", short(id));
     }
+    let undoes = warn_of_undoes(ctx, id, target);
     let result = land_creating(ctx, id, target, false);
     let (resp, _) = result.map_err(|e| review_guidance(ctx, e, target))?;
     match &resp {
@@ -165,6 +168,7 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
             let moved = follow(ctx, target, *landed);
             if ctx.json {
                 let mut v = land_json(&resp, target)?;
+                add_undoes(&mut v, &undoes)?;
                 v["squashed"] = serde_json::json!({ "ref": branch, "head": tip, "changeset": id });
                 print_json(&v)?;
             } else {
