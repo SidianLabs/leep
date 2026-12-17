@@ -2984,6 +2984,89 @@ fn a_pull_request_closed_by_hand_waits_for_the_ref_to_move_and_goes_with_the_ref
     );
 }
 
+/// Lands `review/git-a` (two changesets) on main the way
+/// `leep land --squash` does: one new changeset on main's head, holding the
+/// review tip's tree, so neither the tip nor a rebased copy is on main.
+fn squash_land(leep: &Local, base: ChangesetId, tip: ChangesetId) -> ChangesetId {
+    let squash = leep.native(
+        vec![base],
+        "git: review work",
+        vec![leep.file("r", "r2\n", FileKind::Regular)],
+    );
+    let root = |id| leep.on(leep.repo.root_tree(id)).unwrap();
+    assert_eq!(root(squash), root(tip));
+    match leep
+        .on(leep.repo.land_with(squash, "main", Some("agent"), false))
+        .unwrap()
+    {
+        LandResponse::Landed { landed, .. } => assert_eq!(landed, squash),
+        other => panic!("{other:?}"),
+    }
+    squash
+}
+
+#[test]
+fn a_squash_landed_ref_closes_its_pull_request_as_landed() {
+    let f = fixture();
+    let leep = Local::new();
+    let (c1, r1) = main_and_review(&leep, "review/git-a");
+    let r2 = leep.native(
+        vec![r1],
+        "address review",
+        vec![leep.file("r", "r2\n", FileKind::Regular)],
+    );
+    leep.set_ref("review/git-a", r2);
+    let gh = fake_github(&f);
+    let mut m = mirror::Mirror::open(sync_config(&f, true, false), &leep).unwrap();
+    m.set_github(Box::new(SharedGitHub(gh.clone())));
+    assert!(m.run_once());
+    let number = gh.pull("review/git-a").unwrap().number;
+
+    squash_land(&leep, c1, r2);
+    assert!(m.run_once());
+    let open_after_land = gh.pull("review/git-a").is_some();
+
+    leep.delete_ref("review/git-a");
+    assert!(m.run_once());
+    let comments: Vec<String> = gh
+        .comments
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(n, _)| *n == number)
+        .map(|(_, c)| c.clone())
+        .collect();
+    assert!(
+        !open_after_land && comments.iter().all(|c| c.starts_with("Landed in Leep")),
+        "open after the land: {open_after_land}; comments: {comments:?}"
+    );
+}
+
+#[test]
+fn a_two_way_branch_of_a_squash_landed_ref_deletes_the_ref() {
+    let f = fixture();
+    let leep = Local::new();
+    let (c1, r1) = main_and_review(&leep, "review/git-a");
+    let r2 = leep.native(
+        vec![r1],
+        "address review",
+        vec![leep.file("r", "r2\n", FileKind::Regular)],
+    );
+    leep.set_ref("review/git-a", r2);
+    let mut m = mirror::Mirror::open(two_way_config(&f), &leep).unwrap();
+    assert!(m.run_once());
+    squash_land(&leep, c1, r2);
+    assert!(m.run_once());
+
+    clone_human(&f);
+    git(
+        &f.human,
+        &["push", "-q", "origin", ":refs/heads/review/git-a"],
+    );
+    assert!(m.run_once(), "{:?}", state(&m, "review/git-a"));
+    assert_eq!(leep.get_ref("review/git-a"), None);
+}
+
 #[test]
 fn github_checks_on_a_pushed_commit_become_leep_checks_on_its_changeset() {
     let f = fixture();
