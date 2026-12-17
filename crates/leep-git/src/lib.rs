@@ -14,7 +14,9 @@ mod import;
 pub mod mirror;
 
 pub use export::{export, ExportOptions, ExportReport};
-pub use import::{import, ImportOptions, ImportReport, SUBMODULE_PATHS_KEPT};
+pub use import::{
+    import, ImportOptions, ImportReport, DEFAULT_BATCH_COMMITS, SUBMODULE_PATHS_KEPT,
+};
 pub use leep_gitobj::CHANGESET_TRAILER;
 
 use leep_core::{ChangesetId, Error, Hash, MetaStore};

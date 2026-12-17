@@ -5,6 +5,7 @@
 mod cache;
 mod considered;
 mod dirsync;
+pub mod fdlimit;
 mod fs;
 mod groupsync;
 mod leave_loose;
@@ -36,6 +37,7 @@ use leep_core::memory::MemoryBlobStore;
 use leep_core::{BlobStore, Error, Result};
 
 pub use cache::{CacheStats, CachedBlobStore};
+pub use fdlimit::raise_open_file_limit;
 pub use fs::FsBlobStore;
 pub use leave_loose::LeaveLoose;
 pub use object::{ObjectBlobStore, S3Config};

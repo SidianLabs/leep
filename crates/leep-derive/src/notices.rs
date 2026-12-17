@@ -1249,8 +1249,9 @@ impl Repo {
     /// Changesets on `s`'s target ref since its base that touch its paths.
     /// The base is every parent outside the session of the session's own
     /// changesets from its head (at most [`OWN_WALK`]), and its declared
-    /// base; the walk down the ref's first parents stops at one of them or
-    /// after [`LANDED_WINDOW`] changesets. Both walks read ahead in batches
+    /// base; the walk down the ref's first parents stops at one of them, at a
+    /// change to its paths that its work already holds, or after
+    /// [`LANDED_WINDOW`] changesets. Both walks read ahead in batches
     /// (ADR 0030). Progress is kept per session as it goes, so a walk cut
     /// short by the notice bound resumes on the next answer; it is redone
     /// when the ref or the session's head moves.
@@ -1318,6 +1319,12 @@ impl Repo {
                         })
                     });
                 if let Some((p, declared, theirs)) = hit {
+                    // My work can hold it without a base on this chain, after
+                    // a merge of the ref. Then it holds everything below too.
+                    if self.in_session(s, id).await? {
+                        w.at = None;
+                        break;
+                    }
                     // Who landed it, to tell a duplicate's land (read only
                     // for a hit; kept with the walk).
                     let landed_by = match cs.extra.get(EXTRA_AGENT_SESSION) {
@@ -1347,6 +1354,16 @@ impl Repo {
         }
         self.keep_landed(s.id, &w);
         Ok(w.found)
+    }
+
+    /// Whether the session's head or declared base has `id` in its history.
+    async fn in_session(&self, s: &Session, id: ChangesetId) -> Result<bool> {
+        for mine in s.head.into_iter().chain(s.base) {
+            if self.is_ancestor(id, mine).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn keep_landed(&self, session: u64, w: &LandedWalk) {

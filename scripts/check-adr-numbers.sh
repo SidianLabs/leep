@@ -6,6 +6,8 @@
 #   scripts/check-adr-numbers.sh              check docs/adr in this tree
 #   scripts/check-adr-numbers.sh --refs BASE  also check against the ADRs that
 #                                             other review refs add over BASE
+#   scripts/check-adr-numbers.sh --next [BASE]  print only the next free number
+#                                             (BASE defaults to main)
 #
 # The tree check: every ADR is named NNNN-<title>.md (four digits, then a
 # lowercase kebab title), no two share NNNN, and each starts with the line
@@ -31,6 +33,15 @@ dir="$root/docs/adr"
 base=""
 case "${1:-}" in
   "") ;;
+  --next)
+    [ $# -le 2 ] || { echo "usage: $0 --next [BASE]" >&2; exit 2; }
+    # Clashes do not matter for the number, so only a run without one fails.
+    out="$("${BASH_SOURCE[0]}" --refs "${2:-main}" 2>&1)" || true
+    next="$(sed -n 's/^next free ADR number: //p' <<<"$out")"
+    [ -n "$next" ] || { printf '%s\n' "$out" >&2; exit 1; }
+    echo "$next"
+    exit 0
+    ;;
   --refs)
     base="${2:-}"
     if [ -z "$base" ] || [ $# -ne 2 ]; then
@@ -99,27 +110,34 @@ if ! (cd "$root" && leep --json log --oneline -n 1000000 "$base" 2>/dev/null | j
   : >"$work/landed"
 fi
 i=0
+# BASE first, against this tree's base: an ADR landed since the last sync
+# takes its number too.
 while IFS=$'\t' read -r ref head; do
-  [ -n "$ref" ] && [ "$ref" != "$mine" ] || continue
-  if grep -qxF -- "$head" "$work/landed"; then continue; fi
+  [ -n "$ref" ] || continue
+  from="$base"
+  if [ "$ref" = "$base" ]; then
+    from=@
+  elif [ "$ref" = "$mine" ] || grep -qxF -- "$head" "$work/landed"; then
+    continue
+  fi
   i=$((i + 1))
   (
     # jq writes the tabs and takes the ref as data: no sed, whose `\t` in a
     # replacement is GNU-only, and no ref name spliced into a program.
-    if out="$(cd "$root" && leep --json diff "$base" "$ref" 2>/dev/null |
+    if out="$(cd "$root" && leep --json diff "$from" "$ref" 2>/dev/null |
       jq -r --arg ref "$ref" '.entries[]
         | select(.old == null and .new != null) | .new.path
         | select(test("^docs/adr/[0-9]{4}-[^/]*\\.md$")) | ltrimstr("docs/adr/")
         | [.[0:4], ., $ref] | @tsv')"; then
       printf '%s\n' "$out" | { grep . || true; } >"$work/$i.ok"
     else
-      echo "warning: could not diff $base $ref; skipped" >&2
+      echo "warning: could not diff $from $ref; skipped" >&2
     fi
   ) &
   if [ $((i % 8)) -eq 0 ]; then wait; fi
-done <<<"$refs"
+done <<<"$base"$'\t'$'\n'"$refs"
 wait
-checked="$(find "$work" -name '*.ok' | wc -l | tr -d ' ')"
+checked="$(find "$work" -name '*.ok' ! -name 1.ok | wc -l | tr -d ' ')"
 # number<TAB>file name<TAB>ref, for every ADR another ref adds.
 # Sorted, so the output does not depend on which diff finished first.
 theirs="$(find "$work" -name '*.ok' -exec cat {} + 2>/dev/null | LC_ALL=C sort -t "$(printf '\t')" -k3,3 -k1,2 || true)"
