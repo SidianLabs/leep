@@ -1229,8 +1229,10 @@ impl Repo {
                         .partition(|l| l.q.led);
                     for l in gone {
                         if l.unsettled.is_some() {
-                            // The new holder would not know of that move.
-                            l.answer(Err(past_deadline(target_ref)), attempt, false);
+                            // The new holder would not know of that move, so
+                            // its error is the answer, whatever is given here.
+                            let lost = Error::Other("lost the ref's land lease".into());
+                            l.answer(Err(lost), attempt, false);
                         } else {
                             l.reroute();
                         }
@@ -1575,7 +1577,7 @@ impl Repo {
                 let _ = tx.send(ahead);
             }
             // Whether an error came from the swap itself.
-            let applied = match staging.flush(self).await {
+            let applied = match staging.flush_rescued(self, fenced).await {
                 Err(e) => Err((e, false)),
                 // A flush takes as long as the store does.
                 Ok(()) if started.elapsed() >= MAX_BATCH_LIFETIME => {
@@ -1946,8 +1948,9 @@ impl Repo {
         let mut want = Vec::new();
         let mut walked = 0;
         let mut seen = HashSet::from([head]);
-        let mut stack = vec![head];
-        while let Some(id) = stack.pop() {
+        let mut next = VecDeque::from([head]);
+        // In the order the scan walks.
+        while let Some(id) = next.pop_front() {
             if !self.cached_generation(id).is_some_and(|g| g > floor) {
                 continue;
             }
@@ -1959,7 +1962,7 @@ impl Repo {
                 break;
             }
             if let Some(parents) = self.cached_parents(id) {
-                stack.extend(parents.iter().filter(|p| seen.insert(**p)));
+                next.extend(parents.iter().copied().filter(|p| seen.insert(*p)));
             }
         }
         if want.is_empty() {
@@ -1995,6 +1998,9 @@ impl Repo {
     /// A copy sits on a head that was not below `cs`, so its generation is
     /// above `cs`'s; the walk stops at that bound, and after
     /// [`LANDED_COPY_SCAN`] changesets, past which a retry may land twice.
+    /// It goes by hops from the head, not down one parent first: a long merged
+    /// branch then does not use the scan up before the ref's recent lands,
+    /// whichever parent of the merge leads to them.
     ///
     /// `origins` remembers the rows read, for the other lands of a batch.
     async fn landed_copy(
@@ -2005,9 +2011,9 @@ impl Repo {
     ) -> Result<Option<ChangesetId>> {
         let floor = self.generation(cs).await?;
         let mut seen = HashSet::from([head]);
-        let mut stack = vec![head];
+        let mut next = VecDeque::from([head]);
         let mut scanned = 0;
-        while let Some(id) = stack.pop() {
+        while let Some(id) = next.pop_front() {
             let origin = match origins.get(&id) {
                 Some(o) => *o,
                 None => {
@@ -2025,7 +2031,7 @@ impl Repo {
             }
             for &p in self.parents(id).await?.iter() {
                 if seen.insert(p) && self.generation(p).await? > floor {
-                    stack.push(p);
+                    next.push_back(p);
                 }
             }
         }
@@ -2555,7 +2561,11 @@ impl Repo {
                 new: Some(head),
                 ctx: ctx.clone(),
             };
-            let applied = match staging.flush(self).await {
+            let flushed = match self.changeset_fence_active(true).await {
+                Ok(fenced) => staging.flush_rescued(self, fenced).await,
+                Err(e) => Err(e),
+            };
+            let applied = match flushed {
                 Err(e) => Err((e, false)),
                 Ok(()) if started.elapsed() >= MAX_BATCH_LIFETIME => {
                     return Some(Err(past_deadline(target_ref)));

@@ -1415,3 +1415,70 @@ async fn a_collect_alone_clears_the_delete_of_a_killed_sweep() {
         }
     }
 }
+
+/// A land's copy is not always new: an attempt that stored it and moved
+/// nothing leaves it behind, and the land sent again makes the same one. A
+/// sweep that is deleting it then must not take it from under the ref.
+#[tokio::test(start_paused = true)]
+async fn a_copy_left_by_an_earlier_attempt_is_kept_when_the_ref_moves_to_it() {
+    for rebase_onto in [false, true] {
+        let origin = tokio::time::Instant::now();
+        let meta: Arc<dyn MetaStore> = Arc::new(
+            leep_core::memory::MemoryMetaStore::new()
+                .with_lease_clock(Arc::new(move || origin.elapsed().as_millis() as i64)),
+        );
+        let blobs: Arc<dyn BlobStore> = Arc::new(leep_core::memory::MemoryBlobStore::new());
+        let r = Repo::new(blobs.clone(), meta.clone());
+        let base = try_commit(&r, None, "base", "0", None).await.unwrap();
+        assert_eq!(try_land(&r, base, None).await, Some(base));
+        let head = try_commit(&r, Some(base), "head", "1", None).await.unwrap();
+        assert_eq!(try_land(&r, head, None).await, Some(head));
+        let cs = try_commit(&r, Some(base), "a", "2", None).await.unwrap();
+        // Another ref keeps the change itself.
+        meta.cas_ref("work", None, Some(cs)).await.unwrap();
+        // The copy, stored and named by no ref.
+        let (from, onto) = if rebase_onto { (head, cs) } else { (cs, head) };
+        let leep_core::api::RebaseResponse::Rebased { id: copy } =
+            r.rebase(from, onto).await.unwrap()
+        else {
+            panic!("conflicts")
+        };
+
+        let (o, t) = (opts(), later());
+        changeset_sweep::condemn(&r, &o, &TestClock::at(t))
+            .await
+            .unwrap();
+        assert!(is_condemned_for_test(&r, copy).await);
+        tokio::time::sleep(o.fence).await;
+        let plan = FaultPlan::new(1);
+        plan.script(
+            Op::DeleteChangesets,
+            1,
+            Fault::Delay(Duration::from_secs(5)),
+        );
+        let sweeper = Repo::new(
+            blobs.clone(),
+            Arc::new(FaultyMetaStore::new(meta.clone(), plan.clone())),
+        );
+        let collect = tokio::spawn({
+            let (o, at) = (o.clone(), t + o.fence.as_secs() as i64 + 1);
+            async move { changeset_sweep::collect(&sweeper, &o, &TestClock::at(at)).await }
+        });
+        while plan.calls(Op::DeleteChangesets) == 0 {
+            assert!(!collect.is_finished());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let answer = if rebase_onto {
+            let moved = r.rebase_onto("main", cs, base, None, None).await;
+            format!("{moved:?}")
+        } else {
+            format!("{:?}", r.land(cs, "main").await)
+        };
+        collect.await.unwrap().unwrap();
+        assert_eq!(meta.get_ref("main").await.unwrap(), Some(copy), "{answer}");
+        assert!(
+            meta.get_changeset(&copy).await.unwrap().is_some(),
+            "rebase_onto {rebase_onto}: main names {copy}, which the sweep deleted; {answer}"
+        );
+    }
+}

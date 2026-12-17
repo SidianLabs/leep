@@ -13,6 +13,7 @@ use bytes::Bytes;
 use leep_core::store::{BlobMeta, DerivedRow, RefLogEntry, RefUpdateContext};
 use leep_core::{BlobStore, Changeset, ChangesetId, Error, Hash, MetaStore, Result, TreeNode};
 
+use crate::changeset_gc::RescueBy;
 use crate::derived::{DerivedKind, Generation, RootTree, SkipPlan};
 use crate::gc::BLOB_CONDEMNED;
 use crate::signatures::REBASED_ORIGIN_KIND;
@@ -409,6 +410,20 @@ impl Staging {
         repo.lazy.forget_depth(&id);
         metrics::counter!("leep_lazy_tree_materialized_total").increment(1);
         Ok(())
+    }
+
+    /// [`flush`](Self::flush) for a batch about to move a ref to what it
+    /// staged. A copy is not always new: `/v1/rebase`, or an attempt that
+    /// stored it and moved nothing, may have left the same one, which a
+    /// sweep may have condemned since (ADR 0059). So while one is under way
+    /// (`fenced`) the copies are rescued first, as the lands themselves are;
+    /// one that is deleted all the same is stored again here.
+    pub(crate) async fn flush_rescued(&self, repo: &Repo, fenced: bool) -> Result<()> {
+        if fenced {
+            let copies = self.lock().changeset_order.clone();
+            repo.rescue_condemned(&copies, RescueBy::Land).await?;
+        }
+        self.flush(repo).await
     }
 
     /// Store what the batch wrote, in the order a lone write keeps: blobs
