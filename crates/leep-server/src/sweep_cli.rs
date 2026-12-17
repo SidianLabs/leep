@@ -25,10 +25,13 @@ pub struct ServerBounds {
     pub postgres: bool,
 }
 
-/// The statement term: Postgres only (SQLite has no such
-/// timeout, and a commit already handed to its thread when the request is
-/// dropped holds the write lock and waits only for the disk, which the skew
-/// allowance covers); `Err` when there is no bound, so no fence is safe.
+/// The statement term: Postgres only; `Err` when there is no bound, so no
+/// fence is safe. SQLite has no such timeout, and the skew allowance covers
+/// what a dropped request had handed to its thread. That rests on WAL mode,
+/// where a `COMMIT` takes no lock its transaction lacks, so it waits only for
+/// the disk, and on the 30 s busy timeout, after which a lone statement still
+/// waiting for the write lock fails. A disk stall of half a minute or more
+/// on top of that is not covered.
 fn statement_term(b: &ServerBounds) -> Result<Duration, String> {
     match (b.postgres, b.statement_timeout) {
         (false, _) => Ok(Duration::ZERO),

@@ -2758,13 +2758,124 @@ async fn a_batch_with_a_move_given_up_on_does_not_answer_a_conflict() {
     assert!(matches!(err, Error::Storage(_)), "{err}");
 }
 
-/// The same when the swap failed past the replay budget: the next attempt
-/// may not replay, and must not say that nothing moved either.
+/// What a land or `rebase-onto` meets after its first swap failed with an
+/// error, so that it cannot know whether the ref moved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AfterUnknown {
+    /// No time left to replay.
+    ReplayBudget,
+    /// Another move, which its change conflicts with.
+    Conflict,
+    /// Blobs it needs are being deleted by a collect, for longer than it
+    /// waits.
+    BlobsDeleting,
+    /// Its server no longer holds the ref's lease.
+    LeaseLost,
+}
+
+/// Each of these alone answers that nothing moved, or hands the land to
+/// another server, which would. After an unknown move none of them may: the
+/// answer is that move's error.
 #[tokio::test(start_paused = true)]
-async fn a_failed_move_past_the_replay_budget_does_not_answer_a_conflict() {
-    let late = crate::land::REPLAY_BUDGET + Duration::from_secs(1);
-    let err = late_land(late, Fault::Fail, false).await;
-    assert!(matches!(err, Error::Storage(_)), "{err}");
+async fn after_an_unknown_move_no_answer_says_that_nothing_moved() {
+    use AfterUnknown::*;
+    for after in [ReplayBudget, Conflict, BlobsDeleting, LeaseLost] {
+        for rebase_onto in [false, true] {
+            after_an_unknown_move(after, rebase_onto).await;
+        }
+    }
+}
+
+async fn after_an_unknown_move(after: AfterUnknown, rebase_onto: bool) {
+    use crate::gc::{doom_value, time_value, Doom, BLOB_CONDEMNED, BLOB_DOOM};
+    let what = format!("{after:?}, rebase_onto {rebase_onto}");
+    let w = crate::land_coord_tests::world(6);
+    let clean = &w.clean;
+    let base = commit_file(6, clean, None, "base.txt", "base\n", "base").await;
+    let feature = commit_file(6, clean, Some(base), "f.txt", "f\n", "feature").await;
+    let mut head = commit_file(6, clean, Some(base), "o.txt", "o\n", "other").await;
+    let rival = commit_file(6, clean, Some(head), "f.txt", "g\n", "rival").await;
+    w.meta.cas_ref("main", None, Some(head)).await.unwrap();
+    let node = crate::land_coord_tests::node(&w, &w.plan, 0, "node".into(), |_| {});
+    let led = after == AfterUnknown::LeaseLost;
+    if led {
+        let route = node.coord.route("main").await;
+        assert!(node.coord.still_leading("main").await, "{route:?}");
+    }
+
+    // The swaps that fail, and the flush before which the rest happens: the
+    // last failing swap's, or the one after it for blobs, which must meet
+    // the delete in the attempt that uses up the errors.
+    let swaps = if after == AfterUnknown::BlobsDeleting {
+        2
+    } else {
+        1
+    };
+    let hold = match after {
+        AfterUnknown::ReplayBudget => crate::land::REPLAY_BUDGET + Duration::from_secs(1),
+        _ => Duration::from_secs(2),
+    };
+    let (flushes, moves) = (w.plan.calls(Op::PutChangeset), w.plan.calls(Op::CasRef));
+    for n in 1..=swaps {
+        w.plan.script(Op::CasRef, moves + n, Fault::Fail);
+    }
+    w.plan
+        .script(Op::PutChangeset, flushes + swaps, Fault::Delay(hold));
+    let task = tokio::spawn({
+        let (repo, id) = (node.repo.clone(), LandId::from_bytes(&[6; 16]).unwrap());
+        async move {
+            let (id, actor) = (Some(id), None);
+            match (rebase_onto, led) {
+                (true, true) => repo
+                    .rebase_onto_led("main", feature, base, actor, id)
+                    .await
+                    .map(|r| r.map(|m| format!("{m:?}"))),
+                (true, false) => {
+                    let r = repo.rebase_onto("main", feature, base, actor, id).await;
+                    Some(r.map(|m| format!("{m:?}")))
+                }
+                (false, true) => repo
+                    .land_led(feature, "main", actor, false, id, false)
+                    .await
+                    .map(|r| r.map(|l| format!("{l:?}"))),
+                (false, false) => {
+                    let r = repo.land_keyed(feature, "main", actor, false, id).await;
+                    Some(r.map(|l| format!("{l:?}")))
+                }
+            }
+        }
+    });
+    while w.plan.calls(Op::PutChangeset) < flushes + swaps {
+        assert!(!task.is_finished(), "{what}: {:?}", task.await);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    match after {
+        AfterUnknown::ReplayBudget => {}
+        AfterUnknown::Conflict => {
+            let moved = w.meta.cas_ref("main", Some(head), Some(rival)).await;
+            assert!(moved.unwrap());
+            head = rival;
+        }
+        AfterUnknown::BlobsDeleting => {
+            let t = leep_core::store::unix_now();
+            for blob in clean.blobs().list_page(None, 1000).await.unwrap() {
+                for (kind, value) in [
+                    (BLOB_CONDEMNED, time_value(t)),
+                    (BLOB_DOOM, doom_value(t, Doom::Deleting)),
+                ] {
+                    w.meta.put_derived(kind, &blob.hash, value).await.unwrap();
+                }
+            }
+        }
+        AfterUnknown::LeaseLost => node.coord.halt(),
+    }
+    let answer = task.await.unwrap();
+    assert!(
+        matches!(&answer, Some(Err(e @ Error::Storage(_))) if is_injected(e)),
+        "{what}: {answer:?}"
+    );
+    assert_eq!(w.plan.calls(Op::CasRef), moves + swaps, "{what}");
+    assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(head), "{what}");
 }
 
 /// A store whose history keeps changing (commits, keyed and unkeyed lands,

@@ -997,8 +997,10 @@ async fn the_row_stamp_alone_keeps_a_changeset_condemned_during_a_slow_mark() {
 
 /// A land whose blob writes, or whose ref move, stall past the sweep's
 /// fence: a sweep that started after the batch had looked for one deletes
-/// the changeset, which no ref reaches yet. The ref must not move onto it
-/// then.
+/// the changeset, which no ref reaches yet. The ref must not move at all
+/// then. `Fault::Delay` sleeps before the call, so a move given up on is
+/// never made here; one that applies after it was given up on is
+/// `fault_tests::a_move_answered_too_late_is_found_by_its_land_id`.
 #[tokio::test(start_paused = true)]
 async fn a_land_that_outlasts_the_fence_does_not_move_the_ref() {
     for op in [Op::Put, Op::CasRef] {
@@ -1029,6 +1031,7 @@ async fn outlast_the_fence(op: Op, rebase_onto: bool) {
         let own = try_commit(&r, Some(base), "own", "2", None).await.unwrap();
         assert_eq!(try_land(&r, own, None).await, Some(own));
     }
+    let before = meta.get_ref("main").await.unwrap();
     let land = tokio::spawn(async move {
         if rebase_onto {
             let moved = stalled.rebase_onto("main", cs, base, None, None).await;
@@ -1056,14 +1059,17 @@ async fn outlast_the_fence(op: Op, rebase_onto: bool) {
         "{swept:?}"
     );
     let answer = land.await.unwrap();
-    let head = meta.get_ref("main").await.unwrap().unwrap();
-    for id in history(&r, head).await {
+    assert_eq!(
+        meta.get_ref("main").await.unwrap(),
+        before,
+        "main moved; answered {answer:?}"
+    );
+    for id in history(&r, before.unwrap()).await {
         assert!(
             meta.get_changeset(&id).await.unwrap().is_some(),
             "main reaches {id}, which the sweep deleted; answered {answer:?}"
         );
     }
-    assert_ne!(head, cs);
     match op {
         // Its outcome is unknown to the land, so not "nothing moved".
         Op::CasRef => assert!(matches!(answer, Err(Error::Storage(_))), "{answer:?}"),

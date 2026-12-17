@@ -99,24 +99,6 @@ const BATCH_TIME_WEIGHT: f64 = 0.2;
 /// The ref log operation of a `rebase-onto` move: the git mirror's.
 pub const GIT_MIRROR_OPERATION: &str = "git-mirror";
 
-/// [`past_deadline`], unless an earlier move of the batch was given up on
-/// and may have applied, or still may: then that error, because a 409 would
-/// say that nothing moved.
-fn out_of_time(target_ref: &str, unsettled: &Option<Error>) -> Error {
-    unsettled
-        .as_ref()
-        .map_or_else(|| past_deadline(target_ref), duplicate)
-}
-
-/// What a replay's error answers after such a move: not a conflict (the
-/// replay budget, a delete in progress), which says that nothing moved.
-fn after_unsettled(e: Error, unsettled: &Option<Error>) -> Error {
-    match (e, unsettled) {
-        (Error::Conflict(_), Some(u)) => duplicate(u),
-        (e, _) => e,
-    }
-}
-
 /// The answer for the lands of a batch past [`MAX_BATCH_LIFETIME`].
 fn past_deadline(target_ref: &str) -> Error {
     metrics::counter!("leep_land_batch_deadline_total").increment(1);
@@ -530,10 +512,21 @@ struct InFlight {
     /// A changeset that passed the policy need not be checked again when a
     /// lost CAS redoes the batch, unless the policy reads the head.
     checked: Checked,
+    /// The error of a move of this batch that may have applied, or still
+    /// may. Kept for the rest of the batch.
+    unsettled: Option<Error>,
 }
 
 impl InFlight {
+    /// The only way a land gets its answer. After a move whose outcome is
+    /// unknown that is "landed" or the move's error: a conflict, a refusal or
+    /// a 409 would all say that nothing moved.
     fn answer(self, result: Result<LandResponse>, attempts: u32, exhausted: bool) {
+        let result = match (result, self.unsettled) {
+            (Ok(landed @ LandResponse::Landed { .. }), _) => Ok(landed),
+            (_, Some(unknown)) => Err(unknown),
+            (result, None) => result,
+        };
         // A caller that went away no longer wants the answer.
         let _ = self.q.reply.send(Answer {
             result,
@@ -1195,6 +1188,7 @@ impl Repo {
                 InFlight {
                     q,
                     checked: Checked::default(),
+                    unsettled: None,
                 }
             })
             .collect();
@@ -1205,8 +1199,6 @@ impl Repo {
         let mut lookup_errors = 0;
         let mut fence_errors = 0;
         let mut last_error = None;
-        // A move of the ref whose outcome is unknown.
-        let mut unsettled = None;
         // `rebased-origin-v1` rows read by earlier attempts of this batch,
         // stored ones only (see `Staging::retain_stored`). A stored
         // changeset's row is written with it, before any ref can reach it,
@@ -1231,7 +1223,12 @@ impl Repo {
                         .into_iter()
                         .partition(|l| l.q.led);
                     for l in gone {
-                        l.reroute();
+                        if l.unsettled.is_some() {
+                            // The new holder would not know of that move.
+                            l.answer(Err(past_deadline(target_ref)), attempt, false);
+                        } else {
+                            l.reroute();
+                        }
                     }
                     lands = keep;
                     if lands.is_empty() {
@@ -1243,7 +1240,7 @@ impl Repo {
             // new holder instead of failing.
             if started.elapsed() >= MAX_BATCH_LIFETIME {
                 for l in lands {
-                    l.answer(Err(out_of_time(target_ref, &unsettled)), attempt, false);
+                    l.answer(Err(past_deadline(target_ref)), attempt, false);
                 }
                 return;
             }
@@ -1437,7 +1434,7 @@ impl Repo {
                         .stage_tree(&repo, new)
                         .await
                         .map(|()| Step::Move(new)),
-                    s => s.map_err(|e| after_unsettled(e, &unsettled)),
+                    s => s,
                 };
                 match step {
                     Ok(Step::Move(new)) => {
@@ -1550,7 +1547,7 @@ impl Repo {
             // conflicting with replayed history), so none is answered as is.
             if started.elapsed() >= MAX_BATCH_LIFETIME {
                 for l in waiting.into_iter().map(|(l, _)| l).chain(lands) {
-                    l.answer(Err(out_of_time(target_ref, &unsettled)), attempt, false);
+                    l.answer(Err(past_deadline(target_ref)), attempt, false);
                 }
                 return;
             }
@@ -1578,7 +1575,7 @@ impl Repo {
                 // A flush takes as long as the store does.
                 Ok(()) if started.elapsed() >= MAX_BATCH_LIFETIME => {
                     for l in waiting.into_iter().map(|(l, _)| l).chain(lands) {
-                        l.answer(Err(out_of_time(target_ref, &unsettled)), attempt, false);
+                        l.answer(Err(past_deadline(target_ref)), attempt, false);
                     }
                     return;
                 }
@@ -1632,7 +1629,10 @@ impl Repo {
                 // the head again and either finds each stack in it or replays.
                 Err((e, swapping)) => {
                     if swapping {
-                        unsettled = Some(duplicate(&e));
+                        let waiting = waiting.iter_mut().map(|(l, _)| l);
+                        for l in waiting.chain(&mut lands) {
+                            l.unsettled = Some(duplicate(&e));
+                        }
                     }
                     commit_errors += 1;
                     if commit_errors >= MAX_COMMIT_ERRORS {
@@ -2484,12 +2484,34 @@ impl Repo {
         ctx: &RefUpdateContext,
         led: bool,
     ) -> Option<Result<RebaseOntoResponse>> {
+        // As `InFlight::answer`: after a move whose outcome is unknown,
+        // nothing may say that the ref did not move.
+        let mut unsettled = None;
+        let result = self
+            .rebase_onto_tries(target_ref, onto, expected_base, ctx, led, &mut unsettled)
+            .await;
+        match (result, unsettled) {
+            (Some(Ok(moved @ RebaseOntoResponse::Moved { .. })), _) => Some(Ok(moved)),
+            (_, Some(unknown)) => Some(Err(unknown)),
+            (result, None) => result,
+        }
+    }
+
+    /// The attempts; `unsettled` is set to the error of a move that may have
+    /// applied, or still may.
+    async fn rebase_onto_tries(
+        &self,
+        target_ref: &str,
+        onto: ChangesetId,
+        expected_base: ChangesetId,
+        ctx: &RefUpdateContext,
+        led: bool,
+        unsettled: &mut Option<Error>,
+    ) -> Option<Result<RebaseOntoResponse>> {
         let started = tokio::time::Instant::now();
         let mut checked = Checked::default();
         let mut commit_errors = 0;
         let mut last_error = None;
-        // A move of the ref whose outcome is unknown.
-        let mut unsettled = None;
         for attempt in 1..=MAX_LAND_ATTEMPTS {
             if let Some(coord) = self.land_coordinator.as_ref().filter(|_| led) {
                 if !coord.still_leading(target_ref).await {
@@ -2497,7 +2519,7 @@ impl Repo {
                 }
             }
             if started.elapsed() >= MAX_BATCH_LIFETIME {
-                return Some(Err(out_of_time(target_ref, &unsettled)));
+                return Some(Err(past_deadline(target_ref)));
             }
             let start = match self.meta().get_ref(target_ref).await {
                 Ok(h) => h,
@@ -2519,10 +2541,10 @@ impl Repo {
             let (head, rebased) = match replayed {
                 Ok(Replayed::Move { head, rebased }) => (head, rebased),
                 Ok(Replayed::Done(resp)) => return Some(Ok(resp)),
-                Err(e) => return Some(Err(after_unsettled(e, &unsettled))),
+                Err(e) => return Some(Err(e)),
             };
             if started.elapsed() >= MAX_BATCH_LIFETIME {
-                return Some(Err(out_of_time(target_ref, &unsettled)));
+                return Some(Err(past_deadline(target_ref)));
             }
             let step = RefStep {
                 new: Some(head),
@@ -2531,7 +2553,7 @@ impl Repo {
             let applied = match staging.flush(self).await {
                 Err(e) => Err((e, false)),
                 Ok(()) if started.elapsed() >= MAX_BATCH_LIFETIME => {
-                    return Some(Err(out_of_time(target_ref, &unsettled)));
+                    return Some(Err(past_deadline(target_ref)));
                 }
                 Ok(()) => self
                     .commit_steps(target_ref, start, &[step])
@@ -2548,7 +2570,7 @@ impl Repo {
                 }
                 Err((e, swapping)) => {
                     if swapping {
-                        unsettled = Some(duplicate(&e));
+                        *unsettled = Some(duplicate(&e));
                     }
                     commit_errors += 1;
                     if commit_errors >= MAX_COMMIT_ERRORS {

@@ -681,8 +681,10 @@ run").
   flag, and `--collect-only` refuses until a fence after it. Test:
   `condemnation_is_stamped_when_written_not_when_condemn_started`.
 - **Invariant and default.** The invariant is `fence > max(request
-  timeout + statement timeout + flag TTL, MAX_BATCH_LIFETIME + statement
-  timeout, index fence) + skew`. The default is 15 minutes, as for blobs
+  timeout + statement timeout + flag TTL, MAX_BATCH_LIFETIME +
+  MAX_MOVE_TIME + statement timeout, index fence) + skew` (`MAX_MOVE_TIME`
+  since 2026-12-17, see "A land's last step is bounded"). The default is 15
+  minutes, as for blobs
   since ADR 0012's statement bound; this replaces section 3's 10 minutes.
 - **Refusal.** `gc` now **refuses**, for blobs and for the sweep, a fence
   that the request and statement timeouts it is given do not cover.
@@ -704,11 +706,20 @@ run").
   batch term is `MAX_BATCH_LIFETIME + MAX_MOVE_TIME + statement timeout`,
   which with the default timeouts stays below the request's. The statement
   timeout there is an allowance for a commit already sent, not a limit:
-  Postgres does not apply `statement_timeout` to `COMMIT`. A move given up on
-  answers a storage error, like any commit with an unknown outcome; every
-  other land past the deadline answers 409. A batch waiting behind such a move
-  (ADR 0072) spends its own 60 s on the wait, so a move stuck that long
-  normally fails the batch behind it with 409 too; nothing of it has moved.
+  Postgres does not apply `statement_timeout` to `COMMIT`.
+  - *What a land is told.* A move given up on, or that failed with a store
+    error, has an unknown outcome: it may have applied, or still may. From
+    then on a land of that batch is answered "landed" or with that move's
+    error (500), also a land that was not part of the move, and it is not
+    handed to another server if the lease is lost. A 409, a refusal or a list
+    of conflicts would say that nothing moved. A `rebase-onto` does the same.
+    Test: `after_an_unknown_move_no_answer_says_that_nothing_moved`.
+  - A batch past its deadline without such a move answers 409: this request
+    moved nothing. The ref may hold the land already, from an earlier
+    request; a resend finds that and answers "landed".
+  - A batch waiting behind a stuck move (ADR 0072) spends its own 60 s on the
+    wait, so it normally fails with 409 too; nothing of it has moved.
+
   Tests: `a_land_that_outlasts_the_fence_does_not_move_the_ref`,
   `a_move_answered_too_late_is_found_by_its_land_id`.
 
