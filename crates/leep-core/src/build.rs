@@ -11,8 +11,8 @@
 //! Both are optional and taken verbatim: the build never runs git or touches
 //! the network. Without them the version is the bare workspace version, or
 //! for a `leep` built in a Leep checkout the checkout's base,
-//! `0.0.1 (checkout f47f7c6806b9)`: `leep-cli`'s build script passes it in
-//! `LEEP_BUILD_CHECKOUT`. That is a weaker claim than a source (the checkout
+//! `0.0.1 (checkout f47f7c6806b9)`, which `leep-cli`'s `main.rs` reads with
+//! [`checkout_base`]. That is a weaker claim than a source (the checkout
 //! may have had uncommitted changes), so it has its own name and `leep
 //! upgrade`, which compares sources, does not take it for one.
 
@@ -30,7 +30,7 @@ macro_rules! build_version {
                     env!("CARGO_PKG_VERSION"),
                     option_env!("LEEP_BUILD_SOURCE"),
                     option_env!("LEEP_BUILD_DATE"),
-                    option_env!("LEEP_BUILD_CHECKOUT"),
+                    None,
                 )
             })
             .as_str()
@@ -68,6 +68,35 @@ pub fn describe(
     } else {
         format!("{version} ({})", parts.join(", "))
     }
+}
+
+/// The first 12 digits of the base in a working copy's `state.json`, which
+/// is its first field. `None` for anything unexpected: a label must never
+/// fail a build. `const`, so the file itself does not end up in the binary.
+pub const fn checkout_base(state: &[u8]) -> Option<[u8; 12]> {
+    const START: &[u8] = b"{\"base\":\"";
+    let end = START.len() + 64;
+    if state.len() <= end || state[end] != b'"' {
+        return None;
+    }
+    let mut i = 0;
+    while i < START.len() {
+        if state[i] != START[i] {
+            return None;
+        }
+        i += 1;
+    }
+    let mut id = [0; 12];
+    while i < end {
+        if !state[i].is_ascii_hexdigit() {
+            return None;
+        }
+        if i < START.len() + id.len() {
+            id[i - START.len()] = state[i];
+        }
+        i += 1;
+    }
+    Some(id)
 }
 
 /// A usable label: trimmed, non-empty, one line of printable text. Anything
@@ -126,6 +155,23 @@ mod tests {
     }
 
     #[test]
+    fn the_checkout_label_is_the_short_base_or_nothing() {
+        let id = "0123456789ab".to_string() + &"c".repeat(52);
+        let good = format!(r#"{{"base":"{id}","files":{{}}}}"#);
+        assert_eq!(checkout_base(good.as_bytes()), Some(*b"0123456789ab"));
+        for bad in [
+            String::new(),
+            r#"{"base":null,"files":{}}"#.into(),
+            format!(r#"{{"base":"{}","files":{{}}}}"#, "é".repeat(32)),
+            format!(r#"{{"base":"{id}0","files":{{}}}}"#),
+            format!(r#"{{"files":{{}},"base":"{id}"}}"#),
+            good[..40].into(),
+        ] {
+            assert_eq!(checkout_base(bad.as_bytes()), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn macros_expand_in_the_calling_crate() {
         // This crate is built without the variables in tests unless the
         // environment sets them; either way the output must agree.
@@ -137,7 +183,7 @@ mod tests {
                 env!("CARGO_PKG_VERSION"),
                 option_env!("LEEP_BUILD_SOURCE"),
                 option_env!("LEEP_BUILD_DATE"),
-                option_env!("LEEP_BUILD_CHECKOUT")
+                None
             )
         );
         let s = crate::build_source!();
