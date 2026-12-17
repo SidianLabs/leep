@@ -101,7 +101,8 @@ anything, and it works from the review ref's own changes, so it cannot
 revert what landed on `main` since. If `main` had moved, the server rebases
 the squash and a note says so: the landed files are then not the ones your
 checks ran on, so run the checks for what you touched again on the landed
-changeset. Pass `--exact` to refuse instead. On exit 5 nothing landed:
+changeset. `--exact` refuses instead. Use `--exact` for any change to gc, land, a store
+backend or the ref log; the server's rebase is fine for the rest. On exit 5 nothing landed:
 `leep merge main`, land on the review ref, run the checks, try again.
 
 **Squashing by hand** is the fallback, for a `leep` without `--squash`.
