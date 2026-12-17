@@ -59,6 +59,11 @@ const FILES: usize = 24;
 const IMPORT_COMMITS: usize = 50;
 const LANDS: usize = 60;
 
+/// Most database pages one `gc` may add. It added none (SQLite) or two or
+/// three (Postgres); as `gc-mark-v1` rows its 749 marks would take about 18
+/// SQLite pages of 4 KiB or 15 Postgres pages of 8 KiB.
+const GC_DB_PAGES: u64 = 8;
+
 /// A budget per backend: the database differs, the blob store does not.
 struct Budgets {
     /// Blob store bytes per land, settled (pack, index and loose files).
@@ -78,8 +83,9 @@ struct Budgets {
     /// and a 33-byte header per segment; a `gc-mark-v1` row was about 167
     /// on Postgres.
     mark_bytes: f64,
-    /// Database bytes that `gc` added, per mark.
-    gc_db_per_mark: f64,
+    /// Database bytes that `gc` added. The database grows in whole pages,
+    /// so this is a number of pages, not a share of the marks.
+    gc_db: u64,
     /// Derived segment bytes (index and data blobs) per sealed changeset,
     /// and their share of the key and value bytes of the rows they replace,
     /// for family `changeset-v1` (ADR 0104) and `changeset-v2` (ADR 0105);
@@ -117,8 +123,7 @@ const SQLITE: Budgets = Budgets {
     search_blob_per_land: SEARCH_BLOB_PER_LAND,
     search_blob_share: SEARCH_BLOB_SHARE,
     mark_bytes: MARK_BYTES,
-    // Pages are 4 KiB: two pages over 749 marks.
-    gc_db_per_mark: 12.0,
+    gc_db: GC_DB_PAGES * 4096,
     segment_per_changeset: SEGMENT_PER_CHANGESET,
     segment_share: SEGMENT_SHARE,
     segment2_per_changeset: SEGMENT2_PER_CHANGESET,
@@ -135,7 +140,7 @@ const POSTGRES: Budgets = Budgets {
     search_blob_per_land: SEARCH_BLOB_PER_LAND,
     search_blob_share: SEARCH_BLOB_SHARE,
     mark_bytes: MARK_BYTES,
-    gc_db_per_mark: 28.0,
+    gc_db: GC_DB_PAGES * 8192,
     segment_per_changeset: SEGMENT_PER_CHANGESET,
     segment_share: SEGMENT_SHARE,
     segment2_per_changeset: SEGMENT2_PER_CHANGESET,
@@ -199,7 +204,12 @@ const V2_KINDS: &str = "'generation', 'last_merge-v1', 'root_tree', 'log-filter-
 /// but at most one must store their blob row as a patch.
 const PACED_LANDS: usize = 10;
 
-/// The server's flags: defaults, but background work runs within seconds.
+/// The server's flags: defaults, but background work runs within seconds,
+/// and a consolidation is worth it from a 64th of the packs on. At the
+/// default of an eighth it rightly leaves up to that uncompressed, which
+/// depends on how many delta runs the lands were split over, so on how fast
+/// this machine lands: 718 bytes a land at 400 ms between lands, against
+/// 474 with no pause.
 const FLAGS: &[&str] = &[
     "--request-timeout",
     "2s",
@@ -213,9 +223,18 @@ const FLAGS: &[&str] = &[
     "2s",
     "--auto-repack-consolidate-age",
     "2s",
+    "--auto-repack-consolidate-ratio",
+    "64",
     "--auto-compact-interval",
     "2s",
 ];
+
+/// Storage has settled once nothing changed for 8 s. With [`FLAGS`] a
+/// consolidation starts up to 4 s after the last change (2 s of age, a
+/// check and a background round each second), so less quiet measures some
+/// runs before it.
+const SETTLE_POLL: Duration = Duration::from_millis(500);
+const SETTLED_POLLS: usize = 16;
 
 /// Wide lands after the paced ones: each edits the next file in turn, so
 /// each delta run stores the first version it sees at every path whole
@@ -529,14 +548,14 @@ fn settle(stores: &Stores, server: &Server, compacted: bool) -> Sizes {
     let mut last = sizes(stores);
     let mut still = 0;
     loop {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(SETTLE_POLL);
         let now = sizes(stores);
         let done = now.loose == 0
             && now.retired == 0
             && (!compacted || (now.dicts > 0 && now.plain_rows == 0));
         if done && now == last {
             still += 1;
-            if still >= 4 {
+            if still >= SETTLED_POLLS {
                 return now;
             }
         } else {
@@ -857,7 +876,7 @@ fn storage_stays_within_its_budgets() {
         .map(|p| fs::metadata(p).unwrap().len())
         .sum();
     let mark_bytes = segment_bytes as f64 / marks.max(1) as f64;
-    let gc_db_per_mark = post_gc.db.saturating_sub(pre_gc.db) as f64 / marks.max(1) as f64;
+    let gc_db = post_gc.db.saturating_sub(pre_gc.db);
 
     // Git's size for the same history.
     for (files, msg) in &landed {
@@ -889,8 +908,8 @@ fn storage_stays_within_its_budgets() {
          blob store ratio {size_ratio:?}, dictionary {dictionary:?}, search blob rows \
          {search_per_land} per land ({search_share:.2} of whole rows' {whole_per_land}), {} \
          patches over {PACED_LANDS} paced lands, gc: {marks} marks in {} segments of \
-         {segment_bytes} bytes ({mark_bytes:.1} a mark), db {} -> {} ({gc_db_per_mark:.1} a \
-         mark), {mark_rows} gc-mark-v1 rows, {:.1}s",
+         {segment_bytes} bytes ({mark_bytes:.1} a mark), db {} -> {} (+{gc_db}), \
+         {mark_rows} gc-mark-v1 rows, {:.1}s",
         before.blobs,
         after.blobs,
         before.db - empty.db,
@@ -948,9 +967,9 @@ fn storage_stays_within_its_budgets() {
         budgets.mark_bytes
     );
     assert!(
-        gc_db_per_mark <= budgets.gc_db_per_mark,
-        "database bytes gc wrote per mark over {}: {report}",
-        budgets.gc_db_per_mark
+        gc_db <= budgets.gc_db,
+        "database bytes gc wrote over {}: {report}",
+        budgets.gc_db
     );
 
     // Derived segments (ADR 0104, 0105): a server in mode retire, its waits
@@ -1062,9 +1081,7 @@ fn storage_stays_within_its_budgets() {
         ),
         "leep-server repack --full, before the wide lands",
     );
-    let mut wide_flags = FLAGS.to_vec();
-    wide_flags.extend(["--auto-repack-consolidate-ratio", "64"]);
-    let server = Server::start_with(free_port(), &stores, work, &wide_flags);
+    let server = Server::start_with(free_port(), &stores, work, FLAGS);
     let wide_before = settle(&stores, &server, true);
     for k in 0..WIDE_LANDS {
         let files = corpus.edit_nth(k);

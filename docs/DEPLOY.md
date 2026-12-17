@@ -31,7 +31,12 @@ docker build -t leep:dev \
 docker run --rm leep:dev --version   # leep-server 0.0.1 (source f47f7c6806b9, built 2026-12-12)
 ```
 
-Outside Docker, set the same variables for `cargo build`.
+Outside Docker, set the same variables for `cargo build`. A `leep` built in a
+Leep checkout without `LEEP_BUILD_SOURCE` names the
+checkout's base changeset instead: `leep 0.0.1 (checkout f47f7c6806b9)`. It
+does not say whether the checkout had uncommitted changes, so label what you
+distribute. `leep merge-base f47f7c6806b9 REV` tells whether the build holds
+changeset REV (it prints REV's id when it does).
 
 ## Single container (SQLite + files)
 
@@ -233,8 +238,17 @@ one) and lists their distinct paths on stderr, up to 1,000 and then
 `and N more`. Those paths are missing from the Leep snapshots, and an
 export (`leep-git export`, the git mirror) will not contain them, so the
 commits that had them do not come out the same; vendor the code or fetch
-it in your build instead. For a long history,
-see
+it in your build instead.
+
+File modes can change ids too. Leep records a file as regular, executable or
+a symlink, so the group-writable mode `100664` that early git versions wrote
+comes back as `100644`. The files are the same, but such a tree, every
+commit that holds it and every later commit get other git ids in an export.
+Old repositories have some: in git's own history up to v1.7.0, 98 trees.
+`git fsck` lists them as `badFilemode`; `git ls-tree` does not, because it
+shows them as `100644`.
+
+For a long history, see
 [OPERATIONS.md](OPERATIONS.md#indexing-a-large-history); to keep a git remote
 in step continuously, use the [git mirror](OPERATIONS.md#git-mirror).
 
@@ -367,14 +381,36 @@ What operators should know:
 
 - The identities live in their tokens only (ADR 0119): every server with
   the public key accepts them, and a revocation in `signed.revoked` takes
-  effect on each server when it reloads its tokens file.
+  effect on each server when it reloads its tokens file. An entry no token
+  can have, such as a `jti:` id with capitals or a stray space, is a warning
+  in the log and counts in `leep_revocations_unmatchable`. A token id without
+  its `jti:` is a warning too, unless the tokens file has that name, but is
+  not counted, since an agent may really be called that. Any other
+  well-formed name that nobody has is not reported: servers store no names.
+  Copy it from `leep whoami` or the `agent.spawned` event.
+- `jti:<id>` revokes one token and every token below it. A name revokes every
+  token of that name and below. Upgrade every server that issues or verifies
+  tokens before relying on an id to reach children, and list the name until
+  then: a server from before this version issues children that do not record
+  what is above them (they stay reachable by name only until they expire, a
+  day by default, 30 at most), and when it verifies a token it ignores the
+  record.
+- An id does not yet end the review verdicts already stored by the tokens
+  below it: they count until those tokens expire. List the name to end them.
+- Keep the signing key (`signing_key_file`) readable by the server's account
+  only: `chmod 600`, or 640 for a mounted secret. The server warns at start
+  and on reload when the file's permissions let other accounts read or write
+  it. It does not look at the directory: whoever can write there can replace
+  the file, so keep that to the server's account too.
 - Removing the root entry from the tokens file, letting it expire, or
   taking away its `spawn` ends every identity below it on the next request
   (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.
 - `refs` and `paths` on any entry, delegated or not, are enforced at land,
   ref moves and checks posts (403 `out_of_scope`). A path scope applies to
-  changesets the identity or its descendants created, not to history it
-  merely carries.
+  changesets the identity or its descendants created, and to those any other
+  identity under the same root created until a ref holds them (ADR 0126). It
+  does not apply to other history the identity merely carries, or to work of
+  another root.
 - A child with `"review": true` (only if its parent may review) is a
   reviewer while it lives, provided its root entry may write, review and
   spawn. Tokens-file names may not contain `/`.
@@ -401,6 +437,38 @@ Every request body declares its type: `Content-Type: application/json` on
 `Authorization` header, so `leep` builds from before this check, which sent
 blob uploads without one, keep working against a server with tokens; against
 a server without tokens, upgrade them.
+
+## Login with GitHub
+
+People can log in with `leep auth login` instead of a token you hand out
+(ADR 0117). Create a GitHub OAuth app with device flow enabled, make a key
+with `leep-server gen-signing-key signing.key`, and add a `signed` section to
+the tokens file:
+
+```json
+{ "signed": {
+    "keys": { "k1": "<the public key it printed>" },
+    "key_id": "k1", "signing_key_file": "signing.key",
+    "github": { "client_id": "<your app's client id>", "org": "your-org" } } }
+```
+
+Who may log in: members of `org`, people with write access to `repo`
+(`owner/name`), or the logins in `users`. Any one of these is enough.
+
+- **Only your own app's tokens are accepted.** GitHub names the app a token
+  was issued to in the `X-OAuth-Client-Id` header of its answers, and the
+  server refuses a login when that is missing or is not `client_id`. So a
+  personal access token cannot be exchanged. What is
+  known of the header is one observation, on 2026-12-17, on the answer to
+  `GET /user` for a token of one OAuth app, the GitHub CLI's; no token of
+  Leep's own app, personal token or GitHub App's token was tried. So the real
+  test is yours: after upgrading to a server with this check, log in once
+  through your own app before relying on it. People with a Leep token are not
+  affected.
+- **Servers that share a signing key accept each other's logins.** A person
+  admitted by one of them can use them all, so the most open `github` rule
+  among them is the rule for all. Give a server its own key if it must admit
+  fewer people.
 
 ## Request limits
 
@@ -435,6 +503,21 @@ and any entry in the tokens file can override them, or opt out with
 | Concurrency | `--max-concurrent-per-token` / `LEEP_MAX_CONCURRENT_PER_TOKEN` | `concurrency` | Requests in flight, reads and writes together. More are refused, not queued. |
 | Body size | `--read-max-body-bytes` / `LEEP_READ_MAX_BODY_BYTES` (read tokens only; default 1 MiB) | `max_body` | Largest request body in bytes. `--max-body-bytes` still caps everyone. |
 
+Signed tokens (GitHub logins, and the agents `leep agent spawn` makes) have no
+entry of their own, so each one gets the server-wide defaults, in a budget of
+its own: it does not share its parent's, and an entry's overrides do not pass
+to the agents it spawns.
+
+All agents below one root (a tokens-file entry or a GitHub login) also share a
+second budget, so that a root cannot get around the limits by making more of
+them: `--agents-limit-factor` / `LEEP_AGENTS_LIMIT_FACTOR` times the rate,
+burst and concurrency above, 10 by default. With the example's 20 a second,
+burst 40 and 8 at once, that is 200, 400 and 80. A request must fit both
+budgets; the root's own requests do not count for the
+shared one. `"agents_limit_factor": 30`
+on an entry with `"spawn": true` sets it for that root, and `"unlimited"` lifts it. Upgrade every
+server before a tokens file uses the field: older ones refuse it.
+
 A token that sets `rate` but not `burst` uses `--rate-burst` if given, else its
 rate rounded up. Bad values (zero, negative, a burst without a rate, a read body
 limit without a tokens file) stop the server at startup with a message naming
@@ -444,6 +527,31 @@ flags need a restart. A request over the rate or concurrency limit gets `429` wi
 body. `GET /v1/health` and `GET /v1/ready` are never limited. The `leep` CLI retries a throttled
 `GET` a few times and then prints the server's message. Tuning and metrics are
 in [OPERATIONS.md](OPERATIONS.md#request-limits).
+
+### Login limits
+
+Logging in with GitHub (`POST /v1/auth/github`, ADR 0117) needs no token, so
+it has limits of its own, always on, for the whole server. Set them in the
+tokens file, under `signed.github`; they reload with it:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `logins_per_minute` | 60 | Logins from all clients together, and how many may come at once after a quiet minute. |
+| `logins_at_once` | 32 | Logins in progress together. |
+| `client_address_header` | none | The header in which your proxy gives the client's address, such as `X-Forwarded-For`. Its last address is used. Name one only if every request passes a proxy that sets it; otherwise clients can write it themselves. |
+| `logins_per_minute_per_address` | 20 | Logins from one address (for IPv6, from one /64). Needs `client_address_header`. People behind one office address share it. |
+
+A login over a limit gets `429` with `Retry-After`. An attempt counts before
+GitHub has said whether its token is good, so failed ones count too. Without
+`client_address_header`, one client that sends enough of them keeps everyone
+else's logins at `429` for as long as it goes on; tokens already issued keep
+working. With the header set, such a client is held to its own address's
+limit, so set it on a server that strangers can reach, or limit this endpoint
+by address at the proxy.
+
+A person logs in about once
+a month (`human_ttl_days`), and agents do not use this endpoint. Servers from
+before these fields refuse a tokens file that has them, so upgrade first.
 
 ### Body limits
 
@@ -598,6 +706,19 @@ from anyone where no `OWNERS` file applies), or an enabled auto rule, and no
 owner may have rejected it. Reviewers use `leep review approve|reject REV`;
 `leep review status REV` shows what is missing. It composes with
 `--require-signatures` (both must pass), and raw ref updates are checked too.
+A changeset made from others (`leep.rebased_from`, which every rebase by the
+server writes) is judged with the reviews of those origins: at most 64 of
+them, theirs in turn included, and at most 16 that others reviewed. With more,
+the land is refused, because a rejection of one could be missed, and
+`review status` says so too (ADR 0085). A ref whose changes were rebased more
+than 64 times meets this even if nobody reviewed the copies. Its author then
+lands the change as a new changeset, which names no origins, with
+`leep land --squash --ref main` from the ref, and has that one reviewed:
+earlier reviews do not count for it. `leep reset` and `leep commit` do not
+do it: after a conflicted land the new commit names the origins again. Merging `main` into a review ref instead
+of rebasing it adds no origins. A rejection or withdrawal takes back the same
+reviewer's approvals of up to 1,024 origins; on a changeset that names more
+it is refused, and the reviewer gives it on the changesets they approved.
 Review endpoints answer 400 on a server without a tokens file. Reviews are
 looked up once per write token, so removing a token drops its reviews.
 
@@ -745,6 +866,7 @@ every variable with its default (a test keeps it in step with the flags).
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | none | S3 credentials (standard AWS variables). |
 | `LEEP_RATE_LIMIT`, `LEEP_RATE_BURST` | none | Per-token request rate and burst; see [Request limits](#request-limits). |
 | `LEEP_MAX_CONCURRENT_PER_TOKEN` | none | Requests in flight per token. |
+| `LEEP_AGENTS_LIMIT_FACTOR` | 10 | What all agents below one root may use together, in multiples of the three limits above, or `unlimited`. |
 | `LEEP_READ_MAX_BODY_BYTES` | 1 MiB with a tokens file | Body size cap for read tokens; needs the tokens file. |
 | `LEEP_MAX_BLOB_BYTES` | 256 MiB | Largest blob upload; see [Body limits](#body-limits). |
 | `LEEP_MAX_JSON_BODY_BYTES` | 32 MiB | Largest body of any other request. |

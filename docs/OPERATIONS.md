@@ -262,7 +262,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_blob_cache_misses_total` | counter | none | Blob reads that went to the durable store. |
 | `leep_blob_cache_bytes` | gauge | none | Bytes held in the cache. |
 | `leep_blob_cache_entries` | gauge | none | Blobs held in the cache. |
-| `leep_requests_limited_total` | counter | `reason` = `rate`, `concurrency`, `size`; `token` | Requests refused by a request limit (ADR 0020). `token` is the token's name, or `anonymous` for every client address when there is no tokens file. |
+| `leep_requests_limited_total` | counter | `reason` = `rate`, `concurrency`, `size`; `token` | Requests refused by a request limit (ADR 0020). `token` is the token's name, `signed` for every signed token, `agents` for the budget the agents below one root share, `login` for GitHub logins, or `anonymous` for every client address when there is no tokens file. |
 | `leep_requests_in_flight` | gauge | `token` | Requests in progress, until their response body has been sent. Only tokens that have a limit are tracked. |
 | `leep_request_body_bytes_in_flight` | gauge | none | Body bytes the requests in flight hold of the `--max-inflight-bytes` budget: each request's `Content-Length`, or its route's cap when it declares none, from admission until its handler finishes. |
 | `leep_request_body_budget_bytes` | gauge | none | The `--max-inflight-bytes` budget, for ratios. |
@@ -293,6 +293,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_text_merges_refused_total` | counter | none | Merges, rebases and lands refused because merging a file both sides changed would cost too much CPU (ADR 0122). Each answers 400 and names the file. |
 | `leep_tokens_expiring_soon` | gauge | none | Tokens in the tokens file whose `expires` is within 7 days and not yet past. Refreshed every minute and on every load. |
 | `leep_tokens_expired` | gauge | none | Tokens still in the tokens file whose `expires` has passed; requests with them get 401. |
+| `leep_revocations_unmatchable` | gauge | none | Entries of `signed.revoked` that no token can have, so they revoke nothing; the log names them at each load. |
 | `leep_token_expired_requests_total` | counter | `token` | Requests refused because their token had expired: an agent still using a token that ran out. |
 | `leep_config_reload_total` | counter | `result` = `ok`, `error` | Config reloads (SIGHUP) by result; both series exist from startup (ADR 0024). |
 | `leep_config_generation` | gauge | none | **Per process:** 1 at startup, plus one per successful reload, even when nothing changed. It resets on restart, so it differs between healthy servers that run identical config; do not alert on it. Use `leep_config_info` to compare servers. |
@@ -498,6 +499,13 @@ Tuning:
   all clients (see DEPLOY.md). The table holds 4096 addresses, idle ones are
   evicted, and extra active clients share one entry, so memory does not grow
   under a flood of spoofed or rotating sources.
+- Signed tokens each get the server-wide defaults, keyed by name (tokens of
+  one name share one budget, whatever their role), in a table
+  bounded the same way. In the metrics they share the label `token="signed"`.
+  Refusals by the budget that all agents below one root share have
+  `token="agents"`, and the client's message says so. Raise
+  `agents_limit_factor` on that root's entry if its fleet is meant to be that
+  busy.
 - Limits do not apply to `GET /v1/health`, `GET /v1/ready` or to unauthenticated requests
   (which fail with 401 without costing a token anything); rate-limit those at
   the proxy.
@@ -878,7 +886,7 @@ each ref an agent checks, gets its own checkout and its own
 
 ```sh
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-# Optional: compiled dependencies shared across refs and agents (see below).
+# Optional, and of no use with a new target dir per ref (see below).
 # export RUSTC_WRAPPER=sccache SCCACHE_DIR="$HOME/.cache/sccache" SCCACHE_CACHE_SIZE=10G
 
 for ref in review/a review/b; do
@@ -919,12 +927,18 @@ holds one target dir (a few GB with the settings below) only while it runs.
   `line-tables-only` for file:line in backtraces; on a small box, rerun a
   single failing test with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`
   when you need them.
-- **Speed without sharing: sccache.** With `RUSTC_WRAPPER=sccache` (and
-  incremental off, as above), the compiled dependencies, which are most of
-  a cold build, come from sccache's cache instead of being rebuilt per
-  ref. sccache only serves finished compiler outputs, so separate target
-  dirs stay separate; cap it with `SCCACHE_CACHE_SIZE` and let one
-  directory serve every agent on the box.
+- **sccache needs the same target path each time.** With
+  `RUSTC_WRAPPER=sccache` (and incremental off, as above), a second build in
+  a target dir of another path took none of its 354 Rust compilations from
+  the cache; with the dir emptied and built again at the same path, 293 of
+  the 354 came from it. So it does nothing for the loop above, where every
+  ref gets a new path. It helps an agent that checks refs one after another:
+  use one fixed path, such as `CARGO_TARGET_DIR=$HOME/leep-target`, and
+  delete it between refs. Two runs must never share it at once, so hold a
+  lock for the whole run, from the first build to the last test: the e2e
+  tests run the binaries in that directory, and another run's build would
+  replace them. `flock` does this on Linux; macOS does not come with it.
+  Cap the cache with `SCCACHE_CACHE_SIZE`.
 - **Or a read-only warm seed.** Without sccache, build the base ref once
   into a seed directory with the same toolchain and environment, leave it
   read-only, and start each ref's target dir as a copy: `cp -a
@@ -1057,6 +1071,11 @@ leep-git mirror run \
 | `--github-reviews` | off | Bring pull request reviews on the branches of two-way prefix refs into Leep as reviews for the mapped principal ([ADR 0063](adr/0063-github-reviews.md)); see "GitHub reviews" below. Needs `--import`, a `--ref-prefix`, `--github-users` and a Leep token with `"review_for": true`. |
 | `--github-users FILE` | – | `login = principal` lines: which GitHub logins count as which Leep reviewers. Only mapped logins count. |
 | `--github-api-token-file FILE` | – | A GitHub token with read access to pull requests (`LEEP_GITHUB_TOKEN` also works). Not the deploy key. |
+| `--github-pulls` | off | Open, update and close a pull request for each prefix ref; see "GitHub pull requests and checks" below. |
+| `--github-pull-base BRANCH` | `main` | The branch those pull requests go into. |
+| `--github-checks` | off | Post GitHub check runs and commit statuses as Leep checks; see below. |
+| `--github-check-prefix` | `github.` | Start of those checks' names in Leep. |
+| `--github-calls-per-hour N` | `3000` | The most requests to GitHub in any hour, for all `--github-*` flags together. |
 | `--github-repo OWNER/REPO` | from `--remote` | The repository on GitHub, when the remote URL does not say. |
 | `--github-api-url` | `https://api.github.com` | A GitHub Enterprise server's API root. |
 | `--provenance-trailers`, `--no-changeset-trailer` | off | Change commit messages, and so commit ids. Choose once, before the first push: the first start records them as the store's git commit style (ADR 0090), and a mirror started later with other flags refuses to start. |
@@ -1110,7 +1129,7 @@ when there is no status file.
 |---|---|---|
 | `in-sync` | The remote ref is the export of the Leep ref. | Nothing. |
 | `pending` | One side moved and the mirror is catching up, or retrying after the remote moved under a push. | Nothing, unless the lag keeps growing ([LeepMirrorLagging](RUNBOOKS.md#leepmirrorlagging)). |
-| `diverged` | Both sides have commits the other lacks. Leep's side is on `leep-diverged/<branch>`. With `--on-divergence merge` the detail says why the mirror did not merge: the conflicting paths, a land policy refusal, or a remote tip Leep moved back from. On a git-primary ref the detail says why Leep's lands were not replayed: the conflicting paths, or the server's refusal. For a two-way prefix ref: a person's commits on the branch conflict with an agent's rewrite of the ref. | In git, merge `origin/leep-diverged/<branch>` into the branch and push. The mirror lands the merge and deletes the diverged branch. For a prefix ref, one side takes the other's changes: the person rebases and pushes, or the agent lands them and the person resets the branch. |
+| `diverged` | Both sides have commits the other lacks. Leep's side is on `leep-diverged/<branch>`. With `--on-divergence merge` the detail says why the mirror did not merge: the conflicting paths, a file too costly for the server to merge (ADR 0122), a land policy refusal, or a remote tip Leep moved back from. On a git-primary ref the detail says why Leep's lands were not replayed: the conflicting paths, or the server's refusal. For a two-way prefix ref: a person's commits on the branch conflict with an agent's rewrite of the ref. | In git, merge `origin/leep-diverged/<branch>` into the branch and push. The mirror lands the merge and deletes the diverged branch. For a prefix ref, one side takes the other's changes: the person rebases and pushes, or the agent lands them and the person resets the branch. |
 | `rewound` | Leep moved the ref back (an undo). The remote keeps the newer commits. | Land a revert in Leep (the usual fix), or, for a scratch branch, allow it with `--allow-rewind`. A git-primary ref is `restored` instead. |
 | `restored` | A git-primary ref Leep moved back was moved forward again to the remote's tip. Clears on the next cycle. | Nothing. To move such a ref back, revert on the remote. |
 | `remote-ahead` | The remote has commits Leep lacks and `--import` is off. For a prefix ref without `--import`: someone pushed to its branch, before or after the Leep ref was deleted. | Enable `--import`, or remove the commits from the remote. For a prefix ref, land the work in Leep, then delete the branch, or turn on `--import` so such pushes are imported. |
@@ -1135,6 +1154,8 @@ when there is no status file.
 | `leep_mirror_restores_total` | counter | `ref` | Times a git-primary ref Leep moved back was moved forward again to the remote's tip. |
 | `leep_mirror_refs_deleted_total` | counter | none | Two-way prefix refs deleted in Leep after their branch was deleted on the remote with the work landed. |
 | `leep_mirror_github_reviews_total` | counter | `ref`, `result` = `approved`, `rejected`, `withdrawn`, `unmapped` | Reviews posted to Leep from the ref's pull request (`--github-reviews`); `unmapped` counts reviews by logins `--github-users` does not map, per poll. |
+| `leep_mirror_github_pulls_total` | counter | `ref`, `result` = `opened`, `updated`, `closed` | Pull requests changed by `--github-pulls`. |
+| `leep_mirror_github_checks_total` | counter | `ref`, `result` = `passed`, `failed`, `refused` | GitHub results posted as Leep checks (`--github-checks`); `refused` are names the mirror token's `checks` grant does not list. |
 | `leep_mirror_land_branches_total` | counter | `ref`, `result` = `landed`, `conflicts`, `refused` | Land branches tried, counted once per pushed commit. |
 | `leep_mirror_land_branches_failing` | gauge | `ref` | Land branches left on the remote because they conflict or were refused (`ref=""` for a name that matches no mirrored ref). |
 | `leep_mirror_branches_deleted_total` | counter | none | Branches under a `--ref-prefix` deleted because their Leep ref was deleted. |
@@ -1232,6 +1253,63 @@ changeset of the ref that is not yet on the pull request's base ref:
   logged; they never change a ref's state.
 - A pull request whose base is not a mirrored `--ref` is logged and
   skipped: the mirror cannot tell which changesets it covers.
+
+### GitHub pull requests and checks
+
+[ADR 0114](adr/0114-github-native-sync.md). Two flags, both off by default,
+make the mirror do the GitHub side of the review flow, so nobody runs `gh`:
+
+```sh
+leep-git mirror run --server "$LEEP" --token-file mirror.token \
+  --remote https://github.com/acme/app.git --ref main \
+  --ref-prefix review/ \
+  --github-pulls --github-checks \
+  --github-api-token-file gh.token
+```
+
+**`--github-pulls`.** For every prefix ref whose branch holds Leep's head,
+the mirror opens a pull request into `--github-pull-base` (default `main`).
+The title is the oldest unlanded changeset's subject; the body is the rest
+of its message and the ref's changesets, ending in the marker
+`<!-- leep-mirror ref=review/... -->`. Both follow the ref as it moves. Once
+the ref's head (or a rebased copy) is on a configured `--ref`, or the ref is
+deleted in Leep, the pull request is closed with a comment saying which.
+
+- Only pull requests with the marker are touched. If a person opened one
+  for the branch first, it stays theirs.
+- A pull request a person closes stays closed until the ref moves.
+- The GitHub token needs `pull_requests: write`.
+
+**`--github-checks`.** For every mirrored ref whose remote commit is Leep's
+head, the mirror reads the commit's check runs and commit statuses and posts
+each finished one as a Leep check on that changeset: `pass` for `success`,
+`neutral` and `skipped`; `fail` for `failure`, `cancelled`, `timed_out`,
+`action_required`, `startup_failure` and `error`. The Leep name is
+`--github-check-prefix` (default `github.`) plus the GitHub name in lower
+case with anything outside `a-z 0-9 - _ .` as `-`: `Unit tests` becomes
+`github.unit-tests`.
+
+- **Checks never hold back a land** ([ADR
+  0091](adr/0091-known-good-refs-and-check-attestations.md)). `leep checks`
+  shows them, and a known-good ref moves on those its policy names.
+- The mirror's Leep token needs each name in its `checks` grant, for example
+  `"checks": ["github.unit-tests", "github.lint"]`. A refused result is
+  counted, logged with the server's reason and tried again no sooner than
+  ten minutes later.
+- No token may post a check on a changeset it created, so commits the mirror
+  itself imported from git (`--import`) show no GitHub checks in Leep.
+- The GitHub token needs `checks: read` and `statuses: read`.
+- GitHub names that map to one Leep name (`Lint` and `lint`) count as one
+  check, which passes only when all of them did. This is logged once.
+
+**How much GitHub is asked.** Checks are read 30 s after a push, then less
+and less often: up to every 15 minutes while some are unfinished, up to
+every hour once all are finished. A pull request is looked at when its ref
+moves or lands, and hourly. So a result can arrive up to 15 minutes late, and
+one run again on GitHub up to an hour late. `--github-calls-per-hour`
+(default 3000; GitHub allows 5000 per token) caps all requests, those of
+`--github-reviews` included. At the cap the mirror logs it once and waits.
+`--github-reviews` still asks about every ref at every poll.
 
 ### Land branches
 
@@ -1379,8 +1457,20 @@ need git credentials: they land in Leep and the mirror pushes.
    the checks in `CLAUDE.md` yourself.
 4. Answer any review comments by landing more commits on the review ref. A
    newer push cancels the PR's older CI run.
-5. When the checks pass, squash and land on `main`. Stop at the first
-   command that fails:
+5. When the checks pass, squash and land on `main` in one command
+   ([CLI.md](CLI.md#landing-a-branch-as-one-changeset)):
+   ```sh
+   leep switch review/<area>-<desc>
+   leep land --squash --ref main -F message.txt    # or -m "<PR title>" -m "<why>"
+   ```
+
+   If it notes that `main` had moved, the server rebased the squash: run the
+   checks for what you touched again on the landed changeset (`--exact`
+   refuses instead). On exit 5 nothing landed: `leep merge main`, land on the
+   review ref, run the checks and try again.
+
+   By hand, for a `leep` without `--squash`. Stop at the first command that
+   fails:
    ```sh
    x=review/<area>-<desc>
    leep switch "$x"        # the review ref's tip, not whatever is on disk
@@ -2628,7 +2718,7 @@ Choosing durations:
 
 | Setting | Must exceed | Default |
 |---|---|---|
-| `--fence` (gc) | the servers' `--request-timeout` plus clock skew between hosts plus a margin | 10m |
+| `--fence` (gc) | the servers' `--request-timeout` plus `--meta-statement-timeout` (Postgres) plus clock skew between hosts plus a margin; and the longest a delete already sent can still take effect (below) | 15m |
 | `--request-timeout` (server, `LEEP_REQUEST_TIMEOUT`) | the longest legitimate request, for example a large blob upload on a slow link | 5m |
 | `--grace` (gc) | the time a client takes from upload to commit, and the request timeout; and 1h, the longest a derived segment filter round holds a stored blob before its manifest names it (ADR 0109), with a margin: `gc` warns under 2h, safe then only while no server runs derived segment passes | 24h |
 
@@ -2636,6 +2726,29 @@ If you raise `--request-timeout`, raise `--fence` with it. `--request-timeout
 0` removes the bound the fence relies on; GC is then not safe beside servers.
 `gc` refuses `--fence 0` unless `--unsafe-no-fence` is given, which is only
 valid with every server stopped.
+
+**A gc that is killed or stalls inside a delete.** A run that cannot renew its
+lease for 50 s stops where it is, whatever the store's own timeouts and
+retries. A request it had already sent can still take effect. So the next
+`gc` that finds an unsettled delete waits one `--fence`, counted from when it
+took the lease, before it settles it, and says so in its log; expect such a
+run to take that much longer. Until then writers are answered 409 after a 30 s
+wait: uploads of the content, and for `gc --unreachable` every create, land and
+ref move that names a changeset of the interrupted batch. A `gc condemn` (or
+`--condemn-only`) in between does not end that; only a collect does. To end it
+sooner, run the collect by hand.
+
+- *Clocks.* On Postgres the database's clock decides when a lease has lapsed
+  (with SQLite, the host's). A run judges its own lease, and that wait, by its
+  own monotonic clock. Clocks of two hosts are never compared, so their skew
+  does not matter here.
+- *What is left exposed.* A delete that takes effect more than a fence after
+  the next run started: a disk call hung that long, or a bucket that applies a
+  request that late (S3 refuses one signed over 15 minutes ago, so keep the
+  default fence or a longer one). And a gc host that is suspended in the middle
+  of a delete and resumed after another gc finished: its clock stood still, so
+  it can send requests until its next renewal, at most 10 s. Don't suspend or
+  snapshot a host while gc runs on it.
 
 Run one GC at a time. A cron job such as `17 3 * * *  leep-env leep-server gc`
 works, in the server user's crontab (see [Packing blobs](#packing-blobs) for
@@ -2662,8 +2775,10 @@ ever lost (ADR 0012, "Pruning claims").
 
 Signals: a burst of 400 "missing blob" right after a condemn is normal (clients
 retry by re-uploading); 409 on `PUT /v1/blobs/{hash}` means a collect was
-killed mid-delete of that blob, so run `leep-server gc collect` again; 408
-means a request exceeded `--request-timeout`.
+killed mid-delete of that blob, so run `leep-server gc collect` again. That
+run waits up to one `--fence` before it settles the delete, since the killed
+run's last request may still be on its way; until then uploads of the blob keep
+getting 409. A 408 means a request exceeded `--request-timeout`.
 
 Upgrade note: servers built before ADR 0012 ignore condemnations. Upgrade every
 server before the first `condemn`.
@@ -3183,7 +3298,12 @@ A first repack of millions of loose objects takes hours, and the inodes come
 back only when it finishes (after the fence and cleanup):
 [LeepInodesLow](RUNBOOKS.md#leepinodeslow) has the measured times.
 
-GC and repack may overlap; a blob GC deletes during a repack stays deleted.
+GC and repack may overlap. Live blobs are safe, and a blob GC deletes stays
+deleted, with one exception: if a repack is just then deleting the loose copies
+it packed, it can put the blob back, stored and readable, until the next `gc`
+deletes it. Versions before 2026-12-17 could also leave a blob behind that GC
+deleted as a repack published its pack. When a blob has to be gone for good, run
+`gc` once more with no repack running.
 GC deletes a packed blob by appending a line to `packs/tombstones`. A repack
 leaves those blobs out of every pack it writes, and drops the lines of the
 packs it replaces. Reads of packed blobs decode a delta chain (at most 32

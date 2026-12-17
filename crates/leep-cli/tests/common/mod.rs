@@ -102,6 +102,9 @@ pub struct Data {
     /// Refs that refuse (422 `needs_review`) to land a changeset whose
     /// newest review is not an approval, like a server with a review policy.
     pub require_review: HashSet<String>,
+    /// Most origins (`leep.rebased_from`) those refs read: a changeset that
+    /// names more is refused (422 `invalid`) whatever its reviews.
+    pub max_origins: Option<usize>,
     /// Owners, and the `OWNERS` files naming them, that review status
     /// reports for every path.
     pub review_owners: (Vec<String>, Vec<String>),
@@ -125,6 +128,13 @@ pub struct Data {
     pub batch_cap: Option<usize>,
     /// The hashes of every batch request received.
     pub batches: Vec<Vec<Hash>>,
+    /// Advertise `land-id`, and answer a land whose id was seen with that
+    /// land's result (ADR 0057).
+    pub land_ids: bool,
+    pub land_answers: HashMap<String, LandResponse>,
+    /// Apply this many more lands but answer them 500, like a server killed
+    /// between the two.
+    pub lose_land_answers: usize,
 }
 
 pub type Shared = Arc<Mutex<Data>>;
@@ -1205,9 +1215,31 @@ async fn merge(State(s): State<Shared>, Json(r): Json<MergeRequest>) -> Resp<Mer
     Ok(Json(MergeResponse::Merged { id }))
 }
 
+/// [`land_once`], with land ids and lost answers when the test asks.
+async fn land(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<LandResponse> {
+    let key = serde_json::to_string(&(&r.target_ref, &r.land_id)).unwrap();
+    let known = {
+        let d = s.lock().unwrap();
+        d.land_answers.get(&key).cloned()
+    };
+    let resp = match known {
+        Some(resp) => Json(resp),
+        None => land_once(State(s.clone()), Json(r)).await?,
+    };
+    let mut d = s.lock().unwrap();
+    if d.land_ids {
+        d.land_answers.insert(key, resp.0.clone());
+    }
+    if d.lose_land_answers > 0 {
+        d.lose_land_answers -= 1;
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "killed"));
+    }
+    Ok(resp)
+}
+
 /// Fast-forward when possible; otherwise replay the changes on the head,
 /// reporting a conflict when both sides touched the same path differently.
-async fn land(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<LandResponse> {
+async fn land_once(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<LandResponse> {
     let mut d = s.lock().unwrap();
     let cs = d
         .changesets
@@ -1237,6 +1269,19 @@ async fn land(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<LandR
         .rev()
         .find(|(c, _)| *c == r.changeset)
         .is_some_and(|(_, v)| *v == leep_core::review::Verdict::Approve);
+    let origins = cs
+        .extra
+        .get(leep_core::changeset::EXTRA_REBASED_FROM)
+        .map_or(0, |ids| ids.split(',').count());
+    if d.require_review.contains(&r.target_ref) && d.max_origins.is_some_and(|max| origins > max) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(
+                ErrorResponse::new(format!("changeset {} names too many origins", r.changeset))
+                    .with_code(error_code::INVALID),
+            ),
+        ));
+    }
     if d.require_review.contains(&r.target_ref) && !approved {
         let path = cs
             .changes
@@ -1797,16 +1842,24 @@ async fn list_notes(
     Ok(Json(NotesResponse { notes, next: None }))
 }
 
-/// 404 unless `batch` is on, like a server from before `/v1/ready` named
-/// features; with it, ready and naming `blob-batch`.
+/// 404 unless `batch` or `land_ids` is on, like a server from before
+/// `/v1/ready` named features; with one, ready and naming it.
 async fn ready(State(s): State<Shared>) -> Resp<ReadyResponse> {
-    if !s.lock().unwrap().batch {
+    let d = s.lock().unwrap();
+    let mut features = Vec::new();
+    if d.batch {
+        features.push(FEATURE_BLOB_BATCH.to_string());
+    }
+    if d.land_ids {
+        features.push(FEATURE_LAND_ID.to_string());
+    }
+    if features.is_empty() {
         return Err(err(StatusCode::NOT_FOUND, "no such route"));
     }
     Ok(Json(ReadyResponse {
         status: "ready".into(),
         failed: vec![],
-        features: vec![FEATURE_BLOB_BATCH.into()],
+        features,
     }))
 }
 

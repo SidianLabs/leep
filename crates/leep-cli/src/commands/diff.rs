@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use super::restore::{repo_spec, within};
 use super::{print_json, Ctx, Remote};
-use crate::error::{CliError, Result};
+use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{
     file_diff, file_stat, rename_line, renamed_diff, stat_text, stat_totals, FileStat,
 };
@@ -26,8 +26,10 @@ pub const STAT_WIDTH: usize = 80;
 #[derive(Args, Debug, Default)]
 pub struct DiffArgs {
     /// Nothing (working copy vs base), `REV` (that changeset's own change,
-    /// against its first parent) or `FROM TO` revisions.
-    #[arg(num_args = 0..=2, value_name = "REV | FROM TO")]
+    /// against its first parent) or `FROM TO` revisions. Files and
+    /// directories may follow, or stand alone, when none of them is also
+    /// the name of a revision.
+    #[arg(value_name = "REV | FROM TO | PATH")]
     pub revs: Vec<String>,
     /// Show a renamed file as a delete and an add.
     #[arg(long, conflicts_with = "find_renames")]
@@ -134,8 +136,15 @@ impl PathFilter {
 }
 
 impl View {
-    pub fn new(ctx: &Ctx, args: &DiffArgs) -> Result<Self> {
-        let raw: Vec<String> = args.path.iter().chain(&args.paths).cloned().collect();
+    /// `named` are the paths given among the revisions.
+    fn new(ctx: &Ctx, args: &DiffArgs, named: &[String]) -> Result<Self> {
+        let raw: Vec<String> = args
+            .path
+            .iter()
+            .chain(&args.paths)
+            .chain(named)
+            .cloned()
+            .collect();
         Ok(Self {
             threshold: args.threshold(),
             stat: args.stat,
@@ -145,15 +154,94 @@ impl View {
 }
 
 pub fn run(ctx: &Ctx, args: &DiffArgs) -> Result<i32> {
-    let view = View::new(ctx, args)?;
-    match args.revs.as_slice() {
-        [] => working_copy(ctx, &view),
-        [rev] => changeset(&ctx.remote(), rev, &view),
+    let (revs, named) = revs_and_paths(ctx, args)?;
+    let view = View::new(ctx, args, &named)?;
+    match revs.as_slice() {
+        [] => {
+            for spec in view.filter.0.iter().filter(|s| !in_working_copy(ctx, s)) {
+                eprintln!(
+                    "note: the working copy has no {spec} (paths are relative to the \
+                     current directory)"
+                );
+            }
+            working_copy(ctx, &view)
+        }
+        [rev] => {
+            if let (false, Some(hint)) = (ctx.json, one_revision_hint(&args.revs[0])) {
+                eprintln!("{hint}");
+            }
+            changeset(&ctx.remote(), rev, &view)
+        }
         [from, to] => revisions(&ctx.remote(), from, to, &view),
-        _ => Err(CliError::user(
-            "diff takes no arguments, one revision, or FROM TO",
-        )),
+        _ => Err(CliError::user("diff takes at most two revisions")),
     }
+}
+
+/// Sort the bare arguments into revisions (as full ids) and paths, as git
+/// does: revisions first, and whatever is no revision must be a path. A
+/// name that is both is the revision; `--` is how to mean the path.
+fn revs_and_paths(ctx: &Ctx, args: &DiffArgs) -> Result<(Vec<String>, Vec<String>)> {
+    let r = ctx.remote();
+    let (mut revs, mut paths) = (Vec::new(), Vec::new());
+    for arg in &args.revs {
+        let is_path = || repo_spec(ctx, arg).is_ok_and(|s| in_working_copy(ctx, &s));
+        if !paths.is_empty() || revs.len() == 2 || only_a_path(arg) {
+            if !is_path() {
+                return Err(CliError::not_found(format!(
+                    "{arg} is not a file or directory in the working copy"
+                ))
+                .with_hint(
+                    "diff takes up to two revisions, then paths; `leep diff REV -- PATH` takes \
+                     a path that only REV has",
+                ));
+            }
+            paths.push(arg.clone());
+            continue;
+        }
+        match r.resolve(arg) {
+            Ok(id) => {
+                if arg != "@" && is_path() {
+                    eprintln!(
+                        "note: {arg} is a revision and a path; taking it as the revision \
+                         (`leep diff -- {arg}` for the path)"
+                    );
+                }
+                revs.push(id.to_string());
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::User) && is_path() => {
+                paths.push(arg.clone());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((revs, paths))
+}
+
+/// git users read `diff main` as "my work against main". Said for names
+/// only: whoever gives an id, or `@`, means that changeset.
+fn one_revision_hint(rev: &str) -> Option<String> {
+    let (name, _) = leep_core::revision::split(rev);
+    if name == "@" || leep_core::prefix::looks_like_prefix(name) {
+        return None;
+    }
+    Some(format!(
+        "note: this is what {rev} itself changed; `leep diff {rev} @` compares it with your base"
+    ))
+}
+
+/// Spelled as no revision can be, so the server need not be asked.
+fn only_a_path(arg: &str) -> bool {
+    matches!(arg, "." | "..")
+        || ["./", "../", "/"].iter().any(|p| arg.starts_with(p))
+        || std::path::Path::new(arg).is_absolute()
+}
+
+/// Whether the repository path `spec` is on disk or, deleted there, in the
+/// base.
+fn in_working_copy(ctx: &Ctx, spec: &str) -> bool {
+    spec.is_empty()
+        || fs::symlink_metadata(ctx.wc.abs(spec)).is_ok()
+        || ctx.wc.state.files.keys().any(|p| within(p, spec))
 }
 
 type Content = Option<(Vec<u8>, FileKind)>;

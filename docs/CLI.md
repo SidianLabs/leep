@@ -17,7 +17,7 @@ command's options with examples for the common ones.
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
 | Coordinate | `work` (`start`), `session` (`start`, `update`, `end`, `show`), `who`, `note` (`add`, `list`, `show`, `retract`, `report`, `endorse`), `watch`, `context`, `whoami`, `env` (`show`, `set`, `unset`, `export`), `agent` |
-| Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config`, `cache` (`status`, `prune`), `upgrade` |
+| Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config`, `cache` (`status`, `prune`), `completions`, `upgrade` |
 
 Global options, accepted by every command and listed only in `leep --help`:
 
@@ -191,6 +191,14 @@ one is dropped; a single `-m` is kept exactly as given. The same holds for
 every command that takes `-m`: `commit`, `amend`, `merge`, `stash`,
 `review approve`, `review reject`, `review withdraw` and `review request`.
 (`checks post -m` is a one-line summary and takes it once.)
+
+`leep commit -F FILE` and `leep amend -F FILE` read the message from a file,
+and `-F -` from stdin, so a script needs no `-m "$(cat FILE)"`. Trailing
+blank space is dropped; everything else is kept, lines starting with `#`
+too. A file that is missing, empty or not UTF-8 is refused (exit 1), and
+`-F` with `-m` is a usage error (exit 2). Keep the file outside the working
+copy: a commit records every change, so one inside is committed as well, and
+a note says so.
 
 ## Starting a branch with changes in hand
 
@@ -370,7 +378,7 @@ of the operator's and no server stores it
 | Command | Effect |
 |---|---|
 | `leep whoami` | The principal on the first line alone, then `kind`, `role`, `lineage` (root `>` ... `>` you, for a delegated identity), the grants (`refs`, `paths`: `any` when unrestricted; `checks`; `may review`, `may spawn`), `expires` (UTC and how long from now, or `never`), then what is known here: `server: URL (from --server \| LEEP_SERVER \| this working copy's .leep/config.json)`, `token: from SOURCE` (see below; `none` when no token is sent), `working copy: DIR, ref REF, base ID`, and the session key and model in force with where each comes from. When the server cannot be asked or refuses the token, it prints the local lines on stderr before the error, so the server asked and the token sent are always named. `--json` prints `GET /v1/whoami` plus `local: {server, server_source, token_source, token_file?, working_copy, target_ref, base, session, model}`. Works outside a working copy. |
-| `leep agent spawn NAME [--ttl D] [--role read\|write] [--ref P]... [--path P]... [--check C]... [--review] [--spawn] [--token-file F]` | Make `<you>/NAME` with at most your own grants (the server refuses wider ones). `--ttl` takes seconds or a number with `s`, `m`, `h` or `d`. Prints the grants and `token: ...` once; no server keeps it. The same identity works on every server that lists the operator's signing key. A server without the signing key spawns nothing (exit 1, `login_unavailable`). With `--token-file F` the token goes to a new file of mode 0600 instead (an existing file is refused before anything is made) and is printed nowhere. `--json` prints the answer, with `token` (or `token_file`). |
+| `leep agent spawn NAME [--ttl D] [--role read\|write] [--ref P]... [--path P]... [--check C]... [--review] [--spawn] [--token-file F]` | Make `<you>/NAME` with at most your own grants (the server refuses wider ones). `--ttl` takes seconds or a number with `s`, `m`, `h` or `d`. Prints the name, grants, expiry and `token: ...` once; no server keeps it. The same identity works on every server that lists the operator's signing key. A server without the signing key spawns nothing (exit 1, `login_unavailable`). With `--token-file F` the token goes to a new file of mode 0600 instead (an existing file is refused before anything is made) and is printed nowhere. `--json` prints the server's answer: `agent` (`name`, `grants`, `expires`), `lineage` and `token` (or `token_file`). |
 | `leep agent list [--all]` | Since ADR 0119 no server stores identities, so the server refuses (exit 1) and says so; `leep whoami` with a child's token shows its grants. |
 | `leep agent revoke NAME` | Refused likewise (exit 1): the operator revokes a name, and everything under it, in the tokens file's `signed.revoked`. Tokens are short-lived (an hour by default). |
 
@@ -618,7 +626,10 @@ the raw response is printed.
 
 `leep diff REV` shows what changeset REV changed: its diff against its first
 parent (a root changeset against the empty tree), the same as
-`leep diff REV^ REV`. `leep show REV` prints the header with a `Parent:` line
+`leep diff REV^ REV`. It is not git's comparison with the working copy:
+`leep diff main @` compares `main` with your base (uncommitted changes are
+in neither), and a note on stderr says so when `REV` is a name.
+`leep show REV` prints the header with a `Parent:` line
 per parent, the signers and the changed paths; `leep show -p REV` adds the
 patch, and with `--json` puts it in a `patch` field beside the changeset.
 
@@ -636,7 +647,14 @@ insertions, deletions}`, `added` and `removed` null for a binary file.
 
 Paths after `--` limit the diff to those files or directories, as in
 `leep diff REV -- crates/leep-cli docs/CLI.md`; `--path PATH` (repeatable)
-does the same. They are relative to the current directory, `..` included,
+does the same. The `--` can be left out: `leep diff src/main.rs` shows the
+uncommitted changes to that file, and `leep diff main src` what `main`'s
+head changed there. An argument is read as a revision first and as a path
+when no revision has that name (after two revisions or a path, only as a
+path); a path must then be in the working copy. A name that is both is the
+revision, with a note on stderr; `./NAME` or `-- NAME` means the path. An
+argument that is neither fails with exit 4. Without a revision, a path that
+the working copy does not have gets a note on stderr. Paths are relative to the current directory, `..` included,
 and `.` is the whole tree; they are plain paths, not globs. Renames are
 paired only among the paths shown, so a file moved in from outside them
 shows as added (git does the same). One path also narrows the server's
@@ -657,7 +675,14 @@ kept)`. Before the `diff:` line, each original the changeset names
 not carried: PATH differs (leep diff X; leep diff ID)` (or `PATH is
 identical-only (src/OWNERS)` where only identical changes carry, ADR
 0092), so a reviewer can compare the two and approve again
-([ADR 0089](adr/0089-review-verdicts-carry-across-client-rebases.md)). Once the ref
+([ADR 0089](adr/0089-review-verdicts-carry-across-client-rebases.md)). With
+more than 64 originals, or more than 16 that others reviewed, none carries
+and a `refused:` line gives the reason a land would: land the change with
+`leep land --squash`, whose changeset names none, and have that reviewed
+([ADR 0085](adr/0085-review-verdicts-carry-across-identical-rebases.md)).
+`leep reset` and `leep commit` are no way out: after a conflicted land the
+new commit names the originals again. A ref that requires no review refuses
+nothing, so status on it has no such line. Once the ref
 holds the changeset (the server's `on_refs` names it,
 [ADR 0087](adr/0087-review-requests-close-by-content.md)), the first line
 says `landed on main` instead of `not approved` and the exit status is 0:
@@ -717,6 +742,78 @@ becomes the session's base ([ADR 0095](adr/0095-coordination-state.md)).
 `leep land` prints `landing ID on REF` on stderr before it sends anything,
 and its `--json` answer names the ref in `target_ref`.
 
+### Landing with uncommitted changes
+
+A land sends only commits, so uncommitted changes do not stop it. They stay
+in the working copy, and stderr names them: `not landing 2 uncommitted
+changes: a.txt, new.txt`.
+
+- **The land fast-forwards:** no file changes.
+- **The server rebases it:** the working copy moves to the landed copy and
+  the uncommitted changes are carried along, as `leep sync` does. Where one
+  conflicts with what others landed, its file gets
+  [conflict markers](#conflict-markers). The exit code is still 0, because
+  the land is done. If the changes cannot be moved at all, a warning says
+  so and how to move them; the working copy stays as it was.
+- **The land conflicts:** it is refused with exit 5, naming the conflicting
+  and the uncommitted files. Nothing lands and no file changes, because the
+  resolution would mix the two. `leep stash`, then `leep land` again, writes
+  the markers.
+- **The base is already on the ref:** refused (exit 1), because only the
+  uncommitted changes are new. Commit them first.
+
+`--json` adds `uncommitted: {paths, conflicts, unmerged, error}` to the
+answer of a land that had some; `error` is null unless they could not be
+moved.
+
+### Landing a branch as one changeset
+
+```sh
+leep switch review/x
+leep land --squash --ref main -m "area: what" -m "Why."     # or -F FILE
+```
+
+lands the branch as one changeset whose files are exactly those of the
+branch's head. `--ref` and a message are required. The changeset is made on
+the server from the branch's diff against its merge base with the target,
+and has that base as its parent: it holds the branch's changes and nothing
+else. The working copy's files are not read, so a stale copy cannot change
+what lands. Before anything is made, it refuses:
+
+| Refusal | Exit | What to do |
+|---|---|---|
+| Uncommitted changes, or a merge, pick or conflict in progress | 1 or 5 | finish them, or `leep stash` |
+| Local commits that are not on the branch | 1 | `leep land --ref BRANCH`, run the checks |
+| The branch has commits this copy lacks | 1 | `leep sync`, look at them |
+| With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
+| The target has moved, and the two have merged each other, or the branch has more than 64 changesets | 5 | the same; the branch's own changes cannot be told from the target's |
+| The branch changes no file | 6 | nothing to land |
+
+Then it compares the new changeset with the branch's head, and lands it only
+if no file differs.
+
+- **Credit and provenance.** `Co-Authored-By` trailers of the branch's
+  commits are copied, once each. `--trailer`, `--author`, `--sign`, the
+  `agent.*` flags and `commit.trailers` work as for `leep commit`.
+- **If the target has moved on**, the server rebases the changeset, as for
+  any land, so nothing that landed meanwhile is undone. A note names the
+  base, the head it was rebased onto and what landed: its files are not the
+  ones the checks ran on. `--exact` refuses instead. If it conflicts, nothing
+  lands (exit 5): merge the target into the branch, as above.
+- **A cherry-picked change** from the target counts as the branch's own. If
+  the target has reverted it since, landing the branch brings it back, as
+  merging the branch would.
+- **Afterwards** the working copy is on the landed changeset and targets the
+  ref it landed on. The branch is left as it was.
+- **Running it again** is safe. After a lost answer it sends the same land
+  again, which cannot land twice; after a refusal for review it uses the same
+  changeset, as long as the branch, the target and the message are the same.
+- **Reviews do not carry over.** The changeset is new, and it does not name
+  the ones it replaces. On a ref that requires reviews, have the squash
+  itself approved; the refusal prints its id.
+
+`--json` adds `squashed: {ref, head, changeset}` to the land's answer.
+
 ### After a switch that failed
 
 When `leep switch NAME` fails, the working copy still targets the ref it was
@@ -772,6 +869,12 @@ its target ref. `leep --json status` carries the same in `on_target`,
 | No common ancestor | `base shares no history with main` | `false` | `null` | absent |
 | Server unreachable, or no such ref | (nothing) | `null` | `null` | absent |
 
+When the target is not `main` and some of the commits ahead are on `main`,
+the line says how many are not: `base is 11 commits ahead (1 not on main), 1
+commit behind review/x` after a rebase onto `main`, or `(all on main)`.
+`--json` has that count in `ahead_not_on_main`, absent when the target is
+`main`.
+
 The counts are generation differences from the merge base, exact for a
 linear history. `leep sync` moves the local commits onto the head in the
 last two cases.
@@ -782,6 +885,13 @@ naming the local commits it would leave behind. `--discard`, which needs
 `--no-rebase`, syncs anyway and prints the abandoned base's id on stderr;
 `leep checkout ID` returns to it and `leep branch NAME ID` keeps it, until
 then no ref points at it.
+
+`leep switch` and `leep checkout` print the same kind of note when they leave
+a commit that is on no branch, and the working copy remembers the last 50.
+`leep branch --left` lists those still on no branch, each with the command
+that returns to it (`--json`: `left`, with `id`, `target_ref`, `timestamp` and
+`subject`). A commit that `leep reset` or `sync --discard` dropped is not
+listed.
 
 ## Conflict markers
 
@@ -866,8 +976,11 @@ the same, or exactly what the server's own rebase of them onto the new head
 would have made, or keep both sides' lines where both only added lines at
 one place ([ADR 0089](adr/0089-review-verdicts-carry-across-client-rebases.md));
 the ids are only a hint, and the server checks content. The conflict report
-says so: other paths need review again. Any
-checkout, `sync`, `switch` or `reset --hard` forgets the land.
+says so: other paths need review again. Moving the
+working copy forgets the land: `checkout`, `switch` to an existing branch,
+`reset --hard`, or a `sync` that finds something new. A plain `reset`,
+`switch -c` at the same changeset and a `sync` with nothing to fetch keep it,
+so a commit made again after one of them names the same originals.
 
 A land the server replays onto a moved head gives the copy a new id and
 prints `Landed ID on REF (N attempts)` and then `rebased from ORIGINAL onto
@@ -1142,7 +1255,7 @@ silently go missing.
 | 8 | No server given outside a working copy | 1 | `--server URL` or `LEEP_SERVER` |
 | 9 | Nothing to commit | 6 | `leep status`; `leep land` for commits already made |
 | 10 | No commit message | 1 | `leep commit -m "area: what and why"` |
-| 11 | Land with uncommitted changes | 1 | `leep commit -m ...` or `leep stash`, then `leep land` |
+| 11 | Land when the only changes are uncommitted | 1 | `leep commit -m ...`, then `leep land` |
 | 12 | Land onto a ref that does not exist | 4 | `leep land --ref REF --create` |
 | 13 | Server error (5xx) | 3 | run the command again; report the request id if it persists |
 | 14 | Unknown revision | 4 | `leep refs`, `leep log` |
@@ -1197,7 +1310,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_SERVER` | Server URL; `--server` overrides it, and it overrides `.leep/config.json`. |
   | `LEEP_TOKEN` | Bearer token; `--token` overrides it, and it overrides the agent environment's token file, `.leep/config.json` and the stored login. |
   | `LEEP_AGENT_ENV` | The agent environment file to use instead of the working copy's `.leep/agent.json` (see "The agent environment"). |
-  | `LEEP_EXTRA_HEADERS` | Extra headers sent on every request, one `Name: value` per line (for a server behind a gateway such as Cloudflare Access: `CF-Access-Client-Id` and `CF-Access-Client-Secret`). A malformed line fails every command with a user error naming the line; values are never printed. The token's `Authorization` wins over one given here. |
+  | `LEEP_EXTRA_HEADERS` | Extra headers sent on every request, one `Name: value` per line (for a server behind a gateway such as Cloudflare Access: `CF-Access-Client-Id` and `CF-Access-Client-Secret`). They and the token go only to the server's address and to what it redirects to on the same host and port, http to https included. A redirect to any other address is not followed; the command fails and names it, which usually means the gateway wants a login because its service token is missing or expired. `leep upgrade` follows a release site's redirects to another host, without them. A malformed line fails every command with a user error naming the line; values are never printed. The token's `Authorization` wins over one given here. |
   | `LEEP_AUTHOR` | Author of new changesets; `--author` overrides it, and it overrides `leep config author` (see "Author of new changesets"). |
   | `LEEP_LAND_REQUIRE_REF` | `1` refuses a `leep land` without `--ref`; `0` allows it. Overrides `leep config land.require-ref` (see "Naming the ref of every land"). Recommended for agents. |
   | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION`, `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Provenance recorded by `commit` and `amend` (`agent.*` metadata). `LEEP_AGENT_SESSION` is also the session key every request sends as `Leep-Session` (see "Sessions"). When `LEEP_AGENT_SESSION` or `LEEP_AGENT_MODEL` is unset, `leep env set` can keep a value for it. |

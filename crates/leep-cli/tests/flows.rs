@@ -1302,6 +1302,7 @@ fn branch_args(name: &str, rev: Option<&str>) -> BranchArgs {
         rev: rev.map(Into::into),
         delete: false,
         force_delete: false,
+        left: false,
     }
 }
 
@@ -1311,6 +1312,7 @@ fn delete_args(name: &str, force: bool) -> BranchArgs {
         rev: None,
         delete: !force,
         force_delete: force,
+        left: false,
     }
 }
 
@@ -1536,6 +1538,27 @@ fn switch_notes_only_a_base_nothing_reaches() {
     branch::switch(&mut ctx, &switch_args("feature", false, None)).unwrap();
     branch::switch(&mut ctx, &switch_args("other", false, None)).unwrap();
     assert_eq!(ctx.wc.state.base, Some(other));
+
+    // Only the local commit was left on no branch, and it is remembered,
+    // until it has a branch.
+    let left: Vec<_> = ctx.wc.state.left_behind.iter().map(|l| l.id).collect();
+    assert_eq!(left, [local]);
+    let list = |json: bool| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_leep"));
+        cmd.current_dir(wc_dir.path()).env("LEEP_SERVER", &mock.url);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd.args(["branch", "--left"]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let text = list(false);
+    assert!(text.contains(&format!("leep checkout {local}")), "{text}");
+    assert!(text.contains("local"), "{text}");
+    assert!(list(true).contains(&local.to_string()));
+    branch::branch(&ctx, &branch_args("kept", Some(&local.to_string()))).unwrap();
+    assert!(!list(false).contains(&local.to_string()));
 }
 
 #[test]

@@ -23,7 +23,7 @@ impl Leep {
         }
     }
 
-    fn run(&self, dir: &Path, args: &[&str]) -> Output {
+    fn command(&self, dir: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
         for (k, _) in std::env::vars() {
             if k.starts_with("LEEP_") {
@@ -34,9 +34,12 @@ impl Leep {
             .env("LEEP_CACHE_DIR", self.cache.path())
             .env("LEEP_AUTHOR", "tester")
             .env("NO_COLOR", "1")
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        c
+    }
+
+    fn run(&self, dir: &Path, args: &[&str]) -> Output {
+        self.command(dir, args).output().unwrap()
     }
 
     fn ok(&self, dir: &Path, args: &[&str]) -> String {
@@ -74,6 +77,18 @@ fn diff_of_one_revision_is_its_own_change() {
     assert!(one.contains("-one\n+two\n"), "{one}");
     // `main` resolves like any revision, and a root diffs against nothing.
     assert_eq!(leep.ok(wc.path(), &["diff", "main"]), one);
+    // A name may have been meant as "against main"; an id or `@` is not.
+    let hint = |args: &[&str]| text(&leep.run(wc.path(), args).stderr).contains("`leep diff");
+    let id = second.to_string();
+    assert!(hint(&["diff", "main"]) && hint(&["diff", "main~0", "--stat"]));
+    for quiet in [
+        &["diff", &id[..12]][..],
+        &["diff", "@"],
+        &["diff", "main", "@"],
+        &["--json", "diff", "main"],
+    ] {
+        assert!(!hint(quiet), "{quiet:?}");
+    }
     let first = leep.ok(wc.path(), &["diff", &root.to_string()]);
     assert!(
         first.contains("--- /dev/null") && first.contains("+one"),
@@ -81,6 +96,79 @@ fn diff_of_one_revision_is_its_own_change() {
     );
     let out = leep.run(wc.path(), &["diff", "nope"]);
     assert_eq!(out.status.code(), Some(4), "{}", text(&out.stderr));
+}
+
+#[test]
+fn diff_takes_paths_where_no_revision_has_the_name() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let files = |a: &'static str| {
+        [
+            ("src/a.txt", a, FileKind::Regular),
+            ("docs/b.txt", "b\n", FileKind::Regular),
+        ]
+    };
+    let root = mock.seed(None, &files("one\n"), &[]);
+    mock.seed(Some(root), &files("two\n"), &[]);
+    let wc = init(&leep, &mock);
+    let w = wc.path();
+    std::fs::write(w.join("src/a.txt"), "mine\n").unwrap();
+    std::fs::remove_file(w.join("docs/b.txt")).unwrap();
+
+    let src = leep.ok(w, &["diff", "--", "src"]);
+    assert!(
+        src.contains("-two\n+mine\n") && !src.contains("b.txt"),
+        "{src}"
+    );
+    for args in [
+        &["diff", "src"][..],
+        &["diff", "src/"],
+        &["diff", "./src"],
+        &["diff", "src/a.txt"],
+    ] {
+        assert_eq!(leep.ok(w, args), src, "{args:?}");
+    }
+    assert_eq!(leep.ok(&w.join("src"), &["diff", "a.txt"]), src);
+    assert_eq!(leep.ok(&w.join("src"), &["diff", "."]), src);
+    // A deleted file is still a path, and several work at once.
+    assert!(leep.ok(w, &["diff", "docs/b.txt"]).contains("-b\n"));
+    let all = leep.ok(w, &["diff"]);
+    assert_eq!(leep.ok(w, &["diff", "src", "docs/b.txt"]), all);
+    assert_eq!(leep.ok(w, &["diff", "src", "docs", "src/a.txt"]), all);
+    // After a revision, a path limits that revision's own change.
+    assert_eq!(
+        leep.ok(w, &["diff", "main", "src"]),
+        leep.ok(w, &["diff", "main", "--", "src"])
+    );
+
+    // Neither a revision nor a path, and a revision after a path.
+    for args in [&["diff", "nope"][..], &["diff", "src", "main"]] {
+        let out = leep.run(w, args);
+        assert_eq!(out.status.code(), Some(4), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn diff_says_so_when_a_name_is_ambiguous_or_a_path_is_missing() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("main/a.txt", "one\n", FileKind::Regular)], &[]);
+    let wc = init(&leep, &mock);
+    let w = wc.path();
+    std::fs::write(w.join("main/a.txt"), "mine\n").unwrap();
+
+    let out = leep.run(w, &["diff", "main"]);
+    assert!(text(&out.stdout).contains("+one"), "the revision wins");
+    assert!(text(&out.stderr).contains("`leep diff -- main`"));
+    assert!(leep.ok(w, &["diff", "./main"]).contains("+mine"));
+
+    // Relative to the current directory, so this names main/main.
+    let out = leep.run(&w.join("main"), &["diff", "--", "main"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty());
+    let err = text(&out.stderr);
+    assert!(err.contains("has no main/main"), "{err}");
 }
 
 #[test]
@@ -946,4 +1034,63 @@ fn verdicts_take_a_request_number_and_its_ref() {
             .code(),
         Some(4)
     );
+}
+
+#[test]
+fn commit_and_amend_read_the_message_from_a_file_or_stdin() {
+    use std::io::Write;
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "one\n", FileKind::Regular)], &[]);
+    let wc = init(&leep, &mock);
+    let w = wc.path();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("msg");
+    let file = file.to_str().unwrap();
+    let message = |id: &str| {
+        mock.data.lock().unwrap().changesets[&id.trim().parse().unwrap()]
+            .message
+            .clone()
+    };
+
+    std::fs::write(w.join("a.txt"), "two\n").unwrap();
+    for (bad, why) in [(None, "cannot read"), (Some("\n \n"), "is empty")] {
+        if let Some(body) = bad {
+            std::fs::write(file, body).unwrap();
+        }
+        let out = leep.run(w, &["commit", "-F", file]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains(why), "{}", text(&out.stderr));
+    }
+    let text_in = "cli: x\n\n# kept\nwhy\n\n";
+    let kept = "cli: x\n\n# kept\nwhy";
+    std::fs::write(file, text_in).unwrap();
+    let out = leep.run(w, &["commit", "-F", file, "-m", "no"]);
+    assert_eq!(out.status.code(), Some(2));
+    let id = leep.ok(w, &["commit", "-F", file]);
+    assert_eq!(message(&id), kept);
+
+    std::fs::write(file, "better\n").unwrap();
+    let id = leep.ok(w, &["amend", "-F", file]);
+    assert_eq!(message(&id), "better");
+
+    // A message file among the changes is committed, as any new file is.
+    std::fs::write(w.join("msg"), text_in).unwrap();
+    let out = leep.run(w, &["commit", "-F", "msg"]);
+    assert!(out.status.success());
+    assert!(text(&out.stderr).contains("records it too"));
+
+    std::fs::write(w.join("a.txt"), "three\n").unwrap();
+    let mut child = leep
+        .command(w, &["commit", "-F", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(text_in.as_bytes()).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(message(&text(&out.stdout)), kept);
 }

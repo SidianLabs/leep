@@ -226,11 +226,11 @@ way.
 | `signature-v1` / `rebased-origin-v1` | attestations and server rebase links, keyed per (changeset, key) and per copy; not pure functions of the changeset, so written by `put_signature` and `rebase` rather than derived | signed-changeset listing and the land policy |
 | `review-v1` | review verdicts, keyed per (changeset, reviewer name) (`Hash::of_object("review", id‖name)`); attestations written by `put_review`, last write wins, listed with one lookup per reviewer (write tokens without `"review": false`) | review listing and the review land policy |
 | `review-source-v1` | which token posted a review for a named principal and the `source` it gave (`ReviewSource { via, source, timestamp }`), keyed as `review-v1` is; written by `put_review_source` beside the review (ADR 0063) | `source` and `via` in review listing, the audit trail |
-| `delegated-reviewer-v1` | a delegated identity that posted a review here (`DelegatedReviewer { name, expires, jti }`), keyed by a hash of its name; written by `note_delegated_reviewer` when its verdict is stored, keeping the later expiry (ADR 0119) | the review service's list of delegated reviewers whose verdicts it reads |
+| `delegated-reviewer-v1` | a delegated identity that posted a review here (`DelegatedReviewer { name, expires, jti }`), keyed by a hash of its name; written by `note_delegated_reviewer` when its verdict is stored, keeping the later expiry, and removed after the token expired (ADR 0119) | the review service's list of delegated reviewers whose verdicts it reads |
 | `created-by-v1` | the token that first stored a changeset (`CreatedBy { principal, timestamp }`), keyed by changeset id; written in the changeset's own store write by an authenticated `POST /v1/changesets`, never replaced (ADR 0086) | `created_by` in `GET /v1/changesets/{id}`, `leep show` and review request listings |
 | `check-v1` | the newest result of one CI check on a changeset (`Check { check, outcome, by, url, summary, timestamp }`), keyed per (changeset, check name) (`Hash::of_object("check", id‖name)`); attestations written by `put_check`, last write wins, never carried across rebases, listed with one lookup per known check name (the checks policy's and every token's allow-list) (ADR 0091) | check listing, promotion of `green/<ref>`, red state and catch-up |
 | `last_merge-v1` | generation of the nearest merge on the first-parent chain (0 if none); a row, or a value in a derived segment (ADR 0105) | lets `merge_base` answer from skiplists when no merge sits above the first-parent common ancestor |
-| `blob-claim-v1` / `blob-condemned-v1` / `blob-rescue-v1` / `blob-doom-v1` / `blob-doom-seen-v1` | per blob hash, 8-byte big-endian unix seconds (doom adds a state byte; doom-seen is the condemnation time then when a collect first saw the blob deleted); GC bookkeeping, not derived from changesets: claims by uploads and dedup checks, condemnation by `gc condemn`, rescue by uploads of a condemned blob, doom and doom-seen by `gc collect`, which prunes a deleted blob's condemnation, rescue, doom and doom-seen rows 30 days after the delete; `gc condemn` deletes claims older than its grace plus fence, which that run already ignores (ADR 0012) | blob garbage collection and the server's missing-blob checks |
+| `blob-claim-v1` / `blob-condemned-v1` / `blob-rescue-v1` / `blob-doom-v1` / `blob-doom-seen-v1` | per blob hash, 8-byte big-endian unix seconds (doom adds a state byte; doom-seen is the condemnation time then when a collect first saw the doom say deleted); GC bookkeeping, not derived from changesets: claims by uploads and dedup checks, condemnation by `gc condemn`, rescue by uploads of a condemned blob, doom and doom-seen by `gc collect`, which also writes doom *deleted* where a dead run left *deleting*, for a blob that was rescued since and for one that is gone, with or without an upload of it, and prunes all four of these rows 30 days after it first saw that doom; `gc condemn` deletes claims older than its grace plus fence, which that run already ignores (ADR 0012) | blob garbage collection and the server's missing-blob checks |
 | `history-tree-v4` | the changeset's history pack (ADR 0045): the nodes of a tree parallel to `root_tree` recording for each path (including deleted ones) the newest changesets that changed it, as written by this changeset's derivation, and the address of its root. A pack is cut into parts of about 16 KB; this value is part 0 and `history-node-v4` rows hold the rest. Nodes are addressed by (writer, part, index) and name changesets through a table per part, so the hundreds of nodes a merge rewrites name its few dozen ids once; nodes of more than 64 entries are stored as content-defined chunks so an edit rewrites one chunk (ADR 0027), and a changed node, chunk or chunk list is stored as a patch on an earlier whole version that names the entries it replaces by position (ADR 0037). Built from the first parent's tree plus the spines of changed paths, and at merges the paths where the second parent's history differs from the merge base's (another parent's from the first's, for octopus or unrelated merges) (ADR 0013). A row, or a value in a derived segment (ADR 0104) | path log, `last-change` |
 | `log-filter-v1` | per changeset at first-parent depth `d`: for each level `j ≤ tz(d)`, the 64-bit fingerprints of the authors, `extra` keys and `agent.model`/`agent.session` values of everything reachable from it but not from its first-parent ancestor `2^j` up (side branches included); lower-cased author names by fingerprint in `log-filter-name-v1` (ADR 0047); a row, or a value in a derived segment (ADR 0105) | `log` with `author`/`extra` filters and no path |
 | `blame-v2` | per (changeset, path), keyed `Hash::of_object("blame", id‖path)`: the postcard `(path, lines)` of a complete blame, following renames and merged branches (ADR 0065; the retired `blame` followed first parents only) | blame |
@@ -1302,7 +1302,13 @@ changeset of the ref's unlanded stack, through a `review_for` token; it
 recognises its own reviews by their `source` and never changes one a
 person posted directly, and keeps no record, so a failure is made good by
 the next poll. The review gate of ADR 0011 then holds without a second
-approval.
+approval. With `--github-pulls` and `--github-checks`
+([ADR 0114](adr/0114-github-native-sync.md)) the mirror also opens, updates
+and closes (on landing or deletion) a pull request for each pushed prefix
+ref, owning only those carrying its body marker, and posts the finished
+GitHub check runs and statuses of each pushed commit as Leep checks
+(`github.<name>`) on its changeset. Each ref is asked about less often the
+longer nothing changes, under a cap on requests per hour.
 
 **Rebase onto** (`POST /v1/refs/{name}/rebase-onto`, the server half of
 ADR 0062's replay; the mirror half is not built yet). It queues on the
@@ -1507,7 +1513,8 @@ name, since the changeset sweep can delete changesets (ADR 0026, ADR 0039,
 issue #155). A restore copies the pool's own tombstones, if any. A read
 decodes the chain iteratively and checks the result against its hash. GC
 deletes a packed object by appending a tombstone; the next full repack leaves
-it out. A store reads a pack published by another process on its next miss
+it out. Having removed its copies, a delete looks at the packs once more, for
+one a repack running beside it published meanwhile (ADR 0029). A store reads a pack published by another process on its next miss
 (ADR 0070): the view records stamps of `packs/` (inode, modification time)
 and of the retired record and the tombstones file, taken before its scan,
 and a miss `stat`s all three and rescans only if one changed, or if the view is unconfirmed (its
@@ -1772,8 +1779,9 @@ tokens-file entry (claim `fr`) is narrowed again by that entry on every
 request and stops when the entry is gone, expired or loses `spawn`.
 Revocation is the tokens file's `signed.revoked` list; the
 `agent_identities` table of migration 0012 is no longer used. Ref patterns are enforced at land, ref CAS and checks post; path
-scopes at land and ref CAS, over the changesets the caller's lineage
-created. Spawns and revokes are `agent.*` events.
+scopes at land and ref CAS, over the changesets created under the
+caller's root, so a scope holds for a root and everything it spawns
+([ADR 0126](adr/0126-path-scopes-hold-for-a-root.md)). Spawns and revokes are `agent.*` events.
 
 **Signed changesets** ([ADR 0010](adr/0010-signed-changesets.md)). A changeset's
 id covers its whole encoding, so a signature cannot live inside it. Ed25519
@@ -2033,6 +2041,16 @@ checked. Today's `/v1` paths keep serving the default repository and every
 endpoint is also served under `/v1/repos/{repo}/...`. Authorization becomes a
 function of principal and repository behind one `Authorizer` seam, and
 `derived` is not partitioned by repository.
+
+**Builds and tests on shared runners** (M8, proposed in
+[ADR 0124](adr/0124-builds-and-tests-on-shared-runners.md), not implemented).
+Agents keep small sparse checkouts, and shared machines with warm caches build
+and test. A `runs` table in the metadata store would be the queue (the events
+feed may drop, so it only says when to look), runners would hold each run by
+lease, and results of changesets a ref holds would be posted as check results
+(ADR 0091). Runners execute code agents wrote, so each job would run in a
+sandbox with no token and no route to the server, and could not write to a
+cache another run reads. Nothing would be added to the land path.
 
 Storage is the cost that grows fastest with history: every blob and tree
 node is stored whole, so imported git/git takes 8.7 GB of objects against a

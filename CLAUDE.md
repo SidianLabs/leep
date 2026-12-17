@@ -68,7 +68,7 @@ For leaks, slow drift and long-history bugs, run a soak (`docs/OPERATIONS.md`,
 - Delete a ref, change server settings or required checks, or land anything
   that touches auth, credentials or tokens, without the maintainer's
   agreement ([docs/PRODUCT.md](docs/PRODUCT.md), "How work is reviewed").
-- Squash with `leep reset` on a stale base (see "Working in Leep").
+- Squash by hand with `leep reset` on a stale base (see "Working in Leep").
 - Edit `CHANGELOG.md` in a change. Add a fragment,
   `changelog.d/<area>-<desc>.md`, instead (`changelog.d/README.md`,
   ADR 0088); only the maintainer runs `scripts/changelog-assemble.sh`.
@@ -91,7 +91,25 @@ means the Leep ref unless it says GitHub. The flow, in full in
    there is one, with `Landed as <sha>`. Delete the review ref
    (`leep branch -D`) only when the maintainer agrees.
 
-**Squash hazard.** Squash with `leep reset` + `leep commit` only when the
+**Squashing.** Use `leep land --squash` (`docs/CLI.md`, "Landing a branch as
+one changeset"):
+
+```sh
+leep switch review/<area>-<desc>
+leep land --squash --ref main -F message.txt    # or -m "<area>: <what>" -m "<why>"
+```
+
+It checks everything the manual steps below check, before it makes
+anything, and it works from the review ref's own changes, so it cannot
+revert what landed on `main` since. If `main` had moved, the server rebases
+the squash and a note says so: the landed files are then not the ones your
+checks ran on, so run the checks for what you touched again on the landed
+changeset. `--exact` refuses instead. Use `--exact` for any change to gc, land, a store
+backend or the ref log; the server's rebase is fine for the rest. On exit 5 nothing landed:
+`leep merge main`, land on the review ref, run the checks, try again.
+
+**Squashing by hand** is the fallback, for a `leep` without `--squash`.
+Squash with `leep reset` + `leep commit` only when the
 stack's base (the newest `main` changeset in the review ref's history)
 equals the current `main` head, checked explicitly. Otherwise
 `leep merge main`, land again on the review ref, wait for CI to pass

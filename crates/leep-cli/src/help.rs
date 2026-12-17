@@ -21,16 +21,18 @@ Examples:
 pub const DIFF: &str = "\
 Examples:
   leep diff                             # uncommitted changes
+  leep diff src docs/x.md               # only these paths (relative to here)
   leep diff 2a954d8ef7c7                # what one changeset changed (against its first parent)
   leep diff main feature                # two revisions, computed on the server
   leep diff 2a954d8e 30f9056d --no-renames
   leep diff --stat main feature         # per-file line counts, as git diff --stat
-  leep diff 2a954d8e -- src docs/x.md   # only these paths (relative to here)";
+  leep diff 2a954d8e -- src docs/x.md   # after --, everything is a path";
 
 pub const COMMIT: &str = "\
 Examples:
   leep commit -m \"parse: accept empty input\"
   leep commit -m \"cli: x\" -m \"Why it changed.\"   # repeated -m: paragraphs, blank line between
+  leep commit -F ../message.txt         # the message from a file; `-F -` reads stdin
   leep commit src/parse docs/parse.md -m \"parse: accept empty input\"   # only these paths
   id=$(leep commit -m wip)              # the full id is printed on stdout
   leep commit -m \"retry on 503\" --agent-model M --agent-session S
@@ -43,8 +45,10 @@ Examples:
   leep land                             # onto the working copy's target ref
   leep land --ref release/1.0
   leep land --ref feature/x --create    # the ref does not exist yet
+  leep land --squash --ref main -m \"cli: x\" -m \"Why.\"   # the branch as one changeset
 After a `leep switch` that failed, a land must name its ref. With
 LEEP_LAND_REQUIRE_REF=1 or `leep config land.require-ref true`, always.
+Uncommitted changes are not landed; they stay in the working copy.
 Exit 5 means conflicts: resolve them, `leep commit`, then `leep land` again.
 That commit records the changesets it replaces in `leep.rebased_from`.";
 
@@ -158,6 +162,15 @@ Kept in .leep/agent.json (or the file LEEP_AGENT_ENV names). It holds the
 session key and model, and only the path of a token file: the token itself
 stays in an owner-only file outside the working copy. Flags and LEEP_AGENT_SESSION,
 LEEP_AGENT_MODEL and LEEP_TOKEN still win over it.";
+
+pub const COMPLETIONS: &str = "\
+Examples:
+  leep completions bash > ~/.local/share/bash-completion/completions/leep
+  leep completions zsh > ~/.zfunc/_leep      # with fpath+=~/.zfunc before compinit
+  leep completions fish > ~/.config/fish/completions/leep.fish
+  leep completions powershell >> $PROFILE
+Run it again after upgrading leep. It completes commands and options, the
+global ones too, but not branch names.";
 
 pub const CONFIG: &str = "\
 Examples:
@@ -370,7 +383,15 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     ),
     (
         "Admin",
-        &["undo", "auth", "keygen", "config", "cache", "upgrade"],
+        &[
+            "undo",
+            "auth",
+            "keygen",
+            "config",
+            "cache",
+            "completions",
+            "upgrade",
+        ],
     ),
 ];
 

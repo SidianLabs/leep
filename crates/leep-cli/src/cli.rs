@@ -11,9 +11,10 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::cache::Cache;
 use crate::client::Client;
 use crate::commands::{
-    agent, amend, auth, bisect, branch, cache as cache_cmd, checkout, checks, commit, config,
-    context, diff, env, history, init, keygen, land, merge, note, pick, rebase, reflog, reset,
-    resolve, restore, review, search, session, stash, status, upgrade, watch, Ctx, Remote,
+    agent, amend, auth, bisect, branch, cache as cache_cmd, checkout, checks, commit, completions,
+    config, context, diff, env, history, init, keygen, land, merge, note, pick, rebase, reflog,
+    reset, resolve, restore, review, search, session, squash, stash, status, upgrade, watch, Ctx,
+    Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -54,6 +55,15 @@ pub struct Cli {
     pub color: term::ColorChoice,
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// `leep land`, and with `--squash` what the one changeset is made with.
+#[derive(clap::Args, Debug)]
+pub struct LandCmd {
+    #[command(flatten)]
+    pub land: land::LandArgs,
+    #[command(flatten)]
+    pub squash: squash::SquashArgs,
 }
 
 #[derive(Subcommand, Debug)]
@@ -102,7 +112,7 @@ pub enum Command {
     Revert(pick::RevertArgs),
     /// Land the current changeset on the target ref.
     #[command(after_help = help::LAND)]
-    Land(land::LandArgs),
+    Land(LandCmd),
     /// Move to the head of the target ref, keeping uncommitted work.
     #[command(after_help = help::SYNC)]
     Sync(checkout::SyncArgs),
@@ -185,6 +195,9 @@ pub enum Command {
     /// in each shell.
     #[command(after_help = help::ENV)]
     Env(env::EnvArgs),
+    /// Print a shell completion script.
+    #[command(after_help = help::COMPLETIONS)]
+    Completions(completions::CompletionsArgs),
     /// Make, list and revoke the child identities of agents you start.
     #[command(subcommand, after_help = help::AGENT)]
     Agent(agent::AgentCmd),
@@ -202,10 +215,18 @@ pub fn command() -> clap::Command {
     help::decorate(Cli::command())
 }
 
-pub fn main() -> ExitCode {
+/// `checkout` is the base of the checkout the binary was built in, if any.
+pub fn main(checkout: Option<&str>) -> ExitCode {
     // Before parsing: flags that read LEEP_AGENT_* see the file's values.
     crate::agent_env::apply();
+    let version = leep_core::build::describe(
+        env!("CARGO_PKG_VERSION"),
+        option_env!("LEEP_BUILD_SOURCE"),
+        option_env!("LEEP_BUILD_DATE"),
+        checkout,
+    );
     let parsed = command()
+        .version(&*version.leak())
         .try_get_matches_from(join_wait_values(std::env::args_os().collect()))
         .and_then(|m| Cli::from_arg_matches(&m));
     let cli = match parsed {
@@ -544,6 +565,9 @@ fn run_with(
     if let Command::Config(args) = &cli.command {
         return config::run(args, cli.json);
     }
+    if let Command::Completions(args) = &cli.command {
+        return completions::run(args);
+    }
     if let Command::Env(args) = &cli.command {
         return env::run(args, cli.json);
     }
@@ -737,6 +761,7 @@ fn run_with(
         | Command::Config(_)
         | Command::Auth(_)
         | Command::Env(_)
+        | Command::Completions(_)
         | Command::Whoami
         | Command::Upgrade(_) => {
             unreachable!("handled above")
@@ -756,8 +781,12 @@ fn run_with(
         Command::CherryPick(a) => pick::cherry_pick(&mut ctx, a),
         Command::Revert(a) => pick::revert(&mut ctx, a),
         Command::Land(a) => {
-            land::check_ref_named(&ctx.wc, a)?;
-            land::run(&mut ctx, a)
+            land::check_ref_named(&ctx.wc, &a.land)?;
+            if a.squash.squash {
+                squash::run(&mut ctx, a.land.target_ref.as_deref(), &a.squash)
+            } else {
+                land::run(&mut ctx, &a.land)
+            }
         }
         Command::Sync(a) => checkout::sync(&mut ctx, a),
         Command::Branch(a) => branch::branch(&ctx, a),

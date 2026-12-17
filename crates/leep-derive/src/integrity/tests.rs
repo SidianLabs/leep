@@ -889,6 +889,44 @@ async fn search_rows_are_recomputed_from_blobs_and_trees() {
     assert_clean(&w).await;
 }
 
+/// Every version of a directory is checked against all of its files. Reading
+/// their rows one at a time made `verify` of a 10,000-changeset soak take an
+/// hour, nearly all of it round trips.
+#[tokio::test]
+async fn checking_a_large_directory_reads_its_files_rows_together() {
+    const FILES: usize = 120;
+    const VERSIONS: usize = 10;
+    let budget = leep_testkit::budget::Budget::new(
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let r = Repo::new(budget.clone(), budget.clone());
+    let files: Vec<(String, String)> = (0..FILES)
+        .map(|i| (format!("d/f{i}.txt"), format!("words of file {i}\n")))
+        .collect();
+    let all: Vec<(&str, Option<&[u8]>)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), Some(t.as_bytes())))
+        .collect();
+    let mut tip = commit(&r, &[], &all).await;
+    for v in 0..VERSIONS {
+        let text = format!("version {v} of the first file\n");
+        tip = commit(&r, &[tip], &[("d/f0.txt", Some(text.as_bytes()))]).await;
+        r.search(tip, &SearchQuery::new("version")).await.unwrap();
+    }
+    r.meta().cas_ref("main", None, Some(tip)).await.unwrap();
+    budget.start();
+    let report = verify(&r, &full(), &Quiet).await.unwrap();
+    let used = budget.stop();
+    assert!(report.problems.is_empty(), "{:#?}", report.problems);
+    assert!(report.derived["tree-trigrams-v2"].checked >= VERSIONS as u64);
+    let calls = used.kind_calls("blob-trigrams-v2");
+    assert!(
+        calls < (4 * VERSIONS) as u64,
+        "{calls} reads of blob rows for {VERSIONS} versions of one directory of {FILES} files"
+    );
+}
+
 #[tokio::test]
 async fn blame_rows_must_match_the_file() {
     let w = world().await;

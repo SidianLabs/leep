@@ -53,6 +53,8 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 libc = "0.2"
 
 [dev-dependencies]
+# A bucket a test can act in the middle of; what leep-store uses.
+object_store = "0.14"
 leep-derive = { workspace = true, features = ["test-hooks"] }
 leep-testkit.workspace = true
 # Paused clocks in tests, so no bound is measured on the wall.

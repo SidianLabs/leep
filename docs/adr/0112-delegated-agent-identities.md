@@ -68,11 +68,16 @@ descendants, revoked and expired ones too, with a `state`.
 **Scopes.** Ref patterns are enforced at `POST /v1/land` (the target ref),
 ref CAS and `rebase-onto` (`POST /v1/refs/{name}`) and checks post (some
 ref the poster's patterns match must hold the changeset; green refs are
-promoted only for policy refs it covers). Path scopes are enforced at land
-and ref CAS over the changesets the new head brings that the caller or one
+promoted only for policy refs it covers). Path scopes are enforced at land,
+ref CAS and, since 2026-12-17, the base of a `rebase-onto`, over the
+changesets the new head brings that the caller or one
 of its descendants created (the `created-by` record, ADR 0086): the walk
 from the head stops at any other creator's changeset, which is work already
-on the server that this caller did not write. A merge the caller made may
+on the server that this caller did not write. A copy the server made by
+rebasing counts as its original's creator's until some ref holds it
+(amended 2026-12-17). Since [0126](0126-path-scopes-hold-for-a-root.md)
+the unlanded work of every identity under the caller's root counts too. A
+merge the caller made may
 take a path unchanged from one of its other parents. Refusals are 403
 `out_of_scope` and name the identity, the scope and the path or ref.
 
@@ -107,7 +112,7 @@ which is why a name, once used, is never used again (409).
   whose root entry may still write, review and spawn is a reviewer like a
   tokens-file entry (`ReviewService::all_reviewers`, read on every
   judgement, so a revoke counts at once). Its verdicts are looked up in
-  batches; at most 4096 delegated reviewers are considered. Who may
+  batches, for every live delegated reviewer (amended 2026-12-17). Who may
   approve whose changeset across a lineage (not its own, its ancestors'
   or its descendants') is ADR 0113's rule.
 - Tokens-file names may no longer contain `/`, which is reserved for

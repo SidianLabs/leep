@@ -250,6 +250,15 @@ impl Repo {
                 continue;
             }
             let Some(id) = self.lazy.origin(&tree) else {
+                if let Some(id) = self.lost_origin(tree).await? {
+                    // From stored trees: a chain started from a cached root
+                    // leaves out what it inherits, such as this node.
+                    let derived = Box::pin(self.derive_tree_with(id, false, true)).await?;
+                    if let Some(n) = derived.chain.get(&tree) {
+                        out.insert(tree, n.clone());
+                    }
+                    chains.insert(id, derived.chain);
+                }
                 continue;
             };
             if let std::collections::hash_map::Entry::Vacant(e) = chains.entry(id) {
@@ -273,6 +282,73 @@ impl Repo {
             chains.insert(id, derived.chain);
         }
         Ok(out)
+    }
+
+    /// A changeset with an unstored tree that holds `tree`, for a node the
+    /// store lacks and the origin maps no longer know. A changeset's root
+    /// can stay cached long after the entry of a directory it inherits from
+    /// an unstored ancestor was pushed out. Whoever asks for the node has
+    /// just read the directories above it, so this climbs from it through
+    /// the cached nodes to one whose origin is known, at the latest the root
+    /// the read began with ([`Repo::note_root`]). Scans the node caches,
+    /// which only this rare miss and a damaged store pay for.
+    async fn lost_origin(&self, tree: Hash) -> Result<Option<ChangesetId>> {
+        let mut seen = std::collections::HashSet::from([tree]);
+        let mut level = seen.clone();
+        let mut tried = std::collections::HashSet::new();
+        while !level.is_empty() {
+            let mut above = self.cached_holders(&level);
+            above.retain(|h| seen.insert(*h));
+            for h in &above {
+                let Some(id) = self.lazy.origin(h).filter(|id| tried.insert(*id)) else {
+                    continue;
+                };
+                // Below a stored root every node is stored: one that is not
+                // is damage, which must stay visible.
+                let root = match self.root_tree(id).await {
+                    Ok(root) => root,
+                    Err(Error::NotFound(_)) => continue,
+                    Err(e) => return Err(e),
+                };
+                if self.read_tree_stored_opt(root).await?.is_none() {
+                    return Ok(Some(id));
+                }
+            }
+            level = above;
+        }
+        Ok(None)
+    }
+
+    /// The cached directories that name one of `trees` as a subdirectory.
+    fn cached_holders(
+        &self,
+        trees: &std::collections::HashSet<Hash>,
+    ) -> std::collections::HashSet<Hash> {
+        let names_one = |n: &TreeNode| {
+            n.entries
+                .values()
+                .any(|e| matches!(e, leep_core::TreeEntry::Dir { tree } if trees.contains(tree)))
+        };
+        let mut out = std::collections::HashSet::new();
+        let nodes = self.lazy.nodes.entries();
+        out.extend(
+            nodes
+                .iter()
+                .filter(|(_, n, _)| names_one(n))
+                .map(|(h, ..)| *h),
+        );
+        let views = self.trees.entries();
+        out.extend(
+            (views
+                .iter()
+                .filter(|(_, v, _)| v.dirs().any(|t| trees.contains(&t))))
+            .map(|(h, ..)| *h),
+        );
+        if let Some(m) = &self.node_memo {
+            let nodes = m.derived_nodes();
+            out.extend(nodes.iter().filter(|(_, n)| names_one(n)).map(|(h, _)| *h));
+        }
+        out
     }
 
     /// The nodes among `trees` known not to be stored, so not worth asking

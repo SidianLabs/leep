@@ -19,11 +19,12 @@ use super::{print_json, Ctx};
 use crate::client::new_land_id;
 use crate::client::LogQuery;
 use crate::error::{exit, CliError, ErrorKind, Result};
-use crate::fmt::short;
+use crate::fmt::{plural, short};
 use crate::markers::{explain, relabel, Labels};
 use crate::materialize::{materialize, write_file};
+use crate::overlay;
 use crate::state::{PendingLand, ResolvingLand, WorkCopy, RACY_MTIME_NS};
-use crate::status::status;
+use crate::status::{status, Status};
 
 #[derive(Args, Debug)]
 pub struct LandArgs {
@@ -69,7 +70,7 @@ fn refuse_after_failed_switch(wanted: &str, target: &str) -> CliError {
 
 /// The answer as `--json` prints it, with the ref added: the server's answer
 /// does not name it.
-fn land_json(resp: &LandResponse, target_ref: &str) -> Result<serde_json::Value> {
+pub(super) fn land_json(resp: &LandResponse, target_ref: &str) -> Result<serde_json::Value> {
     let mut v = serde_json::to_value(resp)?;
     v["target_ref"] = target_ref.into();
     Ok(v)
@@ -97,30 +98,43 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             .with_hint("record your changes first: `leep commit -m \"what and why\"`")
     })?;
     let st = status(&ctx.wc)?;
-    if !st.is_clean() {
-        st.refuse_conflicts()?;
-        return Err(CliError::user(
-            "working copy has uncommitted changes; a land sends only commits",
-        )
-        .with_hint(
-            "`leep status` lists them; `leep commit -m \"what and why\"` records them (or \
-             `leep stash` sets them aside), then `leep land` again",
-        ));
-    }
+    st.refuse_conflicts()?;
     let target_ref = args
         .target_ref
         .clone()
         .unwrap_or_else(|| ctx.wc.config.target_ref.clone());
+    let dirty = !st.is_clean();
+    if dirty {
+        refuse_if_only_uncommitted(ctx, base, &target_ref)?;
+    }
     if !ctx.json {
         eprintln!("landing {} on {target_ref}", short(base));
+        if dirty {
+            eprintln!("{}", not_landing_line(&st));
+        }
     }
     let (resp, created) = land_creating(ctx, base, &target_ref, args.create)
         .map_err(|e| review_guidance(ctx, e, &target_ref))?;
     if created {
         eprintln!("created ref {target_ref}");
     }
+    if let (true, LandResponse::Conflicts { conflicts, .. }) = (dirty, &resp) {
+        return Err(conflict_while_dirty(&st, conflicts, &target_ref));
+    }
+    let carried = match &resp {
+        LandResponse::Landed {
+            landed,
+            rebased: true,
+            ..
+        } if dirty && *landed != base => Some(carry(ctx, &st, *landed, &target_ref)),
+        _ => None,
+    };
     if ctx.json {
-        print_json(&land_json(&resp, &target_ref)?)?;
+        let mut v = land_json(&resp, &target_ref)?;
+        if dirty {
+            v["uncommitted"] = uncommitted_json(&st, carried.as_ref());
+        }
+        print_json(&v)?;
     }
     match resp {
         LandResponse::Landed {
@@ -128,7 +142,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             rebased,
             attempts,
         } => {
-            if rebased {
+            if rebased && !dirty {
                 materialize(ctx, landed, false)?;
             }
             if ctx.wc.state.resolving.take().is_some() {
@@ -143,15 +157,26 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 for line in landed_lines(landed, base, rebased, &target_ref, attempts, onto) {
                     outln!("{line}");
                 }
-                if let Some(line) = landed_session(ctx, base)
-                    .and_then(|key| session_of(ctx, &key))
-                    .and_then(|s| session_ended_line(&s, base, landed))
-                {
+                if let Some(Ok(plan)) = &carried {
+                    outln!("Your uncommitted changes were carried over.");
+                    super::checkout::report_conflicts(
+                        landed,
+                        &plan.conflicts,
+                        &plan.unmerged,
+                        &target_ref,
+                    );
+                }
+                if let Some(line) = session_line(ctx, base, landed) {
                     outln!("{line}");
                 }
                 if let Some(line) = still_targets_line(&ctx.wc.config.target_ref, &target_ref) {
                     eprintln!("{line}");
                 }
+            }
+            // The land is done and cannot be taken back, so this is a
+            // warning: a failure would read as "it did not land".
+            if let Some(Err(e)) = &carried {
+                eprintln!("{}", not_carried_text(e, base, landed));
             }
             Ok(0)
         }
@@ -232,6 +257,109 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
     }
 }
 
+/// Landing nothing while files are uncommitted means the commit was
+/// forgotten. "Landed" would then be true of the base and false of the work.
+fn refuse_if_only_uncommitted(ctx: &Ctx, base: ChangesetId, target_ref: &str) -> Result<()> {
+    // A land that got no answer may have put the base there itself; sending
+    // it again is how its answer is found.
+    let resending = ctx
+        .wc
+        .state
+        .pending_land
+        .as_ref()
+        .is_some_and(|p| p.changeset == base && p.target_ref == target_ref);
+    if resending {
+        return Ok(());
+    }
+    let Some(head) = ctx.client.get_ref(target_ref)?.target else {
+        return Ok(());
+    };
+    if head != base && !overlay::contained_in(ctx, base, head)? {
+        return Ok(());
+    }
+    Err(CliError::user(format!(
+        "nothing to land: {} is already on {target_ref}, and your changes are uncommitted; \
+         a land sends only commits",
+        short(base)
+    ))
+    .with_hint(
+        "`leep status` lists them; `leep commit -m \"what and why\"` records them, \
+         then `leep land` again",
+    ))
+}
+
+/// Most uncommitted files a message names before it only counts them.
+const MAX_NAMED: usize = 5;
+
+fn named<'a>(paths: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let n = paths.len();
+    let mut out = paths.take(MAX_NAMED).collect::<Vec<_>>().join(", ");
+    if n > MAX_NAMED {
+        out.push_str(&format!(" and {} more", n - MAX_NAMED));
+    }
+    out
+}
+
+fn not_landing_line(st: &Status) -> String {
+    format!(
+        "not landing {}: {}",
+        plural(st.entries.len(), "uncommitted change"),
+        named(st.entries.iter().map(|e| e.path.as_str()))
+    )
+}
+
+/// A conflicted land rewrites the working copy with markers to resolve, and
+/// the commit that follows would take the uncommitted files along. Nothing
+/// has landed, so leave everything as it is.
+fn conflict_while_dirty(st: &Status, conflicts: &[Conflict], target_ref: &str) -> CliError {
+    CliError::conflict(format!(
+        "cannot land cleanly on {target_ref}: conflicts in {}. Nothing landed and no file was \
+         changed, because resolving them here would mix in your uncommitted changes ({})",
+        named(conflicts.iter().map(|c| c.path.as_str())),
+        named(st.entries.iter().map(|e| e.path.as_str()))
+    ))
+    .with_hint(
+        "`leep stash` sets them aside (or `leep commit` records them), then `leep land` again \
+         writes the conflicts to resolve; `leep stash pop` brings them back",
+    )
+}
+
+/// Move the uncommitted changes onto `landed`, the server's rebased copy of
+/// the base, as `sync` does.
+fn carry(
+    ctx: &mut Ctx,
+    st: &Status,
+    landed: ChangesetId,
+    target_ref: &str,
+) -> Result<overlay::Plan> {
+    let snapshot = crate::snapshot::create(ctx, st, "leep: land snapshot".into(), "land")?;
+    let plan = overlay::plan(ctx, snapshot, landed, &Labels::landed(target_ref))?;
+    overlay::apply(ctx, &plan)?;
+    Ok(plan)
+}
+
+fn uncommitted_json(st: &Status, carried: Option<&Result<overlay::Plan>>) -> serde_json::Value {
+    let paths: Vec<&str> = st.entries.iter().map(|e| e.path.as_str()).collect();
+    let (conflicts, unmerged, error) = match carried {
+        Some(Ok(p)) => (&p.conflicts[..], &p.unmerged[..], None),
+        Some(Err(e)) => (&[][..], &[][..], Some(e.to_string())),
+        None => (&[][..], &[][..], None),
+    };
+    serde_json::json!({
+        "paths": paths, "conflicts": conflicts, "unmerged": unmerged, "error": error,
+    })
+}
+
+fn not_carried_text(e: &CliError, base: ChangesetId, landed: ChangesetId) -> String {
+    format!(
+        "warning: it landed, but your uncommitted changes could not be moved onto {}: {e}\n\
+         The working copy is still on {} with your changes. To move it: `leep stash`, \
+         `leep checkout {landed}`, `leep stash pop`",
+        short(landed),
+        short(base)
+    )
+}
+
 /// What a successful land says. A server-side rebase gives the copy a new
 /// id, and a second line says what the rebase did: replayed the change
 /// cleanly onto `onto`, the head it found, so the change is the reviewed
@@ -278,6 +406,12 @@ fn still_targets_line(wc_target: &str, landed_on: &str) -> Option<String> {
              makes it the working copy's target."
         )
     })
+}
+
+/// What a land of `base` as `landed` did to the session `base` records.
+pub(super) fn session_line(ctx: &Ctx, base: ChangesetId, landed: ChangesetId) -> Option<String> {
+    let key = landed_session(ctx, base)?;
+    session_ended_line(&session_of(ctx, &key)?, base, landed)
 }
 
 /// The agent session the landed commit records: the server ends that
@@ -422,7 +556,7 @@ fn resolving_names(ctx: &Ctx) -> String {
 /// Land, creating the ref only if asked to or if this is the first land onto
 /// `main` of an empty repository (ADR 0036). Returns whether the ref was
 /// created.
-fn land_creating(
+pub(super) fn land_creating(
     ctx: &mut Ctx,
     base: ChangesetId,
     target_ref: &str,
@@ -601,7 +735,7 @@ fn needs_review(e: &CliError) -> bool {
 /// paths wait for whom and which `OWNERS` files named them, without the
 /// HTTP status and request id (`--json` keeps both). Asks the server for the
 /// refused changeset's review status; without it, the server's own words.
-fn review_guidance(ctx: &Ctx, e: CliError, target_ref: &str) -> CliError {
+pub(super) fn review_guidance(ctx: &Ctx, e: CliError, target_ref: &str) -> CliError {
     if !needs_review(&e) {
         return e;
     }

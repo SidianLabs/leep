@@ -214,7 +214,7 @@ fn setup_and_working_copy_failures_name_the_next_command() {
             next: "leep commit -m",
         },
         Case {
-            what: "11 land with uncommitted changes",
+            what: "11 land when the only changes are uncommitted",
             out: dirty_land,
             exit: 1,
             next: "leep commit -m",
@@ -413,4 +413,25 @@ fn the_agent_environment_persists_between_commands() {
         .join("leep")
         .join("agent-tokens");
     assert_eq!(std::fs::read_dir(tokens).unwrap().count(), 0);
+}
+
+#[test]
+fn a_login_over_plain_http_warns_before_it_sends_anything() {
+    let leep = Leep::new();
+    let dir = tempfile::tempdir().unwrap();
+    let stderr = |server: &str| {
+        let args = ["--server", server, "auth", "login"];
+        let out = leep.cmd(dir.path(), &args).output().unwrap();
+        String::from_utf8(out.stderr).unwrap()
+    };
+    // `.invalid` never resolves, so neither login gets past its first request.
+    let warned = stderr("http://leep.invalid");
+    let (warning, rest) = warned.split_once('\n').unwrap();
+    assert!(
+        warning.contains("http://leep.invalid is not https"),
+        "{warned}"
+    );
+    assert!(rest.contains("cannot reach"), "{warned}");
+    let quiet = stderr("https://leep.invalid");
+    assert!(!quiet.contains("warning"), "{quiet}");
 }

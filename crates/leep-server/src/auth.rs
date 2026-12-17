@@ -150,6 +150,8 @@ pub struct Principal {
     /// The signed token's id (ADR 0117), by which the operator may revoke
     /// it; none for a tokens-file entry.
     pub jti: Option<String>,
+    /// The ids of the signed tokens it descends from, root first.
+    pub ancestors: Vec<String>,
 }
 
 impl Principal {
@@ -193,6 +195,10 @@ pub struct TokenEntry {
     /// Largest request body, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_body: Option<Quota>,
+    /// What the agents below this entry may use together, in multiples of
+    /// the server-wide limits. Absent means `--agents-limit-factor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agents_limit_factor: Option<Quota>,
     /// When the token stops working: an RFC 3339 time with an offset, such
     /// as `2027-01-31T00:00:00Z`. Absent, it never expires.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -348,6 +354,7 @@ pub fn generate(name: &str, role: Role) -> Result<(String, TokenEntry), String> 
         burst: None,
         concurrency: None,
         max_body: None,
+        agents_limit_factor: None,
         expires: None,
         review: None,
         review_for: None,
@@ -411,7 +418,14 @@ impl Auth {
                 burst: t.burst,
                 concurrency: t.concurrency,
                 max_body: t.max_body,
+                agents_factor: t.agents_limit_factor,
             };
+            if t.agents_limit_factor.is_some() && t.spawn != Some(true) {
+                return Err(format!(
+                    "token {:?}: agents_limit_factor needs \"spawn\": true",
+                    t.name
+                ));
+            }
             limits
                 .validate()
                 .map_err(|e| format!("token {:?}: {e}", t.name))?;
@@ -507,6 +521,9 @@ impl Auth {
                 None => s,
                 Some(f) => {
                     let p = path.parent().unwrap_or(Path::new(".")).join(f);
+                    if let Some(why) = too_open(&p) {
+                        tracing::warn!("signing key {}: {why}", p.display());
+                    }
                     let text = std::fs::read_to_string(&p)
                         .map_err(|e| format!("cannot read signing key {}: {e}", p.display()))?;
                     crate::signed::parse_secret(&text)
@@ -550,6 +567,45 @@ impl Auth {
             .filter(|k| k.role == Role::Write && k.review && k.spawn)
             .map(|k| (k.name.clone(), k.expires.map(|e| e.as_second())))
             .collect()
+    }
+
+    /// Entries of the revoked list that no signed token can have, each with
+    /// why: they revoke nothing. Servers store no signed names, so a
+    /// well-formed name nobody has cannot be told from one somebody does.
+    pub fn impossible_revocations(&self) -> Vec<String> {
+        let name = |s: &str| {
+            let (root, rest) = s.split_once('/').map_or((s, None), |(r, c)| (r, Some(c)));
+            let segment = |s: &str| leep_core::agent::check_segment(s).is_ok();
+            (self.has_name(root) || segment(root)) && rest.is_none_or(|r| r.split('/').all(segment))
+        };
+        let possible = |e: &str| e.strip_prefix("jti:").map_or_else(|| name(e), is_token_id);
+        self.signed_revoked()
+            .into_iter()
+            .filter(|e| !possible(e))
+            .map(|e| {
+                let mut fixed = e.trim().to_ascii_lowercase();
+                if is_token_id(&fixed) && !self.has_name(&fixed) {
+                    fixed = format!("jti:{fixed}");
+                }
+                if possible(&fixed) {
+                    return format!("{e:?}: did you mean {fixed:?}?");
+                }
+                format!(
+                    "{e:?}: expected a token's name as `leep whoami` shows it, or `jti:` and \
+                     the 32 hex digits of its id"
+                )
+            })
+            .collect()
+    }
+
+    /// Entries of the revoked list that are a token's id without `jti:`,
+    /// unless a tokens-file entry has that name. Each is also a well-formed
+    /// name, so it may be meant and is not one of
+    /// [`Self::impossible_revocations`].
+    pub fn bare_id_revocations(&self) -> Vec<String> {
+        let mut entries = self.signed_revoked();
+        entries.retain(|e| is_token_id(e) && !self.has_name(e));
+        entries
     }
 
     /// The signed-token revocations (ADR 0117): names and `jti:<id>`s.
@@ -627,6 +683,12 @@ impl Auth {
         }
         // A section of its own, only when used, so files without the field
         // keep the fingerprint they had before it existed.
+        let factors = all.iter().filter(|k| k.limits.agents_factor.is_some());
+        for k in factors {
+            c.section("token-agents-factor", 1)
+                .str(&k.name)
+                .opt_quota(k.limits.agents_factor);
+        }
         let expiring: Vec<&Known> = all
             .iter()
             .copied()
@@ -770,6 +832,13 @@ impl Auth {
     }
 }
 
+/// Whether `s` has the form of a signed token's id (`jti`).
+fn is_token_id(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// The index of the digest equal to `presented`, compared with every one
 /// in constant time and without early exit, and how many were compared
 /// (always all of them; the tests hold the lookup to that).
@@ -905,6 +974,28 @@ fn expired_token(name: &str, at: &str) -> Response {
     )
 }
 
+/// Why a private key's file is open to more accounts than it should be.
+/// Only a warning: refusing would stop servers that run this way today. Its
+/// group may read it, which is how orchestrators mount secrets. The directory
+/// is not looked at: those mounts are often writable by everyone, so a
+/// warning about it would be a false one there.
+#[cfg(unix)]
+fn too_open(file: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(file).ok()?.permissions().mode() & 0o777;
+    (mode & 0o026 != 0).then(|| {
+        format!(
+            "permissions {mode:o} let other accounts read or change it, and whoever reads it \
+             can issue tokens; run `chmod 600` on it"
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn too_open(_file: &Path) -> Option<String> {
+    None
+}
+
 fn file_principal(known: &Known) -> Result<Principal, Box<Response>> {
     if known.expired(jiff::Timestamp::now()) {
         let at = known.expires.map(|e| e.to_string()).unwrap_or_default();
@@ -922,6 +1013,7 @@ fn file_principal(known: &Known) -> Result<Principal, Box<Response>> {
         expires: known.expires.map(|e| e.as_second()),
         lineage: vec![known.name.clone()],
         jti: None,
+        ancestors: Vec::new(),
     })
 }
 
@@ -1028,6 +1120,94 @@ mod tests {
             c.finish()
         };
         assert_ne!(print(&plain), print(&mirror));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_open_to_other_accounts_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("signing.key");
+        std::fs::write(&key, "x").unwrap();
+        for (mode, open) in [
+            (0o600, false),
+            (0o400, false),
+            (0o640, false),
+            (0o440, false),
+            (0o644, true),
+            (0o660, true),
+            (0o604, true),
+            (0o602, true),
+            (0o601, false),
+        ] {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+            let said = too_open(&key);
+            assert_eq!(said.is_some(), open, "{mode:o}: {said:?}");
+        }
+        // A file that cannot be read has its own error.
+        assert_eq!(too_open(&dir.path().join("missing")), None);
+    }
+
+    #[test]
+    fn revocations_no_token_can_match_are_named() {
+        let (_, public) = crate::signed::generate_key().unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let parse = |revoked: &[&str]| {
+            let file = serde_json::json!({
+                "tokens": [
+                    { "name": "CI bot", "role": "write", "hash": hash_token("a") },
+                    { "name": "f".repeat(32), "role": "write", "hash": hash_token("b") },
+                ],
+                "signed": { "keys": { "k1": public }, "revoked": revoked },
+            });
+            Auth::parse(&file.to_string()).unwrap()
+        };
+        let check = |revoked: &[&str]| parse(revoked).impossible_revocations();
+        let by_id = format!("jti:{id}");
+        let fine = ["alice", "alice/w-1/x", "CI bot", "CI bot/w1", &by_id];
+        assert_eq!(check(&fine), Vec::<String>::new());
+        let upper = format!("jti:{}", id.to_uppercase());
+        for (typo, meant) in [
+            ("Alice", "alice"),
+            (" alice/w1 ", "alice/w1"),
+            ("alice/W1", "alice/w1"),
+            (upper.as_str(), by_id.as_str()),
+            (&id.to_uppercase(), by_id.as_str()),
+            (&format!("{id} "), by_id.as_str()),
+        ] {
+            assert_eq!(
+                check(&[typo]),
+                [format!("{typo:?}: did you mean {meant:?}?")]
+            );
+        }
+        for bad in ["", "alice/", "alice//w1", "al_ice", "jti:", "jti:12"] {
+            assert_eq!(check(&[bad]).len(), 1, "{bad:?}");
+        }
+        // An id without its prefix is a well-formed name too, so it is named
+        // apart, and not at all when a file token has that name.
+        let hex_name = "f".repeat(32);
+        let entries = ["alice", &by_id, id, &hex_name];
+        assert_eq!(check(&entries), Vec::<String>::new());
+        assert_eq!(parse(&entries).bare_id_revocations(), [id]);
+    }
+
+    #[test]
+    fn login_limits_change_the_fingerprint_only_when_set() {
+        let (_, public) = crate::signed::generate_key().unwrap();
+        let print = |limits: &str| {
+            let a = Auth::parse(&format!(
+                r#"{{ "signed": {{ "keys": {{ "k1": "{public}" }}, "github": {{
+                    "client_id": "c", "users": ["alice"] {limits} }} }} }}"#
+            ))
+            .unwrap();
+            let mut c = crate::fingerprint::Canon::new();
+            a.fingerprint_into(&mut c);
+            c.finish()
+        };
+        let plain = print("");
+        assert_eq!(plain, print(r#", "logins_per_minute": 60"#));
+        assert_ne!(plain, print(r#", "logins_per_minute": 61"#));
+        assert_ne!(plain, print(r#", "client_address_header": "X-Real-IP""#));
     }
 
     #[test]
