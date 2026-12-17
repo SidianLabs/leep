@@ -654,8 +654,9 @@ target.
 
 A land of a commit that records an agent session (`LEEP_AGENT_SESSION`,
 or the key `leep session start` made) ends that session as `landed`:
-others stop seeing its scope and claims. `leep land` then prints `Session
-KEY ends with this land if this was its newest commit ...`. To keep working, run `leep session start`
+others stop seeing its scope and claims. A session with newer commits goes
+on. When the land ended it, `leep land` prints `Session KEY ends with this
+land ...`. To keep working, run `leep session start`
 again; flags you leave out keep their values, and the landed commit
 becomes the session's base ([ADR 0095](adr/0095-coordination-state.md)).
 
