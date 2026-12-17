@@ -440,6 +440,7 @@ pub mod error_code {
         REVIEW_LINEAGE,
         OUT_OF_SCOPE,
         REF_MISSING,
+        LOGIN_UNAVAILABLE,
         NOT_FOUND,
         TIMEOUT,
         CAS_LOST,
