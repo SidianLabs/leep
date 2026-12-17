@@ -1282,10 +1282,11 @@ step; never set it in production.
 Leep's own development runs through a live Leep server. Leep ref
 `main` is the source of truth, and GitHub `main` is its mirror. Agents
 land work on Leep refs `review/<area>-<desc>`; the mirror pushes each one to
-the GitHub branch of the same name, where the pull request and CI run. When
-CI is green the agent squashes and lands on `main`, and the mirror
-pushes that to GitHub `main` as a fast-forward. The maintainer reviews on GitHub.
-Nothing is merged on GitHub. Both trunks are called `main`: in this
+the GitHub branch of the same name. When the checks pass the agent squashes
+and lands its own work on `main`, and the mirror pushes that to GitHub `main`
+as a fast-forward. Nothing is merged on GitHub, and a pull request there is
+optional. What stays with the maintainer is in
+[PRODUCT.md](PRODUCT.md#how-work-is-reviewed). Both trunks are called `main`: in this
 section `main` is the Leep ref unless it says GitHub. (Older records, such
 as ADRs 0061 to 0063, call the Leep ref `leep-main`.)
 
@@ -1371,12 +1372,14 @@ need git credentials: they land in Leep and the mirror pushes.
    A change that adds an ADR runs `scripts/check-adr-numbers.sh --refs
    main` before each land: another review ref may have taken the same
    number under another file name, which no land conflict shows.
-3. Open the pull request from that branch into `main`
+3. If you want GitHub's CI or a review before landing, open a pull request
+   from that branch into `main`
    (`gh pr create --head review/<area>-<desc> --base main`). The body uses
-   the sections of the `commit-and-pr` skill. CI runs on it.
-4. Answer review comments by landing more commits on the review ref. A
+   the sections of the `commit-and-pr` skill. CI runs on it. Otherwise run
+   the checks in `CLAUDE.md` yourself.
+4. Answer any review comments by landing more commits on the review ref. A
    newer push cancels the PR's older CI run.
-5. When CI is green, squash and land on `main`. Stop at the first
+5. When the checks pass, squash and land on `main`. Stop at the first
    command that fails:
    ```sh
    x=review/<area>-<desc>
@@ -1413,9 +1416,10 @@ need git credentials: they land in Leep and the mirror pushes.
      `leep reset --hard --force "$x"`, merge `main` into the review
      ref as above, and start step 5 again.
 6. The mirror pushes `main` to GitHub `main` as a fast-forward. Close
-   the PR with the comment `Landed as <sha>`, the commit on GitHub `main`
+   the PR, if there is one, with the comment `Landed as <sha>`, the commit on GitHub `main`
    (its `Leep-Changeset:` trailer names the changeset).
-7. Delete the review ref (`leep branch -D review/<area>-<desc>`). The mirror
+7. Once the maintainer agrees, delete the review ref
+   (`leep branch -D review/<area>-<desc>`). The mirror
    deletes the GitHub branch with a lease.
 
 `leep-git mirror status` lists every review ref. A review ref in
