@@ -81,8 +81,10 @@ filesystem store (ADR 0029, "Implementation (phase 2)"), and
    upload (visible only once complete), check its size, check the lease,
    then PUT the index, which publishes. Late deletes are handled as on the
    filesystem: objects whose loose copy GC deleted, or whose old packed copy
-   it tombstoned, while the pack was written are tombstoned in the new pack.
-   A repack whose pack id is already published uploads nothing.
+   it tombstoned, while the pack was written are tombstoned in the new pack,
+   and a delete lists the packs again after it removed its copies, for one
+   published meanwhile (ADR 0029, "Deletes during a repack"; amended
+   2026-12-17). A repack whose pack id is already published uploads nothing.
 8. **Cleanup after the fence.** Delete each loose copy the pack holds if its
    listing stamp (size, last-modified, etag) is the one that was packed and
    its packed copy is not tombstoned, in bulk deletes of 1000. With no
