@@ -5,9 +5,12 @@
 //! |---|---|---|---|
 //! | GET  | `/v1/health` | – | `"ok"` (liveness: the process is up and serving HTTP; checks nothing else). Like every answer, it carries `Leep-Version` and `Leep-Features` ([`crate::version`], ADR 0120) |
 //! | GET  | `/v1/whoami` | – | [`WhoAmIResponse`] (the calling token's name, role, optional `author`, and the checks it may post; null when authentication is off; with `lineage`, `grants` and `expires`, ADR 0112) |
-//! | POST | `/v1/agents` | [`SpawnAgentRequest`] | [`SpawnAgentResponse`] (create the child identity `<caller>/<name>` and return its token, once; needs the `spawn` grant; 422 `forbidden`-free policy refusal naming the rule when a grant would be wider than the caller's; 409 when the name was ever used; ADR 0112) |
-//! | GET  | `/v1/agents` | `?after=NAME&limit=N` | [`ListAgentsResponse`] (the caller's descendants, revoked and expired ones too, by name; ADR 0112) |
-//! | DELETE | `/v1/agents/{name}` | – | [`RevokeAgentResponse`] (revoke a descendant, named in full or relative to the caller, and every descendant of it; 404 for a name that is not the caller's descendant; ADR 0112) |
+//! | POST | `/v1/agents` | [`SpawnAgentRequest`] | [`SpawnAgentResponse`] (create the child identity `<caller>/<name>` and return its token, once; needs the `spawn` grant; 422 `forbidden`-free policy refusal naming the rule when a grant would be wider than the caller's; a name may be issued again; ADR 0112, 0119) |
+//! | GET  | `/v1/agents` | – | 410: identities are signed tokens that no server stores (ADR 0119), so there is nothing to list |
+//! | DELETE | `/v1/agents/{name}` | – | 410: to revoke one, the operator lists its name or `jti:<id>` in the tokens file's `signed.revoked` (ADR 0119) |
+//! | GET  | `/v1/auth/config` | – | [`AuthConfigResponse`] (how a client may log in; needs no token; ADR 0117) |
+//! | POST | `/v1/auth/github` | [`GithubLoginRequest`] | [`IssuedToken`] (exchange a GitHub token for a Leep one; needs no token; 404 `login_unavailable` where it is not set up; ADR 0117) |
+//! | POST | `/v1/auth/agent` | [`AgentTokenRequest`] | [`IssuedToken`] (a child token with at most the caller's grants; 403 when it asks for more; 404 `login_unavailable` on a server that signs no tokens; ADR 0119) |
 //! | GET  | `/v1/ready` | – | [`ReadyResponse`] (readiness: 200 `{"status":"ready","features":[...]}` when the metadata and blob stores each answered a cheap read within the server's ready timeout, else 503 with `failed` naming the stores; `features` lists optional behaviours such as `land-id`, ADR 0057) |
 //! | PUT  | `/v1/blobs/{hash}` | raw bytes | 204; 400 if `Hash::of_blob(body) != hash` |
 //! | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
@@ -64,7 +67,7 @@
 //! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
 //! | GET  | `/v1/git/style` | – | [`GitStyleResponse`] (the store's git commit style, or null if none was recorded; ADR 0090) |
 //! | POST | `/v1/git/style` | [`GitStyleRequest`] | [`GitStyleResponse`] (records the style when none is; the same style again is answered as it is; another is 409, since it is chosen once; an unknown style is 400; needs a write token; ADR 0090) |
-//! | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`] | [`RebaseOntoResponse`] (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 400 on a `--protect-ref` ref; needs a write token; ADR 0062) |
+//! | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`] | [`RebaseOntoResponse`] (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
 //!
 //! Ref names may contain `/` (e.g. `release/1.0`); `{name}` and `{rev}` match
 //! the rest of the path. Every ref write (`POST /v1/refs/{name}` and the
@@ -84,7 +87,7 @@
 //! name the server allows (`--allow-host`); the probes are exempt.
 //!
 //! Errors are `{"error": "...", "code": "..."}` ([`ErrorResponse`]):
-//! `Error::Invalid` → 400, `Error::NotFound` → 404, CAS loss and
+//! `Error::Invalid` → 400, `Error::Policy` → 422, `Error::NotFound` → 404, CAS loss and
 //! `Error::Conflict` (e.g. a land that kept losing to concurrent lands) →
 //! 409, `Error::Indexing` → 503 with `Retry-After` and [`IndexingInfo`]
 //! (ADR 0058), anything else → 500, whose `error` is a generic message:
@@ -99,8 +102,8 @@
 //!
 //! | Status | `code` | Condition |
 //! |---|---|---|
-//! | 400 | `needs_review` | a land onto a ref whose review policy some changeset does not meet |
-//! | 400 | `not_signed` | a land onto a ref that needs every changeset signed by a trusted key |
+//! | 422 | `needs_review` | a land onto a ref whose review policy some changeset does not meet |
+//! | 422 | `not_signed` | a land onto a ref that needs every changeset signed by a trusted key |
 //! | 422 | `not_forward` | a move of a land-policy-protected ref, or of a protected ref (`--protect-ref`), that is not a fast-forward |
 //! | 422 | `promotion_only` | a land onto, create or move of any `green/` ref, or a delete of one the checks policy names: only the server moves known-good refs (ADR 0091) |
 //! | 400 | `tag_immutable` | a move of a tag, or a land onto one |
@@ -110,15 +113,21 @@
 //! | 400 | `cursor_unrepresentable` | a paged `GET /v1/files` or `/v1/diff` whose page ends at a path too long for a cursor: repeat the request without `limit` |
 //! | 400 | `too_many_review_requests` | a review request from a principal with [`crate::review_request::MAX_OPEN_REQUESTS`] open ones already (ADR 0086) |
 //! | 400 | `too_many_sessions` | a session declared by a principal with [`crate::coord::MAX_ACTIVE_PER_PRINCIPAL`] active ones already (ADR 0095) |
-//! | 400 | `invalid` | any other bad request |
+//! | 400 | `too_many_notes` | a note from a principal with as many open notes as the server allows (ADR 0098) |
+//! | 400 | `invalid` | any other bad request; also sent with other statuses (410, 415, 422) that no code here names |
 //! | 401 | `unauthorized` | no token, or an unknown one |
 //! | 401 | `token_expired` | a known token past its `expires` (ADR 0007): fetch a new one; retrying will not help |
+//! | 401 | `token_revoked` | a signed token the operator revoked, or whose root may no longer spawn (ADR 0117, 0119): ask for a new one |
 //! | 403 | `forbidden` | a `read` token on a write, a `"review": false` token posting a review, or a check result from a token whose `checks` does not name that check or that created the changeset (ADR 0091) |
+//! | 403 | `review_lineage` | a verdict from, or a review request to, the changeset's creator or its ancestor or descendant identity (ADR 0113) |
+//! | 403 | `out_of_scope` | the identity's ref patterns or path scopes do not cover what the request would land, move or attest (ADR 0112) |
+//! | 404 | `login_unavailable` | signed login is not set up on this server (ADR 0117) |
 //! | 404 | `ref_missing` | a land onto a missing ref with `create: false` (ADR 0036) |
 //! | 404 | `not_found` | anything else that does not exist |
 //! | 408 | `timeout` | the request timeout ran out; the request may or may not have applied |
 //! | 409 | `cas_lost` | a concurrent update won repeatedly; read again and retry |
 //! | 409 | `forward_failed` | the land could not reach the server coordinating its ref; retry (ADR 0056) |
+//! | 410 | `cursor_expired` | an events cursor older than the oldest event kept, or from another store ([`CursorExpiredResponse`], ADR 0099) |
 //! | 413 | `too_large` | the body is over the server's or the token's limit (`--max-body-bytes`, `--max-blob-bytes`, `--max-json-body-bytes`, `max_body`) |
 //! | 429 | `rate_limited` | a request limit (rate or concurrency), or a token over its share of the body budget; see `Retry-After` |
 //! | 500 | `internal` | the server failed |
@@ -190,7 +199,9 @@
 //!
 //! A server started with a tokens file requires `Authorization: Bearer
 //! <token>` on every endpoint except `GET /v1/health` and `GET /v1/ready`,
-//! which stay public for load balancers and orchestrator probes. A missing or unknown token is 401 with
+//! which stay public for load balancers and orchestrator probes, and `GET
+//! /v1/auth/config` and `POST /v1/auth/github`, which a client calls before
+//! it has a token. A missing or unknown token is 401 with
 //! `WWW-Authenticate: Bearer`. A `read` token may call every `GET` endpoint and
 //! `POST /v1/blobs/missing` and `POST /v1/blobs/batch` (queries); any other
 //! request with it is 403. A
@@ -207,7 +218,7 @@
 //! by looking up each known principal, so a server without a tokens file
 //! answers all three review endpoints with 400. Servers started with
 //! `--require-review REF` or a review policy file answer `POST /v1/land`
-//! onto a protected ref with 400 (`changeset X needs review: ...`) unless
+//! onto a protected ref with 422 (`changeset X needs review: ...`) unless
 //! every changeset the land would add is approved.
 //!
 //! # Signatures
@@ -215,7 +226,7 @@
 //! A signature attests to a changeset id and is stored beside the changeset
 //! (ADR 0010). The signed bytes are [`crate::signature::signing_message`]. The
 //! server accepts only keys listed in its signing keys file. Servers started
-//! with `--require-signatures REF` answer `POST /v1/land` onto `REF` with 400
+//! with `--require-signatures REF` answer `POST /v1/land` onto `REF` with 422
 //! (`changeset X is not signed by a trusted key`) unless every changeset the
 //! land would add to the ref is signed.
 
@@ -355,7 +366,7 @@ pub mod error_code {
     /// delegated one whose tokens-file root is gone, expired or may no
     /// longer spawn. Ask for a new one.
     pub const TOKEN_REVOKED: &str = "token_revoked";
-    /// Signed login is not configured on this server (ADR 0117).
+    /// 404: signed login is not configured on this server (ADR 0117).
     pub const LOGIN_UNAVAILABLE: &str = "login_unavailable";
     /// 403: a `read` token on a write, or a `"review": false` token posting
     /// a review (ADR 0011).
@@ -419,6 +430,8 @@ pub mod error_code {
         CURSOR_UNREPRESENTABLE,
         CURSOR_EXPIRED,
         TOO_MANY_REVIEW_REQUESTS,
+        TOO_MANY_SESSIONS,
+        TOO_MANY_NOTES,
         INVALID,
         UNAUTHORIZED,
         TOKEN_EXPIRED,
