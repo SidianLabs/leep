@@ -5,7 +5,7 @@
 //! fault-free `Repo` over the same stores. A failing assertion names the seed;
 //! rerun with that seed to replay the same fault stream.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -1633,6 +1633,11 @@ async fn reuse_and_commit(seed: u64, repo: Repo, data: String, path: String) {
     }
 }
 
+async fn stored_blobs(w: &World) -> BTreeSet<leep_core::Hash> {
+    let all = w.blobs.list_page(None, usize::MAX).await.unwrap();
+    all.into_iter().map(|m| m.hash).collect()
+}
+
 /// Condemn and collect while the stores fail and the GC process is killed at
 /// random points, with clients uploading, reusing and committing blobs
 /// throughout. A stored changeset never loses data, and a later clean run
@@ -1714,24 +1719,56 @@ async fn gc_under_faults(seed: u64) {
 
     // A fault-free pass finishes whatever the dead ones left, and then only
     // referenced data remains.
+    // Blobs whose delete a dead run announced and never settled.
+    let unsettled: BTreeSet<leep_core::Hash> = w
+        .meta
+        .list_derived(gc::BLOB_DOOM, None, usize::MAX)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(_, v)| v.last() == Some(&0))
+        .map(|(h, _)| h)
+        .collect();
     t += 3 * HOUR;
     let clock = TestClock::at(t);
-    gc::condemn(&w.clean, &gc_opts(), &clock).await.unwrap();
+    let first = gc::condemn(&w.clean, &gc_opts(), &clock).await.unwrap();
     t += FENCE + 1;
     gc::collect(&w.clean, &gc_opts(), &TestClock::at(t))
         .await
         .unwrap();
     assert_no_dangling(seed, &w).await;
-    let left = gc::condemn(
-        &w.clean,
-        &GcOptions {
-            dry_run: true,
-            ..gc_opts()
-        },
-        &TestClock::at(t + HOUR),
-    )
-    .await
-    .unwrap();
+    let dry = GcOptions {
+        dry_run: true,
+        ..gc_opts()
+    };
+    let mut left = gc::condemn(&w.clean, &dry, &TestClock::at(t + HOUR))
+        .await
+        .unwrap();
+    // Condemn leaves a blob rescued from an unsettled delete to the collect
+    // that settles it, so such a blob, if garbage, goes one cycle later. Only
+    // such a blob, and only one cycle.
+    if left.condemned > 0 && first.kept_by_claim > 0 {
+        assert!(left.condemned <= first.kept_by_claim, "seed {seed}");
+        let before = stored_blobs(&w).await;
+        t += 2 * HOUR;
+        gc::condemn(&w.clean, &gc_opts(), &TestClock::at(t))
+            .await
+            .unwrap();
+        t += FENCE + 1;
+        gc::collect(&w.clean, &gc_opts(), &TestClock::at(t))
+            .await
+            .unwrap();
+        assert_no_dangling(seed, &w).await;
+        for h in before.difference(&stored_blobs(&w).await) {
+            assert!(
+                unsettled.contains(h),
+                "seed {seed}: {h} outlived a clean cycle"
+            );
+        }
+        left = gc::condemn(&w.clean, &dry, &TestClock::at(t + HOUR))
+            .await
+            .unwrap();
+    }
     assert_eq!(
         (left.condemned, left.already_condemned),
         (0, 0),

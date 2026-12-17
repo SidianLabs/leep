@@ -3516,6 +3516,32 @@ mod tests {
         }
     }
 
+    /// A blob rescued from a delete nobody settled, and referenced by nothing
+    /// after all, is kept by one clean cycle and gone after the second.
+    #[tokio::test(start_paused = true)]
+    async fn a_rescued_orphan_is_gone_after_two_clean_cycles() {
+        let mem = Arc::new(MemoryBlobStore::new());
+        let r = Repo::new(mem.clone(), Arc::new(MemoryMetaStore::new()));
+        let orphan = mem.put(Bytes::from("orphan")).await.unwrap();
+        age_all(&mem).await;
+        let (mut t, o) = (now() + 1000, opts(1, false));
+        condemn(&r, &o, &TestClock::at(t)).await.unwrap();
+        for (kind, value) in [
+            (BLOB_DOOM, doom_value(t, Doom::Deleting)),
+            (BLOB_RESCUE, time_value(t)),
+        ] {
+            r.meta().put_derived(kind, &orphan, value).await.unwrap();
+        }
+        for (kept, deleted) in [(1, 0), (0, 1), (0, 0)] {
+            t += 2 * secs(o.grace);
+            let c = condemn(&r, &o, &TestClock::at(t)).await.unwrap();
+            t += FENCE + 1;
+            let d = collect(&r, &o, &TestClock::at(t)).await.unwrap();
+            assert_eq!((c.kept_by_claim, d.deleted), (kept, deleted), "{c:?} {d:?}");
+            assert_eq!(mem.contains(&orphan).await.unwrap(), kept == 1);
+        }
+    }
+
     /// The blob was deleted for this condemnation before and seen so
     /// more than the retention ago, then came back without an upload. The
     /// collect that settles the second, dead delete as "deleted" must not
