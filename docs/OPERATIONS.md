@@ -293,6 +293,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_text_merges_refused_total` | counter | none | Merges, rebases and lands refused because merging a file both sides changed would cost too much CPU (ADR 0122). Each answers 400 and names the file. |
 | `leep_tokens_expiring_soon` | gauge | none | Tokens in the tokens file whose `expires` is within 7 days and not yet past. Refreshed every minute and on every load. |
 | `leep_tokens_expired` | gauge | none | Tokens still in the tokens file whose `expires` has passed; requests with them get 401. |
+| `leep_revocations_unmatchable` | gauge | none | Entries of `signed.revoked` that no token can have, so they revoke nothing; the log names them at each load. |
 | `leep_token_expired_requests_total` | counter | `token` | Requests refused because their token had expired: an agent still using a token that ran out. |
 | `leep_config_reload_total` | counter | `result` = `ok`, `error` | Config reloads (SIGHUP) by result; both series exist from startup (ADR 0024). |
 | `leep_config_generation` | gauge | none | **Per process:** 1 at startup, plus one per successful reload, even when nothing changed. It resets on restart, so it differs between healthy servers that run identical config; do not alert on it. Use `leep_config_info` to compare servers. |
@@ -885,7 +886,7 @@ each ref an agent checks, gets its own checkout and its own
 
 ```sh
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-# Optional: compiled dependencies shared across refs and agents (see below).
+# Optional, and of no use with a new target dir per ref (see below).
 # export RUSTC_WRAPPER=sccache SCCACHE_DIR="$HOME/.cache/sccache" SCCACHE_CACHE_SIZE=10G
 
 for ref in review/a review/b; do
@@ -926,12 +927,18 @@ holds one target dir (a few GB with the settings below) only while it runs.
   `line-tables-only` for file:line in backtraces; on a small box, rerun a
   single failing test with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`
   when you need them.
-- **Speed without sharing: sccache.** With `RUSTC_WRAPPER=sccache` (and
-  incremental off, as above), the compiled dependencies, which are most of
-  a cold build, come from sccache's cache instead of being rebuilt per
-  ref. sccache only serves finished compiler outputs, so separate target
-  dirs stay separate; cap it with `SCCACHE_CACHE_SIZE` and let one
-  directory serve every agent on the box.
+- **sccache needs the same target path each time.** With
+  `RUSTC_WRAPPER=sccache` (and incremental off, as above), a second build in
+  a target dir of another path took none of its 354 Rust compilations from
+  the cache; with the dir emptied and built again at the same path, 293 of
+  the 354 came from it. So it does nothing for the loop above, where every
+  ref gets a new path. It helps an agent that checks refs one after another:
+  use one fixed path, such as `CARGO_TARGET_DIR=$HOME/leep-target`, and
+  delete it between refs. Two runs must never share it at once, so hold a
+  lock for the whole run, from the first build to the last test: the e2e
+  tests run the binaries in that directory, and another run's build would
+  replace them. `flock` does this on Linux; macOS does not come with it.
+  Cap the cache with `SCCACHE_CACHE_SIZE`.
 - **Or a read-only warm seed.** Without sccache, build the base ref once
   into a seed directory with the same toolchain and environment, leave it
   read-only, and start each ref's target dir as a copy: `cp -a
@@ -2768,8 +2775,10 @@ ever lost (ADR 0012, "Pruning claims").
 
 Signals: a burst of 400 "missing blob" right after a condemn is normal (clients
 retry by re-uploading); 409 on `PUT /v1/blobs/{hash}` means a collect was
-killed mid-delete of that blob, so run `leep-server gc collect` again; 408
-means a request exceeded `--request-timeout`.
+killed mid-delete of that blob, so run `leep-server gc collect` again. That
+run waits up to one `--fence` before it settles the delete, since the killed
+run's last request may still be on its way; until then uploads of the blob keep
+getting 409. A 408 means a request exceeded `--request-timeout`.
 
 Upgrade note: servers built before ADR 0012 ignore condemnations. Upgrade every
 server before the first `condemn`.

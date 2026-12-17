@@ -10,6 +10,7 @@ pub mod cache;
 pub mod checkout;
 pub mod checks;
 pub mod commit;
+pub mod completions;
 pub mod config;
 pub mod context;
 pub mod diff;

@@ -111,6 +111,20 @@ pub fn origin(server: &str) -> String {
     }
 }
 
+/// Whether what is sent to `server` crosses a network unencrypted.
+fn in_clear(server: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(server.trim()) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let here = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    url.scheme() == "http" && !here
+}
+
 impl Hosts {
     pub fn load(path: &Path) -> Result<Hosts> {
         let bytes = match fs::read(path) {
@@ -391,6 +405,12 @@ fn agent(a: &AgentArgs, ctx: &AuthCtx) -> Result<i32> {
 
 fn login(a: &LoginArgs, ctx: &AuthCtx) -> Result<i32> {
     let server = need_server(ctx)?;
+    if in_clear(&server) {
+        eprintln!(
+            "warning: {server} is not https, so anyone on the way to it can read the token \
+             this login sends"
+        );
+    }
     let tok = obtain_token(a, &server, ctx.json)?;
     let who = Client::with_token(&server, Some(&tok))
         .whoami()
@@ -607,6 +627,22 @@ mod tests {
         );
         assert_eq!(origin("http://127.0.0.1:8080"), "http://127.0.0.1:8080");
         assert_eq!(normalize(" https://h/r/ "), "https://h/r");
+    }
+
+    #[test]
+    fn only_http_to_another_machine_is_in_clear() {
+        for (server, clear) in [
+            ("http://leep.internal:7070", true),
+            ("HTTP://10.0.0.4/repo", true),
+            ("http://localhost.example.com", true),
+            ("https://leep.internal", false),
+            ("http://127.0.0.1:8080", false),
+            ("http://localhost:8080/repo", false),
+            ("http://[::1]:8080", false),
+            ("not a url", false),
+        ] {
+            assert_eq!(in_clear(server), clear, "{server}");
+        }
     }
 
     #[test]

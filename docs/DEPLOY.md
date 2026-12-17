@@ -381,7 +381,18 @@ What operators should know:
 
 - The identities live in their tokens only (ADR 0119): every server with
   the public key accepts them, and a revocation in `signed.revoked` takes
-  effect on each server when it reloads its tokens file.
+  effect on each server when it reloads its tokens file. An entry no token
+  can have, such as a `jti:` id with capitals or a stray space, is a warning
+  in the log and counts in `leep_revocations_unmatchable`. A token id without
+  its `jti:` is a warning too, unless the tokens file has that name, but is
+  not counted, since an agent may really be called that. Any other
+  well-formed name that nobody has is not reported: servers store no names. Copy it from `leep whoami` or the
+  `agent.spawned` event.
+- Keep the signing key (`signing_key_file`) readable by the server's account
+  only: `chmod 600`, or 640 for a mounted secret. The server warns at start
+  and on reload when the file's permissions let other accounts read or write
+  it. It does not look at the directory: whoever can write there can replace
+  the file, so keep that to the server's account too.
 - Removing the root entry from the tokens file, letting it expire, or
   taking away its `spawn` ends every identity below it on the next request
   (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.
