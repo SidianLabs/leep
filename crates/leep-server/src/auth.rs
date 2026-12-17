@@ -959,12 +959,14 @@ fn expired_token(name: &str, at: &str) -> Response {
 
 /// Why a private key's file is open to more accounts than it should be.
 /// Only a warning: refusing would stop servers that run this way today. Its
-/// group may read it, which is how orchestrators mount secrets.
+/// group may read it, which is how orchestrators mount secrets. The directory
+/// is not looked at: those mounts are often writable by everyone, so a
+/// warning about it would be a false one there.
 #[cfg(unix)]
 fn too_open(file: &Path) -> Option<String> {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(file).ok()?.permissions().mode() & 0o777;
-    (mode & 0o027 != 0).then(|| {
+    (mode & 0o026 != 0).then(|| {
         format!(
             "permissions {mode:o} let other accounts read or change it, and whoever reads it \
              can issue tokens; run `chmod 600` on it"
@@ -1118,6 +1120,7 @@ mod tests {
             (0o660, true),
             (0o604, true),
             (0o602, true),
+            (0o601, false),
         ] {
             std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
             let said = too_open(&key);
