@@ -702,9 +702,15 @@ run").
   checked after the flush, and a move is given up on after `MAX_MOVE_TIME`
   (60 s), which rolls it back unless its commit was sent already. The land
   batch term is `MAX_BATCH_LIFETIME + MAX_MOVE_TIME + statement timeout`,
-  which with the default timeouts stays below the request's. A move given up
-  on answers like any commit with an unknown outcome. Test:
-  `a_land_that_outlasts_the_fence_does_not_move_the_ref`.
+  which with the default timeouts stays below the request's. The statement
+  timeout there is an allowance for a commit already sent, not a limit:
+  Postgres does not apply `statement_timeout` to `COMMIT`. A move given up on
+  answers a storage error, like any commit with an unknown outcome; every
+  other land past the deadline answers 409. A batch waiting behind such a move
+  (ADR 0072) spends its own 60 s on the wait, so a move stuck that long
+  normally fails the batch behind it with 409 too; nothing of it has moved.
+  Tests: `a_land_that_outlasts_the_fence_does_not_move_the_ref`,
+  `a_move_answered_too_late_is_found_by_its_land_id`.
 
 **The rest of the safety argument is section 3's.**
 - **Concurrent and forwarded lands.** Each batch attempt re-checks before

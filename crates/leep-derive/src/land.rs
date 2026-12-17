@@ -59,8 +59,9 @@ pub const MAX_BATCH_LIFETIME: Duration = Duration::from_secs(60);
 /// and for other moves included: several statements, so the database's
 /// statement timeout does not bound it. A move given up on rolls back unless
 /// its commit was already sent. The last a batch can move a ref is therefore
-/// [`MAX_BATCH_LIFETIME`] and this after its fence read, plus that commit,
-/// and `gc --unreachable` checks its fence against the three.
+/// [`MAX_BATCH_LIFETIME`] and this after its fence read, plus that commit.
+/// `gc --unreachable` checks its fence against the three, with the statement
+/// timeout as an allowance for the commit: no setting bounds a `COMMIT`.
 pub const MAX_MOVE_TIME: Duration = Duration::from_secs(60);
 
 /// Most unlanded changesets one land replays (#158). A replay runs on the
@@ -97,6 +98,15 @@ const ADMISSION_RETRY_MAX_SECS: u64 = MAX_BATCH_LIFETIME.as_secs() / 2;
 const BATCH_TIME_WEIGHT: f64 = 0.2;
 /// The ref log operation of a `rebase-onto` move: the git mirror's.
 pub const GIT_MIRROR_OPERATION: &str = "git-mirror";
+
+/// [`past_deadline`], unless an earlier move of the batch was given up on
+/// and may have applied, or still may: then that error, because a 409 would
+/// say that nothing moved.
+fn out_of_time(target_ref: &str, unsettled: &Option<Error>) -> Error {
+    unsettled
+        .as_ref()
+        .map_or_else(|| past_deadline(target_ref), duplicate)
+}
 
 /// The answer for the lands of a batch past [`MAX_BATCH_LIFETIME`].
 fn past_deadline(target_ref: &str) -> Error {
@@ -1186,6 +1196,8 @@ impl Repo {
         let mut lookup_errors = 0;
         let mut fence_errors = 0;
         let mut last_error = None;
+        // A move of the ref whose outcome is unknown.
+        let mut unsettled = None;
         // `rebased-origin-v1` rows read by earlier attempts of this batch,
         // stored ones only (see `Staging::retain_stored`). A stored
         // changeset's row is written with it, before any ref can reach it,
@@ -1222,7 +1234,7 @@ impl Repo {
             // new holder instead of failing.
             if started.elapsed() >= MAX_BATCH_LIFETIME {
                 for l in lands {
-                    l.answer(Err(past_deadline(target_ref)), attempt, false);
+                    l.answer(Err(out_of_time(target_ref, &unsettled)), attempt, false);
                 }
                 return;
             }
@@ -1529,7 +1541,7 @@ impl Repo {
             // conflicting with replayed history), so none is answered as is.
             if started.elapsed() >= MAX_BATCH_LIFETIME {
                 for l in waiting.into_iter().map(|(l, _)| l).chain(lands) {
-                    l.answer(Err(past_deadline(target_ref)), attempt, false);
+                    l.answer(Err(out_of_time(target_ref, &unsettled)), attempt, false);
                 }
                 return;
             }
@@ -1557,7 +1569,7 @@ impl Repo {
                 // A flush takes as long as the store does.
                 Ok(()) if started.elapsed() >= MAX_BATCH_LIFETIME => {
                     for l in waiting.into_iter().map(|(l, _)| l).chain(lands) {
-                        l.answer(Err(past_deadline(target_ref)), attempt, false);
+                        l.answer(Err(out_of_time(target_ref, &unsettled)), attempt, false);
                     }
                     return;
                 }
@@ -1609,7 +1621,10 @@ impl Repo {
                 }
                 // The commit may or may not have applied. Another pass reads
                 // the head again and either finds each stack in it or replays.
-                Err((e, _)) => {
+                Err((e, swapping)) => {
+                    if swapping {
+                        unsettled = Some(duplicate(&e));
+                    }
                     commit_errors += 1;
                     if commit_errors >= MAX_COMMIT_ERRORS {
                         for l in waiting.into_iter().map(|(l, _)| l).chain(lands) {
@@ -2464,6 +2479,8 @@ impl Repo {
         let mut checked = Checked::default();
         let mut commit_errors = 0;
         let mut last_error = None;
+        // A move of the ref whose outcome is unknown.
+        let mut unsettled = None;
         for attempt in 1..=MAX_LAND_ATTEMPTS {
             if let Some(coord) = self.land_coordinator.as_ref().filter(|_| led) {
                 if !coord.still_leading(target_ref).await {
@@ -2471,7 +2488,7 @@ impl Repo {
                 }
             }
             if started.elapsed() >= MAX_BATCH_LIFETIME {
-                return Some(Err(past_deadline(target_ref)));
+                return Some(Err(out_of_time(target_ref, &unsettled)));
             }
             let start = match self.meta().get_ref(target_ref).await {
                 Ok(h) => h,
@@ -2496,28 +2513,34 @@ impl Repo {
                 Err(e) => return Some(Err(e)),
             };
             if started.elapsed() >= MAX_BATCH_LIFETIME {
-                return Some(Err(past_deadline(target_ref)));
+                return Some(Err(out_of_time(target_ref, &unsettled)));
             }
             let step = RefStep {
                 new: Some(head),
                 ctx: ctx.clone(),
             };
             let applied = match staging.flush(self).await {
-                Err(e) => Err(e),
+                Err(e) => Err((e, false)),
                 Ok(()) if started.elapsed() >= MAX_BATCH_LIFETIME => {
-                    return Some(Err(past_deadline(target_ref)));
+                    return Some(Err(out_of_time(target_ref, &unsettled)));
                 }
-                Ok(()) => self.commit_steps(target_ref, start, &[step]).await,
+                Ok(()) => self
+                    .commit_steps(target_ref, start, &[step])
+                    .await
+                    .map_err(|e| (e, true)),
             };
             match applied {
                 Ok(1) => return Some(Ok(RebaseOntoResponse::Moved { head, rebased })),
                 // Lost to another server's move, or its record of this land
                 // id: the next attempt reads both again.
-                Ok(_) | Err(Error::Conflict(_)) => {
+                Ok(_) | Err((Error::Conflict(_), _)) => {
                     commit_errors = 0;
                     metrics::counter!("leep_land_cas_losses_total").increment(1);
                 }
-                Err(e) => {
+                Err((e, swapping)) => {
+                    if swapping {
+                        unsettled = Some(duplicate(&e));
+                    }
                     commit_errors += 1;
                     if commit_errors >= MAX_COMMIT_ERRORS {
                         return Some(Err(e));

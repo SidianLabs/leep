@@ -2918,3 +2918,36 @@ async fn retention_keeps_every_head_row_under_faults() {
     }
     assert!(failures > 0, "no fault hit a pass");
 }
+
+/// A ref move that applies, with an answer that takes longer than a move
+/// may: the land says its outcome is unknown, not that nothing moved, and
+/// sent again under its id it gets the first result and moves nothing.
+#[tokio::test(start_paused = true)]
+async fn a_move_answered_too_late_is_found_by_its_land_id() {
+    let w = World::new(5);
+    let base = commit_file(5, &w.clean, None, "base.txt", "base\n", "base").await;
+    let other = commit_file(5, &w.clean, Some(base), "o.txt", "o\n", "other").await;
+    let feature = commit_file(5, &w.clean, Some(base), "f.txt", "f\n", "feature").await;
+    w.meta.cas_ref("main", None, Some(other)).await.unwrap();
+    w.plan.script(
+        Op::CasRef,
+        1,
+        Fault::Stall(crate::MAX_MOVE_TIME + Duration::from_secs(30)),
+    );
+    let server = w.server();
+    let id = LandId::from_bytes(&[7; 16]).unwrap();
+    let land = || server.land_keyed(feature, "main", None, true, Some(id.clone()));
+    let first = land().await;
+    assert!(matches!(first, Err(Error::Storage(_))), "{first:?}");
+    let head = w.meta.get_ref("main").await.unwrap().unwrap();
+    assert_ne!(head, other, "the move applied");
+
+    let again = land().await.unwrap();
+    assert!(
+        matches!(again, LandResponse::Landed { landed, rebased: true, .. } if landed == head),
+        "{again:?}"
+    );
+    assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(head));
+    let log = w.meta.ref_log(Some("main"), None, 100).await.unwrap();
+    assert_eq!(log.iter().filter(|e| e.land_id.is_some()).count(), 1);
+}

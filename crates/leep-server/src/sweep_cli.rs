@@ -25,8 +25,10 @@ pub struct ServerBounds {
     pub postgres: bool,
 }
 
-/// The statement term: Postgres only (SQLite statements end with the
-/// request); `Err` when there is no bound, so no fence is safe.
+/// The statement term: Postgres only (SQLite has no such
+/// timeout, and a commit already handed to its thread when the request is
+/// dropped holds the write lock and waits only for the disk, which the skew
+/// allowance covers); `Err` when there is no bound, so no fence is safe.
 fn statement_term(b: &ServerBounds) -> Result<Duration, String> {
     match (b.postgres, b.statement_timeout) {
         (false, _) => Ok(Duration::ZERO),

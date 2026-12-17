@@ -1064,7 +1064,11 @@ async fn outlast_the_fence(op: Op, rebase_onto: bool) {
         );
     }
     assert_ne!(head, cs);
-    assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+    match op {
+        // Its outcome is unknown to the land, so not "nothing moved".
+        Op::CasRef => assert!(matches!(answer, Err(Error::Storage(_))), "{answer:?}"),
+        _ => assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}"),
+    }
 }
 
 /// A clock that starts at `.0` and follows tokio's.
