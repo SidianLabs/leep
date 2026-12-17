@@ -117,6 +117,46 @@ impl Repo {
     /// one of them can take a side's change without the conflict another
     /// would raise (ADR 0071).
     pub async fn merge_bases(&self, a: ChangesetId, b: ChangesetId) -> Result<Vec<ChangesetId>> {
+        let real = self.real_merge_bases(a, b).await?;
+        if real.contains(&a) || real.contains(&b) {
+            return Ok(real);
+        }
+        let (only_a, only_b) = (
+            self.new_history(a, Some(b)).await?,
+            self.new_history(b, Some(a)).await?,
+        );
+        let mut cands = real.clone();
+        for (mine, theirs) in [(&only_a, &only_b), (&only_b, &only_a)] {
+            let keys: Vec<_> = mine.iter().map(|c| c.0).collect();
+            let rows = self.meta().get_derived_many("squash-of-v1", &keys).await?;
+            let held: HashSet<ChangesetId> = theirs.iter().copied().collect();
+            for row in rows.into_iter().flatten() {
+                for id in row.chunks(32) {
+                    let id = ChangesetId(leep_core::Hash(id.try_into().unwrap()));
+                    if held.contains(&id) && !cands.contains(&id) {
+                        cands.push(id);
+                    }
+                }
+            }
+        }
+        if cands.len() == real.len() {
+            return Ok(real);
+        }
+        let mut out = Vec::new();
+        for &c in &cands {
+            let mut behind = false;
+            for &d in &cands {
+                behind = behind || (c != d && self.is_ancestor(c, d).await?);
+            }
+            if !behind {
+                out.push((self.generation(c).await?, c));
+            }
+        }
+        out.sort_unstable_by(|x, y| y.cmp(x));
+        Ok(out.into_iter().map(|(_, c)| c).collect())
+    }
+
+    async fn real_merge_bases(&self, a: ChangesetId, b: ChangesetId) -> Result<Vec<ChangesetId>> {
         #[cfg(test)]
         let _ = MERGE_BASES_CALLS.try_with(|c| c.set(c.get() + 1));
         let Some(best) = self.merge_base(a, b).await? else {
