@@ -68,14 +68,16 @@ pub const BLOB_RESCUE: &str = "blob-rescue-v1";
 /// Derived-data kind for the delete handshake (value: condemnation time,
 /// big-endian, then one state byte). Collect sets it before its final rescue
 /// check and uploads read it after writing their rescue, so one of the two
-/// always sees the other.
+/// always sees the other. `deleted` tells a waiting upload to store its bytes
+/// again, not that the blob is gone: a dead run's delete of a rescued blob is
+/// settled as `deleted` whether or not it took the bytes.
 pub const BLOB_DOOM: &str = "blob-doom-v1";
 
 /// Derived-data kind recording when a collect first saw a blob's doom say
 /// `deleted` (value: the condemnation time that doom answers, then the
 /// collect's start time, both 8-byte big-endian). Fence rows are pruned
-/// only [`FENCE_ROW_RETENTION`] after it, so their age counts from the
-/// delete, not the condemnation (ADR 0012). Read by no request path; an
+/// only [`FENCE_ROW_RETENTION`] after it, so their age counts from that
+/// doom, not the condemnation (ADR 0012). Read by no request path; an
 /// older binary ignores it.
 pub const BLOB_DOOM_SEEN: &str = "blob-doom-seen-v1";
 
@@ -1717,8 +1719,8 @@ pub fn decode_seen(v: &[u8]) -> Option<(i64, i64)> {
 }
 
 /// Delete the fence rows (condemnation, rescue, doom, and the seen row) of
-/// blobs whose doom says a collect deleted them for their current
-/// condemnation, once a collect first saw that doom at least
+/// blobs whose doom says `deleted` for their current condemnation (a blob
+/// rescued from a dead run's delete may still be stored), once a collect first saw that doom at least
 /// [`FENCE_ROW_RETENTION`] before `now`. A doom seen for the first time is
 /// only recorded as seen at `now`; a blob this run deleted, or settled a
 /// dead run's delete of (`deleted_now`), is never pruned. Counting from the

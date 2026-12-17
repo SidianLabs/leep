@@ -2718,8 +2718,11 @@ lease for 50 s stops where it is, whatever the store's own timeouts and
 retries. A request it had already sent can still take effect. So the next
 `gc` that finds an unsettled delete waits one `--fence`, counted from when it
 took the lease, before it settles it, and says so in its log; expect such a
-run to take that much longer. Uploads of the content are told to retry until
-then.
+run to take that much longer. Until then writers are answered 409 after a 30 s
+wait: uploads of the content, and for `gc --unreachable` every create, land and
+ref move that names a changeset of the interrupted batch. A `gc condemn` (or
+`--condemn-only`) in between does not end that; only a collect does. To end it
+sooner, run the collect by hand.
 
 - *Clocks.* On Postgres the database's clock decides when a lease has lapsed
   (with SQLite, the host's). A run judges its own lease, and that wait, by its

@@ -6,7 +6,7 @@ and statement timeouts it is given do not cover, unless `--unsafe-fence`;
 and condemn and collect hold the store-wide `gc` lease, so "no two GC runs
 overlap" is enforced instead of assumed. Amended 2026-12-12: condemn
 prunes expired `blob-claim-v1` rows (see "Pruning claims"). Amended
-2026-12-17: "Deletes that outlive their run"
+2026-12-17 (see "Deletes that outlive their run").
 Date: 2026-10-15
 
 ## Context
@@ -311,9 +311,10 @@ Two rules close it, for blobs and changesets:
 2. **The next run waits a fence before it settles what it finds announced.** A
    *deleting* row found by a collect belongs to a run that stopped, since the
    lease is exclusive. That run sent its last request before this one took the
-   lease, so a fence from then (`Leftovers`) is the bound on how late a sent
-   request may take effect, as it already is for a server's request. Only then
-   does collect delete, abandon or finish. It settles a rescued blob as
+   lease, so it has had a whole fence by the end of the wait (`Leftovers`).
+   That is an allowance, not a bound: the fence comes from the servers'
+   request and statement timeouts, which do not limit gc's own calls to a disk
+   or a bucket. Only then does collect delete, abandon or finish. It settles a rescued blob as
    *deleted*, not *abandoned*: the late delete may have followed the waiting
    upload's bytes, and *deleted* makes that upload write them again. It does not
    prune the rows of a blob it settled, which that upload is about to read.

@@ -1633,6 +1633,27 @@ async fn reuse_and_commit(seed: u64, repo: Repo, data: String, path: String) {
     }
 }
 
+/// Stored blobs that condemn leaves alone: rescued, with a dead run's delete
+/// of them still announced.
+async fn rescued_from_unsettled_deletes(w: &World) -> BTreeSet<leep_core::Hash> {
+    let mut found = BTreeSet::new();
+    for h in stored_blobs(w).await {
+        let row = |kind| w.meta.get_derived(kind, &h);
+        let (condemned, rescue, doom) = (
+            row(gc::BLOB_CONDEMNED).await.unwrap(),
+            row(gc::BLOB_RESCUE).await.unwrap(),
+            row(gc::BLOB_DOOM).await.unwrap(),
+        );
+        // Times are big-endian, so bytes compare as they do.
+        if let (Some(c), Some(r), Some(d)) = (condemned, rescue, doom) {
+            if r >= c && d[..8] == c[..] && d[8] == 0 {
+                found.insert(h);
+            }
+        }
+    }
+    found
+}
+
 async fn stored_blobs(w: &World) -> BTreeSet<leep_core::Hash> {
     let all = w.blobs.list_page(None, usize::MAX).await.unwrap();
     all.into_iter().map(|m| m.hash).collect()
@@ -1719,19 +1740,10 @@ async fn gc_under_faults(seed: u64) {
 
     // A fault-free pass finishes whatever the dead ones left, and then only
     // referenced data remains.
-    // Blobs whose delete a dead run announced and never settled.
-    let unsettled: BTreeSet<leep_core::Hash> = w
-        .meta
-        .list_derived(gc::BLOB_DOOM, None, usize::MAX)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|(_, v)| v.last() == Some(&0))
-        .map(|(h, _)| h)
-        .collect();
+    let unsettled = rescued_from_unsettled_deletes(&w).await;
     t += 3 * HOUR;
     let clock = TestClock::at(t);
-    let first = gc::condemn(&w.clean, &gc_opts(), &clock).await.unwrap();
+    gc::condemn(&w.clean, &gc_opts(), &clock).await.unwrap();
     t += FENCE + 1;
     gc::collect(&w.clean, &gc_opts(), &TestClock::at(t))
         .await
@@ -1747,8 +1759,7 @@ async fn gc_under_faults(seed: u64) {
     // Condemn leaves a blob rescued from an unsettled delete to the collect
     // that settles it, so such a blob, if garbage, goes one cycle later. Only
     // such a blob, and only one cycle.
-    if left.condemned > 0 && first.kept_by_claim > 0 {
-        assert!(left.condemned <= first.kept_by_claim, "seed {seed}");
+    if left.condemned > 0 && !unsettled.is_empty() {
         let before = stored_blobs(&w).await;
         t += 2 * HOUR;
         gc::condemn(&w.clean, &gc_opts(), &TestClock::at(t))

@@ -150,6 +150,8 @@ pub struct SweepCondemnReport {
     pub condemned: u64,
     /// Condemned by an earlier run and not rescued since.
     pub already_condemned: u64,
+    /// Rescued from a delete no run settled: left to the next collect.
+    pub unsettled: u64,
     pub reach_rows_written: u64,
 }
 
@@ -315,6 +317,7 @@ async fn condemn_leased(
             // and a new condemnation would end that wait while the delete may
             // be in flight. Collect settles it.
             if f.doom_state() == Some(Doom::Deleting) {
+                report.unsettled += 1;
                 continue;
             }
             // When the row is written, not when the run started: the fence
