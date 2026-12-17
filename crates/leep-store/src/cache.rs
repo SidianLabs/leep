@@ -207,16 +207,6 @@ impl<S: BlobStore> BlobStore for CachedBlobStore<S> {
         Ok(())
     }
 
-    /// Evicts even after an error: some may be gone.
-    async fn delete_many(&self, hashes: &[Hash]) -> Result<()> {
-        let deleted = self.inner.delete_many(hashes).await;
-        let mut lru = self.lru.lock().unwrap();
-        for h in hashes {
-            lru.remove(h);
-        }
-        deleted
-    }
-
     async fn warm(&self) -> Result<()> {
         self.inner.warm().await
     }

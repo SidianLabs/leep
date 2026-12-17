@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
+use futures::TryStreamExt;
 use leep_core::{BlobMeta, BlobStore, Hash, Result};
 use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
@@ -265,36 +265,22 @@ impl BlobStore for ObjectBlobStore {
         self.packs.merge_page(loose, after, limit).await
     }
 
-    async fn delete(&self, hash: &Hash) -> Result<()> {
-        self.delete_many(std::slice::from_ref(hash)).await
-    }
-
-    /// Tombstones packed copies first, then deletes the loose objects, so a
-    /// repack that finds a tombstone keeps the loose copy, then looks at
+    /// Tombstones packed copies first, then deletes the loose object, so a
+    /// repack that finds the tombstone keeps the loose copy, then looks at
     /// the packs again. Why, and what bounds it: see the filesystem store.
-    /// Each look is one LIST of `packs/`, whatever the number of hashes.
-    async fn delete_many(&self, hashes: &[Hash]) -> Result<()> {
-        if hashes.is_empty() {
-            return Ok(());
-        }
+    async fn delete(&self, hash: &Hash) -> Result<()> {
         let mut hidden = HashSet::new();
-        self.packs.tombstone(hashes, &mut hidden).await?;
-        futures::stream::iter(hashes.iter().map(Self::key).collect::<Vec<_>>())
-            .map(|key| async move {
-                match self.store.delete(&key).await {
-                    Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
-                    Err(e) => Err(storage_err(e)),
-                }
-            })
-            .buffer_unordered(16)
-            .try_collect::<()>()
-            .await?;
+        self.packs.tombstone(hash, &mut hidden).await?;
+        match self.store.delete(&Self::key(hash)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(storage_err(e)),
+        }
         for _ in 1..crate::MAX_DELETE_LOOKS {
-            if !self.packs.tombstone(hashes, &mut hidden).await? {
+            if !self.packs.tombstone(hash, &mut hidden).await? {
                 return Ok(());
             }
         }
-        Err(crate::packed_while_deleted(hashes))
+        Err(crate::packed_while_deleted(hash))
     }
 }
 

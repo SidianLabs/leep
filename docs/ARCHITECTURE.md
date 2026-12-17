@@ -1558,8 +1558,7 @@ on every miss, as before. Each listing also GETs `packs/.retired` (after
 the stamp, before the LIST) and leaves the packs it names out of reads
 and merge plans. `get_exact` lists once more after a miss.
 `contains` HEADs the copy's tombstone and the pack's index, so it is exact
-across processes as GC needs. GC deletes 64 blobs at a time, with one LIST
-before and one after. Tombstones are one empty object each, so GC
+across processes as GC needs. Tombstones are one empty object each, so GC
 deletes never contend, and a lease object (`packs/repack.lease`, conditional
 create and renew) replaces the repack lock.
 

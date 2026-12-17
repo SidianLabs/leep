@@ -633,12 +633,8 @@ impl BlobStore for FsBlobStore {
         Ok(merge_listing(packs, loose, after, limit))
     }
 
-    async fn delete(&self, hash: &Hash) -> Result<()> {
-        self.delete_many(std::slice::from_ref(hash)).await
-    }
-
-    /// Tombstones packed copies first, then removes the loose files, so a
-    /// repack that finds a tombstone keeps the loose copy (see `repack`).
+    /// Tombstones packed copies first, then removes the loose file, so a
+    /// repack that finds the tombstone keeps the loose copy (see `repack`).
     ///
     /// Then looks at the packs again. A repack that read a copy before this
     /// hid it may have published it in a new pack since, and checked for
@@ -648,39 +644,28 @@ impl BlobStore for FsBlobStore {
     /// keep: an upload that meets a delete writes the blob again, loose,
     /// once the delete has returned (ADR 0012).
     ///
-    /// One repack runs at a time and one that starts after the first look
-    /// reads nothing this hid, so a repack costs one more look; only
-    /// uploads of the same bytes could cost others. After
-    /// [`MAX_DELETE_LOOKS`](crate::MAX_DELETE_LOOKS) it is an error: GC
-    /// leaves the delete announced, and its next run finishes it.
-    async fn delete_many(&self, hashes: &[Hash]) -> Result<()> {
-        if hashes.is_empty() {
-            return Ok(());
-        }
-        let all: Arc<[Hash]> = hashes.into();
-        let hide = |all: Arc<[Hash]>| self.blocking(move |p| p.tombstone(&all));
-        hide(all.clone()).await?;
+    /// Repacks run one at a time, and one that starts once the loose file is
+    /// gone finds nothing to copy, so those beside a delete end; uploads of
+    /// the same bytes might not. After [`MAX_DELETE_LOOKS`] looks it is an
+    /// error: GC leaves the delete announced, and its next run finishes it.
+    ///
+    /// [`MAX_DELETE_LOOKS`]: crate::MAX_DELETE_LOOKS
+    async fn delete(&self, hash: &Hash) -> Result<()> {
+        let h = *hash;
+        self.blocking(move |p| p.tombstone(&h)).await?;
         #[cfg(test)]
         self.packs.run_delete_hook();
-        let paths: Vec<PathBuf> = hashes.iter().map(|h| self.path_for(h)).collect();
-        self.blocking(move |_| {
-            for path in paths {
-                match std::fs::remove_file(path) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(storage_err(e))
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        })
-        .await?;
+        match tokio::fs::remove_file(self.path_for(hash)).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(storage_err(e)),
+        }
         for _ in 1..crate::MAX_DELETE_LOOKS {
-            if !hide(all.clone()).await? {
+            if !self.blocking(move |p| p.tombstone(&h)).await? {
                 return Ok(());
             }
         }
-        Err(crate::packed_while_deleted(hashes))
+        Err(crate::packed_while_deleted(hash))
     }
 }
 

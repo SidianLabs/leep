@@ -3393,9 +3393,6 @@ impl BlobStore for ArcBlobs {
     async fn delete(&self, hash: &leep_core::Hash) -> leep_core::Result<()> {
         self.0.delete(hash).await
     }
-    async fn delete_many(&self, hashes: &[leep_core::Hash]) -> leep_core::Result<()> {
-        self.0.delete_many(hashes).await
-    }
 }
 
 #[cfg(test)]

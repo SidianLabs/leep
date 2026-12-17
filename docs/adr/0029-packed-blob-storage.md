@@ -167,11 +167,15 @@ silent, or where implementing it changed it:
     a repack merged that into. It hides packed copies only, and an upload
     that meets a delete waits for it to return and then writes the blob
     again, loose (ADR 0012), whatever the delete hid.
-  - *It ends.* One repack runs at a time, and one that starts after the first
-    look copies nothing it hid, so a repack costs one more look. Only uploads
-    of the same bytes that land in packs during the delete could cost more.
-    After 8 looks the delete is an error; the collect stops with the delete
-    still announced, and the next one finishes it.
+  - *It ends.* One repack runs at a time, and one that starts once the
+    loose copy is gone finds nothing to copy, so the repacks beside a delete
+    end. Only uploads of the same bytes that keep landing in packs during the
+    delete could go on. After 8 looks the delete is an error; the collect
+    stops with the delete still announced, and the next one finishes it.
+  - *A pack may come back under its id.* A repack that finds only the same
+    objects again writes the same pack and drops the tombstones its earlier
+    copy had. So a later look counts a copy as hidden only while its
+    tombstone is there.
 - **One repack at a time**, enforced with a lock on `packs/repack.lock`
   (released by the kernel if the process dies); a second one fails with a
   conflict. Temp files and packs without an index are deleted only under it.

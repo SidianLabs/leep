@@ -67,16 +67,14 @@ pub fn lower_thread_priority() {
 }
 
 /// How often a delete looks for packed copies before it gives up: once at
-/// first, once after it removed the loose copies, and again after each look
-/// that found some. One repack running beside it accounts for one more.
+/// first, once after it removed the loose copy, and again after each look
+/// that found one. A repack running beside it accounts for one more.
 pub const MAX_DELETE_LOOKS: usize = 8;
 
-fn packed_while_deleted(hashes: &[Hash]) -> Error {
-    let first = hashes.first().map(Hash::to_hex).unwrap_or_default();
+fn packed_while_deleted(hash: &Hash) -> Error {
     Error::Storage(format!(
-        "{} blobs from {first} on: new packs held copies of them each of the \
-         {MAX_DELETE_LOOKS} times a delete looked; run the delete again",
-        hashes.len()
+        "blob {hash}: a new pack held a copy each of the {MAX_DELETE_LOOKS} times its delete \
+         looked; run the delete again"
     ))
 }
 

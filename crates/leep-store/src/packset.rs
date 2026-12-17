@@ -814,19 +814,17 @@ impl PackSet {
             .finish(&pack.id, entry, chain, |e| pack.frame(e))
     }
 
-    /// Hide the packed copies of `hashes` in every pack that has one now, and
+    /// Hide packed copies of `hash` in every pack that has one now, and
     /// return whether there was one. Durable before it returns. A repack can
-    /// publish another copy meanwhile: see `FsBlobStore::delete_many`.
-    pub fn tombstone(&self, hashes: &[Hash]) -> Result<bool> {
+    /// publish another copy meanwhile: see `FsBlobStore`'s `delete`.
+    pub fn tombstone(&self, hash: &Hash) -> Result<bool> {
         let v = self.refresh()?;
-        let mut lines = String::new();
-        for (p, dead) in &v.packs {
-            for h in hashes {
-                if !dead.contains(h) && p.index.find(h).is_some() {
-                    lines.push_str(&tombstone_line(&p.id, h));
-                }
-            }
-        }
+        let lines: String = v
+            .packs
+            .iter()
+            .filter(|(p, dead)| p.index.find(hash).is_some() && !dead.contains(hash))
+            .map(|(p, _)| tombstone_line(&p.id, hash))
+            .collect();
         if lines.is_empty() {
             return Ok(false);
         }

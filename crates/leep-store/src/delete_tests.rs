@@ -4,23 +4,19 @@
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::StreamExt;
-use leep_core::memory::MemoryMetaStore;
 use leep_core::{BlobStore, Hash};
-use leep_derive::gc::{self, Clock, GcOptions};
-use leep_derive::Repo;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 
 use crate::{
@@ -276,26 +272,6 @@ async fn a_bucket_delete_covers_a_pack_published_while_it_ran() {
     }
 }
 
-/// A clock a minute ahead, so blobs written just now are old enough.
-struct Ahead;
-
-#[async_trait]
-impl Clock for Ahead {
-    fn now(&self) -> i64 {
-        gc::SystemClock.now() + 60
-    }
-    async fn sleep(&self, _: Duration) {}
-}
-
-fn gc_opts() -> GcOptions {
-    GcOptions {
-        grace: Duration::ZERO,
-        fence: Duration::ZERO,
-        unsafe_no_fence: true,
-        ..GcOptions::default()
-    }
-}
-
 fn pack_writes() -> PackWrites {
     PackWrites {
         min_objects: 4,
@@ -303,132 +279,126 @@ fn pack_writes() -> PackWrites {
     }
 }
 
-/// An upload through `repo` of `data` among enough others to be written as
-/// a pack. Returns once it stored them and now waits for the delete in
-/// flight, with the task to join.
-async fn upload_until_it_waits(repo: &Repo, data: Bytes) -> tokio::task::JoinHandle<()> {
-    let hash = Hash::of_blob(&data);
-    let mut items: Vec<Bytes> = (0..6)
-        .map(|i| Bytes::from(format!("beside {i}\n")))
-        .collect();
-    items.push(data);
-    let r = repo.clone();
-    let task = tokio::spawn(async move {
-        r.put_blobs(items).await.unwrap();
-    });
-    // Its rescue row comes after its bytes and before its wait.
-    let rescued = || repo.meta().get_derived(gc::BLOB_RESCUE, &hash);
-    while rescued().await.unwrap().is_none() {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    task
-}
-
-/// GC deletes a blob while an upload stores the same bytes in a new pack
-/// and a repack then merges that pack into another one. The delete's later
-/// looks hide both packed copies, the fresh one included; the blob is there
-/// all the same once the upload is answered, because an upload that meets a
-/// delete writes it again, loose, after the delete returned. It stays
-/// through the repack's cleanup, another repack and another collect.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_upload_during_a_delete_beside_a_repack_is_kept() {
+/// An upload of the same bytes beside a delete, with a repack that merges
+/// its pack into another: the delete's later looks hide both packed copies,
+/// the fresh one included, but never a loose one. So the blob is there once
+/// the upload has written it again, which it does when the delete returned
+/// (ADR 0012; `leep-server`'s `gc` tests run that half), and stays through
+/// the repack's cleanup and another repack.
+#[tokio::test]
+async fn a_blob_uploaded_again_after_a_delete_beside_a_repack_is_kept() {
     for packed in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let open = || FsBlobStore::new(dir.path()).with_pack_writes(pack_writes());
         let (store, beside) = (open(), open());
-        let meta = Arc::new(MemoryMetaStore::new());
-        let repo = Repo::new(Arc::new(store.clone()), meta.clone());
         let data = versions(3).remove(2);
-        let victim = repo.put_blob(data.clone()).await.unwrap();
+        let victim = store.put(data.clone()).await.unwrap();
         if packed {
             repack(&store, Vec::new()).await;
         }
-        gc::condemn(&repo, &gc_opts(), &Ahead).await.unwrap();
-
-        let (rt, client) = (tokio::runtime::Handle::current(), repo.clone());
-        let state = Arc::new(Mutex::new(None));
-        let (out, bytes) = (state.clone(), data.clone());
+        let published = Arc::new(Mutex::new(None));
+        let (out, items) = (published.clone(), upload(0, &data));
         *store.packs.delete_hook.lock().unwrap() = Some(Arc::new(move || {
             if out.lock().unwrap().is_some() {
                 return;
             }
-            let upload = std::thread::scope(|s| {
-                let run = || rt.block_on(upload_until_it_waits(&client, bytes.clone()));
-                s.spawn(run).join().unwrap()
-            });
+            on_side(beside.put_many(items.clone()));
             let p = beside
                 .repack_publish_blocking(Hints::new(), full())
                 .unwrap();
-            *out.lock().unwrap() = Some((upload, p));
+            *out.lock().unwrap() = Some(p);
         }));
-        let r = gc::collect(&repo, &gc_opts(), &Ahead).await.unwrap();
-        assert_eq!(r.deleted, 1, "packed: {packed}: {r:?}");
-        *store.packs.delete_hook.lock().unwrap() = None;
-        let (upload, p) = state.lock().unwrap().take().expect("the hook ran");
-        let hidden = std::fs::read_to_string(dir.path().join("packs/tombstones")).unwrap();
-        let new = p.report().pack_id.clone().unwrap();
-        assert!(hidden.contains(&format!("{new} {victim}")), "{hidden}");
-        upload.await.unwrap();
-
+        store.delete(&victim).await.unwrap();
+        let p = published.lock().unwrap().take().expect("the repack ran");
+        assert!(!open().contains(&victim).await.unwrap(), "packed: {packed}");
+        store.put_with_hash(victim, data.clone()).await.unwrap();
         assert_eq!(open().get(&victim).await.unwrap().unwrap(), data);
         p.finish().await.unwrap();
         assert_eq!(open().get(&victim).await.unwrap().unwrap(), data);
         repack(&store, Vec::new()).await;
-        gc::collect(&repo, &gc_opts(), &Ahead).await.unwrap();
         assert_eq!(open().get(&victim).await.unwrap().unwrap(), data);
     }
 }
 
-/// The same, for a bucket.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_upload_during_a_bucket_delete_beside_a_repack_is_kept() {
-    for packed in [true, false] {
-        for (name, objects, _dir) in buckets() {
-            let what = format!("{name}, packed: {packed}");
-            let open = || ObjectBlobStore::new(objects.clone()).with_pack_writes(pack_writes());
-            let meta = Arc::new(MemoryMetaStore::new());
-            let repo = Repo::new(Arc::new(open()), meta.clone());
-            let data = versions(3).remove(2);
-            let victim = repo.put_blob(data.clone()).await.unwrap();
-            if packed {
-                repack_bucket(&open(), Vec::new()).await;
-            }
-            gc::condemn(&repo, &gc_opts(), &Ahead).await.unwrap();
+/// `data` among enough other blobs to be written as a pack of its own.
+fn upload(n: usize, data: &Bytes) -> Vec<(Hash, Bytes)> {
+    let filler = (0..4).map(|i| Bytes::from(format!("filler {n} {i}\n")));
+    let all = filler.chain([data.clone()]);
+    all.map(|b| (Hash::of_blob(&b), b)).collect()
+}
 
-            let state = Arc::new(Mutex::new(None));
-            let once = Arc::new(Mutex::new(true));
-            let (out, beside, client, bytes) = (state.clone(), open(), repo.clone(), data.clone());
-            let gc_store = hooked(&objects, move || {
-                let first = std::mem::take(&mut *once.lock().unwrap());
-                let (out, beside) = (out.clone(), beside.clone());
-                let (client, bytes) = (client.clone(), bytes.clone());
-                async move {
-                    if first {
-                        let upload = upload_until_it_waits(&client, bytes).await;
-                        let p = beside.repack_publish(Hints::new(), full()).await.unwrap();
-                        *out.lock().unwrap() = Some((upload, p));
-                    }
-                }
-            });
-            let collector = Repo::new(Arc::new(gc_store), meta.clone());
-            let r = gc::collect(&collector, &gc_opts(), &Ahead).await.unwrap();
-            assert_eq!(r.deleted, 1, "{what}: {r:?}");
-            let (upload, p) = state.lock().unwrap().take().expect("the hook ran");
-            let new = p.report().pack_id.clone().unwrap();
-            let hidden = objects
-                .head(&crate::objpacks::tombstone_key(&new, &victim))
-                .await;
-            assert!(hidden.is_ok(), "{what}: {hidden:?}");
-            upload.await.unwrap();
+/// Run `f` from a hook, which is not async.
+fn on_side<T: Send>(f: impl Future<Output = leep_core::Result<T>> + Send) -> T {
+    let run = || {
+        let rt = tokio::runtime::Builder::new_current_thread().build();
+        rt.unwrap().block_on(f).unwrap()
+    };
+    std::thread::scope(|s| s.spawn(run).join().unwrap())
+}
 
-            assert_eq!(open().get(&victim).await.unwrap().unwrap(), data, "{what}");
-            p.finish().await.unwrap();
-            assert_eq!(open().get(&victim).await.unwrap().unwrap(), data, "{what}");
-            repack_bucket(&open(), Vec::new()).await;
-            gc::collect(&repo, &gc_opts(), &Ahead).await.unwrap();
-            assert_eq!(open().get(&victim).await.unwrap().unwrap(), data, "{what}");
+/// A second repack runs between a delete's tombstone and its removal of the
+/// loose copy, while the loose copies the first one packed are still there:
+/// it writes the same pack under the same id and drops the tombstone, and
+/// its own check finds the loose copy present.
+#[tokio::test]
+async fn a_delete_covers_a_pack_published_again_under_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FsBlobStore::new(dir.path());
+    let hashes = put_all(&store).await;
+    let hints = chain_hints(&hashes);
+    let mut first = store.repack_publish(hints.clone(), full()).await.unwrap();
+    first.unlock();
+    let gc = FsBlobStore::new(dir.path());
+    let (calls, second) = (Mutex::new(0), Arc::new(Mutex::new(None)));
+    let (out, beside) = (second.clone(), store.clone());
+    let again = hints.clone();
+    *gc.packs.delete_hook.lock().unwrap() = Some(Arc::new(move || {
+        *calls.lock().unwrap() += 1;
+        // 1 is before the tombstone, 2 before the loose copy goes.
+        if *calls.lock().unwrap() == 2 {
+            let p = beside.repack_publish_blocking(again.clone(), full());
+            *out.lock().unwrap() = p.unwrap().report().pack_id.clone();
         }
+    }));
+    gc.delete(&hashes[2]).await.unwrap();
+    let second = second.lock().unwrap().take();
+    assert_eq!(second, first.report().pack_id, "same id");
+    let fresh = FsBlobStore::new(dir.path());
+    assert!(!fresh.contains(&hashes[2]).await.unwrap());
+
+    for (name, objects, _dir) in buckets() {
+        let store = ObjectBlobStore::new(objects.clone());
+        assert_eq!(put_all(&store).await, hashes);
+        let mut first = store.repack_publish(hints.clone(), full()).await.unwrap();
+        first.unlock().await;
+        let (calls, second) = (Mutex::new(0), Arc::new(Mutex::new(None)));
+        let (out, beside, hints) = (second.clone(), store.clone(), hints.clone());
+        let gc = hooked(&objects, move || {
+            *calls.lock().unwrap() += 1;
+            let now = *calls.lock().unwrap() == 2;
+            let (out, beside, hints) = (out.clone(), beside.clone(), hints.clone());
+            async move {
+                if now {
+                    let mut p = beside.repack_publish(hints, full()).await.unwrap();
+                    p.unlock().await;
+                    *out.lock().unwrap() = p.report().pack_id.clone();
+                }
+            }
+        });
+        gc.delete(&hashes[2]).await.unwrap();
+        let second = second.lock().unwrap().take();
+        assert_eq!(second, first.report().pack_id, "{name}: same id");
+        let fresh = ObjectBlobStore::new(objects.clone());
+        assert!(!fresh.contains(&hashes[2]).await.unwrap(), "{name}");
     }
+}
+
+async fn put_all(store: &dyn BlobStore) -> Vec<Hash> {
+    let mut hashes = Vec::new();
+    for v in versions(6) {
+        hashes.push(store.put(v).await.unwrap());
+    }
+    hashes
 }
 
 /// A delete beside an endless stream of packs holding its blob stops with
@@ -437,11 +407,7 @@ async fn an_upload_during_a_bucket_delete_beside_a_repack_is_kept() {
 async fn a_delete_that_keeps_finding_new_packs_gives_up_with_an_error() {
     let data = Bytes::from_static(b"stored again and again\n");
     let victim = Hash::of_blob(&data);
-    let batch = move |n: usize| -> Vec<(Hash, Bytes)> {
-        let filler = (0..4).map(|i| Bytes::from(format!("filler {n} {i}\n")));
-        let all = filler.chain([data.clone()]);
-        all.map(|b| (Hash::of_blob(&b), b)).collect()
-    };
+    let batch = move |n: usize| upload(n, &data);
     let looks = Arc::new(Mutex::new(0));
 
     let dir = tempfile::tempdir().unwrap();
@@ -452,13 +418,7 @@ async fn a_delete_that_keeps_finding_new_packs_gives_up_with_an_error() {
     *store.packs.delete_hook.lock().unwrap() = Some(Arc::new(move || {
         let mut n = n.lock().unwrap();
         *n += 1;
-        let put = other.put_many(more(*n));
-        std::thread::scope(|s| {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .unwrap();
-            s.spawn(move || rt.block_on(put).unwrap()).join().unwrap();
-        });
+        on_side(other.put_many(more(*n)));
     }));
     let e = store.delete(&victim).await.unwrap_err().to_string();
     assert!(e.contains("run the delete again"), "{e}");
