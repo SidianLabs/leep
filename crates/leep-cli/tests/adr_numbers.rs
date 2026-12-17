@@ -117,7 +117,7 @@ mod script {
         .unwrap();
         let adr = t.path().join("docs/adr");
         fs::write(adr.join("README.md"), "# ADRs\n").unwrap();
-        fs::write(adr.join("0001-first.md"), "# 0001. First\n").unwrap();
+        fs::write(adr.join("0001-first.md"), "# 0001. First\n\nText.\n").unwrap();
         fs::write(adr.join("0002-second.md"), "# 0002. Second\n").unwrap();
         t
     }
@@ -186,13 +186,21 @@ mod script {
     /// `FAKE_NO_CLASH` is set, which hides that ref); `review/c` and
     /// `review/d` both add 0005, and `review/d` also adds this tree's own
     /// 0002; `review/e` cannot be diffed; `review/mine`'s own 0001 is skipped.
+    /// `review/merged` is in main's history; `review/squashed` is not, but its
+    /// 0002 is this tree's 0001 renumbered. `review/draft` (hidden with
+    /// `review/a&b`) has the same title as that and other text.
     const FAKE_LEEP: &str = r#"#!/usr/bin/env bash
 add() { printf '{"path":"%s","old":null,"new":{"path":"%s"}}' "$1" "$1"; }
 case "$*" in
   "--json status") echo '{"target_ref":"review/mine"}' ;;
   "--json refs")
-    if [ -n "${FAKE_NO_CLASH:-}" ]; then ab=""; else ab='"review/a&b":"x",'; fi
-    echo "{\"refs\":{\"main\":\"x\",$ab\"review/mine\":\"x\",\"review/c\":\"x\",\"review/d\":\"x\",\"review/e\":\"x\",\"tags/v1\":\"x\"}}" ;;
+    if [ -n "${FAKE_NO_CLASH:-}" ]; then ab=""; else ab='"review/a&b":"x","review/draft":"x",'; fi
+    echo "{\"refs\":{\"main\":\"x\",$ab\"review/mine\":\"x\",\"review/c\":\"x\",\"review/d\":\"x\",\"review/e\":\"x\",\"review/merged\":\"m\",\"review/squashed\":\"x\",\"tags/v1\":\"x\"}}" ;;
+  "--json log --oneline -n 1000000 main") echo '{"entries":[{"id":"h"},{"id":"m"}]}' ;;
+  "--json diff main review/merged") echo "{\"entries\":[$(add docs/adr/0002-merged.md)]}" ;;
+  "--json diff main review/squashed"|"--json diff main review/draft") echo "{\"entries\":[$(add docs/adr/0002-first.md)]}" ;;
+  "cat review/squashed docs/adr/0002-first.md") printf '# 0002. First\n\nText.\n' ;;
+  "cat review/draft docs/adr/0002-first.md") printf '# 0002. First\n\nOther text.\n' ;;
   "--json diff main review/a&b") echo "{\"entries\":[$(add docs/adr/0002-other.md)]}" ;;
   "--json diff main review/c")
     echo "{\"entries\":[$(add docs/adr/0005-c.md),$(add src/x.rs),{\"path\":\"docs/adr/0001-first.md\",\"old\":{},\"new\":{\"path\":\"docs/adr/0001-first.md\"}}]}" ;;
@@ -260,7 +268,17 @@ esac
             !err.contains("review/mine") && !err.contains("0001"),
             "{err}"
         );
-        assert_eq!(err.matches("error:").count(), 1, "{err}");
+        // Landed under another number is no clash; a draft that only shares
+        // the title is one.
+        assert!(
+            !err.contains("review/merged") && !err.contains("review/squashed adds"),
+            "{err}"
+        );
+        assert!(
+            err.contains("and review/draft adds docs/adr/0002-first.md"),
+            "{err}"
+        );
+        assert_eq!(err.matches("error:").count(), 2, "{err}");
         assert_eq!(out, "next free ADR number: 0006\n");
     }
 
@@ -274,7 +292,7 @@ esac
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(
             out,
-            "ok: 2 ADRs, numbers unique, none clashing with the ADRs 2 review ref(s) add over main\n\
+            "ok: 2 ADRs, numbers unique, none clashing with the ADRs 3 review ref(s) add over main\n\
              next free ADR number: 0006\n"
         );
     }
