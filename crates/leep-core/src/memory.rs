@@ -3075,7 +3075,7 @@ mod tests {
     /// them, says so, and its declared writes still write, in order.
     #[tokio::test]
     async fn a_store_without_guards_says_so_and_writes_declared_rows() {
-        let store = DefaultChain(MemoryMetaStore::new());
+        let store = DefaultChain::new();
         let kind = crate::review::REVIEW_KIND;
         for on in [true, false] {
             let got = store.set_write_guard(kind, on).await.unwrap();
