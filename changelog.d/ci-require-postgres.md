@@ -3,3 +3,5 @@
   missing or misspelt `LEEP_TEST_POSTGRES_URL` fails them instead of passing
   every Postgres test unrun. `test` also fails when a test binary prints a
   `SKIPPED:` line. The Postgres test of `leep-soak` follows both rules.
+- **Docs.** `CONTRIBUTING.md` says how many connections a Postgres of your own
+  needs for the tests.
