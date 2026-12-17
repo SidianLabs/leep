@@ -717,6 +717,30 @@ becomes the session's base ([ADR 0095](adr/0095-coordination-state.md)).
 `leep land` prints `landing ID on REF` on stderr before it sends anything,
 and its `--json` answer names the ref in `target_ref`.
 
+### Landing with uncommitted changes
+
+A land sends only commits, so uncommitted changes do not stop it. They stay
+in the working copy, and stderr names them: `not landing 2 uncommitted
+changes: a.txt, new.txt`.
+
+- **The land fast-forwards:** no file changes.
+- **The server rebases it:** the working copy moves to the landed copy and
+  the uncommitted changes are carried along, as `leep sync` does. Where one
+  conflicts with what others landed, its file gets
+  [conflict markers](#conflict-markers). The exit code is still 0, because
+  the land is done. If the changes cannot be moved at all, a warning says
+  so and how to move them; the working copy stays as it was.
+- **The land conflicts:** it is refused with exit 5, naming the conflicting
+  and the uncommitted files. Nothing lands and no file changes, because the
+  resolution would mix the two. `leep stash`, then `leep land` again, writes
+  the markers.
+- **The base is already on the ref:** refused (exit 1), because only the
+  uncommitted changes are new. Commit them first.
+
+`--json` adds `uncommitted: {paths, conflicts, unmerged, error}` to the
+answer of a land that had some; `error` is null unless they could not be
+moved.
+
 ### After a switch that failed
 
 When `leep switch NAME` fails, the working copy still targets the ref it was
@@ -1142,7 +1166,7 @@ silently go missing.
 | 8 | No server given outside a working copy | 1 | `--server URL` or `LEEP_SERVER` |
 | 9 | Nothing to commit | 6 | `leep status`; `leep land` for commits already made |
 | 10 | No commit message | 1 | `leep commit -m "area: what and why"` |
-| 11 | Land with uncommitted changes | 1 | `leep commit -m ...` or `leep stash`, then `leep land` |
+| 11 | Land when the only changes are uncommitted | 1 | `leep commit -m ...`, then `leep land` |
 | 12 | Land onto a ref that does not exist | 4 | `leep land --ref REF --create` |
 | 13 | Server error (5xx) | 3 | run the command again; report the request id if it persists |
 | 14 | Unknown revision | 4 | `leep refs`, `leep log` |
