@@ -24,7 +24,11 @@ another root's work. Without this a child narrower than its root could not
 build on a trunk the root lands on. The caller's own work and its
 descendants' count whether or not a ref holds them, as before.
 
-Work of other roots, and callers without a path scope, are as before.
+Work of other roots, and callers without a path scope, are as before: as
+ADR 0112 has it, a scoped caller may land what a separately issued root token
+created.
+
+The project's coordinating agent took this decision in the owner's absence.
 
 ## Consequences
 - An agent whose scope is narrower than a sibling's cannot land that
