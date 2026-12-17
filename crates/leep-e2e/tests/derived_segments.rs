@@ -327,7 +327,7 @@ fn build_then_retire(stores: Stores, root: &Path) {
     wait_for("build seals the head's search rows", &server, || {
         search_sealed(&stores, &head)
     });
-    drop(server);
+    server.kill_and_lapse(&stores);
     assert_eq!(rows(&stores), before, "build mode deletes no row");
     assert_eq!(content_rows(&stores, &head), search_before);
     assert!(
@@ -401,7 +401,7 @@ fn build_then_retire(stores: Stores, root: &Path) {
     });
     // A few more passes: still none of the second family's rows go.
     std::thread::sleep(Duration::from_secs(2));
-    drop(server);
+    server.kill_and_lapse(&stores);
     assert_eq!(rows(&stores), (0, 0, 120, 120));
     assert_eq!(content_rows(&stores, &head), search_before);
     let f = features(&stores);
@@ -416,7 +416,7 @@ fn build_then_retire(stores: Stores, root: &Path) {
     wait_for("retire deletes the rows", &server, || {
         rows(&stores) == (0, 0, 0, 0) && content_rows(&stores, &head).0 == 0
     });
-    drop(server);
+    server.kill_and_lapse(&stores);
     // Of the search rows, those of the head and every keyframe went; the
     // parent's own versions (no head holds them) stay rows, for retention.
     let (held, other) = content_rows(&stores, &head);
@@ -486,7 +486,7 @@ fn restore_drill_with_a_manifest_ahead_of_the_blob_copy() {
     wait_for("retire deletes the rows", &server, || {
         rows(&stores) == (0, 0, 0, 0)
     });
-    drop(server);
+    server.kill_and_lapse(&stores);
     let out_dir = root.join("backup");
     let out = server_cmd(
         &stores,
@@ -566,6 +566,6 @@ fn restore_drill_with_a_manifest_ahead_of_the_blob_copy() {
             .unwrap();
         matches!(read, ManifestRead::Read(m) if !m.live.iter().any(|s| s.index == lost.index))
     });
-    drop(server);
+    server.kill_and_lapse(&dest);
     assert_eq!(values(&dest, &made), want);
 }

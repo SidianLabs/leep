@@ -7,6 +7,7 @@ use clap::Args;
 use leep_core::api::{
     error_code, Conflict, LandId, LandRequest, LandResponse, ReviewStatusResponse, FEATURE_LAND_ID,
 };
+use leep_core::changeset::EXTRA_AGENT_SESSION;
 use leep_core::outln;
 use leep_core::refname::MISSING_REF_MARKER;
 use leep_core::review::NEEDS_REVIEW_MARKER;
@@ -20,7 +21,7 @@ use crate::error::{exit, CliError, ErrorKind, Result};
 use crate::fmt::short;
 use crate::markers::{explain, relabel, Labels};
 use crate::materialize::{materialize, write_file};
-use crate::state::{PendingLand, ResolvingLand};
+use crate::state::{PendingLand, ResolvingLand, RACY_MTIME_NS};
 use crate::status::status;
 
 #[derive(Args, Debug)]
@@ -37,16 +38,19 @@ pub struct LandArgs {
 
 pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
     ctx.refuse_in_progress()?;
-    let base = ctx
-        .wc
-        .state
-        .base
-        .ok_or_else(|| CliError::user("nothing to land: no commits yet"))?;
+    let base = ctx.wc.state.base.ok_or_else(|| {
+        CliError::user("nothing to land: this working copy has no commits yet")
+            .with_hint("record your changes first: `leep commit -m \"what and why\"`")
+    })?;
     let st = status(&ctx.wc)?;
     if !st.is_clean() {
         st.refuse_conflicts()?;
         return Err(CliError::user(
-            "working copy has uncommitted changes; commit before landing",
+            "working copy has uncommitted changes; a land sends only commits",
+        )
+        .with_hint(
+            "`leep status` lists them; `leep commit -m \"what and why\"` records them (or \
+             `leep stash` sets them aside), then `leep land` again",
         ));
     }
     let target_ref = args
@@ -81,6 +85,12 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                     .and_then(|info| info.changeset.parents.first().copied());
                 for line in landed_lines(landed, base, rebased, &target_ref, attempts, onto) {
                     outln!("{line}");
+                }
+                if let Some(key) = landed_session(ctx, base) {
+                    outln!("{}", session_ended_line(&key));
+                }
+                if let Some(line) = still_targets_line(&ctx.wc.config.target_ref, &target_ref) {
+                    eprintln!("{line}");
                 }
             }
             Ok(0)
@@ -149,7 +159,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 let replaced = resolving_names(ctx);
                 outln!(
                     "Your working copy is now on {} with your changes applied.\n\
-                     Resolve the conflicts (`leep resolve PATH` once chosen), then run {commit} and `leep land`.\n\
+                     Resolve the conflicts (`leep resolve PATH` once chosen, or `leep resolve --ours|--theirs PATH` to take one side whole), then run {commit} and `leep land`.\n\
                      The commit records that it replaces {replaced} (`leep.rebased_from`).\n\
                      Reviews of {replaced} carry only where your resolution is its change rebased onto {} \
                      (ADR 0089); other paths need review again.",
@@ -174,9 +184,10 @@ fn landed_lines(
     attempts: u32,
     onto: Option<ChangesetId>,
 ) -> Vec<String> {
+    // The full id: scripts and agents pass it on (review requests, checks,
+    // notes), and a short one can become ambiguous later.
     let mut out = vec![format!(
-        "Landed {} on {target_ref}{} ({attempts} attempt{})",
-        short(landed),
+        "Landed {landed} on {target_ref}{} ({attempts} attempt{})",
         if rebased && landed == base {
             " (rebased)"
         } else {
@@ -194,6 +205,42 @@ fn landed_lines(
         ));
     }
     out
+}
+
+/// After `land --ref R` onto a ref other than the working copy's own,
+/// what a plain `leep land` will do next: newcomers took the working copy
+/// to follow R, and `leep status` still said `target main`.
+fn still_targets_line(wc_target: &str, landed_on: &str) -> Option<String> {
+    (!wc_target.is_empty() && wc_target != landed_on).then(|| {
+        format!(
+            "This working copy still targets {wc_target}: a plain `leep land` lands there. \
+             `leep land --ref {landed_on}` lands on {landed_on} again; `leep switch {landed_on}` \
+             makes it the working copy's target."
+        )
+    })
+}
+
+/// The agent session the landed commit records: the server ends that
+/// session when its newest commit lands (ADR 0095), best effort.
+fn landed_session(ctx: &Ctx, base: ChangesetId) -> Option<String> {
+    let info = ctx.cache.changeset(&ctx.client, &base).ok()?;
+    info.changeset
+        .extra
+        .get(EXTRA_AGENT_SESSION)
+        .filter(|k| !k.is_empty())
+        .cloned()
+}
+
+/// Said after a land that may end the lander's session, which would
+/// otherwise end silently: its claims stop warning anyone. The server
+/// ends it only when the landed commit is the session's newest, and the
+/// land's answer does not say, so this hedges.
+fn session_ended_line(key: &str) -> String {
+    format!(
+        "Session {key} ends with this land if this was its newest commit: others no \
+         longer see its scope or claims. Still working? Run `leep session start` again; \
+         what you leave out is kept"
+    )
 }
 
 /// The changeset a `needs review` refusal names (`changeset <id> needs
@@ -568,11 +615,16 @@ fn rebase_locally(
         apply(ctx, path.as_str(), change)?;
     }
     let mut unmerged = Vec::new();
+    let labels = Labels::landed(target_ref);
     for c in conflicts {
         let path = c.path.to_string();
+        ctx.wc
+            .state
+            .sides
+            .insert(path.clone(), crate::overlay::sides_of(c, &labels));
         match (&c.merged_with_markers, &c.theirs) {
             (Some(text), _) => {
-                let text = relabel(text, &Labels::landed(target_ref));
+                let text = relabel(text, &labels);
                 write_file(
                     &ctx.wc.abs_for_write(&path)?,
                     text.as_bytes(),
@@ -610,7 +662,7 @@ fn rebase_locally(
         .chain(conflicts.iter().map(|c| c.path.as_str()))
     {
         if let Some(f) = ctx.wc.state.files.get_mut(path) {
-            f.mtime_ns = 0;
+            f.mtime_ns = RACY_MTIME_NS;
         }
     }
     ctx.wc.save_state()?;
@@ -755,6 +807,29 @@ mod tests {
     }
 
     #[test]
+    fn a_land_on_another_ref_says_where_the_next_land_goes() {
+        let l = still_targets_line("main", "review/x").unwrap();
+        assert!(
+            l.starts_with("This working copy still targets main: a plain `leep land` lands there."),
+            "{l}"
+        );
+        assert!(
+            l.contains("`leep land --ref review/x` lands on review/x again"),
+            "{l}"
+        );
+        assert!(l.contains("`leep switch review/x`"), "{l}");
+        assert_eq!(still_targets_line("main", "main"), None);
+        assert_eq!(still_targets_line("", "review/x"), None);
+    }
+
+    #[test]
+    fn a_land_that_ends_the_session_says_how_to_go_on() {
+        let l = session_ended_line("chrome-1-17");
+        assert!(l.contains("Session chrome-1-17 ends with this land"), "{l}");
+        assert!(l.contains("`leep session start` again"), "{l}");
+    }
+
+    #[test]
     fn a_rebased_land_names_the_original_whose_reviews_count() {
         let (a, b) = (
             ChangesetId(Hash::of_blob(b"a")),
@@ -764,7 +839,7 @@ mod tests {
         assert_eq!(
             landed_lines(a, b, true, "main", 1, Some(h)),
             [
-                format!("Landed {} on main (1 attempt)", short(a)),
+                format!("Landed {a} on main (1 attempt)"),
                 format!(
                     "rebased from {} onto {}: your changes are unchanged (a clean rebase by \
                      the server), so reviews of {} count",
@@ -777,7 +852,7 @@ mod tests {
         assert!(landed_lines(a, b, true, "main", 1, None)[1].contains("onto the head of main:"));
         assert_eq!(
             landed_lines(a, a, false, "main", 2, None),
-            [format!("Landed {} on main (2 attempts)", short(a))]
+            [format!("Landed {a} on main (2 attempts)")]
         );
     }
 

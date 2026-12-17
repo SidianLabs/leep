@@ -97,11 +97,19 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
 const UPLOAD_JOBS: usize = 8;
 
 fn upload_jobs() -> usize {
-    std::env::var("LEEP_UPLOAD_JOBS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
+    jobs_from_env("LEEP_UPLOAD_JOBS", UPLOAD_JOBS)
+}
+
+/// A worker count from the variable `var`: a positive integer, capped at
+/// 256; unset, empty or unparsable means `default`.
+pub(crate) fn jobs_from_env(var: &str, default: usize) -> usize {
+    parse_jobs(std::env::var(var).ok().as_deref(), default)
+}
+
+fn parse_jobs(v: Option<&str>, default: usize) -> usize {
+    v.and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n > 0)
-        .map_or(UPLOAD_JOBS, |n| n.min(256))
+        .map_or(default, |n| n.min(256))
 }
 
 /// Run `f` on every item with at most `jobs` threads, each holding one
@@ -109,14 +117,26 @@ fn upload_jobs() -> usize {
 /// taken in order, so every item before a failing one has run, and the
 /// error returned is the earliest item's: the one a sequential loop would
 /// have reported.
-fn for_each_parallel<T: Sync>(
+pub(crate) fn for_each_parallel<T: Sync>(
     items: &[T],
     jobs: usize,
     f: impl Fn(&T) -> Result<()> + Sync,
 ) -> Result<()> {
+    for_each_parallel_stoppable(items, jobs, |item, _| f(item))
+}
+
+/// [`for_each_parallel`], also handing `f` the flag that is set once an
+/// item has failed, so a long-running `f` (one that waits to try again)
+/// can give up early instead of holding up the failed call.
+pub(crate) fn for_each_parallel_stoppable<T: Sync>(
+    items: &[T],
+    jobs: usize,
+    f: impl Fn(&T, &AtomicBool) -> Result<()> + Sync,
+) -> Result<()> {
     let jobs = jobs.clamp(1, items.len().max(1));
     if jobs == 1 {
-        return items.iter().try_for_each(f);
+        let never = AtomicBool::new(false);
+        return items.iter().try_for_each(|item| f(item, &never));
     }
     let (tx, rx) = mpsc::channel();
     for item in items.iter().enumerate() {
@@ -135,7 +155,7 @@ fn for_each_parallel<T: Sync>(
                 let Ok((i, item)) = queue.lock().unwrap().recv() else {
                     break;
                 };
-                if let Err(e) = f(item) {
+                if let Err(e) = f(item, &stop) {
                     stop.store(true, Ordering::Relaxed);
                     let mut first = first.lock().unwrap();
                     if first.as_ref().is_none_or(|(j, _)| i < *j) {
@@ -173,6 +193,16 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
+    fn job_counts_parse_with_a_default_and_a_cap() {
+        assert_eq!(parse_jobs(None, 8), 8);
+        assert_eq!(parse_jobs(Some(""), 8), 8);
+        assert_eq!(parse_jobs(Some("0"), 8), 8);
+        assert_eq!(parse_jobs(Some("lots"), 16), 16);
+        assert_eq!(parse_jobs(Some(" 4 "), 16), 4);
+        assert_eq!(parse_jobs(Some("100000"), 16), 256);
+    }
+
+    #[test]
     fn every_item_runs_once_whatever_the_job_count() {
         for jobs in [0, 1, 3, 8, 500] {
             let seen: Vec<AtomicUsize> = (0..100).map(|_| AtomicUsize::new(0)).collect();
@@ -205,5 +235,27 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.to_string(), "item 10");
         assert!(ran.load(Ordering::SeqCst) < 1000, "stopped early");
+    }
+
+    #[test]
+    fn a_running_item_sees_the_stop_flag_once_another_fails() {
+        let items: Vec<usize> = (0..2).collect();
+        let saw_stop = AtomicBool::new(false);
+        let e = for_each_parallel_stoppable(&items, 2, |&i, stop| {
+            if i == 1 {
+                return Err(CliError::user("item 1"));
+            }
+            // Item 0 waits for the flag as a retrying download would.
+            let start = std::time::Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                assert!(start.elapsed().as_secs() < 10, "the flag was never set");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            saw_stop.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(e.to_string(), "item 1");
+        assert!(saw_stop.load(Ordering::SeqCst));
     }
 }

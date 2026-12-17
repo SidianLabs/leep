@@ -47,13 +47,17 @@ problems() {
   if [ -n "$(tail -c 1 "$f")" ]; then
     echo "does not end with a newline"
   fi
-  if ! head -n 1 "$f" | grep -Eq '^### [^ ]'; then
+  # No `cmd | grep -q` here: under pipefail, grep -q exiting at its first
+  # match can kill the writer with SIGPIPE and fail the pipeline, so a good
+  # fragment was reported malformed now and then (more often on a loaded
+  # machine).
+  if ! [[ "$(head -n 1 "$f")" =~ ^'### '[^\ ] ]]; then
     echo "first line must be '### Title'"
   fi
   if [ "$(grep -Ec '^#{1,3}( |$)' "$f")" -ne 1 ]; then
     echo "must have exactly one heading of level 1 to 3 (its '### Title'); use #### below it"
   fi
-  if ! tail -n +2 "$f" | grep -q '[^[:space:]]'; then
+  if ! awk 'NR > 1 && /[^[:space:]]/ { found = 1 } END { exit !found }' "$f"; then
     echo "has a title but no entry"
   fi
   if grep -Eq '^(<<<<<<<|\|\|\|\|\|\|\||>>>>>>>)( |$)' "$f"; then

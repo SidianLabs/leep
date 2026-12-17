@@ -191,7 +191,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_gc_fence_active` | gauge | none | 1 while a changeset condemnation round is open (`gc-fence-active-v1`), as this server last read it; writers then read fence rows for what they name. 0 when no sweep has condemned anything unresolved. |
 | `leep_gc_changesets_rescued_total` | counter | `by` = `create`, `land`, `ref`, `attest`, `mirror` | Condemned changesets a writer rescued because it was about to store something naming them (ADR 0059): a child, a land, a ref move, a signature or review, a git mirror map. 0 until a changeset sweep condemns; a steady rate means agents build on changesets the sweep found unreachable. |
 | `leep_review_requests_created_total` | counter | none | Review requests opened (`POST /v1/review-requests` that did not answer an existing one; ADR 0086). |
-| `leep_review_requests_closed_total` | counter | `state` = `landed`, `withdrawn` | Review requests closed: by the follow-up of a land or by a listing that found the changeset on its ref (`landed`), or by their requester (`withdrawn`). |
+| `leep_review_requests_closed_total` | counter | `state` = `landed`, `withdrawn`, `superseded`, `expired` | Review requests closed: by the follow-up of a land or by a listing that found the changeset on its ref (`landed`), by their requester (`withdrawn`), by the requester asking again about newer work (`superseded`), or by a listing or read past `--review-request-expiry` (`expired`, default 3 days; ADR 0110). |
 | `leep_review_request_close_errors_total` | counter | none | Land follow-ups that failed or timed out while closing review requests. The land itself had succeeded; the requests close at the next listing when their changeset is on the ref's first-parent chain, else stay open until withdrawn. A steady rate means the metadata store is failing these small writes. |
 | `leep_sessions_active` | gauge | none | Sessions stored as active (ADR 0095), counted at most 100,000, refreshed every minute by each server. Idle ones (not heard from for 10 minutes) are included until the sweep expires them after 24 hours. |
 | `leep_sessions_started_total` | counter | `origin` = `declared`, `inferred` | Sessions created or revived: by `POST /v1/sessions`, or from a changeset carrying `agent.session`. |
@@ -199,8 +199,8 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_sessions_refused_total` | counter | none | Sessions not inferred because their principal already had 1000 active (`MAX_ACTIVE_PER_PRINCIPAL`). |
 | `leep_session_beats_dropped_total` | counter | `reason` = `full`, `principal` | Heartbeats of new keys not held because this server already holds 100,000 sessions' beats (`full`) or 2,000 of that principal's (`principal`, a token sending made-up keys); those sessions only look idle sooner. |
 | `leep_session_hook_errors_total` | counter | `hook` = `created`, `landed`, `beats`, `sweep`, `notes_sweep`, `events_sweep`, `events_tail`; `reason` = `error`, `timeout`, `busy` | Session updates that failed, timed out or were skipped. The answer they followed was not affected (ADR 0095); a steady rate means the coordination writes are failing and `leep who` is going stale. |
-| `leep_overlap_notices_total` | counter | `level` = `near`, `same_file`, `claimed`, `possible_duplicate`, `landed` | Notices put in answers (ADR 0096), each counted once when said. |
-| `leep_duplicate_sessions_flagged_total` | counter | `by` = `task_key`, `similar` | `possible_duplicate` notices said: the same task key, or a declared title and approach at least 60% alike. |
+| `leep_overlap_notices_total` | counter | `level` = `near`, `in_scope`, `same_file`, `claimed`, `possible_duplicate`, `landed` | Notices put in answers (ADR 0096), each counted once when said. |
+| `leep_duplicate_sessions_flagged_total` | counter | `by` = `task_key`, `similar`, `words` | `possible_duplicate` notices said: the same task key, a declared title and approach at least 60% alike, or sharing most of their telling words unless each names its own part of the tree (ADR 0096). |
 | `leep_notices_followed_total` | counter | `level` | Notices followed within 10 minutes: the session's declared scope and claims stopped covering the path the notice was about, or the session ended. Against `leep_overlap_notices_total` it is the share of notices agents act on; a level that is almost never followed is noise (design F.3). |
 | `leep_notices_omitted_total` | counter | `reason` = `timeout`, `error`, `full` | Parts of notices left out of an answer: the path, `landed` or duplicate part took over 150 ms (`timeout`; 2 s for an overlaps query) or failed (`error`), or the server's memory of said notices was full (`full`, 100,000 sessions, purged of expired entries at most once a minute). The other parts still came, and the answers themselves were unaffected; a steady `timeout` rate means the coordination store, or the history reads of `landed`, are slow. |
 | `leep_notes_added_total` | counter | `trust` = `agent`, `human`; `kind` = `finding`, `gotcha`, `decision`, `howto` | Notes written (`POST /v1/notes`, ADR 0098). `trust` is the writing token's `kind`. |
@@ -298,7 +298,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_config_info` | gauge | `fingerprint` | 1 for the fingerprint of the config in force, 0 for the ones this process ran before, so `leep_config_info == 1` has exactly one series per server. The fingerprint is 16 hex characters of a BLAKE3 over the parsed config (tokens with their authors and limits, trusted keys, review policy, `--require-signatures` and review refs, and the server-wide limit defaults), so it is the same on every server that runs the same config, across restarts, and does not change when a file is only reformatted or reordered. It holds no secret: tokens are already digests, keys are public, and the hash is truncated. It is also logged at startup and on every reload. |
 | `leep_ready_checks_total` | counter | `store` = `meta`, `blobs`; `result` = `ok`, `error`, `timeout` | Checks made by `GET /v1/ready`, one per store per check. A check's answer is reused for 1 s, so calls within that second add nothing; all six series exist from startup. |
 | `leep_config_last_reload_timestamp_seconds` | gauge | none | Unix time of the last successful load, including startup. |
-| `leep_build_info` | gauge | `version` | Always 1; carries the server version. |
+| `leep_build_info` | gauge | `version`, `source` | Always 1; carries the server version and the build's `LEEP_BUILD_SOURCE` label (`unknown` when the build set none), so two builds of one version can be told apart. |
 | `leep_schema_version` | gauge | none | Newest metadata schema migration applied (ADR 0023), read when the server opened the store. Servers sharing a database report the same value once all are upgraded. |
 
 Seconds histograms use buckets from 1 ms to 10 s; `leep_land_attempts` uses
@@ -823,6 +823,139 @@ history` and it never moves again. To recover:
 3. Put the ref back in the policy and SIGHUP. The catch-up promotes green
    from the stored results.
 
+### Requiring checks on review refs
+
+Review refs come and go too fast to list one by one, so the checks policy
+takes patterns: a ref name prefix ending in `*`. To have every review ref
+require `test` and `clippy`:
+
+```json
+{ "refs": { "main": { "required": ["test", "clippy"] } },
+  "patterns": { "review/*": { "required": ["test", "clippy"] } } }
+```
+
+Write the file atomically and SIGHUP (the log says `checks policy changed`;
+at startup, `refs matching these patterns report their missing required
+checks`). The checks policy needs `--tokens-file`; give CI one token per
+check name as above. A ref takes its exact `refs` entry if it has one, else
+the longest matching pattern (`review/docs-*` before `review/*`). Known-good
+refs and tags never match.
+
+Patterns **only report**. They keep no `green/<ref>`, protect nothing (a
+review ref can still be moved back and deleted after its squash) and never
+refuse a land, whatever is missing or red. What changes is what agents see:
+
+- `leep checks ref review/x` lists `required: clippy, test`, `missing on
+  the head: clippy (no result yet)` until CI posts for the head, and
+  `review/x is red since ID (CHECK)` (exit 1) once a required check fails.
+- `leep checks status [REV] [--ref REF]` compares the changeset's results
+  with what the target ref (or `--ref`) requires: `required for review/x
+  (by pattern review/*): clippy, test` and `missing: clippy`.
+
+CI posts for review heads as it does for `main`: test the head of the
+review ref after each land and `leep checks post ID CHECK pass|fail`.
+`leep checks pending --ref 'review/*'` lists the review heads that still
+lack a result for the checks the CI token may post. A
+result is keyed by changeset, so the squash that later lands on `main` is
+a new changeset and is tested there again. Nothing makes a land wait for
+checks (ADR 0091); a missing or failing check is information, not a gate.
+
+### Checking many refs on one small box
+
+An agent acting as CI for a swarm, or one small runner, often has to run
+the checks for a dozen review refs on a machine with a few cores and a
+limited disk. The disk fills first: with cargo's defaults, 15 refs used
+about 58 GB in 40 minutes and the builds died with `No space left on device
+(os error 28)` or `rustc-LLVM ERROR: IO failure on output stream`. Sharing
+one target directory between checkouts does not fix it: cargo still builds
+every workspace crate once per checkout path, two agents on one target dir
+wait on each other's lock, and the e2e tests run the binaries in
+`$CARGO_TARGET_DIR`, so a shared one tests another checkout's build and
+posts results that are not this ref's. The one recipe: **each agent, or
+each ref an agent checks, gets its own checkout and its own
+`CARGO_TARGET_DIR`, and deletes both when it is done.**
+
+```sh
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+# Optional: compiled dependencies shared across refs and agents (see below).
+# export RUSTC_WRAPPER=sccache SCCACHE_DIR="$HOME/.cache/sccache" SCCACHE_CACHE_SIZE=10G
+
+for ref in review/a review/b; do
+  (
+    work=$(mktemp -d "${TMPDIR:-/tmp}/leep-ci.XXXXXX")
+    trap 'rm -rf "$work"' EXIT                   # checkout and build output go with this ref
+    export CARGO_TARGET_DIR="$work/target"       # this ref's alone
+    leep init --ref "$ref" "$work/src" && cd "$work/src" || exit 1
+    head=$(leep --json status | jq -r .base)     # post results for this id, not the name
+    cargo fmt --all -- --check &&
+      scripts/check-version.sh && scripts/check-runbooks.sh && scripts/check-adr-numbers.sh &&
+      cargo clippy --workspace --all-targets -- -D warnings &&
+      cargo build --workspace &&
+      cargo test --workspace --exclude leep-e2e &&
+      cargo test -p leep-e2e --test e2e --test events --test admission --test ready \
+        --test reload --test verify --test mirror
+    echo "$ref $head exit=$?"
+  )
+done
+leep cache prune                                 # Leep's own object cache (docs/CLI.md)
+```
+
+Run `scripts/check-adr-numbers.sh --refs main` once, in any of the
+checkouts, to compare ADR numbers across all the review refs. Refs may be
+checked in parallel, one subshell each, as far as the disk allows: each
+holds one target dir (a few GB with the settings below) only while it runs.
+
+- **Delete it when done.** The `trap` removes the checkout and the target
+  dir however the checks end, a failure or Ctrl-C included. An agent that
+  builds outside such a loop does the same: `export
+  CARGO_TARGET_DIR=$(mktemp -d)/target` when it starts, `rm -rf` of that
+  directory when it finishes, and never a directory another agent uses.
+- **`CARGO_INCREMENTAL=0`.** Incremental caches only pay off when the same
+  crate is rebuilt in small steps; CI builds each version once, and the
+  caches are most of the growth.
+- **`CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`.** The test
+  binaries with debug info are most of `target/`. GitHub CI keeps
+  `line-tables-only` for file:line in backtraces; on a small box, rerun a
+  single failing test with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`
+  when you need them.
+- **Speed without sharing: sccache.** With `RUSTC_WRAPPER=sccache` (and
+  incremental off, as above), the compiled dependencies, which are most of
+  a cold build, come from sccache's cache instead of being rebuilt per
+  ref. sccache only serves finished compiler outputs, so separate target
+  dirs stay separate; cap it with `SCCACHE_CACHE_SIZE` and let one
+  directory serve every agent on the box.
+- **Or a read-only warm seed.** Without sccache, build the base ref once
+  into a seed directory with the same toolchain and environment, leave it
+  read-only, and start each ref's target dir as a copy: `cp -a
+  --reflink=auto ~/ci-seed/target "$work/target"` (a reflink is free on
+  btrfs and XFS; elsewhere it is a full copy). Cargo reuses the
+  dependencies from it; the workspace crates are rebuilt anyway, since the
+  checkout's path differs. Refresh the seed when `Cargo.lock` or the
+  toolchain changes. Never build into the seed itself.
+- **The quick e2e set.** `cargo test --workspace` includes `leep-e2e`, so
+  exclude it and name the quick suites: `e2e`, `events`, `admission`,
+  `ready`, `reload`, `verify` and `mirror` take about 70 seconds together
+  once built (`cargo build --workspace` first: they run the binaries). The
+  SIGKILL crash test (`--test crash`, "Crash and fault tests" below) runs
+  its rounds several times over, and takes 20 minutes or more on a small
+  shared box: run it only for refs that touch `land`, GC, a store backend
+  or the ref log, one at a time. The other `leep-e2e` suites (backup,
+  repack, compaction, indexing, migration, soak smoke) belong to the change
+  that touches their area.
+- **A full disk is not a failed test.** Treat `os error 28` and the LLVM
+  IO failure as an infrastructure error: free space and rerun, and post
+  nothing for that changeset rather than `fail`.
+- **Post for the id.** `leep checks post "$head" test pass|fail` with the
+  id you checked out, never the ref name, which may have moved meanwhile
+  (see "Setting up CI" above). Only a token whose `checks` names the check
+  may post; agent tokens normally cannot.
+- **Leep's object cache.** Every checkout shares one object cache
+  (`~/.cache/leep/objects`), which grows with every file version fetched.
+  `leep cache prune` at the end removes what no remaining working copy
+  needs and has not been used for 14 days; `--max-size 10G` also caps it,
+  least recently used first. A throwaway sandbox can instead set
+  `LEEP_CACHE_DIR` inside `$work` and lose it with the rest.
+
 ## Git mirror
 
 `leep-git mirror run` keeps a git remote (GitHub, GitLab, any server git
@@ -1146,17 +1279,19 @@ step; never set it in production.
 ## Dogfooding: Leep on Leep
 
 Leep's own development runs through a live Leep server. Leep ref
-`leep-main` is the source of truth, and GitHub `main` is its mirror. Agents
+`main` is the source of truth, and GitHub `main` is its mirror. Agents
 land work on Leep refs `review/<area>-<desc>`; the mirror pushes each one to
 the GitHub branch of the same name, where the pull request and CI run. When
-CI is green the agent squashes and lands on `leep-main`, and the mirror
-pushes that to `main` as a fast-forward. The maintainer reviews on GitHub.
-Nothing is merged on GitHub.
+CI is green the agent squashes and lands on `main`, and the mirror
+pushes that to GitHub `main` as a fast-forward. The maintainer reviews on GitHub.
+Nothing is merged on GitHub. Both trunks are called `main`: in this
+section `main` is the Leep ref unless it says GitHub. (Older records, such
+as ADRs 0061 to 0063, call the Leep ref `leep-main`.)
 
 ### Server and mirror
 
-Run `leep-server` with `--protect-ref leep-main` (or
-`LEEP_PROTECT_REFS=leep-main`), so `leep-main` only moves forward and cannot
+Run `leep-server` with `--protect-ref main` (or
+`LEEP_PROTECT_REFS=main`), so `main` only moves forward and cannot
 be deleted. Give the mirror its own write token named `git-mirror`.
 
 The mirror runs from the same image, as its own container:
@@ -1176,16 +1311,16 @@ docker run -d --name leep-mirror --restart unless-stopped \
   --token-file /run/secrets/leep_token \
   --remote git@github.com:OWNER/leep.git \
   --work-dir /var/lib/leep-mirror/leep \
-  --ref leep-main:refs/heads/main --import --on-divergence report \
+  --ref main:refs/heads/main --import --on-divergence report \
   --land-branches --ref-prefix review/ \
   --listen 0.0.0.0:9188
 ```
 
-- `--ref leep-main:refs/heads/main --import` mirrors `leep-main` both ways,
-  so a break-glass push to `main` comes back into Leep (below).
-- `--on-divergence report`: the mirror never merges `main` by itself.
+- `--ref main:refs/heads/main --import` mirrors `main` both ways,
+  so a break-glass push to GitHub `main` comes back into Leep (below).
+- `--on-divergence report`: the mirror never merges the two by itself.
 - `--land-branches`: people and bots hand work to Leep through
-  `leep-land/leep-main/<name>`.
+  `leep-land/main/<name>`.
 - `--ref-prefix review/`: every review ref appears on GitHub, and goes away
   when the Leep ref is deleted ([Prefix refs](#prefix-refs)).
 
@@ -1225,55 +1360,58 @@ need git credentials: they land in Leep and the mirror pushes.
 
 ### The land flow
 
-1. Start from a clean working copy on `leep-main` (`leep switch leep-main`)
+1. Start from a clean working copy on `main` (`leep switch main`)
    and create the review ref: `leep switch -c review/<area>-<desc>`.
 2. Commit, then `leep land`, which lands on the review ref. Within seconds
    the mirror pushes `review/<area>-<desc>` to GitHub. Put the
    changelog entry in `changelog.d/<area>-<desc>.md`, not in
    `CHANGELOG.md` (ADR 0088): two review refs then never conflict over it.
    At a release the maintainer runs `scripts/changelog-assemble.sh`.
+   A change that adds an ADR runs `scripts/check-adr-numbers.sh --refs
+   main` before each land: another review ref may have taken the same
+   number under another file name, which no land conflict shows.
 3. Open the pull request from that branch into `main`
    (`gh pr create --head review/<area>-<desc> --base main`). The body uses
    the sections of the `commit-and-pr` skill. CI runs on it.
 4. Answer review comments by landing more commits on the review ref. A
    newer push cancels the PR's older CI run.
-5. When CI is green, squash and land on `leep-main`. Stop at the first
+5. When CI is green, squash and land on `main`. Stop at the first
    command that fails:
    ```sh
    x=review/<area>-<desc>
    leep switch "$x"        # the review ref's tip, not whatever is on disk
    leep --json status | jq -e '.changes == [] and .merging == null and .picking == null'
-   head=$(leep --json log -n 1 leep-main | jq -r '.entries[0].id')
+   head=$(leep --json log -n 1 main | jq -r '.entries[0].id')
    leep --json log -n 1000 "$x" | jq -e --arg h "$head" 'any(.entries[]; .id == $h)'
-   leep reset "$head"      # the id checked above, never the name leep-main
+   leep reset "$head"      # the id checked above, never the name main
    squash=$(leep commit -m "<PR title>")
    leep --json diff "$x" "$squash" | jq -e '.entries == []'
-   leep land --ref leep-main
+   leep land --ref main
    ```
 
    - **Switch first, and require a clean status.** The squash commits the
      working files, not the review ref. Without `leep switch` to the ref's
      tip, commits someone else landed on the review ref since your last
      sync would be dropped silently.
-   - **Check the base.** The stack's base is the newest `leep-main`
-     changeset in the review ref's history. If `leep-main`'s head is not in
-     that history, `leep merge leep-main`, resolve and commit, `leep land`
+   - **Check the base.** The stack's base is the newest `main`
+     changeset in the review ref's history. If `main`'s head is not in
+     that history, `leep merge main`, resolve and commit, `leep land`
      on the review ref, wait for CI to pass again, and start step 5 again.
      `leep reset` without `--hard` keeps the working files, so a squash on
      a stale base would hold the old base's files and silently revert
-     everything landed on `leep-main` since.
-   - **Reset to the checked id.** `leep reset leep-main` would resolve the
+     everything landed on `main` since.
+   - **Reset to the checked id.** `leep reset main` would resolve the
      name again, and an agent landing between the check and the reset
      would bring the hazard back.
    - **Diff before landing.** The squash must have exactly the review ref's
      tree: an empty `leep diff "$x" "$squash"`.
-   - If `leep-main` moved after the check, the server rebases the single
+   - If `main` moved after the check, the server rebases the single
      squash commit onto the new head (its diff is only the review's
      changes), or refuses on a conflict (exit 5). Then nothing landed: do
      not resolve it there, since CI never ran on that result. Run
-     `leep reset --hard --force "$x"`, merge `leep-main` into the review
+     `leep reset --hard --force "$x"`, merge `main` into the review
      ref as above, and start step 5 again.
-6. The mirror pushes `leep-main` to GitHub `main` as a fast-forward. Close
+6. The mirror pushes `main` to GitHub `main` as a fast-forward. Close
    the PR with the comment `Landed as <sha>`, the commit on GitHub `main`
    (its `Leep-Changeset:` trailer names the changeset).
 7. Delete the review ref (`leep branch -D review/<area>-<desc>`). The mirror
@@ -1285,18 +1423,18 @@ land that work in Leep, then delete the branch.
 
 ### Break-glass
 
-When Leep is down or wrong and `main` needs a fix now:
+When Leep is down or wrong and GitHub `main` needs a fix now:
 
-1. Pause the agents, so nothing lands on `leep-main`.
-2. Check that `leep-main` has not moved since the mirror's last push:
-   `leep-git mirror status` shows `leep-main` `in-sync`.
+1. Pause the agents, so nothing lands on `main`.
+2. Check that `main` has not moved since the mirror's last push:
+   `leep-git mirror status` shows `main` `in-sync`.
 3. The maintainer pushes the fix to GitHub `main` (a fast-forward, through
    the ruleset B bypass).
-4. With Leep unmoved, the mirror's `--import` fast-forwards `leep-main` to
+4. With Leep unmoved, the mirror's `--import` fast-forwards `main` to
    the pushed commit, through the land policy. Wait for `in-sync`.
 5. Resume the agents.
 
-If something landed in between, `leep-main` reports `diverged` and Leep's
+If something landed in between, `main` reports `diverged` and Leep's
 side is on `leep-diverged/main`. Merge it in git and push; the mirror lands
 the merge ([Mirror states](#mirror-states)).
 
@@ -1329,11 +1467,11 @@ branch:
 
 ```sh
 gh pr checkout NUMBER
-git push origin HEAD:refs/heads/leep-land/leep-main/dependabot-NUMBER
+git push origin HEAD:refs/heads/leep-land/main/dependabot-NUMBER
 ```
 
-The mirror lands it onto `leep-main` (rebased like an agent's land),
-deletes the land branch and pushes `main` ([Land branches](#land-branches)).
+The mirror lands it onto `main` (rebased like an agent's land),
+deletes the land branch and pushes GitHub `main` ([Land branches](#land-branches)).
 Close the pull request with `Landed as <sha>`. A branch that conflicts or
 holds a merge commit stays as a land branch with the reason in the status;
 ask Dependabot to rebase it and push again.
@@ -1342,7 +1480,7 @@ ask Dependabot to rebase it and push again.
 
 To go back to developing on GitHub alone:
 
-1. Pause the agents. Wait until `leep-git mirror status` shows `leep-main`
+1. Pause the agents. Wait until `leep-git mirror status` shows `main`
    `in-sync`, so GitHub `main` holds everything landed.
 2. Stop the mirror container (`docker stop leep-mirror`).
 3. In ruleset B, remove the deploy key from the bypass list, then remove
@@ -1353,8 +1491,8 @@ To go back to developing on GitHub alone:
    CLAUDE.md rules (restore them from git history).
 
 To come back, start the mirror again. With `--import`, commits merged on
-GitHub `main` meanwhile land in `leep-main` as a fast-forward if Leep did not
-move. If it did, `leep-main` reports `diverged`.
+GitHub `main` meanwhile land in Leep's `main` as a fast-forward if Leep did not
+move. If it did, `main` reports `diverged`.
 
 To roll back only the mirror binary to a version without `--ref-prefix`,
 drop that flag; the review branches stay on GitHub until deleted by hand.
@@ -1508,10 +1646,18 @@ a restore starts with no sessions.
 
 **Overlap notices (ADR 0096)** need no migration: they read the session
 tables of migration 9 and the refs. `--notices off` (`LEEP_NOTICES=off`)
-leaves them out of every answer and changes nothing else;
+leaves them out of every answer, including the review requests and notes
+`GET /v1/notices?addressed=true` adds (ADR 0096 amendment; each part
+within 400 ms, else counted in `leep_notices_omitted_total`), and changes
+nothing else;
 `GET /v1/sessions/{id}/overlaps` still answers. `--default-ref`
 (`LEEP_DEFAULT_REF`, default `main`) is the ref a session that never named
-its target is taken to land on, for its `landed` notices. To see whether they help,
+its target is taken to land on, for its `landed` notices.
+`--session-stale-after` (`LEEP_SESSION_STALE_AFTER`, default `2h`, `off`)
+is how long an idle session may stay quiet before it is stale: it then
+raises no path notices, claims included, and `leep who` lists it apart,
+though it lives until it expires (24h). Agents that died or moved on
+otherwise warn everyone near their claims for a day. To see whether they help,
 compare land conflicts per 1,000 lands,
 `1000 * rate(leep_land_total{outcome="conflicts"}) / rate(leep_land_total)`,
 over comparable periods with `--notices on` and `off`, beside the share of
@@ -3540,7 +3686,7 @@ rules are in [Suggested alerts](#suggested-alerts), each with a runbook:
 | Alert | Fires when | Runbook |
 |---|---|---|
 | LeepBackupStale | `leep_backup_last_success_timestamp_seconds` is older than twice your interval, or absent (never succeeded, or the metric is not collected). A run that exits 2 writes nothing, so this is how it shows | [LeepBackupStale](RUNBOOKS.md#leepbackupstale) |
-| LeepBackupCheckFailed | `leep_backup_last_run_ok == 0`: a sealed snapshot is not restorable (or the run used `--no-check`) | [LeepBackupCheckFailed](RUNBOOKS.md#leepbackupcheckfailed) |
+| LeepBackupCheckFailed | `leep_backup_last_run_ok == 0`: the newest snapshot was sealed but its closure check found problems, so it is not restorable | [LeepBackupCheckFailed](RUNBOOKS.md#leepbackupcheckfailed) |
 | LeepBackupSlow | `leep_backup_duration_seconds` averages over 1.5 times last week's and over 10 minutes | [LeepBackupSlow](RUNBOOKS.md#leepbackupslow) |
 | LeepBackupVerifyFailed | the weekly `backup-verify` exited non-zero or has not passed in 9 days (cron wrapper metric) | [LeepBackupVerifyFailed](RUNBOOKS.md#leepbackupverifyfailed) |
 | LeepRestoreDrillOverdue | no passing drill in 35 days (cron wrapper metric) | [LeepRestoreDrillOverdue](RUNBOOKS.md#leeprestoredrilloverdue) |
@@ -3552,6 +3698,24 @@ space where `--out` lives too ([LeepDiskSpaceLow](RUNBOOKS.md#leepdiskspacelow))
 The backup metrics (`last_run_timestamp`, `snapshot_timestamp` (the recovery
 point), `duration`, `check_problems`, `changesets`, `blobs_copied`,
 `blob_bytes_copied`) are listed in ADR 0026.
+
+A run is ok (`leep_backup_last_run_ok 1`, last-success time advanced) when it
+sealed and its closure check, if it ran, found nothing. `--no-check` skips the
+check by choice, so it is not a failure: `leep_backup_last_run_checked` is 0
+instead, and `restore` still refuses that snapshot unless given
+`--accept-failed-check`. If your backups skip the check, the weekly
+`backup-verify` ([LeepBackupVerifyFailed](RUNBOOKS.md#leepbackupverifyfailed))
+is what proves them; if every backup must be checked, alert on
+`leep_backup_last_run_checked == 0` too (the comment on LeepBackupCheckFailed
+shows how).
+
+The gap to know about: a deployment whose backups all use `--no-check` gets
+neither LeepBackupStale nor LeepBackupCheckFailed, yet `restore` refuses every
+one of those snapshots (`this snapshot's closure check was skipped`) without `--accept-failed-check`.
+`leep_backup_last_checked_success_timestamp_seconds` moves only when the check
+ran and passed, so it is the age of the newest snapshot restore accepts by
+default; point LeepBackupStale at it if that is the recovery point you
+promise, or check a snapshot now and then without `--no-check`.
 
 ## Crash and fault tests
 
@@ -3579,7 +3743,7 @@ the binaries built first, and runs the Postgres variant when
 
 ```sh
 cargo build --workspace
-cargo test -p leep-e2e --test crash -- --nocapture                    # about a minute
+cargo test -p leep-e2e --test crash -- --nocapture                    # about 20 minutes
 LEEP_CRASH_ROUNDS=40 cargo test -p leep-e2e --test crash -- --nocapture   # long run
 LEEP_CRASH_SEED=12345 LEEP_CRASH_ROUNDS=9 cargo test -p leep-e2e --test crash
 ```
@@ -3589,6 +3753,7 @@ LEEP_CRASH_SEED=12345 LEEP_CRASH_ROUNDS=9 cargo test -p leep-e2e --test crash
 | `LEEP_CRASH_ROUNDS` | 3 | SIGKILLs of the server per backend. Rounds cycle through three scenarios (offline GC, `gc collect` killed mid-run, a fenced GC beside live traffic), so use a multiple of 3. Roughly 7 to 10 seconds per round, longer as history grows. |
 | `LEEP_CRASH_SEED` | fixed | Seeds the kill delays, each agent's workload and which requests hang up. |
 | `LEEP_CRASH_AGENTS` | 6 | HTTP agents; two `leep` CLI agents always run too. |
+| `LEEP_CRASH_REAL_LEASE` | unset | Set to `1` to wait out the 60 s lease a killed `gc` or server leaves (gc, derived segments) before the next run takes it, as a cron job after a crash would. Unset, the tests mark that dead process's lease expired at once, which the next run handles the same way; the wait adds about 40 minutes to the crash tests. For the nightly soak job. |
 
 Besides the default rounds it runs them with the automatic delta repack
 and the automatic changeset compaction (ADR 0100, ADR 0101) set to run all

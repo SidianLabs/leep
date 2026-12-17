@@ -22,7 +22,8 @@ disclosure date with you once a fix is ready.
 
 In scope: the server, CLI, MCP server, git bridge, storage backends and
 the formats in [docs/FORMATS.md](docs/FORMATS.md). The areas that matter
-most are authentication and roles (ADR 0007), signed changesets
+most are authentication and roles (ADR 0007), delegated agent identities
+and their grants and scopes (ADR 0112), signed changesets
 (ADR 0010), review policies (ADR 0011) and blob garbage collection
 (ADRs 0008 and 0012), because a flaw there can let a change land without
 the checks it should pass, or lose data.

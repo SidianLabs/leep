@@ -218,6 +218,9 @@ pub struct Repo {
     /// Events held until the next flush, and their readers (ADR 0099),
     /// shared by clones.
     pub(crate) events: Arc<crate::events::Events>,
+    /// Review request expiry and the wake-up of inbox waiters, shared by
+    /// clones.
+    pub(crate) review_hub: Arc<crate::review_requests::RequestHub>,
     /// Notices already said and recent overlap answers (ADR 0096), shared
     /// by clones.
     pub(crate) notices: Arc<crate::notices::NoticeState>,
@@ -227,6 +230,8 @@ pub struct Repo {
     /// The ref work lands on when it names none (`--default-ref`): a
     /// session without a target ref hears of lands there (ADR 0096).
     pub(crate) default_ref: Arc<str>,
+    /// Seconds an idle session may stay quiet before it is stale (0: never).
+    pub(crate) session_stale_after: i64,
 }
 
 /// Whether a derivation may go on writing rows: the index lease it derives
@@ -749,9 +754,11 @@ impl Repo {
             coord,
             beats: Arc::default(),
             events: Arc::default(),
+            review_hub: Arc::default(),
             notices: Arc::default(),
             notices_on: true,
             default_ref: Arc::from(crate::notices::DEFAULT_TARGET_REF),
+            session_stale_after: leep_core::coord::STALE_AFTER_SECS,
         }
     }
 

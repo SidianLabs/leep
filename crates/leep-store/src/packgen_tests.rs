@@ -11,7 +11,7 @@ use object_store::memory::InMemory;
 use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::objpacks::gen_key;
-use crate::packset::PACKS_DIR;
+use crate::packset::{PACKS_DIR, UNCONFIRMED_RESCAN};
 use crate::{FsBlobStore, ObjectBlobStore, RepackOptions};
 
 /// A batch large enough to be written as one pack.
@@ -60,6 +60,12 @@ async fn a_second_store_sees_a_pack_the_first_published() {
     // B's view, listing the early pack; B publishes nothing itself.
     assert_eq!(b.get(&early[0].0).await.unwrap(), Some(early[0].1.clone()));
     let late = publish(&a, "late").await;
+    // Published in the same mtime tick as B's scan, the pack leaves B's
+    // stamps as they were, and a miss on B's unconfirmed view rescans at
+    // most every UNCONFIRMED_RESCAN: ADR 0070 makes a foreign pack visible
+    // to `get` within that window (to `get_exact` at once, tested below).
+    // Asking sooner failed about one run in five on a fast runner.
+    tokio::time::sleep(UNCONFIRMED_RESCAN + Duration::from_millis(20)).await;
     for (h, data) in &late {
         assert_eq!(b.get(h).await.unwrap().as_ref(), Some(data), "{h}");
         assert!(b.contains(h).await.unwrap());

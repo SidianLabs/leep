@@ -146,6 +146,24 @@ pub fn signature(data: &[u8]) {
     assert_eq!(Signature::decode(&enc).unwrap().encode(), enc);
 }
 
+/// A `POST /v1/blobs/batch` answer (ADR 0111): a client decodes bytes from
+/// the network. What decodes re-encodes to the same bytes, so the format has
+/// one encoding and nothing is skipped.
+pub fn blob_batch(data: &[u8]) {
+    use leep_core::blob_batch::{decode, Encoder, Entry};
+    let Ok(entries) = decode(data) else {
+        return;
+    };
+    let mut e = Encoder::new();
+    for entry in &entries {
+        match entry {
+            Entry::Blob(h, d) => e.blob(h, d),
+            Entry::Missing(h) => e.missing(h),
+        }
+    }
+    assert_eq!(e.finish(), data, "one encoding per answer");
+}
+
 pub fn review(data: &[u8]) {
     let Ok(r) = Review::decode(data) else {
         return;

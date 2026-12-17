@@ -189,11 +189,14 @@ pub fn walk(
     Ok(out)
 }
 
+/// A file's mtime in nanoseconds since the epoch; 0 before it or if
+/// unreadable. Saturates rather than wrapping, so no file can carry
+/// [`crate::state::RACY_MTIME_NS`].
 pub fn mtime_ns(md: &Metadata) -> i64 {
     md.modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i64)
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
         .unwrap_or(0)
 }
 
@@ -262,10 +265,59 @@ pub fn scan_file(abs: &Path, md: &Metadata, prev: Option<&FileState>) -> Result<
     })
 }
 
+/// Whether the file system holding `root` (a working copy) ignores case in
+/// names, as Windows and macOS do by default: its `.leep` answers to
+/// `.LEEP` too.
+pub fn folds_case(root: &Path) -> bool {
+    let upper = DIR.to_uppercase();
+    upper != DIR && fs::symlink_metadata(root.join(upper)).is_ok()
+}
+
+/// On a file system that ignores case, a directory keeps the spelling of
+/// whichever path created it first: a checkout of `Docs/a.md` and
+/// `docs/b.md` puts both in one `Docs`, and the walk then finds
+/// `Docs/b.md`. Each found path that is not tracked but names a tracked file
+/// not found otherwise, with the same file name and only directories spelled
+/// differently, is taken as that file, so `status` does not report a delete
+/// and an add for a file nobody touched. A file renamed only in case is
+/// still seen: its name differs.
+pub fn fold_dir_case<V>(
+    found: BTreeMap<String, V>,
+    tracked: &BTreeMap<String, FileState>,
+) -> BTreeMap<String, V> {
+    let mut missing: BTreeMap<String, &String> = tracked
+        .keys()
+        .filter(|p| !found.contains_key(*p))
+        .map(|p| (p.to_lowercase(), p))
+        .collect();
+    if missing.is_empty() {
+        return found;
+    }
+    let name = |p: &str| p.rsplit('/').next().unwrap_or("").to_string();
+    let mut out = BTreeMap::new();
+    for (path, v) in found {
+        if !tracked.contains_key(&path) {
+            let key = path.to_lowercase();
+            if let Some(t) = missing.get(&key).copied() {
+                if name(t) == name(&path) {
+                    missing.remove(&key);
+                    out.insert(t.clone(), v);
+                    continue;
+                }
+            }
+        }
+        out.insert(path, v);
+    }
+    out
+}
+
 /// Compare the working directory with the materialized state.
 pub fn status(wc: &WorkCopy) -> Result<Status> {
     let prefixes = wc.prefixes();
-    let found = walk(&wc.root, &prefixes, &wc.state.files)?;
+    let mut found = walk(&wc.root, &prefixes, &wc.state.files)?;
+    if folds_case(&wc.root) {
+        found = fold_dir_case(found, &wc.state.files);
+    }
     let mut entries = Vec::new();
     for (path, md) in &found {
         let prev = wc.state.files.get(path);
@@ -406,6 +458,105 @@ mod tests {
             let fs = scan_file(&wc.abs(&p), &md, None).unwrap();
             wc.state.files.insert(p, fs);
         }
+    }
+
+    fn tracked(paths: &[&str]) -> BTreeMap<String, FileState> {
+        paths
+            .iter()
+            .map(|p| {
+                let st = FileState {
+                    content: Hash::of_blob(p.as_bytes()),
+                    kind: FileKind::Regular,
+                    size: 1,
+                    mtime_ns: 1,
+                };
+                (p.to_string(), st)
+            })
+            .collect()
+    }
+
+    fn found(paths: &[&str]) -> BTreeMap<String, ()> {
+        paths.iter().map(|p| (p.to_string(), ())).collect()
+    }
+
+    #[test]
+    fn a_directory_spelled_in_another_case_is_the_tracked_one() {
+        // `Docs/a.md` was written first, so `docs/b.md` landed in `Docs`.
+        let t = tracked(&["Docs/a.md", "docs/b.md", "src/Main.rs"]);
+        let f = fold_dir_case(found(&["Docs/a.md", "Docs/b.md", "src/Main.rs"]), &t);
+        assert_eq!(f, found(&["Docs/a.md", "docs/b.md", "src/Main.rs"]));
+    }
+
+    #[test]
+    fn a_file_renamed_in_case_or_a_new_file_is_still_seen() {
+        let t = tracked(&["README.md", "src/a.rs"]);
+        // Renamed in case: the file name differs, so it is a change.
+        let f = fold_dir_case(found(&["readme.md", "src/a.rs"]), &t);
+        assert_eq!(f, found(&["readme.md", "src/a.rs"]));
+        // A tracked file that is also found is never replaced.
+        let f = fold_dir_case(found(&["README.md", "SRC/a.rs", "src/a.rs"]), &t);
+        assert_eq!(f, found(&["README.md", "SRC/a.rs", "src/a.rs"]));
+        // Each tracked file takes one found path at most.
+        let t = tracked(&["a/x"]);
+        let f = fold_dir_case(found(&["A/x"]), &t);
+        assert_eq!(f, found(&["a/x"]));
+    }
+
+    #[test]
+    fn a_case_sensitive_directory_does_not_fold() {
+        let d = tempfile::tempdir().unwrap();
+        let _wc = wc(d.path());
+        // Linux CI: `.LEEP` is a different name. On a file system that folds
+        // case it would be found.
+        let folds = fs::symlink_metadata(d.path().join(".LEEP")).is_ok();
+        assert_eq!(folds_case(d.path()), folds);
+    }
+
+    #[test]
+    fn a_folding_file_system_shows_no_change_for_directory_case() {
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = wc(d.path());
+        if !folds_case(d.path()) {
+            return; // only where names fold, such as Windows
+        }
+        // A checkout wrote `Docs/a.md` first, then `docs/b.md` into it.
+        write(d.path(), "Docs/a.md", "a");
+        write(d.path(), "docs/b.md", "b");
+        for p in ["Docs/a.md", "docs/b.md"] {
+            let md = fs::symlink_metadata(wc.abs(p)).unwrap();
+            let st = scan_file(&wc.abs(p), &md, None).unwrap();
+            wc.state.files.insert(p.to_string(), st);
+        }
+        assert!(status(&wc).unwrap().entries.is_empty());
+        // A real edit there is still one.
+        write(d.path(), "docs/b.md", "bb");
+        let st = status(&wc).unwrap();
+        assert_eq!(st.entries.len(), 1);
+        assert_eq!(
+            (st.entries[0].path.as_str(), st.entries[0].change),
+            ("docs/b.md", Change::Modified)
+        );
+    }
+
+    #[test]
+    fn line_endings_are_bytes_and_never_a_change() {
+        // Leep converts no line endings: what the checkout wrote is what
+        // status hashes, so CRLF, LF and mixed files all read clean.
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = wc(d.path());
+        write(d.path(), "crlf.txt", "one\r\ntwo\r\n");
+        write(d.path(), "lf.txt", "one\ntwo\n");
+        write(d.path(), "mixed.txt", "one\r\ntwo\nthree\r");
+        track_all(&mut wc);
+        assert!(status(&wc).unwrap().entries.is_empty());
+        // An editor that rewrites endings did change the bytes.
+        write(d.path(), "lf.txt", "one\r\ntwo\r\n");
+        let st = status(&wc).unwrap();
+        assert_eq!(st.entries.len(), 1);
+        assert_eq!(
+            (st.entries[0].path.as_str(), st.entries[0].change),
+            ("lf.txt", Change::Modified)
+        );
     }
 
     #[test]
@@ -583,6 +734,93 @@ mod tests {
         write(d.path(), "f.txt", "bbbb");
         let s = status(&wc).unwrap();
         assert_eq!(change_of(&s, "f.txt"), Some(Change::Modified));
+    }
+
+    fn set_mtime(dir: &Path, rel: &str, t: std::time::SystemTime) {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(rel))
+            .unwrap();
+        f.set_modified(t).unwrap();
+    }
+
+    /// A same-size edit within the timestamp tick of the state write leaves
+    /// size and mtime as recorded; saving must have marked the entry racy.
+    /// The tick is pinned by setting the mtime explicitly (ahead of the
+    /// save), so this does not depend on the filesystem's granularity.
+    #[test]
+    fn same_size_edit_in_the_tick_of_the_state_write_is_detected() {
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = wc(d.path());
+        let tick = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        write(d.path(), "f.txt", "aaaa");
+        set_mtime(d.path(), "f.txt", tick);
+        track_all(&mut wc);
+        wc.save_state().unwrap();
+
+        write(d.path(), "f.txt", "bbbb");
+        set_mtime(d.path(), "f.txt", tick);
+        let wc = WorkCopy::open(d.path()).unwrap();
+        let s = status(&wc).unwrap();
+        assert_eq!(change_of(&s, "f.txt"), Some(Change::Modified));
+    }
+
+    /// The marks are made in the state in memory too: a scan in the same
+    /// process rehashes the file, and a later save, past the tick, keeps the
+    /// mark instead of writing the real mtime back.
+    #[test]
+    fn racy_marks_hold_in_memory_and_through_a_later_save() {
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = wc(d.path());
+        write(d.path(), "f.txt", "aaaa");
+        let tick = fs::metadata(d.path().join("f.txt"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        track_all(&mut wc);
+        {
+            let _in_tick = crate::state::pin_fs_clock(&[i64::MIN + 1, i64::MAX]);
+            wc.save_state().unwrap();
+            assert_eq!(
+                wc.state.files["f.txt"].mtime_ns,
+                crate::state::RACY_MTIME_NS
+            );
+            wc.save_state().unwrap();
+        }
+        write(d.path(), "f.txt", "bbbb");
+        set_mtime(d.path(), "f.txt", tick);
+        assert_eq!(
+            change_of(&status(&wc).unwrap(), "f.txt"),
+            Some(Change::Modified)
+        );
+        let wc = WorkCopy::open(d.path()).unwrap();
+        assert_eq!(
+            change_of(&status(&wc).unwrap(), "f.txt"),
+            Some(Change::Modified)
+        );
+    }
+
+    /// Entries older than the state write keep their cached hash: the racy
+    /// marking must not turn every status into a full rehash.
+    #[test]
+    fn entries_older_than_the_state_write_stay_cached() {
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = wc(d.path());
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        write(d.path(), "f.txt", "aaaa");
+        set_mtime(d.path(), "f.txt", old);
+        track_all(&mut wc);
+        wc.save_state().unwrap();
+        let wc = WorkCopy::open(d.path()).unwrap();
+        let recorded = &wc.state.files["f.txt"];
+        assert_eq!(
+            recorded.mtime_ns,
+            mtime_ns(&fs::metadata(d.path().join("f.txt")).unwrap())
+        );
+        // Same stat, different bytes: proof the cache was used, not the file.
+        write(d.path(), "f.txt", "bbbb");
+        set_mtime(d.path(), "f.txt", old);
+        assert!(status(&wc).unwrap().is_clean());
     }
 
     #[cfg(unix)]

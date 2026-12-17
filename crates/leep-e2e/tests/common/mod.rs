@@ -16,21 +16,127 @@ pub fn serial() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Locate a workspace binary next to the test executable's profile directory.
+/// A workspace binary for the tests to run: in `LEEP_E2E_BIN_DIR` when that
+/// is set (binaries built beforehand, e.g. by CI), else in the test
+/// executable's profile directory (`target/<profile>/<name>`).
+///
+/// In the second case the workspace is built first, once per test process,
+/// with the `cargo` running the tests: `cargo test` builds only the
+/// binaries of the packages it tests, so under `cargo test -p leep-e2e`
+/// they were missing (or left from an older build and silently stale).
+/// The build is `cargo test --workspace --no-run`, not `cargo build` of the
+/// binaries: that resolves features as a workspace test run does, so under
+/// `cargo test --workspace` it is a no-op, where a `cargo build -p ...`
+/// rebuilt the binaries with other features and the next workspace build
+/// rebuilt them back.
 pub fn bin(name: &str) -> PathBuf {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    if let Some(dir) = std::env::var_os("LEEP_E2E_BIN_DIR") {
+        let path = PathBuf::from(dir).join(&file);
+        assert!(
+            path.is_file(),
+            "binary `{name}` not found at {} (from LEEP_E2E_BIN_DIR)",
+            path.display()
+        );
+        return path;
+    }
     let exe = std::env::current_exe().expect("current_exe");
     // target/<profile>/deps/<test-exe>  ->  target/<profile>/<name>
     let profile_dir = exe
         .parent()
         .and_then(Path::parent)
         .expect("test executable has no profile directory");
-    let path = profile_dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    if let Err(e) = build_workspace(profile_dir) {
+        panic!("binary `{name}`: {e}");
+    }
+    let path = profile_dir.join(&file);
     assert!(
         path.is_file(),
-        "binary `{name}` not found at {}; run `cargo build --workspace` first",
+        "binary `{name}` not found at {} after building the workspace",
         path.display()
     );
     path
+}
+
+/// `cargo test --workspace --no-run` into `profile_dir`, once per process.
+/// Without `cargo` (a test binary run by hand) the binaries must already be
+/// there.
+fn build_workspace(profile_dir: &Path) -> Result<(), String> {
+    static BUILT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let Some(cargo) = std::env::var_os("CARGO") else {
+                return Ok(());
+            };
+            // target/<profile> or target/<triple>/<profile>.
+            let profile = profile_dir
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let mut target_dir = profile_dir.parent().unwrap();
+            let mut triple = None;
+            if !target_dir.join("CACHEDIR.TAG").exists() {
+                if let (Some(t), Some(up)) = (target_dir.file_name(), target_dir.parent()) {
+                    if up.join("CACHEDIR.TAG").exists() {
+                        triple = Some(t.to_string_lossy().into_owned());
+                        target_dir = up;
+                    }
+                }
+            }
+            let mut cmd = Command::new(cargo);
+            cmd.current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(["test", "--workspace", "--no-run", "--quiet"])
+                .env("CARGO_TARGET_DIR", target_dir);
+            // What cargo set for running this test, not what the user set:
+            // build scripts track some of it (`ring` reruns when
+            // CARGO_MANIFEST_DIR changes), so passing it on made this
+            // build, and the next ordinary one, recompile a dozen crates.
+            for (k, _) in std::env::vars_os() {
+                let k = k.to_string_lossy();
+                if k.starts_with("CARGO_PKG_")
+                    || k.starts_with("CARGO_BIN_EXE_")
+                    || [
+                        "CARGO_MANIFEST_DIR",
+                        "CARGO_MANIFEST_PATH",
+                        "CARGO_MANIFEST_LINKS",
+                        "CARGO_CRATE_NAME",
+                        "CARGO_BIN_NAME",
+                        "CARGO_PRIMARY_PACKAGE",
+                        "CARGO_TARGET_TMPDIR",
+                        "CARGO_RUSTC_CURRENT_DIR",
+                        "OUT_DIR",
+                    ]
+                    .contains(&k.as_ref())
+                {
+                    cmd.env_remove(k.as_ref());
+                }
+            }
+            match profile.as_str() {
+                "debug" => {}
+                "release" => {
+                    cmd.arg("--release");
+                }
+                other => {
+                    cmd.args(["--profile", other]);
+                }
+            }
+            if let Some(t) = triple {
+                cmd.args(["--target", &t]);
+            }
+            let out = cmd
+                .output()
+                .map_err(|e| format!("running `cargo test --no-run`: {e}"))?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "`cargo test --workspace --no-run` failed:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                ))
+            }
+        })
+        .clone()
 }
 
 pub fn free_port() -> u16 {
@@ -163,6 +269,11 @@ impl Server {
             .status()
             .expect("run kill");
         assert!(status.success(), "kill -HUP {pid} failed");
+    }
+
+    /// The running server's process id (`None` once killed).
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
     }
 
     /// SIGKILL, so durability does not depend on a clean shutdown.
@@ -470,6 +581,26 @@ pub fn count_files(dir: &Path) -> usize {
         .sum()
 }
 
+/// Count the objects in a CLI cache (`LEEP_CACHE_DIR`): every file except
+/// the cache's own bookkeeping, the `.lock` file and the `worktrees/`
+/// registry of working copies that `leep cache prune` reads.
+pub fn count_cache_objects(cache: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(cache) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| !matches!(e.file_name().to_str(), Some(".lock" | "worktrees")))
+        .map(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                count_files(&p)
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
 /// Loose garbage collection mark segments under a filesystem blob store
 /// (ADR 0103): bookkeeping `gc` writes, not content.
 pub fn mark_segment_files(dir: &Path) -> Vec<PathBuf> {
@@ -508,3 +639,65 @@ pub fn count_objects(dir: &Path) -> usize {
 /// when `LEEP_TEST_POSTGRES_URL` is unset.
 #[allow(unused_imports)]
 pub use leep_meta::pg_test::TestDb as PgDb;
+
+/// Let the leases a SIGKILLed process (`pid`) left lapse now rather than
+/// after their TTL (60 s for the gc lease and the derived-segments lease,
+/// a wait the crash tests used to pay about forty times per run). The rows
+/// are put in the state an expiry (or a release) leaves, so the next holder
+/// takes them through the same path as after a real lapse. Only that dead
+/// process's gc and maintenance leases are touched (holder names carry the
+/// pid), never one a live server or gc holds. The lapse itself is covered
+/// by the lease tests in leep-derive and leep-meta. With
+/// `LEEP_CRASH_REAL_LEASE=1` this does nothing and the tests wait the TTLs
+/// out, as the nightly soak can afford to. Returns the rows changed.
+pub fn lapse_leases_of(stores: &Stores, pid: u32) -> u64 {
+    use sqlx::Connection;
+    if std::env::var_os("LEEP_CRASH_REAL_LEASE").is_some() {
+        return 0;
+    }
+    let sql = format!(
+        "UPDATE leases SET renewed_at = 0, expires_at = 0 \
+         WHERE scope IN ('{}', 'maintenance') AND holder LIKE '%-{pid}-%'",
+        leep_core::GC_LEASE_SCOPE
+    );
+    let meta = stores.meta.clone();
+    // A thread of its own: callers may be inside a runtime already.
+    std::thread::spawn(move || {
+        let sql = sqlx::AssertSqlSafe(sql);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                if meta.starts_with("sqlite:") {
+                    let mut c = sqlx::SqliteConnection::connect(&meta).await.unwrap();
+                    sqlx::query(sql)
+                        .execute(&mut c)
+                        .await
+                        .unwrap()
+                        .rows_affected()
+                } else {
+                    let mut c = sqlx::PgConnection::connect(&meta).await.unwrap();
+                    sqlx::query(sql)
+                        .execute(&mut c)
+                        .await
+                        .unwrap()
+                        .rows_affected()
+                }
+            })
+    })
+    .join()
+    .unwrap()
+}
+
+impl Server {
+    /// SIGKILL the server, then let the leases it held lapse at once
+    /// ([`lapse_leases_of`]), so the next server on these stores need not
+    /// wait out their TTL.
+    pub fn kill_and_lapse(mut self, stores: &Stores) {
+        if let Some(pid) = self.pid() {
+            self.kill();
+            lapse_leases_of(stores, pid);
+        }
+    }
+}

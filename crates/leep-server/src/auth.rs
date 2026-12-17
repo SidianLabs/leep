@@ -18,6 +18,13 @@
 //! check names the token may post results for (ADR 0091; absent means none),
 //! and `"kind": "human"` or `"agent"` (absent means agent), who holds it:
 //! a note written with a human token is trusted as a person's (ADR 0098).
+//!
+//! Delegated identities (ADR 0112): `"spawn": true` lets a write token
+//! create child identities with `POST /v1/agents`; `"refs": [...]` (ref
+//! patterns, `review/*`) and `"paths": [...]` (path scopes) restrict what
+//! it and its children may land, move and attest. Children are signed
+//! tokens whose claims carry their grants (ADR 0119); one rooted at a
+//! tokens-file entry is narrowed again by that entry as the file says now.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -35,6 +42,8 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tracing::Instrument;
 
+use leep_core::agent::Grants;
+
 use crate::limits::{Quota, TokenLimits};
 use crate::reload::RuntimeConfig;
 
@@ -45,7 +54,8 @@ const TOKEN_BYTES: usize = 32;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    /// GET endpoints, plus `POST /v1/blobs/missing` (a query).
+    /// GET endpoints, plus `POST /v1/blobs/missing` and `/v1/blobs/batch`
+    /// (queries).
     Read,
     /// Everything.
     Write,
@@ -129,6 +139,24 @@ pub struct Principal {
     pub checks: Vec<String>,
     /// A person's token or an agent's (ADR 0098).
     pub kind: TokenKind,
+    /// Everything the identity may do (ADR 0112): `role`, `review` and
+    /// `checks` above, plus ref patterns, path scopes and `spawn`.
+    pub grants: Grants,
+    /// When the identity stops working, unix seconds.
+    pub expires: Option<i64>,
+    /// Root first, the principal last: one name for a tokens-file entry or
+    /// a GitHub login, more for a delegated identity.
+    pub lineage: Vec<String>,
+    /// The signed token's id (ADR 0117), by which the operator may revoke
+    /// it; none for a tokens-file entry.
+    pub jti: Option<String>,
+}
+
+impl Principal {
+    /// Whether the principal is a delegated identity (ADR 0112, 0119).
+    pub fn delegated(&self) -> bool {
+        self.lineage.len() > 1
+    }
 }
 
 /// The request's [`Principal`], or `None` when authentication is off.
@@ -186,6 +214,17 @@ pub struct TokenEntry {
     /// server must understand this one before a file uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<TokenKind>,
+    /// Whether the token may spawn delegated identities (ADR 0112). Absent
+    /// means no; needs role write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<bool>,
+    /// Ref patterns the token may land on, move and attest (`main`,
+    /// `review/*`; ADR 0112). Absent means every ref.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refs: Option<Vec<String>>,
+    /// Paths its changesets may change (ADR 0112). Absent means every path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
 }
 
 /// How far ahead `leep_tokens_expiring_soon` looks.
@@ -194,7 +233,11 @@ pub const EXPIRY_WARNING: Duration = Duration::from_secs(7 * 24 * 3600);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TokenFile {
+    #[serde(default)]
     tokens: Vec<TokenEntry>,
+    /// Signed tokens: GitHub login and agent delegation (ADR 0117).
+    #[serde(default)]
+    signed: Option<crate::signed::SignedFile>,
 }
 
 struct Known {
@@ -208,9 +251,24 @@ struct Known {
     review_for: bool,
     checks: Vec<String>,
     kind: TokenKind,
+    spawn: bool,
+    refs: Vec<String>,
+    paths: Vec<String>,
 }
 
 impl Known {
+    fn grants(&self) -> Grants {
+        Grants {
+            role: self.role.as_str().to_string(),
+            refs: self.refs.clone(),
+            paths: self.paths.clone(),
+            checks: self.checks.clone(),
+            review: self.review,
+            spawn: self.spawn,
+            review_for: self.review_for,
+        }
+    }
+
     fn expired(&self, now: jiff::Timestamp) -> bool {
         self.expires.is_some_and(|e| now >= e)
     }
@@ -251,6 +309,8 @@ pub struct AuthChange {
     pub checks_changed: Vec<String>,
     /// Became a person's token or an agent's (ADR 0098).
     pub kind_changed: Vec<String>,
+    /// Gained or lost `spawn`, ref patterns or path scopes (ADR 0112).
+    pub grants_changed: Vec<String>,
 }
 
 impl AuthChange {
@@ -262,6 +322,7 @@ impl AuthChange {
 /// The loaded token table.
 pub struct Auth {
     tokens: Vec<Known>,
+    signed: Option<crate::signed::Signed>,
 }
 
 /// `blake3:<hex>` of a token. Surrounding whitespace is not part of the token.
@@ -292,6 +353,9 @@ pub fn generate(name: &str, role: Role) -> Result<(String, TokenEntry), String> 
         review_for: None,
         checks: None,
         kind: None,
+        spawn: None,
+        refs: None,
+        paths: None,
     };
     Ok((token, entry))
 }
@@ -313,14 +377,22 @@ impl Auth {
     /// Parse the JSON tokens file contents.
     pub fn parse(text: &str) -> Result<Auth, String> {
         let file: TokenFile = serde_json::from_str(text).map_err(|e| format!("bad JSON: {e}"))?;
-        if file.tokens.is_empty() {
+        if file.tokens.is_empty() && file.signed.is_none() {
             return Err("no tokens listed; remove the file to disable authentication".into());
         }
+        let signed = file.signed.map(crate::signed::Signed::parse).transpose()?;
         let mut names = HashSet::new();
         let mut tokens = Vec::new();
         for (i, t) in file.tokens.into_iter().enumerate() {
             if t.name.trim().is_empty() {
                 return Err(format!("token #{i}: empty name"));
+            }
+            if t.name.contains('/') {
+                return Err(format!(
+                    "token {:?}: names may not contain '/': it is reserved for delegated \
+                     identities, named <parent>/<name> (ADR 0112)",
+                    t.name
+                ));
             }
             if !names.insert(t.name.clone()) {
                 return Err(format!("duplicate token name {:?}", t.name));
@@ -367,6 +439,43 @@ impl Auth {
                     t.name
                 ));
             }
+            let spawn = t.spawn.unwrap_or(false);
+            if spawn && t.role != Role::Write {
+                return Err(format!(
+                    "token {:?}: spawn needs role write: a spawn is a write",
+                    t.name
+                ));
+            }
+            let mut refs = t.refs.unwrap_or_default();
+            for r in &refs {
+                leep_core::agent::check_ref_pattern(r).map_err(|e| {
+                    format!(
+                        "token {:?}: {}",
+                        t.name,
+                        e.to_string().trim_start_matches("invalid input: ")
+                    )
+                })?;
+            }
+            refs.sort();
+            refs.dedup();
+            let mut paths = Vec::new();
+            for p in t.paths.unwrap_or_default() {
+                let n = leep_core::agent::check_path_scope(&p).map_err(|e| {
+                    format!(
+                        "token {:?}: {}",
+                        t.name,
+                        e.to_string().trim_start_matches("invalid input: ")
+                    )
+                })?;
+                if n.is_empty() {
+                    // The whole tree: no restriction at all.
+                    paths.clear();
+                    break;
+                }
+                paths.push(n);
+            }
+            paths.sort();
+            paths.dedup();
             tokens.push(Known {
                 name: t.name,
                 role: t.role,
@@ -378,15 +487,41 @@ impl Auth {
                 review_for: t.review_for.unwrap_or(false),
                 checks,
                 kind: t.kind.unwrap_or_default(),
+                spawn,
+                refs,
+                paths,
             });
         }
-        Ok(Auth { tokens })
+        Ok(Auth { tokens, signed })
     }
 
     pub fn from_file(path: &Path) -> Result<Auth, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read tokens file {}: {e}", path.display()))?;
-        Auth::parse(&text).map_err(|e| format!("tokens file {}: {e}", path.display()))
+        let mut auth =
+            Auth::parse(&text).map_err(|e| format!("tokens file {}: {e}", path.display()))?;
+        // The signing key sits beside the tokens file, in the same
+        // owner-only directory; a relative path is relative to it.
+        if let Some(s) = auth.signed.take() {
+            auth.signed = Some(match s.signing_key_file.clone() {
+                None => s,
+                Some(f) => {
+                    let p = path.parent().unwrap_or(Path::new(".")).join(f);
+                    let text = std::fs::read_to_string(&p)
+                        .map_err(|e| format!("cannot read signing key {}: {e}", p.display()))?;
+                    crate::signed::parse_secret(&text)
+                        .and_then(|k| s.with_signing_key(k))
+                        .map_err(|e| format!("signing key {}: {e}", p.display()))?
+                }
+            });
+        }
+        Ok(auth)
+    }
+
+    /// Signed-token configuration, when the tokens file has a `signed`
+    /// section (ADR 0117).
+    pub fn signed(&self) -> Option<&crate::signed::Signed> {
+        self.signed.as_ref()
     }
 
     pub fn len(&self) -> usize {
@@ -405,6 +540,36 @@ impl Auth {
             .filter(|k| k.role == Role::Write && k.review)
             .map(|k| k.name.clone())
             .collect()
+    }
+
+    /// The entries whose delegated descendants' reviews may count: write
+    /// tokens that may review and spawn, with when each expires.
+    pub fn review_roots(&self) -> Vec<(String, Option<i64>)> {
+        self.tokens
+            .iter()
+            .filter(|k| k.role == Role::Write && k.review && k.spawn)
+            .map(|k| (k.name.clone(), k.expires.map(|e| e.as_second())))
+            .collect()
+    }
+
+    /// The signed-token revocations (ADR 0117): names and `jti:<id>`s.
+    pub fn signed_revoked(&self) -> Vec<String> {
+        self.signed
+            .as_ref()
+            .map(|s| s.revoked_list().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Attach the private signing key (`leep-ed25519-secret:<hex>`) to the
+    /// `signed` section, as `signing_key_file` does when read from a file.
+    pub fn with_signing_key(mut self, secret: &str) -> Result<Auth, String> {
+        let s = self
+            .signed
+            .take()
+            .ok_or("the tokens file has no signed section")?;
+        self.signed =
+            Some(crate::signed::parse_secret(secret).and_then(|k| s.with_signing_key(k))?);
+        Ok(self)
     }
 
     /// Every check name some token may post, sorted: with the checks
@@ -501,6 +666,23 @@ impl Auth {
         if !humans.is_empty() {
             c.set("token-human", humans);
         }
+        let spawners: Vec<&String> = all.iter().filter(|k| k.spawn).map(|k| &k.name).collect();
+        if !spawners.is_empty() {
+            c.set("token-spawn", spawners);
+        }
+        let scoped: Vec<&&Known> = all
+            .iter()
+            .filter(|k| !k.refs.is_empty() || !k.paths.is_empty())
+            .collect();
+        if !scoped.is_empty() {
+            c.section("token-scopes", scoped.len());
+            for k in scoped {
+                c.str(&k.name).set("refs", &k.refs).set("paths", &k.paths);
+            }
+        }
+        if let Some(s) = &self.signed {
+            s.fingerprint_into(c);
+        }
     }
 
     /// What `newer` changes relative to `self`, each list sorted by name.
@@ -535,6 +717,9 @@ impl Auth {
             if o.kind != k.kind {
                 c.kind_changed.push(name.to_string());
             }
+            if o.spawn != k.spawn || o.refs != k.refs || o.paths != k.paths {
+                c.grants_changed.push(name.to_string());
+            }
         }
         c.removed = old
             .keys()
@@ -551,6 +736,7 @@ impl Auth {
             &mut c.review_changed,
             &mut c.checks_changed,
             &mut c.kind_changed,
+            &mut c.grants_changed,
         ] {
             list.sort();
         }
@@ -561,22 +747,57 @@ impl Auth {
     /// exit so timing does not reveal which digest matched.
     fn lookup(&self, token: &str) -> Option<&Known> {
         let presented = *blake3::hash(token.as_bytes()).as_bytes();
-        let mut found = None;
-        for k in &self.tokens {
-            if bool::from(k.digest.ct_eq(&presented)) {
-                found = Some(k);
-            }
-        }
-        found
+        ct_position(self.tokens.iter().map(|k| &k.digest), &presented)
+            .0
+            .map(|i| &self.tokens[i])
+    }
+
+    /// The entry named `name`, the root of a delegated lineage.
+    fn by_name(&self, name: &str) -> Option<&Known> {
+        self.tokens.iter().find(|k| k.name == name)
+    }
+
+    /// What the entry `name` may do now and when it expires (unix
+    /// seconds), for the spawn of a child of a tokens-file entry.
+    pub fn grants_of(&self, name: &str) -> Option<(Grants, Option<i64>)> {
+        self.by_name(name)
+            .map(|k| (k.grants(), k.expires.map(|e| e.as_second())))
+    }
+
+    /// Whether `name` is a tokens-file entry: a spawn may not take it.
+    pub fn has_name(&self, name: &str) -> bool {
+        self.by_name(name).is_some()
     }
 }
 
-/// Mutating requests need `write`. `POST /v1/blobs/missing` and `POST
-/// /v1/context` (ADR 0097) are queries, so a read token may call them.
+/// The index of the digest equal to `presented`, compared with every one
+/// in constant time and without early exit, and how many were compared
+/// (always all of them; the tests hold the lookup to that).
+fn ct_position<'a>(
+    digests: impl Iterator<Item = &'a [u8; 32]>,
+    presented: &[u8; 32],
+) -> (Option<usize>, usize) {
+    let mut found = None;
+    let mut compared = 0;
+    for (i, d) in digests.enumerate() {
+        compared += 1;
+        if bool::from(d.ct_eq(presented)) {
+            found = Some(i);
+        }
+    }
+    (found, compared)
+}
+
+/// Mutating requests need `write`. `POST /v1/blobs/missing`, `POST
+/// /v1/blobs/batch` (ADR 0111) and `POST /v1/context` (ADR 0097) are
+/// queries, so a read token may call them.
 pub(crate) fn needs_write(method: &Method, path: &str) -> bool {
     match *method {
         Method::GET | Method::HEAD => false,
-        Method::POST => path != "/v1/blobs/missing" && path != "/v1/context",
+        Method::POST => !matches!(
+            path,
+            "/v1/blobs/missing" | "/v1/blobs/batch" | "/v1/context"
+        ),
         _ => true,
     }
 }
@@ -605,8 +826,14 @@ fn bearer(req: &Request) -> Option<&str> {
 /// Axum middleware enforcing [`Auth`]; `GET /v1/health` and `GET /v1/ready` stay public. Uses the
 /// config snapshot the request started with, so a token revoked mid-request
 /// does not change that request's answer, and the next request sees it.
+///
+/// A `leep1.` token is checked by its signature alone (ADR 0117, 0119): its
+/// claims carry the identity's grants, so no store is read. Any other token
+/// is looked up among the tokens file's digests.
 pub async fn require_token(mut req: Request, next: Next) -> Response {
-    if crate::is_probe(req.method(), req.uri().path()) {
+    if crate::is_probe(req.method(), req.uri().path())
+        || crate::is_public_auth(req.method(), req.uri().path())
+    {
         return next.run(req).await;
     }
     let Some(config) = req.extensions().get::<Arc<RuntimeConfig>>().cloned() else {
@@ -620,54 +847,107 @@ pub async fn require_token(mut req: Request, next: Next) -> Response {
     let Some(auth) = &config.auth else {
         return next.run(req).await;
     };
-    let Some(known) = bearer(&req).and_then(|t| auth.lookup(t)) else {
+    let Some(token) = bearer(&req) else {
         return reject(
             StatusCode::UNAUTHORIZED,
             error_code::UNAUTHORIZED,
             "authentication required: missing or invalid bearer token",
         );
     };
-    if known.expired(jiff::Timestamp::now()) {
-        let at = known.expires.map(|e| e.to_string()).unwrap_or_default();
-        tracing::debug!(token = known.name, expires = %at, "expired token refused");
-        metrics::counter!("leep_token_expired_requests_total", "token" => known.name.clone())
-            .increment(1);
-        return reject(
-            StatusCode::UNAUTHORIZED,
-            error_code::TOKEN_EXPIRED,
-            &format!("authentication required: token expired at {at}; ask for a new one"),
+    let principal = if token.starts_with(crate::signed::PREFIX) {
+        match signed_principal(auth, token) {
+            Ok(p) => p,
+            Err(resp) => return *resp,
+        }
+    } else {
+        match auth.lookup(token) {
+            Some(known) => match file_principal(known) {
+                Ok(p) => p,
+                Err(resp) => return *resp,
+            },
+            None => {
+                return reject(
+                    StatusCode::UNAUTHORIZED,
+                    error_code::UNAUTHORIZED,
+                    "authentication required: missing or invalid bearer token",
+                )
+            }
+        }
+    };
+    if principal.role == Role::Read && needs_write(req.method(), req.uri().path()) {
+        tracing::debug!(
+            token = principal.name,
+            "read token refused on a mutating request"
         );
-    }
-    let Known {
-        name,
-        role,
-        author,
-        review,
-        review_for,
-        checks,
-        kind,
-        ..
-    } = known;
-    let role = *role;
-    if role == Role::Read && needs_write(req.method(), req.uri().path()) {
-        tracing::debug!(token = name, "read token refused on a mutating request");
         return reject(
             StatusCode::FORBIDDEN,
             error_code::FORBIDDEN,
             "token lacks write access",
         );
     }
-    let span = tracing::debug_span!("auth", token = name, role = role.as_str());
-    req.extensions_mut().insert(Principal {
-        name: name.to_string(),
-        role,
-        author: author.clone(),
-        review: *review,
-        review_for: *review_for,
-        checks: checks.clone(),
-        kind: *kind,
-    });
+    let span = tracing::debug_span!(
+        "auth",
+        token = principal.name,
+        role = principal.role.as_str()
+    );
+    req.extensions_mut().insert(principal);
     next.run(req).instrument(span).await
+}
+
+fn expired_token(name: &str, at: &str) -> Response {
+    tracing::debug!(token = name, expires = %at, "expired token refused");
+    metrics::counter!("leep_token_expired_requests_total", "token" => name.to_string())
+        .increment(1);
+    reject(
+        StatusCode::UNAUTHORIZED,
+        error_code::TOKEN_EXPIRED,
+        &format!("authentication required: token expired at {at}; ask for a new one"),
+    )
+}
+
+fn file_principal(known: &Known) -> Result<Principal, Box<Response>> {
+    if known.expired(jiff::Timestamp::now()) {
+        let at = known.expires.map(|e| e.to_string()).unwrap_or_default();
+        return Err(Box::new(expired_token(&known.name, &at)));
+    }
+    Ok(Principal {
+        name: known.name.clone(),
+        role: known.role,
+        author: known.author.clone(),
+        review: known.review,
+        review_for: known.review_for,
+        checks: known.checks.clone(),
+        kind: known.kind,
+        grants: known.grants(),
+        expires: known.expires.map(|e| e.as_second()),
+        lineage: vec![known.name.clone()],
+        jti: None,
+    })
+}
+
+/// The principal a signed token stands for, or the refusal (ADR 0119).
+fn signed_principal(auth: &Auth, token: &str) -> Result<Principal, Box<Response>> {
+    let Some(signed) = auth.signed() else {
+        return Err(Box::new(reject(
+            StatusCode::UNAUTHORIZED,
+            error_code::UNAUTHORIZED,
+            "authentication required: this server does not accept signed tokens",
+        )));
+    };
+    let now = jiff::Timestamp::now().as_second();
+    let refused = |crate::signed::Refusal(code, msg): crate::signed::Refusal| {
+        if code == error_code::TOKEN_REVOKED {
+            metrics::counter!("leep_delegated_identity_refusals_total").increment(1);
+        }
+        Box::new(reject(StatusCode::UNAUTHORIZED, code, &msg))
+    };
+    let claims = signed.verify(token, now).map_err(refused)?;
+    let root_name = claims.sub.split('/').next().unwrap_or_default();
+    let root = auth.by_name(root_name).map(|k| crate::signed::FileRoot {
+        grants: k.grants(),
+        expired: k.expired(jiff::Timestamp::now()),
+    });
+    crate::signed::principal(&claims, root.as_ref()).map_err(refused)
 }
 
 #[cfg(test)]
@@ -831,12 +1111,67 @@ mod tests {
         assert!(!serde_json::to_string(&e).unwrap().contains("kind"));
     }
 
+    /// The file scan compares every digest whichever one matches, so how
+    /// long it takes does not say which entry, or whether any, matched.
+    #[test]
+    fn lookup_compares_every_digest() {
+        let digests: Vec<[u8; 32]> = (0u8..50).map(|i| [i; 32]).collect();
+        for want in [0u8, 25, 49] {
+            let (found, compared) = ct_position(digests.iter(), &[want; 32]);
+            assert_eq!((found, compared), (Some(want as usize), 50));
+        }
+        // One bit off in the last byte matches nothing, after all of them.
+        let mut near = [49u8; 32];
+        near[31] ^= 1;
+        assert_eq!(ct_position(digests.iter(), &near), (None, 50));
+    }
+
+    #[test]
+    fn spawn_refs_and_paths_are_validated() {
+        let parse = |extra: &str, role: &str, name: &str| {
+            Auth::parse(&format!(
+                r#"{{ "tokens": [{{ "name": "{name}", "role": "{role}", "hash": "{}" {extra} }}] }}"#,
+                hash_token("o")
+            ))
+        };
+        let a = parse(
+            r#", "spawn": true, "refs": ["review/*", "main"], "paths": ["./src/", "docs"]"#,
+            "write",
+            "orch",
+        )
+        .unwrap();
+        let (g, exp) = a.grants_of("orch").unwrap();
+        assert!(g.spawn && g.is_write() && exp.is_none());
+        assert_eq!(g.refs, ["main", "review/*"]);
+        assert_eq!(g.paths, ["docs", "src"]);
+        let plain = parse("", "write", "orch").unwrap();
+        assert_eq!(plain.diff(&a).grants_changed, ["orch"]);
+        let print = |a: &Auth| {
+            let mut c = crate::fingerprint::Canon::new();
+            a.fingerprint_into(&mut c);
+            c.finish()
+        };
+        assert_ne!(print(&plain), print(&a));
+        // "." is the whole tree: no restriction.
+        let all = parse(r#", "paths": ["."]"#, "write", "x").unwrap();
+        assert!(all.grants_of("x").unwrap().0.paths.is_empty());
+        let e = parse(r#", "spawn": true"#, "read", "x").err().unwrap();
+        assert!(e.contains("spawn needs role write"), "{e}");
+        let e = parse(r#", "spawn": true"#, "write", "a/b").err().unwrap();
+        assert!(e.contains("'/'"), "{e}");
+        let e = parse(r#", "refs": ["a*b"]"#, "write", "x").err().unwrap();
+        assert!(e.contains("ref pattern"), "{e}");
+        let e = parse(r#", "paths": ["../x"]"#, "write", "x").err().unwrap();
+        assert!(e.contains("path scope"), "{e}");
+    }
+
     #[test]
     fn write_classification() {
         assert!(!needs_write(&Method::GET, "/v1/refs"));
         assert!(!needs_write(&Method::GET, "/v1/search/main"));
         assert!(!needs_write(&Method::POST, "/v1/blobs/missing"));
         assert!(!needs_write(&Method::POST, "/v1/context"));
+        assert!(!needs_write(&Method::POST, "/v1/blobs/batch"));
         assert!(needs_write(&Method::POST, "/v1/land"));
         assert!(needs_write(&Method::POST, "/v1/changesets/abc/signatures"));
         assert!(needs_write(&Method::POST, "/v1/changesets/abc/reviews"));

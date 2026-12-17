@@ -14,8 +14,8 @@
 use std::time::Duration;
 
 use leep_core::api::{
-    ContextPack, ContextRequest, ContextText, ContextWork, CreateReviewRequest,
-    DeclareSessionRequest, ReviewRequestEntry,
+    CloseReason, ContextPack, ContextRequest, ContextText, ContextWork, CreateReviewRequest,
+    DeclareSessionRequest, ReviewOutcome, ReviewRequestEntry, ReviewRequestState,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -118,6 +118,24 @@ fn context_off(e: leep_cli::error::CliError) -> ToolError {
         );
     }
     ToolError(describe(&e))
+}
+
+/// Whether `e` is the server saying the pack's ref does not exist: a new
+/// review ref, which the agent's first land with `create_ref: true` makes.
+fn ref_missing(e: &leep_cli::error::CliError) -> bool {
+    e.kind() == leep_cli::error::ErrorKind::NotFound
+        && e.server_code().is_some()
+        && e.message().contains("ref \"")
+}
+
+/// What an agent is told when its ref does not exist yet and the pack is
+/// the default ref's instead.
+fn new_ref_line(target: &str) -> String {
+    format!(
+        "Ref {target:?} does not exist yet: your first leep_commit_and_land with target_ref \
+         {target:?} and create_ref: true creates it. Until then the context below is {DEFAULT_REF:?}'s; \
+         read files there and use its head as `base`.\n\n"
+    )
 }
 
 /// The longest `leep_task_start` waits to ask for a shed pack again.
@@ -419,6 +437,17 @@ fn request_line(e: &ReviewRequestEntry) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    // A verdict leaves the request open (ADR 0121); say what it was.
+    let state = match (q.state, e.outcome()) {
+        (ReviewRequestState::Open, o @ (ReviewOutcome::Approved | ReviewOutcome::Rejected)) => {
+            format!("open, {}", o.as_str())
+        }
+        // Stored as withdrawn; say which (ADR 0110).
+        (_, _) => match e.closed_reason {
+            Some(c @ (CloseReason::Superseded | CloseReason::Expired)) => c.as_str().to_string(),
+            _ => q.state.as_str().to_string(),
+        },
+    };
     let mut line = format!(
         "#{} changeset {} onto {} from {} to {} [{}]",
         q.id,
@@ -426,7 +455,7 @@ fn request_line(e: &ReviewRequestEntry) -> String {
         name(&q.target_ref),
         word(&q.requester),
         reviewers,
-        q.state.as_str()
+        state
     );
     if e.changed > 0 {
         line.push_str(&format!(", {} changed path(s)", e.changed));
@@ -466,6 +495,32 @@ impl Server {
             session: self.agent_session(),
             task_key: non_empty(task_key),
             budget_bytes,
+        }
+    }
+
+    /// `pack` as asked; when its ref does not exist yet (the review ref an
+    /// agent is told to name, made by its first land) the default ref's
+    /// pack instead, and `true`. Asking a new ref's pack used to answer
+    /// "Context unavailable ... call leep_context in about 1s", which no
+    /// retry could change.
+    fn pack_or_default(
+        &self,
+        req: &ContextRequest,
+        pack: leep_cli::error::Result<ContextPack>,
+    ) -> (leep_cli::error::Result<ContextPack>, bool) {
+        let asked_default = req.target_ref.as_deref().is_none_or(|r| r == DEFAULT_REF);
+        match pack {
+            Err(e) if !asked_default && ref_missing(&e) => {
+                let at_default = ContextRequest {
+                    target_ref: Some(DEFAULT_REF.into()),
+                    ..req.clone()
+                };
+                match self.client.context(&at_default) {
+                    Ok(p) => (Ok(p), true),
+                    Err(_) => (Err(e), false),
+                }
+            }
+            pack => (pack, false),
         }
     }
 
@@ -521,6 +576,7 @@ impl Server {
             std::thread::sleep(pause);
             pack = self.client.context(&req);
         }
+        let (pack, fell_back) = self.pack_or_default(&req, pack);
         // An agent without a working copy reads the ref as the pack
         // describes it: that head is the session's base, so a later land
         // on its files is a `landed` notice (ADR 0096). A resumed session
@@ -558,6 +614,9 @@ impl Server {
             },
             word(&s.principal)
         );
+        if fell_back {
+            text.push_str(&new_ref_line(&target));
+        }
         let mut v = json!({
             "session": s,
             "created": declared.created,
@@ -600,10 +659,19 @@ impl Server {
             ));
         }
         let req = self.context_request(task, a.task_key, a.paths, a.target_ref, a.budget_bytes);
-        let pack = self.client.context(&req).map_err(context_off)?;
+        let first = self.client.context(&req);
+        let (pack, fell_back) = self.pack_or_default(&req, first);
+        let pack = pack.map_err(context_off)?;
         let v = serde_json::to_value(&pack).map_err(|e| ToolError(e.to_string()))?;
+        let mut text = String::new();
+        if fell_back {
+            text.push_str(&new_ref_line(
+                req.target_ref.as_deref().unwrap_or(DEFAULT_REF),
+            ));
+        }
+        text.push_str(&pack_text(&pack));
         Ok(ToolOutput {
-            text: pack_text(&pack),
+            text,
             structured: Some(v),
             is_error: false,
         })
@@ -772,6 +840,7 @@ mod tests {
                 id: "session:4".into(),
                 bytes: 1,
                 notice: Notice {
+                    item: None,
                     level: "same_file".into(),
                     session: Some(4),
                     principal: Some("cy".into()),
@@ -905,6 +974,7 @@ mod tests {
             },
         };
         let dup = Notice {
+            item: None,
             level: "possible_duplicate".into(),
             session: Some(18),
             principal: Some("dee".into()),
@@ -955,11 +1025,13 @@ mod tests {
         );
         assert!(p.shows(&dup));
         let higher = Notice {
+            item: None,
             level: "landed".into(),
             ..dup.clone()
         };
         assert!(!p.shows(&higher), "a different level is news");
         let other = Notice {
+            item: None,
             session: Some(19),
             ..dup
         };

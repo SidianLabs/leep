@@ -91,6 +91,18 @@ pub const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/sqlite/0011_events.sql"),
         satisfied_by: &[],
     },
+    Migration {
+        version: 12,
+        name: "agent_identities",
+        sql: include_str!("../migrations/sqlite/0012_agent_identities.sql"),
+        satisfied_by: &[],
+    },
+    Migration {
+        version: 13,
+        name: "note_anchors",
+        sql: include_str!("../migrations/sqlite/0013_note_anchors.sql"),
+        satisfied_by: &[],
+    },
 ];
 
 pub struct SqliteMetaStore {
@@ -111,6 +123,8 @@ pub struct SqliteMetaStore {
     pub(crate) has_review_requests: bool,
     /// Sessions (ADR 0095), when the schema has their tables.
     pub(crate) coord: Option<std::sync::Arc<dyn leep_core::coord::CoordStore>>,
+    /// Delegated identities (ADR 0112), from migration 0012.
+    pub(crate) identities: Option<std::sync::Arc<dyn leep_core::agent::IdentityStore>>,
 }
 
 /// `sqlite:///C:/path` (a Windows drive letter after the third slash, as
@@ -359,7 +373,17 @@ impl SqliteMetaStore {
                     events: migrations
                         .iter()
                         .any(|m| m.version >= crate::coord::EVENTS_SCHEMA_VERSION),
+                    note_anchors: migrations
+                        .iter()
+                        .any(|m| m.version >= crate::coord::NOTE_ANCHORS_SCHEMA_VERSION),
                 }) as std::sync::Arc<dyn leep_core::coord::CoordStore>
+            });
+        let identities = migrations
+            .iter()
+            .any(|m| m.version >= crate::agents::IDENTITIES_SCHEMA_VERSION)
+            .then(|| {
+                std::sync::Arc::new(crate::agents::SqliteIdentityStore { pool: pool.clone() })
+                    as std::sync::Arc<dyn leep_core::agent::IdentityStore>
             });
         Self {
             pool,
@@ -378,6 +402,7 @@ impl SqliteMetaStore {
                 .iter()
                 .any(|m| m.version >= crate::review_requests::REVIEW_REQUESTS_SCHEMA_VERSION),
             coord,
+            identities,
         }
     }
 
@@ -793,6 +818,10 @@ impl MetaStore for SqliteMetaStore {
 
     fn coord_store(&self) -> Option<std::sync::Arc<dyn leep_core::coord::CoordStore>> {
         self.coord.clone()
+    }
+
+    fn identity_store(&self) -> Option<std::sync::Arc<dyn leep_core::agent::IdentityStore>> {
+        self.identities.clone()
     }
 
     fn supports_review_requests(&self) -> bool {

@@ -54,6 +54,10 @@ pub const TOO_MANY_SESSIONS_MARKER: &str = "active sessions, the most one princi
 pub const IDLE_AFTER_SECS: i64 = 10 * 60;
 /// A session not heard from for this long is ended as `expired`.
 pub const EXPIRE_AFTER_SECS: i64 = 24 * 60 * 60;
+/// Default for how long an idle session may stay quiet before it is
+/// stale: listed as such and raising no path notices (claims included),
+/// though it lives until [`EXPIRE_AFTER_SECS`] (`--session-stale-after`).
+pub const STALE_AFTER_SECS: i64 = 2 * 60 * 60;
 /// Paths of an ended session are deleted this long after it ended.
 pub const PATHS_RETENTION_SECS: i64 = 24 * 60 * 60;
 /// An ended session is deleted this long after it ended. The durable
@@ -221,6 +225,15 @@ impl Session {
     /// The state to show at `now`: an active session not heard from for
     /// [`IDLE_AFTER_SECS`] is idle, and one past [`EXPIRE_AFTER_SECS`] is
     /// expired even before the sweep ends it.
+    /// Whether the session is idle and was last heard from at least
+    /// `stale_after` seconds before `now` (never when `stale_after` is 0 or
+    /// less): its claims no longer warn anyone.
+    pub fn is_stale_at(&self, now: i64, stale_after: i64) -> bool {
+        stale_after > 0
+            && self.state_at(now) == SessionState::Idle
+            && now - self.last_seen >= stale_after
+    }
+
     pub fn state_at(&self, now: i64) -> SessionState {
         match self.state {
             SessionState::Active if now - self.last_seen >= EXPIRE_AFTER_SECS => {
@@ -492,9 +505,13 @@ fn sorted(v: &[String]) -> Vec<String> {
 }
 
 /// The session `u` makes of `old` (absent: a new one with id `id`). A
-/// session that had ended is revived: active again, with no head, landed
-/// copy, touched paths, task key or target ref, and an inferred one also
-/// loses its title. Stores
+/// session that had ended is revived: active again, with no head or landed
+/// copy. A declared revival (the agent says it keeps working) keeps every
+/// field it does not give, with the landed copy as its new base: a land
+/// must not silently cost the session its task, ref and paths. An
+/// inferred one (a commit after the land) is new work as far as the
+/// server knows: it loses the touched paths, task key and target ref, and
+/// an inferred session also its title. Stores
 /// call this under their row lock, so concurrent upserts never lose each
 /// other's paths.
 pub fn apply_update(old: Option<&Session>, u: &SessionUpdate, id: u64) -> Session {
@@ -525,18 +542,23 @@ pub fn apply_update(old: Option<&Session>, u: &SessionUpdate, id: u64) -> Sessio
     if s.state.is_ended() {
         s.state = SessionState::Active;
         s.ended = None;
-        s.landed_as = None;
         s.head = None;
-        s.base = None;
-        s.touched.clear();
-        // New work after a land: the old task and ref are not known to be
-        // its; this update (a declaration, or a commit's `Leep-Target-Ref`)
-        // says them again.
-        s.task_key = None;
-        s.target_ref = None;
-        if s.origin == SessionOrigin::Inferred {
-            s.title.clear();
+        if u.origin == SessionOrigin::Declared {
+            // The agent goes on with the same task: what it landed is the
+            // base of what comes next.
+            s.base = s.landed_as.or(s.base);
+        } else {
+            s.base = None;
+            s.touched.clear();
+            // New work after a land: the old task and ref are not known to
+            // be its; a commit's `Leep-Target-Ref` says the ref again.
+            s.task_key = None;
+            s.target_ref = None;
+            if s.origin == SessionOrigin::Inferred {
+                s.title.clear();
+            }
         }
+        s.landed_as = None;
     }
     let declared = u.origin == SessionOrigin::Declared;
     if declared {
@@ -670,7 +692,11 @@ impl SessionFilter {
 pub enum NoticeLevel {
     /// Two sessions work in the same directory on different paths.
     Near,
-    /// Two sessions name the same path, or one names a directory holding
+    /// One session's path lies in a directory the other only scoped (or
+    /// touched, folded): they may meet, but neither named the other's file.
+    /// A claim on such a directory is still [`NoticeLevel::Claimed`].
+    InScope,
+    /// Two sessions name the same path, or one claimed a directory holding
     /// the other's path.
     SameFile,
     /// The other session claimed a path that is, holds or lies in mine.
@@ -683,8 +709,9 @@ pub enum NoticeLevel {
 }
 
 impl NoticeLevel {
-    pub const ALL: [NoticeLevel; 5] = [
+    pub const ALL: [NoticeLevel; 6] = [
         NoticeLevel::Near,
+        NoticeLevel::InScope,
         NoticeLevel::SameFile,
         NoticeLevel::Claimed,
         NoticeLevel::PossibleDuplicate,
@@ -694,6 +721,7 @@ impl NoticeLevel {
     pub fn as_str(self) -> &'static str {
         match self {
             NoticeLevel::Near => "near",
+            NoticeLevel::InScope => "in_scope",
             NoticeLevel::SameFile => "same_file",
             NoticeLevel::Claimed => "claimed",
             NoticeLevel::PossibleDuplicate => "possible_duplicate",
@@ -707,8 +735,8 @@ impl NoticeLevel {
             .find(|v| v.as_str() == s)
             .ok_or_else(|| {
                 Error::Invalid(format!(
-                    "unknown notice level {s:?} (expected near, same_file, claimed, \
-                     possible_duplicate or landed)"
+                    "unknown notice level {s:?} (expected near, in_scope, same_file, \
+                     claimed, possible_duplicate or landed)"
                 ))
             })
     }
@@ -945,8 +973,27 @@ text_enum!(
         Path = "path",
         /// A changeset, by its full id.
         Changeset = "changeset",
+        /// A file or directory that does not exist yet at the revision the
+        /// note was written at: a planned path (ADR 0115). Listed with the
+        /// path's notes; never stale by content.
+        Planned = "planned",
+        /// A ref, by name; `at_changeset` is its head when written. Stale
+        /// once the ref no longer exists (ADR 0115).
+        Ref = "ref",
+        /// A review request, by its decimal id; `at_changeset` is the
+        /// changeset it asks about. Stale once the request is closed (ADR
+        /// 0115).
+        Review = "review",
     }
 );
+
+impl AnchorType {
+    /// Whether the anchor is a repository path: a path note or a planned
+    /// one. Path listings, context packs and path events take both.
+    pub fn on_path(self) -> bool {
+        matches!(self, AnchorType::Path | AnchorType::Planned)
+    }
+}
 
 text_enum!(
     /// Who wrote a note, fixed when it is written: `human` when the token's
@@ -1096,7 +1143,7 @@ pub fn check_note_model(m: &str) -> Result<()> {
 /// [`MAX_PATH_BYTES`] in plain text, or a full changeset id.
 pub fn check_anchor(t: AnchorType, a: &str) -> Result<()> {
     match t {
-        AnchorType::Path => {
+        AnchorType::Path | AnchorType::Planned => {
             if a.len() > MAX_PATH_BYTES {
                 return Err(Error::Invalid(format!(
                     "note anchor is {} bytes; the limit is {MAX_PATH_BYTES}",
@@ -1112,6 +1159,17 @@ pub fn check_anchor(t: AnchorType, a: &str) -> Result<()> {
             .parse::<ChangesetId>()
             .map(|_| ())
             .map_err(|_| Error::Invalid("note anchor is not a full changeset id".into())),
+        AnchorType::Ref => {
+            check_note_text("anchor", a, crate::refname::MAX_LEN, false)?;
+            crate::refname::validate(a)
+                .map_err(|_| Error::Invalid("note anchor is not a ref name".into()))
+        }
+        AnchorType::Review => match a.parse::<u64>() {
+            Ok(id) if id > 0 && a == id.to_string() => Ok(()),
+            _ => Err(Error::Invalid(
+                "note anchor is not a review request id".into(),
+            )),
+        },
     }
 }
 
@@ -1224,10 +1282,14 @@ pub enum NoteChange {
 /// first. Every set field must match.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NoteFilter {
-    /// Path notes on this path or a directory above it.
+    /// Path notes (planned ones too) on this path or a directory above it.
     pub path: Option<String>,
     /// Notes on this changeset (hex id).
     pub changeset: Option<String>,
+    /// Notes on this ref, by name (ADR 0115).
+    pub anchor_ref: Option<String>,
+    /// Notes on this review request (ADR 0115).
+    pub review: Option<u64>,
     pub principal: Option<String>,
     /// Any of these states; empty means every state.
     pub states: Vec<NoteState>,
@@ -1271,18 +1333,34 @@ impl NoteFilter {
         if self.changeset.as_ref().is_some_and(|c| c.len() > 64) {
             return Err(Error::Invalid("a note changeset is a 64-digit id".into()));
         }
+        if self
+            .anchor_ref
+            .as_ref()
+            .is_some_and(|r| r.len() > crate::refname::MAX_LEN)
+        {
+            return Err(Error::Invalid(format!(
+                "a note ref is at most {} bytes",
+                crate::refname::MAX_LEN
+            )));
+        }
         Ok(())
     }
 
     /// Whether `n` passes, for stores that filter in memory.
     pub fn matches(&self, n: &Note) -> bool {
         self.path.as_ref().is_none_or(|p| {
-            n.anchor_type == AnchorType::Path
-                && (n.anchor == *p || ancestors(p).contains(&n.anchor.as_str()))
+            n.anchor_type.on_path() && (n.anchor == *p || ancestors(p).contains(&n.anchor.as_str()))
         }) && self
             .changeset
             .as_ref()
             .is_none_or(|c| n.anchor_type == AnchorType::Changeset && n.anchor == *c)
+            && self
+                .anchor_ref
+                .as_ref()
+                .is_none_or(|r| n.anchor_type == AnchorType::Ref && n.anchor == *r)
+            && self
+                .review
+                .is_none_or(|id| n.anchor_type == AnchorType::Review && n.anchor == id.to_string())
             && self.principal.as_ref().is_none_or(|p| &n.principal == p)
             && (self.states.is_empty() || self.states.contains(&n.state))
             && self.before.is_none_or(|b| n.id < b)
@@ -1338,10 +1416,16 @@ pub enum EventKind {
     /// land, so a reader hears of a land on its paths even when no session
     /// ended with it.
     RefLanded,
+    /// A delegated identity was spawned (ADR 0112); the principal is the
+    /// parent, the subject `agent:<name>`.
+    AgentSpawned,
+    /// A delegated identity and its descendants were revoked; the
+    /// principal is the revoker.
+    AgentRevoked,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 8] = [
+    pub const ALL: [EventKind; 10] = [
         EventKind::SessionStarted,
         EventKind::SessionPaths,
         EventKind::SessionEnded,
@@ -1350,6 +1434,8 @@ impl EventKind {
         EventKind::NoteSuperseded,
         EventKind::ConflictPredicted,
         EventKind::RefLanded,
+        EventKind::AgentSpawned,
+        EventKind::AgentRevoked,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1362,6 +1448,8 @@ impl EventKind {
             EventKind::NoteSuperseded => "note.superseded",
             EventKind::ConflictPredicted => "conflict.predicted",
             EventKind::RefLanded => "ref.landed",
+            EventKind::AgentSpawned => "agent.spawned",
+            EventKind::AgentRevoked => "agent.revoked",
         }
     }
 
@@ -1522,7 +1610,7 @@ pub trait CoordStore: Send + Sync {
 
     async fn list_notes(&self, filter: &NoteFilter) -> Result<Vec<Note>>;
 
-    /// Open path notes on any of `anchors` (exact probes on the anchor
+    /// Open path notes (planned ones too) on any of `anchors` (exact probes on the anchor
     /// index), at most `cap`: endorsed notes first, then human ones, then
     /// agent ones, each newest first ([`note_tier_key`]), so a crowd of
     /// newer agent notes never pushes an endorsed or human one out.
@@ -1636,7 +1724,7 @@ mod tests {
         assert_eq!(
             kinds.join(","),
             "session.started,session.paths,session.ended,note.added,note.endorsed,\
-             note.superseded,conflict.predicted,ref.landed"
+             note.superseded,conflict.predicted,ref.landed,agent.spawned,agent.revoked"
         );
         for k in EventKind::ALL {
             assert_eq!(EventKind::parse(k.as_str()).unwrap(), k);
@@ -1675,7 +1763,7 @@ mod tests {
         let trust: Vec<_> = NoteTrust::ALL.iter().map(|k| k.as_str()).collect();
         assert_eq!(names(&trust), "agent,human");
         let anchors: Vec<_> = AnchorType::ALL.iter().map(|k| k.as_str()).collect();
-        assert_eq!(names(&anchors), "path,changeset");
+        assert_eq!(names(&anchors), "path,changeset,planned,ref,review");
         for k in NoteKind::ALL {
             assert_eq!(NoteKind::parse(k.as_str()).unwrap(), *k);
         }
@@ -1908,6 +1996,48 @@ mod tests {
         i.target_ref = Some("review/e".into());
         s = apply_update(Some(&s), &i, 0);
         assert_eq!(s.target_ref.as_deref(), Some("review/a"));
+    }
+
+    /// Declaring again after a land (`leep session start` with nothing
+    /// but a title, say) goes on with the same work: every field it does
+    /// not give stays, and the landed copy is the new base.
+    #[test]
+    fn a_declared_revival_keeps_what_it_does_not_give() {
+        let h = |b: &[u8]| ChangesetId(crate::Hash::of_blob(b));
+        let mut d = SessionUpdate::new("ada", "sess-1", SessionOrigin::Declared, 10);
+        d.title = Some("t".into());
+        d.approach = Some("a".into());
+        d.task_key = Some("BILL-42".into());
+        d.target_ref = Some("review/a".into());
+        d.base = Some(h(b"base"));
+        d.head = Some(h(b"head"));
+        d.scope = Some(vec!["src".into()]);
+        d.claims = Some(vec!["src/a.rs".into()]);
+        d.touch = vec!["src/a.rs".into(), "src/b.rs".into()];
+        let mut s = apply_update(None, &d, 1);
+        s.state = SessionState::Landed;
+        s.ended = Some(11);
+        s.landed_as = Some(h(b"landed"));
+        let again = SessionUpdate::new("ada", "sess-1", SessionOrigin::Declared, 12);
+        let r = apply_update(Some(&s), &again, 0);
+        assert_eq!(r.state, SessionState::Active);
+        assert_eq!((r.ended, r.landed_as, r.head), (None, None, None));
+        assert_eq!(r.base, Some(h(b"landed")), "the land is the new base");
+        assert_eq!((r.title.as_str(), r.approach.as_str()), ("t", "a"));
+        assert_eq!(r.task_key.as_deref(), Some("BILL-42"));
+        assert_eq!(r.target_ref.as_deref(), Some("review/a"));
+        assert_eq!(r.scope, ["src"]);
+        assert_eq!(r.claims, ["src/a.rs"]);
+        assert_eq!(r.touched, ["src/a.rs", "src/b.rs"]);
+        // What it does give replaces, as for an active session.
+        let mut given = again.clone();
+        given.target_ref = Some("review/b".into());
+        given.base = Some(h(b"mine"));
+        given.claims = Some(vec![]);
+        let r = apply_update(Some(&s), &given, 0);
+        assert_eq!(r.target_ref.as_deref(), Some("review/b"));
+        assert_eq!(r.base, Some(h(b"mine")));
+        assert!(r.claims.is_empty() && r.scope == ["src"]);
     }
 
     #[test]

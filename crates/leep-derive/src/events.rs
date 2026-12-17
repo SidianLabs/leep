@@ -547,6 +547,13 @@ impl Repo {
             .store(d.as_millis() as u64, Ordering::Relaxed);
     }
 
+    /// The longest a long-poll through this handle waits (see
+    /// [`Repo::set_events_max_wait`]); waiting review request listings use
+    /// it too.
+    pub fn events_max_wait(&self) -> Duration {
+        Duration::from_millis(self.events.max_wait_ms.load(Ordering::Relaxed))
+    }
+
     /// The bounds, remembering the epoch.
     async fn read_bounds(&self, coord: &dyn CoordStore) -> Result<leep_core::coord::EventBounds> {
         let b = coord.events_bounds().await?;
@@ -864,7 +871,7 @@ impl Repo {
     /// A note was added: `note.added`, and `note.superseded` for the one
     /// it replaced.
     pub(crate) fn note_added_events(&self, n: &NoteEntry, supersedes: Option<u64>) {
-        let paths = if n.anchor_type == "path" {
+        let paths = if matches!(n.anchor_type.as_str(), "path" | "planned") {
             vec![n.untrusted.anchor.clone()]
         } else {
             Vec::new()
@@ -901,10 +908,24 @@ impl Repo {
         }
     }
 
+    /// `by` spawned (`agent.spawned`) or revoked (`agent.revoked`) the
+    /// delegated identity `name` (ADR 0112): the audit trail's live half;
+    /// the identity's row keeps who and when for good.
+    pub fn agent_event(&self, kind: EventKind, by: &str, name: &str) {
+        self.emit(
+            kind,
+            None,
+            by,
+            format!("agent:{name}"),
+            Vec::new(),
+            &EventFacts::default(),
+        );
+    }
+
     /// `by` endorsed note `n` (ADR 0098): `note.endorsed`. For the
     /// endorsement route to call once its update succeeded.
     pub fn note_endorsed_event(&self, n: &NoteEntry, by: &str) {
-        let paths = if n.anchor_type == "path" {
+        let paths = if matches!(n.anchor_type.as_str(), "path" | "planned") {
             vec![n.untrusted.anchor.clone()]
         } else {
             Vec::new()

@@ -38,6 +38,8 @@ fn start(with_endpoints: bool) -> (String, Shared) {
                 role: Some("write".into()),
                 author: None,
                 kind: None,
+                checks: vec![],
+                ..Default::default()
             })
         }),
     );
@@ -76,6 +78,10 @@ fn entry(r: &ReviewRequest) -> ReviewRequestEntry {
         rejected_by: Default::default(),
         paths: Default::default(),
         changed: 0,
+        outcome: None,
+        verdicts: Vec::new(),
+        closed_reason: None,
+        superseded_by: None,
     }
 }
 
@@ -106,7 +112,11 @@ async fn create(
         requester: "ada".into(),
         reviewers,
         message: req.message,
-        created: 1_760_000_000,
+        // Now, as a server stamps it: `inbox --mine` lists the last day.
+        created: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64,
         state: ReviewRequestState::Open,
         closed: None,
         landed_as: None,
@@ -209,7 +219,7 @@ fn ask(rev: &str, to: &[&str], msg: Option<&str>) -> RequestArgs {
     RequestArgs {
         rev: rev.into(),
         to: to.iter().map(|s| s.to_string()).collect(),
-        message: msg.map(Into::into),
+        message: msg.into_iter().map(Into::into).collect(),
         target_ref: None,
         wait: None,
     }
@@ -220,6 +230,7 @@ fn inbox(mine: bool, all: bool) -> InboxArgs {
         mine,
         all,
         limit: None,
+        since: None,
         wait: None,
     }
 }
@@ -301,6 +312,37 @@ fn request_inbox_and_cancel() {
     assert_eq!(e.kind(), ErrorKind::NotFound, "{e}");
 }
 
+/// `--mine` lists open requests of the last day: an older one, and every
+/// one after it in the newest-first listing, is left out and said to be.
+#[test]
+fn mine_lists_recent_requests() {
+    let (url, data) = start(true);
+    let env = Env::new(&url);
+    let r = env.remote(false);
+    let full = id(1).to_string();
+    review_request::request(&r, &ask("@", &[], None)).unwrap();
+    review_request::request(&r, &ask(&full, &["bo"], None)).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    // The newer request was made just now, the first long ago.
+    data.lock().unwrap().requests[0].created = 1_760_000_000;
+    let day = Some(now - 86_400);
+    let (resp, _, older) =
+        review_request::recent_requests(&env.client, "ada", true, false, 50, day).unwrap();
+    let ids: Vec<u64> = resp.requests.iter().map(|e| e.request.id).collect();
+    assert_eq!(ids, [2]);
+    assert!(older);
+    assert_eq!(resp.next, None);
+    let (resp, _, older) =
+        review_request::recent_requests(&env.client, "ada", true, false, 50, None).unwrap();
+    assert_eq!(resp.requests.len(), 2);
+    assert!(!older);
+    // The command itself, with its default window.
+    assert_eq!(review_request::inbox(&r, &inbox(true, false)).unwrap(), 0);
+}
+
 /// A server from before ADR 0086 has no such endpoint: the CLI says so
 /// instead of a bare 404.
 #[test]
@@ -374,7 +416,7 @@ fn the_inbox_hides_what_you_already_answered() {
 
     let all = text(leep(&url, &["review", "inbox", "--all"]));
     assert!(
-        all.contains("#1 open") && all.contains("approved by you, rhea"),
+        all.contains("#1 approved") && all.contains("approved by you, rhea"),
         "{all}"
     );
     let mine = text(leep(&url, &["review", "inbox", "--mine"]));
@@ -437,4 +479,40 @@ fn inbox_wait_returns_once_something_waits_or_times_out() {
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("#1 open"));
     let out = leep(&url, &["review", "inbox", "--wait", "30s"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
+}
+
+/// `inbox --wait` asks the server to hold the listing until a request
+/// arrives (`wait`, at most 30 s an ask) and to leave out what the caller
+/// answered (`unanswered`); a plain inbox asks for neither. This mock, like
+/// an older server, ignores both, and the CLI filters as before.
+#[test]
+fn inbox_wait_long_polls_the_server() {
+    let (url, data) = start(true);
+    let env = Env::new(&url);
+    review_request::request(&env.remote(false), &ask(&id(3).to_string(), &["ada"], None)).unwrap();
+    let out = leep(&url, &["review", "inbox", "--wait=600"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let has = |q: &[(String, String)], k: &str, v: &str| q.iter().any(|(a, b)| a == k && b == v);
+    let q = data.lock().unwrap().queries.last().cloned().unwrap();
+    assert!(
+        has(&q, "wait", "30") && has(&q, "unanswered", "true"),
+        "{q:?}"
+    );
+    assert!(has(&q, "reviewer", "ada"), "{q:?}");
+    let out = leep(&url, &["review", "inbox", "--wait=5"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let q = data.lock().unwrap().queries.last().cloned().unwrap();
+    assert!(has(&q, "wait", "5"), "{q:?}");
+    let _ = leep(&url, &["review", "inbox", "--mine", "--wait=5"]);
+    let q = data.lock().unwrap().queries.last().cloned().unwrap();
+    assert!(
+        has(&q, "wait", "5") && !q.iter().any(|(k, _)| k == "unanswered"),
+        "{q:?}"
+    );
+    let _ = leep(&url, &["review", "inbox"]);
+    let q = data.lock().unwrap().queries.last().cloned().unwrap();
+    assert!(
+        !q.iter().any(|(k, _)| k == "wait" || k == "unanswered"),
+        "{q:?}"
+    );
 }

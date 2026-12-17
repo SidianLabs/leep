@@ -348,6 +348,90 @@ async fn a_referenced_blob_lost_between_the_halves_fails_the_check_and_blocks_re
     assert!(!r.report.unwrap().ok());
 }
 
+fn metric(file: &Path, name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(file).unwrap();
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+        .map(str::to_string)
+}
+
+/// `--no-check` is a choice, not a failure: the run is ok and advances the
+/// last-success time, and `last_run_checked` says the check was skipped. A
+/// check that finds problems is the failure, and carries last-success over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn metrics_tell_a_skipped_check_from_a_failed_one() {
+    let root = tempfile::tempdir().unwrap();
+    let site = Site::new(root.path(), "src").await;
+    site.populate().await;
+    let prom = root.path().join("leep_backup.prom");
+    let run_ok = "leep_backup_last_run_ok";
+    let checked = "leep_backup_last_run_checked";
+    let success = "leep_backup_last_success_timestamp_seconds";
+    let checked_success = "leep_backup_last_checked_success_timestamp_seconds";
+
+    let mut o = opts(&site, &root.path().join("b1"));
+    o.name = Some("checked".into());
+    let clean = backup::backup(o, &NoHooks, quiet()).await.unwrap();
+    backup::write_textfile_metrics(&prom, &clean).unwrap();
+    assert_eq!(metric(&prom, run_ok).as_deref(), Some("1"));
+    assert_eq!(metric(&prom, checked).as_deref(), Some("1"));
+    assert_eq!(
+        metric(&prom, success),
+        Some(clean.manifest.created_at.to_string())
+    );
+    let checked_at = Some(clean.manifest.created_at.to_string());
+    assert_eq!(metric(&prom, checked_success), checked_at);
+
+    let mut o = opts(&site, &root.path().join("b1"));
+    o.name = Some("unchecked".into());
+    o.check = false;
+    o.rehash = false;
+    let skipped = backup::backup(o, &NoHooks, quiet()).await.unwrap();
+    assert_eq!(skipped.manifest.check.mode, "skipped");
+    backup::write_textfile_metrics(&prom, &skipped).unwrap();
+    assert_eq!(metric(&prom, run_ok).as_deref(), Some("1"));
+    assert_eq!(metric(&prom, checked).as_deref(), Some("0"));
+    assert_eq!(
+        metric(&prom, "leep_backup_check_problems").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        metric(&prom, success),
+        Some(skipped.manifest.created_at.to_string())
+    );
+    // Restore refuses an unchecked snapshot by default, so it does not move
+    // the checked-success time; it is carried over instead.
+    assert_eq!(metric(&prom, checked_success), checked_at);
+    let before = metric(&prom, success);
+
+    // A fresh destination, so the lost blob was never copied and the check fails.
+    let victim = Hash::of_blob(b"fn b() {}\n");
+    let failed = backup::backup(
+        opts(&site, &root.path().join("b2")),
+        &LoseReferenced {
+            blobs: site.repo.blobs().clone(),
+            victim,
+        },
+        quiet(),
+    )
+    .await
+    .unwrap();
+    assert!(!failed.ok());
+    backup::write_textfile_metrics(&prom, &failed).unwrap();
+    assert_eq!(metric(&prom, run_ok).as_deref(), Some("0"));
+    assert_eq!(metric(&prom, checked).as_deref(), Some("1"));
+    assert_ne!(
+        metric(&prom, "leep_backup_check_problems").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        metric(&prom, success),
+        before,
+        "last success is carried over"
+    );
+    assert_eq!(metric(&prom, checked_success), checked_at);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backups_are_incremental_and_snapshots_independent() {
     let root = tempfile::tempdir().unwrap();

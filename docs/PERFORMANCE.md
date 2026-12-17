@@ -5013,6 +5013,72 @@ the batch's other reads. In the 1,000-agent mixed swarm, 500,000 deep, that
 version regressed badly (ADR 0079, section 3); both were changed, and the
 swarm is to be rerun.
 
+## Checkout from a remote sandbox
+
+How long `leep init` takes from an agent sandbox far from the server, and
+how much `LEEP_DOWNLOAD_JOBS` (parallel blob downloads, see
+[CLI.md](CLI.md)) buys. Measured 2026-12-12 from a 4 vCPU cloud sandbox
+through its HTTPS egress proxy to a shared Leep server that 11 other agents
+were using at the same time.
+
+**Method.** The repository at `review/cli-parallel-blob-downloads`
+(`f19340afbaa2`): 869 files, 13.7 MB. Each run is
+`LEEP_CACHE_DIR=<new empty dir> LEEP_DOWNLOAD_JOBS=<n> leep init --ref <ref> <new empty dir>`,
+timed by wall clock around the process, after which both directories are
+deleted, so every run downloads every blob. The six settings ran
+round-robin (1, 4, 8, 16, 32, 64, then again) three times, so drift in
+server load hits each setting alike; the table gives the median and the
+spread of the three. `128` ran afterwards as an extra point. A warm run
+(the default cache already holding every blob) gives the floor that
+parallelism cannot remove: the tree, the files written, process start
+and the TLS handshake.
+
+| `LEEP_DOWNLOAD_JOBS` | Median | Runs | Speedup vs. 1 | Files/s | Latency per blob GET |
+|---|---|---|---|---|---|
+| 1 | 244.6 s | 239.9 - 246.4 s | 1.0x | 3.6 | 0.28 s |
+| 4 | 65.4 s | 63.1 - 66.0 s | 3.7x | 13.3 | 0.29 s |
+| 8 | 33.9 s | 32.5 - 34.9 s | 7.2x | 25.6 | 0.30 s |
+| 16 (old default) | 18.2 s | 17.6 - 18.5 s | 13.4x | 47.7 | 0.31 s |
+| 32 (new default) | 9.8 s | 9.7 - 10.0 s | 25.0x | 88.9 | 0.30 s |
+| 64 | 6.1 s | 5.9 - 6.3 s | 39.9x | 141.8 | 0.34 s |
+| 128 | 4.0 s | 4.0 - 4.6 s | 60.5x | 215.1 | 0.36 s |
+| warm cache (no download) | 1.6 s | 1.5 - 1.6 s | | | |
+
+"Latency per blob GET" is `jobs x (median - 1.6 s) / 869`: how long each
+download took while that many were in flight. Other points:
+
+- **Sparse.** `leep init --prefix crates/leep-cli` (16 jobs, the default
+  then) wrote 69 files, 1.0 MB, in 2.8 s.
+- **Round trip.** `leep refs` takes 0.55 - 0.59 s (median 0.56 s, three
+  runs), a new process with a new TLS connection and one request. A blob
+  GET on a kept-alive connection is the 0.28 s above.
+
+**Reading it.** Each blob is one request, and a checkout is bound by round
+trips, not bandwidth: 13.7 MB in 244 s is 56 KB/s. The time halves with
+each doubling of the jobs up to 32, and the latency per request stays at
+0.28 - 0.31 s, so nothing on the path queues yet. From 64 the latency per
+request rises (0.34 s, then 0.36 s): the proxy or the server starts to
+queue, and each doubling buys less (1.6x, then 1.5x). On a link with a
+round trip of a millisecond the setting hardly matters; the warm floor
+dominates.
+
+**Default.** 32. It halves a cold checkout over a slow link against 16,
+and it is still in the range where requests do not queue. Higher is faster
+here, but a server may cap the requests one token has in flight
+(`--max-concurrent-per-token`, a token's `concurrency`; the example in
+[DEPLOY.md](DEPLOY.md#request-limits) is 32, and
+[OPERATIONS.md](OPERATIONS.md#request-limits) suggests about the cores you
+give one token). A client over the cap gets `429`s, which it retries a few
+times and then fails the checkout, so the default stays at or under common
+caps. An agent far from a server with no cap can set
+`LEEP_DOWNLOAD_JOBS=64` or more; an operator who caps tokens below 32
+should tell agents to lower it.
+
+**Ideas (not implemented).** The latency, not the bytes, is the cost: a
+batched blob download (many hashes per request, the way
+`POST /v1/blobs/missing` already asks about many at once) would make a
+cold checkout a handful of round trips at any job count.
+
 ## Analysis
 
 Principle 5 (cost scales with the change, not the repository) holds for the

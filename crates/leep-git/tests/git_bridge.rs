@@ -324,7 +324,16 @@ fn have_git() -> bool {
         .output()
         .is_ok_and(|o| o.status.success());
     if !ok {
-        eprintln!("git not installed; skipping");
+        // Once, on the real stderr: `eprintln!` is captured and the tests
+        // that skip read `ok`.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "SKIPPED: git (install git) in leep-git git_bridge"
+            );
+        });
     }
     ok
 }

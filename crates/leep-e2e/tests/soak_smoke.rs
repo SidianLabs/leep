@@ -65,10 +65,9 @@ fn soak_smoke() {
     // Resolve the database here, so the run does not depend on stray
     // variables in the developer's environment.
     cmd.env_remove("LEEP_SOAK_POSTGRES_URL");
-    if let Ok(url) = std::env::var("LEEP_TEST_POSTGRES_URL") {
+    if let Some(url) = leep_meta::pg_test::admin_url() {
         cmd.arg("--postgres-url").arg(url);
     } else {
-        eprintln!("soak smoke: LEEP_TEST_POSTGRES_URL not set, using SQLite");
         cmd.arg("--sqlite");
     }
     let started = std::time::Instant::now();

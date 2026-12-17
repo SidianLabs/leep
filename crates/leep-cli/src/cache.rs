@@ -6,39 +6,156 @@
 //! id, so `leep show` of a changeset seen before makes no request for it.
 //! Only display paths read them; nothing takes a cached changeset as proof
 //! that a server has it.
+//!
+//! `leep cache prune` ([`crate::cache_gc`]) empties it. Two things beside
+//! the objects make that safe: `.lock`, which every `leep` command holds
+//! shared from its first use of the cache to its exit ([`Cache::holding`])
+//! and prune takes exclusive, so nothing is removed between a command
+//! fetching an object and reading it; and `worktrees/`, one file per
+//! working copy naming its root ([`Cache::register`]), so prune can keep
+//! what working copies have checked out. An entry's mtime is its last use:
+//! reads refresh it at most once per [`TOUCH_EVERY`].
 
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
-use leep_core::api::ChangesetInfo;
-use leep_core::{ChangesetId, Hash};
+use leep_core::api::{ChangesetInfo, FEATURE_BLOB_BATCH, MAX_BLOB_BATCH};
+use leep_core::{blob_batch, ChangesetId, Hash};
 
 use crate::client::Client;
 use crate::error::{CliError, Result};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Batch requests [`Cache::prefetch`] keeps in flight. A few, so the
+/// transfer of one answer overlaps the server's reads for the next.
+const BATCH_JOBS: usize = 4;
+
+/// `LEEP_BLOB_BATCH=0` turns batched downloads off, to compare or to work
+/// around a proxy that mangles them.
+fn batch_enabled() -> bool {
+    std::env::var("LEEP_BLOB_BATCH").map_or(true, |v| v.trim() != "0")
+}
+
+/// The lock file in the cache directory (see the module docs).
+pub const LOCK_FILE: &str = ".lock";
+/// The directory of working copy entries (see [`Cache::register`]).
+pub const WORKTREES: &str = "worktrees";
+/// How stale an entry's mtime may get before a use refreshes it: the
+/// precision of "last used" that `leep cache prune --older-than` goes by.
+pub const TOUCH_EVERY: Duration = Duration::from_secs(3600);
+
 #[derive(Clone, Debug)]
 pub struct Cache {
     dir: PathBuf,
+    /// With [`Cache::holding`]: the shared lock, taken at first use and
+    /// released when the last clone drops. `None` inside means it could
+    /// not be taken (no lock support, read-only directory); the cache then
+    /// works unlocked, as before locks existed.
+    hold: Option<Arc<OnceLock<Option<File>>>>,
 }
 
 impl Cache {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Cache { dir: dir.into() }
+        Cache {
+            dir: dir.into(),
+            hold: None,
+        }
+    }
+
+    /// This cache, taking a shared lock on it at its first use and keeping
+    /// it until the last clone is dropped, so `leep cache prune` (which
+    /// takes it exclusive) waits for the command, and the command for a
+    /// prune that is running. For commands, which end; a long-lived process
+    /// such as the MCP server goes without, and reads and writes each
+    /// object in one call, which a prune cannot cut in two.
+    pub fn holding(mut self) -> Self {
+        self.hold = Some(Arc::default());
+        self
+    }
+
+    fn in_use(&self) {
+        if let Some(hold) = &self.hold {
+            hold.get_or_init(|| {
+                let f = open_lock(&self.dir).ok()?;
+                f.lock_shared().ok()?;
+                Some(f)
+            });
+        }
+    }
+
+    /// The exclusive lock `leep cache prune` holds while it works, waiting
+    /// up to `wait` for commands holding the shared one to finish.
+    pub fn lock_exclusive(&self, wait: Duration) -> Result<File> {
+        let f = open_lock(&self.dir)?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match f.try_lock() {
+                Ok(()) => return Ok(f),
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(CliError::conflict(format!(
+                        "the cache {} is in use by another leep command",
+                        self.dir.display()
+                    ))
+                    .with_hint(
+                        "run it again when other leep commands have finished, or give a longer --wait",
+                    )
+                    .retryable(true));
+                }
+                Err(fs::TryLockError::Error(e)) => {
+                    return Err(CliError::user(format!(
+                        "cannot lock the cache {}: {e}",
+                        self.dir.display()
+                    )))
+                }
+            }
+        }
+    }
+
+    /// Record `root` as a working copy using this cache, so `leep cache
+    /// prune` keeps the objects it has checked out; a known one only has
+    /// its entry's mtime refreshed. Best effort: a root that is not UTF-8,
+    /// or a cache that cannot be written, only loses that protection.
+    pub fn register(&self, root: &Path) {
+        let Some(text) = root.to_str() else {
+            return;
+        };
+        let path = self
+            .dir
+            .join(WORKTREES)
+            .join(Hash::of_blob(text.as_bytes()).to_hex());
+        if path.exists() {
+            touch(&path);
+        } else {
+            let _ = self.write_atomic(&path, text.as_bytes());
+        }
     }
 
     /// `$LEEP_CACHE_DIR`, else `$XDG_CACHE_HOME/leep/objects`, else
-    /// `~/.cache/leep/objects`.
+    /// `~/.cache/leep/objects`; on Windows, where `HOME` is usually unset,
+    /// `%LOCALAPPDATA%\leep\objects` before `HOME`.
     pub fn from_env() -> Result<Self> {
         let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty());
+        let local_app_data = if cfg!(windows) {
+            var("LOCALAPPDATA")
+        } else {
+            None
+        };
         let dir = if let Some(d) = var("LEEP_CACHE_DIR") {
             PathBuf::from(d)
         } else if let Some(x) = var("XDG_CACHE_HOME") {
-            PathBuf::from(x).join("leep/objects")
+            PathBuf::from(x).join("leep").join("objects")
+        } else if let Some(l) = local_app_data {
+            PathBuf::from(l).join("leep").join("objects")
         } else if let Some(h) = var("HOME") {
-            PathBuf::from(h).join(".cache/leep/objects")
+            PathBuf::from(h).join(".cache").join("leep").join("objects")
         } else {
             return Err(CliError::user(
                 "cannot locate cache directory; set LEEP_CACHE_DIR",
@@ -51,16 +168,24 @@ impl Cache {
         &self.dir
     }
 
-    fn path(&self, h: &Hash) -> PathBuf {
+    /// Whether `h` has a cache entry, without reading or verifying it.
+    pub fn has(&self, h: &Hash) -> bool {
+        self.in_use();
+        self.path(h).exists()
+    }
+
+    pub(crate) fn path(&self, h: &Hash) -> PathBuf {
         let hex = h.to_hex();
         self.dir.join(&hex[..2]).join(&hex[2..])
     }
 
     /// Cached bytes, re-verified; a corrupt entry is dropped and reads as a miss.
     pub fn get(&self, h: &Hash) -> Option<Vec<u8>> {
+        self.in_use();
         let p = self.path(h);
         let data = fs::read(&p).ok()?;
         if Hash::of_blob(&data) == *h {
+            touch(&p);
             Some(data)
         } else {
             let _ = fs::remove_file(&p);
@@ -76,14 +201,16 @@ impl Cache {
             ))
             .retryable(false));
         }
+        self.in_use();
         let path = self.path(h);
         if path.exists() {
+            touch(&path);
             return Ok(());
         }
         self.write_atomic(&path, data)
     }
 
-    fn changeset_path(&self, id: &ChangesetId) -> PathBuf {
+    pub(crate) fn changeset_path(&self, id: &ChangesetId) -> PathBuf {
         let hex = id.to_string();
         self.dir.join("changesets").join(&hex[..2]).join(&hex[2..])
     }
@@ -92,10 +219,14 @@ impl Cache {
     /// must decode and its changeset hash to `id`; anything else is dropped
     /// and reads as a miss.
     pub fn get_changeset(&self, id: &ChangesetId) -> Option<ChangesetInfo> {
+        self.in_use();
         let p = self.changeset_path(id);
         let data = fs::read(&p).ok()?;
         match serde_json::from_slice::<ChangesetInfo>(&data) {
-            Ok(info) if info.id == *id && info.changeset.id() == *id => Some(info),
+            Ok(info) if info.id == *id && info.changeset.id() == *id => {
+                touch(&p);
+                Some(info)
+            }
             _ => {
                 let _ = fs::remove_file(&p);
                 None
@@ -110,6 +241,7 @@ impl Cache {
         if info.changeset.id() != info.id || info.path_at.is_some() || info.renamed.is_some() {
             return;
         }
+        self.in_use();
         let path = self.changeset_path(&info.id);
         if path.exists() {
             return;
@@ -145,6 +277,91 @@ impl Cache {
         Ok(())
     }
 
+    /// Bring the blobs of `hashes` that are not cached into the cache with
+    /// `POST /v1/blobs/batch` (ADR 0111), many to a request and
+    /// [`BATCH_JOBS`] requests at a time; returns how many it stored. Best
+    /// effort: on a server without the feature, a failed request, an answer
+    /// that does not decode, or a blob left out or not hashing to its hash,
+    /// those blobs stay uncached for [`Cache::fetch`] to get one by one,
+    /// which reports any error. So nothing is trusted here that `fetch`
+    /// would not verify, and an old server costs one `GET /v1/ready`.
+    /// `stored` is called once per blob it keeps, from any thread.
+    pub fn prefetch(
+        &self,
+        client: &Client,
+        hashes: impl IntoIterator<Item = Hash>,
+        stored: &(dyn Fn() + Sync),
+    ) -> usize {
+        self.in_use();
+        let mut seen = HashSet::new();
+        let todo: Vec<Hash> = hashes
+            .into_iter()
+            .filter(|h| seen.insert(*h) && !self.path(h).exists())
+            .collect();
+        if todo.len() < 2 || !batch_enabled() {
+            return 0;
+        }
+        match client.server_features() {
+            Ok(f) if f.iter().any(|f| f == FEATURE_BLOB_BATCH) => {}
+            _ => return 0,
+        }
+        let per = todo.len().div_ceil(BATCH_JOBS).clamp(1, MAX_BLOB_BATCH);
+        let lists: Vec<&[Hash]> = todo.chunks(per).collect();
+        let kept = AtomicUsize::new(0);
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..BATCH_JOBS.min(lists.len()) {
+                s.spawn(|| {
+                    while let Some(list) = lists.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let n = self.fetch_batches(client, list, stored);
+                        kept.fetch_add(n, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        kept.into_inner()
+    }
+
+    /// Ask for `list` in batches until every blob is answered, or an
+    /// answer brings nothing new; returns how many blobs it stored.
+    fn fetch_batches(
+        &self,
+        client: &Client,
+        list: &[Hash],
+        on_stored: &(dyn Fn() + Sync),
+    ) -> usize {
+        let mut stored = 0;
+        let mut left: Vec<Hash> = list.to_vec();
+        while !left.is_empty() {
+            let Ok(bytes) = client.get_blobs(&left, None) else {
+                break;
+            };
+            let Ok(entries) = blob_batch::decode(&bytes) else {
+                break;
+            };
+            let asked: HashSet<Hash> = left.iter().copied().collect();
+            let mut answered = HashSet::new();
+            for e in entries {
+                if !asked.contains(e.hash()) {
+                    continue; // never asked for: not kept
+                }
+                answered.insert(*e.hash());
+                // A bad blob is not kept; `fetch` asks again and says why.
+                if let blob_batch::Entry::Blob(h, data) = e {
+                    if self.put(&h, data).is_ok() {
+                        stored += 1;
+                        on_stored();
+                    }
+                }
+            }
+            if answered.is_empty() {
+                break;
+            }
+            left.retain(|h| !answered.contains(h));
+        }
+        stored
+    }
+
     /// Cached bytes, downloading (and verifying) on a miss.
     pub fn fetch(&self, client: &Client, h: &Hash) -> Result<Vec<u8>> {
         if let Some(d) = self.get(h) {
@@ -153,6 +370,42 @@ impl Cache {
         let data = client.get_blob(h)?;
         self.put(h, &data)?;
         Ok(data)
+    }
+
+    /// [`fetch`](Self::fetch), giving a download up to `timeout`
+    /// ([`Client::get_blob_within`]).
+    pub fn fetch_within(&self, client: &Client, h: &Hash, timeout: Duration) -> Result<Vec<u8>> {
+        if let Some(d) = self.get(h) {
+            return Ok(d);
+        }
+        let data = client.get_blob_within(h, timeout)?;
+        self.put(h, &data)?;
+        Ok(data)
+    }
+}
+
+fn open_lock(dir: &Path) -> std::io::Result<File> {
+    fs::create_dir_all(dir)?;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(LOCK_FILE))
+}
+
+/// Set `path`'s mtime to now if it is older than [`TOUCH_EVERY`]: the entry
+/// was just used. Best effort (a read-only cache keeps its old times).
+fn touch(path: &Path) {
+    let stale = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|age| age >= TOUCH_EVERY);
+    if stale {
+        if let Ok(f) = OpenOptions::new().write(true).open(path) {
+            let _ = f.set_modified(SystemTime::now());
+        }
     }
 }
 

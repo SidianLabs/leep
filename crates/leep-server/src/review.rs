@@ -18,6 +18,10 @@
 //!
 //! `identical_only_globs` (ADR 0092) name paths whose verdicts carry only to
 //! identical changes, never to a rebase or union (ADR 0089).
+//!
+//! `"lineage": { "siblings": true }` (ADR 0113) also refuses a verdict from
+//! an identity whose parent spawned the changeset's creator; the creator
+//! itself, its ancestors and its descendants are always refused.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -47,6 +51,15 @@ struct PolicyFile {
     docs_globs: Vec<String>,
     #[serde(default)]
     identical_only_globs: Vec<String>,
+    #[serde(default)]
+    lineage: LineageFile,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct LineageFile {
+    #[serde(default)]
+    siblings: bool,
 }
 
 /// Most candidates with reviews one judgement compares (ADR 0085).
@@ -67,6 +80,8 @@ pub struct ReviewPolicy {
     pub auto_approve: Vec<String>,
     pub docs_globs: Vec<String>,
     pub identical_only_globs: Vec<String>,
+    /// Whether siblings of a changeset's creator are refused too.
+    pub lineage_siblings: bool,
 }
 
 impl ReviewPolicy {
@@ -98,6 +113,7 @@ impl ReviewPolicy {
             auto_approve: file.auto_approve,
             docs_globs: file.docs_globs,
             identical_only_globs: file.identical_only_globs,
+            lineage_siblings: file.lineage.siblings,
         })
     }
 
@@ -113,12 +129,109 @@ impl ReviewPolicy {
 pub struct ReviewService {
     rules: ReviewRules,
     reviewers: Vec<String>,
+    lineage_siblings: bool,
+    /// Tokens-file entries whose delegated descendants with the `review`
+    /// grant also review (ADR 0112), with when each expires.
+    roots: Vec<(String, Option<i64>)>,
+    /// The signed tokens the operator revoked (ADR 0117): names, which
+    /// revoke their subtrees, and `jti:<id>`s.
+    revoked: Vec<String>,
 }
 
 impl ReviewService {
     /// `reviewers` are the principals whose reviews count (see `Auth::reviewers`).
     pub fn new(reviewers: Vec<String>, rules: ReviewRules) -> Self {
-        ReviewService { rules, reviewers }
+        ReviewService {
+            rules,
+            reviewers,
+            lineage_siblings: false,
+            roots: Vec::new(),
+            revoked: Vec::new(),
+        }
+    }
+
+    /// Also refuse verdicts from siblings of a changeset's creator.
+    pub fn with_lineage_siblings(mut self, on: bool) -> Self {
+        self.lineage_siblings = on;
+        self
+    }
+
+    /// Whether siblings of a changeset's creator are refused too.
+    pub fn lineage_siblings(&self) -> bool {
+        self.lineage_siblings
+    }
+
+    /// Let live delegated identities with the `review` grant below `roots`
+    /// review too (ADR 0112; see `Auth::review_roots`).
+    pub fn with_delegated_roots(mut self, roots: Vec<(String, Option<i64>)>) -> Self {
+        self.roots = roots;
+        self
+    }
+
+    /// The signed-token revocations to honour (`Auth::signed_revoked`):
+    /// a revoked delegated reviewer's verdicts stop counting at once.
+    pub fn with_revoked(mut self, revoked: Vec<String>) -> Self {
+        self.revoked = revoked;
+        self
+    }
+
+    fn live_root(&self, name: &str, now: i64) -> bool {
+        let root = name.split('/').next().unwrap_or_default();
+        name.contains('/')
+            && self
+                .roots
+                .iter()
+                .any(|(n, exp)| n == root && exp.is_none_or(|e| now < e))
+    }
+
+    fn revoked(&self, name: &str, jti: Option<&str>) -> bool {
+        self.revoked.iter().any(|r| match r.strip_prefix("jti:") {
+            Some(j) => jti == Some(j),
+            None => name == r || leep_core::agent::is_descendant(name, r),
+        })
+    }
+
+    /// The tokens-file reviewers, then the delegated identities that posted
+    /// a review here with the `review` grant (ADR 0119's roster), while the
+    /// token they reviewed with is live and unrevoked and their root may
+    /// still write, review and spawn. Read on every call, so a revocation
+    /// or an expiry counts at once.
+    pub async fn all_reviewers(&self, repo: &Repo) -> Result<Vec<String>> {
+        let mut out = self.reviewers.clone();
+        if self.roots.is_empty() {
+            return Ok(out);
+        }
+        let now = leep_core::store::unix_now();
+        for r in repo
+            .delegated_reviewers(leep_core::agent::MAX_DELEGATED_REVIEWERS)
+            .await?
+        {
+            if now < r.expires
+                && self.live_root(&r.name, now)
+                && !self.revoked(&r.name, Some(&r.jti))
+            {
+                out.push(r.name);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether `name` may be asked to review now: a tokens-file reviewer,
+    /// or a delegated identity under a root that may review and spawn that
+    /// the operator has not revoked. Signed identities are stored nowhere,
+    /// so whether it holds the `review` grant is known only when it posts a
+    /// verdict, which is refused without it.
+    pub async fn may_review(&self, _repo: &Repo, name: &str) -> Result<bool> {
+        if self.reviewers.iter().any(|r| r == name) {
+            return Ok(true);
+        }
+        let now = leep_core::store::unix_now();
+        Ok(self.live_root(name, now)
+            && name
+                .split('/')
+                .skip(1)
+                .all(|seg| leep_core::agent::check_segment(seg).is_ok())
+            && !self.revoked(name, None))
     }
 
     /// The policy's auto rules, for closing review requests by content.
@@ -141,6 +254,16 @@ impl ReviewService {
                 Ok(Some(r)) if &r.reviewer == name => out.push(r),
                 Ok(_) | Err(Error::Encoding(_)) => {}
                 Err(e) => return Err(e),
+            }
+        }
+        if !self.roots.is_empty() {
+            // Delegated reviewers (ADR 0112), in batched lookups: there may
+            // be hundreds.
+            let all = self.all_reviewers(repo).await?;
+            let delegated = &all[self.reviewers.len()..];
+            if !delegated.is_empty() {
+                let mut found = repo.reviews_by(&[id], delegated).await?;
+                out.extend(found.remove(&id).unwrap_or_default());
             }
         }
         out.sort_by(|a, b| a.reviewer.cmp(&b.reviewer));

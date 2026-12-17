@@ -19,9 +19,19 @@ cargo bench -p leep-derive                   # criterion; LEEP_BENCH_LARGE=1 add
 ```
 Windows runs the unit and integration tests; Linux and macOS also run the e2e, soak and crash tests.
 CI runs fmt check, `scripts/check-version.sh` (versions stay below 0.1.0),
-clippy with `-D warnings`, and tests against Postgres 16 (the tests include
-the changelog fragment check, `scripts/changelog-assemble.sh --check`).
-A change isn't done until all of them pass locally.
+`scripts/check-runbooks.sh`, `scripts/check-adr-numbers.sh` (no two ADRs
+share a number), clippy with `-D warnings`, and tests against Postgres 16
+(the tests include the changelog fragment check,
+`scripts/changelog-assemble.sh --check`, and the ADR number check).
+A change isn't done until all of them pass locally. A change that adds an
+ADR also runs `scripts/check-adr-numbers.sh --refs main` before each
+land: ADR files differ by title, so two review refs that both take "the
+next number" never conflict on a path, and only this catches it. It prints
+the next free number.
+Running the checks for many refs on one small machine (an agent acting as
+CI): follow `docs/OPERATIONS.md`, "Checking many refs on one small box"
+(no incremental builds, no debug info, one checkout and target dir, the
+quick `leep-e2e` suites).
 
 End-to-end tests drive the real binaries and need them built first:
 `cargo build --workspace && cargo test -p leep-e2e`
@@ -48,8 +58,8 @@ For leaks, slow drift and long-history bugs, run a soak (`docs/OPERATIONS.md`,
 - Remove or rename a `/v1` API field or endpoint. Only add, using
   `#[serde(default)]` for new fields.
 - Silently resolve merge conflicts on the server.
-- Move `leep-main` any other way than landing in Leep after the PR's CI is
-  green. Changes reach `leep-main` only by a land in Leep; the maintainer
+- Move Leep's `main` any other way than landing in Leep after the PR's CI is
+  green. Changes reach `main` only by a land in Leep; the maintainer
   reviews on GitHub. Never merge a pull request on GitHub, and never push to
   GitHub `main` or a `review/*` branch.
 - Squash with `leep reset` on a stale base (see "Working in Leep").
@@ -62,47 +72,48 @@ For leaks, slow drift and long-history bugs, run a soak (`docs/OPERATIONS.md`,
 
 ## Working in Leep
 
-Leep is developed on a live Leep server. Leep ref `leep-main` is the source
-of truth; GitHub `main` is its mirror. The flow, in full in
+Leep is developed on a live Leep server. The trunk is Leep ref `main`; it
+is the source of truth, and GitHub `main` is its mirror. Below, `main`
+means the Leep ref unless it says GitHub. The flow, in full in
 [docs/OPERATIONS.md](docs/OPERATIONS.md) ("Dogfooding: Leep on Leep"):
 
-1. `leep switch leep-main`, then `leep switch -c review/<area>-<kebab-desc>`.
+1. `leep switch main`, then `leep switch -c review/<area>-<kebab-desc>`.
 2. Commit and `leep land` on the review ref. The mirror pushes it to the
    GitHub branch of the same name; open the PR from it into `main`.
 3. Answer review by landing more commits on the review ref.
-4. Once CI is green, squash and land on `leep-main`, close the PR with
+4. Once CI is green, squash and land on `main`, close the PR with
    `Landed as <sha>`, and delete the review ref (`leep branch -D`).
 
 **Squash hazard.** Squash with `leep reset` + `leep commit` only when the
-stack's base (the newest `leep-main` changeset in the review ref's history)
-equals the current `leep-main` head, checked explicitly. Otherwise
-`leep merge leep-main`, land again on the review ref, wait for CI to pass
+stack's base (the newest `main` changeset in the review ref's history)
+equals the current `main` head, checked explicitly. Otherwise
+`leep merge main`, land again on the review ref, wait for CI to pass
 again, then squash. A reset without `--hard` keeps the working files, so
 squashing on a moved base would silently revert everything landed on
-`leep-main` since. Do it exactly like this, stopping at the first failure:
+`main` since. Do it exactly like this, stopping at the first failure:
 
 ```sh
 x=review/<area>-<desc>
 leep switch "$x"        # the review ref's tip, not whatever is on disk
 leep --json status | jq -e '.changes == [] and .merging == null and .picking == null'
-head=$(leep --json log -n 1 leep-main | jq -r '.entries[0].id')
+head=$(leep --json log -n 1 main | jq -r '.entries[0].id')
 leep --json log -n 1000 "$x" | jq -e --arg h "$head" 'any(.entries[]; .id == $h)'
-leep reset "$head"      # the id checked above, never the name leep-main
+leep reset "$head"      # the id checked above, never the name main
 squash=$(leep commit -m "<PR title>")
 leep --json diff "$x" "$squash" | jq -e '.entries == []'
-leep land --ref leep-main
+leep land --ref main
 ```
 
 - `leep switch` and a clean status first: the squash commits the working
   files, so commits someone else landed on the review ref would otherwise
   be dropped.
-- Reset to the id the check captured, never to the name `leep-main`, which
+- Reset to the id the check captured, never to the name `main`, which
   `leep reset` resolves again.
 - The empty diff proves the squash holds exactly the review ref's tree.
-- If `leep-main` moved after the check, the server rebases the single
+- If `main` moved after the check, the server rebases the single
   squash commit (its diff is only the review's changes) or refuses on a
   conflict (exit 5). On a conflict, `leep reset --hard --force "$x"`, merge
-  `leep-main` into the review ref, wait for CI and start again.
+  `main` into the review ref, wait for CI and start again.
 
 Set `LEEP_AGENT_MODEL` to the model you are, so every commit records its
 provenance in `agent.model`; that is what the feature is for (below).

@@ -203,3 +203,27 @@ refs up front.
   ref and SIGHUP, and the catch-up promotes from the stored results.
 - An older server ignores `check-v1` rows and refuses a tokens file with
   `checks` and the `--checks-policy-file` flag; upgrade every server first.
+
+## Amendments
+
+### Required checks by ref pattern (2026-12-12)
+No ref had required checks unless an operator listed it by name, and review
+refs come and go by the dozen, so `leep checks ref review/x` always said
+`no known-good ref (no required checks)` and nothing told an agent which CI
+results its review ref still lacked. The checks policy file now also takes
+`"patterns": {"review/*": {"required": ["test", "clippy"]}}`. A pattern is a
+ref name prefix ending in one `*`; it never matches a `green/` ref or a tag.
+A ref's requirement comes from its exact `refs` entry, else from the
+longest matching pattern.
+
+Patterns only report. A ref matched by a pattern keeps no `green/<ref>`, is
+not protected and is never refused a land: a policy ref is forward-only and
+undeletable, which would stop review refs from being deleted after their
+squash, and a known-good ref per review ref would add a ref per review that
+nobody reads. Red is judged on the required checks as for a policy ref.
+`RefChecksResponse` gains `pattern` and `missing` (required checks with no
+result on the head), and `GET /v1/changesets/{id}/checks?ref=REF` answers
+`required_for`, `pattern`, `required` and `missing` for that ref; all are
+optional and left out when empty. The fingerprint gains a `checks_patterns`
+section only when patterns are set. An older server refuses a policy file
+with `patterns` (`deny_unknown_fields`); upgrade every server first.

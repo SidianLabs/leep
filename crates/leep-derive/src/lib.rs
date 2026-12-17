@@ -8,6 +8,7 @@
 //! `MetaStore`. [`gc`] collects unreferenced blobs. See
 //! `docs/ARCHITECTURE.md`.
 
+pub mod addressed;
 mod ancestry;
 mod batched_reads;
 mod blame;
@@ -57,6 +58,7 @@ mod revision;
 pub mod search;
 pub mod sessions;
 mod signatures;
+mod text_merge;
 mod tree_ops;
 pub mod warm;
 pub mod write_batch;
@@ -99,6 +101,8 @@ mod land_pipeline_tests;
 mod land_stack_tests;
 #[cfg(test)]
 mod lazy_tree_tests;
+#[cfg(test)]
+mod no_false_conflicts_tests;
 #[cfg(test)]
 mod notes_view_tests;
 #[cfg(test)]

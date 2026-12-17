@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -47,7 +48,7 @@ fn read(ctx: &Ctx, rel: &str) -> String {
 
 fn commit_args(msg: &str) -> CommitArgs {
     CommitArgs {
-        message: Some(msg.into()),
+        message: vec![msg.into()],
         author: Some("tester".into()),
         ..Default::default()
     }
@@ -341,6 +342,171 @@ fn corrupt_download_is_rejected_and_not_cached() {
     assert!(!wc_dir.path().join("a.txt").exists());
 }
 
+#[test]
+fn checkout_downloads_blobs_in_batches_from_a_server_that_can() {
+    let mock = Mock::start();
+    let files: Vec<(String, String)> = (0..7)
+        .map(|i| (format!("f{i}.txt"), format!("file {i}\n")))
+        .collect();
+    let seed: Vec<(&str, &str, FileKind)> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str(), FileKind::Regular))
+        .collect();
+    mock.seed(None, &seed, &[]);
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.batch = true;
+        d.batch_cap = Some(2);
+        // Every per-blob GET fails: the checkout can only succeed by batch.
+        d.fail_blobs = d.blobs.keys().copied().collect();
+    }
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    for (p, b) in &files {
+        assert_eq!(read(&ctx, p), *b);
+    }
+    let d = mock.data.lock().unwrap();
+    // Up to 4 lists in parallel, each asked again for what a capped answer
+    // left out: 7 blobs at 2 an answer take at least 4 requests.
+    assert!(d.batches.len() >= 4, "{:?}", d.batches);
+    let asked: usize = d.batches.iter().map(Vec::len).sum();
+    assert!(asked < 7 * 4, "no blob asked for over and over: {asked}");
+}
+
+#[test]
+fn a_bad_batch_answer_falls_back_to_verified_single_downloads() {
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", FileKind::Regular),
+            ("b.txt", "b\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let bad = Hash::of_blob(b"a\n");
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.batch = true;
+        d.corrupt.insert(bad);
+    }
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // The batch's bad bytes are not kept; the single GET's are refused too.
+    let err = init_wc(&mock, wc_dir.path(), cache.path(), &[])
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("does not match"), "{err}");
+    let h = bad.to_hex();
+    assert!(!cache.path().join(&h[..2]).join(&h[2..]).exists());
+    assert!(!wc_dir.path().join("a.txt").exists());
+    // Once the server answers right, the checkout completes.
+    mock.data.lock().unwrap().corrupt.clear();
+    let wc2 = tempfile::tempdir().unwrap();
+    let ctx = init_wc(&mock, wc2.path(), cache.path(), &[]).unwrap();
+    assert_eq!(read(&ctx, "a.txt"), "a\n");
+}
+
+#[test]
+fn blobs_already_in_the_cache_are_never_asked_for() {
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("a/1.txt", "a1\n", FileKind::Regular),
+            ("a/2.txt", "a2\n", FileKind::Regular),
+            ("b/1.txt", "b1\n", FileKind::Regular),
+            ("b/2.txt", "b2\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    mock.data.lock().unwrap().batch = true;
+    let cache = tempfile::tempdir().unwrap();
+    // A sparse checkout of `a` fills the cache with its blobs only.
+    let first = tempfile::tempdir().unwrap();
+    init_wc(&mock, first.path(), cache.path(), &["a"]).unwrap();
+    let asked = |d: &common::Data| -> HashSet<Hash> {
+        let mut all: HashSet<Hash> = d.batches.iter().flatten().copied().collect();
+        all.extend(d.blob_gets.iter().copied());
+        all
+    };
+    let a: HashSet<Hash> = [b"a1\n", b"a2\n"]
+        .iter()
+        .map(|b| Hash::of_blob(*b))
+        .collect();
+    assert_eq!(asked(&mock.data.lock().unwrap()), a);
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.batches.clear();
+        d.blob_gets.clear();
+    }
+    // A full checkout asks only for what the cache lacks.
+    let full = tempfile::tempdir().unwrap();
+    let ctx = init_wc(&mock, full.path(), cache.path(), &[]).unwrap();
+    assert_eq!(read(&ctx, "a/1.txt"), "a1\n");
+    let b: HashSet<Hash> = [b"b1\n", b"b2\n"]
+        .iter()
+        .map(|b| Hash::of_blob(*b))
+        .collect();
+    assert_eq!(asked(&mock.data.lock().unwrap()), b);
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.batches.clear();
+        d.blob_gets.clear();
+    }
+    // With everything cached, nothing is downloaded at all.
+    let warm = tempfile::tempdir().unwrap();
+    let ctx = init_wc(&mock, warm.path(), cache.path(), &[]).unwrap();
+    assert_eq!(read(&ctx, "b/2.txt"), "b2\n");
+    let d = mock.data.lock().unwrap();
+    assert!(
+        d.batches.is_empty() && d.blob_gets.is_empty(),
+        "{:?}",
+        d.batches
+    );
+}
+
+#[test]
+fn the_working_copy_root_is_shown_as_typed() {
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    // On Windows `canonicalize` answers `\\?\C:\...`; never shown.
+    let root = ctx.wc.root.to_string_lossy().into_owned();
+    assert!(!root.starts_with(r"\\?\"), "{root}");
+    let again = leep_cli::state::WorkCopy::discover(wc_dir.path()).unwrap();
+    assert!(!again.root.to_string_lossy().starts_with(r"\\?\"));
+    assert_eq!(again.root, ctx.wc.root);
+}
+
+#[test]
+fn init_lists_the_tree_once() {
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    let d = mock.data.lock().unwrap();
+    let lists = d.queries.iter().filter(|(p, _)| p == "files").count();
+    assert_eq!(lists, 1, "{:?}", d.queries);
+}
+
+#[test]
+fn an_old_server_gets_no_batch_request() {
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", FileKind::Regular),
+            ("b.txt", "b\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    assert_eq!(read(&ctx, "b.txt"), "b\n");
+    assert!(mock.data.lock().unwrap().batches.is_empty());
+}
+
 mod auth {
     use super::*;
     use common::Tokens;
@@ -385,7 +551,7 @@ mod auth {
         assert_eq!(e.exit_code(), 1);
         assert_eq!(
             e.to_string(),
-            "authentication required: set LEEP_TOKEN (or pass --token)"
+            "authentication required: no token was sent, and the server needs one"
         );
         assert!(
             !wc.path().join(".leep").exists(),
@@ -1033,6 +1199,73 @@ fn diff_and_log_flags_parse() {
     assert!(log(&["--follow", "a.rs", "--path", "b"]).is_err());
 }
 
+/// `-m SUBJECT -m BODY`, as git users and agent prompts write it: every
+/// command with `-m` takes it repeated, and the values become paragraphs.
+#[test]
+fn repeated_message_flags_become_paragraphs() {
+    use clap::Parser;
+    use leep_cli::cli::{Cli, Command};
+    use leep_cli::commands::paragraphs;
+    use leep_cli::commands::review::ReviewCmd;
+
+    let parse = |args: &[&str]| {
+        let mut v = vec!["leep"];
+        v.extend(args);
+        Cli::try_parse_from(v).map(|c| c.command)
+    };
+    let msg = |c: Command| match c {
+        Command::Commit(a) => paragraphs(&a.message),
+        Command::Amend(a) => paragraphs(&a.message),
+        Command::Merge(a) => paragraphs(&a.message),
+        Command::Stash(a) => paragraphs(&a.push.message),
+        Command::Review(ReviewCmd::Approve(a) | ReviewCmd::Withdraw(a)) => paragraphs(&a.message),
+        Command::Review(ReviewCmd::Reject(a)) => paragraphs(&a.message),
+        Command::Review(ReviewCmd::Request(a)) => paragraphs(&a.message),
+        c => unreachable!("{c:?}"),
+    };
+    let two = Some("cli: x\n\nwhy".to_string());
+    for argv in [
+        &["commit", "-m", "cli: x", "-m", "why"][..],
+        &["commit", "--message", "cli: x\n", "--message=why"],
+        &["amend", "-m", "cli: x", "-m", "why"],
+        &["merge", "main", "-m", "cli: x", "-m", "why"],
+        &["stash", "-m", "cli: x", "-m", "why"],
+        &["review", "approve", "@", "-m", "cli: x", "-m", "why"],
+        &["review", "withdraw", "@", "-m", "cli: x", "-m", "why"],
+        &["review", "reject", "@", "-m", "cli: x", "-m", "why"],
+        &["review", "request", "@", "-m", "cli: x", "-m", "why"],
+    ] {
+        assert_eq!(msg(parse(argv).unwrap()), two, "{argv:?}");
+    }
+    assert_eq!(
+        msg(parse(&["commit", "-m", "one"]).unwrap()),
+        Some("one".into())
+    );
+    assert_eq!(msg(parse(&["commit"]).unwrap()), None);
+    assert!(
+        parse(&["review", "reject", "@"]).is_err(),
+        "reject needs -m"
+    );
+
+    // The joined message is what the changeset records.
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    write(&ctx, "a.txt", "a\n");
+    let Command::Commit(mut args) =
+        parse(&["commit", "-m", "cli: x", "-m", "first line\nsecond line"]).unwrap()
+    else {
+        unreachable!()
+    };
+    args.author = Some("tester".into());
+    commit::run(&mut ctx, &args).unwrap();
+    let d = mock.data.lock().unwrap();
+    assert_eq!(
+        d.changesets[&ctx.wc.state.base.unwrap()].message,
+        "cli: x\n\nfirst line\nsecond line"
+    );
+}
+
 #[test]
 fn log_follow_sends_the_flag_and_decodes_path_at() {
     let mock = Mock::start();
@@ -1208,6 +1441,146 @@ fn branch_create_switch_land_and_delete() {
     assert_eq!(ref_of(&mock, "feature"), None);
     let e = msg(branch::branch(&ctx, &delete_args("main", true)).unwrap_err());
     assert!(e.contains("target"), "{e}");
+}
+
+#[test]
+fn switch_to_a_changeset_id_points_at_checkout() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let feat = mock.seed_on(
+        "feature",
+        Some(base),
+        &[("b.txt", "b\n", FileKind::Regular)],
+        &[],
+    );
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+
+    // The head of a branch: checkout (keeping our target) or that branch.
+    let short_feat = feat.to_string()[..12].to_string();
+    let e = missing(branch::switch(&mut ctx, &switch_args(&short_feat, false, None)).unwrap_err());
+    assert!(e.contains(&format!("leep checkout {feat}")), "{e}");
+    assert!(e.contains("keeps the target ref main"), "{e}");
+    assert!(e.contains("`leep switch feature`"), "{e}");
+    assert!(!e.contains("switch -c"), "{e}");
+    assert_eq!(ctx.wc.config.target_ref, "main");
+    assert_eq!(ctx.wc.state.base, Some(base));
+
+    // A changeset no branch points at: checkout, or a new branch there.
+    write(&ctx, "a.txt", "local\n");
+    commit::run(&mut ctx, &commit_args("local")).unwrap();
+    let local = ctx.wc.state.base.unwrap();
+    let e = missing(
+        branch::switch(&mut ctx, &switch_args(&local.to_string(), false, None)).unwrap_err(),
+    );
+    assert!(e.contains(&format!("leep checkout {local}")), "{e}");
+    assert!(e.contains("leep switch -c <name>"), "{e}");
+
+    // The hint comes even with uncommitted changes, which would block a switch.
+    write(&ctx, "dirty.txt", "x\n");
+    let e = missing(branch::switch(&mut ctx, &switch_args(&short_feat, false, None)).unwrap_err());
+    assert!(e.contains("leep checkout"), "{e}");
+    fs::remove_file(ctx.wc.abs("dirty.txt")).unwrap();
+
+    // A hex name that is no changeset is still just a missing branch.
+    let e = missing(branch::switch(&mut ctx, &switch_args("abcd1234", false, None)).unwrap_err());
+    assert!(
+        e.contains("create it with `leep switch -c abcd1234`"),
+        "{e}"
+    );
+}
+
+#[test]
+fn switch_notes_only_a_base_nothing_reaches() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let feat = mock.seed_on(
+        "feature",
+        Some(base),
+        &[("b.txt", "b\n", FileKind::Regular)],
+        &[],
+    );
+    let other = mock.seed_on(
+        "other",
+        Some(base),
+        &[("c.txt", "c\n", FileKind::Regular)],
+        &[],
+    );
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+
+    // Leaving the head of the ref we switch away from, or of any branch,
+    // loses nothing; neither does leaving an ancestor of the new head.
+    assert_eq!(
+        branch::left_behind_note(&ctx, feat, base, "main", "feature"),
+        None
+    );
+    assert_eq!(
+        branch::left_behind_note(&ctx, other, feat, "feature", "main"),
+        None
+    );
+    assert_eq!(
+        branch::left_behind_note(&ctx, base, feat, "feature", "main"),
+        None
+    );
+
+    // A local commit that was never landed is on no branch.
+    write(&ctx, "a.txt", "local\n");
+    commit::run(&mut ctx, &commit_args("local")).unwrap();
+    let local = ctx.wc.state.base.unwrap();
+    let note = branch::left_behind_note(&ctx, local, feat, "feature", "main").unwrap();
+    assert!(note.contains("on no branch"), "{note}");
+    assert!(note.contains(&format!("leep checkout {local}")), "{note}");
+
+    // Switching between two refs' heads still works.
+    branch::switch(&mut ctx, &switch_args("feature", false, None)).unwrap();
+    branch::switch(&mut ctx, &switch_args("other", false, None)).unwrap();
+    assert_eq!(ctx.wc.state.base, Some(other));
+}
+
+#[test]
+fn init_refuses_a_changeset_id_as_its_ref() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let base = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    for rev in [base.to_string(), base.to_string()[..12].to_string()] {
+        let args = InitArgs {
+            target_ref: rev.clone(),
+            prefixes: vec![],
+            dir: Some(wc_dir.path().to_path_buf()),
+        };
+        let e = init::run(
+            &args,
+            &mock.url,
+            None,
+            false,
+            Cache::new(cache.path()),
+            false,
+        )
+        .map(|_| ())
+        .unwrap_err();
+        let e = msg(e);
+        assert!(e.contains("is a changeset, not a ref"), "{e}");
+        assert!(e.contains(&format!("leep checkout {base}")), "{e}");
+        assert!(!wc_dir.path().join(".leep").exists(), "nothing made");
+    }
+
+    // A new ref with a hex name that is no changeset is still fine.
+    let args = InitArgs {
+        target_ref: "abcd1234".into(),
+        prefixes: vec![],
+        dir: Some(wc_dir.path().to_path_buf()),
+    };
+    let (ctx, code) = init::run(
+        &args,
+        &mock.url,
+        None,
+        false,
+        Cache::new(cache.path()),
+        false,
+    )
+    .unwrap();
+    assert_eq!((code, ctx.wc.state.base), (0, None));
 }
 
 #[test]
@@ -1637,6 +2010,17 @@ fn a_checkout_whose_third_blob_fails_moves_nothing() {
         force: false,
     };
     assert!(checkout(&mut ctx, &args).is_err());
+    // A 500 is tried again (four tries in all) before the checkout fails.
+    let c2 = Hash::of_blob(b"c2\n");
+    let tries = mock
+        .data
+        .lock()
+        .unwrap()
+        .blob_gets
+        .iter()
+        .filter(|h| **h == c2)
+        .count();
+    assert_eq!(tries, 4);
 
     // Nothing moved: the disk, the state and the base all still say `from`.
     let reopened = WorkCopy::open(wc_dir.path()).unwrap();
@@ -1674,6 +2058,122 @@ fn a_checkout_whose_third_blob_fails_moves_nothing() {
         (Hash::of_blob(b"mine\n"), FileKind::Regular),
     );
     assert_eq!(tree_of(&mock, ctx.wc.state.base.unwrap()), want);
+}
+
+#[test]
+fn a_checkout_retries_a_blob_that_fails_once() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (from, to) = five_file_move(&mock);
+    mock.data.lock().unwrap().refs.insert("main".into(), from);
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+
+    let c2 = Hash::of_blob(b"c2\n");
+    mock.data.lock().unwrap().flaky_blobs.insert(c2, 1);
+    let args = CheckoutArgs {
+        rev: to.to_string(),
+        prefixes: vec![],
+        add_prefixes: vec![],
+        force: false,
+    };
+    checkout(&mut ctx, &args).unwrap();
+
+    assert_eq!(ctx.wc.state.base, Some(to));
+    assert_eq!(read(&ctx, "c.txt"), "c2\n");
+    assert!(!ctx.wc.abs("old.txt").exists());
+    assert!(status(&ctx.wc).unwrap().is_clean());
+    let d = mock.data.lock().unwrap();
+    assert_eq!(d.blob_gets.iter().filter(|h| **h == c2).count(), 2);
+}
+
+#[test]
+fn a_checkout_does_not_retry_a_missing_blob() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (from, to) = five_file_move(&mock);
+    mock.data.lock().unwrap().refs.insert("main".into(), from);
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+
+    // A 404 stays a 404: asked once, and the checkout fails moving nothing.
+    let c2 = Hash::of_blob(b"c2\n");
+    mock.data.lock().unwrap().blobs.remove(&c2);
+    let args = CheckoutArgs {
+        rev: to.to_string(),
+        prefixes: vec![],
+        add_prefixes: vec![],
+        force: false,
+    };
+    let err = checkout(&mut ctx, &args).err().unwrap();
+    assert_eq!(err.kind(), leep_cli::error::ErrorKind::NotFound);
+    assert_eq!(ctx.wc.state.base, Some(from));
+    assert_eq!(read(&ctx, "a.txt"), "a1\n");
+    assert!(status(&ctx.wc).unwrap().is_clean());
+    let d = mock.data.lock().unwrap();
+    assert_eq!(d.blob_gets.iter().filter(|h| **h == c2).count(), 1);
+}
+
+#[test]
+fn a_failed_checkout_stops_retrying_other_blobs() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (from, to) = five_file_move(&mock);
+    mock.data.lock().unwrap().refs.insert("main".into(), from);
+    let mut ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+
+    // b2 fails with a 500 every time (worth retrying); d2, later in the
+    // order, is gone for good. Once d2 fails, b2 stops retrying, and the
+    // checkout reports d2's 404, not b2's last transient error.
+    let (b2, d2) = (Hash::of_blob(b"b2\n"), Hash::of_blob(b"d2\n"));
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.fail_blobs.insert(b2);
+        d.blobs.remove(&d2);
+    }
+    let args = CheckoutArgs {
+        rev: to.to_string(),
+        prefixes: vec![],
+        add_prefixes: vec![],
+        force: false,
+    };
+    let started = std::time::Instant::now();
+    let err = checkout(&mut ctx, &args).err().unwrap();
+    assert_eq!(err.kind(), leep_cli::error::ErrorKind::NotFound, "{err}");
+    // Four tries of b2 would pause 0.25 + 0.5 + 1 s at least.
+    assert!(started.elapsed() < std::time::Duration::from_millis(1500));
+    let d = mock.data.lock().unwrap();
+    let b2_tries = d.blob_gets.iter().filter(|h| **h == b2).count();
+    assert!(b2_tries < 4, "b2 tried {b2_tries} times");
+    assert_eq!(ctx.wc.state.base, Some(from));
+}
+
+#[test]
+fn a_checkout_downloads_missing_blobs_in_parallel() {
+    let mock = Mock::start();
+    let (wc_dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let bodies: Vec<(String, String)> = (0..40)
+        .map(|i| (format!("f{i:02}.txt"), format!("file {i}\n")))
+        .collect();
+    let files: Vec<(&str, &str, FileKind)> = bodies
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str(), FileKind::Regular))
+        .collect();
+    let head = mock.seed(None, &files, &[]);
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.refs.insert("main".into(), head);
+        d.blob_delay = Some(std::time::Duration::from_millis(50));
+    }
+    let ctx = init_wc(&mock, wc_dir.path(), cache.path(), &[]).unwrap();
+    assert_eq!(ctx.wc.state.base, Some(head));
+    for (p, b) in &bodies {
+        assert_eq!(read(&ctx, p), *b);
+    }
+    let d = mock.data.lock().unwrap();
+    assert!(
+        (2..=32).contains(&d.max_blob_gets_in_flight),
+        "downloads in flight at once: {}",
+        d.max_blob_gets_in_flight
+    );
 }
 
 #[test]

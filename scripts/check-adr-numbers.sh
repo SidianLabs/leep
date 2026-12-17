@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Fails if two ADRs share a number. ADR files differ by title
+# (docs/adr/NNNN-title.md), so two changes that each add "the next ADR"
+# never touch the same path and nothing at land time notices; this does.
+#
+#   scripts/check-adr-numbers.sh              check docs/adr in this tree
+#   scripts/check-adr-numbers.sh --refs BASE  also check against the ADRs that
+#                                             other review refs add over BASE
+#
+# The tree check: every ADR is named NNNN-<title>.md (four digits, then a
+# lowercase kebab title), no two share NNNN, and each starts with the line
+# "# NNNN. Title" with its own number. It needs only bash, and CI and
+# `cargo test` run it.
+#
+# `--refs BASE` (for example `--refs main`) asks the Leep server, with the
+# `leep` CLI and jq, which ADRs each `review/*` ref adds over BASE, and fails
+# if one of them has the number of an ADR in this tree under another name.
+# Run it before landing a change that adds an ADR: it catches the clash while
+# both changes are still in review, before the second reaches BASE. The
+# working copy's own target ref is skipped. Clashes between two other refs
+# are printed as warnings; they are for those refs to settle. It ends with the
+# next number no tree has taken: use it for a new ADR.
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+dir="$root/docs/adr"
+base=""
+case "${1:-}" in
+  "") ;;
+  --refs)
+    base="${2:-}"
+    if [ -z "$base" ] || [ $# -ne 2 ]; then
+      echo "usage: $0 [--refs BASE]" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "usage: $0 [--refs BASE]" >&2
+    exit 2
+    ;;
+esac
+
+[ -d "$dir" ] || { echo "error: docs/adr not found" >&2; exit 2; }
+
+status=0
+fail() {
+  echo "error: $*" >&2
+  status=1
+}
+
+# number<TAB>file name, for every ADR in the tree.
+local_adrs="$(mktemp)"
+trap 'rm -f "$local_adrs"' EXIT
+while IFS= read -r -d '' f; do
+  name="$(basename "$f")"
+  [ "$name" = README.md ] && continue
+  if ! [[ "$name" =~ ^([0-9]{4})-[a-z0-9][a-z0-9-]*\.md$ ]]; then
+    fail "docs/adr/$name: name must be NNNN-<lowercase-kebab-title>.md"
+    continue
+  fi
+  n="${BASH_REMATCH[1]}"
+  first="$(head -n 1 "$f")"
+  if [[ "$first" != "# $n. "?* ]]; then
+    fail "docs/adr/$name: first line must be '# $n. Title', not '$first'"
+  fi
+  printf '%s\t%s\n' "$n" "$name" >>"$local_adrs"
+done < <(find "$dir" -maxdepth 1 -type f -print0 | LC_ALL=C sort -z)
+
+for n in $(cut -f1 "$local_adrs" | sort | uniq -d); do
+  fail "ADR $n is used more than once: $(awk -F'\t' -v n="$n" '$1 == n { printf "%s ", $2 }' "$local_adrs")(renumber the newer one to the next free number and fix the links to it)"
+done
+
+count="$(grep -c . "$local_adrs" || true)"
+if [ "$status" -ne 0 ] || [ -z "$base" ]; then
+  [ "$status" -eq 0 ] && echo "ok: $count ADRs, numbers unique"
+  exit "$status"
+fi
+
+# --refs BASE: the ADRs other review refs add over BASE.
+for tool in leep jq; do
+  command -v "$tool" >/dev/null 2>&1 || { echo "error: --refs needs $tool on the PATH" >&2; exit 2; }
+done
+mine="$(cd "$root" && leep --json status 2>/dev/null | jq -r '.target_ref // empty')" || mine=""
+refs="$(cd "$root" && leep --json refs | jq -r '.refs | keys[]' | { grep '^review/' || true; } | LC_ALL=C sort -u)" || {
+  echo "error: could not list refs (leep --json refs)" >&2
+  exit 3
+}
+# One diff per ref, eight at a time: each is a server round trip.
+work="$(mktemp -d)"
+trap 'rm -rf "$local_adrs" "$work"' EXIT
+i=0
+while IFS= read -r ref; do
+  [ -n "$ref" ] && [ "$ref" != "$mine" ] || continue
+  i=$((i + 1))
+  (
+    # jq writes the tabs and takes the ref as data: no sed, whose `\t` in a
+    # replacement is GNU-only, and no ref name spliced into a program.
+    if out="$(cd "$root" && leep --json diff "$base" "$ref" 2>/dev/null |
+      jq -r --arg ref "$ref" '.entries[]
+        | select(.old == null and .new != null) | .new.path
+        | select(test("^docs/adr/[0-9]{4}-[^/]*\\.md$")) | ltrimstr("docs/adr/")
+        | [.[0:4], ., $ref] | @tsv')"; then
+      printf '%s\n' "$out" | { grep . || true; } >"$work/$i.ok"
+    else
+      echo "warning: could not diff $base $ref; skipped" >&2
+    fi
+  ) &
+  if [ $((i % 8)) -eq 0 ]; then wait; fi
+done <<<"$refs"
+wait
+checked="$(find "$work" -name '*.ok' | wc -l | tr -d ' ')"
+# number<TAB>file name<TAB>ref, for every ADR another ref adds.
+# Sorted, so the output does not depend on which diff finished first.
+theirs="$(find "$work" -name '*.ok' -exec cat {} + 2>/dev/null | LC_ALL=C sort -t "$(printf '\t')" -k3,3 -k1,2 || true)"
+
+while IFS=$'\t' read -r n name ref; do
+  [ -n "$n" ] || continue
+  if grep -qxF "$n"$'\t'"$name" "$local_adrs"; then
+    continue # the same ADR: this tree has that ref's change, or the other way round
+  fi
+  if clash="$(awk -F'\t' -v n="$n" '$1 == n { print $2; exit }' "$local_adrs")" && [ -n "$clash" ]; then
+    fail "ADR $n: this tree has docs/adr/$clash, and $ref adds docs/adr/$name; whichever lands on $base second must renumber"
+  fi
+done <<<"$theirs"
+
+dups="$(printf '%s' "$theirs" | awk -F'\t' 'NF == 3 { k = $1 "\t" $2; if (!(k in seen)) { seen[k] = 1; c[$1]++; r[$1] = r[$1] " " $3 ":" $2 } } END { for (n in c) if (c[n] > 1) print n "\t" r[n] }' | LC_ALL=C sort)"
+while IFS=$'\t' read -r n which; do
+  [ -n "$n" ] || continue
+  echo "warning: ADR $n is added by more than one other ref:$which" >&2
+done <<<"$dups"
+
+# The next number no tree has taken, for whoever is about to write an ADR.
+top="$( { cut -f1 "$local_adrs"; printf '%s\n' "$theirs" | cut -f1; } | grep -E '^[0-9]{4}$' | sort -n | tail -n 1)"
+next="$(printf '%04d' $((10#${top:-0} + 1)))"
+if [ "$status" -eq 0 ]; then
+  echo "ok: $count ADRs, numbers unique, none clashing with the ADRs $checked review ref(s) add over $base"
+fi
+echo "next free ADR number: $next"
+exit "$status"

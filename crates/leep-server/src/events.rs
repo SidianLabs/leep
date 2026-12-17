@@ -175,7 +175,7 @@ async fn scope(repo: &Repo, me: &str, key: Option<&str>) -> ApiResult<SessionSco
     })
 }
 
-fn refused(why: leep_derive::events::Refused) -> crate::ApiError {
+pub(crate) fn refused(why: leep_derive::events::Refused) -> crate::ApiError {
     let message = match why {
         leep_derive::events::Refused::Server => {
             "this server has as many event readers waiting as it allows; try again".to_string()

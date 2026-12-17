@@ -261,9 +261,11 @@ pub struct SessionQuery {
     pub limit: Option<usize>,
 }
 
-/// The wire form of `s` as seen at `now`.
-pub fn entry(s: Session, now: i64) -> SessionEntry {
+/// The wire form of `s` as seen at `now`, stale when idle for
+/// `stale_after` seconds (0: never).
+pub fn entry(s: Session, now: i64, stale_after: i64) -> SessionEntry {
     let state = s.state_at(now);
+    let stale = s.is_stale_at(now, stale_after);
     SessionEntry {
         id: s.id,
         principal: s.principal,
@@ -279,6 +281,7 @@ pub fn entry(s: Session, now: i64) -> SessionEntry {
         head: s.head,
         origin: s.origin.as_str().to_string(),
         state: state.as_str().to_string(),
+        stale,
         created: s.created,
         last_seen: s.last_seen,
         expires: (!s.state.is_ended()).then_some(s.last_seen + EXPIRE_AFTER_SECS),
@@ -396,7 +399,7 @@ impl Repo {
             None => Vec::new(),
         };
         Ok(DeclareSessionResponse {
-            session: entry(s, now),
+            session: entry(s, now, self.session_stale_after),
             created,
             notices,
         })
@@ -455,7 +458,7 @@ impl Repo {
         };
         let sessions = rows
             .into_iter()
-            .map(|s| entry(s, now))
+            .map(|s| entry(s, now, self.session_stale_after))
             .filter(|e| SessionState::parse(&e.state).is_ok_and(shown))
             .collect();
         Ok(SessionsResponse {
@@ -472,7 +475,7 @@ impl Repo {
             .get_session(id)
             .await?
             .ok_or_else(|| Error::NotFound(format!("session {id}")))?;
-        Ok(entry(s, unix_now()))
+        Ok(entry(s, unix_now(), self.session_stale_after))
     }
 
     /// End `principal`'s session `id` as abandoned. A session of another

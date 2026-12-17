@@ -37,6 +37,7 @@ skill.
 | derived `signature-v1` | — | `MetaStore.derived`, key = `Hash::of_object("signature", changeset_id ‖ key_id)`, value = postcard `Signature { key_id: String, public_key: [u8; 32], sig: [u8; 64] }` (`leep_core::signature`) |
 | derived `review-v1` | — | `MetaStore.derived`, key = `Hash::of_object("review", changeset_id ‖ reviewer name utf-8)`, value = postcard `Review { reviewer: String, verdict: Verdict, comment: String, timestamp: i64 }` (`leep_core::review`); `Verdict` is `Approve` (variant 0), `Reject` (variant 1) or `Withdrawn` (variant 2, ADR 0063; a policy reads it as no review) |
 | derived `review-source-v1` | — | `MetaStore.derived`, key as `review-v1` is, value = postcard `ReviewSource { via: String, source: String, timestamp: i64 }` (`leep_core::review`): the token that posted a review and its `source` string (ADR 0063); written before the review it describes, replaced by a later direct post |
+| derived `delegated-reviewer-v1` | — | `MetaStore.derived`, key = `Hash::of_object("delegated-reviewer", name)`, value = postcard `DelegatedReviewer { name: String, expires: i64, jti: String }` (`leep_core::review`): a delegated identity that posted a review with a token holding the `review` grant, that token's expiry and id (ADR 0119); a later post replaces it only with a later expiry |
 | derived `created-by-v1` | — | `MetaStore.derived`, key = changeset id, value = postcard `CreatedBy { principal: String, timestamp: i64 }` (`leep_core::review_request`): the token that first stored the changeset and when, by the server's clock; written by `POST /v1/changesets` with authentication only in the store write that inserts the changeset, never for one already stored, never replaced (ADR 0086) |
 | derived `check-v1` | — | `MetaStore.derived`, key = `Hash::of_object("check", changeset_id ‖ check name utf-8)`, value = postcard `Check { check: String, outcome: Outcome, by: String, url: String, summary: String, timestamp: i64 }` (`leep_core::check`); `Outcome` is `Pass` (variant 0) or `Fail` (variant 1), append only; the newest result of one check on one changeset, last write wins; `by` is the posting token, never a body field (ADR 0091) |
 | derived `rebased-origin-v1` | — | `MetaStore.derived`, key = rebased copy id, value = 32 raw bytes (id it was rebased from); written by `Repo::rebase` |
@@ -139,7 +140,15 @@ an older server answers 400 to it. The API additions
 (`/v1/changesets/{id}/reviews`, `/v1/changesets/{id}/review-status`) only add
 endpoints and types. `POST .../reviews` gained optional `reviewer` and `source`
 (403 unless the token has `"review_for": true`), and each `GET .../reviews`
-entry gained optional `source` and `via`.
+entry gained optional `source` and `via`. An approve or reject by the
+changeset's recorded creator (`created-by-v1`, through rebases), its ancestor
+or its descendant identity (ADR 0112: a delegated identity is named
+`<parent>/<name>`), and by its sibling when the policy's `lineage.siblings`
+is set, is refused 403 `review_lineage` with a message ending
+`(review lineage rule: self|ancestor|descendant|sibling)`; nothing is
+stored. A withdrawal is never refused. `POST /v1/review-requests` refuses a
+`reviewers` entry of that lineage the same way, and leaves such owners out
+of its default reviewers.
 
 **`OWNERS` file** (any directory of the tree; a regular or executable file,
 symlinks are ignored; at most 1 MiB): one owner name per line, where a name is
@@ -173,7 +182,8 @@ rejected, every field optional):
 { "refs": ["main"],
   "auto_approve": ["comment_only", "whitespace_only", "docs_only"],
   "docs_globs": ["**/*.md", "docs/**"],
-  "identical_only_globs": ["**/Cargo.lock"] }
+  "identical_only_globs": ["**/Cargo.lock"],
+  "lineage": { "siblings": false } }
 ```
 `refs` are refs that require review (added to `--require-review`);
 `auto_approve` names the rules that approve a path without a human;
@@ -184,6 +194,10 @@ selected by file extension (case-insensitive).
 same kind naming paths whose verdicts carry only to identical changes; an
 older server refuses a file with the key (at startup, or keeps its old
 config on reload).
+`lineage.siblings` (ADR 0112, default false) also refuses verdicts from
+identities with the same parent as the changeset's creator; the creator, its
+ancestors and descendants are always refused. An older server refuses a file
+with the key.
 
 ## Code search index (new derived kinds, no other format change)
 
@@ -596,7 +610,8 @@ review_requests(id BIGSERIAL PRIMARY KEY,                      -- migration 0008
                 message TEXT NOT NULL DEFAULT '',
                 created BIGINT NOT NULL,                        -- unix seconds, the server's clock
                 state TEXT NOT NULL DEFAULT 'open',             -- 'open', 'landed' or 'withdrawn'
-                closed BIGINT, landed_as BYTEA)                 -- set when it stops being open
+                closed BIGINT, landed_as BYTEA)                 -- set when it stops being open; on a withdrawn row:
+                                                                -- superseding changeset, or own changeset = expired (ADR 0110)
 review_requests_open: INDEX ON review_requests(state, target_ref, id)
 review_requests_requester: INDEX ON review_requests(requester, id)
 review_requests_changeset: INDEX ON review_requests(changeset)
@@ -930,6 +945,15 @@ omitted when empty:
 
 Nothing persisted changed.
 
+Later (ADR 0121), optional, `#[serde(default)]` and omitted when absent:
+`ReviewRequestEntry` gains `outcome` (`pending`, `approved` or `rejected`,
+derived on every listing from `reviewers`, `approved_by` and `rejected_by`;
+a client decodes a value it does not know as `unknown`) and `verdicts`
+(`[{reviewer, verdict, comment?, timestamp}]`, the non-withdrawn verdicts
+behind `approved_by` and `rejected_by`, sorted by reviewer). A verdict does
+not change `state`: a request stays `open` until it lands or is withdrawn.
+Nothing persisted changed.
+
 Later still (ADR 0092), optional and `#[serde(default)]`: `PathReview`
 gains `carry`, the path's effective carry rule on the asked ref,
 `identical` (a strict ref, a policy glob or an `OWNERS` `carry identical`
@@ -947,6 +971,28 @@ made the path identical-only (`strict land ref`, `policy glob GLOB` or the
 `OWNERS` file with the `carry identical` line). The CLI shows both; a
 client that does not know them shows `owners` and `carry` alone. Nothing
 persisted changed.
+
+Later (ADR 0110), no column or state text changed:
+
+- A request closed as **superseded** (its requester asked again about a
+  descendant of its changeset, on the same ref, made after it) or
+  **expired** (open past the server's `--review-request-expiry`, default
+  3 days) is stored as `state = 'withdrawn'` with `landed_as` set, which a
+  requester's withdrawal never sets: the superseding changeset, or the
+  request's own changeset for an expiry. Older servers and clients read
+  both as withdrawals.
+- `ReviewRequestEntry` gains `closed_reason` (`landed`, `withdrawn`,
+  `superseded`, `expired`; a client decodes values it does not know as
+  `unknown`) and `superseded_by` (a changeset id), both optional,
+  `#[serde(default)]` and omitted when absent; `landed_as` is omitted for
+  withdrawn rows.
+- `GET /v1/review-requests` takes `unanswered=true` (needs `reviewer`:
+  leaves out requests that reviewer approved or rejected, and requests open
+  to anyone that someone answered) and `wait=SECS` (holds a listing that
+  lists nothing until it lists something or the wait, capped by the events
+  long-poll bound, is over; a waiting listing takes an events waiter place
+  and may be refused like a waiting event read). Older servers ignore both
+  and answer at once.
 
 ## Check results and known-good refs (new derived kind and API, ADR 0091)
 
@@ -985,6 +1031,14 @@ persisted changed.
   `/culprits` is answered as itself only when it does not.
 - Error code `promotion_only` (422): a land, create or move of any
   `green/` ref, or a delete of one the checks policy names.
+
+Later (ADR 0091 amendment), optional and left out when empty: the checks
+policy file takes `"patterns": {"<prefix>*": {"required": [names]}}`
+(report-only: no `green/` ref, no protection), with a fingerprint section
+`checks_patterns` only when set. `RefChecksResponse` gains `pattern?` and
+`missing = []`; `GET /v1/changesets/{id}/checks` takes `?ref=` and
+`ChecksResponse` gains `required_for?`, `pattern?`, `required = []` and
+`missing = []`. Nothing persisted changed.
 
 ## Sessions (new tables, store trait, API and header, ADR 0095)
 
@@ -1030,13 +1084,17 @@ Added:
   `limit` → `SessionsResponse {sessions, next?}`), `GET /v1/sessions/{id}`
   and `DELETE /v1/sessions/{id}` (→ `SessionEntry`). An entry is `{id,
   principal, session, agent_model?, untrusted: {title, approach}, task_key?,
-  target_ref?, base?, head?, origin, state, created, last_seen, expires?,
-  ended?, landed_as?, scope, claims, touched}`: text another agent wrote is
+  target_ref?, base?, head?, origin, state, stale?, created, last_seen,
+  expires?, ended?, landed_as?, scope, claims, touched}`: text another agent wrote is
   under `untrusted`, and `state` and `origin` are strings a client shows as
   they are when it does not know them. Every field a client may omit has a
   default, and every optional answer field is omitted when absent. A server
   without sessions (`--sessions off`, or older) answers the routes 404.
 - Error code `too_many_sessions` (400).
+- `SessionEntry::stale` (ADR 0112, omitted when false): an `idle` session
+  quiet past the server's `--session-stale-after` (default 2h). It raises no
+  path notices (claims included) and `leep who` lists it apart; it lives
+  until it expires as before. Older servers never send it.
 
 ## Overlap notices (additive API, store trait method, ADR 0096)
 
@@ -1055,8 +1113,8 @@ persisted. Added:
   sessions of that origin.
 - `Notice {level, session?, principal?, changeset?, count?, by?,
   similarity?, untrusted: {title?, path?, other_path?, task_key?}}`.
-  `level` is `near`, `same_file`, `claimed`, `possible_duplicate` or
-  `landed`, lowest first, and a client shows one it does not know as it
+  `level` is `near`, `in_scope`, `same_file`, `claimed`,
+  `possible_duplicate` or `landed`, lowest first, and a client shows one it does not know as it
   is; `by` is `task_key` or `similar`; `similarity` is a percentage.
   Agent-written text is only under `untrusted`. Absent fields are omitted.
 - Optional `notices: [Notice]` (omitted when empty, default empty) on
@@ -1069,7 +1127,7 @@ persisted. Added:
   named by `Leep-Session`; empty without it; 404 without sessions) and
   `GET /v1/sessions/{id}/overlaps` → `OverlapsResponse {session,
   overlaps}` (404 for an unknown session).
-- Request header `Leep-Notices: near | same_file | claimed |
+- Request header `Leep-Notices: near | in_scope | same_file | claimed |
   possible_duplicate | landed | off`: the lowest level an answer carries
   (default `same_file`); an unknown value counts as absent. Forwarded lands
   carry it and `Leep-Session` to the coordinating server.
@@ -1246,6 +1304,39 @@ and `endorsed_at` existed since 0010 and are now written. Added:
   15%, in-flight 20%, ref health 5%, duplicates 20%, notes 10%; spare
   budget goes to ref health, in-flight, duplicates, notes, files, history,
   owners. `cut` and `omitted` may name `notes`.
+
+## Notes: anchor candidates (additive API field, no persisted change)
+
+- `AddNoteRequest` gains `at_candidates?: [rev]` (`#[serde(default)]`,
+  omitted when empty, at most 4, 400 beyond). With no `at`, a path note is
+  anchored at the first of `at_candidates`, the caller's session's target
+  ref and the default ref that resolves and holds the path; a candidate
+  that names nothing is skipped. An explicit `at` is still the only
+  revision tried. `leep note add` without `--at` sends its working copy's
+  target ref, then its base, so a note written after a land (which ends
+  the session) is anchored on the author's ref, not the default ref.
+- A path held by none of them is 400 (`invalid`), its message naming each
+  revision tried and why (`your working copy`, `your session's target
+  ref`, `the default ref`), never the path. A server older than this
+  change ignores the field and keeps its old default.
+
+## Notes: anchors where the writer is (schema v13, ADR 0115)
+
+- `NoteAnchor.type` may be `planned`, `ref` or `review` besides `path` and
+  `changeset`; `notes.anchor_type` stores the same words. A planned note
+  has `at_changeset` and no `at_blob`; a ref note stores the ref name, `at`
+  its head when written; a review note the request id in decimal, `at` the
+  changeset it asks about. `NoteEntry` is unchanged.
+- `GET /v1/notes` gains `anchor_ref=` and `review=`; `path=` also matches
+  planned notes. `ref=` on `GET /v1/notes` and `GET /v1/notes/{id}` takes
+  any revision (a ref is read as its head first).
+- `leep note add` sends its target ref, then its base, in
+  `at_candidates`; the MCP server sends the ref it last landed on, then
+  that changeset.
+- Migration 0013 (`note_anchors`): `CREATE INDEX notes_planned ON notes
+  (repo_id, anchor, id) WHERE anchor_type = 'planned'`, on SQLite and
+  Postgres. A server older than v13 refuses the database; a v13 server on
+  an unmigrated database refuses to write the new anchor types.
 
 ## Events (new table, store trait, API, ADR 0099)
 
@@ -1652,6 +1743,17 @@ The CLI's machine-wide cache (`$LEEP_CACHE_DIR`, default
 `ChangesetInfo` as the server answered it, read only when its changeset
 hashes to the file's id. Older clients ignore the directory.
 
+## CLI cache lock and working copy registry (additive, `leep cache`)
+
+The CLI's cache directory gains two entries. `.lock`, an empty file every
+command locks shared (`flock`, `LockFileEx` on Windows) from its first use
+of the cache until it exits, and `leep cache prune` locks exclusive.
+`worktrees/<64 hex>`, one file per working copy: its root path as UTF-8, no
+newline, the name being the blob hash of that text; its mtime is the last
+command run there. Object and changeset files keep their layout; their mtime
+now means "last used" (refreshed at most hourly on read). Older clients
+ignore both entries and take no lock.
+
 ## Explicit ref creation on land (additive API field, ADR 0036)
 
 `LandRequest` gains the optional `create` (`true`, `false` or absent; omitted
@@ -1706,6 +1808,29 @@ stored format changed.
 older server could name merged text it had only staged in memory, so a
 client that applied `clean` from it could hit `missing blob`. No `/v1`
 field, stored object or encoding changed.
+
+## Batched blob download (new endpoint and wire framing, ADR 0111)
+
+`POST /v1/blobs/batch` takes JSON `BlobBatchRequest { hashes, max_bytes }`
+(`max_bytes` optional, omitted when unset) and answers
+`application/octet-stream` framed by `leep_core::blob_batch`, version 1:
+
+| Part | Bytes |
+|---|---|
+| version | `0x01` |
+| blob record | `0x01`, hash (32), length (`u64` big-endian), the blob's bytes |
+| missing record | `0x02`, hash (32) |
+| end record | `0x00`, record count (`u32` big-endian); nothing may follow |
+
+Records follow the order of `hashes`, each hash at most once; a hash with no
+record was not reached within the byte budget. A decoder refuses the whole
+answer on any framing fault (another version, an unknown tag, a cut record,
+a count that does not match, trailing bytes, a hash twice). Golden bytes
+are asserted in `blob_batch::tests::golden_bytes`. A new layout gets a new
+version byte; servers answer version 1 only. `GET /v1/ready` lists
+`blob-batch` in `features`. Nothing stored and no existing endpoint or field
+changed; older clients never call it and the CLI asks only servers listing
+the feature.
 
 ## Fenced garbage collection (new derived kinds, no other format change)
 
@@ -2118,7 +2243,11 @@ omitted when unset and absent from older servers. Every error body a server
 of this version sends carries one, including the answers that used to be
 plain text or empty (the global body cap's `413`, the request timeout's
 `408`, an unknown route's `404`, a `405`), which are now `ErrorResponse`
-JSON with the same status. `error` stays as before. The codes are a stable
+JSON with the same status; other answers keep their `error` text. An
+unknown route's `error` reads `no such endpoint: METHOD /path; the server
+may be older than the client`, from an explicit fallback route, so a client
+can tell leep-server's 404 from an empty one sent by a proxy or edge in
+front of it. The codes are a stable
 contract: a code keeps its meaning forever, new ones may be added, and a
 client treats an unknown or absent code by its HTTP status.
 
@@ -2138,6 +2267,7 @@ client treats an unknown or absent code by its HTTP status.
 | 400 | `invalid` | any other bad request (also `405`) |
 | 401 | `unauthorized` | no token, or an unknown one |
 | 401 | `token_expired` | a known token past its `expires` (ADR 0007): fetch a new one; retrying will not help |
+| 403 | `review_lineage` | an approve or reject (or a review request naming a reviewer) from the changeset creator's own lineage: itself, an ancestor or a descendant, or a sibling when the policy says so; the message names the rule (ADR 0112) |
 | 403 | `forbidden` | a `read` token on a write, a `"review": false` token posting a review, or a session or note changed by a principal not its own |
 | 404 | `ref_missing` | a land onto a missing ref with `create: false` (ADR 0036) |
 | 404 | `not_found` | anything else that does not exist |

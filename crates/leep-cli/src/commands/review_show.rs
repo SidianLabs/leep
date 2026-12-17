@@ -1,18 +1,26 @@
 //! `leep review show`: one view of a change under review, so a reviewer
 //! does not piece it together from `review inbox`, `show`, `review status`
-//! and `diff`.
+//! and `diff`. `--checkout DIR` also writes the change's tree into a
+//! fresh directory, so a reviewer can build and test it without touching
+//! their own working copy or its ref.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
-use leep_core::api::{
-    ChangesetInfo, DiffResponse, PathReview, ReviewRequestEntry, ReviewStatusResponse,
-};
+use leep_core::api::{ChangesetInfo, PathReview, ReviewRequestEntry, ReviewStatusResponse};
+use leep_core::ChangesetId;
 use serde::Serialize;
 
-use super::review::{path_state, status_lines};
+use super::diff::{diff_items, Item, PathFilter};
+use super::review::{path_state, status_lines_with};
+use super::review_range::Range;
 use super::review_request::entry_lines;
-use super::{print_json, Remote};
-use crate::error::{ErrorKind, Result};
-use crate::fmt::{plural, utc_time};
+use super::{print_json, Ctx, Remote};
+use crate::error::{CliError, ErrorKind, Result};
+use crate::fmt::{plural, short, utc_time, FileStat};
+use crate::state::{Config, WorkCopy};
 
 #[derive(Args, Debug)]
 pub struct ShowArgs {
@@ -26,14 +34,29 @@ pub struct ShowArgs {
     /// Also print the whole diff.
     #[arg(long)]
     pub diff: bool,
+    /// Also check the changeset out into DIR, a new or empty directory
+    /// outside any working copy, to build and test it there. Your own
+    /// working copy and its ref are left alone.
+    #[arg(long, value_name = "DIR")]
+    pub checkout: Option<PathBuf>,
+    /// Only this file or directory (a repository path); repeat for more.
+    /// Limits the paths, the stat and `--diff`.
+    #[arg(long = "path", value_name = "PATH")]
+    pub path: Vec<String>,
+    /// Only these paths: `leep review show N --diff -- PATH...`.
+    #[arg(last = true, value_name = "PATH")]
+    pub paths: Vec<String>,
 }
 
-/// Lines added and removed in one file; `None` for a binary file.
+/// Where `--checkout` put the change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct FileStat {
-    pub path: String,
-    pub added: Option<usize>,
-    pub removed: Option<usize>,
+pub struct Scratch {
+    pub dir: PathBuf,
+    pub base: ChangesetId,
+    pub target_ref: String,
+    pub written: usize,
+    /// Test commands guessed from the files at the root.
+    pub test: Vec<String>,
 }
 
 /// `--json`: the parts, each as its own command prints it.
@@ -45,11 +68,17 @@ struct Out<'a> {
     stat: &'a [FileStat],
     #[serde(skip_serializing_if = "Option::is_none")]
     diff: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkout: Option<&'a Scratch>,
+    /// Every changeset a land would add, when that is more than this one;
+    /// `stat` and `diff` then cover them all.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    range: Option<&'a Range>,
 }
 
 /// A request number: `#N`, or digits short enough not to be meant as a
 /// changeset prefix first.
-fn request_number(id: &str) -> Option<(u64, bool)> {
+pub(crate) fn request_number(id: &str) -> Option<(u64, bool)> {
     if let Some(n) = id.strip_prefix('#') {
         return n.parse().ok().map(|n| (n, true));
     }
@@ -58,19 +87,47 @@ fn request_number(id: &str) -> Option<(u64, bool)> {
         .flatten()
 }
 
-pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
-    let asked = match request_number(&args.id) {
+/// What a reviewer names: a review request (`#N`, or `N` when such a
+/// request exists) or a changeset. Answers the changeset and the request
+/// when one was named. Bare digits that are both a request number and a
+/// different changeset's prefix are refused rather than guessed, since a
+/// verdict on the wrong changeset is easy to miss.
+pub(crate) fn resolve_request_or_rev(
+    r: &Remote,
+    id: &str,
+) -> Result<(ChangesetId, Option<ReviewRequestEntry>)> {
+    let asked = match request_number(id) {
         Some((n, sure)) => match r.client.review_request(n) {
-            Ok(e) => Some(e),
+            Ok(e) => Some((e, sure)),
             Err(e) if !sure && e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         },
         None => None,
     };
-    let id = match &asked {
-        Some(e) => e.request.changeset,
-        None => r.resolve(&args.id)?,
-    };
+    match asked {
+        Some((e, sure)) => {
+            let cs = e.request.changeset;
+            // Four hex digits is the shortest prefix a changeset resolves by.
+            if !sure && id.len() >= 4 {
+                if let Ok(other) = r.resolve(id) {
+                    if other != cs {
+                        return Err(CliError::user(format!(
+                            "{id} is both review request #{id} (changeset {}) and changeset {}; \
+                             say #{id} for the request or give a longer changeset id",
+                            short(cs),
+                            short(other)
+                        )));
+                    }
+                }
+            }
+            Ok((cs, Some(e)))
+        }
+        None => Ok((r.resolve(id)?, None)),
+    }
+}
+
+pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
+    let (id, asked) = resolve_request_or_rev(r, &args.id)?;
     // Every request for the changeset, the asked one first. An older
     // server without requests has none.
     let mut requests: Vec<ReviewRequestEntry> = asked.into_iter().collect();
@@ -86,15 +143,37 @@ pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
         .clone()
         .or_else(|| requests.first().map(|e| e.request.target_ref.clone()))
         .unwrap_or_else(|| r.target_ref.to_string());
+    let raw: Vec<String> = args.path.iter().chain(&args.paths).cloned().collect();
+    let filter = PathFilter::from_repo_paths(&raw)?;
     let info = r.client.get_changeset(&id)?;
-    let st = r.client.review_status(&id, &target)?;
-    let parent = info.changeset.parents.first().copied();
-    let resp = r.client.diff(parent.as_ref(), &id, None)?;
-    let stat = file_stats(r, &resp)?;
-    let diff = if args.diff {
-        Some(super::diff::diff_text(r, &resp)?)
-    } else {
-        None
+    let mut st = r.client.review_status(&id, &target)?;
+    // A rejection's reasons are about the whole change, not the paths shown.
+    let reasons = super::review::reasons_if_rejected(r, &st);
+    let all_paths = st.paths.len();
+    st.paths.retain(|p| filter.matches(p.path.as_str()));
+    // A request is about everything its land adds (stack entries, merges),
+    // so the stat and diff start where the change leaves the ref, not at
+    // the tip's parent. Best effort: without the range, the tip alone.
+    let range = super::review_range::landing_range(r, id, &target)
+        .ok()
+        .filter(|g| g.is_stack() && g.base.is_some());
+    let range_status = range
+        .as_ref()
+        .map(|g| super::review_range::statuses(r, g))
+        .unwrap_or_default();
+    let parent = match &range {
+        Some(g) => g.base,
+        None => info.changeset.parents.first().copied(),
+    };
+    let resp = filter.apply(r.client.diff(parent.as_ref(), &id, None)?);
+    let items = diff_items(r, &resp)?;
+    let stat: Vec<FileStat> = items.iter().map(Item::stat).collect();
+    let diff = args
+        .diff
+        .then(|| items.iter().map(Item::text).collect::<String>());
+    let scratch = match &args.checkout {
+        Some(dir) => Some(checkout_into(r, id, &target, dir)?),
+        None => None,
     };
     if r.json {
         print_json(&Out {
@@ -103,11 +182,30 @@ pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
             status: &st,
             stat: &stat,
             diff,
+            checkout: scratch.as_ref(),
+            range: range.as_ref(),
         })?;
         return Ok(0);
     }
-    let mut out = show_lines(&info, &requests, &st, &stat).join("\n");
+    let mut lines = show_lines(&info, &requests, &st, &reasons, &stat);
+    if let Some(g) = &range {
+        lines.extend(range_lines(g, &range_status));
+    }
+    if !filter.is_empty() {
+        lines.push(format!(
+            "(showing {} of {} changed paths: {})",
+            st.paths.len(),
+            all_paths,
+            filter.0.join(" ")
+        ));
+    }
+    let mut out = lines.join("\n");
     out.push('\n');
+    if let Some(s) = &scratch {
+        out.push('\n');
+        out.push_str(&scratch_lines(s).join("\n"));
+        out.push('\n');
+    }
     if let Some(d) = diff {
         out.push('\n');
         out.push_str(&crate::term::diff(&d));
@@ -116,47 +214,166 @@ pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
     Ok(0)
 }
 
-/// Count each entry's lines with the same diff `leep diff` prints.
-fn file_stats(r: &Remote, resp: &DiffResponse) -> Result<Vec<FileStat>> {
-    let mut out = Vec::with_capacity(resp.entries.len());
-    for e in &resp.entries {
-        let fetch = |f: &Option<leep_core::api::FileInfo>| -> Result<Option<(Vec<u8>, _)>> {
-            match f {
-                Some(f) => Ok(Some((r.cache.fetch(r.client, &f.content)?, f.kind))),
-                None => Ok(None),
+/// Make `dir` a working copy of its own at `id`, with the same checkout
+/// code and blob cache `leep init` uses. Its target ref is the one the
+/// change is judged against, so `leep status` and `leep diff` there read
+/// as they would for the author. The reviewer's working copy is never
+/// opened for writing, and no ref moves.
+fn checkout_into(r: &Remote, id: ChangesetId, target: &str, dir: &Path) -> Result<Scratch> {
+    let made = match fs::read_dir(dir) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return Err(CliError::user(format!(
+                    "{} is not empty; --checkout wants a new or empty directory",
+                    dir.display()
+                )));
             }
-        };
-        let (old, new) = (fetch(&e.old)?, fetch(&e.new)?);
-        let text = crate::fmt::file_diff(e.path.as_str(), side(&old), side(&new));
-        out.push(count(e.path.as_str(), &text));
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            true
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let root = crate::paths::canonical(dir)?;
+    // Inside another working copy the files would show up there as
+    // untracked, which is the touching this option exists to avoid.
+    if let Some(outer) = root
+        .parent()
+        .and_then(|p| WorkCopy::discover(p).ok())
+        .map(|w| w.root)
+    {
+        if made {
+            let _ = fs::remove_dir_all(&root);
+        }
+        return Err(CliError::user(format!(
+            "{} is inside the working copy {}; pick a directory outside it (such as one under {})",
+            dir.display(),
+            outer.display(),
+            std::env::temp_dir().display()
+        )));
     }
-    Ok(out)
+    let wc = WorkCopy::init(
+        &root,
+        Config {
+            server: r.client.server().to_string(),
+            target_ref: target.to_string(),
+            prefixes: Vec::new(),
+            token: None,
+            author: None,
+            commit: Default::default(),
+        },
+    )?;
+    r.cache.register(&root);
+    let mut ctx = Ctx {
+        wc,
+        client: r.client.clone(),
+        cache: r.cache.clone(),
+        json: r.json,
+    };
+    let stats = match crate::materialize::materialize(&mut ctx, id, false) {
+        Ok(s) => s,
+        Err(e) => {
+            if made {
+                let _ = fs::remove_dir_all(&root);
+            } else {
+                super::init::undo_checkout(&ctx, &root, &HashSet::new());
+            }
+            return Err(e);
+        }
+    };
+    let names: Vec<&str> = ctx
+        .wc
+        .state
+        .files
+        .keys()
+        .filter(|p| !p.contains('/'))
+        .map(String::as_str)
+        .collect();
+    Ok(Scratch {
+        dir: root,
+        base: id,
+        target_ref: target.to_string(),
+        written: stats.written,
+        test: test_commands(&names),
+    })
 }
 
-fn side(c: &Option<(Vec<u8>, leep_core::FileKind)>) -> Option<(&[u8], leep_core::FileKind)> {
-    c.as_ref().map(|(d, k)| (d.as_slice(), *k))
+/// The usual test command of each build file at the repository's root,
+/// so the hint is one a reviewer can paste.
+pub fn test_commands(root_files: &[&str]) -> Vec<String> {
+    let has = |n: &str| root_files.contains(&n);
+    let mut out = Vec::new();
+    if has("Cargo.toml") {
+        out.push("cargo test --workspace".to_string());
+    }
+    if has("package.json") {
+        out.push("npm test".to_string());
+    }
+    if has("go.mod") {
+        out.push("go test ./...".to_string());
+    }
+    if has("pyproject.toml") || has("setup.py") {
+        out.push("python -m pytest".to_string());
+    }
+    if has("Makefile") {
+        out.push("make test".to_string());
+    }
+    out
 }
 
-/// `+` and `-` lines of one file's unified diff; a diff without hunks
-/// that is not empty names a binary file.
-pub fn count(path: &str, text: &str) -> FileStat {
-    let (mut added, mut removed, mut hunks) = (0, 0, false);
-    for line in text.lines() {
-        if line.starts_with("@@") {
-            hunks = true;
-        } else if line.starts_with("+++ ") || line.starts_with("--- ") {
-        } else if line.starts_with('+') {
-            added += 1;
-        } else if line.starts_with('-') {
-            removed += 1;
+/// What `review show` adds when the land adds more than the changeset
+/// shown: each changeset with its review state, and that the stat and diff
+/// cover them all.
+pub fn range_lines(g: &Range, status: &[(ChangesetId, ReviewStatusResponse)]) -> Vec<String> {
+    let mut out = vec![
+        String::new(),
+        format!(
+            "A land adds {} to {}; the stat and diff cover them all{}:",
+            super::review_range::size_text(g),
+            g.target_ref,
+            g.base
+                .map_or_else(String::new, |b| format!(" (from {})", short(b)))
+        ),
+    ];
+    out.extend(super::review_range::entry_lines(g, status, 30));
+    let waiting = status.iter().filter(|(_, st)| !st.approved).count();
+    if waiting > 0 {
+        out.push(format!(
+            "{} of them {} not approved yet; `leep review approve` with the request or the \
+             top changeset approves them all.",
+            waiting,
+            if waiting == 1 { "is" } else { "are" }
+        ));
+    }
+    out
+}
+
+/// What `--checkout` did and how to use it.
+pub fn scratch_lines(s: &Scratch) -> Vec<String> {
+    let dir = s.dir.display();
+    let mut out = vec![
+        format!(
+            "Checked out {} into {dir} ({}); your working copy and its ref are unchanged.",
+            crate::fmt::short(s.base),
+            plural(s.written, "file")
+        ),
+        format!("  cd {dir}"),
+    ];
+    match s.test.as_slice() {
+        [] => out.push("  then run the project's tests there".into()),
+        cmds => {
+            for c in cmds {
+                out.push(format!("  {c}"));
+            }
         }
     }
-    let binary = !hunks && text.lines().any(|l| l.starts_with("Binary"));
-    FileStat {
-        path: path.to_string(),
-        added: (!binary).then_some(added),
-        removed: (!binary).then_some(removed),
-    }
+    out.push(format!(
+        "It is a working copy on {}: `leep status` there shows what the tests changed. Remove it with `rm -rf {dir}`.",
+        s.target_ref
+    ));
+    out
 }
 
 /// What a path's status adds in `review show`: where the owners come from
@@ -176,6 +393,7 @@ pub fn show_lines(
     info: &ChangesetInfo,
     requests: &[ReviewRequestEntry],
     st: &ReviewStatusResponse,
+    reasons: &[(String, String)],
     stat: &[FileStat],
 ) -> Vec<String> {
     let cs = &info.changeset;
@@ -204,7 +422,7 @@ pub fn show_lines(
     out.push(String::new());
     // The status as `review status` says it, with each path's stat and
     // carry rule beside it.
-    let lines = status_lines(st);
+    let lines = status_lines_with(st, None, reasons);
     out.push(lines[0].clone());
     let width = st
         .paths
@@ -266,12 +484,32 @@ mod tests {
     }
 
     #[test]
-    fn counts_lines_and_binaries() {
-        let text = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-a\n+b\n+c\n d\n";
-        let s = count("x", text);
-        assert_eq!((s.added, s.removed), (Some(2), Some(1)));
-        let s = count("x", "Binary files a/x and b/x differ\n");
+    fn binary_files_have_no_line_counts() {
+        use leep_core::FileKind::Regular;
+        let s = crate::fmt::file_stat("x", None, Some((&[0, 1], Regular)), Some((&[0], Regular)));
         assert_eq!((s.added, s.removed), (None, None));
         assert_eq!(stat_word(&s), "binary");
+        let s = crate::fmt::file_stat("x", None, None, Some((b"a\nb\n", Regular)));
+        assert_eq!(stat_word(&s), "+2 -0");
+    }
+
+    #[test]
+    fn test_hints_follow_root_build_files() {
+        assert_eq!(
+            test_commands(&["Cargo.toml", "Makefile", "README.md"]),
+            ["cargo test --workspace", "make test"]
+        );
+        assert!(test_commands(&["README.md"]).is_empty());
+        let s = Scratch {
+            dir: PathBuf::from("/tmp/r"),
+            base: ChangesetId(leep_core::Hash::of_blob(b"x")),
+            target_ref: "main".into(),
+            written: 1,
+            test: vec![],
+        };
+        let lines = scratch_lines(&s);
+        assert!(lines[0].contains("into /tmp/r (1 file);"), "{lines:?}");
+        assert_eq!(lines[2], "  then run the project's tests there");
+        assert!(lines[3].contains("working copy on main"), "{lines:?}");
     }
 }

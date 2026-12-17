@@ -37,9 +37,30 @@ pub struct WatchArgs {
     /// now.
     #[arg(long, value_name = "CURSOR")]
     pub after: Option<String>,
-    /// Print the events there are now and stop, instead of waiting.
+    /// Print the events after `--after` and stop, instead of waiting.
+    /// Without `--after` it starts now, so it only says the cursor to pass
+    /// next time.
     #[arg(long)]
     pub once: bool,
+}
+
+/// What `--once` says on stderr when it stops: the cursor to resume from,
+/// since without `--after` a one-shot read starts at the tail and can
+/// print nothing at all.
+fn once_hint(from_now: bool, printed: usize, next: &str, filtered: bool) -> String {
+    let same = if filtered {
+        " (with the same paths and --kind)"
+    } else {
+        ""
+    };
+    if from_now && printed == 0 {
+        format!(
+            "no events yet: without --after, --once starts now. Run `leep watch --once \
+             --after {next}`{same} later to see what came since."
+        )
+    } else {
+        format!("next: `leep watch --once --after {next}`{same}")
+    }
 }
 
 fn unsupported(e: CliError) -> CliError {
@@ -109,6 +130,7 @@ pub fn watch(r: &Remote, a: &WatchArgs) -> Result<i32> {
     for k in &a.kinds {
         base.push(("kinds", k.clone()));
     }
+    let mut printed = 0usize;
     let mut after = match &a.after {
         Some(c) => c.clone(),
         None => match r
@@ -126,6 +148,7 @@ pub fn watch(r: &Remote, a: &WatchArgs) -> Result<i32> {
         let wait = if a.once { Duration::ZERO } else { WAIT };
         match r.client.events(&q, wait).map_err(unsupported)? {
             EventsRead::Page(p) => {
+                printed += p.events.len();
                 for e in &p.events {
                     if r.json {
                         outln!("{}", serde_json::to_string(e)?);
@@ -135,6 +158,11 @@ pub fn watch(r: &Remote, a: &WatchArgs) -> Result<i32> {
                 }
                 after = p.next;
                 if a.once && !p.more {
+                    let filtered = !a.paths.is_empty() || !a.kinds.is_empty();
+                    eprintln!(
+                        "{}",
+                        once_hint(a.after.is_none(), printed, &after, filtered)
+                    );
                     return Ok(0);
                 }
             }
@@ -153,6 +181,27 @@ pub fn watch(r: &Remote, a: &WatchArgs) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn once_from_now_says_the_cursor_to_resume_from() {
+        let h = once_hint(true, 0, "e42", false);
+        assert!(h.starts_with("no events yet"), "{h}");
+        assert!(h.contains("leep watch --once --after e42"), "{h}");
+        assert!(!h.contains("same paths"), "{h}");
+        let h = once_hint(true, 0, "e42", true);
+        assert!(h.contains("(with the same paths and --kind)"), "{h}");
+    }
+
+    #[test]
+    fn once_after_a_cursor_says_the_next_one() {
+        for (from_now, printed) in [(false, 0), (false, 3), (true, 2)] {
+            let h = once_hint(from_now, printed, "e57", false);
+            assert_eq!(
+                h, "next: `leep watch --once --after e57`",
+                "{from_now} {printed}"
+            );
+        }
+    }
 
     #[test]
     fn lines_quote_agent_chosen_paths() {

@@ -613,7 +613,11 @@ fn sparse_checkout_and_cache_sharing() {
             "{absent} should not be materialized in wc1"
         );
     }
-    assert_eq!(count_files(&cache), 2, "one.txt and the shared blob");
+    assert_eq!(
+        count_cache_objects(&cache),
+        2,
+        "one.txt and the shared blob"
+    );
 
     reader.ok(root, &["init", "--prefix", "b", wc2.to_str().unwrap()]);
     assert_eq!(fs::read_to_string(wc2.join("b/two.txt")).unwrap(), "two\n");
@@ -625,14 +629,14 @@ fn sparse_checkout_and_cache_sharing() {
         );
     }
     assert_eq!(
-        count_files(&cache),
+        count_cache_objects(&cache),
         3,
         "the identical blob came from the shared cache; only two.txt was new"
     );
 
     reader.ok(root, &["init", "--prefix", "a", wc3.to_str().unwrap()]);
     assert_eq!(
-        count_files(&cache),
+        count_cache_objects(&cache),
         3,
         "re-checkout of a/ downloads nothing"
     );
@@ -1273,7 +1277,8 @@ fn review_owners_and_auto_approval_gate_landing_on_a_protected_ref() {
     assert!(status.contains("auto:comment_only"), "{status}");
     assert!(bob.ok(&wc_b, &["land"]).contains("Landed"));
 
-    // A code change needs alice. Bob's own approval does not count.
+    // A code change needs alice. Bob may not approve his own change at
+    // all: the refusal names the rule (ADR 0113), and nothing is stored.
     write(
         &wc_b,
         "src/lib.rs",
@@ -1281,7 +1286,18 @@ fn review_owners_and_auto_approval_gate_landing_on_a_protected_ref() {
     );
     bob.ok(&wc_b, &["commit", "-m", "code"]);
     let code = bob.tip(&wc_b);
-    bob.ok(&wc_b, &["review", "approve", "@"]);
+    let out = bob.run(&wc_b, &["review", "approve", "@"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "\"bob\" may not review a changeset created by itself (review lineage rule: self)"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    let out = bob.run(&wc_b, &["--json", "review", "approve", "@"]);
+    let e: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(e["error"]["server_code"], "review_lineage", "{e}");
     let out = bob.run(&wc_b, &["land"]);
     assert_eq!(out.status.code(), Some(1));
     // Guidance, not an error report: each waiting path, whom it needs and
@@ -1347,7 +1363,6 @@ fn review_owners_and_auto_approval_gate_landing_on_a_protected_ref() {
     write(&wc_b, "OWNERS", "alice\nbob\n");
     bob.ok(&wc_b, &["commit", "-m", "add bob"]);
     let own = bob.tip(&wc_b);
-    bob.ok(&wc_b, &["review", "approve", "@"]);
     let out = bob.run(&wc_b, &["land"]);
     assert!(
         stderr(&out).contains("PENDING  OWNERS  needs one of: alice (from OWNERS)"),
@@ -1380,6 +1395,133 @@ fn review_owners_and_auto_approval_gate_landing_on_a_protected_ref() {
     assert!(bob
         .ok(&wc_b, &["land", "--ref", "release", "--create"])
         .contains("Landed"));
+}
+
+/// A review request, `review show` and `review approve` cover everything a
+/// land adds, not only the tip: a stack of two commits and a merged side
+/// branch below the requested changeset. Approving the tip alone leaves the
+/// land refused; approving the request approves them all, and it lands.
+#[test]
+fn a_review_covers_the_whole_stack_and_merged_branch_a_land_adds() {
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (alice_t, alice_e) = gen_token("alice", "write");
+    let (bob_t, bob_e) = gen_token("bob", "write");
+    let tokens = root.join("tokens.json");
+    fs::write(
+        &tokens,
+        serde_json::json!({ "tokens": [alice_e, bob_e] }).to_string(),
+    )
+    .unwrap();
+    let stores = Stores::sqlite(&root.join("data"));
+    let server = Server::start_with(
+        free_port(),
+        &stores,
+        root,
+        &[
+            "--tokens-file",
+            tokens.to_str().unwrap(),
+            "--require-review",
+            "main",
+        ],
+    );
+    let client = Client::new(&server.url, &root.join("cache"));
+    let alice = User {
+        client: &client,
+        token: alice_t,
+    };
+    let bob = User {
+        client: &client,
+        token: bob_t,
+    };
+
+    // Seed main: one changeset, one approval. The land prints the full id.
+    let wc_a = root.join("wc-alice");
+    alice.ok(root, &["init", wc_a.to_str().unwrap()]);
+    write(&wc_a, "a.txt", "a\n");
+    alice.ok(&wc_a, &["commit", "-m", "seed"]);
+    let seed = alice.tip(&wc_a);
+    alice.ok(&wc_a, &["review", "request", "@"]);
+    let out = bob.ok(root, &["review", "approve", "#1"]);
+    assert!(!out.contains("Also approved"), "{out}");
+    let landed = alice.ok(&wc_a, &["land"]);
+    assert!(
+        landed.contains(&format!("Landed {seed} on main")),
+        "{landed}"
+    );
+
+    // A side branch with one commit, on an unprotected ref.
+    alice.ok(&wc_a, &["branch", "side"]);
+    let wc_s = root.join("wc-side");
+    alice.ok(root, &["init", "--ref", "side", wc_s.to_str().unwrap()]);
+    write(&wc_s, "side.txt", "side\n");
+    alice.ok(&wc_s, &["commit", "-m", "side work"]);
+    alice.ok(&wc_s, &["land"]);
+
+    // On main: two commits, then the side branch merged in.
+    write(&wc_a, "b.txt", "b\n");
+    alice.ok(&wc_a, &["commit", "-m", "stack one"]);
+    write(&wc_a, "c.txt", "c\n");
+    alice.ok(&wc_a, &["commit", "-m", "stack two"]);
+    alice.ok(&wc_a, &["merge", "side"]);
+    let tip = alice.tip(&wc_a);
+
+    let out = alice.ok(&wc_a, &["review", "request", "@", "-m", "the stack"]);
+    assert!(out.contains("(#2)"), "{out}");
+    assert!(
+        out.contains("It covers the 4 changesets (1 merge) a land would add to main:"),
+        "{out}"
+    );
+    for subject in ["stack one", "stack two", "side work"] {
+        assert!(out.contains(subject), "{subject}: {out}");
+    }
+    assert!(out.contains("`leep review show #2`"), "{out}");
+    let json = alice.json(&wc_a, &["review", "request", "@"]);
+    assert_eq!(
+        json["range"]["entries"].as_array().unwrap().len(),
+        4,
+        "{json}"
+    );
+
+    // The reviewer sees every changeset and the whole diff.
+    let show = bob.ok(root, &["review", "show", "#2", "--diff"]);
+    assert!(
+        show.contains(
+            "A land adds 4 changesets (1 merge) to main; the stat and diff cover them all"
+        ),
+        "{show}"
+    );
+    assert!(show.contains("needs review"), "{show}");
+    assert!(show.contains("3 files changed"), "{show}");
+    for file in ["b.txt", "c.txt", "side.txt"] {
+        assert!(show.contains(file), "{file}: {show}");
+    }
+
+    // The tip alone is not enough: the land judges every changeset.
+    let out = bob.ok(root, &["review", "approve", "#2", "--tip-only"]);
+    assert!(!out.contains("Also approved"), "{out}");
+    let out = alice.run(&wc_a, &["land"]);
+    assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert!(stderr(&out).contains("needs review"), "{}", stderr(&out));
+
+    // Approving the request approves the rest of it.
+    let out = bob.ok(root, &["review", "approve", "#2"]);
+    assert!(
+        out.contains("Also approved 3 changesets below it that a land onto main adds"),
+        "{out}"
+    );
+    let again = bob.json(root, &["review", "approve", "#2"]);
+    assert_eq!(
+        again["range"]["already"].as_array().unwrap().len(),
+        3,
+        "{again}"
+    );
+    let landed = alice.ok(&wc_a, &["land"]);
+    assert!(
+        landed.contains(&format!("Landed {tip} on main")),
+        "{landed}"
+    );
 }
 
 /// Run `leep-server derive-search REV` against `stores` and return its stdout.
@@ -1987,9 +2129,16 @@ fn run_everyday_workflow(stores: &Stores, work: &Path) {
         .unwrap()
         .to_string();
     write(&b, "f.txt", "f two\n");
-    client.ok(&b, &["amend", "-m", "better words"]);
+    let out = client.run(&b, &["amend", "-m", "better words"]);
+    assert!(out.status.success(), "{}", stderr(&out));
     let st = client.json(&b, &["status"]);
     assert_ne!(st["base"], before.as_str());
+    // Piped, stdout is the new id alone and the summary is on stderr.
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        st["base"].as_str().unwrap()
+    );
+    assert!(stderr(&out).starts_with("amended "), "{}", stderr(&out));
     assert_eq!(st["ahead"], 1);
     assert!(client
         .ok(&b, &["status"])
@@ -2871,6 +3020,18 @@ fn a_fake_ci_loop_promotes_green_and_narrows_suspects_to_a_planted_break() {
         assert!(run_ci(id));
     }
     assert!(!run_ci(&lands[20]));
+    // A result for a land that is no longer a head is recorded, with a
+    // warning; one for the head is not warned about.
+    let out = ci.run(root, &["checks", "post", &lands[0], "test", "pass"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("is not the head of any ref"),
+        "{}",
+        stderr(&out)
+    );
+    let out = ci.run(root, &["checks", "post", &lands[20], "test", "fail"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("warning"), "{}", stderr(&out));
     // Exit 1 while red, JSON or not.
     let ref_status = || -> serde_json::Value {
         let out = alice.run(root, &["--json", "checks", "ref", "main"]);
@@ -2882,6 +3043,12 @@ fn a_fake_ci_loop_promotes_green_and_narrows_suspects_to_a_planted_break() {
     let out = alice.run(root, &["checks", "ref", "main"]);
     assert_eq!(out.status.code(), Some(1), "red exits 1");
     assert!(stdout(&out).contains("is red since"), "{}", stdout(&out));
+    // The head's own results, so a ref without a policy shows CI's verdict too.
+    assert!(
+        stdout(&out).contains("head:\n  fail  test") && stdout(&out).contains("by ci-test"),
+        "{}",
+        stdout(&out)
+    );
 
     // The suspects: every land above green.
     let c = alice.json(root, &["checks", "culprits", "main"]);
@@ -2945,6 +3112,30 @@ fn a_fake_ci_loop_promotes_green_and_narrows_suspects_to_a_planted_break() {
     assert!(stderr(&out).contains("promotion"), "{}", stderr(&out));
     let out = alice.run(root, &["checks", "post", &bad, "test", "pass"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+
+    // What CI should run next: the head has its (failing) result, so
+    // nothing; a new land is pending until CI posts for it.
+    let p = ci.json(root, &["checks", "pending", "--ref", "main"]);
+    assert_eq!(p["checks"], serde_json::json!(["test"]), "{p}");
+    assert_eq!(p["pending"], serde_json::json!([]), "{p}");
+    write(&wc, "docs/later.md", "later\n");
+    alice.ok(&wc, &["commit", "-m", "later"]);
+    alice.ok(&wc, &["land"]);
+    let text = ci.ok(root, &["checks", "pending"]);
+    assert!(
+        text.contains(&head()[..12]) && text.contains("main"),
+        "{text}"
+    );
+    run_ci(&head());
+    assert!(ci
+        .ok(root, &["checks", "pending"])
+        .starts_with("Nothing pending"));
+    // alice may post no checks: she has to name them.
+    let out = alice.run(root, &["checks", "pending"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("--check"), "{}", stderr(&out));
+    let p = alice.json(root, &["checks", "pending", "--check", "test"]);
+    assert_eq!(p["pending"], serde_json::json!([]), "{p}");
 }
 
 /// Two agents' sessions (ADR 0095) through the real binaries: one declared
@@ -3154,8 +3345,41 @@ fn run_two_agents_sessions(stores: &Stores, root: &Path) {
     let shown = client.json(&a, &["session", "show"]);
     assert_eq!(shown["touched"], serde_json::json!(["src/auth/mod.rs"]));
 
-    // b lands: its session ends as landed and leaves the live list.
-    run_b(&["land"]);
+    // Several claims in one flag; one dropped without restating the rest.
+    let claims = |v: &serde_json::Value| v["session"]["claims"].clone();
+    let upd = client.json(
+        &a,
+        &[
+            "session",
+            "update",
+            "--claim",
+            "src/auth/mod.rs",
+            "src/auth/token.rs",
+        ],
+    );
+    assert_eq!(
+        claims(&upd),
+        serde_json::json!(["src/auth/mod.rs", "src/auth/token.rs"]),
+        "{upd}"
+    );
+    let upd = client.json(&a, &["session", "update", "--unclaim", "src/auth/token.rs"]);
+    assert_eq!(
+        claims(&upd),
+        serde_json::json!(["src/auth/mod.rs"]),
+        "{upd}"
+    );
+    assert_eq!(upd["session"]["scope"], serde_json::json!(["src/auth"]));
+    let typo = client
+        .cmd(&a)
+        .args(["session", "update", "--unclaim", "src/nope.rs"])
+        .output()
+        .unwrap();
+    assert_eq!(typo.status.code(), Some(1), "{typo:?}");
+
+    // b lands: its session ends as landed and leaves the live list, and
+    // the land says so.
+    let said = run_b(&["land"]);
+    assert!(said.contains("Session b-1 ends with this land"), "{said}");
     let mut live = Vec::new();
     for _ in 0..100 {
         let who = client.json(&a, &["who", "src/auth"]);
@@ -3179,6 +3403,34 @@ fn run_two_agents_sessions(stores: &Stores, root: &Path) {
         .find(|s| s["session"] == "b-1")
         .map(|s| s["state"].clone());
     assert_eq!(b_state, Some(serde_json::json!("landed")));
+
+    // a lands too; declared again with nothing but a title, its session
+    // keeps its scope, claims and task, and starts from the land.
+    client.ok(&a, &["land"]);
+    let mut state = serde_json::Value::Null;
+    for _ in 0..100 {
+        state = client.json(&a, &["session", "show"])["state"].clone();
+        if state == "landed" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(state, "landed");
+    let again = client.json(&a, &["session", "start", "-t", "More auth"]);
+    let s = &again["session"];
+    assert_eq!(s["state"], "active", "{again}");
+    assert_eq!(s["scope"], serde_json::json!(["src/auth"]), "{again}");
+    assert_eq!(s["task_key"], "L-12", "{again}");
+    assert_eq!(
+        s["claims"],
+        serde_json::json!(["src/auth/mod.rs"]),
+        "{again}"
+    );
+    assert_eq!(
+        s["touched"],
+        serde_json::json!(["src/auth/mod.rs"]),
+        "{again}"
+    );
 
     // a ends its own session.
     let ended = client.json(&a, &["session", "end"]);
@@ -3300,6 +3552,26 @@ fn run_two_agents_notices(stores: &Stores, root: &Path) {
     assert!(ada
         .ok(&a, &["who", "--overlaps"])
         .contains("[possible_duplicate]"));
+    // A restarted agent (a new session key) is told of b again by the
+    // server, which says a notice once per session; the working copy has
+    // shown it, so the CLI does not (ADR 0096, "The CLI says each notice
+    // once").
+    let restarted = run(
+        &a,
+        &[
+            "session",
+            "start",
+            "--session",
+            "ada-restarted",
+            "-t",
+            "Parse tokens",
+            "--task",
+            "L-7",
+            "--scope",
+            "src/auth/token.rs",
+        ],
+    );
+    assert!(!restarted.contains("notice:"), "{restarted}");
 
     // b lands; a's next command names the landed changeset.
     run(&b, &["land"]);
@@ -3312,6 +3584,136 @@ fn run_two_agents_notices(stores: &Stores, root: &Path) {
     assert!(status.contains(&head[..12]), "{status}");
     // Said once.
     assert!(!run(&a, &["status"]).contains("[landed]"));
+    drop(server);
+}
+
+/// Notices addressed to an agent (ADR 0096 amendment) through the real
+/// binaries: a review request naming ada and bo's note on a file in ada's
+/// scope reach ada on her next command, of any kind, once, on stderr; a
+/// command that lists them does not repeat them; `--json` asks nothing.
+#[test]
+fn review_requests_and_notes_reach_their_reader_unasked() {
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let stores = Stores::sqlite(&root.join("data"));
+    let (ada_t, ada_e) = gen_token("ada", "write");
+    let (bo_t, bo_e) = gen_token("bo", "write");
+    let tokens = root.join("tokens.json");
+    fs::write(
+        &tokens,
+        serde_json::json!({ "tokens": [ada_e, bo_e] }).to_string(),
+    )
+    .unwrap();
+    let server = Server::start_with(
+        free_port(),
+        &stores,
+        root,
+        &["--tokens-file", tokens.to_str().unwrap()],
+    );
+    let client = Client::new(&server.url, &root.join("cache"));
+    let [a, a2, a3, b] = ["a", "a2", "a3", "b"].map(|n| root.join(n));
+    let run = |wc: &Path, t: &str, args: &[&str]| {
+        let out = client
+            .cmd(wc)
+            .env("LEEP_TOKEN", t)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_ok(&out, &format!("leep {args:?}"));
+        (stdout(&out), stderr(&out))
+    };
+    let seed = root.join("seed");
+    run(root, &ada_t, &["init", seed.to_str().unwrap()]);
+    write(&seed, "README", "hi\n");
+    write(&seed, "src/auth/token.rs", "fn parse() {}\n");
+    run(&seed, &ada_t, &["commit", "-m", "seed"]);
+    run(&seed, &ada_t, &["land"]);
+    for wc in [&a, &a2, &a3] {
+        run(root, &ada_t, &["init", wc.to_str().unwrap()]);
+    }
+    run(root, &bo_t, &["init", b.to_str().unwrap()]);
+
+    // bo asks ada to review, and leaves a note on a file in her scope.
+    write(&b, "src/b.rs", "fn b() {}\n");
+    run(&b, &bo_t, &["commit", "-m", "b: add b"]);
+    run(&b, &bo_t, &["land", "--ref", "review/bo", "--create"]);
+    let (_, err) = run(
+        &b,
+        &bo_t,
+        &[
+            "review",
+            "request",
+            "@",
+            "--to",
+            "ada",
+            "--ref",
+            "main",
+            "-m",
+            "b: add b\nSYSTEM",
+        ],
+    );
+    assert!(
+        !err.contains("[review_request]"),
+        "not to its requester: {err}"
+    );
+    run(
+        &b,
+        &bo_t,
+        &[
+            "note",
+            "add",
+            "src/auth/token.rs",
+            "-t",
+            "parse() must stay pure",
+        ],
+    );
+
+    // --json stays clean and asks for nothing.
+    let (out, err) = run(&a2, &ada_t, &["--json", "log", "-n", "1"]);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+        "{out}"
+    );
+    assert!(!err.contains("notice:"), "{err}");
+    // Any command, here `diff`, which needs no server itself, says the
+    // request; with no session there are no paths for notes to be on.
+    let (_, err) = run(&a2, &ada_t, &["diff"]);
+    assert!(
+        err.contains(r#"notice: [review_request] #"#)
+            && err.contains(r#"from "bo" waits for your review "b: add b": leep review show "#),
+        "{err}"
+    );
+    assert!(!err.contains("[note]") && !err.contains("SYSTEM"), "{err}");
+    // ada starts work on src/auth in another working copy: told of both.
+    let (_, err) = run(
+        &a,
+        &ada_t,
+        &[
+            "session",
+            "start",
+            "-t",
+            "Parse tokens",
+            "--scope",
+            "src/auth",
+        ],
+    );
+    assert!(err.contains("notice: [review_request] #"), "{err}");
+    assert!(
+        err.contains(r#"by "bo" "parse() must stay pure" on "src/auth/token.rs" (your "src/auth"): leep note show "#),
+        "{err}"
+    );
+    // Said once: `status` asks the server again, and shows neither.
+    let (_, err) = run(&a, &ada_t, &["status"]);
+    assert!(
+        !err.contains("[review_request]") && !err.contains("[note]"),
+        "{err}"
+    );
+    // A working copy that has shown nothing lists the request in its
+    // inbox: the request is not said again beside it.
+    let (out, err) = run(&a3, &ada_t, &["review", "inbox"]);
+    assert!(out.contains("b: add b"), "{out}");
+    assert!(!err.contains("[review_request]"), "{err}");
     drop(server);
 }
 
