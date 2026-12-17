@@ -1971,6 +1971,7 @@ mod tests {
                 grants: Default::default(),
                 expires: None,
                 jti: Some("id".into()),
+                ancestors: Vec::new(),
             });
             app.clone().oneshot(req)
         };
