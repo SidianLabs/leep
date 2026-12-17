@@ -1,13 +1,18 @@
 # 0128. An index from a changeset to its reviewers
-Status: Proposed
+Status: Proposed. The trigger, the undo, the command and the order of the limits
+were decided by the coordinating agent in the owner's absence, and are open to
+his word.
 Date: 2026-12-17
 
-Amends the cost sections of [0085](0085-review-verdicts-carry-across-identical-rebases.md)
-and [0119](0119-agent-identities-as-signed-tokens.md), and the rule of
-[0055](0055-store-format-features.md) that no tool removes a feature.
-
-The trigger, the undo, the command and the order of the limits were decided by
-the coordinating agent in the owner's absence, and are open to his word.
+Amends:
+- [0119](0119-agent-identities-as-signed-tokens.md): with the marker below, a
+  decision no longer reads the roster whole, only the rows of the names that
+  reviewed. Which verdicts count does not change.
+- [0055](0055-store-format-features.md): a tool may remove a feature in one
+  case (below).
+- The costs given in
+  [0085](0085-review-verdicts-carry-across-identical-rebases.md). Its limits, as
+  amended on 2026-12-17, stay: raising them is proposed here and not decided.
 
 ## Context
 A review is a `review-v1` row keyed by a hash of the changeset and the
@@ -27,10 +32,11 @@ misses. That is why a land reads at most 64 origins, 16 of them reviewed (ADR
 - value: postcard `ReviewRef { changeset: ChangesetId, reviewer: String,
   review: Hash, posted: Posted }`.
 
-`review` is the hash of the `review-v1` value the row was written with. It ties
-the two together: if it is not the hash of the stored review, `posted` is about
-another verdict and is read as `Unknown`. `posted` records which token the
-verdict was posted with, so a decision can use it:
+`review` is `Hash::of_object("review-row", value)` of the `review-v1` value the
+row was written with. It ties the two together: if it is not the hash of the
+stored review, `posted` is about another verdict and is read as `Unknown`. The
+review itself still counts as found. `posted` records which token the verdict
+was posted with, so a decision can use it:
 
 - `Unknown`: the row does not say;
 - `Listed`: a tokens-file entry, for itself or for another reviewer;
@@ -42,23 +48,32 @@ This ADR only records it. Decisions judge a verdict as ADR 0119 says.
 
 The rows of one changeset are neighbours, so one range read lists its
 reviewers. The verdict is not in the row. It stays in `review-v1`, so there is
-one copy of it and nothing can disagree with it. `put_review` writes both rows
-in one `put_derived_many`, the index row first, so a reader can meet a row with
-no review (read as none) but never a review with no row. A pair can be half
-written only on a store without atomic writes; `review` then shows it.
+one copy of it and nothing can disagree with it.
+
+`put_review` writes both rows with the declared write below, the index row
+first. The trait promises only that after an error some first part of the rows
+is stored, and that is enough: a reader can meet an index row with no review,
+which counts as no review, or one whose `review` is of the verdict before, but
+never a review with no row. The order is part of the new method's contract, and
+its contract check stops a write half way to prove it. The database backends
+write both in one statement.
 
 **How a decision reads.** (1) The marker below. (2) One range read per
-changeset. (3) For the delegated names found, and only those, their roster
-rows and the rows of the tokens above theirs (ADR 0119), to drop expired and
-revoked tokens. (4) The `review-v1` rows of the names left. Steps 3 and 4 are
-batched lookups for all the origins together. The roster is no longer read
-whole. A row that does not decode could hide a name, so that changeset is read
-the old way.
+changeset. (3) For the delegated names found, and only those, their roster rows
+and the rows of the tokens above theirs (ADR 0119), to drop expired and revoked
+tokens; a delegated name with no roster row does not count, as now. (4) The
+`review-v1` rows of the names left. Steps 3 and 4 are batched lookups for all
+the origins together. The roster is no longer read whole. A row that does not
+decode could hide a name, so that changeset is read the old way.
 
 The range read is `MetaStore::list_derived(kind, after, limit)`, which every
-backend has and the contract test covers: `after` is the last key before the
-changeset's prefix, in pages of 64, until a key has another prefix. No new
-read method is needed.
+backend has and the contract test covers. It returns keys strictly greater than
+`after`, so `after` is the key just before the prefix followed by 16 zero bytes:
+the prefix less one, as a number, followed by 16 bytes of `ff`. An all-zero
+prefix has no key before it and passes `None`. Pages hold 64 rows; the read goes
+on from the last key while a page is full and all of it has the prefix, so a
+changeset with more than 64 reviewers takes more than one. No new read method is
+needed.
 
 **Two changesets with the same first 16 bytes** share a range. The value holds
 the whole changeset id, and a reader skips rows of another one. The value
@@ -77,33 +92,66 @@ not remembered, so a restore or an undo counts from the next decision.
 
 `leep-server index-reviews` writes it, once, in this order:
 
-1. Record the store feature `review-by-changeset` (ADR 0055), so a server from
-   before this change no longer starts on the store.
-2. Set the guard below.
-3. List the `review-v1` rows. A row names its reviewer but not its changeset,
-   so hash each stored changeset with each name that occurs, as `verify --full`
-   does, and write the index row for each match, with `posted` as
-   `Unknown`. It never writes over a row for the same review, which may know
-   more, and writes by compare-and-swap, so a review posted meanwhile keeps its
-   own row. Review requests name changesets, so those are tried first; it stops
-   when no row is left over.
-4. Write the marker, unless a review matched no stored changeset. Those are
-   listed, and `--allow-orphans` writes the marker anyway.
+1. Record the store feature `review-by-changeset` (ADR 0055), so a server that
+   checks features and does not know this one no longer starts on the store.
+2. Set the guard below. The method answers whether the backend has one. If not,
+   the command prints the operator rule (stop every older server first) and
+   stops, unless it was given `--old-servers-stopped`.
+3. Fill. A `review-v1` row names its reviewer but not its changeset, so hash
+   each stored changeset with each name that occurs, as `verify --full` does.
+   Review requests name changesets, so those are tried first, and it stops when
+   no review is left over. For each match it reads the index row, then the
+   review, and:
+   - no row: writes one with `posted` as `Unknown`;
+   - a row whose `review` is not the stored review's hash: replaces it the same
+     way;
+   - any other row: leaves it, since it may know more.
 
-It prints how many rows are left as it goes. Killed anywhere, it leaves no
-marker, and running it again finishes. It runs beside the servers: they use
-the old lookup until the marker exists, and those of this version already
-write the rows of new reviews. A store created by this version starts with the
-feature, the guard and the marker.
+   Both writes are `cas_derived`, expecting no row or the row it read, so a
+   review posted meanwhile keeps its own row.
+4. Read back that the guard is set, and refuse to go on if it is not, unless the
+   backend has none and step 2 was let through. So a store handle that does not
+   pass the guard on cannot end in success.
+5. Write the marker.
 
-**What the fill costs.** At worst a hash for each changeset and name. One
-takes 146 ns, so a million changesets with 10,000 names take about 24 minutes
-on one core, or 3 on eight. That is calculated from the one hash, not run at
-that size; until the marker is written the servers use the old lookup. It
-drops a name once all its reviews are matched, so the usual case is far below
-that. In memory it holds the 32-byte key of each review not yet matched, under
-each name: about 100 MB for a million reviews. Changesets are read in pages of
-ids, never whole.
+**Reviews of changesets that are not stored.** `verify --full` reports such
+reviews today, so they exist. If the changeset is stored again, the old lookup
+finds the review and the range read would not. So the marker's value lists them:
+the `review-v1` key and the reviewer's name of each, 64 at most. A decision
+hashes each changeset it reads with each of those names, and a hash that equals
+the key is a reviewer found, as if by a row that says `Unknown`. That is no
+extra read, and at the most 64 names for 256 changesets is 16,384 hashes, about
+2.4 ms; with none it is nothing. Running the command again gives a row to those
+whose changeset is back and takes them off the list.
+
+With more than 64 the command writes no marker and lists them. The store stays
+correct on the old lookup, at today's cost. The operator either restores the
+missing changesets and runs it again, or runs `--undo`, so that older servers
+are not locked out for nothing. There is no tool that deletes a review, and this
+ADR does not add one.
+
+It prints how many reviews are left as it goes. Killed anywhere, it leaves no
+marker, and running it again finishes. It runs beside servers of this version:
+they use the old lookup until the marker exists, and already write the rows of
+new reviews.
+
+**A new store** starts with the feature, the guard and a marker that lists
+nothing: the process that applies the first migration to an empty database
+writes them in that transaction. That is creation, not a migration of an
+existing store, which never gets any of the three except from the command or a
+restore. Where the backend has no guard, a new store gets none of them.
+
+**What the fill costs.** At worst a hash for each changeset and name. One takes
+146 ns, so a million changesets with 10,000 names take about 24 minutes on one
+core, or 3 on eight. That is calculated from the one hash, not run at that size;
+until the marker is written the servers use the old lookup. It drops a name once
+all its reviews are matched, so the usual case is far below that. Each match
+then costs two reads, which go in batches, and one `cas_derived`, a round trip,
+8 at a time: for a million reviews at 2 ms each some 4 minutes, not measured. In
+memory it holds the 32-byte key of each review not yet matched, in a hash set
+for each name. A set is between 44% and 88% full, so a key takes 38 to 75 bytes,
+and a million reviews up to 75 MB plus the names. Changesets are read in pages
+of ids, never whole.
 
 ## Servers of mixed versions
 Before the command runs, versions mix freely. Older servers ignore the rows
@@ -112,16 +160,24 @@ which is harmless without the marker, and the command adds it. Rolling back is
 safe.
 
 After it, an older server that stores a review would leave one that no newer
-server sees, and a rejection would be missed. The feature stops an older
-server from starting, but not one already running. So the store itself refuses
-a `review-v1` write from a writer that has not declared that it knows the
-index.
+server sees, and a rejection would be missed. The feature does not prevent that:
+it stops only servers that check features (ADR 0055 and later), and only when
+they start. The guard is in the database, so it also stops one that is already
+running and one from before ADR 0055.
 
-In `MetaStore` that is three methods whose defaults do nothing: set or remove
-the guard of a kind, say whether it is set, and write rows having declared the
-kind. Both backends implement them, with a contract check. Only
-`index-reviews`, its undo and `restore` set or remove the guard, never a
-migration.
+In `MetaStore` that is three methods:
+
+- set or remove the guard of a kind. It answers whether the backend has one; the
+  default does nothing and answers that it has none;
+- say whether the guard is set, or that the backend has none, which is the
+  default;
+- write rows in order, having declared the kind. The default writes them through
+  `put_derived_many`: a backend without a guard has nothing to declare, and the
+  rows must never be dropped.
+
+Both database backends implement all three, with a contract check, and a store
+that wraps another passes them on. Only `index-reviews`, its undo, `restore` and
+the creation of a store set or remove the guard.
 
 - **Postgres.** A trigger on `derived`, `WHEN (NEW.kind = 'review-v1')`, raises
   unless the setting `leep.review_index` is on. `put_review` turns it on for
@@ -132,26 +188,38 @@ migration.
   last review any older server stored. An older server goes on reading and
   judging correctly, since `review-v1` still holds everything; posting a review
   there fails with a server error.
-- **SQLite.** A trigger for the same kind compares with the collation
-  `leep_review_index`, which this version registers on each connection (the
-  driver has a call for it). SQLite compiles a table's triggers into every
-  insert, so an older process fails with "no such collation sequence" on *any*
-  insert into `derived`, not only a review: it can store no commit either. That
-  is louder than Postgres but errs the same way. Reads and deletes still work.
-  `docs/DEPLOY.md` names this as the effect of the command on SQLite.
+- **SQLite.** A trigger for the same kind does nothing but compare with the
+  collation `leep_review_index`, which this version registers on each connection
+  (the driver has a call for it). SQLite compiles a table's triggers into every
+  insert when it prepares it: a connection that has the collation passes, and
+  one without it fails with "no such collation sequence". So an older process
+  fails on *any* insert into `derived`, not only a review: it can store no
+  commit either. `docs/DEPLOY.md` names this as the effect. Reads and deletes
+  still work. Unlike on Postgres, the guard stops older processes only, not code
+  of this version that forgets to declare; the contract check on Postgres and
+  `put_review` being the only writer cover that.
 
 A server tries a declared write in a transaction it rolls back when it starts,
 and refuses to start if that fails, so this is found before the first review.
 
 **What the operator does.** Upgrade every server; then run `leep-server
-index-reviews` once. Not running it costs speed only. To go back to an older
-version after it, run `leep-server index-reviews --undo`, which removes the
-marker, then the guard, then the feature. Rows left behind may then be
-incomplete, or be about a verdict an older server has since replaced: nothing
-reads them without the marker, `review` shows the second kind, and the next
-`index-reviews` mends both. `upgrade-index` prints one line saying the command
-is there and what it gains, and never runs it, because it locks older servers
-out of the store.
+index-reviews` once. Not running it costs speed only.
+
+From step 2 on, an older server that is still running cannot post a review: each
+fails with a server error, and on SQLite every commit too. That holds while the
+command runs, after one that was killed or refused the marker, and until it is
+undone. In that state (the feature and the guard, no marker) servers of this
+version work as before the command, on the old lookup. `verify` reports the
+state and names the two ways out: run the command again, or undo it.
+
+To go back to an older version, run `leep-server index-reviews --undo`, which
+removes the marker, then the guard, then the feature. A store created by this
+version needs it too. Rows left behind may then be incomplete, or be about a
+verdict an older server has since replaced. Nothing reads them without the
+marker, and the next `index-reviews` mends both.
+
+`upgrade-index` prints one line saying the command is there and what it gains,
+and never runs it, because it locks older servers out of the store.
 
 **ADR 0055 is amended:** a tool may remove a feature when everything the
 feature added is derived from rows that older versions still write in full.
@@ -159,21 +227,28 @@ Here that is `review-v1`.
 
 **Backups** copy `derived` whole, so the marker and the rows travel together.
 A backup from before has neither, and its restore uses the old lookup until
-the command is run. `restore` sets the guard of the backend it restores into
-when the backup has the feature, whichever backend the backup came from.
+the command is run. The guard is not in a backup. `restore` first removes the
+guard of the store it restores into, since clearing a store with `--force` does
+not drop a trigger and the rows go in with plain inserts. After them it sets the
+guard if the backup has the feature, whichever backend it came from, before it
+commits. A backup without the feature leaves none, so older servers can post to
+the restored store. Into a backend without a guard it restores a backup that has
+the feature without the marker, and says so.
 
 ## Verify, repair and gc
 - `verify --full` already matches every `review-v1` row with its changeset. It
   now also looks for the index row. With the marker present, a missing one is
   an error: "review of X by N has no review-by-changeset row, so a land would
   not see it; run `leep-server index-reviews`". Without the marker it is only
-  counted. A store with the feature and the marker but no guard is an error too.
-  Only `--full` can find it: a review row alone does not say its
-  changeset. Rows that do not decode, or whose key is not the one their value
-  makes, are errors in either mode. One whose `review` is not the hash of the
-  stored review is counted, not an error.
+  counted. A marker without the guard, on a backend that has one, is an error
+  too. Only `--full` can find a missing row: a review row alone does not say
+  its changeset. A review of a changeset that is not stored must be in the
+  marker's list. Rows that do not decode, or whose key is not the one their
+  value makes, are errors in either mode. One whose `review` is not the hash of
+  the stored review is counted, not an error.
 - `index-reviews` can be run again at any time and adds what is missing.
-- `repair drop --kind review-by-changeset-v1` removes the marker first.
+- `repair drop --kind review-by-changeset-v1` removes the marker first. It is
+  refused for the marker alone, since `--undo` does that.
 - `gc` keeps every changeset that has a review, and no clean-up removes a
   `review-v1` row: the one for expired reviewers (ADR 0119) removes their
   roster rows only. So an index row always has its review, and nothing has to
@@ -185,10 +260,13 @@ when the backup has the feature, whichever backend the backup came from.
 - One more row per review, some 90 bytes of value and the key, and for a
   delegated identity about 40 more and 33 for each token above its own.
 - One trigger on `derived`, whose condition is checked on every insert.
-  Wall time could not resolve the cost: on Postgres 16 a commit took 2.52 ms
-  with it and 2.41 without, a land 1.99 and 1.96, 5,000 rows in one statement
-  35.8 and 35.7, and runs vary by 5 to 10%. Postgres' own CPU time does: about
-  2 µs for a statement with one row, nothing measurable for the 5,000.
+  The limit set for it was 2% of a land or of a bulk insert. Wall time could not
+  resolve that (Postgres 16, medians of paired runs): a commit took 2.52 ms with
+  it and 2.41 without, a land 1.99 and 1.96, 5,000 rows in one statement 35.8
+  and 35.7, with the middle half of the ratios 5 to 10% either side of 1. The CPU
+  time of the Postgres backend process does (`/proc/<pid>/schedstat`, medians of
+  12 pairs): 20,000 inserts of one row took about 2 µs more each, and 200,000
+  rows in one statement no more than without it. 2 µs is 0.1% of a land.
 - Without the marker but with the rows (after an undo, or a restore of an older
   backup) a decision costs what it does today and one more read.
 - **256 range reads.** Release build, local Postgres 16, a table of a million
@@ -210,13 +288,23 @@ when the backup has the feature, whichever backend the backup came from.
   one live reviewer, 64 reviewed origins out of 256 took 288 ms, 54 ms more than
   one. Both are set only after a land has been measured with the index in place.
 
+- The change that builds this follows the `change-persistent-format` skill. It
+  adds to `docs/FORMATS.md` both kinds, the feature, `ReviewRef`, `Posted` and
+  the marker's value, and to `integrity/kinds.rs` both kinds: the index is not
+  rederived by `repair` but by `index-reviews`, and dropped only after the
+  marker. `docs/DEPLOY.md` gets the command, what it does to older servers on
+  each backend, and the undo.
+
 ## Rejected
+- **Refusing the marker while any review has no stored changeset.** Nothing
+  deletes a review, so such a store could never use the index.
 - **A list of reviewers per changeset.** Two reviewers writing at once would
   need a compare-and-swap, or one name is lost.
 - **The verdict in the row.** Two copies that can disagree, and a fill that
   could overwrite a newer verdict with the one it read earlier.
-- **The operator rule alone, as ADR 0055 settled for.** What is lost there is a
-  failed read; here it is a rejection, silently.
+- **The operator rule alone.** ADR 0055 had to rely on it for servers that do not
+  check features, where breaking it fails reads. Here it would lose a rejection,
+  silently.
 - **Filling on start.** The first upgraded server would run it while the others
   are still old.
 
