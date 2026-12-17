@@ -768,6 +768,38 @@ async fn postgres_write_guard() {
         return;
     };
     leep_core::memory::check_write_guard_contract(&s, true).await;
+    // Kept in the database: a new connection finds it, and is refused.
+    let kind = leep_core::review::REVIEW_KIND;
+    s.set_write_guard(kind, true).await.unwrap();
+    let again = PostgresMetaStore::connect_with_schema(&_schema.url, &_schema.name)
+        .await
+        .unwrap();
+    assert_eq!(
+        again.write_guard(kind).await.unwrap(),
+        leep_core::WriteGuard::Set
+    );
+    let key = Hash::of_blob(b"guard-reopen");
+    let value = Bytes::from_static(b"1");
+    assert!(again.put_derived(kind, &key, value.clone()).await.is_err());
+    let row = leep_core::DerivedRow::new(kind, key, value);
+    again.put_derived_declared(kind, &[row]).await.unwrap();
+
+    // Behind a write that does not end, removing the guard gives up and
+    // changes nothing.
+    let mut writer = again.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO derived (kind, key, value) VALUES ('guard-free', $1, '\\x00')")
+        .bind(vec![7u8; 32])
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let e = s.set_write_guard(kind, false).await.unwrap_err();
+    assert!(matches!(e, leep_core::Error::Conflict(_)), "{e}");
+    writer.rollback().await.unwrap();
+    assert_eq!(
+        s.write_guard(kind).await.unwrap(),
+        leep_core::WriteGuard::Set
+    );
+    s.set_write_guard(kind, false).await.unwrap();
 }
 
 /// A process that knows the guards passes them on every way into a store; one

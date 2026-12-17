@@ -857,6 +857,14 @@ impl MetaStore for StagedMeta {
         ))
     }
 
+    async fn set_write_guard(&self, kind: &str, on: bool) -> Result<leep_core::WriteGuard> {
+        self.inner.set_write_guard(kind, on).await
+    }
+
+    async fn write_guard(&self, kind: &str) -> Result<leep_core::WriteGuard> {
+        self.inner.write_guard(kind).await
+    }
+
     /// Staged rows are written with the batch's others, which declares
     /// nothing; a land never writes a guarded kind.
     async fn put_derived_declared(&self, _: &str, _: &[DerivedRow]) -> Result<()> {

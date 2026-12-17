@@ -1319,6 +1319,13 @@ async fn check_one_lease_scope(store: &dyn MetaStore, key: &LeaseKey, meta: &str
 /// declared write passes it. `refuses` says whether the store then refuses a
 /// write that does not declare the kind: Postgres does. SQLite's guard stops
 /// older processes only, and no older process reaches the in-memory store.
+/// [`check_meta_store_contract`] runs it, without `refuses`, for every store
+/// that has guards. It leaves the guards removed.
+///
+/// That `put_derived_declared` stores a first part of its rows when it fails
+/// is checked through a wrapper that fails part way, on the trait's default.
+/// Postgres writes all the rows in one statement or none, which is such a
+/// first part.
 pub async fn check_write_guard_contract(store: &dyn MetaStore, refuses: bool) {
     let value = |v: &DerivedRow| v.value.clone();
     for (kind, _) in crate::store::GUARDED_KINDS {
@@ -1651,6 +1658,11 @@ pub async fn check_meta_store_contract(store: &dyn MetaStore) {
     check_put_derived_if_absent(store).await;
     check_cas_derived_contract(store).await;
     check_insert_once_contract(store).await;
+    // A store may have no guards (the operator then keeps older servers
+    // away), but one that says it has them is held to them.
+    if store.write_guard(crate::review::REVIEW_KIND).await.unwrap() != WriteGuard::Unsupported {
+        check_write_guard_contract(store, false).await;
+    }
     check_list_derived(store).await;
     check_delete_derived_steps(store).await;
     check_batched_reads(store).await;

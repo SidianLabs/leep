@@ -956,12 +956,21 @@ pub trait MetaStore: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Set or remove the write guard of `kind`, one of [`GUARDED_KINDS`]: with
-    /// it, writing a row of the kind without declaring it
-    /// ([`put_derived_declared`](Self::put_derived_declared)) fails, so a
-    /// server from before the kind's rules cannot break them, not even one
-    /// that is already running (ADR 0128). Returns the state afterwards.
+    /// Set or remove the write guard of `kind`, one of [`GUARDED_KINDS`], so
+    /// that a server from before the kind's rules cannot break them, not even
+    /// one that is already running (ADR 0128). Returns the state afterwards.
     /// Idempotent. Any other kind is `Error::Invalid`.
+    ///
+    /// What a set guard stops depends on the backend, so
+    /// [`WriteGuard::Set`] does not mean that this process's undeclared
+    /// writes fail:
+    /// - Postgres refuses every write of the kind that does not come through
+    ///   [`put_derived_declared`](Self::put_derived_declared), whoever makes
+    ///   it;
+    /// - SQLite refuses every insert into `derived` from a process that
+    ///   predates the guard, and none from this one;
+    /// - the in-memory store answers `Set` from the start and refuses
+    ///   nothing: no other process reaches it.
     ///
     /// The default changes nothing and answers [`WriteGuard::Unsupported`], so
     /// a wrapper that does not forward it is never taken for guarded.

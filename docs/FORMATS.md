@@ -799,10 +799,13 @@ the name `review_index`. Nothing sets a guard yet. No migration ever does.
 
 | Backend | Objects | Who passes |
 |---|---|---|
-| Postgres | trigger `leep_guard_review_index` on `derived` and the function of the same name | a statement in whose transaction `leep.review_index` is `on`, which only `MetaStore::put_derived_declared` sets |
+| Postgres | trigger `leep_guard_review_index` on `derived` and the function of the same name | a statement that sets `leep.review_index` to `on` for itself, which only `MetaStore::put_derived_declared` makes |
 | SQLite | trigger `leep_guard_review_index` on `derived`, which names the collation `leep_review_index` | any process that registers the collation, which every binary with this section does; an older one cannot insert into `derived` at all, whatever the kind |
 
-Reads and deletes pass on both. A snapshot does not hold a guard.
+Reads and deletes pass on both. The triggers are made and removed at run time,
+not by a migration, so they are not part of the schema version (ADR 0023): a
+migration would raise the version and shut out the older servers the guard is
+meant to work beside until they stop. A snapshot does not hold a guard.
 
 ### Schema versioning (ADR 0023)
 
