@@ -1288,7 +1288,7 @@ impl Client {
     pub fn spawn_agent(
         &self,
         req: &crate::commands::agent::SpawnRequest,
-    ) -> Result<crate::commands::agent::Spawned> {
+    ) -> Result<leep_core::api::SpawnAgentResponse> {
         self.json(self.http.post(self.url("/v1/agents")).json(req))
     }
 
@@ -1984,6 +1984,13 @@ fn classify_auth(status: StatusCode, resp: Response, has_token: bool) -> CliErro
             "log in again with `leep auth login` (or get a new token from the server's \
              operator and set LEEP_TOKEN); `leep whoami` shows where the old one comes from",
         )
+    } else if code.as_deref() == Some(error_code::TOKEN_REVOKED) {
+        // The server says why, and whom to ask for another.
+        CliError::new(
+            ErrorKind::Auth,
+            said.unwrap_or_else(|| "authentication required: this token was revoked".into()),
+        )
+        .with_hint("`leep whoami` shows where the token comes from")
     } else {
         CliError::new(
             ErrorKind::Auth,
@@ -2604,6 +2611,21 @@ mod tests {
         let (url, _) = stub(&[EXPIRED.replace("token expired", "token unknown").leak()]);
         let e = Client::with_token(&url, Some("t")).refs().unwrap_err();
         assert!(e.to_string().contains("rejected the token"), "{e}");
+    }
+
+    #[test]
+    fn a_revoked_token_is_named_as_such() {
+        let body = r#"{"error":"authentication required: this token was revoked; run `leep auth login`","code":"token_revoked"}"#;
+        let answer = format!(
+            "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (url, _) = stub(&[answer.leak()]);
+        let e = Client::with_token(&url, Some("t")).refs().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Auth);
+        assert!(e.to_string().contains("this token was revoked"), "{e}");
+        assert!(e.hint().unwrap().contains("leep whoami"), "{e:?}");
     }
 
     /// An edge proxy answers anonymous requests with an empty 404; that is
