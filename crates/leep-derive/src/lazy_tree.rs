@@ -53,6 +53,11 @@ pub(crate) const LAZY_NODE_CACHE_BYTES: usize = 16 << 20;
 /// each, so a few MiB.
 const LAZY_MAP_ENTRIES: usize = 1 << 15;
 
+tokio::task_local! {
+    /// The changesets whose trees the current walk reads.
+    static UNDER: Arc<[ChangesetId]>;
+}
+
 /// What a server knows of unstored trees, shared by a [`Repo`]'s clones.
 pub(crate) struct LazyTrees {
     /// Nodes derived (or built by a create) and not stored, by hash.
@@ -249,6 +254,10 @@ impl Repo {
                 out.insert(tree, n);
                 continue;
             }
+            if let Some(n) = chains.values().find_map(|c| c.get(&tree)) {
+                out.insert(tree, n.clone());
+                continue;
+            }
             let Some(id) = self.lazy.origin(&tree) else {
                 if let Some(id) = self.lost_origin(tree).await? {
                     // From stored trees: a chain started from a cached root
@@ -258,6 +267,9 @@ impl Repo {
                         out.insert(tree, n.clone());
                     }
                     chains.insert(id, derived.chain);
+                } else if let Some((id, chain)) = self.walked_holder(tree, &chains).await? {
+                    out.insert(tree, chain[&tree].clone());
+                    chains.insert(id, chain);
                 }
                 continue;
             };
@@ -349,6 +361,61 @@ impl Repo {
             out.extend(nodes.iter().filter(|(_, n)| names_one(n)).map(|(h, _)| *h));
         }
         out
+    }
+
+    /// Run `walk`, a read of the trees of `ids`, so that a node it misses is
+    /// looked for there last. A walk holds the directories it has yet to open
+    /// for as long as it runs. The caches do not, and once they have dropped
+    /// both a directory above a node and who built it,
+    /// [`Repo::lost_origin`] has nothing to climb. The walk still knows its
+    /// changesets.
+    pub(crate) async fn reading_under<F: std::future::Future>(
+        ids: &[ChangesetId],
+        walk: F,
+    ) -> F::Output {
+        UNDER.scope(ids.into(), walk).await
+    }
+
+    /// A changeset the current walk reads under ([`Repo::reading_under`])
+    /// whose tree is not stored, derived here, if one holds `tree`.
+    async fn walked_holder(
+        &self,
+        tree: Hash,
+        chains: &HashMap<ChangesetId, HashMap<Hash, Arc<TreeNode>>>,
+    ) -> Result<Option<(ChangesetId, HashMap<Hash, Arc<TreeNode>>)>> {
+        let Ok(ids) = UNDER.try_with(|ids| ids.clone()) else {
+            return Ok(None);
+        };
+        for &id in ids.iter() {
+            if chains.contains_key(&id) {
+                continue;
+            }
+            // Below a stored root every node is stored: one that is not is
+            // damage, which must stay visible.
+            let root = self.root_tree(id).await?;
+            if self.read_tree_stored_opt(root).await?.is_some() {
+                continue;
+            }
+            let derived = Box::pin(self.derive_tree_with(id, false, true)).await?;
+            if derived.chain.contains_key(&tree) {
+                return Ok(Some((id, derived.chain)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Empty the tree node caches and what is known of unstored trees, as
+    /// other work on a busy server does in time.
+    #[cfg(test)]
+    pub(crate) fn forget_lazy_trees(&self) {
+        self.lazy.nodes.clear();
+        self.nodes.clear();
+        self.trees.clear();
+        for m in [&self.lazy.root_origins, &self.lazy.node_origins] {
+            let mut m = m.lock().unwrap();
+            m.new.clear();
+            m.old.clear();
+        }
     }
 
     /// The nodes among `trees` known not to be stored, so not worth asking

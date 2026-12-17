@@ -462,6 +462,16 @@ impl Repo {
         after: Option<&str>,
         want: usize,
     ) -> Result<Vec<FileInfo>> {
+        Repo::reading_under(&[id], self.files_after_in(id, prefix, after, want)).await
+    }
+
+    async fn files_after_in(
+        &self,
+        id: ChangesetId,
+        prefix: &str,
+        after: Option<&str>,
+        want: usize,
+    ) -> Result<Vec<FileInfo>> {
         let prefix = prefix.trim_matches('/');
         let root = self.root_tree(id).await?;
         let mut q: PathQueue<FileInfo, Hash> = PathQueue::new(after);
@@ -639,7 +649,8 @@ impl Repo {
             None => TreeNode::empty_hash(),
         };
         let to_tree = self.root_tree(to).await?;
-        self.diff_trees(from_tree, to_tree, prefix).await
+        let holders: Vec<ChangesetId> = from.into_iter().chain([to]).collect();
+        Repo::reading_under(&holders, self.diff_trees(from_tree, to_tree, prefix)).await
     }
 
     /// One page of [`Repo::diff`], with renames detected when `renames` is
@@ -672,30 +683,35 @@ impl Repo {
         };
         let to_tree = self.root_tree(to).await?;
         let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
-        let (mut entries, found) = match renames {
-            None => {
-                let page = self
-                    .diff_trees_after(from_tree, to_tree, prefix, after.as_deref(), want)
-                    .await?;
-                (page, Detected::default())
-            }
-            Some(opts) => {
-                let all = self.diff_trees(from_tree, to_tree, prefix).await?;
-                let page: Vec<DiffEntry> = all
-                    .iter()
-                    .filter(|e| after.as_deref().is_none_or(|a| e.path.as_str() > a))
-                    .take(want)
-                    .cloned()
-                    .collect();
-                // A page past the end has no renames to keep.
-                let found = if page.is_empty() {
-                    Detected::default()
-                } else {
-                    self.detect_renames(&all, opts).await?
-                };
-                (page, found)
-            }
+        let holders: Vec<ChangesetId> = from.into_iter().chain([to]).collect();
+        let walk = async {
+            let r = match renames {
+                None => {
+                    let page = self
+                        .diff_trees_after(from_tree, to_tree, prefix, after.as_deref(), want)
+                        .await?;
+                    (page, Detected::default())
+                }
+                Some(opts) => {
+                    let all = self.diff_trees(from_tree, to_tree, prefix).await?;
+                    let page: Vec<DiffEntry> = all
+                        .iter()
+                        .filter(|e| after.as_deref().is_none_or(|a| e.path.as_str() > a))
+                        .take(want)
+                        .cloned()
+                        .collect();
+                    // A page past the end has no renames to keep.
+                    let found = if page.is_empty() {
+                        Detected::default()
+                    } else {
+                        self.detect_renames(&all, opts).await?
+                    };
+                    (page, found)
+                }
+            };
+            Ok::<_, Error>(r)
         };
+        let (mut entries, found) = Repo::reading_under(&holders, walk).await?;
         let next = match limit {
             Some(l) if entries.len() > l => {
                 entries.truncate(l);

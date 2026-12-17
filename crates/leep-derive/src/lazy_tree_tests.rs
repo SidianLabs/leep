@@ -908,6 +908,88 @@ async fn an_inherited_unstored_directory_outlives_its_origin() {
     }
 }
 
+/// Runs a hook before each batched read of stored nodes, which a walk makes
+/// between reading a directory and reading the ones in it when some of them
+/// are stored.
+struct Between {
+    inner: Arc<MemoryBlobStore>,
+    hook: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for Between {
+    async fn put_with_hash(&self, hash: Hash, data: Bytes) -> leep_core::Result<()> {
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn get(&self, hash: &Hash) -> leep_core::Result<Option<Bytes>> {
+        self.inner.get(hash).await
+    }
+    async fn get_many(&self, hashes: &[Hash]) -> leep_core::Result<Vec<Option<Bytes>>> {
+        if let Some(hook) = self.hook.get() {
+            hook();
+        }
+        self.inner.get_many(hashes).await
+    }
+    async fn contains(&self, hash: &Hash) -> leep_core::Result<bool> {
+        self.inner.contains(hash).await
+    }
+    async fn list_page(
+        &self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// A walk of an unstored tree ends although the caches drop every directory
+/// as soon as the walk has read it, with all that is known of who built it.
+/// A search on a server with small caches answered "not found: tree ...".
+#[tokio::test]
+async fn a_walk_of_an_unstored_tree_outlives_the_caches() {
+    let blobs = Arc::new(Between {
+        inner: Arc::new(MemoryBlobStore::new()),
+        hook: Default::default(),
+    });
+    let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new())).with_lazy_create_trees(true);
+    let base = cs(
+        &[],
+        changes(
+            &r,
+            &[
+                ("a/b/c/f", Some("line f\n")),
+                ("a/k/m/n", Some("line n\n")),
+                ("e", Some("line e\n")),
+                ("s/t/u/v", Some("line v\n")),
+            ],
+        )
+        .await,
+        "base",
+    );
+    let base = r.create_changeset(base).await.unwrap();
+    r.land(base, "main").await.unwrap();
+    let deep = [("a/b/c/g", Some("line g\n")), ("a/x/y/z", Some("line z\n"))];
+    let child = cs(&[base], changes(&r, &deep).await, "child");
+    let child = r.create_changeset(child).await.unwrap();
+    let want = cold(&r).list_files(child, "").await.unwrap();
+    let want_diff = cold(&r).diff(None, child, "").await.unwrap();
+
+    let forget = r.clone();
+    let _ = blobs.hook.set(Box::new(move || forget.forget_lazy_trees()));
+    r.forget_lazy_trees();
+    assert_eq!(r.list_files(child, "").await.unwrap(), want);
+    r.forget_lazy_trees();
+    assert_eq!(r.diff(None, child, "").await.unwrap(), want_diff);
+    for (text, hits) in [("line", 6), ("line z", 1)] {
+        r.forget_lazy_trees();
+        let found = r.search(child, &crate::SearchQuery::new(text)).await;
+        assert_eq!(found.unwrap().matches.len(), hits, "{text}");
+    }
+}
+
 /// Looking for who built a missing node must not hide damage: a stored
 /// directory that is gone is missing from the unstored trees above it too.
 #[tokio::test]
