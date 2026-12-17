@@ -72,7 +72,7 @@ with skewed clocks, a clock stepped back) is taken back all the same, and the
 row written on X is stamped one second past that approval when the approval
 is not older, so the judge never ranks the approval above it. Taking back is
 not capped by `MAX_CARRY_CHECKS`: every approval it skipped would stay live.
-Its work is bounded by the 64-candidate walk, and it runs only on an
+Its work is bounded by the candidate walk (64, since raised, see the amendment), and it runs only on an
 authenticated review post.
 
 Limits of taking back, accepted:
@@ -212,6 +212,18 @@ so the text says "more than 64" and not how many there are.
 - **Who meets it.** The server's rebase adds one origin each time, reviewed or
   not, so a ref rebased more than 64 times is refused even though no review is
   lost. Merging the target into the ref adds none.
+- **Where `review-status` says it.** Exactly where a land on the ref asked
+  about would be refused: not for a ref that requires no review or already
+  holds Y, but also when only another ref (a release branch) holds Y.
+- **Taking back reads further.** The same 64-candidate walk bounded taking
+  back, so an approval behind more origins stayed live and a later copy naming
+  only that one carried it. A rejection or withdrawal now reads up to 1,024
+  candidates (`MAX_TAKE_BACK_ORIGINS`), two reads each, and their verdicts in
+  batches. Past that it is refused (422) before anything is stored, and the
+  reviewer gives the verdict on what they approved. Nothing is lost: Y cannot
+  land where review is required, and neither can a copy that names it.
+- **The error code** is `invalid`, not `needs_review`: clients answer the
+  second by asking for a review, which cannot help.
 - **What it does not do.** Someone who leaves an origin out still sheds its
   rejection, as accepted above: the hints are the author's. This closes the
   accident only.

@@ -67,6 +67,11 @@ struct LineageFile {
 /// Most candidates with reviews one judgement compares (ADR 0085).
 pub const MAX_CARRY_CHECKS: usize = 16;
 
+/// Most origins a rejection or withdrawal takes approvals back from. Far
+/// past what a land reads, since an approval left on one stays live, but
+/// bounded: a client writes the origins, and each costs two reads.
+pub const MAX_TAKE_BACK_ORIGINS: usize = 1024;
+
 /// More origins than one judgement reads. One left out could hold a
 /// rejection, so nothing carries and a land is refused (ADR 0085).
 #[derive(Clone, Copy)]
@@ -333,6 +338,10 @@ impl ReviewService {
     /// A changeset with neither but recorded as a server-made rebase of one
     /// that has some reports those, with `via` naming the original: they do
     /// not count, since the copy does not reproduce their change.
+    ///
+    /// With more origins than a judgement reads ([`TooManyOrigins`]) only
+    /// `id`'s own reviews are listed, and nothing says so: this answers what
+    /// was said, never whether `id` is approved. `status` gives the refusal.
     pub async fn describe(&self, repo: &Repo, id: ChangesetId) -> Result<ReviewsResponse> {
         let mut seen = CarryCache::default();
         let mut own = self.entries_for(repo, id, &mut seen).await?;
@@ -518,6 +527,33 @@ impl ReviewService {
         Ok(Ok(out))
     }
 
+    /// The origins a verdict on `id` may take approvals back from: none for
+    /// an approval, else all of them, past the 64 a land reads. Asked before
+    /// the verdict is stored: with more than [`MAX_TAKE_BACK_ORIGINS`] the
+    /// verdict is refused, since it could leave an approval live unsaid.
+    /// Nothing is lost by that: `id` names too many origins to land where
+    /// review is required, so no verdict on it decides anything.
+    pub async fn take_back_origins(
+        &self,
+        repo: &Repo,
+        id: ChangesetId,
+        verdict: Verdict,
+    ) -> Result<Vec<ChangesetId>> {
+        if verdict == Verdict::Approve {
+            return Ok(Vec::new());
+        }
+        let (origins, more) = repo.carry_walk_to(id, MAX_TAKE_BACK_ORIGINS).await?;
+        if more {
+            return Err(Error::Policy(format!(
+                "changeset {id} names more than {MAX_TAKE_BACK_ORIGINS} origins \
+                 (`{EXTRA_REBASED_FROM}`, and theirs in turn), so an approval of yours on one \
+                 of them could be missed; it cannot land where review is required, so give the \
+                 verdict on the changesets you approved instead"
+            )));
+        }
+        Ok(origins)
+    }
+
     /// After `reviewer` rejects or withdraws on `id`, the same verdict on
     /// each candidate whose approval by them would carry to `id`. Otherwise
     /// a later copy naming only that candidate would carry the approval the
@@ -527,24 +563,23 @@ impl ReviewService {
     /// The verdict being posted is the reviewer's newest word whatever the
     /// clocks say, so an approval stamped later (skewed servers, a clock
     /// stepped back) is still taken back, and the row written is stamped no
-    /// earlier than it so the judge never ranks it below. Not capped: every
-    /// approval left would stay live, and the hint walk bounds the work.
+    /// earlier than it so the judge never ranks it below. `origins` is what
+    /// [`Self::take_back_origins`] found.
     pub async fn take_back(
         &self,
         repo: &Repo,
         id: ChangesetId,
+        origins: &[ChangesetId],
         review: &Review,
         via: &str,
     ) -> Result<Vec<ChangesetId>> {
-        if review.verdict == Verdict::Approve {
-            return Ok(Vec::new());
-        }
+        let mut theirs = repo
+            .reviews_by(origins, std::slice::from_ref(&review.reviewer))
+            .await?;
         let mut written = Vec::new();
-        for from in repo.carry_candidates(id).await? {
-            let theirs = match repo.get_review(from, &review.reviewer).await {
-                Ok(Some(r)) => r,
-                Ok(None) | Err(Error::Encoding(_)) => continue,
-                Err(e) => return Err(e),
+        for &from in origins {
+            let Some(theirs) = theirs.remove(&from).and_then(|mut r| r.pop()) else {
+                continue;
             };
             if theirs.verdict != Verdict::Approve {
                 continue;
@@ -595,12 +630,15 @@ impl ReviewService {
     /// head of `target_ref` as the land policy judges it, with its own
     /// reviews and any carried from an origin it reproduces (ADR 0085).
     /// `on_refs` are the refs to report as already holding `id`, among
-    /// `target_ref` and `policy_refs`.
+    /// `target_ref` and `policy_refs`. `refused` is set only where a land on
+    /// `target_ref` would be refused: `requires_review` says the ref needs
+    /// reviews at all.
     pub async fn status(
         &self,
         repo: &Repo,
         id: ChangesetId,
         target_ref: &str,
+        requires_review: bool,
         policy_refs: &[String],
     ) -> Result<ReviewStatusResponse> {
         repo.get_changeset(id).await?;
@@ -622,8 +660,11 @@ impl ReviewService {
             refs.extend(policy_refs.iter().filter(|r| *r != target_ref).cloned());
             repo.refs_holding(id, &refs).await?
         };
-        // A changeset already on a ref has nothing left to refuse.
-        let refused = if on_refs.is_empty() {
+        // A changeset already on the target has nothing left to refuse. On
+        // another ref only (a release branch) a land on the target is still
+        // judged.
+        let landed = on_refs.iter().any(|r| r == target_ref);
+        let refused = if requires_review && !landed {
             bad_owners_text(repo, id).await?.or(unread)
         } else {
             None
@@ -720,6 +761,10 @@ impl LandPolicy for RequireReview {
         self.refs.contains(target_ref)
     }
 
+    fn requires_review(&self, target_ref: &str) -> bool {
+        self.applies_to(target_ref)
+    }
+
     /// Owners come from the head's tree, so a decision is only good for it.
     fn depends_on_head(&self) -> bool {
         true
@@ -743,6 +788,8 @@ impl LandPolicy for RequireReview {
                 .service
                 .judge(repo, *id, target_ref, &mut owners, &mut seen, None)
                 .await?;
+            // Coded `invalid`, not `needs_review`: asking for a review, which
+            // is what clients do with that code, cannot help here.
             if let Some(why) = unread {
                 tracing::info!(%id, target_ref, "land refused: too many origins");
                 return Err(Error::Policy(why));

@@ -598,6 +598,16 @@ impl Repo {
     /// [`Self::carry_candidates`], and whether there are more than it names.
     /// A judgement must know: one it does not read may hold a rejection.
     pub async fn carry_walk(&self, id: ChangesetId) -> Result<(Vec<ChangesetId>, bool)> {
+        self.carry_walk_to(id, MAX_CARRY_CANDIDATES).await
+    }
+
+    /// [`Self::carry_walk`] naming at most `limit`, for a caller that must
+    /// reach further than a judgement does.
+    pub async fn carry_walk_to(
+        &self,
+        id: ChangesetId,
+        limit: usize,
+    ) -> Result<(Vec<ChangesetId>, bool)> {
         let mut out = Vec::new();
         let mut seen = HashSet::from([id]);
         let mut queue = VecDeque::from([id]);
@@ -616,7 +626,7 @@ impl Repo {
             let origin = self.rebased_origin(cur).await?;
             for c in origin.into_iter().chain(named) {
                 if seen.insert(c) {
-                    if out.len() == MAX_CARRY_CANDIDATES {
+                    if out.len() == limit {
                         return Ok((out, true));
                     }
                     out.push(c);

@@ -249,8 +249,12 @@ impl Api {
     }
 
     async fn status(&self, id: ChangesetId) -> ReviewStatusResponse {
+        self.status_on(id, "main").await
+    }
+
+    async fn status_on(&self, id: ChangesetId, target: &str) -> ReviewStatusResponse {
         let r = self
-            .get(&format!("/v1/changesets/{id}/review-status"))
+            .get(&format!("/v1/changesets/{id}/review-status?ref={target}"))
             .await;
         assert_eq!(
             r.status,
@@ -262,12 +266,16 @@ impl Api {
     }
 
     async fn land(&self, id: ChangesetId, who: &str) -> Reply {
+        self.land_on(id, "main", who).await
+    }
+
+    async fn land_on(&self, id: ChangesetId, target: &str, who: &str) -> Reply {
         self.post(
             "/v1/land",
             who,
             &LandRequest {
                 changeset: id,
-                target_ref: "main".into(),
+                target_ref: target.into(),
                 create: None,
                 land_id: None,
             },
@@ -2227,10 +2235,148 @@ async fn a_changeset_rebased_too_often_is_refused() {
     }
 }
 
+/// Status names a refusal exactly where a land gives it: judged for the
+/// target, whatever other ref already holds the changeset, and not at all
+/// for a ref that requires no review.
+#[tokio::test]
+async fn status_refuses_for_origins_only_where_the_land_does() {
+    let api = Api::with(r#"{"refs":["main","release"]}"#);
+    let base = api.seed_main(&[("a", Some("1\n"))]).await;
+    let change = [("a", Some("2\n"))];
+    // The origins need not be stored to be counted.
+    let hint: Vec<String> = (0..65).map(|i| format!("{i:064x}")).collect();
+    let many = api
+        .commit_from(&[base], &change, Some(&hint.join(",")))
+        .await;
+    api.approve(many, "bob").await;
+    let refs = api.repo.meta();
+    assert!(refs.cas_ref("release", None, Some(many)).await.unwrap());
+    assert!(refs.cas_ref("dev", None, Some(base)).await.unwrap());
+
+    // On `release` already, not on `main`: a land on `main` is judged.
+    let s = api.status_on(many, "main").await;
+    assert_eq!(s.on_refs, ["release"]);
+    let r = api.land_on(many, "main", "mallory").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(r.error().contains("64 origins"), "{}", r.error());
+    assert_eq!(s.refused, Some(r.error()));
+    assert!(!s.approved);
+
+    // Nothing is left to refuse on the ref that holds it.
+    let s = api.status_on(many, "release").await;
+    assert_eq!((s.refused, s.approved), (None, true));
+
+    // `dev` requires no review: the land goes through and status agrees.
+    let s = api.status_on(many, "dev").await;
+    assert_eq!((s.refused, s.approved), (None, true));
+    let r = api.land_on(many, "dev", "mallory").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+}
+
+/// The same for the other refusal, a misspelled `carry` line.
+#[tokio::test]
+async fn status_refuses_for_an_owners_line_only_where_the_land_does() {
+    let api = Api::with(r#"{"refs":["main","release"]}"#);
+    let base = api.seed_main(&[("a", Some("1\n"))]).await;
+    let typo = api
+        .commit(&[base], &[("OWNERS", Some("carry identically\n"))])
+        .await;
+    api.approve(typo, "bob").await;
+    let refs = api.repo.meta();
+    assert!(refs.cas_ref("release", None, Some(typo)).await.unwrap());
+    assert!(refs.cas_ref("dev", None, Some(base)).await.unwrap());
+
+    let s = api.status_on(typo, "main").await;
+    let r = api.land_on(typo, "main", "mallory").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(s.refused, Some(r.error()));
+    assert!(!s.approved);
+
+    let s = api.status_on(typo, "dev").await;
+    assert_eq!((s.refused, s.approved), (None, true));
+    let r = api.land_on(typo, "dev", "mallory").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+}
+
+/// A rejection or withdrawal reaches an approval behind more origins than a
+/// land reads, so no later copy that names only that one carries it.
+#[tokio::test]
+async fn a_verdict_takes_back_an_approval_past_the_origins_a_land_reads() {
+    for (chain, verdict, rule) in [
+        (true, Verdict::Reject, "rejected"),
+        (true, Verdict::Withdrawn, "pending"),
+        (false, Verdict::Reject, "rejected"),
+    ] {
+        let api = Api::with(POLICY);
+        let base = api.seed_main(&[("a", Some("1\n"))]).await;
+        let change = [("a", Some("2\n"))];
+        let approved = api.commit(&[base], &change).await;
+        api.approve(approved, "alice").await;
+        // 64 others between the approved one and `last`.
+        let last = if chain {
+            let mut tip = approved;
+            for _ in 0..65 {
+                tip = api
+                    .commit_from(&[base], &change, Some(&tip.to_string()))
+                    .await;
+            }
+            tip
+        } else {
+            let mut hint: Vec<String> = (0..64).map(|i| format!("{i:064x}")).collect();
+            hint.push(approved.to_string());
+            api.commit_from(&[base], &change, Some(&hint.join(",")))
+                .await
+        };
+        let (named, more) = api.repo.carry_walk(last).await.unwrap();
+        assert!(more && !named.contains(&approved), "past the limit");
+
+        let r = api.review(last, "alice", verdict).await;
+        assert_eq!(r.status, StatusCode::OK);
+        assert_eq!(r.json::<AddReviewResponse>().taken_back, [approved]);
+        let later = api
+            .commit_from(&[base], &change, Some(&format!("{approved},junk")))
+            .await;
+        assert_eq!(rules(&api.status(later).await), [("a", rule)]);
+        let r = api.land(later, "mallory").await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+}
+
+/// Past what taking back reads the verdict is refused and nothing of it is
+/// stored, rather than leaving an approval live without a word. An approval
+/// takes nothing back and is kept.
+#[tokio::test]
+async fn a_verdict_that_could_miss_an_approval_is_refused_whole() {
+    let max = leep_server::review::MAX_TAKE_BACK_ORIGINS;
+    let api = Api::with(POLICY);
+    let base = api.seed_main(&[("a", Some("1\n"))]).await;
+    let mut hint: Vec<String> = (0..max).map(|i| format!("{i:064x}")).collect();
+    let at = api
+        .commit_from(&[base], &[("a", Some("2\n"))], Some(&hint.join(",")))
+        .await;
+    let r = api.review(at, "alice", Verdict::Reject).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+
+    hint.push(format!("{max:064x}"));
+    let over = api
+        .commit_from(&[base], &[("a", Some("2\n"))], Some(&hint.join(",")))
+        .await;
+    api.approve(over, "alice").await;
+    for verdict in [Verdict::Reject, Verdict::Withdrawn] {
+        let r = api.review(over, "alice", verdict).await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(r.error().contains("1024 origins"), "{}", r.error());
+    }
+    let kept = api.repo.get_review(over, "alice").await.unwrap().unwrap();
+    assert_eq!(kept.verdict, Verdict::Approve);
+    let r = api.land(over, "mallory").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "so it is moot");
+}
+
 #[tokio::test]
 async fn a_reject_takes_back_every_approved_copy_it_names() {
-    // More approved copies than the carry comparison cap: taking back is
-    // not capped, so none of them is left to carry the approval.
+    // More approved copies than a judgement compares: taking back reads
+    // past that, so none of them is left to carry the approval.
     let c = carry_setup().await;
     let mut copies = Vec::new();
     for i in 0..17 {
