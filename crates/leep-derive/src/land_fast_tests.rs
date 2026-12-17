@@ -232,7 +232,10 @@ async fn a_restricted_merge_matches_the_full_merge() {
             r.root_tree(ours).await.unwrap(),
             r.root_tree(theirs).await.unwrap(),
         );
-        let got = r.merge_trees(b, o, t).await.unwrap();
+        let got = r
+            .merge_trees(b, o, t, &crate::text_merge::MergeWork::new())
+            .await
+            .unwrap();
         let want = r.merge_trees_full(b, o, t).await.unwrap();
         assert_eq!(got.changes, want.changes, "seed {seed}");
         assert_eq!(got.conflicts, want.conflicts, "seed {seed}");

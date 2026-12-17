@@ -7,6 +7,7 @@ use leep_core::api::{LandResponse, MergeResponse, RebaseResponse};
 use leep_core::ChangesetId;
 
 use crate::tests::{commit, merge_req, repo, text};
+use crate::text_merge::MergeWork;
 use crate::{ConflictPolicy, Repo};
 
 type Files<'a> = &'a [(&'a str, Option<&'a str>)];
@@ -36,7 +37,7 @@ async fn merged_everywhere(
     for &policy in policies {
         let r = repo();
         let (o, t) = sides(&r, base, ours, theirs).await;
-        match r.rebase_as(t, o, policy).await.unwrap() {
+        match r.rebase_as(t, o, policy, &MergeWork::new()).await.unwrap() {
             RebaseResponse::Rebased { id } => {
                 answers.push((policy.name(), text(&r, id, path).await))
             }

@@ -896,6 +896,7 @@ impl Repo {
             .replay_limit_us
             .store(us, std::sync::atomic::Ordering::Relaxed);
         metrics::counter!("leep_land_batch_closed_early_total").increment(0);
+        metrics::counter!("leep_text_merges_refused_total").increment(0);
         self
     }
 

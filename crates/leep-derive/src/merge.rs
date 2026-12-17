@@ -12,7 +12,7 @@ use leep_core::{
 };
 
 use crate::changeset_gc::RescueBy;
-use crate::text_merge::{merge3, DEFAULT_MARKER_LEN};
+use crate::text_merge::{merge3_async, MergeWork, TooCostly, DEFAULT_MARKER_LEN};
 use crate::{ConflictPolicy, Repo};
 
 /// Result of merging `theirs` into `ours`: `changes` are relative to `ours`.
@@ -77,6 +77,17 @@ fn virtual_file(
     })
 }
 
+/// The answer when the text merge of `path` was refused. Not a conflict: the
+/// server did not look whether the two sides disagree.
+fn too_costly(path: &RepoPath) -> Error {
+    metrics::counter!("leep_text_merges_refused_total").increment(1);
+    Error::Invalid(format!(
+        "cannot merge {path}: both sides changed it and their versions differ in too many \
+         lines for the server to merge; make one side's change again on top of the other \
+         side's version of the file"
+    ))
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -100,6 +111,7 @@ impl Repo {
         base: &Option<FileInfo>,
         ours: &Option<FileInfo>,
         theirs: &Option<FileInfo>,
+        work: &MergeWork,
     ) -> Result<Resolved> {
         if same(ours, theirs) || same(theirs, base) {
             return Ok(Resolved::Keep);
@@ -138,7 +150,10 @@ impl Repo {
             let (Some(b), Some(ot), Some(th)) = (b, ot, th) else {
                 return Ok(Resolved::Conflict(None));
             };
-            match merge3(&b, &ot, &th, DEFAULT_MARKER_LEN) {
+            let merged = merge3_async(b, ot, th, DEFAULT_MARKER_LEN, work)
+                .await?
+                .map_err(|TooCostly| too_costly(&o.path))?;
+            match merged {
                 // A merge result the blob store would refuse (ADR 0041) is
                 // left to the caller to resolve.
                 Ok(merged) if leep_core::hash::is_object_preimage(merged.as_bytes()) => {
@@ -244,8 +259,9 @@ impl Repo {
         base: Hash,
         ours: Hash,
         theirs: Hash,
+        work: &MergeWork,
     ) -> Result<TreeMerge> {
-        self.merge_trees_as(base, ours, theirs, ConflictPolicy::Merge)
+        self.merge_trees_as(base, ours, theirs, ConflictPolicy::Merge, work)
             .await
     }
 
@@ -258,6 +274,7 @@ impl Repo {
         ours: Hash,
         theirs: Hash,
         policy: ConflictPolicy,
+        work: &MergeWork,
     ) -> Result<TreeMerge> {
         let theirs_diff = self.diff_trees(base, theirs, "").await?;
         let paths: Vec<&RepoPath> = theirs_diff.iter().map(|e| &e.path).collect();
@@ -266,7 +283,8 @@ impl Repo {
         } else {
             self.files_at(ours, &paths).await?
         };
-        self.resolve_merge(ours, theirs_diff, ours_at, policy).await
+        self.resolve_merge(ours, theirs_diff, ours_at, policy, work)
+            .await
     }
 
     /// [`Repo::merge_trees`] the way it was before it read `ours` only at
@@ -290,8 +308,14 @@ impl Repo {
             .iter()
             .filter_map(|e| Some((e.path.clone(), ours_diff.get(&e.path)?.clone())))
             .collect();
-        self.resolve_merge(ours, theirs_diff, ours_at, ConflictPolicy::Merge)
-            .await
+        self.resolve_merge(
+            ours,
+            theirs_diff,
+            ours_at,
+            ConflictPolicy::Merge,
+            &MergeWork::new(),
+        )
+        .await
     }
 
     /// Resolve each entry of `theirs_diff` against `ours`' file at its path
@@ -302,6 +326,7 @@ impl Repo {
         theirs_diff: Vec<DiffEntry>,
         mut ours_at: HashMap<RepoPath, Option<FileInfo>>,
         policy: ConflictPolicy,
+        work: &MergeWork,
     ) -> Result<TreeMerge> {
         let mut changes = BTreeMap::new();
         let mut conflicts = Vec::new();
@@ -323,7 +348,7 @@ impl Repo {
                 });
                 continue;
             }
-            match self.resolve3(&e.old, &our_info, &e.new).await? {
+            match self.resolve3(&e.old, &our_info, &e.new, work).await? {
                 Resolved::Keep => {}
                 Resolved::Set(c) => {
                     changes.insert(e.path.clone(), c);
@@ -400,28 +425,30 @@ impl Repo {
         ours: ChangesetId,
         theirs: ChangesetId,
     ) -> Result<TreeMerge> {
-        self.merge_changesets_at(ours, theirs, 0).await
+        self.merge_changesets_at(ours, theirs, 0, &MergeWork::new())
+            .await
     }
 
     /// [`Repo::merge_changesets`] as the `depth`th nested merge of bases
     /// (see [`Repo::reconcile_bases`]).
-    fn merge_changesets_at(
-        &self,
+    fn merge_changesets_at<'a>(
+        &'a self,
         ours: ChangesetId,
         theirs: ChangesetId,
         depth: usize,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TreeMerge>> + Send + '_>> {
+        work: &'a MergeWork,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TreeMerge>> + Send + 'a>> {
         Box::pin(async move {
             let bases = self.merge_bases(ours, theirs).await?;
             let (ours, theirs) = (self.root_tree(ours).await?, self.root_tree(theirs).await?);
             let first = self.tree_or_empty(bases.first().copied()).await?;
-            let mut m = self.merge_trees(first, ours, theirs).await?;
+            let mut m = self.merge_trees(first, ours, theirs, work).await?;
             if bases.len() > 1 {
                 let mut trees = vec![first];
                 for &b in &bases[1..] {
                     trees.push(self.root_tree(b).await?);
                 }
-                self.reconcile_bases(&bases, &trees, ours, theirs, &mut m, depth)
+                self.reconcile_bases(&bases, &trees, ours, theirs, &mut m, depth, work)
                     .await?;
             }
             Ok(m)
@@ -441,6 +468,7 @@ impl Repo {
     /// common case of a file one side never touched after both lines merged
     /// the same work at different points. `bases` are the root trees of the
     /// changesets `base_ids`.
+    #[allow(clippy::too_many_arguments)]
     async fn reconcile_bases(
         &self,
         base_ids: &[ChangesetId],
@@ -449,6 +477,7 @@ impl Repo {
         theirs: Hash,
         m: &mut TreeMerge,
         depth: usize,
+        work: &MergeWork,
     ) -> Result<()> {
         let mut disputed: BTreeSet<RepoPath> = BTreeSet::new();
         for &b in &bases[1..] {
@@ -477,7 +506,7 @@ impl Repo {
             let mut outcome = None;
             let mut agree = true;
             for at in &bases_at {
-                let end = match self.resolve3(&at[&path], o, t).await? {
+                let end = match self.resolve3(&at[&path], o, t, work).await? {
                     Resolved::Keep => Some(key(o)),
                     Resolved::Set(FileChange::Modify { content, kind, .. }) => {
                         Some(Some((content, kind)))
@@ -504,7 +533,7 @@ impl Repo {
             if base_ids.len() == 2 && depth < MAX_VIRTUAL_DEPTH {
                 if virtual_base.is_none() {
                     virtual_base = Some(
-                        self.merge_changesets_at(base_ids[0], base_ids[1], depth + 1)
+                        self.merge_changesets_at(base_ids[0], base_ids[1], depth + 1, work)
                             .await?,
                     );
                 }
@@ -619,7 +648,8 @@ impl Repo {
 
     /// Replay `cs`'s changes (relative to its first parent) onto `onto`.
     pub async fn rebase(&self, cs: ChangesetId, onto: ChangesetId) -> Result<RebaseResponse> {
-        self.rebase_as(cs, onto, ConflictPolicy::Merge).await
+        self.rebase_as(cs, onto, ConflictPolicy::Merge, &MergeWork::new())
+            .await
     }
 
     /// [`Repo::rebase`] with `policy` deciding same-path overlaps.
@@ -628,6 +658,7 @@ impl Repo {
         cs: ChangesetId,
         onto: ChangesetId,
         policy: ConflictPolicy,
+        work: &MergeWork,
     ) -> Result<RebaseResponse> {
         // The copy's link names `cs`, and its parent is `onto`.
         self.rescue_changesets(&[cs, onto], RescueBy::Create)
@@ -646,6 +677,7 @@ impl Repo {
                 self.root_tree(onto).await?,
                 self.root_tree(cs).await?,
                 policy,
+                work,
             )
             .await?;
         if !m.conflicts.is_empty() {

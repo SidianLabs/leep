@@ -3380,6 +3380,7 @@ fn run_two_agents_sessions(stores: &Stores, root: &Path) {
     // the land says so.
     let said = run_b(&["land"]);
     assert!(said.contains("Session b-1 ends with this land"), "{said}");
+    assert!(said.contains("your next commit starts it again"), "{said}");
     let mut live = Vec::new();
     for _ in 0..100 {
         let who = client.json(&a, &["who", "src/auth"]);

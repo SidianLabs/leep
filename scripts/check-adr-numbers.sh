@@ -17,7 +17,11 @@
 # if one of them has the number of an ADR in this tree under another name.
 # Run it before landing a change that adds an ADR: it catches the clash while
 # both changes are still in review, before the second reaches BASE. The
-# working copy's own target ref is skipped. Clashes between two other refs
+# working copy's own target ref is skipped, and so is a ref BASE already
+# contains: its ADRs landed, and one that was renumbered since is no clash.
+# After a squash BASE does not contain the ref, so an ADR also counts as
+# landed when this tree has it under another number with the same text below
+# the heading. Clashes between two other refs
 # are printed as warnings; they are for those refs to settle. It ends with the
 # next number no tree has taken: use it for a new ADR.
 set -euo pipefail
@@ -81,16 +85,23 @@ for tool in leep jq; do
   command -v "$tool" >/dev/null 2>&1 || { echo "error: --refs needs $tool on the PATH" >&2; exit 2; }
 done
 mine="$(cd "$root" && leep --json status 2>/dev/null | jq -r '.target_ref // empty')" || mine=""
-refs="$(cd "$root" && leep --json refs | jq -r '.refs | keys[]' | { grep '^review/' || true; } | LC_ALL=C sort -u)" || {
+# ref<TAB>head, for every review ref.
+refs="$(cd "$root" && leep --json refs | jq -r '.refs | to_entries[] | [.key, .value] | @tsv' | { grep '^review/' || true; } | LC_ALL=C sort -u)" || {
   echo "error: could not list refs (leep --json refs)" >&2
   exit 3
 }
 # One diff per ref, eight at a time: each is a server round trip.
 work="$(mktemp -d)"
 trap 'rm -rf "$local_adrs" "$work"' EXIT
+# Every changeset in BASE's history: a ref whose head is one has landed.
+if ! (cd "$root" && leep --json log --oneline -n 1000000 "$base" 2>/dev/null | jq -r '.entries[].id') >"$work/landed"; then
+  echo "warning: could not read the history of $base; refs already in it are checked too" >&2
+  : >"$work/landed"
+fi
 i=0
-while IFS= read -r ref; do
+while IFS=$'\t' read -r ref head; do
   [ -n "$ref" ] && [ "$ref" != "$mine" ] || continue
+  if grep -qxF -- "$head" "$work/landed"; then continue; fi
   i=$((i + 1))
   (
     # jq writes the tabs and takes the ref as data: no sed, whose `\t` in a
@@ -113,12 +124,25 @@ checked="$(find "$work" -name '*.ok' | wc -l | tr -d ' ')"
 # Sorted, so the output does not depend on which diff finished first.
 theirs="$(find "$work" -name '*.ok' -exec cat {} + 2>/dev/null | LC_ALL=C sort -t "$(printf '\t')" -k3,3 -k1,2 || true)"
 
+# Whether this tree has REF's ADR under another number: same title, and the
+# same text below the heading, which holds the number.
+renumbered() { # file name, ref
+  local f text
+  for f in "$dir"/[0-9][0-9][0-9][0-9]-"${1#*-}"; do
+    [ -f "$f" ] || continue
+    text="$(cd "$root" && leep cat "$2" "docs/adr/$1" 2>/dev/null)" || return 1
+    if [ "$(tail -n +2 <<<"$text")" = "$(tail -n +2 "$f")" ]; then return 0; fi
+  done
+  return 1
+}
+
 while IFS=$'\t' read -r n name ref; do
   [ -n "$n" ] || continue
   if grep -qxF "$n"$'\t'"$name" "$local_adrs"; then
     continue # the same ADR: this tree has that ref's change, or the other way round
   fi
   if clash="$(awk -F'\t' -v n="$n" '$1 == n { print $2; exit }' "$local_adrs")" && [ -n "$clash" ]; then
+    if renumbered "$name" "$ref"; then continue; fi
     fail "ADR $n: this tree has docs/adr/$clash, and $ref adds docs/adr/$name; whichever lands on $base second must renumber"
   fi
 done <<<"$theirs"

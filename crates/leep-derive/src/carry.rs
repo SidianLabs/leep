@@ -21,13 +21,13 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 use leep_core::hash::is_object_preimage;
 use leep_core::{Error, Hash, Result};
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::OnceCell;
 
-use crate::text_merge::{longest_marker_run, merge3};
+use crate::text_merge::{longest_marker_run, merge3, merge_permits, MergeWork};
 
 /// How the judged changeset reproduces a reviewed path's change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -118,7 +118,11 @@ fn merge_texts(base: &str, ours: &str, theirs: &str) -> Texts {
     // An incomplete last line would put a marker on the same line.
     let union_ok = run <= MAX_MARKER_RUN && texts.iter().all(|t| t.is_empty() || t.ends_with('\n'));
     let len = if union_ok { (run + 1).max(7) } else { 7 };
-    match merge3(base, ours, theirs, len) {
+    // Too costly to merge: the server's rebase refuses it too.
+    let Ok(merged) = merge3(base, ours, theirs, len, &MergeWork::new()) else {
+        return Texts::Neither;
+    };
+    match merged {
         // The blob store refuses these (ADR 0041); the server's rebase
         // leaves them to the client.
         Ok(m) if is_object_preimage(m.as_bytes()) => Texts::Neither,
@@ -232,18 +236,6 @@ type Flight = Arc<OnceCell<Merged>>;
 /// Merges being computed, so a second ask for the same contents waits for
 /// the first instead of merging again.
 static FLIGHTS: Mutex<Option<HashMap<[Hash; 3], Flight>>> = Mutex::new(None);
-
-/// Merges running at once, on blocking threads shared with other work
-/// (the filesystem blob store): half the cores, at least one.
-fn merge_permits() -> Arc<Semaphore> {
-    static PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    PERMITS
-        .get_or_init(|| {
-            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-            Arc::new(Semaphore::new((cores / 2).max(1)))
-        })
-        .clone()
-}
 
 /// The outcome for `key` (the base, ours and theirs content hashes):
 /// cached, or being computed by another caller, or computed here from the

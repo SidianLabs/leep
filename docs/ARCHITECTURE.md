@@ -1200,6 +1200,8 @@ Malformed suffixes and reflog syntax (`@{...}`) are 400, a walk past a root 404.
 **Merge**: three-way, per path, with base = `merge_base(ours, theirs)`.
 Identical changes on both sides merge trivially. Text files merge by line
 (`diffy`). Binary files and delete-vs-modify cases are returned as conflicts.
+A text merge that would cost too much CPU is refused with an error, by a price
+counted from the texts alone ([ADR 0122](adr/0122-text-merges-have-a-cost-limit.md)).
 In a criss-cross (`merge_bases` finds more than one best common ancestor),
 every path some base disagrees on is resolved against each base, and a path
 whose answers differ is a conflict, never a silent pick
