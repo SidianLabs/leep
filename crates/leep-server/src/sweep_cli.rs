@@ -219,6 +219,12 @@ fn print_condemn(r: &SweepCondemnReport) {
     );
     outln!("condemned: {}", r.condemned);
     outln!("already condemned: {}", r.already_condemned);
+    if r.unsettled > 0 {
+        outln!(
+            "rescued from a delete an earlier run left unsettled, for collect: {}",
+            r.unsettled
+        );
+    }
     outln!("reachability rows written: {}", r.reach_rows_written);
 }
 
