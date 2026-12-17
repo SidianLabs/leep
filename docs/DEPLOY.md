@@ -451,6 +451,11 @@ and any entry in the tokens file can override them, or opt out with
 | Concurrency | `--max-concurrent-per-token` / `LEEP_MAX_CONCURRENT_PER_TOKEN` | `concurrency` | Requests in flight, reads and writes together. More are refused, not queued. |
 | Body size | `--read-max-body-bytes` / `LEEP_READ_MAX_BODY_BYTES` (read tokens only; default 1 MiB) | `max_body` | Largest request body in bytes. `--max-body-bytes` still caps everyone. |
 
+Signed tokens (GitHub logins, and the agents `leep agent spawn` makes) have no
+entry of their own, so each one gets the server-wide defaults, in a budget of
+its own: it does not share its parent's, and an entry's overrides do not pass
+to the agents it spawns.
+
 A token that sets `rate` but not `burst` uses `--rate-burst` if given, else its
 rate rounded up. Bad values (zero, negative, a burst without a rate, a read body
 limit without a tokens file) stop the server at startup with a message naming
