@@ -106,7 +106,8 @@ pub struct RestoreArgs {
     /// metadata store is still empty.
     #[arg(long)]
     resume: bool,
-    /// Restore a snapshot whose backup-time check found problems or was skipped.
+    /// Restore a snapshot whose backup-time check found problems or was
+    /// skipped, without a `backup-verify` that passed since.
     #[arg(long)]
     accept_failed_check: bool,
     /// Skip the check of the restored stores.
@@ -437,6 +438,7 @@ async fn restore_inner(
     if source_url == blobs {
         anyhow::bail!("the backup's blob store is the destination blob store; refusing");
     }
+    let source_location = backup::blobs_location(&dir, &source_url);
     let source = leep_store::open_blob_store(&source_url).context("opening the backup blobs")?;
     let target = leep_store::open_blob_store(blobs).context("opening the blob store")?;
     let source_packs = leep_store::open_pack_files(&source_url)?;
@@ -455,6 +457,7 @@ async fn restore_inner(
             target_blobs: target,
             target_packs,
             source_blobs: Some(source),
+            source_location,
             source_packs,
             force: args.force,
             resume: args.resume,
@@ -569,6 +572,7 @@ async fn verify_backup_inner(args: VerifyBackupArgs) -> anyhow::Result<i32> {
             from: args.from,
             snapshot: args.snapshot,
             blobs,
+            blobs_location: backup::blobs_location(&dir, &url),
             rehash: args.rehash,
             max_problems: args.max_problems,
         },
@@ -580,6 +584,13 @@ async fn verify_backup_inner(args: VerifyBackupArgs) -> anyhow::Result<i32> {
     } else {
         EXIT_PROBLEMS
     };
+    if let Some(e) = &o.not_recorded {
+        eprintln!(
+            "warning: the backup is good, but that could not be recorded in {}: {e}. `restore` \
+             still needs --accept-failed-check if this snapshot was taken with --no-check",
+            dir.display()
+        );
+    }
     if args.json {
         outln!(
             "{}",

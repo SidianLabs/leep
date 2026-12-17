@@ -195,6 +195,15 @@ With `--no-blobs` the check runs against the source blobs (the strongest thing
 available), and `backup-verify --blobs-from URL` is run again after the blobs
 have been copied by whatever tool does it.
 
+*Amended 2026-12-17:* a `backup-verify` that passes writes `verified.json`
+beside the manifest, naming the metadata file's hash and the blobs it checked,
+and `restore` from those blobs then accepts the snapshot even if the
+backup-time check was skipped or failed: it is the same check, made later.
+Before, backups taken with `--no-check` could be restored only with
+`--accept-failed-check`, however often `backup-verify` had passed. A later
+`backup-verify` that fails withdraws the record. A backup on a medium that
+cannot be written still verifies (exit 0, with a warning).
+
 **Restore is a recovery from a crash.** The GC rows in a snapshot are state
 that ADR 0012 already makes safe to resume from: a restored store is a store
 whose servers all died at T0. Condemnations compare GC-host timestamps with
@@ -211,8 +220,8 @@ GC will not delete anything for `--grace` after a restore.
    manifest, and refuse: a manifest format newer than the binary; a metadata
    schema newer than the binary (ADR 0023, "restore it with a newer
    leep-server"); a `meta.db` whose BLAKE3 or size differs from the manifest; a
-   snapshot whose backup-time check failed or was skipped, unless
-   `--accept-failed-check`.
+   snapshot whose backup-time check failed or was skipped, unless a
+   `backup-verify` of it passed since or `--accept-failed-check` is given.
 2. Refuse a non-empty target before writing anything: metadata that holds any
    changeset, ref, derived row or ref log entry unless `--force`; a non-empty
    blob store unless `--force`, or `--resume` when the metadata is still empty

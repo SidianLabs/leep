@@ -1966,7 +1966,7 @@ The metric is written by `leep-server backup --metrics-file` and served by
 node_exporter's textfile collector. It moves only when a backup is sealed *and*
 its check passes or was skipped: unchecked (`--no-check`) runs count, shown by
 `leep_backup_last_run_checked 0`. `restore` refuses an unchecked snapshot
-unless given `--accept-failed-check`, so if every backup skips the check this
+until a `backup-verify` of it passes (or with `--accept-failed-check`), so if every backup skips the check this
 alert does not track a recovery point restore accepts by default; alert on
 `leep_backup_last_checked_success_timestamp_seconds` instead (it moves only
 when the check ran and passed). A run that exits 2 (nothing sealed) or 3 (sealed, but this file could not be
@@ -2044,10 +2044,9 @@ closure check found problems (the run exits 1). A run with `--no-check` is not a
 failure: it exits 0, writes `leep_backup_last_run_ok 1` and
 `leep_backup_last_run_checked 0`, and does not fire this alert unless you added
 `or leep_backup_last_run_checked == 0` to the rule. **Ticket**, same
-day. That snapshot is not proven restorable and `restore` refuses it: `this
-snapshot's closure check failed (N problem(s): ...); a restore from it would not
-verify. Restore an earlier snapshot, or pass --accept-failed-check` (or `was
-skipped`).
+day. That snapshot is not proven restorable and `restore` refuses it (`this
+snapshot's closure check failed (N problem(s): ...)`, or `was skipped`) until a
+`backup-verify` of it passes.
 
 **Impact.** None for users. Your recovery point is the last snapshot that passed,
 which may be older than you think; a failed check usually means the source stores
