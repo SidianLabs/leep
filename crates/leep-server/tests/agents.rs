@@ -830,7 +830,7 @@ async fn rebase_onto_is_held_to_the_path_scope() {
     assert_ne!(r.status, StatusCode::FORBIDDEN, "{}", r.body);
 }
 
-/// A path scope holds for a root and everything it spawns (ADR 0125): what
+/// A path scope holds for a root and everything it spawns (ADR 0126): what
 /// another identity of the caller's root created counts as the caller's
 /// own, until a ref holds it.
 #[tokio::test]

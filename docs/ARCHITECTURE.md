@@ -1781,7 +1781,7 @@ Revocation is the tokens file's `signed.revoked` list; the
 `agent_identities` table of migration 0012 is no longer used. Ref patterns are enforced at land, ref CAS and checks post; path
 scopes at land and ref CAS, over the changesets created under the
 caller's root, so a scope holds for a root and everything it spawns
-([ADR 0125](adr/0125-path-scopes-hold-for-a-root.md)). Spawns and revokes are `agent.*` events.
+([ADR 0126](adr/0126-path-scopes-hold-for-a-root.md)). Spawns and revokes are `agent.*` events.
 
 **Signed changesets** ([ADR 0010](adr/0010-signed-changesets.md)). A changeset's
 id covers its whole encoding, so a signature cannot live inside it. Ed25519

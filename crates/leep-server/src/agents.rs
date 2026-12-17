@@ -126,7 +126,7 @@ pub(crate) fn ref_scope(who: Option<&auth::Principal>, name: &str, verb: &str) -
 
 /// The refusal when a changeset created under `who`'s root, among those
 /// `tip` brings, changes a path outside `who`'s path scopes (ADR 0112): a
-/// scope must hold for a root and everything it spawns (ADR 0125). Walks
+/// scope must hold for a root and everything it spawns (ADR 0126). Walks
 /// back from `tip` through those changesets and stops at any other root's:
 /// work already on the server, which this caller did not write. A path a
 /// merge takes unchanged from one of its other parents was not written by

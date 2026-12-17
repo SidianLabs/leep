@@ -1,4 +1,4 @@
-# 0125. A path scope holds for a root and everything it spawns
+# 0126. A path scope holds for a root and everything it spawns
 Status: Accepted
 Date: 2026-12-17
 
