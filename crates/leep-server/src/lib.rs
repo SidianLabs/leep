@@ -1469,6 +1469,11 @@ async fn rebase_onto(
     body: Bytes,
 ) -> ApiResult<Response> {
     let req: RebaseOntoRequest = parse_json(&body)?;
+    // The new base joins the ref's history; its own changesets passed when
+    // they landed (ADR 0112).
+    if let Some(refused) = agents::path_scope(&repo, who.as_ref(), req.onto).await? {
+        return Ok(refused);
+    }
     let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     let actor = who.as_ref().map(|p| p.name.as_str());
     let Some(Extension(coordination)) = coordination.filter(|_| repo.land_coordinator().is_some())
