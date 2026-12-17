@@ -210,58 +210,88 @@ fn every_refusal_comes_before_anything_is_made() {
 }
 
 #[test]
-fn a_moved_target_is_refused_and_leaves_the_working_copy() {
+fn a_target_that_moved_on_keeps_its_changes() {
+    let env = Env::new();
+    let root = env.head("main");
+    env.write("a.txt", "a2\n");
+    let tip = env.commit("one");
+    let main = env.mock.seed(Some(root), &[("b.txt", "b\n", REG)], &[]);
+
+    // `--exact` lands only the tree that was checked.
+    let before = env.made();
+    let out = env.run(&[&SQUASH[..], &["--exact"]].concat());
+    assert_eq!(out.status.code(), Some(5));
+    assert!(text(&out.stderr).contains("`leep merge main`"));
+    assert_eq!((env.head("main"), env.made()), (main, before));
+    assert_eq!(env.base(), format!("review/x {tip}"));
+
+    let out = env.run(&SQUASH);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    let landed = env.head("main");
+    let short = |id: ChangesetId| id.to_string()[..12].to_string();
+    let said = format!("from {} onto {}, as {landed}", short(root), short(main));
+    assert!(err.contains(&said), "{err}");
+    assert_eq!(env.changeset(landed).parents, [main]);
+    let paths: Vec<String> = env.files(landed).into_iter().map(|f| f.0).collect();
+    assert_eq!(paths, ["a.txt", "b.txt", "gone.txt", "run.sh"]);
+    assert_eq!(env.base(), format!("main {landed}"));
+}
+
+#[test]
+fn a_squash_that_conflicts_lands_nothing_and_writes_nothing() {
     let env = Env::new();
     env.write("a.txt", "a2\n");
     let tip = env.commit("one");
     let main = env
         .mock
-        .seed(Some(env.head("main")), &[("b.txt", "b\n", REG)], &[]);
-    let before = env.made();
+        .seed(Some(env.head("main")), &[("a.txt", "theirs\n", REG)], &[]);
     let out = env.run(&SQUASH);
-    assert_eq!(out.status.code(), Some(5));
-    assert!(text(&out.stderr).contains("`leep merge main`"));
-    assert_eq!((env.head("main"), env.made()), (main, before));
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(5), "{err}");
+    assert!(err.contains("in a.txt; nothing landed"), "{err}");
+    assert!(err.contains("`leep merge main`"), "{err}");
+    assert_eq!(env.head("main"), main);
     assert_eq!(env.base(), format!("review/x {tip}"));
 }
 
+/// Each side merged the other: from one of the two newest common changesets
+/// the branch's diff has main's change in it.
 #[test]
-fn a_target_that_moves_at_the_last_moment_is_said() {
-    // Cleanly: it lands, with a warning that the tree is another one.
+fn a_branch_and_target_that_merged_each_other_are_refused() {
     let env = Env::new();
-    env.write("a.txt", "a2\n");
-    env.commit("one");
     let root = env.head("main");
-    let race = |files| {
-        let id = env.mock.seed_on("other", Some(root), files, &[]);
-        env.mock.data.lock().unwrap().move_on_land = Some(id);
+    env.write("a.txt", "a2\n");
+    let old_tip = env.commit("one");
+    let on_main = env.mock.seed(Some(root), &[("m.txt", "m\n", REG)], &[]);
+    env.ok(&["merge", "main"]);
+    env.ok(&["land"]);
+    env.write("a.txt", "a3\n");
+    env.commit("two");
+    let merge = {
+        let mut d = env.mock.data.lock().unwrap();
+        let mut cs = d.changesets[&old_tip].clone();
+        cs.parents = vec![on_main, old_tip];
+        cs.message = "main takes the old tip".into();
+        let id = d.insert(cs);
+        d.refs.insert("main".into(), id);
         id
     };
-    race(&[("b.txt", "b\n", REG)]);
+    let before = env.made();
     let out = env.run(&SQUASH);
-    assert!(out.status.success(), "{}", text(&out.stderr));
-    let landed = env.head("main");
     let err = text(&out.stderr);
-    assert!(
-        err.contains("moved while this landed") && err.contains(&landed.to_string()),
-        "{err}"
-    );
-    assert_eq!(env.base(), format!("main {landed}"));
+    assert_eq!(out.status.code(), Some(5), "{err}");
+    assert!(err.contains("have each merged the other"), "{err}");
+    assert_eq!((env.head("main"), env.made()), (merge, before));
 
-    // With a conflict: nothing lands and no markers are written.
-    env.mock
-        .data
-        .lock()
-        .unwrap()
-        .refs
-        .insert("main".into(), root);
-    env.ok(&["switch", "review/x"]);
-    let main = race(&[("a.txt", "theirs\n", REG)]);
-    let out = env.run(&SQUASH);
-    assert_eq!(out.status.code(), Some(5));
-    assert!(text(&out.stderr).contains("conflicts in a.txt"));
-    assert_eq!(env.head("main"), main);
-    assert_eq!(env.base(), format!("review/x {}", env.head("review/x")));
+    // The way out it names.
+    env.ok(&["merge", "main"]);
+    env.ok(&["land"]);
+    env.ok(&SQUASH);
+    let cs = env.changeset(env.head("main"));
+    assert_eq!(cs.parents, [merge]);
+    let paths: Vec<&str> = cs.changes.keys().map(|p| p.as_str()).collect();
+    assert_eq!(paths, ["a.txt"]);
 }
 
 #[test]
@@ -311,7 +341,4 @@ fn a_squash_refused_for_review_is_the_one_that_lands_once_approved() {
     env.ok(&["review", "approve", &squash.to_string()]);
     env.ok(&SQUASH);
     assert_eq!(env.head("main"), squash);
-
-    // Another message is another changeset, which nobody approved.
-    env.ok(&["switch", "review/x"]);
 }

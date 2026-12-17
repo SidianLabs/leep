@@ -132,9 +132,6 @@ pub struct Data {
     /// Apply this many more lands but answer them 500, like a server killed
     /// between the two.
     pub lose_land_answers: usize,
-    /// The target ref moves here just before the next land, as when someone
-    /// else's land wins the race.
-    pub move_on_land: Option<ChangesetId>,
 }
 
 pub type Shared = Arc<Mutex<Data>>;
@@ -1219,10 +1216,7 @@ async fn merge(State(s): State<Shared>, Json(r): Json<MergeRequest>) -> Resp<Mer
 async fn land(State(s): State<Shared>, Json(r): Json<LandRequest>) -> Resp<LandResponse> {
     let key = serde_json::to_string(&(&r.target_ref, &r.land_id)).unwrap();
     let known = {
-        let mut d = s.lock().unwrap();
-        if let Some(to) = d.move_on_land.take() {
-            d.refs.insert(r.target_ref.clone(), to);
-        }
+        let d = s.lock().unwrap();
         d.land_answers.get(&key).cloned()
     };
     let resp = match known {

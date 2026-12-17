@@ -2,9 +2,11 @@
 //! tree its head has.
 //!
 //! The working copy's files are never an input. The changeset is made from
-//! the server's diff between the target's head and the branch's head, so
-//! neither a stale copy nor a moved target can slip into it, which is what
-//! the manual `reset` and `commit` steps had to guard against.
+//! the server's diff between the branch's head and its merge base with the
+//! target, and has that base as its parent. So it holds the branch's changes
+//! and nothing else, and when the target has moved on the server rebases it
+//! like any land. The manual `reset` and `commit` steps put the branch's
+//! tree on the target's head, which undid what had landed in between.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -32,6 +34,10 @@ pub struct SquashArgs {
     /// `--ref` and a message.
     #[arg(long, conflicts_with = "create")]
     pub squash: bool,
+    /// With --squash: refuse when the target has moved past what the branch
+    /// holds, so that what lands is exactly the tree you checked.
+    #[arg(long, requires = "squash")]
+    pub exact: bool,
     /// With --squash: the changeset's message; repeat for more paragraphs.
     #[arg(short, long, value_name = "MESSAGE", requires = "squash")]
     pub message: Vec<String>,
@@ -119,11 +125,10 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
         .transpose()?;
     ctx.refuse_interrupted()?;
     ctx.require_clean()?;
-    let tip = ctx
-        .wc
-        .state
-        .base
-        .ok_or_else(|| CliError::user("nothing to land: this working copy has no commits yet"))?;
+    let tip =
+        ctx.wc.state.base.ok_or_else(|| {
+            CliError::user("nothing to land: this working copy has no commits yet")
+        })?;
 
     let id = match unanswered(ctx, tip, target) {
         Some(id) => {
@@ -134,7 +139,7 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
             );
             id
         }
-        None => prepare(ctx, &branch, tip, target, &given, &cargs, key.as_ref())?,
+        None => prepare(ctx, &branch, tip, target, &given, args, key.as_ref())?,
     };
     if !ctx.json {
         eprintln!("landing {} on {target}", short(id));
@@ -159,12 +164,7 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
                 }
             }
             if *rebased && *landed != id {
-                eprintln!(
-                    "warning: {target} moved while this landed, so the server rebased it. What \
-                     landed is {landed}, not the tree of {} your checks ran on; run them on \
-                     {target}",
-                    short(tip)
-                );
+                eprintln!("{}", rebased_text(ctx, id, *landed, target, tip));
             }
             match moved {
                 Ok(()) => eprintln!(
@@ -184,11 +184,14 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
             ctx.wc.state.pending_squash = None;
             ctx.wc.save_state()?;
             let paths: Vec<&str> = conflicts.iter().map(|c| c.path.as_str()).collect();
-            Err(moved_on(
+            Err(merge_first(
+                &format!(
+                    "{branch} conflicts with what landed on {target} (now {}) in {}",
+                    short(*onto),
+                    paths.join(", ")
+                ),
                 target,
-                *onto,
                 &branch,
-                &format!(" and conflicts in {}", paths.join(", ")),
             ))
         }
     }
@@ -213,21 +216,20 @@ fn prepare(
     tip: ChangesetId,
     target: &str,
     message: &str,
-    cargs: &CommitArgs,
+    args: &SquashArgs,
     key: Option<&AuthorKey>,
 ) -> Result<ChangesetId> {
+    let cargs = &args.as_commit();
     check_at_branch_head(ctx, branch, tip)?;
     let head = ctx.client.get_ref(target)?.target.ok_or_else(|| {
         CliError::not_found(format!("ref {target} does not exist"))
             .with_hint("`leep refs` lists the refs there are")
     })?;
-    if !contained_in(ctx, head, tip)? {
-        return Err(moved_on(target, head, branch, ""));
-    }
-    let diff = ctx.client.diff(Some(&head), &tip, None)?;
+    let base = fork(ctx, branch, tip, target, head, args.exact)?;
+    let diff = ctx.client.diff(Some(&base), &tip, None)?;
     if diff.entries.is_empty() {
         return Err(CliError::nothing_to_do(format!(
-            "nothing to land: {branch} has the same files as {target}"
+            "nothing to land: {branch} changes no file"
         )));
     }
 
@@ -237,7 +239,7 @@ fn prepare(
     // A refused land (one waiting for a review) is tried again with the same
     // changeset, or the approval of it would be for nothing.
     if let Some(s) = &ctx.wc.state.pending_squash {
-        if s.tip == tip && s.target_ref == target && s.onto == head {
+        if s.tip == tip && s.target_ref == target && s.onto == base {
             let old = ctx.client.get_changeset(&s.changeset);
             if old.is_ok_and(|i| i.changeset.message == message) {
                 return Ok(s.changeset);
@@ -262,7 +264,7 @@ fn prepare(
         .collect();
     let n = changes.len();
     let id = ctx.client.create_changeset(&Changeset {
-        parents: vec![head],
+        parents: vec![base],
         author: commit::author(ctx, cargs)?,
         timestamp: snapshot::now_secs(),
         message,
@@ -290,7 +292,7 @@ fn prepare(
     ctx.wc.state.pending_squash = Some(PendingSquash {
         changeset: id,
         tip,
-        onto: head,
+        onto: base,
         target_ref: target.to_string(),
     });
     ctx.wc.save_state()?;
@@ -334,14 +336,91 @@ fn check_at_branch_head(ctx: &Ctx, branch: &str, tip: ChangesetId) -> Result<()>
     .with_hint("`leep sync` brings it in; check the result, then squash"))
 }
 
-fn moved_on(target: &str, head: ChangesetId, branch: &str, why: &str) -> CliError {
-    CliError::conflict(format!(
-        "{target} has moved to {}, which {branch} does not hold{why}; nothing landed",
-        short(head)
-    ))
-    .with_hint(format!(
+fn merge_first(why: &str, target: &str, branch: &str) -> CliError {
+    CliError::conflict(format!("{why}; nothing landed")).with_hint(format!(
         "`leep merge {target}`, `leep land --ref {branch}`, run the checks again, then squash"
     ))
+}
+
+/// Where the branch left the target: the squash's parent. Its diff from
+/// there must be the branch's own changes, so a second, equally new common
+/// changeset is refused. The branch then merged the target while the target
+/// took an older head of the branch; from that head the diff also has the
+/// target's changes, and landing them would bring back any the target has
+/// reverted since.
+fn fork(
+    ctx: &Ctx,
+    branch: &str,
+    tip: ChangesetId,
+    target: &str,
+    head: ChangesetId,
+    exact: bool,
+) -> Result<ChangesetId> {
+    let base = ctx.client.merge_base(&tip, &head)?.base.ok_or_else(|| {
+        CliError::user(format!("{branch} shares no history with {target}"))
+            .with_hint("`leep land` takes only work that started from the ref it lands on")
+    })?;
+    if base == head {
+        return Ok(base);
+    }
+    if exact {
+        let why = format!(
+            "{target} has moved to {}, which {branch} does not hold (it has {})",
+            short(head),
+            short(base)
+        );
+        return Err(merge_first(&why, target, branch));
+    }
+    let range = landing_range(&ctx.remote(), tip, target)?;
+    let own: BTreeSet<ChangesetId> = range.entries.iter().map(|e| e.id).collect();
+    let mut joins = BTreeSet::new();
+    for id in &own {
+        let info = ctx.cache.changeset(&ctx.client, id)?;
+        joins.extend(info.changeset.parents.iter().copied());
+    }
+    let mut one_base = !range.truncated;
+    for p in joins.difference(&own).filter(|p| **p != base) {
+        one_base = one_base && contained_in(ctx, *p, base)?;
+    }
+    if one_base {
+        return Ok(base);
+    }
+    let why = if range.truncated {
+        format!(
+            "{target} has moved to {}, and {branch} has more than {RANGE_CAP} changesets, too \
+             many to tell its own changes from {target}'s",
+            short(head)
+        )
+    } else {
+        format!(
+            "{branch} and {target} have each merged the other, so the changes of {branch} alone \
+             cannot be told from {target}'s"
+        )
+    };
+    Err(merge_first(&why, target, branch))
+}
+
+/// After a server rebase: what landed is not what was checked, so name all
+/// three changesets.
+fn rebased_text(
+    ctx: &Ctx,
+    id: ChangesetId,
+    landed: ChangesetId,
+    target: &str,
+    tip: ChangesetId,
+) -> String {
+    let parent = |id| {
+        let info = ctx.cache.changeset(&ctx.client, &id).ok();
+        let p = info.and_then(|i| i.changeset.parents.first().copied());
+        p.map_or_else(|| "an unknown changeset".to_string(), short)
+    };
+    format!(
+        "note: {target} had moved, so the server rebased the squash from {} onto {}, as {landed}. \
+         Its files are not those of {} that your checks ran on; `--exact` refuses instead",
+        parent(id),
+        parent(landed),
+        short(tip)
+    )
 }
 
 /// The `Co-Authored-By` trailers of the branch's own commits, oldest first
