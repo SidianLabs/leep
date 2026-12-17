@@ -396,7 +396,8 @@ pub fn router_with_read_classes(
     // any body is read.
     let router = router
         .layer(middleware::from_fn(limits::enforce))
-        .layer(Extension(budget));
+        .layer(Extension(budget))
+        .layer(Extension(limits::LoginGate::new()));
     // Inside authentication, so a request without a token is a 401 first,
     // and before any body is read.
     let router = router.layer(middleware::from_fn(guard::check));

@@ -17,7 +17,7 @@ use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
 use leep_core::Hash;
 use leep_derive::Repo;
 use leep_server::auth::{generate, hash_token, Auth, Role};
-use leep_server::limits::{Defaults, Limiter, ManualClock};
+use leep_server::limits::{Defaults, Limiter, ManualClock, Quota};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use tokio::sync::mpsc;
 use tower::ServiceExt;
@@ -1046,4 +1046,170 @@ fn a_json_body_without_a_length_holds_one_mib_not_the_cap() {
                 assert_eq!(value(g), 0.0, "{text}");
             })
     });
+}
+
+/// A server with a tokens-file entry `boss`, which may spawn and has no
+/// limits of its own, and a key to sign its children's tokens.
+fn signing_rig(defaults: Defaults) -> Rig {
+    signing_rig_with(serde_json::json!({}), defaults)
+}
+
+/// The same, with more fields on `boss`.
+fn signing_rig_with(extra: serde_json::Value, defaults: Defaults) -> Rig {
+    let (secret, public) = leep_server::signed::generate_key().unwrap();
+    let mut boss = serde_json::json!({
+        "name": "boss", "role": "write", "hash": hash_token(A), "spawn": true,
+        "rate": "unlimited", "concurrency": "unlimited",
+    });
+    let extra = extra.as_object().unwrap().clone();
+    boss.as_object_mut().unwrap().extend(extra);
+    let a = Auth::parse(
+        &serde_json::json!({
+            "tokens": [boss],
+            "signed": { "keys": { "k1": public }, "key_id": "k1" },
+        })
+        .to_string(),
+    )
+    .unwrap()
+    .with_signing_key(&secret)
+    .unwrap();
+    let clock = Arc::new(ManualClock::new());
+    let limiter = Limiter::with_clock(Some(&a), &defaults, clock.clone())
+        .unwrap()
+        .map(Arc::new);
+    let timeout = Duration::from_secs(60);
+    let app =
+        leep_server::router_with_limits(repo(), 1 << 20, Some(a), None, None, timeout, limiter);
+    Rig { app, clock }
+}
+
+async fn child(app: &Router, name: &str, role: &str) -> String {
+    child_of(app, A, name, role).await
+}
+
+async fn child_of(app: &Router, parent: &str, name: &str, role: &str) -> String {
+    let spawn = role == "write";
+    let body = serde_json::json!({ "name": name, "role": role, "spawn": spawn }).to_string();
+    let mut req = request(Method::POST, "/v1/agents", parent, Body::from(body));
+    req.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    let reply = send(app, req).await;
+    let text = String::from_utf8_lossy(&reply.body);
+    assert_eq!(reply.status, StatusCode::CREATED, "{text}");
+    let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    body["token"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn signed_tokens_get_the_default_limits_each_its_own() {
+    let r = signing_rig(Defaults {
+        rate: Some(1.0),
+        burst: Some(2),
+        ..Default::default()
+    });
+    let one = child(&r.app, "one", "write").await;
+    let two = child(&r.app, "two", "write").await;
+    assert_eq!(statuses(&r.app, &one, 3).await, [200, 200, 429]);
+    assert_eq!(statuses(&r.app, &two, 3).await, [200, 200, 429]);
+    // The entry they descend from keeps its own, which is no limit.
+    assert_eq!(statuses(&r.app, A, 5).await, [200; 5]);
+    // A second token of the same name is the same principal.
+    let again = child(&r.app, "one", "write").await;
+    assert_eq!(statuses(&r.app, &again, 1).await, [429]);
+    r.clock.advance(Duration::from_secs(1));
+    assert_eq!(statuses(&r.app, &one, 2).await, [200, 429]);
+}
+
+#[tokio::test]
+async fn signed_read_tokens_get_the_default_read_body_limit() {
+    let r = signing_rig(Defaults {
+        read_max_body: Some(64),
+        ..Default::default()
+    });
+    let reader = child(&r.app, "reader", "read").await;
+    let writer = child(&r.app, "writer", "write").await;
+    let missing = |token: &str| {
+        let hashes = vec![Hash::of_blob(b"x").to_string(); 5];
+        let body = serde_json::json!({ "hashes": hashes }).to_string();
+        request(Method::POST, "/v1/blobs/missing", token, Body::from(body))
+    };
+    assert_eq!(
+        send(&r.app, missing(&reader)).await.status,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(send(&r.app, missing(&writer)).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_agents_below_one_root_share_a_budget() {
+    let r = signing_rig(Defaults {
+        rate: Some(1.0),
+        burst: Some(2),
+        agents_factor: Some(Quota::Limit(2.0)),
+        ..Default::default()
+    });
+    let one = child(&r.app, "one", "write").await;
+    let below = child_of(&r.app, &one, "below", "read").await;
+    let two = child(&r.app, "two", "read").await;
+    // Refused by its own limit, an agent spends nothing of the others'.
+    assert_eq!(statuses(&r.app, &one, 5).await, [200, 200, 429, 429, 429]);
+    assert_eq!(statuses(&r.app, &below, 2).await, [200, 200]);
+    let refused = get(&r.app, &two).await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refused.code().as_deref(), Some("rate_limited"));
+    let said = refused.error();
+    assert!(said.contains("agents of one root together"), "{said}");
+    // The root itself is not one of its agents.
+    assert_eq!(statuses(&r.app, A, 3).await, [200; 3]);
+    r.clock.advance(Duration::from_secs(1));
+    assert_eq!(statuses(&r.app, &two, 3).await, [200, 200, 429]);
+}
+
+#[tokio::test]
+async fn a_tokens_file_entry_sets_its_agents_factor() {
+    let defaults = Defaults {
+        rate: Some(1.0),
+        burst: Some(1),
+        agents_factor: Some(Quota::Limit(1.0)),
+        ..Default::default()
+    };
+    for (own, want) in [
+        (serde_json::json!({}), [200, 429, 429]),
+        (
+            serde_json::json!({ "agents_limit_factor": 2 }),
+            [200, 200, 429],
+        ),
+        (
+            serde_json::json!({ "agents_limit_factor": "unlimited" }),
+            [200, 200, 200],
+        ),
+    ] {
+        let r = signing_rig_with(own.clone(), defaults.clone());
+        let mut got = Vec::new();
+        for name in ["a", "b", "c"] {
+            let agent = child(&r.app, name, "read").await;
+            got.push(get(&r.app, &agent).await.status.as_u16());
+        }
+        assert_eq!(got, want, "{own}");
+    }
+}
+
+#[test]
+fn an_agents_factor_needs_spawn_and_a_whole_number() {
+    let parse = |fields: serde_json::Value| {
+        let mut t = serde_json::json!({ "name": "a", "role": "write", "hash": hash_token(A) });
+        let fields = fields.as_object().unwrap().clone();
+        t.as_object_mut().unwrap().extend(fields);
+        Auth::parse(&serde_json::json!({ "tokens": [t] }).to_string()).map(|_| ())
+    };
+    let e = parse(serde_json::json!({ "agents_limit_factor": 2 })).unwrap_err();
+    assert!(e.contains("needs \"spawn\""), "{e}");
+    let e = parse(serde_json::json!({ "agents_limit_factor": 0.5, "spawn": true })).unwrap_err();
+    assert!(
+        e.contains("agents_limit_factor must be a whole number"),
+        "{e}"
+    );
+    parse(serde_json::json!({ "agents_limit_factor": 3, "spawn": true })).unwrap();
 }

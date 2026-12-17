@@ -382,6 +382,9 @@ What operators should know:
 - The identities live in their tokens only (ADR 0119): every server with
   the public key accepts them, and a revocation in `signed.revoked` takes
   effect on each server when it reloads its tokens file.
+- Keep the signing key (`signing_key_file`) readable by the server's account
+  only: `chmod 600`, or 640 for a mounted secret. The server warns at start
+  and on reload when other accounts can read or change it.
 - Removing the root entry from the tokens file, letting it expire, or
   taking away its `spawn` ends every identity below it on the next request
   (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.
@@ -416,6 +419,34 @@ Every request body declares its type: `Content-Type: application/json` on
 blob uploads without one, keep working against a server with tokens; against
 a server without tokens, upgrade them.
 
+## Login with GitHub
+
+People can log in with `leep auth login` instead of a token you hand out
+(ADR 0117). Create a GitHub OAuth app with device flow enabled, make a key
+with `leep-server gen-signing-key signing.key`, and add a `signed` section to
+the tokens file:
+
+```json
+{ "signed": {
+    "keys": { "k1": "<the public key it printed>" },
+    "key_id": "k1", "signing_key_file": "signing.key",
+    "github": { "client_id": "<your app's client id>", "org": "your-org" } } }
+```
+
+Who may log in: members of `org`, people with write access to `repo`
+(`owner/name`), or the logins in `users`. Any one of these is enough.
+
+- **Only your own app's tokens are accepted.** GitHub names the app a token
+  was issued to in the `X-OAuth-Client-Id` header of its answers, and the
+  server refuses a login when that is missing or is not `client_id`. So a
+  personal access token cannot be exchanged. The header has been checked for
+  OAuth apps, not for GitHub Apps. After upgrading to a server with this
+  check, log in once through your own app.
+- **Servers that share a signing key accept each other's logins.** A person
+  admitted by one of them can use them all, so the most open `github` rule
+  among them is the rule for all. Give a server its own key if it must admit
+  fewer people.
+
 ## Request limits
 
 Optional, and off unless set (ADR 0020). One runaway agent should not starve
@@ -449,6 +480,21 @@ and any entry in the tokens file can override them, or opt out with
 | Concurrency | `--max-concurrent-per-token` / `LEEP_MAX_CONCURRENT_PER_TOKEN` | `concurrency` | Requests in flight, reads and writes together. More are refused, not queued. |
 | Body size | `--read-max-body-bytes` / `LEEP_READ_MAX_BODY_BYTES` (read tokens only; default 1 MiB) | `max_body` | Largest request body in bytes. `--max-body-bytes` still caps everyone. |
 
+Signed tokens (GitHub logins, and the agents `leep agent spawn` makes) have no
+entry of their own, so each one gets the server-wide defaults, in a budget of
+its own: it does not share its parent's, and an entry's overrides do not pass
+to the agents it spawns.
+
+All agents below one root (a tokens-file entry or a GitHub login) also share a
+second budget, so that a root cannot get around the limits by making more of
+them: `--agents-limit-factor` / `LEEP_AGENTS_LIMIT_FACTOR` times the rate,
+burst and concurrency above, 10 by default. With the example's 20 a second,
+burst 40 and 8 at once, that is 200, 400 and 80. A request must fit both
+budgets; the root's own requests do not count for the
+shared one. `"agents_limit_factor": 30`
+on an entry sets it for that root, and `"unlimited"` lifts it. Upgrade every
+server before a tokens file uses the field: older ones refuse it.
+
 A token that sets `rate` but not `burst` uses `--rate-burst` if given, else its
 rate rounded up. Bad values (zero, negative, a burst without a rate, a read body
 limit without a tokens file) stop the server at startup with a message naming
@@ -458,6 +504,23 @@ flags need a restart. A request over the rate or concurrency limit gets `429` wi
 body. `GET /v1/health` and `GET /v1/ready` are never limited. The `leep` CLI retries a throttled
 `GET` a few times and then prints the server's message. Tuning and metrics are
 in [OPERATIONS.md](OPERATIONS.md#request-limits).
+
+### Login limits
+
+Logging in with GitHub (`POST /v1/auth/github`, ADR 0117) needs no token, so
+it has limits of its own, always on, for the whole server. Set them in the
+tokens file, under `signed.github`; they reload with it:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `logins_per_minute` | 60 | Logins from all clients together, and how many may come at once after a quiet minute. |
+| `logins_at_once` | 32 | Logins in progress together. |
+| `client_address_header` | none | The header in which your proxy gives the client's address, such as `X-Forwarded-For`. Its last address is used. Name one only if every request passes a proxy that sets it; otherwise clients can write it themselves. |
+| `logins_per_minute_per_address` | 20 | Logins from one address. Needs `client_address_header`. People behind one office address share it. |
+
+A login over a limit gets `429` with `Retry-After`. A person logs in about once
+a month (`human_ttl_days`), and agents do not use this endpoint. Servers from
+before these fields refuse a tokens file that has them, so upgrade first.
 
 ### Body limits
 
@@ -759,6 +822,7 @@ every variable with its default (a test keeps it in step with the flags).
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | none | S3 credentials (standard AWS variables). |
 | `LEEP_RATE_LIMIT`, `LEEP_RATE_BURST` | none | Per-token request rate and burst; see [Request limits](#request-limits). |
 | `LEEP_MAX_CONCURRENT_PER_TOKEN` | none | Requests in flight per token. |
+| `LEEP_AGENTS_LIMIT_FACTOR` | 10 | What all agents below one root may use together, in multiples of the three limits above, or `unlimited`. |
 | `LEEP_READ_MAX_BODY_BYTES` | 1 MiB with a tokens file | Body size cap for read tokens; needs the tokens file. |
 | `LEEP_MAX_BLOB_BYTES` | 256 MiB | Largest blob upload; see [Body limits](#body-limits). |
 | `LEEP_MAX_JSON_BODY_BYTES` | 32 MiB | Largest body of any other request. |
