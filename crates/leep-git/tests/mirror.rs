@@ -2727,7 +2727,7 @@ fn a_mapped_owners_github_approval_lets_a_require_review_land_through() {
     }
     assert!(
         !leep
-            .on(service.status(&leep.repo, r1, "main", &[]))
+            .on(service.status(&leep.repo, r1, "main", true, &[]))
             .unwrap()
             .approved
     );
@@ -2738,7 +2738,7 @@ fn a_mapped_owners_github_approval_lets_a_require_review_land_through() {
     gh.review(3, 1, "ada", "APPROVED", &sha);
     assert!(m.run_once());
     assert!(
-        leep.on(service.status(&leep.repo, r1, "main", &[]))
+        leep.on(service.status(&leep.repo, r1, "main", true, &[]))
             .unwrap()
             .approved
     );

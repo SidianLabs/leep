@@ -158,7 +158,8 @@ reviewer rejecting Y for the extra file also rejects X; the
 `leep:taken-back-on:<Y>` source row on X shows it. A storage failure part way
 through taking back answers 500 with some candidates written; posting the
 verdict again repairs it. A resolved stack with more than 16 entries
-reviewed by others carries nothing, by design.
+reviewed by others carries nothing, by design, and is refused (ADR 0085,
+amended).
 
 *Accepted.* A carried approval re-lands a change identical to one that was
 later reverted: the identical-change rule cannot tell a reverted change from
