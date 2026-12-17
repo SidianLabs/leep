@@ -419,6 +419,14 @@ impl Slot {
         }
     }
 
+    /// Undo a [`take`](Self::take) for a request refused after it.
+    fn give_back(&self, write: bool) {
+        if let Some(b) = if write { &self.write } else { &self.read } {
+            let mut b = lock(b);
+            b.tokens = (b.tokens + 1.0).min(f64::from(b.rate.burst));
+        }
+    }
+
     /// Whether [`take`](Self::take) would succeed.
     fn check(&self, write: bool, now: Duration) -> Result<(), Duration> {
         match if write { &self.write } else { &self.read } {
@@ -568,9 +576,9 @@ pub struct Limiter {
     clock: Arc<dyn Clock>,
     tokens: HashMap<String, Arc<Slot>>,
     /// Signed tokens by name (ADR 0117), which have no entry to set limits
-    /// in: the defaults, for those that may write and those that only read.
-    signed_write: Option<Arc<Clients<String>>>,
-    signed_read: Option<Arc<Clients<String>>>,
+    /// in: the defaults. One name is one budget, whatever the role of its
+    /// tokens; the body limit in here is only for those that read.
+    signed: Option<Arc<Clients<String>>>,
     /// What the tokens below each root use together, by the root's name:
     /// the entries that set their own factor (`None` is no limit), then
     /// every other root.
@@ -620,7 +628,7 @@ impl Limiter {
         let now = clock.now();
         let mut change = LimiterChange::default();
         let mut tokens = HashMap::new();
-        let (mut signed_write, mut signed_read, mut anonymous) = (None, None, None);
+        let (mut signed, mut anonymous) = (None, None);
         let mut agents_of = HashMap::new();
         let mut agents = None;
         match auth {
@@ -651,17 +659,10 @@ impl Limiter {
                     .collect();
                 change.dropped.sort();
                 if a.signed().is_some() {
-                    let limits = |role| resolve(Some(role), &TokenLimits::default(), defaults);
-                    signed_write = Clients::build(
+                    signed = Clients::build(
                         SIGNED,
-                        limits(Role::Write)?,
-                        prev.and_then(|p| p.signed_write.as_ref()),
-                        now,
-                    );
-                    signed_read = Clients::build(
-                        SIGNED,
-                        limits(Role::Read)?,
-                        prev.and_then(|p| p.signed_read.as_ref()),
+                        resolve(Some(Role::Read), &TokenLimits::default(), defaults)?,
+                        prev.and_then(|p| p.signed.as_ref()),
                         now,
                     );
                     agents = Clients::build(
@@ -695,19 +696,14 @@ impl Limiter {
             }
         }
         change.reset.sort();
-        if tokens.is_empty()
-            && signed_write.is_none()
-            && signed_read.is_none()
-            && anonymous.is_none()
-        {
+        if tokens.is_empty() && signed.is_none() && anonymous.is_none() {
             return Ok((None, change));
         }
         Ok((
             Some(Limiter {
                 clock,
                 tokens,
-                signed_write,
-                signed_read,
+                signed,
                 agents_of,
                 agents,
                 anonymous,
@@ -742,11 +738,8 @@ impl Limiter {
             if p.jti.is_none() {
                 return self.tokens.get(&p.name).cloned();
             }
-            let signed = match p.role {
-                Role::Read => &self.signed_read,
-                _ => &self.signed_write,
-            };
-            return Some(signed.as_ref()?.slot(p.name.clone(), self.clock.now()));
+            let signed = self.signed.as_ref()?;
+            return Some(signed.slot(p.name.clone(), self.clock.now()));
         }
         let ip = req
             .extensions()
@@ -792,7 +785,7 @@ impl Default for LoginLimits {
 
 impl LoginLimits {
     pub(crate) fn fingerprint_into(&self, c: &mut crate::fingerprint::Canon) {
-        c.section("login-limits", 1)
+        c.section("login-limits", 4)
             .str(&self.per_minute.to_string())
             .str(&self.at_once.to_string())
             .opt_str(self.address_header.as_ref().map(HeaderName::as_str))
@@ -982,6 +975,16 @@ fn over_rate(slot: &Slot, wait: Duration) -> Response {
     )
 }
 
+fn over_concurrency(slot: &Slot) -> Response {
+    slot.limited("concurrency");
+    refuse(
+        StatusCode::TOO_MANY_REQUESTS,
+        leep_core::api::error_code::RATE_LIMITED,
+        "too many concurrent requests; retry after 1s",
+        Some(1),
+    )
+}
+
 /// The per-principal half of [`enforce`]. `route_cap` is the server-wide
 /// cap of the route, which wins over a larger token `max_body`.
 async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response {
@@ -992,9 +995,7 @@ async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response
     let write = auth::needs_write(req.method(), req.uri().path());
     let now = limiter.clock.now();
     // Looked at before the caller's own state is made, so that a root past
-    // its budget cannot fill the table with new names, and spent after the
-    // caller's own, so that what one agent is refused costs the others
-    // nothing.
+    // its budget adds no names to the table.
     let shared = limiter.shared_slot(&req);
     if let Some(s) = &shared {
         if let Err(wait) = s.check(write, now) {
@@ -1004,15 +1005,13 @@ async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response
     let Some(slot) = limiter.slot_for(&req) else {
         return next.run(req).await;
     };
-    let max_body = slot.limits.max_body;
+    let max_body = slot.limits.max_body.filter(|_| {
+        let caller = req.extensions().get::<Principal>();
+        caller.is_none_or(|p| p.jti.is_none() || p.role == Role::Read)
+    });
     if let Some(max) = max_body {
         if content_length(&req).is_some_and(|n| n > max as u64) {
             return too_large(&slot, max);
-        }
-    }
-    for s in [&slot].into_iter().chain(&shared) {
-        if let Err(wait) = s.take(write, now) {
-            return over_rate(s, wait);
         }
     }
     // A land forwarded by a peer server (ADR 0056) holds its concurrency
@@ -1023,25 +1022,36 @@ async fn limit_principal(req: Request, next: Next, route_cap: usize) -> Response
     // events waiter class, which caps waiters per server and per principal:
     // holding a permit for its whole wait would starve the token's other
     // requests.
-    let guard =
-        if from_peer || crate::events::is_waiter(&req) || crate::review_requests::is_waiter(&req) {
-            None
-        } else {
-            let mut held = Vec::with_capacity(2);
-            for s in [&slot].into_iter().chain(&shared) {
-                let Some(guard) = InFlight::enter(s) else {
-                    s.limited("concurrency");
-                    return refuse(
-                        StatusCode::TOO_MANY_REQUESTS,
-                        leep_core::api::error_code::RATE_LIMITED,
-                        "too many concurrent requests; retry after 1s",
-                        Some(1),
-                    );
-                };
-                held.push(guard);
+    let counted =
+        !(from_peer || crate::events::is_waiter(&req) || crate::review_requests::is_waiter(&req));
+    // All of the caller's own first, then the shared one; what the shared one
+    // refuses is given back, so no refusal costs an agent or the others.
+    let mut guard = Vec::with_capacity(2);
+    if let Err(wait) = slot.take(write, now) {
+        return over_rate(&slot, wait);
+    }
+    if counted {
+        match InFlight::enter(&slot) {
+            Some(held) => guard.push(held),
+            None => return over_concurrency(&slot),
+        }
+    }
+    if let Some(s) = &shared {
+        if let Err(wait) = s.take(write, now) {
+            slot.give_back(write);
+            return over_rate(s, wait);
+        }
+        if counted {
+            match InFlight::enter(s) {
+                Some(held) => guard.push(held),
+                None => {
+                    s.give_back(write);
+                    slot.give_back(write);
+                    return over_concurrency(s);
+                }
             }
-            Some(held)
-        };
+        }
+    }
     // The check above sees only a declared length; this catches chunked bodies.
     let req = match max_body {
         Some(max) => req.map(|b| Body::new(Limited::new(b, max))),
@@ -1786,6 +1796,19 @@ mod tests {
     }
 
     #[test]
+    fn a_forwarded_address_means_nothing_unless_configured() {
+        let gate = LoginGate::with_clock(Arc::new(ManualClock::new()));
+        let l = LoginLimits {
+            per_minute: 3,
+            per_minute_per_address: 1,
+            ..Default::default()
+        };
+        let ok = |a: &str| gate.enter(&l, &forwarded(&[a])).is_ok();
+        assert!(ok("192.0.2.1") && ok("192.0.2.1") && ok("192.0.2.1"));
+        assert!(!ok("192.0.2.2"));
+    }
+
+    #[test]
     fn a_forwarded_address_has_its_own_cap() {
         let gate = LoginGate::with_clock(Arc::new(ManualClock::new()));
         let l = LoginLimits {
@@ -1820,7 +1843,7 @@ mod tests {
             ..Default::default()
         };
         let slot = |l: &Limiter| {
-            let signed = l.signed_write.as_ref().unwrap();
+            let signed = l.signed.as_ref().unwrap();
             signed.slot("alice".into(), l.clock.now())
         };
         let l = Limiter::build(Some(&auth), &d(1.0)).unwrap().unwrap();
@@ -1920,7 +1943,7 @@ mod tests {
             admitted += usize::from(answer.status() == StatusCode::OK);
         }
         let l = limiter.unwrap();
-        let names = || lock(&l.signed_read.as_ref().unwrap().table).by_client.len();
+        let names = || lock(&l.signed.as_ref().unwrap().table).by_client.len();
         assert_eq!((admitted, names()), (3, 3));
         // Another root's agents are tracked and served as before.
         let other = ask("other/a".into()).await.unwrap();

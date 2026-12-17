@@ -322,7 +322,7 @@ impl Signed {
                 users.sort();
                 users.dedup();
                 Ok(Github {
-                    client_id: g.client_id,
+                    client_id: g.client_id.trim().to_string(),
                     org,
                     repo,
                     users,

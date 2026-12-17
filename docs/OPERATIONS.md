@@ -498,7 +498,8 @@ Tuning:
   all clients (see DEPLOY.md). The table holds 4096 addresses, idle ones are
   evicted, and extra active clients share one entry, so memory does not grow
   under a flood of spoofed or rotating sources.
-- Signed tokens each get the server-wide defaults, keyed by name, in a table
+- Signed tokens each get the server-wide defaults, keyed by name (tokens of
+  one name share one budget, whatever their role), in a table
   bounded the same way. In the metrics they share the label `token="signed"`.
   Refusals by the budget that all agents below one root share have
   `token="agents"`, and the client's message says so. Raise
