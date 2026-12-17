@@ -135,6 +135,10 @@ pub enum Command {
     Blame(history::BlameArgs),
     /// Summarize which agents and authors made the changesets.
     Provenance(history::ProvenanceArgs),
+    /// Print the newest changeset that two revisions both have in their
+    /// history.
+    #[command(after_help = help::MERGE_BASE)]
+    MergeBase(history::MergeBaseArgs),
     /// List refs.
     Refs,
     /// Show how refs moved: who, when, and from where to where.
@@ -332,6 +336,15 @@ pub fn parse_secs(s: &str) -> std::result::Result<u64, String> {
 fn usage_error(e: clap::Error) -> ExitCode {
     let code = e.exit_code();
     let json = std::env::args_os().skip(1).any(|a| a == "--json");
+    if let Some((name, hint)) = git_habit(&e) {
+        CliError::new(
+            ErrorKind::Usage,
+            format!("unrecognized subcommand '{name}'"),
+        )
+        .with_hint(hint)
+        .report(json);
+        return ExitCode::from(code as u8);
+    }
     if code == 0 || !json {
         let _ = e.print();
         return ExitCode::from(code as u8);
@@ -350,6 +363,50 @@ fn usage_error(e: clap::Error) -> ExitCode {
     }
     err.report(true);
     ExitCode::from(code as u8)
+}
+
+/// The git command `e` did not know as a Leep one, and what to run here
+/// instead: clap's "similar subcommands" for `fetch` are `switch`, `search`
+/// and `watch`, which do something else.
+fn git_habit(e: &clap::Error) -> Option<(&'static str, &'static str)> {
+    use clap::error::{ContextKind, ContextValue};
+    let Some(ContextValue::String(name)) = e.get(ContextKind::InvalidSubcommand) else {
+        return None;
+    };
+    // Only the command itself, not `leep review fetch`.
+    let first = std::env::args_os()
+        .skip(1)
+        .find(|a| !a.to_string_lossy().starts_with('-'))?;
+    if first.to_string_lossy() != name.as_str() {
+        return None;
+    }
+    git_command_hint(name)
+}
+
+fn git_command_hint(name: &str) -> Option<(&'static str, &'static str)> {
+    Some(match name {
+        "fetch" => (
+            "fetch",
+            "there is nothing to fetch: refs are read from the server each time. `leep log main` \
+             shows what landed, `leep sync` brings the target ref's head into this working copy",
+        ),
+        "pull" => (
+            "pull",
+            "`leep sync` brings the target ref's head into this working copy and keeps your \
+             uncommitted changes",
+        ),
+        "push" => (
+            "push",
+            "`leep land` puts your commits on the target ref (`--ref NAME` for another)",
+        ),
+        "clone" => ("clone", "`leep init --server URL DIR` makes a working copy"),
+        "add" => (
+            "add",
+            "there is no staging area: `leep commit` records every change, `leep commit PATH...` \
+             only those",
+        ),
+        _ => return None,
+    })
 }
 
 fn env_token() -> Option<String> {
@@ -617,6 +674,7 @@ fn run_with(
             | Command::Blame(_)
             | Command::Search(_)
             | Command::Provenance(_)
+            | Command::MergeBase(_)
             | Command::Refs
             | Command::Reflog(_)
             | Command::Undo(_)
@@ -697,7 +755,10 @@ fn run_with(
         Command::Rebase(a) => rebase::run(&mut ctx, a),
         Command::CherryPick(a) => pick::cherry_pick(&mut ctx, a),
         Command::Revert(a) => pick::revert(&mut ctx, a),
-        Command::Land(a) => land::run(&mut ctx, a),
+        Command::Land(a) => {
+            land::check_ref_named(&ctx.wc, a)?;
+            land::run(&mut ctx, a)
+        }
         Command::Sync(a) => checkout::sync(&mut ctx, a),
         Command::Branch(a) => branch::branch(&ctx, a),
         Command::Switch(a) => branch::switch(&mut ctx, a),
@@ -715,6 +776,7 @@ fn read_only_cmd(cmd: &Command, r: &Remote) -> Result<i32> {
         Command::Blame(a) => history::blame(r, a),
         Command::Search(a) => search::run(r, a),
         Command::Provenance(a) => history::provenance(r, a),
+        Command::MergeBase(a) => history::merge_base(r, a),
         Command::Refs => history::refs(r),
         Command::Reflog(a) => reflog::reflog(r, a),
         Command::Undo(a) => reflog::undo(r, a),
@@ -740,6 +802,20 @@ mod tests {
             .skip(1)
             .map(|a| a.into_string().unwrap())
             .collect()
+    }
+
+    /// A hint for a name that became a command would never show.
+    #[test]
+    fn git_command_hints_name_no_leep_command() {
+        for name in ["fetch", "pull", "push", "clone", "add"] {
+            assert!(git_command_hint(name).is_some(), "{name}");
+            let c = command();
+            assert!(c.find_subcommand(name).is_none(), "{name} is a command now");
+        }
+        assert!(
+            git_command_hint("comit").is_none(),
+            "clap suggests for typos"
+        );
     }
 
     #[test]

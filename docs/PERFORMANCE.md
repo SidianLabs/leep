@@ -4826,7 +4826,8 @@ what depth alone costs.
 **Setup.** The 4-vCPU, 8 GB cloud box of "Many agents landing on one
 branch" (Ubuntu 24.04, Postgres 16 in Docker with `shared_buffers=1GB`,
 filesystem blobs on the same 20 GB disk), main at #249 built in release.
-`leep-history-gen` (in `leep-soak`) wrote the history straight through
+`leep-history-gen` (now `cargo run --release -p leep-server --example
+history_gen`) wrote the history straight through
 `Repo`, without HTTP, in ten resumable steps of 100,000
 (`--until 100000`, `200000`, ...), with an incremental `leep-server repack`
 (`--fence 60s`, nothing else running) after each step, since its uploads stay

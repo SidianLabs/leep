@@ -39,7 +39,7 @@ Outside Docker, set the same variables for `cargo build`.
 docker run -d --name leep -p 127.0.0.1:7070:7070 \
   -e LEEP_INSECURE_NO_AUTH=1 -v leep-data:/var/lib/leep leep:dev
 curl -s localhost:7070/v1/health      # "ok": the process is up
-curl -s localhost:7070/v1/ready       # {"status":"ready","features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs","blob-batch"]}: it can reach its stores
+curl -s localhost:7070/v1/ready       # {"status":"ready","features":[...]}: it can reach its stores
 ```
 
 Drive it with the CLI from the host or from the same image:
@@ -177,10 +177,22 @@ goes live.
 
 Every `leep-server` subcommand (`backup`, `restore`, `migrate`, `gc`, ...)
 and `leep-git import` read the same `LEEP_META` and `LEEP_BLOBS`, so run them
-with the server's environment file:
+with the server's environment file, as the server's user. Without the file they
+stop with `LEEP_META and LEEP_BLOBS are not set`; run as root, they can leave files in the blob
+store that the server cannot write. This small wrapper loads the file, and the
+cron examples in these docs use it:
 
 ```sh
-sudo -u leep sh -c 'set -a; . /etc/leep/leep-server.env; leep-server migrate --status'
+sudo tee /usr/local/bin/leep-env >/dev/null <<'EOF'
+#!/bin/sh
+# leep-env COMMAND [ARG...]: run COMMAND with leep-server's settings.
+set -a
+. "${LEEP_ENV_FILE:-/etc/leep/leep-server.env}" || exit 2
+set +a
+exec "$@"
+EOF
+sudo chmod 0755 /usr/local/bin/leep-env
+sudo -u leep leep-env leep-server migrate --status
 ```
 
 From a client:
@@ -234,7 +246,7 @@ file says):
 | Endpoint | Question | Checks | Answer |
 |---|---|---|---|
 | `GET /v1/health` | Is the process alive? (liveness) | nothing but that HTTP is served | 200 `"ok"` |
-| `GET /v1/ready` | Can it serve right now? (readiness) | reads one ref from the metadata store and asks the blob store about one fixed hash, concurrently, each under `--ready-timeout` (default 2 s) | 200 `{"status":"ready","features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs","blob-batch"]}`, or 503 `{"status":"not ready","failed":[{"store":"meta","reason":"unavailable"}],"features":["land-id","indexing-retry","changeset-rescue","land-clean-blobs","blob-batch"]}` (`features`: optional behaviours clients may check for, ADR 0057) |
+| `GET /v1/ready` | Can it serve right now? (readiness) | reads one ref from the metadata store and asks the blob store about one fixed hash, concurrently, each under `--ready-timeout` (default 2 s) | 200 `{"status":"ready","features":[...]}`, or 503 `{"status":"not ready","failed":[{"store":"meta","reason":"unavailable"}],"features":[...]}` (`features`: optional behaviours clients may check for, ADR 0057) |
 
 `store` is `meta` or `blobs`; `reason` is `unavailable`, `loading` (the blob
 store's pack index is still loading after a start; no probe is made until it
@@ -718,13 +730,6 @@ every variable with its default (a test keeps it in step with the flags).
 | `LEEP_LISTEN` | `0.0.0.0:7070` | Listen address. |
 | `LEEP_META` | `sqlite:///var/lib/leep/meta.db?mode=rwc` | Metadata store: `sqlite:`, `postgres://`, `mem://`. |
 | `LEEP_BLOBS` | `file:///var/lib/leep/blobs` | Blob store: `file://`, `s3://bucket?endpoint=URL&region=R&allow_http=true`, `mem://`. |
-
-On Windows, write the drive letter after the third slash as in any `file://`
-URL: `LEEP_META=sqlite:///C:/leep/data/meta.db?mode=rwc` and
-`LEEP_BLOBS=file:///C:/leep/data/blobs` (`file://C:/...` is accepted too).
-A Windows working copy cannot store the executable bit, so `leep` keeps
-each file's stored kind there and never reports an executable-bit change
-from Windows, as git does with `core.filemode=false`.
 | `LEEP_TOKENS_FILE` | none | Tokens file; enables authentication. |
 | `LEEP_INSECURE_NO_AUTH` | off | `1` lets the server run without a tokens file on a non-loopback address (the image's default listen address). Only for a port published on loopback or behind a proxy that authenticates. |
 | `LEEP_ALLOW_HOSTS` | none | Without a tokens file, requests must name `localhost` or an IP address as their host and carry no `Origin` header; this comma-separated list accepts other host names too, such as the service name other containers use. See [Authentication](#authentication). |
@@ -766,6 +771,13 @@ from Windows, as git does with `core.filemode=false`.
 | `LEEP_LOG_FORMAT` | `text` | `text` or `json` (one object per line). |
 | `RUST_LOG` | `info` | Log filter. |
 
+On Windows, write the drive letter after the third slash as in any `file://`
+URL: `LEEP_META=sqlite:///C:/leep/data/meta.db?mode=rwc` and
+`LEEP_BLOBS=file:///C:/leep/data/blobs` (`file://C:/...` is accepted too).
+A Windows working copy cannot store the executable bit, so `leep` keeps
+each file's stored kind there and never reports an executable-bit change
+from Windows, as git does with `core.filemode=false`.
+
 `leep-server gc` takes `--meta`/`--blobs` (or their variables) plus `--grace`,
 `--fence`, `--dry-run` and `--unsafe-no-fence`, all flags only; see
 [OPERATIONS.md](OPERATIONS.md#blob-garbage-collection).
@@ -805,8 +817,18 @@ docker compose -f deploy/docker-compose.yml run --rm -v /backups/leep:/backups l
 
 The image's `LEEP_META` and `LEEP_BLOBS` point at the volume in the single
 container; in the compose stack they point at Postgres and the blob volume. The
-container runs as the unprivileged user `leep`, so the backup directory must be
-writable by it (or pass `--user`). A backup directory holds one shared blob pool and one snapshot per run
+container runs as the unprivileged user `leep` (uid 10001), so the backup
+directory must be writable by it (or pass `--user`).
+
+Installed from binaries ([Without Docker](#without-docker-binaries-postgres-filesystem-blobs)),
+make the directory once, then run the backup as the server's user:
+
+```sh
+sudo install -d -m 0700 -o leep -g leep /backups/leep
+sudo -u leep leep-env leep-server backup --out /backups/leep
+```
+
+A backup directory holds one shared blob pool and one snapshot per run
 (`snapshots/<UTC time>/`), so repeating it is incremental.
 
 Restore into fresh stores, then start the server on them:
@@ -848,6 +870,27 @@ docker compose -f deploy/docker-compose.yml run --rm leep-server migrate --statu
 docker compose -f deploy/docker-compose.yml run --rm leep-server migrate --dry-run  # the SQL
 docker compose -f deploy/docker-compose.yml run --rm leep-server migrate            # apply it, then start the servers
 ```
+
+Installed from binaries, put the new server beside the old one, so the old one
+keeps running until the last step:
+
+```sh
+cargo build --release --locked -p leep-server -p leep-cli -p leep-git -p leep-mcp   # in the new version's source
+sudo -u leep leep-env leep-server backup --out /backups/leep          # with the old binary
+sudo -u leep leep-env leep-server backup-verify --from /backups/leep
+sudo install -m 0755 target/release/leep-server /usr/local/bin/leep-server.new
+sudo -u leep leep-env leep-server.new migrate --status                # what is pending
+sudo -u leep leep-env leep-server.new migrate                         # apply it
+sudo mv /usr/local/bin/leep-server.new /usr/local/bin/leep-server
+sudo install -m 0755 target/release/leep target/release/leep-git target/release/leep-mcp /usr/local/bin/
+sudo systemctl restart leep-server
+curl -s localhost:7070/v1/ready                                       # {"status":"ready",...}
+sudo -u leep leep-env leep-server upgrade-index                       # indexes the new version still has to build
+```
+
+`upgrade-index` without `--yes` changes nothing and exits 1 when it has work to
+suggest. Read the release notes before `migrate`: they say when the old servers
+must be stopped first.
 
 The full procedure, rolling upgrades and the newer-schema refusal are in
 [OPERATIONS.md](OPERATIONS.md#upgrading).

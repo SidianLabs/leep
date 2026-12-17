@@ -27,11 +27,6 @@ pub struct Stores {
     pub blob_dir: Option<PathBuf>,
 }
 
-/// The run's throwaway Postgres database: dropped when the guard goes out
-/// of scope unless [`keep`](PgDb::keep) was called, so a run that stops on
-/// an error before its end leaves nothing behind either.
-pub use leep_meta::pg_test::TestDb as PgDb;
-
 /// Size and health numbers read from Postgres.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct PgStats {
@@ -809,13 +804,5 @@ mod tests {
             let (grace, fence) = gc_durations(t);
             assert!(fence > t && grace >= t * 2);
         }
-    }
-
-    #[test]
-    fn database_name_is_swapped() {
-        assert_eq!(
-            leep_meta::pg_test::replace_db("postgres://u:p@h:5432/postgres?sslmode=disable", "x"),
-            "postgres://u:p@h:5432/x?sslmode=disable"
-        );
     }
 }

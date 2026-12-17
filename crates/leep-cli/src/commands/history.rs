@@ -1,4 +1,5 @@
-//! Read-only queries: log, last-change, show, cat, blame, provenance, refs.
+//! Read-only queries: log, last-change, show, cat, blame, provenance,
+//! merge-base, refs.
 
 use clap::Args;
 use leep_core::api::{
@@ -524,6 +525,31 @@ pub fn blame_lines(resp: &BlameResponse, who: bool) -> Vec<String> {
             }
         })
         .collect()
+}
+
+#[derive(Args, Debug)]
+pub struct MergeBaseArgs {
+    /// One revision (`@` is the working copy's base).
+    pub a: String,
+    /// The other.
+    pub b: String,
+}
+
+pub fn merge_base(r: &Remote, args: &MergeBaseArgs) -> Result<i32> {
+    let (a, b) = (r.resolve(&args.a)?, r.resolve(&args.b)?);
+    let found = r.client.merge_base(&a, &b)?;
+    let Some(base) = found.base else {
+        return Err(CliError::not_found(format!(
+            "{} and {} share no history",
+            args.a, args.b
+        )));
+    };
+    if r.json {
+        print_json(&found)?;
+    } else {
+        outln!("{base}");
+    }
+    Ok(0)
 }
 
 pub fn provenance(r: &Remote, args: &ProvenanceArgs) -> Result<i32> {

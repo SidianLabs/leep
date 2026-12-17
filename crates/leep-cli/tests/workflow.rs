@@ -19,7 +19,9 @@ use leep_cli::commands::restore::{self, RestoreArgs};
 use leep_cli::commands::stash::{self, ApplyArg, IndexArg, PushArgs, StashArgs, StashCmd};
 use leep_cli::commands::Ctx;
 use leep_cli::error::CliError;
-use leep_cli::state::{pin_fs_clock, State, WorkCopy, RACY_MTIME_NS};
+use leep_cli::state::{
+    pin_fs_clock, MergeState, PickState, ResolvingLand, State, WorkCopy, RACY_MTIME_NS,
+};
 use leep_cli::status::{status, Change};
 use leep_core::changeset::{EXTRA_AGENT_MODEL, EXTRA_REBASED_FROM, EXTRA_SNAPSHOT};
 use leep_core::{ChangesetId, FileKind};
@@ -1422,4 +1424,329 @@ fn reset_soft_sees_a_same_size_difference_at_any_mtime() {
         changes(&env.reopen(&ctx)),
         [("a.txt".to_string(), Change::Modified)]
     );
+}
+
+// ---- commit PATH... ----
+
+fn commit_paths(ctx: &mut Ctx, paths: &[&str], msg: &str) -> Result<i32, CliError> {
+    commit::run(
+        ctx,
+        &CommitArgs {
+            paths: paths.iter().map(|p| p.to_string()).collect(),
+            ..commit_args(msg)
+        },
+    )
+}
+
+/// The paths changeset `id` changes.
+fn recorded(env: &Env, id: ChangesetId) -> Vec<String> {
+    let d = env.mock.data.lock().unwrap();
+    d.changesets[&id]
+        .changes
+        .keys()
+        .map(|p| p.as_str().to_string())
+        .collect()
+}
+
+#[test]
+fn commit_with_paths_records_only_them_and_leaves_the_rest() {
+    let mut env = Env::new();
+    let cs1 = env.mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", FileKind::Regular),
+            ("b.txt", "b\n", FileKind::Regular),
+            ("src/x", "x\n", FileKind::Regular),
+            ("src/y", "y\n", FileKind::Regular),
+            ("srcs", "not under src\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "a edited\n");
+    fs::remove_file(ctx.wc.abs("b.txt")).unwrap();
+    write(&ctx, "src/x", "x edited\n");
+    fs::remove_file(ctx.wc.abs("src/y")).unwrap();
+    write(&ctx, "src/new", "new\n");
+    write(&ctx, "srcs", "edited\n");
+
+    // A directory takes the edits, adds and deletes below it, and nothing
+    // that only shares its name's start.
+    commit_paths(&mut ctx, &["src"], "src only").unwrap();
+    let first = ctx.wc.state.base.unwrap();
+    assert_eq!(recorded(&env, first), ["src/new", "src/x", "src/y"]);
+    let left = [
+        ("a.txt".to_string(), Change::Modified),
+        ("b.txt".to_string(), Change::Deleted),
+        ("srcs".to_string(), Change::Modified),
+    ];
+    assert_eq!(changes(&ctx), left);
+    assert_eq!(read(&ctx, "a.txt"), "a edited\n");
+    // What a later process sees.
+    let mut ctx = env.reopen(&ctx);
+    assert_eq!(changes(&ctx), left);
+
+    // A deleted file can be named though it is gone from disk.
+    commit_paths(&mut ctx, &["b.txt", "srcs"], "two files").unwrap();
+    let second = ctx.wc.state.base.unwrap();
+    assert_eq!(recorded(&env, second), ["b.txt", "srcs"]);
+    // No paths: everything left, as before.
+    commit::run(&mut ctx, &commit_args("the rest")).unwrap();
+    let third = ctx.wc.state.base.unwrap();
+    assert_eq!(recorded(&env, third), ["a.txt"]);
+    assert!(changes(&ctx).is_empty());
+    let d = env.mock.data.lock().unwrap();
+    assert_eq!(d.changesets[&first].parents, [cs1]);
+    assert_eq!(d.changesets[&third].parents, [second]);
+}
+
+#[test]
+fn commit_refuses_a_path_with_nothing_to_commit() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "a edited\n");
+    write(&ctx, ".leepignore", "*.log\n");
+    write(&ctx, "x.log", "ignored\n");
+
+    let e = commit_paths(&mut ctx, &["a.txt", "b.txt"], "m").unwrap_err();
+    assert!(exits(6, e).contains("b.txt has no changes to commit"));
+    let e = commit_paths(&mut ctx, &["typo.txt"], "m").unwrap_err();
+    assert!(exits(4, e).contains("typo.txt does not match"));
+    let e = commit_paths(&mut ctx, &["x.log"], "m").unwrap_err();
+    assert!(user_err(e).contains("ignored"));
+    assert_eq!(ctx.wc.state.base, Some(cs1), "nothing was committed");
+    assert_eq!(changes(&ctx).len(), 2);
+}
+
+#[test]
+fn commit_takes_one_side_of_a_rename() {
+    let mut env = Env::new();
+    seed_two(&env);
+    let mut ctx = env.wc();
+    fs::rename(ctx.wc.abs("a.txt"), ctx.wc.abs("moved.txt")).unwrap();
+
+    commit_paths(&mut ctx, &["moved.txt"], "the copy").unwrap();
+    let id = ctx.wc.state.base.unwrap();
+    assert_eq!(recorded(&env, id), ["moved.txt"]);
+    assert_eq!(changes(&ctx), [("a.txt".to_string(), Change::Deleted)]);
+    commit_paths(&mut ctx, &["a.txt"], "the delete").unwrap();
+    assert!(changes(&ctx).is_empty());
+}
+
+#[test]
+fn commit_refuses_half_of_a_file_turned_directory() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    fs::remove_file(ctx.wc.abs("a.txt")).unwrap();
+    write(&ctx, "a.txt/inner", "now a directory\n");
+
+    let e = commit_paths(&mut ctx, &["a.txt/inner"], "m").unwrap_err();
+    assert!(user_err(e).contains("without the delete of a.txt"));
+    assert_eq!(ctx.wc.state.base, Some(cs1));
+    commit_paths(&mut ctx, &["a.txt"], "both").unwrap();
+    let id = ctx.wc.state.base.unwrap();
+    assert_eq!(recorded(&env, id), ["a.txt", "a.txt/inner"]);
+}
+
+#[test]
+fn commit_refuses_to_split_a_merge_pick_or_land_resolution() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let other = env.mock.seed(None, &[("z", "z\n", FileKind::Regular)], &[]);
+    let mut ctx = env.wc();
+    let base = ctx.wc.state.base.unwrap();
+    assert_ne!(cs1, other);
+    write(&ctx, "a.txt", "resolved\n");
+    write(&ctx, "b.txt", "resolved\n");
+
+    let merge = MergeState {
+        other,
+        message: "merge".into(),
+        added: vec![],
+    };
+    ctx.wc.state.merge_in_progress = Some(merge);
+    let e = commit_paths(&mut ctx, &["a.txt"], "m").unwrap_err();
+    assert!(user_err(e).contains("a merge is committed whole"));
+    ctx.wc.state.merge_in_progress = None;
+
+    let pick = PickState {
+        from: other,
+        message: "pick".into(),
+        revert: false,
+        added: vec![],
+    };
+    ctx.wc.state.pick_in_progress = Some(pick);
+    let e = commit_paths(&mut ctx, &["a.txt"], "m").unwrap_err();
+    assert!(user_err(e).contains("a cherry-pick is committed whole"));
+    // Paths that leave nothing out split nothing.
+    commit_paths(&mut ctx, &["a.txt", "b.txt"], "m").unwrap();
+    assert!(ctx.wc.state.pick_in_progress.is_none());
+    assert_ne!(ctx.wc.state.base, Some(base));
+
+    write(&ctx, "a.txt", "again\n");
+    write(&ctx, "b.txt", "again\n");
+    ctx.wc.state.resolving = Some(ResolvingLand {
+        from: vec![other],
+        target_ref: "main".into(),
+        onto: ctx.wc.state.base.unwrap(),
+        message: None,
+    });
+    let e = commit_paths(&mut ctx, &["b.txt"], "m").unwrap_err();
+    assert!(user_err(e).contains("a land's conflicts is committed whole"));
+}
+
+// ---- switch -c with uncommitted changes ----
+
+#[test]
+fn switch_create_at_the_base_keeps_uncommitted_changes() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "a edited\n");
+    write(&ctx, "new.txt", "new\n");
+    fs::remove_file(ctx.wc.abs("b.txt")).unwrap();
+    let before = changes(&ctx);
+    let create = |name: &str, rev: Option<&str>| SwitchArgs {
+        name: name.into(),
+        rev: rev.map(Into::into),
+        create: true,
+    };
+
+    branch::switch(&mut ctx, &create("topic", None)).unwrap();
+    assert_eq!(ctx.wc.config.target_ref, "topic");
+    assert_eq!(changes(&ctx), before);
+    assert_eq!(read(&ctx, "a.txt"), "a edited\n");
+    // The same when the base is named another way.
+    branch::switch(&mut ctx, &create("topic2", Some("main"))).unwrap();
+    assert_eq!(changes(&ctx), before);
+    let mut ctx = env.reopen(&ctx);
+    assert_eq!(ctx.wc.config.target_ref, "topic2");
+    assert_eq!(changes(&ctx), before);
+
+    // Elsewhere would overwrite them: refused, and no branch is made.
+    env.mock
+        .seed(Some(cs1), &[("a.txt", "landed\n", FileKind::Regular)], &[]);
+    let e = branch::switch(&mut ctx, &create("topic3", Some("main"))).unwrap_err();
+    assert!(user_err(e).contains("uncommitted changes"));
+    assert!(!env.mock.data.lock().unwrap().refs.contains_key("topic3"));
+    assert_eq!(ctx.wc.config.target_ref, "topic2");
+    assert_eq!(read(&ctx, "a.txt"), "a edited\n");
+}
+
+// ---- a land after a switch that failed ----
+
+fn switch_args(name: &str, create: bool) -> SwitchArgs {
+    SwitchArgs {
+        name: name.into(),
+        rev: None,
+        create,
+    }
+}
+
+fn land_on(target_ref: Option<&str>) -> LandArgs {
+    LandArgs {
+        target_ref: target_ref.map(Into::into),
+        create: false,
+    }
+}
+
+/// A working copy on main with a landed-ready commit, made after a switch
+/// to `review/x` failed.
+fn after_failed_switch(env: &mut Env) -> Ctx {
+    seed_two(env);
+    let mut ctx = env.wc();
+    branch::switch(&mut ctx, &switch_args("review/x", false)).unwrap_err();
+    let mut ctx = env.reopen(&ctx);
+    assert_eq!(ctx.wc.state.failed_switch.as_deref(), Some("review/x"));
+    write(&ctx, "a.txt", "mine\n");
+    commit::run(&mut ctx, &commit_args("m")).unwrap();
+    env.reopen(&ctx)
+}
+
+#[test]
+fn a_plain_land_after_a_failed_switch_is_refused() {
+    let mut env = Env::new();
+    let mut ctx = after_failed_switch(&mut env);
+    let head = env.main();
+
+    let e = land::run(&mut ctx, &land_on(None)).unwrap_err();
+    assert_eq!(
+        e.hint(),
+        Some(
+            "retry `leep switch review/x`, or name the ref if you mean it: `leep land --ref main`"
+        )
+    );
+    assert_eq!(
+        user_err(e),
+        "the last switch, to review/x, failed, so this would land on main"
+    );
+    assert_eq!(env.main(), head, "nothing landed");
+    // It still holds on a second try.
+    let mut ctx = env.reopen(&ctx);
+    assert!(land::run(&mut ctx, &land_on(None)).is_err());
+
+    // Naming the target settles it, for later plain lands too.
+    assert_eq!(land::run(&mut ctx, &land_on(Some("main"))).unwrap(), 0);
+    assert_ne!(env.main(), head);
+    let mut ctx = env.reopen(&ctx);
+    assert_eq!(ctx.wc.state.failed_switch, None);
+    write(&ctx, "a.txt", "more\n");
+    commit::run(&mut ctx, &commit_args("m2")).unwrap();
+    assert_eq!(land::run(&mut ctx, &land_on(None)).unwrap(), 0);
+}
+
+#[test]
+fn landing_elsewhere_by_name_keeps_the_guard_for_a_plain_land() {
+    let mut env = Env::new();
+    let mut ctx = after_failed_switch(&mut env);
+    let head = env.main();
+    env.mock
+        .data
+        .lock()
+        .unwrap()
+        .refs
+        .insert("review/y".into(), head);
+    assert_eq!(land::run(&mut ctx, &land_on(Some("review/y"))).unwrap(), 0);
+    assert!(land::run(&mut ctx, &land_on(None)).is_err());
+    assert_eq!(env.main(), head);
+}
+
+#[test]
+fn a_later_switch_clears_the_failed_one() {
+    let mut env = Env::new();
+    let mut ctx = after_failed_switch(&mut env);
+    branch::switch(&mut ctx, &switch_args("review/x", true)).unwrap();
+    assert_eq!(env.reopen(&ctx).wc.state.failed_switch, None);
+    assert_eq!(land::run(&mut ctx, &land_on(None)).unwrap(), 0);
+
+    // Failing to switch to the ref it is already on leaves no doubt.
+    branch::switch(&mut ctx, &switch_args("gone", false)).unwrap_err();
+    write(&ctx, "a.txt", "dirty\n");
+    branch::switch(&mut ctx, &switch_args("review/x", false)).unwrap_err();
+    assert_eq!(env.reopen(&ctx).wc.state.failed_switch, None);
+}
+
+#[test]
+fn a_failed_switch_saves_nothing_but_the_record() {
+    let mut env = Env::new();
+    seed_two(&env);
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "edited\n");
+    let (before, changed) = (ctx.wc.state.clone(), changes(&ctx));
+    // Refused for the uncommitted change; the branch exists.
+    let head = env.main();
+    env.mock
+        .data
+        .lock()
+        .unwrap()
+        .refs
+        .insert("review/x".into(), head);
+    let e = branch::switch(&mut ctx, &switch_args("review/x", false)).unwrap_err();
+    assert!(user_err(e).contains("uncommitted changes"));
+    let mut saved = saved_state(&ctx.wc.root, &before);
+    assert_eq!(saved.failed_switch.take().as_deref(), Some("review/x"));
+    assert_eq!(saved, before);
+    assert_eq!(changes(&ctx), changed);
 }

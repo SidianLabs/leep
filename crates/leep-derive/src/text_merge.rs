@@ -24,7 +24,7 @@
 //! texts alone ([`MergeWork`], ADR 0122), and refused if it costs too much.
 //! A deadline would make results depend on how busy the server is.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -115,13 +115,17 @@ fn merge_cost(base: &str, ours: &str, theirs: &str, limit: u64) -> Option<u64> {
 struct LineIds<'a>(HashMap<&'a str, u32>);
 
 impl<'a> LineIds<'a> {
+    fn id(&mut self, line: &'a str) -> u32 {
+        let next = self.0.len() as u32;
+        *self.0.entry(line).or_insert(next)
+    }
+
     fn of(&mut self, text: &'a str) -> Vec<u32> {
-        text.split_inclusive('\n')
-            .map(|line| {
-                let next = self.0.len() as u32;
-                *self.0.entry(line).or_insert(next)
-            })
-            .collect()
+        text.split_inclusive('\n').map(|l| self.id(l)).collect()
+    }
+
+    fn of_lines(&mut self, lines: &[&'a str]) -> Vec<u32> {
+        lines.iter().map(|l| self.id(l)).collect()
     }
 }
 
@@ -447,7 +451,7 @@ fn write_conflict(out: &mut String, len: usize, ours: &[&str], base: &[&str], th
 
 /// One side's change to the base: lines `start..end` of the base become
 /// `lines`. An insertion has `start == end`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Hunk<'a> {
     start: usize,
     end: usize,
@@ -456,10 +460,14 @@ struct Hunk<'a> {
 
 /// `side`'s changes to `base`. A replacement of n lines by n lines is split
 /// into n one-line changes, so an edit both sides made to one of the lines
-/// is recognised as the same change.
+/// is recognised as the same change. The lines are compared by number:
+/// comparing long lines that differ only at the end would cost their length
+/// every time.
 fn hunks<'a>(base: &[&'a str], side: &[&'a str]) -> Vec<Hunk<'a>> {
+    let mut ids = LineIds::default();
+    let (base_ids, side_ids) = (ids.of_lines(base), ids.of_lines(side));
     let mut out = Vec::new();
-    for op in capture_diff_slices(Algorithm::Myers, base, side) {
+    for op in capture_diff_slices(Algorithm::Myers, &base_ids, &side_ids) {
         match op {
             DiffOp::Equal { .. } => {}
             DiffOp::Delete {
@@ -514,14 +522,22 @@ fn refine<'a>(base: &[&'a str], ours: &[&'a str], theirs: &[&'a str]) -> Option<
         return None;
     }
     let (o, t) = (hunks(base, ours), hunks(base, theirs));
-    let shared: Vec<&Hunk> = o.iter().filter(|h| t.contains(h)).collect();
-    let only_o: Vec<&Hunk> = o.iter().filter(|h| !shared.contains(h)).collect();
-    let only_t: Vec<&Hunk> = t.iter().filter(|h| !shared.contains(h)).collect();
+    let in_t: HashSet<&Hunk> = t.iter().collect();
+    let (shared, only_o): (Vec<&Hunk>, Vec<&Hunk>) = o.iter().partition(|h| in_t.contains(h));
+    let in_both: HashSet<&Hunk> = shared.iter().copied().collect();
+    let only_t: Vec<&Hunk> = t.iter().filter(|h| !in_both.contains(h)).collect();
     // Touching counts as a conflict, as in diffy and git: changes on
-    // adjacent lines may depend on each other.
-    let clash = |a: &Hunk, b: &Hunk| a.start <= b.end && b.start <= a.end;
-    if only_o.iter().any(|a| only_t.iter().any(|b| clash(a, b))) {
-        return None;
+    // adjacent lines may depend on each other. Each side's hunks are in
+    // order and apart, so one pass over both finds any that meet.
+    let (mut i, mut j) = (0, 0);
+    while let (Some(a), Some(b)) = (only_o.get(i), only_t.get(j)) {
+        if a.end < b.start {
+            i += 1;
+        } else if b.end < a.start {
+            j += 1;
+        } else {
+            return None;
+        }
     }
     let mut all: Vec<&Hunk> = shared.into_iter().chain(only_o).chain(only_t).collect();
     // An insertion before a change that starts at the same line; hunks of
@@ -733,5 +749,67 @@ mod tests {
             numbered(10_000, |i| format!("t{i}")),
         );
         assert!(merge_cost(&b, &o, &t, MAX_FILE_STEPS).is_some());
+    }
+
+    /// [`refine`] as it was before it was made linear in the changes.
+    fn refine_by_pairs<'a>(
+        base: &[&'a str],
+        ours: &[&'a str],
+        theirs: &[&'a str],
+    ) -> Option<Vec<&'a str>> {
+        let (o, t) = (hunks(base, ours), hunks(base, theirs));
+        let shared: Vec<&Hunk> = o.iter().filter(|h| t.contains(h)).collect();
+        let only_o: Vec<&Hunk> = o.iter().filter(|h| !shared.contains(h)).collect();
+        let only_t: Vec<&Hunk> = t.iter().filter(|h| !shared.contains(h)).collect();
+        let clash = |a: &Hunk, b: &Hunk| a.start <= b.end && b.start <= a.end;
+        if only_o.iter().any(|a| only_t.iter().any(|b| clash(a, b))) {
+            return None;
+        }
+        let mut all: Vec<&Hunk> = shared.into_iter().chain(only_o).chain(only_t).collect();
+        all.sort_by_key(|h| (h.start, h.end));
+        let (mut out, mut at) = (Vec::new(), 0);
+        for h in all {
+            if h.start < at {
+                return None;
+            }
+            out.extend_from_slice(&base[at..h.start]);
+            out.extend_from_slice(&h.lines);
+            at = h.end;
+        }
+        out.extend_from_slice(&base[at..]);
+        Some(out)
+    }
+
+    #[test]
+    fn refining_finds_what_comparing_every_pair_does() {
+        const LINES: [&str; 5] = ["a\n", "b\n", "c\n", "d\n", "e\n"];
+        let mut s = 0x2545_f491_4f6c_dd1d;
+        let mut clean = 0;
+        for _ in 0..20_000 {
+            let n = xorshift(&mut s) as usize % 12;
+            let base: Vec<&str> = (0..n)
+                .map(|_| LINES[xorshift(&mut s) as usize % 5])
+                .collect();
+            let mut side = |shared: &[&'static str]| {
+                let mut v = shared.to_vec();
+                for _ in 0..xorshift(&mut s) % 3 {
+                    let at = xorshift(&mut s) as usize % (v.len() + 1);
+                    let line = LINES[xorshift(&mut s) as usize % 5];
+                    match xorshift(&mut s) % 3 {
+                        0 => v.insert(at, line),
+                        1 if at < v.len() => v[at] = line,
+                        _ if at < v.len() => drop(v.remove(at)),
+                        _ => {}
+                    }
+                }
+                v
+            };
+            let both = side(&base);
+            let (o, t) = (side(&both), side(&both));
+            let got = refine(&base, &o, &t);
+            assert_eq!(got, refine_by_pairs(&base, &o, &t), "{base:?} {o:?} {t:?}");
+            clean += usize::from(got.is_some());
+        }
+        assert!((1_000..19_000).contains(&clean), "{clean}");
     }
 }

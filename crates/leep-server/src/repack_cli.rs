@@ -205,6 +205,15 @@ pub async fn run_repack(meta: &str, blobs: &str, args: RepackArgs) -> anyhow::Re
     let published = target.publish(order.objects, opts).await?;
     let written = started.elapsed();
     tracing::info!(fence = ?args.fence, "published; waiting out the fence before cleanup");
+    if !args.fence.is_zero() {
+        eprintln!(
+            "repack: the new pack is in use; waiting {} before deleting the files it replaces, \
+             which running servers may still be reading. With every server stopped, \
+             `--fence 0 --unsafe-no-fence` skips the wait.",
+            jiff::SignedDuration::try_from(args.fence)
+                .map_or_else(|_| format!("{:?}", args.fence), |d| format!("{d:#}"))
+        );
+    }
     tokio::time::sleep(args.fence).await;
     let fenced = started.elapsed();
     let mut report = published.finish().await?;

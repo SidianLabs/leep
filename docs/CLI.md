@@ -14,7 +14,7 @@ command's options with examples for the common ones.
 |---|---|
 | Work | `init`, `checkout`, `status`, `diff`, `commit`, `amend`, `stash`, `restore`, `resolve`, `reset`, `sync`, `land` |
 | Branches | `branch`, `switch`, `tag`, `merge`, `rebase`, `cherry-pick`, `revert` |
-| History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `refs`, `reflog` |
+| History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
 | Coordinate | `work` (`start`), `session` (`start`, `update`, `end`, `show`), `who`, `note` (`add`, `list`, `show`, `retract`, `report`, `endorse`), `watch`, `context`, `whoami`, `env` (`show`, `set`, `unset`, `export`), `agent` |
 | Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config`, `cache` (`status`, `prune`), `upgrade` |
@@ -110,6 +110,22 @@ Walking past the first changeset, or asking for a parent that does not exist,
 fails with exit 4. A malformed suffix (`main~x`, `main^{commit}`) and git's
 reflog syntax (`main@{1}`; use `leep reflog`) fail with exit 1.
 
+### Where two revisions parted
+
+`leep merge-base A B` prints the full id of the newest changeset both have in
+their history (`--json`: `{"base": "ID"}`). When they share no history it
+exits 4. `A` is in `B`'s history exactly when the answer is `A`'s own id, so
+a script can check that a branch holds all of `main`:
+
+```sh
+head=$(leep merge-base main main)                       # main's id, read once
+[ "$(leep merge-base "$head" review/x)" = "$head" ]     # true: review/x is up to date
+```
+
+When two branches have merged each other there can be several newest common
+changesets; this prints one of them, the same one each time. `leep merge`
+takes all of them into account.
+
 ## Ignored files
 
 `status`, `commit` and the other commands that scan the working copy skip
@@ -147,9 +163,9 @@ with the first author they find:
 Blank values count as unset. `amend` keeps the author unless given
 `--author`.
 
-`leep config` reads and writes Leep's own settings; only `author` exists so
-far, and any other key is a usage error (exit 2) that lists the supported
-ones. It needs no server.
+`leep config` reads and writes Leep's own settings: `author`, and
+`land.require-ref` (see "Naming the ref of every land"). Any other key is a
+usage error (exit 2) that lists the supported ones. It needs no server.
 
 | Command | Effect |
 |---|---|
@@ -159,7 +175,7 @@ ones. It needs no server.
 | `leep config --global author` | Print the user config file's value, if any. |
 | `leep config --unset author` | Remove it from `.leep/config.json` (with `--global`, from the user config file). |
 
-With `--json`, every form prints `{"author": ..., "source": ...}`. `source` is
+With `--json`, every `author` form prints `{"author": ..., "source": ...}`. `source` is
 one of `env`, `repo`, `user`, `git`, `login`, or `server` when nothing local
 names an author (then `author` is `null`); after a set or unset it is the
 level written (`repo` or `user`). A value with a line break or another
@@ -175,6 +191,44 @@ one is dropped; a single `-m` is kept exactly as given. The same holds for
 every command that takes `-m`: `commit`, `amend`, `merge`, `stash`,
 `review approve`, `review reject`, `review withdraw` and `review request`.
 (`checks post -m` is a one-line summary and takes it once.)
+
+## Starting a branch with changes in hand
+
+`leep switch -c NAME` creates the branch at the working copy's base and
+moves no file, so uncommitted changes come along, as in git; stderr says how
+many. The same holds for `leep switch -c NAME REV` when `REV` is the base.
+Any other switch needs a clean working copy (exit 1), because it would
+overwrite them: `leep commit` or `leep stash` first. No branch is created
+when a switch is refused.
+
+The git commands `fetch`, `pull`, `push`, `clone` and `add` do not exist;
+each prints what to run instead (exit 2). There is nothing to fetch: refs
+are read from the server each time.
+
+## Committing part of the working copy
+
+`leep commit PATH... -m MESSAGE` records only the changes to those files and
+directories (relative to the current directory) and leaves every other
+change in the working copy as it is, still in `leep status`. So several
+finished pieces in one working copy can be committed one by one:
+
+```sh
+leep commit crates/parse docs/parse.md -m "parse: accept empty input"
+leep commit -m "cli: say which input was empty"      # the rest
+```
+
+- A directory takes the edits, new files and deletes below it. A deleted
+  file is named by its old path.
+- Every path must have a change: one without is refused (exit 6), one that
+  matches nothing is exit 4, and then nothing is committed. Paths are whole
+  files; there is no way to commit part of one.
+- Naming one side of a rename records that side alone (the add, or the
+  delete); when the content is unchanged a note on stderr names the other.
+- While a merge, cherry-pick, revert or the resolution of a land's conflicts
+  waits to be committed, paths that leave a change out are refused (exit 1):
+  those are committed whole.
+- The commit holds files that were never built or tested without the rest
+  of the working copy. `leep stash` after it leaves only what was committed.
 
 ## Commit trailers
 
@@ -660,6 +714,50 @@ land ...`. To keep working, run `leep session start`
 again; flags you leave out keep their values, and the landed commit
 becomes the session's base ([ADR 0095](adr/0095-coordination-state.md)).
 
+`leep land` prints `landing ID on REF` on stderr before it sends anything,
+and its `--json` answer names the ref in `target_ref`.
+
+### After a switch that failed
+
+When `leep switch NAME` fails, the working copy still targets the ref it was
+on. A script that carries on would then commit and land there, often on
+`main`. So Leep remembers the failed switch, and until it is settled:
+
+- `leep commit` still commits, with a warning on stderr: `warning: the last
+  switch, to review/x, failed; committing on main`;
+- a plain `leep land` is refused (exit 1) before anything is sent.
+
+A switch that succeeds settles it, and so does `leep bisect reset`, which
+sets the target too. To land on the old target after all, name it: `leep
+land --ref main`. Landing on some other ref by name works but settles
+nothing, because a plain land would still go to the old target.
+
+### Naming the ref of every land
+
+With `land.require-ref` on, `leep land` without `--ref` is refused (exit 1)
+before anything is sent, and the message names the ref it would have landed
+on. It is off by default. **Turn it on for agents and scripts**, where
+nobody reads which ref the working copy targets:
+
+```sh
+export LEEP_LAND_REQUIRE_REF=1                    # this shell and what it starts
+leep config land.require-ref true                 # this working copy
+leep config --global land.require-ref true        # every working copy of this user
+leep config land.require-ref                      # the value in effect, and where it comes from
+```
+
+The variable wins over the working copy's setting, which wins over the
+`--global` one, so `LEEP_LAND_REQUIRE_REF=0` or `leep config
+land.require-ref false` turns it off again at that level; `leep config
+--unset land.require-ref` removes it. A value that is neither on (`1`,
+`true`, `yes`, `on`) nor off (`0`, `false`, `no`, `off`) is an error, so a
+typo cannot turn the guard off. With `--json`, `leep config
+land.require-ref` prints `{"require_ref": ..., "source": ...}`.
+
+Where a message or this page says to run `leep land` again, add the `--ref`
+you used. The setting is the `leep` command's own: the server and the MCP
+tools do not read it.
+
 ## The base against the target ref
 
 `leep status` says where the working copy's base stands against the head of
@@ -1076,6 +1174,10 @@ changeset yet (exit 1: commit first, or name a ref).
   `leep commit --agent-tests "<commands and results>"` (or
   `LEEP_AGENT_TESTS`), or in a note: `leep note add --changeset @ --kind
   finding -t "local checks" -b "..."`.
+- **Name the ref of every land.** Set `LEEP_LAND_REQUIRE_REF=1` and run
+  `leep land --ref REF`: a land that forgets the ref is then refused instead
+  of going wherever the working copy points (see "Naming the ref of every
+  land"). Stop a script at its first failure (`set -e`).
 - **Keep your environment with `leep env`.** `leep env set --new-session
   --model NAME` and `leep auth agent NAME | leep env set --token-stdin`
   once, and every later command in the working copy uses them, whatever
@@ -1097,6 +1199,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_AGENT_ENV` | The agent environment file to use instead of the working copy's `.leep/agent.json` (see "The agent environment"). |
   | `LEEP_EXTRA_HEADERS` | Extra headers sent on every request, one `Name: value` per line (for a server behind a gateway such as Cloudflare Access: `CF-Access-Client-Id` and `CF-Access-Client-Secret`). A malformed line fails every command with a user error naming the line; values are never printed. The token's `Authorization` wins over one given here. |
   | `LEEP_AUTHOR` | Author of new changesets; `--author` overrides it, and it overrides `leep config author` (see "Author of new changesets"). |
+  | `LEEP_LAND_REQUIRE_REF` | `1` refuses a `leep land` without `--ref`; `0` allows it. Overrides `leep config land.require-ref` (see "Naming the ref of every land"). Recommended for agents. |
   | `LEEP_AGENT_MODEL`, `LEEP_AGENT_SESSION`, `LEEP_AGENT_PROMPT`, `LEEP_AGENT_TESTS` | Provenance recorded by `commit` and `amend` (`agent.*` metadata). `LEEP_AGENT_SESSION` is also the session key every request sends as `Leep-Session` (see "Sessions"). When `LEEP_AGENT_SESSION` or `LEEP_AGENT_MODEL` is unset, `leep env set` can keep a value for it. |
   | `LEEP_SIGNING_KEY` | Key file that `commit`, `amend`, `merge`, `cherry-pick` and `revert` sign with. |
   | `LEEP_CACHE_DIR` | Local blob cache, shared by every working copy (default `$XDG_CACHE_HOME/leep/objects`, else `~/.cache/leep/objects`). Point it at an empty directory to time a cold checkout. `leep cache` shows and prunes it (see "The object cache"). |

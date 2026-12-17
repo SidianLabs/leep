@@ -330,6 +330,16 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Fail when `path` could not be written: its directory is missing or
+/// refuses a new file. A backup asks before it starts, so a wrong metrics
+/// path costs nothing.
+pub fn check_metrics_path(path: &Path) -> std::io::Result<()> {
+    let mut probe = path.as_os_str().to_owned();
+    probe.push(format!(".probe-{}", std::process::id()));
+    std::fs::File::create(&probe)?;
+    std::fs::remove_file(&probe)
+}
+
 /// Walk every changeset in the snapshot at `meta_file` and check that its
 /// trees and blobs exist in `blobs`: the property a restore needs. Derived
 /// rows are not recomputed; `leep-server verify` does that on the restored

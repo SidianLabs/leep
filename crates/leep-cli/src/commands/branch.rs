@@ -15,8 +15,9 @@ use leep_core::ChangesetId;
 
 use super::{print_json, Ctx};
 use crate::error::{CliError, Result};
-use crate::fmt::short;
-use crate::materialize::materialize;
+use crate::fmt::{plural, short};
+use crate::materialize::{materialize, Stats};
+use crate::state::WorkCopy;
 
 #[derive(Args, Debug)]
 pub struct BranchArgs {
@@ -69,7 +70,8 @@ pub fn branch(ctx: &Ctx, args: &BranchArgs) -> Result<i32> {
         }
         return delete_branch(ctx, name, args.force_delete);
     }
-    let id = create_branch(ctx, name, args.rev.as_deref())?;
+    let id = target_rev(ctx, args.rev.as_deref())?;
+    create_branch(ctx, name, id)?;
     if ctx.json {
         print_json(&serde_json::json!({ "name": name, "target": id }))?;
     } else {
@@ -78,11 +80,39 @@ pub fn branch(ctx: &Ctx, args: &BranchArgs) -> Result<i32> {
     Ok(0)
 }
 
+/// Switch, and remember a switch that failed: the target is then still the
+/// old ref, which a script that carries on would land on by mistake.
 pub fn switch(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
+    let done = switch_to(ctx, args);
+    // Read back from disk: a failure can leave `ctx` half-changed, and that
+    // must not be saved. Best effort, so the switch's own error is the one
+    // reported.
+    if let Ok(mut wc) = WorkCopy::open(&ctx.wc.root) {
+        let failed =
+            (done.is_err() && args.name != wc.config.target_ref).then(|| args.name.clone());
+        if wc.state.failed_switch != failed {
+            wc.state.failed_switch = failed.clone();
+            let _ = wc.save_state();
+        }
+        ctx.wc.state.failed_switch = failed;
+    }
+    done
+}
+
+fn switch_to(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
     let name = args.name.as_str();
+    // A branch created at the base moves no file, so uncommitted changes
+    // (and conflicts not yet resolved) simply stay.
+    let mut stays = false;
     let head = if args.create {
-        ctx.require_clean()?;
-        create_branch(ctx, name, args.rev.as_deref())?
+        let at = target_rev(ctx, args.rev.as_deref())?;
+        stays = ctx.wc.state.base == Some(at);
+        if stays {
+            ctx.refuse_in_progress()?;
+        } else {
+            ctx.require_clean()?;
+        }
+        create_branch(ctx, name, at)?
     } else {
         if is_tag(name) {
             return Err(CliError::user(format!(
@@ -98,7 +128,11 @@ pub fn switch(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
     };
     let left = ctx.wc.state.base;
     let old_target = ctx.wc.config.target_ref.clone();
-    let stats = materialize(ctx, head, false)?;
+    let stats = if stays {
+        Stats::default()
+    } else {
+        materialize(ctx, head, false)?
+    };
     ctx.wc.config.target_ref = name.to_string();
     ctx.wc.save_config()?;
     if ctx.json {
@@ -114,6 +148,13 @@ pub fn switch(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
         stats.written,
         stats.removed
     );
+    if stays {
+        // Best effort: the switch is done whatever the scan says.
+        let kept = crate::status::status(&ctx.wc).map_or(0, |s| s.entries.len());
+        if kept > 0 {
+            eprintln!("{} came along", plural(kept, "uncommitted change"));
+        }
+    }
     if let Some(note) = left.and_then(|l| left_behind_note(ctx, l, head, name, &old_target)) {
         eprintln!("{note}");
     }
@@ -241,15 +282,14 @@ pub fn tag(ctx: &Ctx, args: &TagArgs) -> Result<i32> {
     Ok(0)
 }
 
-/// Create branch `name` at `rev` (default: the base) and return its head.
-fn create_branch(ctx: &Ctx, name: &str, rev: Option<&str>) -> Result<ChangesetId> {
+/// Create branch `name` at `id` and return it.
+fn create_branch(ctx: &Ctx, name: &str, id: ChangesetId) -> Result<ChangesetId> {
     if is_tag(name) {
         return Err(CliError::user(format!(
             "{TAGS_PREFIX} is reserved for tags; create one with `leep tag`"
         )));
     }
     refname::validate(name)?;
-    let id = target_rev(ctx, rev)?;
     swap(ctx, name, None, Some(id), || {
         format!("branch {name} already exists")
     })?;

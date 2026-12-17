@@ -657,33 +657,11 @@ async fn the_backfill_derives_missing_directory_filters() {
     assert!(quiet.skipped, "{quiet:?}");
 }
 
-/// Counts the warnings `leep_derive::search::retention` logs while it is
-/// the thread's default subscriber.
-struct Warnings(Arc<std::sync::atomic::AtomicUsize>);
-
-impl tracing::Subscriber for Warnings {
-    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, e: &tracing::Event<'_>) {
-        let m = e.metadata();
-        if *m.level() == tracing::Level::WARN && m.target() == "leep_derive::search::retention" {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-}
-
 /// A head with a blob that cannot be read (its bytes lost, its row and
 /// the filters above it gone) neither stops the pass nor its deletes: the
-/// directories beside it get their filters, the failures are counted and
-/// warned about once, and once the blob is back the next pass finishes.
+/// directories beside it get their filters, the failures are counted, and
+/// once the blob is back the next pass finishes. The warning is checked in
+/// `tests/retention_warning.rs`, alone in its process.
 #[tokio::test]
 async fn an_unreadable_blob_does_not_stop_the_pass() {
     let blobs = Arc::new(MemoryBlobStore::new());
@@ -716,18 +694,14 @@ async fn an_unreadable_blob_does_not_stop_the_pass() {
         ..at_once()
     };
     let mut state = RetentionState::default();
-    let warned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let first = {
-        let _log = tracing::subscriber::set_default(Warnings(warned.clone()));
-        r.retire_search_rows(&opts, later(), &mut state, ok)
-            .await
-            .unwrap()
-    };
+    let first = r
+        .retire_search_rows(&opts, later(), &mut state, ok)
+        .await
+        .unwrap();
     // The rows of the three versions no head holds.
     assert_eq!(first.deleted, 3, "{first:?}");
     // The root, `src` and `src/d2` above the blob, and the blob itself.
     assert_eq!(first.backfill_failed, 4, "{first:?}");
-    assert_eq!(warned.load(std::sync::atomic::Ordering::Relaxed), 1);
     // `src/d0`, `src/d1` and `src/d3`.
     assert_eq!(first.filters, 3, "{first:?}");
     assert_eq!(assert_closed(&r, root, "beside the lost blob").await, 3);
