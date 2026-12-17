@@ -2019,6 +2019,7 @@ Nothing persisted by the server or sent over `/v1` changes.
 <dir>/blobs/packs/...                     packs copied whole from a packed source (ADR 0039): the "Packs" layout above
 <dir>/snapshots/<name>/meta.db            metadata snapshot
 <dir>/snapshots/<name>/manifest.json      written last, atomically; a snapshot without one does not exist
+<dir>/snapshots/<name>/verified.json      the last `backup-verify` that passed, if any
 ```
 `name` is the UTC time the run started, `YYYYMMDDTHHMMSSZ` (or `--name`).
 
@@ -2058,9 +2059,27 @@ work on a scratch copy.
 | `check` | `mode` (`closure`, `closure+rehash`, `skipped`), `ok`, `changesets`, `tree_nodes`, `blobs_checked`, `blobs_rehashed`, `problems`, `first_problems` |
 | `elapsed_secs` | wall time of the run |
 
-A snapshot restores when `check.ok` is true (or `--accept-failed-check`), its
-`meta.db` matches `meta_blake3`, and the blob pool holds every blob its
-changesets need. Adding a manifest field is additive; changing the meaning of
+`verified.json` (UTF-8 JSON, written atomically; readers ignore unknown fields
+and treat a file they cannot read, or with another `format`, as absent):
+
+| Field | Meaning |
+|---|---|
+| `format` | `1` |
+| `leep_version`, `verified_at` | writer version, unix seconds when the check passed |
+| `meta_blake3` | the manifest's, at the time; a record for another file is ignored |
+| `blobs_location` | the blobs checked: `pool` for the backup's own `blobs/`, else the `--blobs-from` URL without trailing slashes |
+| `rehash` | whether the blobs' bytes were hashed too |
+
+`backup-verify` deletes it before it checks, and writes it again only after a
+pass. Binaries from before it ignore it. The sealed manifest is never rewritten.
+
+`restore` accepts a snapshot when its `meta.db` matches `meta_blake3` and
+`check.ok` is true, or a `verified.json` names that `meta_blake3` and the blobs
+being restored from, or it is given `--accept-failed-check`. Both `check` and
+`verified.json` say what the blobs held when they were written. `restore` does
+not look for missing blobs before it loads the metadata; it hashes every blob it
+copies, and its check of the restored stores then finds a missing one. So it
+refuses `--no-check` when only `verified.json` vouches for the snapshot. Adding a manifest field is additive; changing the meaning of
 an existing one needs a new `format`.
 
 ## Page cursors (additive API fields, no persisted change)
