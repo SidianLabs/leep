@@ -1146,6 +1146,13 @@ fn guard_lock_error(e: sqlx::Error) -> leep_core::Error {
     storage(e)
 }
 
+/// Whether the trigger named `$1` guards `derived`. A disabled one does not.
+const GUARD_SET: &str = "SELECT EXISTS (SELECT 1 FROM pg_trigger \
+     WHERE tgrelid = 'derived'::regclass AND tgname = $1 AND tgenabled IN ('O', 'A'))";
+
+/// Taken by whoever sets or removes a write guard.
+const GUARD_LOCK: i64 = 7164739;
+
 #[async_trait]
 impl MetaStore for PostgresMetaStore {
     async fn put_changeset(&self, cs: &Changeset) -> Result<ChangesetId> {
@@ -1994,9 +2001,24 @@ impl MetaStore for PostgresMetaStore {
             .execute(&mut *tx)
             .await
             .map_err(storage)?;
-            let sql = if on {
+            // Two servers at once would collide making the function. The wait
+            // is bounded by the timeout too.
+            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+                .bind(GUARD_LOCK)
+                .execute(&mut *tx)
+                .await
+                .map_err(guard_lock_error)?;
+            let set: bool = sqlx::query_scalar(GUARD_SET)
+                .bind(format!("leep_guard_{name}"))
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(storage)?;
+            let sql = if set == on {
+                // Done by the other meanwhile.
+                Vec::new()
+            } else if on {
                 // The kind and the name are constants of this binary.
-                [
+                vec![
                     format!(
                         "CREATE OR REPLACE FUNCTION leep_guard_{name}() RETURNS trigger \
                          LANGUAGE plpgsql AS $$ BEGIN \
@@ -2012,7 +2034,7 @@ impl MetaStore for PostgresMetaStore {
                     ),
                 ]
             } else {
-                [
+                vec![
                     format!("DROP TRIGGER IF EXISTS leep_guard_{name} ON derived"),
                     format!("DROP FUNCTION IF EXISTS leep_guard_{name}()"),
                 ]
@@ -2030,14 +2052,11 @@ impl MetaStore for PostgresMetaStore {
 
     /// A disabled trigger is no guard.
     async fn write_guard(&self, kind: &str) -> Result<WriteGuard> {
-        let set: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_trigger \
-             WHERE tgrelid = 'derived'::regclass AND tgname = $1 AND tgenabled IN ('O', 'A'))",
-        )
-        .bind(format!("leep_guard_{}", guard_name(kind)?))
-        .fetch_one(self.db_for("write_guard"))
-        .await
-        .map_err(storage)?;
+        let set: bool = sqlx::query_scalar(GUARD_SET)
+            .bind(format!("leep_guard_{}", guard_name(kind)?))
+            .fetch_one(self.db_for("write_guard"))
+            .await
+            .map_err(storage)?;
         Ok(if set {
             WriteGuard::Set
         } else {

@@ -967,7 +967,7 @@ pub trait MetaStore: Send + Sync + 'static {
     /// - Postgres refuses every write of the kind that does not come through
     ///   [`put_derived_declared`](Self::put_derived_declared), whoever makes
     ///   it;
-    /// - SQLite refuses every insert into `derived` from a process that
+    /// - SQLite refuses every insert into or update of `derived` from a process that
     ///   predates the guard, and none from this one;
     /// - the in-memory store answers `Set` from the start and refuses
     ///   nothing: no other process reaches it.
@@ -993,6 +993,10 @@ pub trait MetaStore: Send + Sync + 'static {
     /// the caller puts a row that others depend on before them. The default
     /// keeps that order, and must write the rows: a store without a guard has
     /// nothing to declare to.
+    ///
+    /// Never call it inside a transaction of the caller's: on Postgres the
+    /// declaration lasts until its transaction ends, so it would let the
+    /// later statements of that transaction through too.
     async fn put_derived_declared(&self, kind: &str, rows: &[DerivedRow]) -> Result<()> {
         let _ = kind;
         self.put_derived_many(rows).await

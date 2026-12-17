@@ -802,6 +802,27 @@ async fn postgres_write_guard() {
     s.set_write_guard(kind, false).await.unwrap();
 }
 
+/// Two servers setting or removing the guard at once both succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_write_guard_set_twice_at_once() {
+    let Some((s, schema)) = pg_store("write_guard_twice").await else {
+        return;
+    };
+    let t = PostgresMetaStore::connect_with_schema(&schema.url, &schema.name)
+        .await
+        .unwrap();
+    let kind = leep_core::review::REVIEW_KIND;
+    for on in [true, true, false, true, false] {
+        let (a, b) = tokio::join!(s.set_write_guard(kind, on), t.set_write_guard(kind, on));
+        let want = if on {
+            leep_core::WriteGuard::Set
+        } else {
+            leep_core::WriteGuard::Unset
+        };
+        assert_eq!((a.unwrap(), b.unwrap()), (want, want), "{on}");
+    }
+}
+
 /// A process that knows the guards passes them on every way into a store; one
 /// from before them, which is a connection without the collation, cannot
 /// insert at all, and still reads and deletes.
@@ -829,6 +850,13 @@ async fn sqlite_write_guard_stops_older_processes() {
     for mut c in [old, sqlx::SqliteConnection::connect(&url).await.unwrap()] {
         for k in [kind, "root_tree"] {
             let e = insert(k, 2).execute(&mut c).await.unwrap_err();
+            assert!(e.to_string().contains("leep_review_index"), "{e}");
+            // An older binary's swap is a plain update.
+            let e = sqlx::query("UPDATE derived SET value = x'01' WHERE kind = ?")
+                .bind(k)
+                .execute(&mut c)
+                .await
+                .unwrap_err();
             assert!(e.to_string().contains("leep_review_index"), "{e}");
         }
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM derived")
