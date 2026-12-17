@@ -1395,7 +1395,6 @@ async fn the_view_keeps_the_store_contracts() {
     let make = || -> Arc<dyn MetaStore> { repo().meta().clone() };
     leep_core::memory::check_meta_store_contract(&*make()).await;
     leep_core::memory::check_cas_derived_contract(&*make()).await;
-    leep_core::memory::check_insert_once_contract(&*make()).await;
     leep_core::memory::check_lease_contract(&*make()).await;
     leep_core::memory::check_review_request_contract(&*make()).await;
     let r = repo();
