@@ -1307,9 +1307,8 @@ approval. With `--github-pulls` and `--github-checks`
 and closes (on landing or deletion) a pull request for each pushed prefix
 ref, owning only those carrying its body marker, and posts the finished
 GitHub check runs and statuses of each pushed commit as Leep checks
-(`github.<name>`) on its changeset, so GitHub CI can gate a land;
-`--github-users-from-identities` adds logins from the `github` field of the
-mirror token's delegated identities (ADR 0112) to the `--github-users` map.
+(`github.<name>`) on its changeset. Each ref is asked about less often the
+longer nothing changes, under a cap on requests per hour.
 
 **Rebase onto** (`POST /v1/refs/{name}/rebase-onto`, the server half of
 ADR 0062's replay; the mirror half is not built yet). It queues on the

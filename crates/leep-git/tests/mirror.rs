@@ -22,8 +22,7 @@ use leep_core::{
 use leep_derive::Repo;
 use leep_git::mirror::export::{CommitStyle, Exporter};
 use leep_git::mirror::github::{
-    AgentIdentity, GhCheck, GhCheckState, GhReview, GitHubApi, GitHubConfig, Identities, NewPull,
-    Pull,
+    GhCheck, GhCheckState, GhReview, GitHubApi, GitHubConfig, NewPull, Pull,
 };
 use leep_git::mirror::map::Map;
 use leep_git::mirror::{
@@ -473,6 +472,8 @@ impl Leep for Local {
 /// GitHub as a map: pull requests by branch and reviews by number.
 #[derive(Default)]
 struct FakeGitHub {
+    /// Times a pull request or a commit's checks were asked for.
+    asked: std::sync::Mutex<u32>,
     pulls: std::sync::Mutex<BTreeMap<String, Pull>>,
     reviews: std::sync::Mutex<BTreeMap<u64, Vec<GhReview>>>,
     /// Fail every call while set.
@@ -627,6 +628,7 @@ impl GitHubApi for SharedGitHub {
     }
 
     fn commit_checks(&self, _: &str, _: &str, sha: &str) -> Result<Vec<GhCheck>> {
+        *self.0.asked.lock().unwrap() += 1;
         if *self.0.down.lock().unwrap() {
             anyhow::bail!("GitHub answered 503");
         }
@@ -641,6 +643,7 @@ impl GitHubApi for SharedGitHub {
     }
 
     fn open_pull(&self, _: &str, _: &str, branch: &str) -> Result<Option<Pull>> {
+        *self.0.asked.lock().unwrap() += 1;
         if *self.0.down.lock().unwrap() {
             anyhow::bail!("GitHub answered 503");
         }
@@ -2513,7 +2516,8 @@ fn github_config(f: &Fixture) -> Config {
             pull_base: "main".into(),
             checks: false,
             check_prefix: "github.".into(),
-            identities: false,
+            calls_per_hour: 100,
+            first_wait: Duration::ZERO,
             token: None,
             api_url: String::new(),
         }),
@@ -2804,18 +2808,6 @@ fn a_mirror_with_another_style_refuses_to_start() {
     assert!(err.to_string().contains("second commit id"), "{err}");
 }
 
-/// Delegated identities as a list the test edits.
-#[derive(Default)]
-struct FakeIdentities(std::sync::Mutex<Vec<AgentIdentity>>);
-
-struct SharedIdentities(Arc<FakeIdentities>);
-
-impl Identities for SharedIdentities {
-    fn agents(&self) -> Result<Vec<AgentIdentity>> {
-        Ok(self.0 .0.lock().unwrap().clone())
-    }
-}
-
 fn sync_config(f: &Fixture, pulls: bool, checks: bool) -> Config {
     let mut c = prefix_config(f, false);
     c.github = Some(GitHubConfig {
@@ -2827,7 +2819,8 @@ fn sync_config(f: &Fixture, pulls: bool, checks: bool) -> Config {
         pull_base: "main".into(),
         checks,
         check_prefix: "github.".into(),
-        identities: false,
+        calls_per_hour: 100,
+        first_wait: Duration::ZERO,
         token: None,
         api_url: String::new(),
     });
@@ -3080,53 +3073,29 @@ fn github_checks_on_a_pushed_commit_become_leep_checks_on_its_changeset() {
     assert!(on(c1).contains(&("github.lint".to_string(), Outcome::Pass)));
 }
 
+/// Nothing happens, so GitHub is not asked: a new ref is looked at once for
+/// its pull request, and its checks only after a while. A landing is still
+/// noticed at once.
 #[test]
-fn github_reviews_count_logins_mapped_by_delegated_identities() {
+fn a_quiet_ref_costs_no_github_requests() {
     let f = fixture();
     let leep = Local::new();
     let (_, r1) = main_and_review(&leep, "review/git-a");
-    leep.reviewers
-        .lock()
-        .unwrap()
-        .push("mirror/people/grace".into());
     let gh = fake_github(&f);
-    let ids = Arc::new(FakeIdentities::default());
-    let mut cfg = github_config(&f);
-    cfg.github.as_mut().unwrap().identities = true;
+    let mut cfg = sync_config(&f, true, true);
+    cfg.github.as_mut().unwrap().first_wait = Duration::from_secs(600);
     let mut m = mirror::Mirror::open(cfg, &leep).unwrap();
     m.set_github(Box::new(SharedGitHub(gh.clone())));
-    m.set_identities(Box::new(SharedIdentities(ids.clone())));
     assert!(m.run_once());
-    let sha = remote_head(&f, "refs/heads/review/git-a").unwrap();
-    gh.open("review/git-a", 7, &sha, "main");
-    gh.review(7, 1, "Linus", "APPROVED", &sha);
-    assert!(m.run_once());
-    assert_eq!(
-        leep.posted.lock().unwrap().len(),
-        0,
-        "Linus is mapped by nobody yet"
-    );
+    assert!(gh.pull("review/git-a").is_some());
+    let after_open = *gh.asked.lock().unwrap();
+    for _ in 0..20 {
+        assert!(m.run_once());
+    }
+    assert_eq!(*gh.asked.lock().unwrap(), after_open);
 
-    // An identity claims the login (GitHub logins ignore case); one that
-    // claims a login the file maps does not take it over.
-    ids.0.lock().unwrap().extend([
-        AgentIdentity {
-            name: "mirror/people/grace".into(),
-            github: Some("linus".into()),
-            ..Default::default()
-        },
-        AgentIdentity {
-            name: "mirror/people/impostor".into(),
-            github: Some("ada".into()),
-            ..Default::default()
-        },
-    ]);
-    gh.review(7, 2, "ada", "APPROVED", &sha);
+    leep.set_ref("main", r1);
     assert!(m.run_once());
-    assert_eq!(
-        leep.review(r1, "mirror/people/grace").unwrap().verdict,
-        Verdict::Approve
-    );
-    assert_eq!(leep.review(r1, "alice").unwrap().verdict, Verdict::Approve);
-    assert_eq!(leep.review(r1, "mirror/people/impostor"), None);
+    assert!(m.run_once());
+    assert!(gh.pull("review/git-a").is_none(), "closed on landing");
 }

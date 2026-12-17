@@ -45,6 +45,7 @@ pub mod github;
 pub mod import;
 mod land;
 pub mod map;
+pub mod pace;
 pub mod status;
 mod sync;
 
@@ -608,7 +609,7 @@ pub struct Config {
     pub listen: Option<std::net::SocketAddr>,
     /// GitHub sync: pull request reviews into Leep's review gate for two-way
     /// prefix refs (ADR 0063), pull requests for prefix refs and GitHub
-    /// checks into Leep checks (ADR 0112, "GitHub sync").
+    /// checks into Leep checks (ADR 0114).
     pub github: Option<github::GitHubConfig>,
 }
 
@@ -692,11 +693,8 @@ impl Config {
                      the pull requests of two-way prefix refs"
                 );
             }
-            if g.reviews && g.users.is_empty() && !g.identities {
-                bail!(
-                    "--github-reviews: --github-users maps no login and \
-                     --github-users-from-identities is off, so no review would count"
-                );
+            if g.reviews && g.users.is_empty() {
+                bail!("--github-reviews: --github-users maps no login, so no review would count");
             }
             if g.pulls && self.ref_prefixes.is_empty() {
                 bail!(
@@ -714,6 +712,9 @@ impl Config {
                         g.check_prefix
                     )
                 })?;
+            }
+            if g.calls_per_hour == 0 {
+                bail!("--github-calls-per-hour must be at least 1");
             }
             if g.owner.is_empty() || g.repo.is_empty() {
                 bail!("--github-reviews: no repository; pass --github-repo OWNER/REPO");
@@ -801,6 +802,12 @@ struct Tracked {
     /// Whether this Leep value was found landed on the configured refs at
     /// those heads, so `--github-pulls` asks the server only when one moves.
     landed_memo: Option<(ChangesetId, Vec<ChangesetId>, bool)>,
+    /// When to ask GitHub about this ref's pull request again, at this head.
+    pull_pace: Option<(ChangesetId, pace::Pace)>,
+    /// The same for the checks of this commit.
+    check_pace: Option<(ObjectId, pace::Pace)>,
+    /// The open pull request is the mirror's own, to close on landing.
+    owns_pull: bool,
 }
 
 struct MergeMemo {
@@ -832,6 +839,9 @@ impl Tracked {
             merge_memo: None,
             gone_at: None,
             landed_memo: None,
+            pull_pace: None,
+            check_pace: None,
+            owns_pull: false,
         }
     }
 
@@ -877,10 +887,10 @@ pub struct Mirror<'a> {
     refs_deleted: u64,
     /// GitHub, when any GitHub sync is on.
     github: Option<Box<dyn github::GitHubApi>>,
-    /// Delegated identities, for `--github-users-from-identities`.
-    identities: Option<Box<dyn github::Identities>>,
-    /// Login map problems already logged, so each is logged once.
-    login_warnings: std::collections::BTreeSet<String>,
+    /// Check name collisions already logged, so each is logged once.
+    collisions_told: std::collections::BTreeSet<String>,
+    /// The pause of GitHub requests was logged, so it is once each.
+    github_pause_told: bool,
     /// Check names the server refused, and when to try them again.
     refused_checks: BTreeMap<String, Instant>,
     _lock: std::fs::File,
@@ -977,16 +987,9 @@ impl<'a> Mirror<'a> {
                 &g.api_url,
                 g.token.clone(),
                 cfg.git_timeout,
+                g.calls_per_hour,
             )?) as Box<dyn github::GitHubApi>),
             None => None,
-        };
-        let identities = match &cfg.github {
-            Some(g) if g.identities => Some(Box::new(github::LeepAgents::new(
-                &cfg.server,
-                cfg.token.clone(),
-                cfg.git_timeout,
-            )?) as Box<dyn github::Identities>),
-            _ => None,
         };
         Ok(Mirror {
             status_path: cfg.work_dir.join("status.json"),
@@ -1007,8 +1010,8 @@ impl<'a> Mirror<'a> {
             deleted_refs: Vec::new(),
             refs_deleted: 0,
             github,
-            identities,
-            login_warnings: Default::default(),
+            collisions_told: Default::default(),
+            github_pause_told: false,
             refused_checks: BTreeMap::new(),
             _lock: lock,
         })
@@ -1017,11 +1020,6 @@ impl<'a> Mirror<'a> {
     /// Use `api` for GitHub instead of the HTTPS client (tests).
     pub fn set_github(&mut self, api: Box<dyn github::GitHubApi>) {
         self.github = Some(api);
-    }
-
-    /// Use `ids` for delegated identities instead of the server (tests).
-    pub fn set_identities(&mut self, ids: Box<dyn github::Identities>) {
-        self.identities = Some(ids);
     }
 
     /// Run until the process is killed. `wake` cuts a sleep short and makes
@@ -1135,9 +1133,11 @@ impl<'a> Mirror<'a> {
         self.refs.retain(|r| !r.forget);
         self.sync_lands();
         if polled {
-            self.sync_github_reviews();
             self.sync_github_pulls();
             self.sync_github_checks();
+            // Last: it asks about every ref at every poll, and the other
+            // two wait their turn.
+            self.sync_github_reviews();
         }
         if self.pushes_since_gc >= 200 {
             self.remote.gc_auto();
@@ -2485,7 +2485,8 @@ mod tests {
             pull_base: "main".into(),
             checks: false,
             check_prefix: "github.".into(),
-            identities: false,
+            calls_per_hour: 100,
+            first_wait: Duration::ZERO,
             token: None,
             api_url: "https://api.github.com".into(),
         };
@@ -2498,8 +2499,6 @@ mod tests {
         assert!(c.validate().is_ok());
         c.github = Some(gh(&[]));
         assert!(c.validate().is_err(), "no users");
-        c.github.as_mut().unwrap().identities = true;
-        assert!(c.validate().is_ok(), "logins from identities");
     }
 
     #[test]
@@ -2514,7 +2513,8 @@ mod tests {
             pull_base: "main".into(),
             checks: false,
             check_prefix: "github.".into(),
-            identities: false,
+            calls_per_hour: 100,
+            first_wait: Duration::ZERO,
             token: None,
             api_url: String::new(),
         };

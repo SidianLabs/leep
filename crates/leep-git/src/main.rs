@@ -199,8 +199,8 @@ struct RunArgs {
     #[arg(long, default_value = "main", value_name = "BRANCH")]
     github_pull_base: String,
     /// Post the GitHub check runs and commit statuses of each commit the
-    /// mirror pushed as Leep checks on its changeset, so a Leep checks
-    /// policy can require GitHub CI. Needs a Leep token whose "checks"
+    /// mirror pushed as Leep checks on its changeset, so Leep shows
+    /// GitHub CI. Checks never hold back a land. Needs a Leep token whose "checks"
     /// grant names them (see --github-check-prefix).
     #[arg(long)]
     github_checks: bool,
@@ -209,11 +209,10 @@ struct RunArgs {
     /// "github.unit-tests").
     #[arg(long, default_value = "github.", value_name = "PREFIX")]
     github_check_prefix: String,
-    /// Also map GitHub logins to Leep principals from the "github" field of
-    /// the mirror token's delegated identities (GET /v1/agents, ADR 0112).
-    /// --github-users wins where both map a login.
-    #[arg(long)]
-    github_users_from_identities: bool,
+    /// The most requests to GitHub in any hour, for all the --github-*
+    /// flags together. GitHub allows a token 5000.
+    #[arg(long, default_value_t = 3000, value_name = "N")]
+    github_calls_per_hour: u32,
     /// File holding a GitHub token with read access to pull requests
     /// (LEEP_GITHUB_TOKEN also works). Never on the command line.
     #[arg(long, value_name = "FILE")]
@@ -342,11 +341,8 @@ fn run_mirror(cmd: MirrorCmd) -> Result<i32> {
                 .map(|r| RefSpec::parse(r))
                 .collect::<Result<Vec<_>>>()?;
             let github = if a.github_reviews || a.github_pulls || a.github_checks {
-                if a.github_reviews && a.github_users.is_none() && !a.github_users_from_identities {
-                    anyhow::bail!(
-                        "--github-reviews needs --github-users FILE or \
-                         --github-users-from-identities"
-                    );
+                if a.github_reviews && a.github_users.is_none() {
+                    anyhow::bail!("--github-reviews needs --github-users FILE");
                 }
                 let users = match &a.github_users {
                     Some(users_path) => mirror::github::parse_users(
@@ -390,7 +386,8 @@ fn run_mirror(cmd: MirrorCmd) -> Result<i32> {
                     pull_base: a.github_pull_base.clone(),
                     checks: a.github_checks,
                     check_prefix: a.github_check_prefix.clone(),
-                    identities: a.github_users_from_identities,
+                    calls_per_hour: a.github_calls_per_hour,
+                    first_wait: std::time::Duration::from_secs(30),
                     token: gh_token,
                     api_url: a.github_api_url.clone(),
                 })

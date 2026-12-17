@@ -1,5 +1,4 @@
-//! GitHub pull requests and checks for mirrored refs (ADR 0112, "GitHub
-//! sync"), beside the review sync of ADR 0063 in `github.rs`.
+//! GitHub pull requests and checks for mirrored refs (ADR 0114), beside the review sync of ADR 0063 in `github.rs`.
 //!
 //! - `--github-pulls`: each prefix ref the mirror has pushed gets a pull
 //!   request into `--github-pull-base`, titled and described from the ref's
@@ -11,11 +10,12 @@
 //! - `--github-checks`: the latest check run per name and commit status per
 //!   context on each commit the mirror pushed are posted as Leep checks on
 //!   the changeset that commit is, named `--github-check-prefix` + the
-//!   GitHub name, so a Leep checks policy can require GitHub CI.
+//!   GitHub name, so a Leep checks policy can name GitHub CI.
 //!
 //! Like the review sync, nothing here is remembered between runs: each
 //! poll compares GitHub with Leep and acts on the difference, so a crash
-//! anywhere is mended by the next poll.
+//! anywhere is mended by the next poll. A ref is not asked about at every
+//! poll, though: see `pace.rs`.
 
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,7 @@ use leep_core::check::{self, Outcome};
 use leep_core::ChangesetId;
 
 use super::github::{leep_check_name, GhCheckState, GitHubConfig, NewPull, Pull};
+use super::pace::Pace;
 use super::{log, CheckPost, Mirror};
 
 /// How long a check name the server refused is left before trying again
@@ -155,10 +156,11 @@ impl Mirror<'_> {
         let Some(cfg) = self.cfg.github.clone() else {
             return;
         };
-        if self.github.is_none() || !cfg.pulls {
+        if !cfg.pulls || self.github_paused() {
             return;
         }
-        for i in 0..self.refs.len() {
+        let now = Instant::now();
+        for i in self.by_turn(|r| r.pull_pace.as_ref().map(|(_, p)| p.due_at())) {
             let r = &self.refs[i];
             if r.prefix.is_none() || r.bad_name.is_some() || r.forget {
                 continue;
@@ -170,13 +172,33 @@ impl Mirror<'_> {
             if r.local != Some(g) {
                 continue;
             }
-            if let Err(e) = self.sync_pull(i, l, g, &cfg) {
-                self.count_error("github");
-                log(format!(
-                    "{}: GitHub pull request: {e:#}",
-                    self.refs[i].spec.leep
-                ));
+            let mut pace = match self.refs[i].pull_pace.take() {
+                Some((at, p)) if at == l => p,
+                // There is nothing to wait for: the push is done.
+                _ => Pace::at_once(cfg.first_wait, now),
+            };
+            let turn = pace.due(now)
+                || (self.refs[i].owns_pull
+                    && !pace.backing_off()
+                    && self.landed_memo(i, l).unwrap_or(false));
+            if turn {
+                if self.github_paused() {
+                    self.refs[i].pull_pace = Some((l, pace));
+                    return;
+                }
+                match self.sync_pull(i, l, g, &cfg) {
+                    Ok(()) => pace.done(now),
+                    Err(e) => {
+                        pace.pending(now);
+                        self.count_error("github");
+                        log(format!(
+                            "{}: GitHub pull request: {e:#}",
+                            self.refs[i].spec.leep
+                        ));
+                    }
+                }
             }
+            self.refs[i].pull_pace = Some((l, pace));
         }
     }
 
@@ -191,6 +213,7 @@ impl Mirror<'_> {
         let name = self.refs[i].spec.leep.clone();
         let branch = self.branch_of(i);
         let open = api.open_pull(&cfg.owner, &cfg.repo, &branch)?;
+        self.refs[i].owns_pull = open.as_ref().is_some_and(|p| owned(p, &name));
         match open {
             Some(p) if owned(&p, &name) => {
                 self.refs[i].st.pull_request = Some(p.number);
@@ -203,6 +226,7 @@ impl Mirror<'_> {
                     api.close_pull(&cfg.owner, &cfg.repo, p.number, &comment)?;
                     self.refs[i].st.github_pulls.closed += 1;
                     self.refs[i].st.pull_request = None;
+                    self.refs[i].owns_pull = false;
                     log(format!("{name}: landed; closed pull request #{}", p.number));
                     return Ok(());
                 }
@@ -248,6 +272,7 @@ impl Mirror<'_> {
                 let r = &mut self.refs[i];
                 r.st.github_pulls.opened += 1;
                 r.st.pull_request = Some(p.number);
+                r.owns_pull = true;
                 log(format!(
                     "{name}: opened pull request #{} into {}",
                     p.number, cfg.pull_base
@@ -318,10 +343,11 @@ impl Mirror<'_> {
         let Some(cfg) = self.cfg.github.clone() else {
             return;
         };
-        if self.github.is_none() || !cfg.checks {
+        if !cfg.checks || self.github_paused() {
             return;
         }
-        for i in 0..self.refs.len() {
+        let now = Instant::now();
+        for i in self.by_turn(|r| r.check_pace.as_ref().map(|(_, p)| p.due_at())) {
             let r = &self.refs[i];
             if r.spec.is_tag() || r.bad_name.is_some() || r.forget {
                 continue;
@@ -332,11 +358,56 @@ impl Mirror<'_> {
             if r.local != Some(g) {
                 continue;
             }
-            if let Err(e) = self.sync_commit_checks(i, l, g, &cfg) {
-                self.count_error("github");
-                log(format!("{}: GitHub checks: {e:#}", self.refs[i].spec.leep));
+            let mut pace = match self.refs[i].check_pace.take() {
+                Some((at, p)) if at == g => p,
+                _ => Pace::new(cfg.first_wait, now),
+            };
+            if pace.due(now) {
+                if self.github_paused() {
+                    self.refs[i].check_pace = Some((g, pace));
+                    return;
+                }
+                match self.sync_commit_checks(i, l, g, &cfg) {
+                    Ok(Seen::Finished) => pace.settled(now),
+                    // No CI here, most likely.
+                    Ok(Seen::Nothing) if pace.patient() => pace.settled(now),
+                    Ok(Seen::Nothing | Seen::Running) => pace.pending(now),
+                    Err(e) => {
+                        pace.pending(now);
+                        self.count_error("github");
+                        log(format!("{}: GitHub checks: {e:#}", self.refs[i].spec.leep));
+                    }
+                }
             }
+            self.refs[i].check_pace = Some((g, pace));
         }
+    }
+
+    /// The refs' indexes, the one that has waited longest first, so a spent
+    /// budget does not always cut off the same refs. Refs with no turn yet
+    /// come first.
+    fn by_turn(&self, due: impl Fn(&super::Tracked) -> Option<Instant>) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.refs.len()).collect();
+        order.sort_by_key(|&i| due(&self.refs[i]));
+        order
+    }
+
+    /// Is GitHub out of reach for now: not configured, or no request left?
+    /// A pause is logged once.
+    pub(super) fn github_paused(&mut self) -> bool {
+        let Some(api) = self.github.as_deref() else {
+            return true;
+        };
+        let wait = api.paused();
+        if let (Some(d), false) = (wait, self.github_pause_told) {
+            log(format!(
+                "GitHub: no request for the next {} s: the hour's requests \
+                 (--github-calls-per-hour) or GitHub's own limit are spent",
+                d.as_secs() + 1
+            ));
+        }
+        self.github_pause_told = wait.is_some();
+        wait.is_some()
     }
 
     fn sync_commit_checks(
@@ -345,17 +416,21 @@ impl Mirror<'_> {
         l: ChangesetId,
         g: ObjectId,
         cfg: &GitHubConfig,
-    ) -> Result<()> {
+    ) -> Result<Seen> {
         let api = self.github.as_deref().expect("checked");
         let found = api.commit_checks(&cfg.owner, &cfg.repo, &g.to_string())?;
+        let running = found.iter().any(|c| c.state == GhCheckState::Pending);
+        if found.is_empty() {
+            return Ok(Seen::Nothing);
+        }
         if found.iter().all(|c| c.state == GhCheckState::Pending) {
-            return Ok(());
+            return Ok(Seen::Running);
         }
         let current = self.leep.checks(l)?;
         let name = self.refs[i].spec.leep.clone();
         let (folded, collisions) = fold_checks(&cfg.check_prefix, &found);
         for line in collisions {
-            if self.login_warnings.insert(line.clone()) {
+            if self.collisions_told.insert(line.clone()) {
                 log(format!("{name}: {line}"));
             }
         }
@@ -407,8 +482,19 @@ impl Mirror<'_> {
                 }
             }
         }
-        Ok(())
+        Ok(if running {
+            Seen::Running
+        } else {
+            Seen::Finished
+        })
     }
+}
+
+/// What a commit's GitHub checks looked like, for when to ask again.
+enum Seen {
+    Nothing,
+    Running,
+    Finished,
 }
 
 /// The Leep check one or more GitHub checks fold into.
@@ -427,8 +513,7 @@ struct Folded {
 /// Group GitHub checks by the Leep check name they map to. Distinct
 /// GitHub names can fold into one (`Lint` and `lint`, or two long names
 /// alike in their first 64 bytes); posting each would flip Leep's newest
-/// result every poll and let a land through on whichever passed last. So
-/// a group fails if any member failed, passes only if every member passed,
+/// result every time. So a group fails if any member failed, passes only if every member passed,
 /// and otherwise waits. Names Leep cannot hold are dropped. Returns the
 /// groups and a line per collision.
 fn fold_checks(prefix: &str, found: &[super::github::GhCheck]) -> (Vec<Folded>, Vec<String>) {

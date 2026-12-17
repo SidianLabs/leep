@@ -19,10 +19,11 @@
 //! The same client also opens, updates and closes the pull requests of
 //! prefix refs (`--github-pulls`) and reads the check runs and commit
 //! statuses of pushed commits (`--github-checks`); see `sync.rs` and
-//! ADR 0112's "GitHub sync" section.
+//! ADR 0114.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use leep_core::api::ReviewEntry;
@@ -30,38 +31,8 @@ use leep_core::review::Verdict;
 use leep_core::ChangesetId;
 use serde::Deserialize;
 
+use super::pace::{asked_to_wait, Budget};
 use super::{log, Mirror};
-
-impl Mirror<'_> {
-    /// The login map for this poll: the file's, plus the identities' when
-    /// `--github-users-from-identities` is on. Reading identities fails
-    /// soft: the file's map still counts.
-    pub(super) fn github_logins(&mut self, cfg: &GitHubConfig) -> BTreeMap<String, String> {
-        let agents = match (&self.identities, cfg.identities) {
-            (Some(ids), true) => match ids.agents() {
-                Ok(a) => a,
-                Err(e) => {
-                    self.count_error("github");
-                    log(format!(
-                        "reading identities for the GitHub login map: {e:#}"
-                    ));
-                    Vec::new()
-                }
-            },
-            _ => Vec::new(),
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        let (users, skipped) = merge_logins(&cfg.users, &agents, now);
-        for line in skipped {
-            if self.login_warnings.insert(line.clone()) {
-                log(line);
-            }
-        }
-        users
-    }
-}
 
 /// An open pull request for a branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,6 +103,11 @@ pub trait GitHubApi {
     /// The latest check run per name and commit status per context on
     /// `sha`. A name used by both is reported once, the check run's.
     fn commit_checks(&self, owner: &str, repo: &str, sha: &str) -> Result<Vec<GhCheck>>;
+    /// How long no request will be made: the hour's requests, or GitHub's
+    /// own limit, are spent.
+    fn paused(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// A pull request to open.
@@ -164,9 +140,12 @@ pub struct GitHubConfig {
     /// Leep check name of a GitHub check: this prefix and the name made
     /// lowercase with every other character a `-` ([`leep_check_name`]).
     pub check_prefix: String,
-    /// Also map logins from the `github` field of the mirror token's
-    /// delegated identities (`GET /v1/agents`, ADR 0112).
-    pub identities: bool,
+    /// The most requests to GitHub in any hour (`--github-calls-per-hour`),
+    /// for everything the mirror does there.
+    pub calls_per_hour: u32,
+    /// How long after a ref moves its checks are first asked about; the
+    /// waits grow from there (`pace.rs`). Zero asks at every poll (tests).
+    pub first_wait: Duration,
     /// A token with read access to pull requests.
     pub token: Option<String>,
     /// `https://api.github.com`, or a GitHub Enterprise API root.
@@ -234,121 +213,6 @@ pub fn parse_users(text: &str) -> Result<BTreeMap<String, String>> {
     Ok(users)
 }
 
-/// One identity as `GET /v1/agents` lists it; only what the login map
-/// needs, read leniently so new fields never break the mirror.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-pub struct AgentIdentity {
-    pub name: String,
-    /// The GitHub login of the person or bot this identity stands for.
-    #[serde(default)]
-    pub github: Option<String>,
-    #[serde(default)]
-    pub revoked: Option<serde_json::Value>,
-    /// Unix seconds.
-    #[serde(default)]
-    pub expires: Option<i64>,
-}
-
-#[derive(Deserialize)]
-struct AgentsJson {
-    #[serde(default)]
-    agents: Vec<AgentIdentity>,
-}
-
-/// Where the mirror reads delegated identities from. Implemented over
-/// HTTPS by [`LeepAgents`]; tests implement it over a list.
-pub trait Identities {
-    /// The identities the mirror token may see: its descendants.
-    fn agents(&self) -> Result<Vec<AgentIdentity>>;
-}
-
-/// `GET /v1/agents` on the Leep server, with the mirror's token.
-pub struct LeepAgents {
-    http: reqwest::blocking::Client,
-    url: String,
-    token: Option<String>,
-}
-
-impl LeepAgents {
-    pub fn new(server: &str, token: Option<String>, timeout: Duration) -> Result<LeepAgents> {
-        let http = reqwest::blocking::Client::builder()
-            .user_agent("leep-git-mirror")
-            .timeout(timeout)
-            .build()
-            .context("building the identities client")?;
-        Ok(LeepAgents {
-            http,
-            url: format!("{}/v1/agents", server.trim_end_matches('/')),
-            token,
-        })
-    }
-}
-
-impl Identities for LeepAgents {
-    fn agents(&self) -> Result<Vec<AgentIdentity>> {
-        let mut req = self.http.get(&self.url);
-        if let Some(t) = &self.token {
-            req = req.bearer_auth(t);
-        }
-        let resp = req.send().context("listing identities")?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body: String = resp.text().unwrap_or_default().chars().take(200).collect();
-            bail!("the server answered {status} to GET /v1/agents: {body}");
-        }
-        Ok(resp.json::<AgentsJson>().context("GET /v1/agents")?.agents)
-    }
-}
-
-/// The login map: `--github-users` first, then each live identity's
-/// `github` login. GitHub logins are case-insensitive, so they are
-/// compared lowercased. A login the file maps is never taken from an
-/// identity, and a login two identities claim maps to neither: one review
-/// must mean one principal. Returns the map and a line per login skipped.
-pub fn merge_logins(
-    file: &BTreeMap<String, String>,
-    agents: &[AgentIdentity],
-    now: i64,
-) -> (BTreeMap<String, String>, Vec<String>) {
-    let mut out: BTreeMap<String, String> = file
-        .iter()
-        .map(|(l, p)| (l.to_ascii_lowercase(), p.clone()))
-        .collect();
-    let mut claimed: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for a in agents {
-        let revoked = a.revoked.as_ref().is_some_and(|v| {
-            !matches!(v, serde_json::Value::Null | serde_json::Value::Bool(false))
-        });
-        let live = !revoked && a.expires.is_none_or(|e| e > now);
-        if let (true, Some(login)) = (live, a.github.as_deref()) {
-            let login = login.trim().to_ascii_lowercase();
-            if !login.is_empty() {
-                claimed.entry(login).or_default().push(&a.name);
-            }
-        }
-    }
-    let mut skipped = Vec::new();
-    for (login, names) in claimed {
-        if let Some(p) = out.get(&login) {
-            if names.iter().any(|n| n != p) {
-                skipped.push(format!(
-                    "GitHub login {login} is mapped to {p} by --github-users; identity {} \
-                     claims it too and is ignored",
-                    names.join(", ")
-                ));
-            }
-        } else if names.len() > 1 {
-            skipped.push(format!(
-                "GitHub login {login} is claimed by identities {}; it counts as none of them",
-                names.join(", ")
-            ));
-        } else {
-            out.insert(login, names[0].to_string());
-        }
-    }
-    (out, skipped)
-}
-
 /// The Leep check name of GitHub check `name`: `prefix` and the name
 /// lowercased, every character Leep does not allow as `-`, runs of `-`
 /// squeezed, cut to Leep's 64 bytes.
@@ -376,6 +240,7 @@ pub struct GitHubClient {
     http: reqwest::blocking::Client,
     api_url: String,
     token: Option<String>,
+    budget: Mutex<Budget>,
 }
 
 #[derive(Deserialize)]
@@ -480,7 +345,12 @@ struct UserJson {
 }
 
 impl GitHubClient {
-    pub fn new(api_url: &str, token: Option<String>, timeout: Duration) -> Result<GitHubClient> {
+    pub fn new(
+        api_url: &str,
+        token: Option<String>,
+        timeout: Duration,
+        calls_per_hour: u32,
+    ) -> Result<GitHubClient> {
         let http = reqwest::blocking::Client::builder()
             .user_agent("leep-git-mirror")
             .timeout(timeout)
@@ -490,7 +360,12 @@ impl GitHubClient {
             http,
             api_url: api_url.trim_end_matches('/').to_string(),
             token,
+            budget: Mutex::new(Budget::new(calls_per_hour)),
         })
+    }
+
+    fn budget(&self) -> std::sync::MutexGuard<'_, Budget> {
+        self.budget.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn get<T: serde::de::DeserializeOwned>(
@@ -518,11 +393,15 @@ impl GitHubClient {
         self.send(req, path)
     }
 
+    /// Every request goes through here, so none escapes the budget.
     fn send<T: serde::de::DeserializeOwned>(
         &self,
         req: reqwest::blocking::RequestBuilder,
         path: &str,
     ) -> Result<T> {
+        if let Err(d) = self.budget().take(Instant::now()) {
+            bail!("no GitHub request for {} more seconds", d.as_secs() + 1);
+        }
         let mut req = req
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
@@ -532,6 +411,13 @@ impl GitHubClient {
         let resp = req.send().context("GitHub request")?;
         let status = resp.status();
         if !status.is_success() {
+            let header = |n: &str| Some(resp.headers().get(n)?.to_str().ok()?.to_string());
+            let unix_now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            if let Some(d) = asked_to_wait(status.as_u16(), header, unix_now) {
+                self.budget().hold(Instant::now(), d);
+            }
             let body: String = resp.text().unwrap_or_default().chars().take(200).collect();
             bail!("GitHub answered {status} to {path}: {body}");
         }
@@ -540,6 +426,10 @@ impl GitHubClient {
 }
 
 impl GitHubApi for GitHubClient {
+    fn paused(&self) -> Option<Duration> {
+        self.budget().wait(Instant::now())
+    }
+
     fn open_pull(&self, owner: &str, repo: &str, branch: &str) -> Result<Option<Pull>> {
         let pulls: Vec<PullJson> = self.get(
             &format!("/repos/{owner}/{repo}/pulls"),
@@ -718,10 +608,9 @@ impl Mirror<'_> {
         let Some(cfg) = self.cfg.github.clone() else {
             return;
         };
-        if self.github.is_none() || !cfg.reviews {
+        if !cfg.reviews || self.github_paused() {
             return;
         }
-        let users = self.github_logins(&cfg);
         for i in 0..self.refs.len() {
             if self.refs[i].prefix.is_none() || self.refs[i].bad_name.is_some() {
                 continue;
@@ -729,7 +618,7 @@ impl Mirror<'_> {
             let (Some(l), Some(_)) = (self.refs[i].leep, self.refs[i].remote) else {
                 continue;
             };
-            if let Err(e) = self.sync_pull_reviews(i, l, &cfg, &users) {
+            if let Err(e) = self.sync_pull_reviews(i, l, &cfg) {
                 self.count_error("github");
                 log(format!("{}: GitHub reviews: {e:#}", self.refs[i].spec.leep));
             }
@@ -741,7 +630,6 @@ impl Mirror<'_> {
         i: usize,
         l: ChangesetId,
         cfg: &GitHubConfig,
-        users: &BTreeMap<String, String>,
     ) -> Result<()> {
         let api = self.github.as_deref().expect("checked");
         let name = self.refs[i].spec.leep.clone();
@@ -790,7 +678,7 @@ impl Mirror<'_> {
         let mut desired: BTreeMap<&str, (Verdict, String)> = BTreeMap::new();
         let mut unmapped = BTreeSet::new();
         for (login, r) in &latest {
-            let Some(principal) = users.get(&login.to_ascii_lowercase()) else {
+            let Some(principal) = cfg.users.get(*login) else {
                 unmapped.insert(*login);
                 continue;
             };
@@ -851,8 +739,8 @@ impl Mirror<'_> {
         }
         for login in unmapped {
             log(format!(
-                "{name}: pull request #{}: review by {login}, which neither --github-users nor an \
-                 identity maps; ignored",
+                "{name}: pull request #{}: review by {login}, which --github-users does not map; \
+                 ignored",
                 pull.number
             ));
         }
@@ -924,44 +812,6 @@ mod tests {
         assert_eq!(wanted(latest["grace"], "new"), Some(Verdict::Approve));
         assert_eq!(wanted(latest["linus"], "new"), Some(Verdict::Withdrawn));
         assert_eq!(wanted(&r(7, "x", "COMMENTED", "new"), "new"), None);
-    }
-
-    #[test]
-    fn identities_add_logins_the_file_does_not_map() {
-        let id = |name: &str, gh: Option<&str>| AgentIdentity {
-            name: name.into(),
-            github: gh.map(Into::into),
-            revoked: None,
-            expires: None,
-        };
-        let file = BTreeMap::from([("Ada".to_string(), "alice".to_string())]);
-        let mut gone = id("mirror/old", Some("old"));
-        gone.revoked = Some(serde_json::json!(1700000000));
-        let mut expired = id("mirror/late", Some("late"));
-        expired.expires = Some(99);
-        let agents = [
-            id("mirror/grace", Some("Grace")),
-            id("mirror/ada2", Some("ada")),
-            id("mirror/x", Some("twin")),
-            id("mirror/y", Some("twin")),
-            id("mirror/none", None),
-            gone,
-            expired,
-        ];
-        let (users, skipped) = merge_logins(&file, &agents, 100);
-        assert_eq!(users["ada"], "alice", "the file wins");
-        assert_eq!(users["grace"], "mirror/grace", "logins are lowercased");
-        assert!(!users.contains_key("twin"), "claimed twice counts as none");
-        assert!(!users.contains_key("old") && !users.contains_key("late"));
-        assert_eq!(users.len(), 2);
-        assert_eq!(skipped.len(), 2, "{skipped:?}");
-        let parsed: AgentsJson = serde_json::from_str(
-            r#"{"agents":[{"name":"m/a","parent":"m","github":"a","revoked":false,"spawn":true}]}"#,
-        )
-        .unwrap();
-        assert_eq!(parsed.agents[0].github.as_deref(), Some("a"));
-        let (users, _) = merge_logins(&BTreeMap::new(), &parsed.agents, 0);
-        assert_eq!(users["a"], "m/a", "revoked: false is live");
     }
 
     #[test]
@@ -1113,5 +963,54 @@ mod tests {
                     && r.contains(r#""state":"closed""#)),
             "{seen:?}"
         );
+    }
+
+    /// A GitHub that answers every request with `answer`, and the count of
+    /// requests that reached it.
+    fn stub(answer: &'static str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read as _, Write as _};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = hits.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let _ = c.read(&mut [0; 4096]);
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = c.write_all(answer.as_bytes());
+            }
+        });
+        (url, hits)
+    }
+
+    #[test]
+    fn no_request_is_sent_once_the_hour_is_spent() {
+        let (url, hits) =
+            stub("HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n[]");
+        let gh = GitHubClient::new(&url, None, Duration::from_secs(5), 3).unwrap();
+        for _ in 0..3 {
+            assert_eq!(gh.paused(), None);
+            assert_eq!(gh.open_pull("acme", "app", "b").unwrap(), None);
+        }
+        assert!(gh.paused().is_some());
+        for _ in 0..5 {
+            let e = gh.open_pull("acme", "app", "b").unwrap_err();
+            assert!(e.to_string().contains("no GitHub request"), "{e}");
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn githubs_own_limit_stops_the_mirror() {
+        let (url, hits) = stub(
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 120\r\ncontent-length: 0\r\n\
+             connection: close\r\n\r\n",
+        );
+        let gh = GitHubClient::new(&url, None, Duration::from_secs(5), 100).unwrap();
+        assert!(gh.commit_checks("acme", "app", "abc").is_err());
+        let wait = gh.paused().unwrap().as_secs();
+        assert!((110..=120).contains(&wait), "{wait}");
+        assert!(gh.commit_checks("acme", "app", "abc").is_err());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

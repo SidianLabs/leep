@@ -1,4 +1,4 @@
-# 0114. Native GitHub sync: pull requests, checks and identity logins
+# 0114. Native GitHub sync: pull requests and checks
 Status: Proposed
 Date: 2026-12-12
 
@@ -6,23 +6,20 @@ Date: 2026-12-12
 An organisation that puts its agents on Leep keeps its people on GitHub.
 The mirror already pushes and imports refs (ADR 0046, 0049, 0062), mirrors
 review refs as branches (ADR 0061) and counts GitHub reviews in Leep's
-review gate (ADR 0063). Three gaps remained, each closed by hand today:
+review gate (ADR 0063). Two gaps remained, each closed by hand:
 
 - Someone has to run `gh pr create` for every review ref an agent lands,
   and close the pull request when the work lands in Leep. With hundreds of
   agents, nobody does, and GitHub shows no work in flight.
-- CI runs on GitHub against the pushed commit, but Leep's checks gate
-  (ADR 0091) only sees results a CI token posts directly, so GitHub CI
-  cannot gate a Leep land without a bespoke poster.
-- `--github-users` is a file the operator edits and redeploys. ADR 0112
-  gives Leep delegated identities that an orchestrating token creates at
-  run time; the login map should be able to come from those.
+- CI runs on GitHub against the pushed commit, but Leep's checks
+  (ADR 0091) only hold results a CI token posts directly, so Leep does not
+  show GitHub CI without a bespoke poster.
 
 ## Decision
-All three are opt-in flags on `leep-git mirror run`, read and written over
-the same GitHub client as ADR 0063, after each remote poll, keeping no
-record between runs (each poll compares the two sides and acts on the
-difference, so a crash anywhere is mended by the next poll).
+Both are flags on `leep-git mirror run`, off unless given. They use the
+GitHub client of ADR 0063 and keep no record between runs: each look
+compares the two sides and acts on the difference, so a crash anywhere is
+mended by the next one.
 
 ### Pull requests (`--github-pulls`)
 - For each prefix ref (ADR 0061) whose branch holds exactly Leep's head,
@@ -55,8 +52,8 @@ difference, so a crash anywhere is mended by the next poll).
   GitHub's required checks do) and `failure`, `cancelled`, `timed_out`,
   `action_required`, `startup_failure` to `fail`; statuses map `success`
   to `pass` and `failure`, `error` to `fail`. Anything unfinished is not
-  posted: a Leep check has no pending state, and a missing required check
-  already holds a land.
+  posted: a Leep check has no pending state. Checks report and never hold
+  back a land (ADR 0091), so a missing one shows as missing and no more.
 - Each is posted with `POST /v1/changesets/{id}/checks` on the changeset
   the commit is, named `--github-check-prefix` (default `github.`) plus
   the GitHub name lowercased with every character Leep's check names do
@@ -65,40 +62,55 @@ difference, so a crash anywhere is mended by the next poll).
 - Distinct GitHub names can map to one Leep name (`Lint` and `lint`, or
   long names cut to the same 64 bytes). They are grouped before posting:
   the Leep check fails if any of them failed, passes only when all passed,
-  and waits while any is unfinished, so its result cannot flip between
-  polls and let a land through on whichever passed last. The collision is
-  logged once.
+  and waits while any is unfinished, so its result cannot flip
+  from one look to the next. The collision is logged once.
 - The mirror's Leep token needs a `checks` grant naming each check (ADR
   0091, and ADR 0112 for a delegated token: a child's grant is never wider
   than its parent's). A refusal is counted
   (`leep_mirror_github_checks_total{result="refused"}`), logged with the
   fix, and that name is not tried again for ten minutes.
 
-### Logins from identities (`--github-users-from-identities`)
-- The mirror reads `GET /v1/agents` with its token (its descendants, ADR
-  0112) and maps each live identity's optional `github` login to the
-  identity's name. Revoked and expired identities are skipped.
-- `--github-users` stays the trust root where both speak: a login the file
-  maps is never taken from an identity. A login two identities claim maps
-  to neither. Logins are compared lowercased, as GitHub compares them.
-- The `github` field is read leniently (`#[serde(default)]`), so the
-  mirror works against a server whose identities do not carry it yet: no
-  login is mapped from them, and the file still counts.
+### How often GitHub is asked
+GitHub allows a token 5,000 requests an hour, shared with everything else
+that uses the token. Asking about the checks of 75 refs at every 15-second
+poll would be 36,000.
+
+- A ref's checks are first read 30 s after its commit changes. While any is
+  unfinished the wait doubles up to 15 minutes; once all are finished it
+  goes on doubling up to an hour, to notice one run again. A result can
+  therefore arrive late by about as long as the checks have been running, at
+  most 15 minutes.
+- A ref's pull request is looked at when the ref moves, when its work lands,
+  and otherwise once an hour.
+- `--github-calls-per-hour` (default 3000) caps the requests in any hour,
+  for `--github-reviews` too. It is enforced where requests are sent, so no
+  path around it exists. When it is spent nothing is asked until the oldest
+  request is an hour old, and the refs that waited longest go first.
+- An answer that says GitHub's own limit is spent stops all requests until
+  the time it names.
+- Both are in memory: a restarted mirror starts a new hour and reads each
+  ref once more.
+
+### Logins from identities: dropped
+An earlier draft also mapped logins from the `github` field of the mirror
+token's delegated identities. It needed `GET /v1/agents`, which answers 410
+since ADR 0119 made identities signed tokens that no server stores. The
+`--github-users` file stays the only map.
 
 ## Consequences
 - A review ref an agent lands shows up on GitHub as a pull request with no
   person involved, and disappears when it lands or is dropped.
-- GitHub CI can be a required Leep check: list `github.<name>` in the
-  checks policy for the ref and in the mirror token's `checks` grant.
+- GitHub CI can decide where a known-good ref moves (ADR 0091): list
+  `github.<name>` in its checks policy and in the mirror token's `checks`
+  grant. It does not hold back a land.
 - The mirror token now holds two capabilities worth guarding (`review_for`
   and a `checks` grant). Give it to the mirror and nothing else; with ADR
   0112, a delegated child of the operator with exactly those grants.
-- Identities spawned under the mirror token for people on GitHub are the
-  mirror's descendants, so ADR 0113's lineage rule refuses their approval
-  of a changeset the mirror itself authored (an import of a person's
-  push). Approvals of agents' changesets are unaffected.
-- Every pushed ref costs two more GitHub calls per poll with
-  `--github-checks` and one or two with `--github-pulls`; the poll
-  interval (`--git-poll`) bounds the rate.
+- With 75 refs and both flags, quiet refs cost a few hundred requests an
+  hour, and 75 refs with checks that never finish about 1,200.
+- `--github-reviews` is unchanged and still asks about every ref at every
+  poll, so with many refs it is what reaches the cap. Pull requests and
+  checks go first in each round. Pacing reviews would delay approvals, so
+  that is left for its own decision.
 - Not done: comments on pull requests are not brought into Leep notes,
   and GitHub check runs are not written back from Leep checks.
