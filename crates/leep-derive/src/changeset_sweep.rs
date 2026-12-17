@@ -661,16 +661,31 @@ fn keep_ancestors(
     }
 }
 
+/// Per-changeset kinds that nothing can compute again. They are always
+/// written in the same transaction as their changeset, and
+/// `delete_changesets` deletes them with it, so the tombstone pass leaves
+/// them alone.
+///
+/// A land that stores a copy again while the sweep deletes it can still leave
+/// a `rebased-origin-v1` row whose copy is gone. `verify` reports such a row,
+/// and it is right if the copy is stored again: the copy's id covers the
+/// original it names.
+const WRITTEN_WITH_CHANGESET: &[&str] = &[
+    crate::signatures::REBASED_ORIGIN_KIND,
+    leep_core::review_request::CREATED_BY_KIND,
+];
+
 /// After the index fence, remove the per-changeset rows of every deleted
 /// changeset (a late indexer write leaves an orphan), and drop tombstones
 /// past their retention. Only ids that are not stored: a client may have
 /// stored a deleted changeset again.
 ///
 /// That check and the delete are not atomic. A changeset stored again
-/// between them loses the derived rows written with it (`root_tree`,
-/// `generation` and the rest). That is harmless: every one of those kinds
-/// derives again on demand from the changeset and its parents, and the
-/// changeset itself is never touched here.
+/// between them loses the index rows written with it (`root_tree`,
+/// `generation` and the rest), which derive again on demand from the
+/// changeset and its ancestors. A lost `gc-mark-v1` row costs the next mark
+/// one walk. The rows that do not derive are not touched here
+/// ([`WRITTEN_WITH_CHANGESET`]), and neither is the changeset itself.
 async fn tombstone_pass(
     repo: &Repo,
     opts: &SweepOptions,
@@ -687,7 +702,11 @@ async fn tombstone_pass(
     clock.sleep(opts.index_fence).await;
     pauser.reached(PausePoint::Tombstone).await;
     let retain_after = started.saturating_sub(secs(opts.tombstone_retention));
-    let mut kinds: Vec<&str> = PER_CHANGESET_KINDS.to_vec();
+    let mut kinds: Vec<&str> = PER_CHANGESET_KINDS
+        .iter()
+        .copied()
+        .filter(|k| !WRITTEN_WITH_CHANGESET.contains(k))
+        .collect();
     kinds.extend([CS_CONDEMNED, CS_RESCUE]);
     for chunk in stones.chunks(PAGE) {
         gc_lease::check(lease)?;
