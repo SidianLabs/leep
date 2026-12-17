@@ -106,9 +106,9 @@ sudo install -m 0755 target/release/leep-server target/release/leep \
   target/release/leep-git target/release/leep-mcp /usr/local/bin/
 ```
 
-Create a database and a role (Postgres 16; the server creates its tables on
-first start), and issue tokens before the first start so the server never runs
-open:
+Create a database and a role (Postgres 14 or newer, tested on 16; the server
+creates its tables on first start), and issue tokens before the first start so
+the server never runs open:
 
 ```sh
 sudo -u postgres psql -c "CREATE USER leep PASSWORD 'change-me'" -c "CREATE DATABASE leep OWNER leep"

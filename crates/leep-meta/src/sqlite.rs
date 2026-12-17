@@ -638,17 +638,23 @@ impl SqliteMetaStore {
     }
 }
 
-/// What sets or removes the write guard `name` of `kind`.
-pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> String {
+/// What sets or removes the write guard `name` of `kind`: a trigger on
+/// inserts and one on updates, as the Postgres guard covers both.
+pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> Vec<String> {
     // The kind and the name are constants of this binary.
-    if on {
-        format!(
-            "CREATE TRIGGER IF NOT EXISTS leep_guard_{name} BEFORE INSERT ON derived \
-             WHEN NEW.kind = '{kind}' COLLATE leep_{name} BEGIN SELECT 1; END"
-        )
-    } else {
-        format!("DROP TRIGGER IF EXISTS leep_guard_{name}")
-    }
+    [("", "INSERT"), ("_update", "UPDATE")]
+        .iter()
+        .map(|(suffix, op)| {
+            if on {
+                format!(
+                    "CREATE TRIGGER IF NOT EXISTS leep_guard_{name}{suffix} BEFORE {op} ON derived \
+                     WHEN NEW.kind = '{kind}' COLLATE leep_{name} BEGIN SELECT 1; END"
+                )
+            } else {
+                format!("DROP TRIGGER IF EXISTS leep_guard_{name}{suffix}")
+            }
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -1390,19 +1396,30 @@ impl MetaStore for SqliteMetaStore {
     /// processes only: this one passes, declared or not.
     async fn set_write_guard(&self, kind: &str, on: bool) -> Result<WriteGuard> {
         let name = guard_name(kind)?;
-        sqlx::query(AssertSqlSafe(guard_sql(kind, name, on)))
-            .execute(self.db_for("set_write_guard"))
+        let mut tx = self
+            .db_for("set_write_guard")
+            .begin()
             .await
             .map_err(storage)?;
+        for sql in guard_sql(kind, name, on) {
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+        }
+        tx.commit().await.map_err(storage)?;
         self.write_guard(kind).await
     }
 
     async fn write_guard(&self, kind: &str) -> Result<WriteGuard> {
+        // Both, for inserts and for updates.
+        let name = guard_name(kind)?;
         let set: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM sqlite_master \
-             WHERE type = 'trigger' AND tbl_name = 'derived' AND name = ?)",
+            "SELECT COUNT(*) = 2 FROM sqlite_master \
+             WHERE type = 'trigger' AND tbl_name = 'derived' AND name IN (?, ?)",
         )
-        .bind(format!("leep_guard_{}", guard_name(kind)?))
+        .bind(format!("leep_guard_{name}"))
+        .bind(format!("leep_guard_{name}_update"))
         .fetch_one(self.db_for("write_guard"))
         .await
         .map_err(storage)?;

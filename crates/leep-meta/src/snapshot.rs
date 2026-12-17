@@ -970,10 +970,12 @@ impl Sink for SqliteSink {
 
     async fn set_review_guard(&mut self, on: bool) -> Result<()> {
         let (kind, name) = review_guard()?;
-        sqlx::query(AssertSqlSafe(crate::sqlite::guard_sql(kind, name, on)))
-            .execute(&mut *self.0)
-            .await
-            .map_err(storage)?;
+        for sql in crate::sqlite::guard_sql(kind, name, on) {
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&mut *self.0)
+                .await
+                .map_err(storage)?;
+        }
         Ok(())
     }
 

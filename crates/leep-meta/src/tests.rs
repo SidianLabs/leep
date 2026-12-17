@@ -800,6 +800,49 @@ async fn postgres_write_guard() {
         leep_core::WriteGuard::Set
     );
     s.set_write_guard(kind, false).await.unwrap();
+
+    // A disabled trigger is removed too, so an ENABLE cannot arm it again.
+    s.set_write_guard(kind, true).await.unwrap();
+    sqlx::query("ALTER TABLE derived DISABLE TRIGGER leep_guard_review_index")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.write_guard(kind).await.unwrap(),
+        leep_core::WriteGuard::Unset
+    );
+    s.set_write_guard(kind, false).await.unwrap();
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM pg_trigger WHERE tgrelid = 'derived'::regclass \
+           AND tgname = 'leep_guard_review_index') \
+         + (SELECT COUNT(*) FROM pg_proc WHERE proname = 'leep_guard_review_index' \
+           AND pronamespace = current_schema()::regnamespace)",
+    )
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// Two servers setting or removing the guard at once both succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_write_guard_set_twice_at_once() {
+    let Some((s, schema)) = pg_store("write_guard_twice").await else {
+        return;
+    };
+    let t = PostgresMetaStore::connect_with_schema(&schema.url, &schema.name)
+        .await
+        .unwrap();
+    let kind = leep_core::review::REVIEW_KIND;
+    for on in [true, true, false, true, false] {
+        let (a, b) = tokio::join!(s.set_write_guard(kind, on), t.set_write_guard(kind, on));
+        let want = if on {
+            leep_core::WriteGuard::Set
+        } else {
+            leep_core::WriteGuard::Unset
+        };
+        assert_eq!((a.unwrap(), b.unwrap()), (want, want), "{on}");
+    }
 }
 
 /// A process that knows the guards passes them on every way into a store; one
@@ -829,6 +872,13 @@ async fn sqlite_write_guard_stops_older_processes() {
     for mut c in [old, sqlx::SqliteConnection::connect(&url).await.unwrap()] {
         for k in [kind, "root_tree"] {
             let e = insert(k, 2).execute(&mut c).await.unwrap_err();
+            assert!(e.to_string().contains("leep_review_index"), "{e}");
+            // An older binary's swap is a plain update.
+            let e = sqlx::query("UPDATE derived SET value = x'01' WHERE kind = ?")
+                .bind(k)
+                .execute(&mut c)
+                .await
+                .unwrap_err();
             assert!(e.to_string().contains("leep_review_index"), "{e}");
         }
         let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM derived")

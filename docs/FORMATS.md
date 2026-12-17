@@ -805,8 +805,8 @@ migration ever does.
 
 | Backend | Objects | Who passes |
 |---|---|---|
-| Postgres | trigger `leep_guard_review_index` on `derived` and the function of the same name | a statement that sets `leep.review_index` to `on` for itself, which only `MetaStore::put_derived_declared` makes |
-| SQLite | trigger `leep_guard_review_index` on `derived`, which names the collation `leep_review_index` | any process that registers the collation, which every binary with this section does; an older one cannot insert into `derived` at all, whatever the kind |
+| Postgres (14 or newer, for `CREATE OR REPLACE TRIGGER`) | trigger `leep_guard_review_index` on `derived`, for inserts and updates, and the function of the same name | a statement that sets `leep.review_index` to `on` for itself, which only `MetaStore::put_derived_declared` makes |
+| SQLite | triggers `leep_guard_review_index` (inserts) and `leep_guard_review_index_update` (updates) on `derived`, which name the collation `leep_review_index` | any process that registers the collation, which every binary with this section does; an older one cannot insert into or update `derived` at all, whatever the kind |
 
 Reads and deletes pass on both. The triggers are made and removed at run time,
 not by a migration, so they are not part of the schema version (ADR 0023): a
