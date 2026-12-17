@@ -249,6 +249,11 @@ pub(crate) struct Agent {
     pub(crate) reported: Vec<ChangesetId>,
 }
 
+/// A ref move that took longer than one may: it may have applied.
+fn is_given_up(e: &Error) -> bool {
+    matches!(e, Error::Storage(m) if m.starts_with("moving ") && m.contains("did not finish"))
+}
+
 async fn run_agent(seed: u64, repo: Repo, n: usize, steps: usize, per_try: Duration) -> Agent {
     // Start from whatever main is now, like a fresh checkout.
     let mut parent = retry(seed, "read main", || repo.meta().get_ref("main")).await;
@@ -266,6 +271,8 @@ async fn run_agent(seed: u64, repo: Repo, n: usize, steps: usize, per_try: Durat
         .is_multiple_of(2)
         .then(|| LandId::from_bytes(&[n as u8 + 1; 16]).unwrap());
     let mut reported = Vec::new();
+    // Whether an earlier try may have landed without saying so.
+    let mut unclear = false;
     for _ in 0..1000 {
         // A client that gives up after `per_try` and asks again, which also
         // cancels the request wherever it happens to be.
@@ -278,9 +285,22 @@ async fn run_agent(seed: u64, repo: Repo, n: usize, steps: usize, per_try: Durat
             Ok(Ok(LandResponse::Conflicts { .. })) => {
                 panic!("seed {seed}: disjoint files conflict")
             }
-            Ok(Err(e)) if is_injected(&e) => {}
+            // Its batch ran out of time, such as behind one whose move was
+            // given up on. It says that nothing moved, which must be true.
+            Ok(Err(Error::Conflict(e))) if e.contains("did not finish within") => {
+                let path = rp(&files[0].0);
+                let head = retry(seed, "read main", || repo.meta().get_ref("main")).await;
+                if let Some(head) = head.filter(|_| !unclear) {
+                    let found = retry(seed, "read", || repo.read_file(head, &path)).await;
+                    assert!(
+                        found.is_none(),
+                        "seed {seed}: agent {n} was told nothing moved, but it landed"
+                    );
+                }
+            }
+            Ok(Err(e)) if is_injected(&e) || is_given_up(&e) => unclear = true,
             Ok(Err(e)) => panic!("seed {seed}: agent {n}: land failed for real: {e}"),
-            Err(_) => {}
+            Err(_) => unclear = true,
         }
     }
     assert!(!reported.is_empty(), "seed {seed}: agent {n} never landed");
@@ -2656,24 +2676,28 @@ async fn cancelled_land_whose_batch_commits_later_is_fenced() {
     assert_ref_log_replays(5, &*w.meta).await;
 }
 
-/// A batch still trying past `MAX_BATCH_LIFETIME` answers its lands with a
-/// retryable conflict and moves nothing; the keyed resend lands once.
-#[tokio::test(start_paused = true)]
-async fn batch_past_its_deadline_answers_retryably() {
+/// A keyed land whose flush is held for `flush` and whose swap then meets
+/// `swap`, while another move takes `main` first if `rival`. Its error, once
+/// nothing has moved and its resend has landed exactly once.
+async fn late_land(flush: Duration, swap: Fault, rival: bool) -> Error {
     let w = World::new(6);
     let clean = &w.clean;
     let base = commit_file(6, clean, None, "base.txt", "base\n", "base").await;
-    w.meta.cas_ref("main", None, Some(base)).await.unwrap();
     let feature = commit_file(6, clean, Some(base), "f.txt", "f\n", "feature").await;
+    // The land is a rebase, so its flush stores a changeset.
+    let mut head = commit_file(6, clean, Some(base), "o.txt", "o\n", "other").await;
+    let next = commit_file(6, clean, Some(head), "p.txt", "p\n", "rival").await;
+    w.meta.cas_ref("main", None, Some(head)).await.unwrap();
     let server = w.server();
     let id = LandId::from_bytes(&[6; 16]).unwrap();
-    // The first attempt's swap is held past the lifetime and loses.
     let calls = w.plan.calls(Op::CasRef);
-    w.plan.script(
-        Op::CasRef,
-        calls + 1,
-        Fault::Delay(crate::land::MAX_BATCH_LIFETIME + Duration::from_secs(1)),
-    );
+    w.plan
+        .script(
+            Op::PutChangeset,
+            w.plan.calls(Op::PutChangeset) + 1,
+            Fault::Delay(flush),
+        )
+        .script(Op::CasRef, calls + 1, swap);
     let land = {
         let (server, id) = (server.clone(), id.clone());
         tokio::spawn(async move {
@@ -2682,18 +2706,18 @@ async fn batch_past_its_deadline_answers_retryably() {
                 .await
         })
     };
-    while w.plan.calls(Op::CasRef) == calls {
-        tokio::task::yield_now().await;
+    if rival {
+        while w.plan.calls(Op::CasRef) == calls {
+            assert!(!land.is_finished(), "{:?} before its swap", land.await);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let moved = w.meta.cas_ref("main", Some(head), Some(next)).await;
+        assert!(moved.unwrap(), "the land's swap went first");
+        head = next;
     }
-    let other = commit_file(6, clean, Some(base), "o.txt", "o\n", "other").await;
-    w.meta
-        .cas_ref("main", Some(base), Some(other))
-        .await
-        .unwrap();
     let err = land.await.unwrap().unwrap_err();
-    assert!(matches!(err, Error::Conflict(_)), "{err}");
-    assert!(err.to_string().contains("retry"), "{err}");
-    assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(other));
+    assert_eq!(w.plan.calls(Op::CasRef), calls + 1);
+    assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(head));
     // The resend, under the same id, lands once.
     let again = server
         .land_keyed(feature, "main", None, true, Some(id.clone()))
@@ -2707,8 +2731,311 @@ async fn batch_past_its_deadline_answers_retryably() {
         .await
         .unwrap();
     assert!(matches!(resent, LandResponse::Landed { landed: l, .. } if l == landed));
-    assert_eq!(assert_ref_sound(6, clean, "main").await.len(), 3);
+    let history = assert_ref_sound(6, clean, "main").await;
+    assert_eq!(history.len(), 3 + usize::from(rival));
     assert_ref_log_replays(6, &*w.meta).await;
+    err
+}
+
+/// A batch still trying past `MAX_BATCH_LIFETIME`, whose swap was answered,
+/// answers its lands with a retryable conflict and moves nothing; the keyed
+/// resend lands once.
+#[tokio::test(start_paused = true)]
+async fn batch_past_its_deadline_answers_retryably() {
+    let half = crate::land::MAX_BATCH_LIFETIME / 2 + Duration::from_secs(1);
+    assert!(half < crate::MAX_MOVE_TIME);
+    let err = late_land(half, Fault::Delay(half), true).await;
+    assert!(matches!(err, Error::Conflict(_)), "{err}");
+    assert!(err.to_string().contains("retry"), "{err}");
+}
+
+/// A swap that took longer than a move may was given up on: the answer is
+/// not that nothing moved.
+#[tokio::test(start_paused = true)]
+async fn a_batch_with_a_move_given_up_on_does_not_answer_a_conflict() {
+    let swap = Fault::Delay(crate::MAX_MOVE_TIME + Duration::from_secs(1));
+    let err = late_land(Duration::ZERO, swap, true).await;
+    assert!(matches!(err, Error::Storage(_)), "{err}");
+}
+
+/// What a land or `rebase-onto` meets after its first swap failed with an
+/// error, so that it cannot know whether the ref moved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AfterUnknown {
+    /// No time left to replay.
+    ReplayBudget,
+    /// Another move, which its change conflicts with.
+    Conflict,
+    /// Blobs it needs are being deleted by a collect, for longer than it
+    /// waits.
+    BlobsDeleting,
+    /// Its server no longer holds the ref's lease.
+    LeaseLost,
+}
+
+/// Each of these alone answers that nothing moved, or hands the land to
+/// another server, which would. After an unknown move none of them may: the
+/// answer is that move's error.
+#[tokio::test(start_paused = true)]
+async fn after_an_unknown_move_no_answer_says_that_nothing_moved() {
+    use AfterUnknown::*;
+    for after in [ReplayBudget, Conflict, BlobsDeleting, LeaseLost] {
+        for rebase_onto in [false, true] {
+            after_an_unknown_move(after, rebase_onto).await;
+        }
+    }
+}
+
+async fn after_an_unknown_move(after: AfterUnknown, rebase_onto: bool) {
+    use crate::gc::{doom_value, time_value, Doom, BLOB_CONDEMNED, BLOB_DOOM};
+    let what = format!("{after:?}, rebase_onto {rebase_onto}");
+    let w = crate::land_coord_tests::world(6);
+    let clean = &w.clean;
+    let base = commit_file(6, clean, None, "base.txt", "base\n", "base").await;
+    let feature = commit_file(6, clean, Some(base), "f.txt", "f\n", "feature").await;
+    let mut head = commit_file(6, clean, Some(base), "o.txt", "o\n", "other").await;
+    let rival = commit_file(6, clean, Some(head), "f.txt", "g\n", "rival").await;
+    w.meta.cas_ref("main", None, Some(head)).await.unwrap();
+    let node = crate::land_coord_tests::node(&w, &w.plan, 0, "node".into(), |_| {});
+    let led = after == AfterUnknown::LeaseLost;
+    if led {
+        let route = node.coord.route("main").await;
+        assert!(node.coord.still_leading("main").await, "{route:?}");
+    }
+
+    // The swaps that fail, and the flush before which the rest happens: the
+    // last failing swap's, or the one after it for blobs, which must meet
+    // the delete in the attempt that uses up the errors.
+    let swaps = if after == AfterUnknown::BlobsDeleting {
+        2
+    } else {
+        1
+    };
+    let hold = match after {
+        AfterUnknown::ReplayBudget => crate::land::REPLAY_BUDGET + Duration::from_secs(1),
+        _ => Duration::from_secs(2),
+    };
+    let (flushes, moves) = (w.plan.calls(Op::PutChangeset), w.plan.calls(Op::CasRef));
+    for n in 1..=swaps {
+        w.plan.script(Op::CasRef, moves + n, Fault::Fail);
+    }
+    w.plan
+        .script(Op::PutChangeset, flushes + swaps, Fault::Delay(hold));
+    let task = tokio::spawn({
+        let (repo, id) = (node.repo.clone(), LandId::from_bytes(&[6; 16]).unwrap());
+        async move {
+            let (id, actor) = (Some(id), None);
+            match (rebase_onto, led) {
+                (true, true) => repo
+                    .rebase_onto_led("main", feature, base, actor, id)
+                    .await
+                    .map(|r| r.map(|m| format!("{m:?}"))),
+                (true, false) => {
+                    let r = repo.rebase_onto("main", feature, base, actor, id).await;
+                    Some(r.map(|m| format!("{m:?}")))
+                }
+                (false, true) => repo
+                    .land_led(feature, "main", actor, false, id, false)
+                    .await
+                    .map(|r| r.map(|l| format!("{l:?}"))),
+                (false, false) => {
+                    let r = repo.land_keyed(feature, "main", actor, false, id).await;
+                    Some(r.map(|l| format!("{l:?}")))
+                }
+            }
+        }
+    });
+    while w.plan.calls(Op::PutChangeset) < flushes + swaps {
+        assert!(!task.is_finished(), "{what}: {:?}", task.await);
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    match after {
+        AfterUnknown::ReplayBudget => {}
+        AfterUnknown::Conflict => {
+            let moved = w.meta.cas_ref("main", Some(head), Some(rival)).await;
+            assert!(moved.unwrap());
+            head = rival;
+        }
+        AfterUnknown::BlobsDeleting => {
+            let t = leep_core::store::unix_now();
+            for blob in clean.blobs().list_page(None, 1000).await.unwrap() {
+                for (kind, value) in [
+                    (BLOB_CONDEMNED, time_value(t)),
+                    (BLOB_DOOM, doom_value(t, Doom::Deleting)),
+                ] {
+                    w.meta.put_derived(kind, &blob.hash, value).await.unwrap();
+                }
+            }
+        }
+        AfterUnknown::LeaseLost => node.coord.halt(),
+    }
+    let answer = task.await.unwrap();
+    assert!(
+        matches!(&answer, Some(Err(e @ Error::Storage(_))) if is_injected(e)),
+        "{what}: {answer:?}"
+    );
+    assert_eq!(w.plan.calls(Op::CasRef), moves + swaps, "{what}");
+    assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(head), "{what}");
+}
+
+/// Two lands in one batch whose move is unknown: neither may be told that
+/// nothing moved, the one behind the first no more than the first.
+#[tokio::test(start_paused = true)]
+async fn every_land_of_a_batch_shares_its_unknown_move() {
+    for swap in [Fault::Fail, Fault::FailAfter] {
+        let w = World::new(6);
+        let clean = &w.clean;
+        let base = commit_file(6, clean, None, "base.txt", "base\n", "base").await;
+        let head = commit_file(6, clean, Some(base), "o.txt", "o\n", "other").await;
+        let mut lands = Vec::new();
+        let mut rival = head;
+        for (n, path) in ["f.txt", "g.txt"].into_iter().enumerate() {
+            let cs = commit_file(6, clean, Some(base), path, "mine\n", "land").await;
+            lands.push((cs, LandId::from_bytes(&[n as u8 + 1; 16]).unwrap()));
+            // Conflicts with both lands, once `main` is at its tip.
+            rival = commit_file(6, clean, Some(rival), path, "theirs\n", "rival").await;
+        }
+        w.meta.cas_ref("main", None, Some(head)).await.unwrap();
+        let before = w.meta.list_changesets(None, 100).await.unwrap().len();
+        let moves = w.plan.calls(Op::CasRef);
+        // The batch's flush puts two copies; its second one waits here.
+        let second_flush = w.plan.calls(Op::PutChangeset) + 3;
+        w.plan.script(Op::CasRef, moves + 1, swap).script(
+            Op::PutChangeset,
+            second_flush,
+            Fault::Delay(Duration::from_secs(2)),
+        );
+        let server = w.server();
+        let tasks: Vec<_> = lands
+            .into_iter()
+            .map(|(cs, id)| {
+                let server = server.clone();
+                tokio::spawn(
+                    async move { server.land_keyed(cs, "main", None, false, Some(id)).await },
+                )
+            })
+            .collect();
+        while w.plan.calls(Op::CasRef) == moves {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let stored = w.meta.list_changesets(None, 100).await.unwrap().len();
+        assert_eq!(stored, before + 2, "{swap:?}: one batch holds both lands");
+        if swap == Fault::Fail {
+            while w.plan.calls(Op::PutChangeset) < second_flush {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let moved = w.meta.cas_ref("main", Some(head), Some(rival)).await;
+            assert!(moved.unwrap());
+        }
+        for task in tasks {
+            let answer = task.await.unwrap();
+            match (swap, &answer) {
+                (Fault::Fail, Err(e)) if is_injected(e) => {}
+                (Fault::FailAfter, Ok(LandResponse::Landed { .. })) => {}
+                _ => panic!("{swap:?}: {answer:?}"),
+            }
+        }
+        let history = assert_ref_sound(6, clean, "main").await;
+        assert_eq!(history.len(), 4, "{swap:?}");
+    }
+}
+
+/// A flush has no time limit, so one that stalls past the blob fence stores
+/// its copy after a collect deleted blobs that only the copy names. No ref
+/// moves to it then, and the land sent again makes the same copy and writes
+/// every blob of it again, though the copy is stored already.
+#[tokio::test(start_paused = true)]
+async fn a_copy_stored_after_its_blobs_were_deleted_is_whole_when_resent() {
+    // Trees stored with the changesets, and left out.
+    for seed in [6, 7] {
+        let w = World::new(seed);
+        let clean = &w.clean;
+        let (path, text) = ("d/m.txt", "1\n2\n3\n4\n5\n6\n7\n");
+        let base = commit_file(seed, clean, None, path, text, "base").await;
+        let ours = text.replace('7', "ours");
+        let head = commit_file(seed, clean, Some(base), path, &ours, "other").await;
+        let theirs = text.replace('1', "theirs");
+        let feature = commit_file(seed, clean, Some(base), path, &theirs, "feature").await;
+        w.meta.cas_ref("main", None, Some(head)).await.unwrap();
+        // Stored, so that the land's flush writes the copy's blobs alone.
+        clean.materialize_tree(head).await.unwrap();
+        let blobs = || async {
+            let page = w.blobs.list_page(None, 1000).await.unwrap();
+            page.into_iter().map(|b| b.hash).collect::<HashSet<_>>()
+        };
+        let changesets = || async {
+            let page = w.meta.list_changesets(None, 1000).await.unwrap();
+            page.into_iter().collect::<HashSet<_>>()
+        };
+        let (blobs_before, changesets_before) = (blobs().await, changesets().await);
+
+        let calls = w.plan.calls(Op::PutChangeset);
+        w.plan.script(
+            Op::PutChangeset,
+            calls + 1,
+            Fault::Delay(Duration::from_secs(3 * FENCE as u64)),
+        );
+        let server = w.server();
+        let id = LandId::from_bytes(&[6; 16]).unwrap();
+        let land = {
+            let (server, id) = (server.clone(), id.clone());
+            tokio::spawn(async move {
+                server
+                    .land_keyed(feature, "main", None, false, Some(id))
+                    .await
+            })
+        };
+        while w.plan.calls(Op::PutChangeset) == calls {
+            assert!(!land.is_finished(), "seed {seed}: {:?}", land.await);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let written: HashSet<_> = blobs().await.difference(&blobs_before).copied().collect();
+        let merged = theirs.replace('7', "ours");
+        let merged = leep_core::Hash::of_blob(merged.as_bytes());
+        assert!(written.contains(&merged), "seed {seed}");
+        assert_eq!(written.len(), 3, "seed {seed}: the text and two tree nodes");
+
+        age_all(&w.blobs).await;
+        let t = now();
+        gc::condemn(clean, &gc_opts(), &TestClock::at(t))
+            .await
+            .unwrap();
+        gc::collect(clean, &gc_opts(), &TestClock::at(t + FENCE + 1))
+            .await
+            .unwrap();
+        assert!(!land.is_finished(), "seed {seed}: the flush still stalls");
+        assert!(blobs().await.is_disjoint(&written), "seed {seed}");
+
+        let answer = land.await.unwrap();
+        assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+        assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(head));
+        let copies: Vec<_> = changesets()
+            .await
+            .difference(&changesets_before)
+            .copied()
+            .collect();
+        let [copy] = copies[..] else {
+            panic!("seed {seed}: {copies:?}");
+        };
+        assert!(blobs().await.is_disjoint(&written), "seed {seed}");
+
+        let again = server
+            .land_keyed(feature, "main", None, false, Some(id))
+            .await
+            .unwrap();
+        assert!(
+            matches!(again, LandResponse::Landed { landed, .. } if landed == copy),
+            "seed {seed}: {again:?}"
+        );
+        assert!(blobs().await.is_superset(&written), "seed {seed}");
+        // And the old condemnation does not take them again.
+        age_all(&w.blobs).await;
+        gc::collect(clean, &gc_opts(), &TestClock::at(t + 3 * FENCE))
+            .await
+            .unwrap();
+        assert!(blobs().await.is_superset(&written), "seed {seed}");
+        assert_no_dangling(seed, &w).await;
+    }
 }
 
 /// A store whose history keeps changing (commits, keyed and unkeyed lands,
@@ -2965,4 +3292,37 @@ async fn retention_keeps_every_head_row_under_faults() {
         failures += crate::search::retention_tests::retention_fault_sweep(seed).await;
     }
     assert!(failures > 0, "no fault hit a pass");
+}
+
+/// A ref move that applies, with an answer that takes longer than a move
+/// may: the land says its outcome is unknown, not that nothing moved, and
+/// sent again under its id it gets the first result and moves nothing.
+#[tokio::test(start_paused = true)]
+async fn a_move_answered_too_late_is_found_by_its_land_id() {
+    let w = World::new(5);
+    let base = commit_file(5, &w.clean, None, "base.txt", "base\n", "base").await;
+    let other = commit_file(5, &w.clean, Some(base), "o.txt", "o\n", "other").await;
+    let feature = commit_file(5, &w.clean, Some(base), "f.txt", "f\n", "feature").await;
+    w.meta.cas_ref("main", None, Some(other)).await.unwrap();
+    w.plan.script(
+        Op::CasRef,
+        1,
+        Fault::Stall(crate::MAX_MOVE_TIME + Duration::from_secs(30)),
+    );
+    let server = w.server();
+    let id = LandId::from_bytes(&[7; 16]).unwrap();
+    let land = || server.land_keyed(feature, "main", None, true, Some(id.clone()));
+    let first = land().await;
+    assert!(matches!(first, Err(Error::Storage(_))), "{first:?}");
+    let head = w.meta.get_ref("main").await.unwrap().unwrap();
+    assert_ne!(head, other, "the move applied");
+
+    let again = land().await.unwrap();
+    assert!(
+        matches!(again, LandResponse::Landed { landed, rebased: true, .. } if landed == head),
+        "{again:?}"
+    );
+    assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(head));
+    let log = w.meta.ref_log(Some("main"), None, 100).await.unwrap();
+    assert_eq!(log.iter().filter(|e| e.land_id.is_some()).count(), 1);
 }

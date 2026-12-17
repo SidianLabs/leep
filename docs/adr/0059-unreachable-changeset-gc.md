@@ -614,8 +614,8 @@ it until an operator schedules it.
 | Deleted | How |
 |---|---|
 | Unreachable changesets older than `--changeset-grace` (section 1, ref log kept) | `MetaStore::delete_changesets`, children first, one transaction per batch |
-| Their per-changeset rows: `root_tree`, `generation`, `skiplist`, `last_merge-v1`, `gc-mark-v1`, `rebased-origin-v1` (of an unreachable copy), `history-tree-v4`, `log-filter-v1` | in the same transaction |
-| Late per-changeset rows written after the delete, and the deleted ids' `cs-condemned-v1` and `cs-rescue-v1` | the tombstone pass (`MetaStore::delete_derived_keys`), after `--index-fence` |
+| Their per-changeset rows: `root_tree`, `generation`, `skiplist`, `last_merge-v1`, `gc-mark-v1`, `rebased-origin-v1` (of an unreachable copy), `created-by-v1`, `history-tree-v4`, `log-filter-v1`, `git-commit-v1` | in the same transaction |
+| Late per-changeset rows written after the delete (not `rebased-origin-v1` and `created-by-v1`, which do not derive again and are always written in their changeset's transaction; a land that stores a copy again during its delete can leave a `rebased-origin-v1` row without the copy, which `verify` reports and which is right if the copy is stored again), and the deleted ids' `cs-condemned-v1` and `cs-rescue-v1` | the tombstone pass (`MetaStore::delete_derived_keys`), after `--index-fence` |
 | `cs-tombstone-v1` and `cs-doom-v1` of deleted ids | the tombstone pass, past `--tombstone-retention` (7 days) |
 | Tree nodes and contents only deleted changesets used | blob GC: `gc --full` frees all of them, an incremental `gc` those no mark recorded. Either mark keeps the trees of changesets deleted within `--backup-fence`, which may not exceed `--tombstone-retention` (amended in review) |
 | Ref log entries | **nothing.** Retention stays a follow-up ADR, which must keep keyed lands answerable |
@@ -681,8 +681,10 @@ run").
   flag, and `--collect-only` refuses until a fence after it. Test:
   `condemnation_is_stamped_when_written_not_when_condemn_started`.
 - **Invariant and default.** The invariant is `fence > max(request
-  timeout + statement timeout + flag TTL, MAX_BATCH_LIFETIME + statement
-  timeout, index fence) + skew`. The default is 15 minutes, as for blobs
+  timeout + statement timeout + flag TTL, MAX_BATCH_LIFETIME +
+  MAX_MOVE_TIME + statement timeout, index fence) + skew` (`MAX_MOVE_TIME`
+  since 2026-12-17, see "A land's last step is bounded"). The default is 15
+  minutes, as for blobs
   since ADR 0012's statement bound; this replaces section 3's 10 minutes.
 - **Refusal.** `gc` now **refuses**, for blobs and for the sweep, a fence
   that the request and statement timeouts it is given do not cover.
@@ -693,6 +695,47 @@ run").
   safe: the deadline is checked again just before the swap, so the attempt
   moves nothing and answers 409, and a keyed land is then answered from its
   record when resent.
+- **A land's last step is bounded (amended 2026-12-17).** The deadline was
+  checked before the batch's flush, which takes as long as the store does,
+  and not after. A flush that stalled past the fence let a sweep that had
+  started meanwhile delete the unlanded stack, and the ref then moved onto
+  it. The ref move had no bound either: it waits for a connection and runs
+  several statements, where the fence allowed for one. Now the deadline is
+  checked after the flush, and a move is given up on after `MAX_MOVE_TIME`
+  (60 s), which rolls it back unless its commit was sent already. The land
+  batch term is `MAX_BATCH_LIFETIME + MAX_MOVE_TIME + statement timeout`,
+  which with the default timeouts stays below the request's. The statement
+  timeout there is an allowance for a commit already sent, not a limit:
+  Postgres does not apply `statement_timeout` to `COMMIT`.
+  - *What a land is told.* A move given up on, or that failed with a store
+    error, has an unknown outcome: it may have applied, or still may. From
+    then on a land of that batch is answered "landed" or with that move's
+    error (500), also a land that was not part of the move, and it is not
+    handed to another server if the lease is lost. A 409, a refusal or a list
+    of conflicts would say that nothing moved. A `rebase-onto` does the same.
+    Test: `after_an_unknown_move_no_answer_says_that_nothing_moved`.
+  - A batch past its deadline without such a move answers 409: this request
+    moved nothing. The ref may hold the land already, from an earlier
+    request. A resend with a land id finds that in the ref's record, with no
+    bound, and answers "landed". One without an id finds a rebased copy only
+    among the ref's last 1,024 changesets (`LANDED_COPY_SCAN`); past those it
+    can land a second copy. `leep land` always sends an id.
+  - A refusal at admission ("nothing was done, send it again", for a full
+    queue) speaks for that request only: the move of an earlier request for
+    the same land may still be pending.
+  - A batch waiting behind a stuck move (ADR 0072) spends its own 60 s on the
+    wait, so it normally fails with 409 too; nothing of it has moved.
+
+  - *A flush that stalls past the blob fence.* The flush itself has no
+    bound, so it can store a copy after blob GC deleted blobs that only the
+    copy names; no ref moves to it, and no answer gives its id. A resend
+    replays the land and writes every tree node and merged text of its copy
+    again through the rescue check, whether or not the copy is stored, so the
+    ref never names a copy with a missing blob. Test:
+    `a_copy_stored_after_its_blobs_were_deleted_is_whole_when_resent`.
+
+  Tests: `a_land_that_outlasts_the_fence_does_not_move_the_ref`,
+  `a_move_answered_too_late_is_found_by_its_land_id`.
 
 **The rest of the safety argument is section 3's.**
 - **Concurrent and forwarded lands.** Each batch attempt re-checks before

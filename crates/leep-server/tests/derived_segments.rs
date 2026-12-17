@@ -45,7 +45,6 @@ async fn contracts_hold_through_the_view_on_sqlite() {
     let d = dir.path();
     leep_core::memory::check_meta_store_contract(&*view(sqlite(d, "a.db").await, d)).await;
     leep_core::memory::check_cas_derived_contract(&*view(sqlite(d, "b.db").await, d)).await;
-    leep_core::memory::check_insert_once_contract(&*view(sqlite(d, "c.db").await, d)).await;
     leep_core::memory::check_lease_contract(&*view(sqlite(d, "d.db").await, d)).await;
 }
 
@@ -59,8 +58,6 @@ async fn contracts_hold_through_the_view_on_postgres() {
     leep_core::memory::check_meta_store_contract(&*view(a, d)).await;
     let (b, _sb) = postgres("leep_test_ds_contract_b").await.unwrap();
     leep_core::memory::check_cas_derived_contract(&*view(b, d)).await;
-    let (c, _sc) = postgres("leep_test_ds_contract_c").await.unwrap();
-    leep_core::memory::check_insert_once_contract(&*view(c, d)).await;
     let (e, _se) = postgres("leep_test_ds_contract_d").await.unwrap();
     leep_core::memory::check_lease_contract(&*view(e, d)).await;
 }

@@ -2901,11 +2901,12 @@ condemns, waits `--fence` and collects.
   60 s, so the next run may be refused once.
 - **The fence is checked.** `gc` refuses a `--fence` that does not exceed
   the longest a writer can act on what it read: request timeout plus
-  statement timeout plus the flag's 10 s, a land batch's 60 s plus one
-  statement, and the index fence, plus a minute of skew. Blob GC checks
-  the first term. `--unsafe-fence` overrides it, and is only safe while no
-  server runs with those bounds. `--fence 0` still needs
-  `--unsafe-no-fence`.
+  statement timeout plus the flag's 10 s, a land batch's 60 s plus the 60 s
+  its ref move may take plus one statement, and the index fence, plus a
+  minute of skew. Blob GC checks the first term. `--unsafe-fence` and
+  `--unsafe-no-fence` both skip this check, and are only safe while no server
+  runs with those bounds. `--fence 0` needs `--unsafe-no-fence`;
+  `--unsafe-fence` does not allow it.
 - **What it deletes:**
   - the changesets, with their `root_tree`, `generation`, `skiplist`,
     `last_merge-v1`, `gc-mark-v1`, `rebased-origin-v1`, `history-tree-v4`
