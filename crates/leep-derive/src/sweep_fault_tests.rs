@@ -3,6 +3,7 @@
 //! changeset without its parent, and finish what a killed run left.
 
 use leep_core::api::LandResponse;
+use leep_core::Hash;
 
 use super::*;
 use crate::changeset_gc::{
@@ -641,6 +642,166 @@ async fn collect_killed_between_doom_and_delete_resumes() {
             }
         }
     }
+}
+
+type Meanwhile = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Runs `meanwhile` once, after the tombstone pass has read which changesets
+/// are stored and before it deletes rows.
+struct BeforeRowDelete {
+    inner: Arc<MemoryMetaStore>,
+    meanwhile: std::sync::Mutex<Option<Meanwhile>>,
+}
+
+#[async_trait::async_trait]
+impl MetaStore for BeforeRowDelete {
+    async fn delete_derived_keys(&self, kinds: &[&str], keys: &[Hash]) -> Result<u64> {
+        let meanwhile = self.meanwhile.lock().unwrap().take();
+        if let Some(f) = meanwhile {
+            f.await;
+        }
+        self.inner.delete_derived_keys(kinds, keys).await
+    }
+    async fn put_changeset(&self, cs: &Changeset) -> Result<ChangesetId> {
+        self.inner.put_changeset(cs).await
+    }
+    async fn get_changeset(&self, id: &ChangesetId) -> Result<Option<Changeset>> {
+        self.inner.get_changeset(id).await
+    }
+    async fn list_changesets(
+        &self,
+        after: Option<ChangesetId>,
+        limit: usize,
+    ) -> Result<Vec<ChangesetId>> {
+        self.inner.list_changesets(after, limit).await
+    }
+    async fn get_ref(&self, name: &str) -> Result<Option<ChangesetId>> {
+        self.inner.get_ref(name).await
+    }
+    async fn cas_ref_logged(
+        &self,
+        name: &str,
+        expected: Option<ChangesetId>,
+        new: Option<ChangesetId>,
+        ctx: &leep_core::RefUpdateContext,
+    ) -> Result<bool> {
+        self.inner.cas_ref_logged(name, expected, new, ctx).await
+    }
+    async fn ref_log(
+        &self,
+        name: Option<&str>,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<leep_core::RefLogEntry>> {
+        self.inner.ref_log(name, before_seq, limit).await
+    }
+    async fn list_refs(&self) -> Result<BTreeMap<String, ChangesetId>> {
+        self.inner.list_refs().await
+    }
+    async fn get_derived(&self, kind: &str, key: &Hash) -> Result<Option<Bytes>> {
+        self.inner.get_derived(kind, key).await
+    }
+    async fn put_derived(&self, kind: &str, key: &Hash, value: Bytes) -> Result<()> {
+        self.inner.put_derived(kind, key, value).await
+    }
+    async fn cas_derived(
+        &self,
+        kind: &str,
+        key: &Hash,
+        expected: Option<&[u8]>,
+        new: Bytes,
+    ) -> Result<bool> {
+        self.inner.cas_derived(kind, key, expected, new).await
+    }
+    async fn list_derived(
+        &self,
+        kind: &str,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> Result<Vec<(Hash, Bytes)>> {
+        self.inner.list_derived(kind, after, limit).await
+    }
+    async fn find_lands(
+        &self,
+        name: &str,
+        ids: &[LandId],
+    ) -> Result<Vec<Option<leep_core::LandRecord>>> {
+        self.inner.find_lands(name, ids).await
+    }
+    async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
+        self.inner.changesets_stored_at(ids).await
+    }
+    async fn delete_changesets(&self, ids: &[ChangesetId], kinds: &[&str]) -> Result<u64> {
+        self.inner.delete_changesets(ids, kinds).await
+    }
+}
+
+/// What is written with a changeset goes with it. Stored again while the
+/// tombstone pass runs, a changeset keeps the rows that do not derive again.
+#[tokio::test(start_paused = true)]
+async fn a_changeset_stored_again_during_the_tombstone_pass_keeps_its_rows() {
+    let w = World::new(5);
+    let base = commit_file(5, &w.clean, None, "base.txt", "b\n", "base").await;
+    w.meta.cas_ref("main", None, Some(base)).await.unwrap();
+    // A commit and the server's copy of it, as a client asks for them.
+    let post = {
+        let repo = w.clean.clone();
+        move || {
+            let repo = repo.clone();
+            async move {
+                let body = Bytes::from_static(b"a\n");
+                let cs = |parents: Vec<ChangesetId>, path: &str, content| Changeset {
+                    parents,
+                    author: "agent".into(),
+                    timestamp: 7,
+                    message: path.into(),
+                    changes: BTreeMap::from([(
+                        rp(path),
+                        FileChange::Modify {
+                            content,
+                            kind: FileKind::Regular,
+                            size: 2,
+                        },
+                    )]),
+                    extra: BTreeMap::new(),
+                };
+                let content = repo.put_blob(body).await.unwrap();
+                let onto = cs(vec![base], "onto", content);
+                let onto = repo.create_changeset_by(onto, Some("w")).await.unwrap();
+                let made = cs(vec![base], "made", content);
+                let made = repo.create_changeset_by(made, Some("w")).await.unwrap();
+                match repo.rebase(made, onto).await.unwrap() {
+                    leep_core::api::RebaseResponse::Rebased { id } => (made, id),
+                    r => panic!("{r:?}"),
+                }
+            }
+        }
+    };
+    let (made, copy) = post().await;
+    let rows = || async {
+        let by = w.clean.created_by(made).await.unwrap().map(|c| c.principal);
+        (by, w.clean.rebased_origin(copy).await.unwrap())
+    };
+    let written = (Some("w".to_string()), Some(made));
+    assert_eq!(rows().await, written);
+    let t = later();
+    sweep(&w.clean, &opts(), t).await;
+    assert!(!stored(&w, made).await && !stored(&w, copy).await);
+    assert_eq!(rows().await, (None, None));
+
+    let meta = Arc::new(BeforeRowDelete {
+        inner: w.meta.clone(),
+        meanwhile: std::sync::Mutex::new(Some(Box::pin(async move {
+            assert_eq!(post().await, (made, copy));
+        }))),
+    });
+    let repo = w.clean.with_stores(w.blobs.clone(), meta.clone());
+    changeset_sweep::collect(&repo, &opts(), &TestClock::at(t + 3600))
+        .await
+        .unwrap();
+    assert!(meta.meanwhile.lock().unwrap().is_none());
+    assert!(stored(&w, made).await && stored(&w, copy).await);
+    assert_eq!(rows().await, written);
 }
 
 /// Per-changeset rows written for a changeset after it was deleted (a late
