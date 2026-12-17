@@ -29,7 +29,7 @@
 //! this history is inside the retention window, so every row is live) into
 //! derived segments and deletes them: it checks the segment bytes per
 //! changeset (per search row for `content-v1`) and their share of what the
-//! rows took.
+//! rows took (for `content-v1` their total instead).
 //!
 //! Last, a server with the first flags again takes 48 wide lands, each
 //! editing the next file and paced so that each delta run stores the first
@@ -89,9 +89,10 @@ struct Budgets {
     segment2_per_changeset: f64,
     segment2_share: f64,
     /// The same for family `content-v1` (ADR 0106), per key (a blob or a
-    /// tree node with its search rows).
+    /// tree node with its search rows), and in all: not as a share of the
+    /// rows, whose size depends on how fast the lands arrive.
     content_per_key: f64,
-    content_share: f64,
+    content_bytes: u64,
 }
 
 // Measured when set (ADR 0101, two runs each): blobs 469-474 bytes a land on
@@ -123,7 +124,7 @@ const SQLITE: Budgets = Budgets {
     segment2_per_changeset: SEGMENT2_PER_CHANGESET,
     segment2_share: SEGMENT2_SHARE,
     content_per_key: CONTENT_PER_KEY,
-    content_share: CONTENT_SHARE,
+    content_bytes: CONTENT_BYTES,
 };
 
 const POSTGRES: Budgets = Budgets {
@@ -140,7 +141,7 @@ const POSTGRES: Budgets = Budgets {
     segment2_per_changeset: SEGMENT2_PER_CHANGESET,
     segment2_share: SEGMENT2_SHARE,
     content_per_key: CONTENT_PER_KEY,
-    content_share: CONTENT_SHARE,
+    content_bytes: CONTENT_BYTES,
 };
 
 /// Key and value bytes of the code search blob rows, retired kind included,
@@ -179,12 +180,15 @@ const SEGMENT2_PER_CHANGESET: f64 = 92.0;
 const SEGMENT2_SHARE: f64 = 0.40;
 
 /// The same for family `content-v1` (the code search rows and keyframes,
-/// ADR 0106), per key. Measured when set (six runs, both backends): 394-470
-/// bytes a key (148-175 keys, one segment), 0.148-0.185 of the 380-483 KB
-/// of rows: whole rows, patches and keyframes of one history repeat each
-/// other within a 512 KiB block. The budgets keep 25% over the worst run.
+/// ADR 0106), per key, and in all. Measured when the per-key budget was set
+/// (six runs, both backends): 394-470 bytes a key (148-175 keys, one
+/// segment). The total is not a share of the rows: with slower lands the
+/// indexer keeps up and stores smaller rows, so the same segments were 0.15
+/// of them with no pause between lands and 0.40 with 60 ms (macOS is that
+/// slow). Sealed bytes hardly move: 66,575-79,030 over pauses of 0 to
+/// 800 ms (SQLite, Linux). The budgets keep 25% over the worst run.
 const CONTENT_PER_KEY: f64 = 590.0;
-const CONTENT_SHARE: f64 = 0.24;
+const CONTENT_BYTES: u64 = 100_000;
 
 const V1_KINDS: &str = "'skiplist', 'history-tree-v4'";
 const CONTENT_KINDS: &str = "'blob-trigrams-v2', 'blob-trigrams-keyframe-v2', \
@@ -1014,9 +1018,9 @@ fn storage_stays_within_its_budgets() {
         budgets.content_per_key
     );
     assert!(
-        share3 <= budgets.content_share,
-        "content-v1 segments over {} of their rows: {report}",
-        budgets.content_share
+        seg_bytes3 <= budgets.content_bytes,
+        "content-v1 segments over {} bytes: {report}",
+        budgets.content_bytes
     );
     assert!(
         per_changeset <= budgets.segment_per_changeset,

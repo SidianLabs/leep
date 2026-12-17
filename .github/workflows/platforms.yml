@@ -59,7 +59,7 @@ jobs:
             .packages[] | select(.name == "leep-e2e") | .targets[]
             | select(.kind[0] == "test" and .name != "crash") | "--test=\(.name)"')
           test -n "$targets"
-          cargo test -p leep-e2e $targets
+          cargo test -p leep-e2e --no-fail-fast $targets
 
   # Builds the archive a release would hold and installs it with the real
   # installer from a local copy of the release site. Publishes nothing
