@@ -23,7 +23,7 @@ impl Leep {
         }
     }
 
-    fn run(&self, dir: &Path, args: &[&str]) -> Output {
+    fn command(&self, dir: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
         for (k, _) in std::env::vars() {
             if k.starts_with("LEEP_") {
@@ -34,9 +34,12 @@ impl Leep {
             .env("LEEP_CACHE_DIR", self.cache.path())
             .env("LEEP_AUTHOR", "tester")
             .env("NO_COLOR", "1")
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        c
+    }
+
+    fn run(&self, dir: &Path, args: &[&str]) -> Output {
+        self.command(dir, args).output().unwrap()
     }
 
     fn ok(&self, dir: &Path, args: &[&str]) -> String {
@@ -1031,4 +1034,63 @@ fn verdicts_take_a_request_number_and_its_ref() {
             .code(),
         Some(4)
     );
+}
+
+#[test]
+fn commit_and_amend_read_the_message_from_a_file_or_stdin() {
+    use std::io::Write;
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "one\n", FileKind::Regular)], &[]);
+    let wc = init(&leep, &mock);
+    let w = wc.path();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("msg");
+    let file = file.to_str().unwrap();
+    let message = |id: &str| {
+        mock.data.lock().unwrap().changesets[&id.trim().parse().unwrap()]
+            .message
+            .clone()
+    };
+
+    std::fs::write(w.join("a.txt"), "two\n").unwrap();
+    for (bad, why) in [(None, "cannot read"), (Some("\n \n"), "is empty")] {
+        if let Some(body) = bad {
+            std::fs::write(file, body).unwrap();
+        }
+        let out = leep.run(w, &["commit", "-F", file]);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(text(&out.stderr).contains(why), "{}", text(&out.stderr));
+    }
+    let text_in = "cli: x\n\n# kept\nwhy\n\n";
+    let kept = "cli: x\n\n# kept\nwhy";
+    std::fs::write(file, text_in).unwrap();
+    let out = leep.run(w, &["commit", "-F", file, "-m", "no"]);
+    assert_eq!(out.status.code(), Some(2));
+    let id = leep.ok(w, &["commit", "-F", file]);
+    assert_eq!(message(&id), kept);
+
+    std::fs::write(file, "better\n").unwrap();
+    let id = leep.ok(w, &["amend", "-F", file]);
+    assert_eq!(message(&id), "better");
+
+    // A message file among the changes is committed, as any new file is.
+    std::fs::write(w.join("msg"), text_in).unwrap();
+    let out = leep.run(w, &["commit", "-F", "msg"]);
+    assert!(out.status.success());
+    assert!(text(&out.stderr).contains("records it too"));
+
+    std::fs::write(w.join("a.txt"), "three\n").unwrap();
+    let mut child = leep
+        .command(w, &["commit", "-F", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(text_in.as_bytes()).unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(message(&text(&out.stdout)), kept);
 }
