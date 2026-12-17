@@ -462,7 +462,11 @@ impl Repo {
         after: Option<&str>,
         want: usize,
     ) -> Result<Vec<FileInfo>> {
-        Repo::reading_under(&[id], self.files_after_in(id, prefix, after, want)).await
+        Repo::reading_under(
+            &[id],
+            Box::pin(self.files_after_in(id, prefix, after, want)),
+        )
+        .await
     }
 
     async fn files_after_in(
@@ -650,7 +654,11 @@ impl Repo {
         };
         let to_tree = self.root_tree(to).await?;
         let holders: Vec<ChangesetId> = from.into_iter().chain([to]).collect();
-        Repo::reading_under(&holders, self.diff_trees(from_tree, to_tree, prefix)).await
+        Repo::reading_under(
+            &holders,
+            Box::pin(self.diff_trees(from_tree, to_tree, prefix)),
+        )
+        .await
     }
 
     /// One page of [`Repo::diff`], with renames detected when `renames` is
@@ -711,7 +719,7 @@ impl Repo {
             };
             Ok::<_, Error>(r)
         };
-        let (mut entries, found) = Repo::reading_under(&holders, walk).await?;
+        let (mut entries, found) = Repo::reading_under(&holders, Box::pin(walk)).await?;
         let next = match limit {
             Some(l) if entries.len() > l => {
                 entries.truncate(l);

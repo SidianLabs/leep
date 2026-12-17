@@ -273,7 +273,7 @@ impl Opener {
     /// the rows of the files, then one `read_trees` for the subdirectories
     /// that survive.
     async fn open(&self, dir: &str, node: TreeNode) -> Result<Opened> {
-        Repo::reading_under(&[self.id], self.open_in(dir, node)).await
+        Repo::reading_under(&[self.id], Box::pin(self.open_in(dir, node))).await
     }
 
     async fn open_in(&self, dir: &str, node: TreeNode) -> Result<Opened> {
@@ -438,7 +438,7 @@ impl Walk {
 
     async fn next(&mut self) -> Result<Option<FileRef>> {
         let id = self.id;
-        Repo::reading_under(&[id], self.next_in()).await
+        Repo::reading_under(&[id], Box::pin(self.next_in())).await
     }
 
     async fn next_in(&mut self) -> Result<Option<FileRef>> {
