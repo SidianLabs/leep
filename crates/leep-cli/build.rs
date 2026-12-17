@@ -1,4 +1,4 @@
-//! Labels a release build made in a Leep checkout with the checkout's base
+//! Labels a build made in a Leep checkout with the checkout's base
 //! changeset, so `leep --version` tells two local builds apart. An explicit
 //! `LEEP_BUILD_SOURCE` (release archives, the server image) wins, and a build
 //! without a checkout (a source archive, a git clone) stays unlabelled.
@@ -9,9 +9,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=LEEP_BUILD_SOURCE");
     let var = |k| std::env::var(k).unwrap_or_default();
-    // Not in debug builds: every commit moves the base, and each would then
-    // rebuild this crate and all its tests.
-    if !var("LEEP_BUILD_SOURCE").trim().is_empty() || var("PROFILE") != "release" {
+    if !var("LEEP_BUILD_SOURCE").trim().is_empty() {
         return;
     }
     let state = Path::new(&var("CARGO_MANIFEST_DIR")).join("../../.leep/state.json");

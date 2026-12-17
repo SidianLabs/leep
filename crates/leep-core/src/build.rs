@@ -10,7 +10,7 @@
 //!
 //! Both are optional and taken verbatim: the build never runs git or touches
 //! the network. Without them the version is the bare workspace version, or
-//! for a `leep` built in release mode in a Leep checkout the checkout's base,
+//! for a `leep` built in a Leep checkout the checkout's base,
 //! `0.0.1 (checkout f47f7c6806b9)`: `leep-cli`'s build script passes it in
 //! `LEEP_BUILD_CHECKOUT`. That is a weaker claim than a source (the checkout
 //! may have had uncommitted changes), so it has its own name and `leep
