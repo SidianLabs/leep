@@ -146,6 +146,9 @@ pub(super) const BATCH_BYTES: usize = 16 << 20;
 pub(super) const WRITE_ROWS: usize = 1024;
 /// Keys one batched read asks for.
 const READ_KEYS: usize = 1024;
+/// Blob rows [`Repo::recompute_tree_row`] reads at once. Small, as rows can
+/// be large and all of a batch is held.
+const RECOMPUTE_BATCH: usize = 256;
 /// Bytes of filters a derivation keeps for the parents still to derive;
 /// past it, a parent reads its children's filters again.
 const KNOWN_BYTES: usize = 32 << 20;
@@ -1592,15 +1595,31 @@ impl Repo {
             }
             let mut done = stack.pop().expect("stack is non-empty");
             let files = std::mem::take(&mut done.files);
-            let mut rows = stream::iter(files)
-                .map(|(h, size)| self.blob_row(h, size, &c))
-                .buffered(CONCURRENCY);
-            while let Some(row) = rows.next().await {
-                if let BlobRow::Trigrams(set) = row? {
-                    done.union.insert_all(set);
+            for batch in files.chunks(RECOMPUTE_BATCH) {
+                // One read for the batch: a row at a time, checking a large
+                // directory is a round trip per file for every version of it.
+                let keys: Vec<Hash> = batch.iter().map(|(h, _)| *h).collect();
+                let stored = self.stored_blob_rows(&keys, &c).await?;
+                let mut missing = Vec::new();
+                for (row, file) in stored.into_iter().zip(batch) {
+                    match row {
+                        Some(row) => {
+                            if let BlobRow::Trigrams(set) = row.set()? {
+                                done.union.insert_all(set);
+                            }
+                        }
+                        None => missing.push(*file),
+                    }
+                }
+                let mut fresh = stream::iter(missing)
+                    .map(|(h, size)| self.blob_row(h, size, &c))
+                    .buffered(CONCURRENCY);
+                while let Some(row) = fresh.next().await {
+                    if let BlobRow::Trigrams(set) = row? {
+                        done.union.insert_all(set);
+                    }
                 }
             }
-            drop(rows);
             let row = Bytes::from(row_of(done.union.finish().as_ref()));
             memo.insert(done.hash, row.clone());
             match stack.last_mut() {
