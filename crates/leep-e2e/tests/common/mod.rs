@@ -468,6 +468,7 @@ impl Client {
             .env_remove("LEEP_AGENT_SESSION")
             .env_remove("LEEP_AGENT_PROMPT")
             .env_remove("LEEP_AGENT_TESTS")
+            .env_remove("LEEP_LAND_REQUIRE_REF")
             .env_remove("LEEP_SIGNING_KEY");
         c
     }

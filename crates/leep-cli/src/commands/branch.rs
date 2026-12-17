@@ -17,6 +17,7 @@ use super::{print_json, Ctx};
 use crate::error::{CliError, Result};
 use crate::fmt::{plural, short};
 use crate::materialize::{materialize, Stats};
+use crate::state::WorkCopy;
 
 #[derive(Args, Debug)]
 pub struct BranchArgs {
@@ -79,7 +80,26 @@ pub fn branch(ctx: &Ctx, args: &BranchArgs) -> Result<i32> {
     Ok(0)
 }
 
+/// Switch, and remember a switch that failed: the target is then still the
+/// old ref, which a script that carries on would land on by mistake.
 pub fn switch(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
+    let done = switch_to(ctx, args);
+    // Read back from disk: a failure can leave `ctx` half-changed, and that
+    // must not be saved. Best effort, so the switch's own error is the one
+    // reported.
+    if let Ok(mut wc) = WorkCopy::open(&ctx.wc.root) {
+        let failed =
+            (done.is_err() && args.name != wc.config.target_ref).then(|| args.name.clone());
+        if wc.state.failed_switch != failed {
+            wc.state.failed_switch = failed.clone();
+            let _ = wc.save_state();
+        }
+        ctx.wc.state.failed_switch = failed;
+    }
+    done
+}
+
+fn switch_to(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
     let name = args.name.as_str();
     // A branch created at the base moves no file, so uncommitted changes
     // (and conflicts not yet resolved) simply stay.

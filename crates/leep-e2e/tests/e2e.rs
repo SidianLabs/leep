@@ -1899,7 +1899,15 @@ fn run_branch_and_tag_workflow(stores: &Stores, work: &Path) {
     // Commit and land go to the branch; main does not move.
     write(&wc, "b.txt", "on feature\n");
     client.ok(&wc, &["commit", "-m", "feature work"]);
-    client.ok(&wc, &["land"]);
+    // After the refused switch a plain land would be a guess; named, it lands.
+    let out = client.run(&wc, &["land"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("`leep land --ref feature`"),
+        "{}",
+        stderr(&out)
+    );
+    client.ok(&wc, &["land", "--ref", "feature"]);
     let now = refs(&wc);
     assert_eq!(now["main"], main_head.as_str());
     assert_ne!(now["feature"], main_head.as_str());

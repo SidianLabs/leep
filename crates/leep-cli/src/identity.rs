@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CliError, Result};
-use crate::state::{atomic_write, WorkCopy};
+use crate::state::{atomic_write, LandConfig, WorkCopy};
 
 /// Where an author came from, in precedence order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -54,6 +54,8 @@ impl Source {
 pub struct UserConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "LandConfig::is_empty")]
+    pub land: LandConfig,
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
 }

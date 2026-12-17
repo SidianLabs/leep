@@ -65,6 +65,8 @@ fn soak_smoke() {
     // Resolve the database here, so the run does not depend on stray
     // variables in the developer's environment.
     cmd.env_remove("LEEP_SOAK_POSTGRES_URL");
+    // The soak's CLI agent lands without naming the ref.
+    cmd.env_remove("LEEP_LAND_REQUIRE_REF");
     if let Some(url) = leep_meta::pg_test::admin_url() {
         cmd.arg("--postgres-url").arg(url);
     } else {

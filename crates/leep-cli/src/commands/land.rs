@@ -22,7 +22,7 @@ use crate::error::{exit, CliError, ErrorKind, Result};
 use crate::fmt::short;
 use crate::markers::{explain, relabel, Labels};
 use crate::materialize::{materialize, write_file};
-use crate::state::{PendingLand, ResolvingLand, RACY_MTIME_NS};
+use crate::state::{PendingLand, ResolvingLand, WorkCopy, RACY_MTIME_NS};
 use crate::status::status;
 
 #[derive(Args, Debug)]
@@ -37,7 +37,60 @@ pub struct LandArgs {
     pub create: bool,
 }
 
+/// With `land.require-ref` on, refuse a land that does not name its ref.
+/// Called by the command line, not by [`run`], so the caller's environment
+/// and user config do not reach code that uses `run` directly.
+pub fn check_ref_named(wc: &WorkCopy, args: &LandArgs) -> Result<()> {
+    if args.target_ref.is_some() {
+        return Ok(());
+    }
+    let (on, source) = super::config::require_ref(Some(wc))?;
+    if !on {
+        return Ok(());
+    }
+    let target = &wc.config.target_ref;
+    Err(CliError::user(format!(
+        "this land does not name its ref, and land.require-ref is on (from {source})"
+    ))
+    .with_hint(format!(
+        "the working copy's target is {target}: `leep land --ref {target}` lands there"
+    )))
+}
+
+/// The refusal of a plain land while the last switch is known to have failed.
+fn refuse_after_failed_switch(wanted: &str, target: &str) -> CliError {
+    CliError::user(format!(
+        "the last switch, to {wanted}, failed, so this would land on {target}"
+    ))
+    .with_hint(format!(
+        "retry `leep switch {wanted}`, or name the ref if you mean it: `leep land --ref {target}`"
+    ))
+}
+
+/// The answer as `--json` prints it, with the ref added: the server's answer
+/// does not name it.
+fn land_json(resp: &LandResponse, target_ref: &str) -> Result<serde_json::Value> {
+    let mut v = serde_json::to_value(resp)?;
+    v["target_ref"] = target_ref.into();
+    Ok(v)
+}
+
 pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
+    match (&args.target_ref, &ctx.wc.state.failed_switch) {
+        (None, Some(wanted)) => {
+            return Err(refuse_after_failed_switch(
+                wanted,
+                &ctx.wc.config.target_ref,
+            ));
+        }
+        // Naming the target confirms it. Naming another ref does not: the
+        // next plain land would still go to the old target.
+        (Some(named), Some(_)) if *named == ctx.wc.config.target_ref => {
+            ctx.wc.state.failed_switch = None;
+            ctx.wc.save_state()?;
+        }
+        _ => {}
+    }
     ctx.refuse_in_progress()?;
     let base = ctx.wc.state.base.ok_or_else(|| {
         CliError::user("nothing to land: this working copy has no commits yet")
@@ -58,13 +111,16 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         .target_ref
         .clone()
         .unwrap_or_else(|| ctx.wc.config.target_ref.clone());
+    if !ctx.json {
+        eprintln!("landing {} on {target_ref}", short(base));
+    }
     let (resp, created) = land_creating(ctx, base, &target_ref, args.create)
         .map_err(|e| review_guidance(ctx, e, &target_ref))?;
     if created {
         eprintln!("created ref {target_ref}");
     }
     if ctx.json {
-        print_json(&resp)?;
+        print_json(&land_json(&resp, &target_ref)?)?;
     }
     match resp {
         LandResponse::Landed {

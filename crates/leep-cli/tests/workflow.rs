@@ -1634,3 +1634,119 @@ fn switch_create_at_the_base_keeps_uncommitted_changes() {
     assert_eq!(ctx.wc.config.target_ref, "topic2");
     assert_eq!(read(&ctx, "a.txt"), "a edited\n");
 }
+
+// ---- a land after a switch that failed ----
+
+fn switch_args(name: &str, create: bool) -> SwitchArgs {
+    SwitchArgs {
+        name: name.into(),
+        rev: None,
+        create,
+    }
+}
+
+fn land_on(target_ref: Option<&str>) -> LandArgs {
+    LandArgs {
+        target_ref: target_ref.map(Into::into),
+        create: false,
+    }
+}
+
+/// A working copy on main with a landed-ready commit, made after a switch
+/// to `review/x` failed.
+fn after_failed_switch(env: &mut Env) -> Ctx {
+    seed_two(env);
+    let mut ctx = env.wc();
+    branch::switch(&mut ctx, &switch_args("review/x", false)).unwrap_err();
+    let mut ctx = env.reopen(&ctx);
+    assert_eq!(ctx.wc.state.failed_switch.as_deref(), Some("review/x"));
+    write(&ctx, "a.txt", "mine\n");
+    commit::run(&mut ctx, &commit_args("m")).unwrap();
+    env.reopen(&ctx)
+}
+
+#[test]
+fn a_plain_land_after_a_failed_switch_is_refused() {
+    let mut env = Env::new();
+    let mut ctx = after_failed_switch(&mut env);
+    let head = env.main();
+
+    let e = land::run(&mut ctx, &land_on(None)).unwrap_err();
+    assert_eq!(
+        e.hint(),
+        Some(
+            "retry `leep switch review/x`, or name the ref if you mean it: `leep land --ref main`"
+        )
+    );
+    assert_eq!(
+        user_err(e),
+        "the last switch, to review/x, failed, so this would land on main"
+    );
+    assert_eq!(env.main(), head, "nothing landed");
+    // It still holds on a second try.
+    let mut ctx = env.reopen(&ctx);
+    assert!(land::run(&mut ctx, &land_on(None)).is_err());
+
+    // Naming the target settles it, for later plain lands too.
+    assert_eq!(land::run(&mut ctx, &land_on(Some("main"))).unwrap(), 0);
+    assert_ne!(env.main(), head);
+    let mut ctx = env.reopen(&ctx);
+    assert_eq!(ctx.wc.state.failed_switch, None);
+    write(&ctx, "a.txt", "more\n");
+    commit::run(&mut ctx, &commit_args("m2")).unwrap();
+    assert_eq!(land::run(&mut ctx, &land_on(None)).unwrap(), 0);
+}
+
+#[test]
+fn landing_elsewhere_by_name_keeps_the_guard_for_a_plain_land() {
+    let mut env = Env::new();
+    let mut ctx = after_failed_switch(&mut env);
+    let head = env.main();
+    env.mock
+        .data
+        .lock()
+        .unwrap()
+        .refs
+        .insert("review/y".into(), head);
+    assert_eq!(land::run(&mut ctx, &land_on(Some("review/y"))).unwrap(), 0);
+    assert!(land::run(&mut ctx, &land_on(None)).is_err());
+    assert_eq!(env.main(), head);
+}
+
+#[test]
+fn a_later_switch_clears_the_failed_one() {
+    let mut env = Env::new();
+    let mut ctx = after_failed_switch(&mut env);
+    branch::switch(&mut ctx, &switch_args("review/x", true)).unwrap();
+    assert_eq!(env.reopen(&ctx).wc.state.failed_switch, None);
+    assert_eq!(land::run(&mut ctx, &land_on(None)).unwrap(), 0);
+
+    // Failing to switch to the ref it is already on leaves no doubt.
+    branch::switch(&mut ctx, &switch_args("gone", false)).unwrap_err();
+    write(&ctx, "a.txt", "dirty\n");
+    branch::switch(&mut ctx, &switch_args("review/x", false)).unwrap_err();
+    assert_eq!(env.reopen(&ctx).wc.state.failed_switch, None);
+}
+
+#[test]
+fn a_failed_switch_saves_nothing_but_the_record() {
+    let mut env = Env::new();
+    seed_two(&env);
+    let mut ctx = env.wc();
+    write(&ctx, "a.txt", "edited\n");
+    let (before, changed) = (ctx.wc.state.clone(), changes(&ctx));
+    // Refused for the uncommitted change; the branch exists.
+    let head = env.main();
+    env.mock
+        .data
+        .lock()
+        .unwrap()
+        .refs
+        .insert("review/x".into(), head);
+    let e = branch::switch(&mut ctx, &switch_args("review/x", false)).unwrap_err();
+    assert!(user_err(e).contains("uncommitted changes"));
+    let mut saved = saved_state(&ctx.wc.root, &before);
+    assert_eq!(saved.failed_switch.take().as_deref(), Some("review/x"));
+    assert_eq!(saved, before);
+    assert_eq!(changes(&ctx), changed);
+}
