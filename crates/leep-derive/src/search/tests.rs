@@ -1570,6 +1570,37 @@ pub(crate) async fn assert_rows_recomputed(r: &Repo, root: Hash, what: &str) {
     }
 }
 
+/// Version after version of a directory, with files added, changed and
+/// removed at random: a memo carried across them gives byte for byte the
+/// row of an empty one.
+#[tokio::test]
+async fn a_carried_memo_recomputes_the_rows_an_empty_one_does() {
+    let r = repo();
+    let mut rng = Rng(0x5EED);
+    let mut files: BTreeMap<String, Vec<u8>> = (0..150)
+        .map(|i| (format!("d/f{i:03}"), random_file(&mut rng)))
+        .collect();
+    let mut carried = super::index::TreeRowMemo::new();
+    for version in 0..30 {
+        for _ in 0..3 {
+            let path = format!("d/f{:03}", rng.below(200));
+            if rng.below(3) == 0 {
+                files.remove(&path);
+            } else {
+                files.insert(path, random_file(&mut rng));
+            }
+        }
+        let list: Vec<File<'_>> = (files.iter())
+            .map(|(p, c)| (p.as_str(), Some(c.as_slice())))
+            .collect();
+        let root = r.root_tree(commit(&r, &[], &list).await).await.unwrap();
+        let got = r.recompute_tree_row(root, &mut carried).await.unwrap();
+        let mut empty = super::index::TreeRowMemo::new();
+        let want = r.recompute_tree_row(root, &mut empty).await.unwrap();
+        assert!(got == want, "version {version}");
+    }
+}
+
 /// Store the filters of some directories of `root` (each with its subtree,
 /// as derivation does) and the rows of some files.
 pub(crate) async fn index_some(r: &Repo, seed: u64, root: Hash) {
