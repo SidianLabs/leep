@@ -2034,6 +2034,16 @@ endpoint is also served under `/v1/repos/{repo}/...`. Authorization becomes a
 function of principal and repository behind one `Authorizer` seam, and
 `derived` is not partitioned by repository.
 
+**Builds and tests on shared runners** (M8, proposed in
+[ADR 0124](adr/0124-builds-and-tests-on-shared-runners.md), not implemented).
+Agents keep small sparse checkouts, and shared machines with warm caches build
+and test. A `runs` table in the metadata store would be the queue (the events
+feed may drop, so it only says when to look), runners would hold each run by
+lease, and results of changesets a ref holds would be posted as check results
+(ADR 0091). Runners execute code agents wrote, so each job would run in a
+sandbox with no token and no route to the server, and could not write to a
+cache another run reads. Nothing would be added to the land path.
+
 Storage is the cost that grows fastest with history: every blob and tree
 node is stored whole, so imported git/git takes 8.7 GB of objects against a
 0.33 GB git pack. ADR 0029 adds packs below `BlobStore`: `leep-server
