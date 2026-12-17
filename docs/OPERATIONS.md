@@ -1443,8 +1443,20 @@ need git credentials: they land in Leep and the mirror pushes.
    the checks in `CLAUDE.md` yourself.
 4. Answer any review comments by landing more commits on the review ref. A
    newer push cancels the PR's older CI run.
-5. When the checks pass, squash and land on `main`. Stop at the first
-   command that fails:
+5. When the checks pass, squash and land on `main` in one command
+   ([CLI.md](CLI.md#landing-a-branch-as-one-changeset)):
+   ```sh
+   leep switch review/<area>-<desc>
+   leep land --squash --ref main -F message.txt    # or -m "<PR title>" -m "<why>"
+   ```
+
+   If it notes that `main` had moved, the server rebased the squash: run the
+   checks for what you touched again on the landed changeset (`--exact`
+   refuses instead). On exit 5 nothing landed: `leep merge main`, land on the
+   review ref, run the checks and try again.
+
+   By hand, for a `leep` without `--squash`. Stop at the first command that
+   fails:
    ```sh
    x=review/<area>-<desc>
    leep switch "$x"        # the review ref's tip, not whatever is on disk
