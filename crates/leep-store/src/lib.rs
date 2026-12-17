@@ -4,6 +4,8 @@
 
 mod cache;
 mod considered;
+#[cfg(test)]
+mod delete_tests;
 mod dirsync;
 pub mod fdlimit;
 mod fs;
@@ -34,7 +36,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use leep_core::memory::MemoryBlobStore;
-use leep_core::{BlobStore, Error, Result};
+use leep_core::{BlobStore, Error, Hash, Result};
 
 pub use cache::{CacheStats, CachedBlobStore};
 pub use fdlimit::raise_open_file_limit;
@@ -62,6 +64,20 @@ pub fn lower_thread_priority() {
     {
         let _ = rustix::process::setpriority_process(Some(rustix::thread::gettid()), 19);
     }
+}
+
+/// How often a delete looks for packed copies before it gives up: once at
+/// first, once after it removed the loose copies, and again after each look
+/// that found some. One repack running beside it accounts for one more.
+pub const MAX_DELETE_LOOKS: usize = 8;
+
+fn packed_while_deleted(hashes: &[Hash]) -> Error {
+    let first = hashes.first().map(Hash::to_hex).unwrap_or_default();
+    Error::Storage(format!(
+        "{} blobs from {first} on: new packs held copies of them each of the \
+         {MAX_DELETE_LOOKS} times a delete looked; run the delete again",
+        hashes.len()
+    ))
 }
 
 fn storage_err(e: impl std::fmt::Display) -> Error {

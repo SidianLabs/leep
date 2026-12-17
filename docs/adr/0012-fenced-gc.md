@@ -288,3 +288,27 @@ settings, which `gc` can only be told. Deployments that want a shorter fence can
 set a short `--meta-statement-timeout` instead (a request's statements take
 milliseconds; `30s` gives `fence > 5m 30s + skew`). `repack --fence` keeps its
 10m default: it guards reads of loose copies, which statements do not make.
+
+## Deletes in batches, 2026-12-17
+
+Collect deletes 64 blobs at a time, not one: it writes *deleting* for all of
+them, then re-reads the condemnation and rescue of each, deletes those still
+condemned in one call, and then writes *deleted* (or *abandoned*) for each. The
+argument above needs only the order of the four operations on one blob, which is
+the same. A delete looks at every pack twice (ADR 0029, "Deletes during a
+repack"), which is a LIST each in an object store; a batch shares the two. For
+2,000 blobs of a bucket at 10 ms a request:
+
+| | LIST | packed blobs | loose blobs |
+|---|---|---|---|
+| one look a blob (before) | 2,000 | 69.3 s | 45.5 s |
+| two looks a blob | 4,000 | 94.7 s | 68.3 s |
+| two looks a batch of 64 | 64 | 3.7 s | 2.2 s |
+
+One look for a whole collect would save only those 64 requests, and would have
+to keep every blob *deleting*, its uploads waiting, until the end: after
+*deleted* an upload's copy is live, and a later look could hide it.
+
+An upload of a blob in the batch waits for the whole batch, well under its
+30 s. A collect that dies can leave 64 blobs *deleting* instead of one; as
+before, uploads of those are told to retry until the next collect.

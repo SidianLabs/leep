@@ -528,6 +528,28 @@ impl Repo {
         })
     }
 
+    /// [`fence_state`](Self::fence_state) of each of `hashes`.
+    async fn fence_states(&self, hashes: &[Hash]) -> Result<Vec<BlobFence>> {
+        // The condemnations first, as there.
+        let condemned = self.meta().get_derived_many(BLOB_CONDEMNED, hashes).await?;
+        let (rescued, dooms) = tokio::join!(
+            self.meta().get_derived_many(BLOB_RESCUE, hashes),
+            self.meta().get_derived_many(BLOB_DOOM, hashes)
+        );
+        let rows = condemned.into_iter().zip(rescued?).zip(dooms?);
+        rows.map(|((c, r), d)| {
+            let Some(c) = c else {
+                return Ok(BlobFence::default());
+            };
+            Ok(BlobFence {
+                condemned: Some(decode_time(BLOB_CONDEMNED, &c)?),
+                rescued: r.map(|v| decode_time(BLOB_RESCUE, &v)).transpose()?,
+                doom: d.map(|v| decode_doom(&v)).transpose()?,
+            })
+        })
+        .collect()
+    }
+
     /// Close a "deleting" announcement left by a collect that died after
     /// deleting the blob (or before). The blob is listed, so a later upload
     /// stored it again and rescued it; the announcement would otherwise block
@@ -1514,6 +1536,7 @@ async fn collect_leased(
         }
         let hashes: Vec<Hash> = candidates.iter().map(|(b, _, _, _, _)| b.hash).collect();
         let (referenced, _) = marked.which(repo, &hashes).await?;
+        let mut doomed: Vec<Doomed> = Vec::new();
         for ((blob, state, c, segment, derived_segment), is_marked) in
             candidates.into_iter().zip(referenced)
         {
@@ -1567,29 +1590,34 @@ async fn collect_leased(
                 report.deleted_bytes += blob.size;
                 continue;
             }
-            crate::gc_lease::check(lease)?;
-            // Handshake: announce the delete, then look for a rescue. An
-            // upload writes its rescue and then looks for the announcement.
-            repo.meta()
-                .put_derived(BLOB_DOOM, &blob.hash, doom_value(c, Doom::Deleting))
-                .await?;
-            let now = repo.fence_state(&blob.hash).await?;
-            if now.condemned != Some(c) || !now.is_condemned() {
-                repo.meta()
-                    .put_derived(BLOB_DOOM, &blob.hash, doom_value(c, Doom::Abandoned))
-                    .await?;
-                report.rescued_by_claim += 1;
-                continue;
-            }
-            repo.blobs().delete(&blob.hash).await?;
-            repo.meta()
-                .put_derived(BLOB_DOOM, &blob.hash, doom_value(c, Doom::Deleted))
-                .await?;
-            report.deleted += 1;
-            report.deleted_bytes += blob.size;
-            deleted_now.insert(blob.hash);
-            if segment {
-                retired_stored.remove(&blob.hash);
+            doomed.push(Doomed {
+                hash: blob.hash,
+                size: blob.size,
+                condemned: c,
+                segment,
+                derived_segment,
+            });
+        }
+        for batch in doomed.chunks(DELETE_BATCH) {
+            let gone = delete_batch(repo, lease, batch).await?;
+            for (d, gone) in batch.iter().zip(gone) {
+                let report = if d.derived_segment {
+                    &mut dseg
+                } else if d.segment {
+                    &mut seg
+                } else {
+                    &mut report
+                };
+                if !gone {
+                    report.rescued_by_claim += 1;
+                    continue;
+                }
+                report.deleted += 1;
+                report.deleted_bytes += d.size;
+                deleted_now.insert(d.hash);
+                if d.segment {
+                    retired_stored.remove(&d.hash);
+                }
             }
         }
     }
@@ -1606,6 +1634,60 @@ async fn collect_leased(
         report.fence_rows_pruned = prune_fence_rows(repo, lease, started_at, &deleted_now).await?;
     }
     Ok(report)
+}
+
+/// Blobs collect deletes together. Their packed copies are looked for once
+/// for all of them, not once each, which is a LIST in an object store. An
+/// upload of one of them waits for the whole batch, so it stays far under
+/// [`DOOM_WAIT`].
+const DELETE_BATCH: usize = 64;
+
+/// A blob collect decided to delete.
+struct Doomed {
+    hash: Hash,
+    size: u64,
+    condemned: i64,
+    segment: bool,
+    derived_segment: bool,
+}
+
+/// Delete `batch` unless rescued; whether each was deleted.
+async fn delete_batch(
+    repo: &Repo,
+    lease: &Option<crate::gc_lease::GcLease>,
+    batch: &[Doomed],
+) -> Result<Vec<bool>> {
+    let doom = |d: &Doomed, state: Doom| {
+        DerivedRow::new(BLOB_DOOM, d.hash, doom_value(d.condemned, state))
+    };
+    crate::gc_lease::check(lease)?;
+    // Handshake: announce the deletes, then look for rescues. An upload
+    // writes its rescue and then looks for the announcement.
+    let rows: Vec<DerivedRow> = batch.iter().map(|d| doom(d, Doom::Deleting)).collect();
+    repo.meta().put_derived_many(&rows).await?;
+    let hashes: Vec<Hash> = batch.iter().map(|d| d.hash).collect();
+    let now = repo.fence_states(&hashes).await?;
+    let gone: Vec<bool> = batch
+        .iter()
+        .zip(&now)
+        .map(|(d, now)| now.condemned == Some(d.condemned) && now.is_condemned())
+        .collect();
+    let pick = |want: bool, state: Doom| -> Vec<DerivedRow> {
+        let picked = batch.iter().zip(&gone).filter(|(_, g)| **g == want);
+        picked.map(|(d, _)| doom(d, state)).collect()
+    };
+    let rescued = pick(false, Doom::Abandoned);
+    if !rescued.is_empty() {
+        repo.meta().put_derived_many(&rescued).await?;
+    }
+    let deleted = pick(true, Doom::Deleted);
+    if !deleted.is_empty() {
+        crate::gc_lease::check(lease)?;
+        let hashes: Vec<Hash> = deleted.iter().map(|r| r.key).collect();
+        repo.blobs().delete_many(&hashes).await?;
+        repo.meta().put_derived_many(&deleted).await?;
+    }
+    Ok(gone)
 }
 
 /// How long the fence rows of a deleted blob stay after a collect first saw

@@ -2681,6 +2681,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "leep-core",
+ "leep-derive",
  "leep-testkit",
  "metrics",
  "object_store",

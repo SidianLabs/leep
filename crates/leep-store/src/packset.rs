@@ -422,6 +422,9 @@ impl PackLike for Pack {
     }
 }
 
+#[cfg(test)]
+pub(crate) type DeleteHook = Arc<dyn Fn() + Send + Sync>;
+
 pub(crate) struct PackSet {
     dir: PathBuf,
     view: RwLock<Option<Arc<View>>>,
@@ -434,10 +437,10 @@ pub(crate) struct PackSet {
     /// copies are always copied; GC's deletes are tombstoned there too), so
     /// reads here skip them. Other processes read them until the deletion.
     superseded: Mutex<HashSet<String>>,
-    /// Run once, by the next delete, after it looked for copies and before
-    /// it hides or removes one.
+    /// Run by a delete each time it has looked for copies and is about to
+    /// hide or remove some.
     #[cfg(test)]
-    pub delete_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub delete_hook: Mutex<Option<DeleteHook>>,
 }
 
 impl PackSet {
@@ -456,7 +459,7 @@ impl PackSet {
 
     #[cfg(test)]
     pub fn run_delete_hook(&self) {
-        let hook = self.delete_hook.lock().unwrap().take();
+        let hook = self.delete_hook.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook();
         }
@@ -811,18 +814,19 @@ impl PackSet {
             .finish(&pack.id, entry, chain, |e| pack.frame(e))
     }
 
-    /// Hide packed copies of `hash` from every pack that has one now, and
+    /// Hide the packed copies of `hashes` in every pack that has one now, and
     /// return whether there was one. Durable before it returns. A repack can
-    /// publish another copy meanwhile: a delete calls this until it finds
-    /// nothing (see [`FsBlobStore`](crate::FsBlobStore)'s `delete`).
-    pub fn tombstone(&self, hash: &Hash) -> Result<bool> {
+    /// publish another copy meanwhile: see `FsBlobStore::delete_many`.
+    pub fn tombstone(&self, hashes: &[Hash]) -> Result<bool> {
         let v = self.refresh()?;
-        let lines: String = v
-            .packs
-            .iter()
-            .filter(|(p, dead)| p.index.find(hash).is_some() && !dead.contains(hash))
-            .map(|(p, _)| tombstone_line(&p.id, hash))
-            .collect();
+        let mut lines = String::new();
+        for (p, dead) in &v.packs {
+            for h in hashes {
+                if !dead.contains(h) && p.index.find(h).is_some() {
+                    lines.push_str(&tombstone_line(&p.id, h));
+                }
+            }
+        }
         if lines.is_empty() {
             return Ok(false);
         }

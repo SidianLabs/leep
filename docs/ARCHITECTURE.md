@@ -1507,7 +1507,8 @@ name, since the changeset sweep can delete changesets (ADR 0026, ADR 0039,
 issue #155). A restore copies the pool's own tombstones, if any. A read
 decodes the chain iteratively and checks the result against its hash. GC
 deletes a packed object by appending a tombstone; the next full repack leaves
-it out. A store reads a pack published by another process on its next miss
+it out. Having removed its copies, a delete looks at the packs once more, for
+one a repack running beside it published meanwhile (ADR 0029). A store reads a pack published by another process on its next miss
 (ADR 0070): the view records stamps of `packs/` (inode, modification time)
 and of the retired record and the tombstones file, taken before its scan,
 and a miss `stat`s all three and rescans only if one changed, or if the view is unconfirmed (its
@@ -1557,7 +1558,8 @@ on every miss, as before. Each listing also GETs `packs/.retired` (after
 the stamp, before the LIST) and leaves the packs it names out of reads
 and merge plans. `get_exact` lists once more after a miss.
 `contains` HEADs the copy's tombstone and the pack's index, so it is exact
-across processes as GC needs. Tombstones are one empty object each, so GC
+across processes as GC needs. GC deletes 64 blobs at a time, with one LIST
+before and one after. Tombstones are one empty object each, so GC
 deletes never contend, and a lease object (`packs/repack.lease`, conditional
 create and renew) replaces the repack lock.
 

@@ -514,6 +514,17 @@ pub trait BlobStore: Send + Sync + 'static {
     /// Remove a blob. Idempotent: deleting an absent blob succeeds. Only
     /// garbage collection should call this.
     async fn delete(&self, hash: &Hash) -> Result<()>;
+
+    /// [`delete`](Self::delete) each of `hashes`. After an error any of them
+    /// may be gone. A store whose delete has to look at all its packs
+    /// overrides this to look once for all of them, and a wrapper forwards
+    /// it; the default is right, one delete at a time.
+    async fn delete_many(&self, hashes: &[Hash]) -> Result<()> {
+        for h in hashes {
+            self.delete(h).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Changesets, refs and derived data. Changesets and derived data are

@@ -3184,6 +3184,10 @@ back only when it finishes (after the fence and cleanup):
 [LeepInodesLow](RUNBOOKS.md#leepinodeslow) has the measured times.
 
 GC and repack may overlap; a blob GC deletes during a repack stays deleted.
+Before the fix of 2026-12-17 it could not be relied on: a blob deleted by a
+`gc` that overlapped a repack could stay stored and readable until the next
+`gc`, which deletes it. Live blobs were not affected. To be sure such blobs are
+gone from a store an older version collected, run `gc` once more.
 GC deletes a packed blob by appending a line to `packs/tombstones`. A repack
 leaves those blobs out of every pack it writes, and drops the lines of the
 packs it replaces. Reads of packed blobs decode a delta chain (at most 32
