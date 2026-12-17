@@ -20,6 +20,12 @@ pub struct Sample {
     pub t: f64,
     pub incarnation: u32,
     pub server_rss_mib: Option<f64>,
+    /// What the server's malloc has handed out less what its bounded caches
+    /// hold (`leep_malloc_bytes{state="used"}` minus the derive, blob and
+    /// pack caches): the memory that grows when something is kept that
+    /// should not be. Unlike RSS it leaves out caches filling up to their
+    /// limits and freed memory malloc keeps.
+    pub server_held_mib: Option<f64>,
     pub server_cpu_cores: Option<f64>,
     pub harness_rss_mib: f64,
     pub db_mib: Option<f64>,
@@ -146,6 +152,7 @@ pub async fn sampler(cfg: SamplerCfg) {
         let mut in_flight = None;
         let mut blob_store_ratio = None;
         let mut auto_repack_runs = None;
+        let mut held = None;
         if let Some(url) = &cfg.metrics_url {
             if let Ok(r) = client.get(url).send().await {
                 if let Ok(text) = r.text().await {
@@ -172,6 +179,7 @@ pub async fn sampler(cfg: SamplerCfg) {
                     auto_repack_runs = m
                         .get("leep_repack_auto_runs_total{outcome=\"ran\"}")
                         .copied();
+                    held = held_bytes(&m).map(|b| b / 1048576.0);
                 }
             }
         }
@@ -204,6 +212,7 @@ pub async fn sampler(cfg: SamplerCfg) {
             t,
             incarnation,
             server_rss_mib: rss,
+            server_held_mib: held,
             server_cpu_cores: cpu,
             harness_rss_mib: proc_status_kib(me, "VmRSS").unwrap_or(0.0) / 1024.0,
             db_mib,
@@ -232,6 +241,16 @@ pub async fn sampler(cfg: SamplerCfg) {
     }
 }
 
+/// [`Sample::server_held_mib`] in bytes, from one scrape; `None` without the
+/// malloc gauge (another allocator or platform, or an older server).
+pub fn held_bytes(m: &BTreeMap<String, f64>) -> Option<f64> {
+    let used = m.get("leep_malloc_bytes{state=\"used\"}")?;
+    let caches = sum_prefix(m, "leep_derive_cache_bytes{")
+        + m.get("leep_blob_cache_bytes").copied().unwrap_or(0.0)
+        + m.get("leep_pack_cache_bytes").copied().unwrap_or(0.0);
+    Some(used - caches)
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RssFit {
     pub evaluated: bool,
@@ -248,22 +267,95 @@ pub struct RssFit {
 /// the last server incarnation (a restart resets memory, which is not a
 /// leak). `min_window` is the shortest window worth judging.
 pub fn rss_slope(samples: &[Sample], run_secs: f64, min_window: f64) -> RssFit {
-    let mut fit = RssFit::default();
-    let Some(last_inc) = samples
-        .iter()
-        .rev()
-        .find(|s| s.server_rss_mib.is_some())
-        .map(|s| s.incarnation)
-    else {
-        fit.why_not = Some("no RSS samples (server pid unknown)".into());
+    let pts = second_half(samples, run_secs, |s| Some((s.t, s.server_rss_mib?)));
+    let Some(pts) = pts else {
+        return RssFit {
+            why_not: Some("no RSS samples (server pid unknown)".into()),
+            ..RssFit::default()
+        };
+    };
+    fit_over_time(pts, min_window)
+}
+
+/// Growth of [`Sample::server_held_mib`] per acknowledged land, in KiB, over
+/// the second half of the run of the last server incarnation. Per land, not
+/// per hour: some of what a server holds grows with history (segment and
+/// pack indexes, about 40 to 50 bytes a row or object), and a faster run
+/// makes more of it without leaking.
+pub fn held_per_land(samples: &[Sample], run_secs: f64, min_window: f64) -> HeldFit {
+    let mut fit = HeldFit::default();
+    let pts = second_half(samples, run_secs, |s| {
+        Some((s.t, s.lands_total as f64, s.server_held_mib?))
+    });
+    let Some(pts) = pts else {
+        fit.why_not = Some("no malloc gauge in the server's metrics".into());
         return fit;
     };
-    let from = run_secs / 2.0;
-    let pts: Vec<(f64, f64)> = samples
+    fit.samples = pts.len();
+    if pts.len() < 3 {
+        fit.why_not = Some("fewer than three samples in the window".into());
+        return fit;
+    }
+    let (first, last) = (pts[0], pts[pts.len() - 1]);
+    fit.window_secs = last.0 - first.0;
+    fit.lands = last.1 - first.1;
+    fit.start_mib = Some(first.2);
+    fit.end_mib = Some(last.2);
+    let xs: Vec<f64> = pts.iter().map(|p| p.1).collect();
+    let ys: Vec<f64> = pts.iter().map(|p| p.2 * 1024.0).collect();
+    if let Some((slope, r)) = linear_fit(&xs, &ys) {
+        fit.kib_per_land = Some(slope);
+        fit.r = Some(r);
+    }
+    if fit.window_secs < min_window || fit.lands < 100.0 {
+        fit.why_not = Some(format!(
+            "{:.0} lands over {:.0}s; reported, not judged under 100 lands or {:.0}s",
+            fit.lands, fit.window_secs, min_window
+        ));
+    } else {
+        fit.evaluated = true;
+    }
+    fit
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct HeldFit {
+    pub evaluated: bool,
+    pub why_not: Option<String>,
+    pub kib_per_land: Option<f64>,
+    pub r: Option<f64>,
+    pub samples: usize,
+    pub window_secs: f64,
+    pub lands: f64,
+    pub start_mib: Option<f64>,
+    pub end_mib: Option<f64>,
+}
+
+/// The points `point` gives for the samples in the second half of the run
+/// that belong to the last server incarnation with such a point; `None`
+/// when no sample has one.
+fn second_half<P>(
+    samples: &[Sample],
+    run_secs: f64,
+    point: impl Fn(&Sample) -> Option<P>,
+) -> Option<Vec<P>> {
+    let last_inc = samples
         .iter()
-        .filter(|s| s.incarnation == last_inc && s.t >= from && s.t <= run_secs)
-        .filter_map(|s| Some((s.t, s.server_rss_mib?)))
-        .collect();
+        .rev()
+        .find(|s| point(s).is_some())?
+        .incarnation;
+    let from = run_secs / 2.0;
+    Some(
+        samples
+            .iter()
+            .filter(|s| s.incarnation == last_inc && s.t >= from && s.t <= run_secs)
+            .filter_map(point)
+            .collect(),
+    )
+}
+
+fn fit_over_time(pts: Vec<(f64, f64)>, min_window: f64) -> RssFit {
+    let mut fit = RssFit::default();
     fit.samples = pts.len();
     if pts.len() < 3 {
         fit.why_not = Some("fewer than three samples in the window".into());

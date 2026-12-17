@@ -134,8 +134,8 @@ pub use land::{
 };
 pub use land_fast::{ConflictPolicy, LandConflicts};
 pub use repo::{
-    default_derive_jobs, PrefixMatch, Repo, DEFAULT_CACHE_BYTES, MAX_DEFAULT_DERIVE_JOBS,
-    MAX_PREFIX_CANDIDATES,
+    default_derive_jobs, CacheUsage, PrefixMatch, Repo, DEFAULT_CACHE_BYTES,
+    MAX_DEFAULT_DERIVE_JOBS, MAX_PREFIX_CANDIDATES,
 };
 pub use search::{SearchIndexReport, SearchQuery};
 pub use signatures::{LandPolicy, PolicySet, REBASED_ORIGIN_KIND};

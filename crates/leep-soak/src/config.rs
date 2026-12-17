@@ -98,6 +98,11 @@ pub struct Args {
     /// that is still filling looks like a leak, so it should be full early.
     #[arg(long, default_value_t = 32)]
     pub cache_mib: u64,
+    /// The server's `--derive-cache-bytes`, in MiB. Small, as the blob
+    /// cache is, so the run spends most of its time with full caches that
+    /// evict, which is where reads of an evicted tree break.
+    #[arg(long, default_value_t = 64)]
+    pub derive_cache_mib: u64,
     /// Server --request-timeout.
     #[arg(long, default_value = "8s", value_parser = dur)]
     pub request_timeout: Duration,
@@ -168,6 +173,15 @@ pub struct Args {
     /// shorter runs only report it.
     #[arg(long, default_value_t = 300)]
     pub rss_min_window_secs: u64,
+    /// Fail when the server's memory outside its bounded caches grows by
+    /// more than this many KiB per acknowledged land over the second half of
+    /// the run (`leep_malloc_bytes{state="used"}` less the derive, blob and
+    /// pack caches). Not judged without that gauge; the RSS slope is then
+    /// the only bound.
+    /// A 30-minute run reads 14 to 18 here while history structures fill,
+    /// an hour-long one 3 to 4.
+    #[arg(long, default_value_t = 24.0)]
+    pub max_held_kib_per_land: f64,
     /// Fail when `leep_blob_store_size_ratio` (blob store bytes over the
     /// logical bytes they hold, ADR 0100) exceeds this in the second half of
     /// the run, once the automatic delta repack has run (ADR 0101): it

@@ -317,11 +317,26 @@ struct AncestryEntry {
 /// Entries per map; two maps at most, so about 2 * this many changesets.
 const ANCESTRY_CACHE_ENTRIES: usize = 1 << 18;
 
+/// About what one entry takes: key, entry and spare map slots, and the list
+/// of parents on the heap.
+const ANCESTRY_ENTRY_BYTES: usize = 200;
+
 impl AncestryCache {
     fn scaled(s: CacheScale) -> Self {
         AncestryCache {
             inner: Mutex::default(),
             limit: s.of(ANCESTRY_CACHE_ENTRIES),
+        }
+    }
+
+    fn usage(&self) -> CacheUsage {
+        let m = self.inner.lock().unwrap();
+        let entries = m.new.len() + m.old.len();
+        CacheUsage {
+            cache: "ancestry",
+            bytes: entries * ANCESTRY_ENTRY_BYTES,
+            entries,
+            limit_bytes: 2 * self.limit * ANCESTRY_ENTRY_BYTES,
         }
     }
 
@@ -411,11 +426,25 @@ struct SkiplistMaps {
 /// depth of 100,000 (17 entries a list).
 const SKIPLIST_CACHE_ENTRIES: usize = 1 << 14;
 
+/// About what one list takes at 17 entries of 40 bytes, with its map slot.
+const SKIPLIST_ENTRY_BYTES: usize = 800;
+
 impl SkiplistCache {
     fn scaled(s: CacheScale) -> Self {
         SkiplistCache {
             inner: Mutex::default(),
             limit: s.of(SKIPLIST_CACHE_ENTRIES),
+        }
+    }
+
+    fn usage(&self) -> CacheUsage {
+        let m = self.inner.lock().unwrap();
+        let entries = m.new.len() + m.old.len();
+        CacheUsage {
+            cache: "new-skiplists",
+            bytes: entries * SKIPLIST_ENTRY_BYTES,
+            entries,
+            limit_bytes: 2 * self.limit * SKIPLIST_ENTRY_BYTES,
         }
     }
 
@@ -541,6 +570,7 @@ struct SizedMaps<V> {
     new: HashMap<Hash, (Arc<V>, usize), ByKey>,
     new_bytes: usize,
     old: HashMap<Hash, (Arc<V>, usize), ByKey>,
+    old_bytes: usize,
 }
 
 /// Bytes the history row cache may hold, counting each node at about its
@@ -562,6 +592,7 @@ impl<V, const BUDGET: usize> SizedCache<V, BUDGET> {
                 new: HashMap::default(),
                 new_bytes: 0,
                 old: HashMap::default(),
+                old_bytes: 0,
             }),
             budget: s.of(BUDGET),
         }
@@ -573,6 +604,7 @@ impl<V, const BUDGET: usize> SizedCache<V, BUDGET> {
             return Some(n.clone());
         }
         let (n, size) = m.old.remove(hash)?;
+        m.old_bytes = m.old_bytes.saturating_sub(size);
         m.insert(*hash, n.clone(), size, self.budget);
         Some(n)
     }
@@ -604,7 +636,20 @@ impl<V, const BUDGET: usize> SizedCache<V, BUDGET> {
         if let Some((_, size)) = m.new.remove(hash) {
             m.new_bytes = m.new_bytes.saturating_sub(size);
         }
-        m.old.remove(hash);
+        if let Some((_, size)) = m.old.remove(hash) {
+            m.old_bytes = m.old_bytes.saturating_sub(size);
+        }
+    }
+
+    /// What the cache holds now, for the metrics.
+    pub(crate) fn usage(&self, cache: &'static str) -> CacheUsage {
+        let m = self.inner.lock().unwrap();
+        CacheUsage {
+            cache,
+            bytes: m.new_bytes + m.old_bytes,
+            entries: m.new.len() + m.old.len(),
+            limit_bytes: self.budget,
+        }
     }
 
     /// Bytes the entries hold, as counted when they were inserted.
@@ -632,12 +677,23 @@ impl<V> SizedMaps<V> {
     fn insert(&mut self, hash: Hash, value: Arc<V>, size: usize, budget: usize) {
         if self.new_bytes + size > budget / 2 {
             self.old = std::mem::take(&mut self.new);
-            self.new_bytes = 0;
+            self.old_bytes = std::mem::take(&mut self.new_bytes);
         }
         if self.new.insert(hash, (value, size)).is_none() {
             self.new_bytes += size;
         }
     }
+}
+
+/// One derive cache as it stands: see [`Repo::cache_usage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheUsage {
+    /// The name in the `cache` label of the metrics.
+    pub cache: &'static str,
+    /// Bytes as the cache counts them: an estimate of the decoded size.
+    pub bytes: usize,
+    pub entries: usize,
+    pub limit_bytes: usize,
 }
 
 /// Bytes the byte-bounded derive caches of one [`Repo`] hold by default:
@@ -1015,6 +1071,29 @@ impl Repo {
         self.log_filter = Arc::new(crate::derived::LogFilterCaches::scaled(s));
         self.segments.scale(s);
         self
+    }
+
+    /// What each derive cache holds and may hold, so a process that grows
+    /// while these fill can be told from one that leaks. The limits of the
+    /// byte-bounded ones add up to the cache budget; `ancestry` and
+    /// `new-skiplists` are bounded by entries and come on top.
+    pub fn cache_usage(&self) -> Vec<CacheUsage> {
+        let mut all = vec![
+            self.history_rows.usage("history-nodes"),
+            self.history_raw.usage("history-patches"),
+            self.history_parts.usage("history-parts"),
+            self.history_roots.usage("history-roots"),
+            self.trees.usage("tree-views"),
+            self.nodes.usage("tree-nodes"),
+            self.lazy.nodes.usage("unstored-tree-nodes"),
+            self.search_trees.usage("search-filters"),
+            self.skip_reads.usage("skiplists"),
+            self.ancestry.usage(),
+            self.skiplists.usage(),
+        ];
+        all.extend(self.log_filter.usage());
+        all.extend(self.segments.cache_usage());
+        all
     }
 
     /// A handle on the same stores whose `log-filter-v1` merge walks never

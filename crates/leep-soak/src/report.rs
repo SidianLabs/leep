@@ -8,7 +8,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use crate::config::Args;
-use crate::metrics::{rss_slope, server_side, Trends};
+use crate::metrics::{held_per_land, rss_slope, server_side, Trends};
 use crate::ops::{DeriveRun, GcRun};
 use crate::repo::Layout;
 use crate::shared::{Shared, Violation};
@@ -121,6 +121,7 @@ pub fn write(i: Inputs) -> Result<bool> {
 
     // ---- trends ----
     let fit = rss_slope(&tr.samples, run_secs, args.rss_min_window_secs as f64);
+    let held = held_per_land(&tr.samples, run_secs, args.rss_min_window_secs as f64);
     let server = server_side(&tr.scrapes);
     let first = |f: fn(&crate::metrics::Sample) -> Option<f64>| tr.samples.iter().find_map(f);
     let last = |f: fn(&crate::metrics::Sample) -> Option<f64>| tr.samples.iter().rev().find_map(f);
@@ -170,6 +171,23 @@ pub fn write(i: Inputs) -> Result<bool> {
             }
         }
         _ => thresholds.push(json!({ "name": "server RSS slope (MiB/h)", "limit": args.max_rss_slope_mib_h, "value": fit.slope_mib_per_hour, "pass": true, "note": fit.why_not })),
+    }
+    match (held.evaluated, held.kib_per_land) {
+        (true, Some(k)) => {
+            let pass = k <= args.max_held_kib_per_land;
+            thresholds.push(json!({ "name": "server memory outside caches (KiB per land)", "limit": args.max_held_kib_per_land, "value": round2(k), "pass": pass }));
+            if !pass {
+                push_violation(
+                    sh, run_secs,
+                    "threshold_held_growth",
+                    format!(
+                        "server memory outside its caches grows {k:.1} KiB per land over the second half (limit {}); {:?} to {:?} MiB over {:.0} lands",
+                        args.max_held_kib_per_land, held.start_mib, held.end_mib, held.lands
+                    ),
+                );
+            }
+        }
+        _ => thresholds.push(json!({ "name": "server memory outside caches (KiB per land)", "limit": args.max_held_kib_per_land, "value": held.kib_per_land, "pass": true, "note": held.why_not })),
     }
     if let Some(p) = &tr.pg {
         let pass = p.deadlocks == 0;
@@ -414,6 +432,7 @@ pub fn write(i: Inputs) -> Result<bool> {
             "thresholds": {
                 "max_land_p99_ms": limit_ms,
                 "max_rss_slope_mib_h": args.max_rss_slope_mib_h,
+                "max_held_kib_per_land": args.max_held_kib_per_land,
             },
         },
         "run_secs": round2(run_secs),
@@ -463,6 +482,7 @@ pub fn write(i: Inputs) -> Result<bool> {
         "server_metrics": server,
         "resources": {
             "rss_fit": fit,
+            "held_fit": held,
             "server_rss_mib": { "first": first(|s| s.server_rss_mib), "last": last(|s| s.server_rss_mib), "max": rss_max },
             "server_cpu_cores_mean": cpu_mean,
             "harness_rss_mib": { "first": first(|s| Some(s.harness_rss_mib)), "last": last(|s| Some(s.harness_rss_mib)) },
@@ -545,6 +565,14 @@ pub fn write(i: Inputs) -> Result<bool> {
         if fit.evaluated { "judged" } else { "not judged" },
         cpu_mean.map_or("n/a".into(), |x| format!("{x:.2}")),
         server.cache_hit_ratio.map_or("n/a".into(), |x| format!("{:.0}%", x * 100.0)),
+    ));
+    s.push_str(&format!(
+        "server  outside caches {} -> {} MiB, {} KiB per land over {:.0} lands ({})\n",
+        held.start_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
+        held.end_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
+        held.kib_per_land.map_or("n/a".into(), |x| format!("{x:.2}")),
+        held.lands,
+        if held.evaluated { "judged" } else { "not judged" },
     ));
     s.push_str(&format!(
         "storage  database {} -> {} MiB, blobs {} -> {} MiB; harness RSS {} -> {} MiB\n",
