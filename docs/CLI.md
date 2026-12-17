@@ -803,6 +803,12 @@ its target ref. `leep --json status` carries the same in `on_target`,
 | No common ancestor | `base shares no history with main` | `false` | `null` | absent |
 | Server unreachable, or no such ref | (nothing) | `null` | `null` | absent |
 
+When the target is not `main` and some of the commits ahead are on `main`,
+the line says how many are not: `base is 11 commits ahead (1 not on main), 1
+commit behind review/x` after a rebase onto `main`, or `(all on main)`.
+`--json` has that count in `ahead_not_on_main`, absent when the target is
+`main`.
+
 The counts are generation differences from the merge base, exact for a
 linear history. `leep sync` moves the local commits onto the head in the
 last two cases.

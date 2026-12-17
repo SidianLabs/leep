@@ -38,6 +38,11 @@ struct Report<'a> {
     on_target: Option<bool>,
     /// Commits between the base and where it leaves the target's history.
     ahead: Option<u64>,
+    /// How many of `ahead` are not on `main` either: after a rebase onto
+    /// `main` most of `ahead` is what others landed there. Absent when the
+    /// target is `main`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ahead_not_on_main: Option<u64>,
     /// Commits the target gained since the base left its history; only when
     /// the two have diverged.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,6 +109,26 @@ fn relation(ctx: &Ctx, base: ChangesetId) -> Option<Relation> {
     Some(Relation::Diverged { ahead, behind })
 }
 
+/// The ref finished work lands on, as everywhere else in the CLI.
+const TRUNK: &str = "main";
+
+/// Of the `ahead` commits the target lacks, how many the trunk lacks too.
+/// `None` when the target is the trunk, or the trunk cannot be read.
+fn not_on_trunk(ctx: &Ctx, base: ChangesetId, ahead: u64) -> Option<u64> {
+    if ctx.wc.config.target_ref == TRUNK {
+        return None;
+    }
+    let head = ctx.client.get_ref(TRUNK).ok()?.target?;
+    let gen = |id| ctx.client.get_changeset(&id).ok().map(|c| c.generation);
+    let own = match ctx.client.merge_base(&base, &head).ok()?.base {
+        Some(f) if f == base => 0,
+        Some(f) => gen(base)?.saturating_sub(gen(f)?),
+        None => ahead,
+    };
+    // A merge of the trunk also counts what the target already has.
+    Some(own.min(ahead))
+}
+
 /// Renames among the working copy's deleted and added files.
 pub fn renames(ctx: &Ctx, st: &Status) -> Vec<RenameEntry> {
     working_renames(&ctx.wc, st, RenameOptions::default(), |h| {
@@ -121,6 +146,16 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     }
     let st = status(&ctx.wc)?;
     let rel = ctx.wc.state.base.and_then(|b| relation(ctx, b));
+    let ahead = match rel {
+        Some(Relation::Ahead(n) | Relation::Diverged { ahead: n, .. }) => Some(n),
+        _ => None,
+    };
+    let own = ctx
+        .wc
+        .state
+        .base
+        .zip(ahead)
+        .and_then(|(b, n)| not_on_trunk(ctx, b, n));
     let stashes = ctx.wc.state.stashes.len();
     let renames = renames(ctx, &st);
     let bisect = crate::bisect::BisectState::load(&ctx.wc.root)?;
@@ -156,10 +191,8 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                 original_ref: b.original_ref,
             }),
             on_target: rel.as_ref().map(|r| matches!(r, Relation::OnTarget)),
-            ahead: match rel {
-                Some(Relation::Ahead(n) | Relation::Diverged { ahead: n, .. }) => Some(n),
-                _ => None,
-            },
+            ahead,
+            ahead_not_on_main: own,
             behind: match rel {
                 Some(Relation::Diverged { behind, .. }) => Some(behind),
                 _ => None,
@@ -173,12 +206,18 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         Some(b) => outln!("base {} (target {target})", short(b)),
         None => outln!("no base yet (target {target})"),
     }
+    let of_those = match (own, ahead) {
+        (Some(0), _) => format!(" (all on {TRUNK})"),
+        (Some(own), Some(n)) if own < n => format!(" ({own} not on {TRUNK})"),
+        _ => String::new(),
+    };
     match rel {
-        Some(Relation::Ahead(n)) => {
-            outln!("base is {} ahead of {target}", plural(n as usize, "commit"))
-        }
+        Some(Relation::Ahead(n)) => outln!(
+            "base is {} ahead of {target}{of_those}",
+            plural(n as usize, "commit")
+        ),
         Some(Relation::Diverged { ahead, behind }) => outln!(
-            "base is {} ahead, {} behind {target}",
+            "base is {} ahead{of_those}, {} behind {target}",
             plural(ahead as usize, "commit"),
             plural(behind as usize, "commit")
         ),
