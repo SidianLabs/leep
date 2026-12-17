@@ -684,6 +684,16 @@ impl Default for LoginLimits {
     }
 }
 
+impl LoginLimits {
+    pub(crate) fn fingerprint_into(&self, c: &mut crate::fingerprint::Canon) {
+        c.section("login-limits", 1)
+            .str(&self.per_minute.to_string())
+            .str(&self.at_once.to_string())
+            .opt_str(self.address_header.as_ref().map(HeaderName::as_str))
+            .str(&self.per_minute_per_address.to_string());
+    }
+}
+
 struct LoginState {
     limits: LoginLimits,
     all: Arc<Slot>,

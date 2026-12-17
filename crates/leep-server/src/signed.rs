@@ -396,6 +396,10 @@ impl Signed {
                 .set("signed-github-users", &g.users)
                 .str(g.role.as_str())
                 .str(&g.api_url);
+            // Only when set, so configs without them keep their fingerprint.
+            if g.login_limits != LoginLimits::default() {
+                g.login_limits.fingerprint_into(c);
+            }
         }
     }
 
