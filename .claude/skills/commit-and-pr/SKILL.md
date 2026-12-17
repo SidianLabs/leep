@@ -99,6 +99,8 @@ help. Changes from outside contributors always get a maintainer review.
   1. `leep switch review/<area>-<desc>`, then
      `leep land --squash --ref main -F message.txt` (or `-m "<PR title>"
      -m "<why>"`). Co-author trailers of the branch's commits are copied.
+     Use `--exact` for any change to gc, land, a store backend or the ref
+     log; the server's rebase is fine for the rest.
      If it notes that `main` had moved, run the checks for what you touched
      again on the landed changeset; on exit 5 nothing landed, so
      `leep merge main`, land on the review ref, run the checks and try
