@@ -129,6 +129,7 @@ fn undo_recreates_a_deleted_branch_and_deletes_a_created_one() {
         rev: None,
         delete: false,
         force_delete: false,
+        left: false,
     };
     branch::branch(&ctx, &create).unwrap();
     let delete = BranchArgs {
@@ -136,6 +137,7 @@ fn undo_recreates_a_deleted_branch_and_deletes_a_created_one() {
         rev: None,
         delete: false,
         force_delete: true,
+        left: false,
     };
     branch::branch(&ctx, &delete).unwrap();
     assert_eq!(ref_of(&mock, "feature"), None);

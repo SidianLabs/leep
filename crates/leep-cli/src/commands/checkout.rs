@@ -58,8 +58,17 @@ pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
         }
         ctx.wc.save_config()?;
     }
+    let left = ctx.wc.state.base;
     let stats = materialize(ctx, id, args.force)?;
     report(ctx, "Checked out", id, &stats)?;
+    let target = ctx.wc.config.target_ref.clone();
+    if let Some(note) =
+        left.and_then(|l| super::branch::leave_behind(ctx, l, id, &target, &target))
+    {
+        if !ctx.json {
+            eprintln!("{note}");
+        }
+    }
     Ok(0)
 }
 
