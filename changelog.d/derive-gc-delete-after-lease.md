@@ -5,5 +5,7 @@
   changeset being deleted. The content or changeset was then missing. A run
   now stops inside the stalled call.
 - **Changed.** After a `gc` was killed or stalled inside a delete, the next one
-  waits one `--fence` before it settles that delete. Uploads of the content
-  are told to retry until then, as before.
+  collect waits one `--fence` before it settles that delete. Until then
+  uploads of the content, and creates, lands and ref moves naming a changeset
+  in that delete, are told to retry (409). A condemn no longer ends that
+  early.
