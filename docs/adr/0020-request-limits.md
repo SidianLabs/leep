@@ -68,8 +68,8 @@ list asks for size, rate and concurrency limits per token.
   over-limiting. `--read-max-body-bytes` does not apply (no roles).
 - **Signed tokens (amended 2026-12-17).** A signed token (ADR 0117) has no
   tokens-file entry, so it gets the server-wide defaults, a `read` one the
-  read body limit too. Each name has its own state and does not share its
-  parent's. Whoever may spawn chooses the names, so they are kept in a table
+  read body limit too. Each name has its own state, shared by its tokens
+  whatever their role, and does not share its parent's. Whoever may spawn chooses the names, so they are kept in a table
   bounded like the anonymous one, and the metrics label is `signed` for all.
 - **A root's agents share a budget (amended 2026-12-17).** Nothing limits how
   many agents a root makes, so their own budgets bound no total. Everything

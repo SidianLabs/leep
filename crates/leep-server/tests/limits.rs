@@ -1118,8 +1118,11 @@ async fn signed_tokens_get_the_default_limits_each_its_own() {
     // A second token of the same name is the same principal.
     let again = child(&r.app, "one", "write").await;
     assert_eq!(statuses(&r.app, &again, 1).await, [429]);
+    let reader = child(&r.app, "one", "read").await;
+    assert_eq!(statuses(&r.app, &reader, 1).await, [429]);
     r.clock.advance(Duration::from_secs(1));
-    assert_eq!(statuses(&r.app, &one, 2).await, [200, 429]);
+    assert_eq!(statuses(&r.app, &reader, 1).await, [200]);
+    assert_eq!(statuses(&r.app, &one, 1).await, [429]);
 }
 
 #[tokio::test]
