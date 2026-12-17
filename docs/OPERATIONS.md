@@ -262,7 +262,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_blob_cache_misses_total` | counter | none | Blob reads that went to the durable store. |
 | `leep_blob_cache_bytes` | gauge | none | Bytes held in the cache. |
 | `leep_blob_cache_entries` | gauge | none | Blobs held in the cache. |
-| `leep_requests_limited_total` | counter | `reason` = `rate`, `concurrency`, `size`; `token` | Requests refused by a request limit (ADR 0020). `token` is the token's name, or `anonymous` for every client address when there is no tokens file. |
+| `leep_requests_limited_total` | counter | `reason` = `rate`, `concurrency`, `size`; `token` | Requests refused by a request limit (ADR 0020). `token` is the token's name, `signed` for every signed token, `agents` for the budget the agents below one root share, `login` for GitHub logins, or `anonymous` for every client address when there is no tokens file. |
 | `leep_requests_in_flight` | gauge | `token` | Requests in progress, until their response body has been sent. Only tokens that have a limit are tracked. |
 | `leep_request_body_bytes_in_flight` | gauge | none | Body bytes the requests in flight hold of the `--max-inflight-bytes` budget: each request's `Content-Length`, or its route's cap when it declares none, from admission until its handler finishes. |
 | `leep_request_body_budget_bytes` | gauge | none | The `--max-inflight-bytes` budget, for ratios. |
@@ -293,6 +293,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_text_merges_refused_total` | counter | none | Merges, rebases and lands refused because merging a file both sides changed would cost too much CPU (ADR 0122). Each answers 400 and names the file. |
 | `leep_tokens_expiring_soon` | gauge | none | Tokens in the tokens file whose `expires` is within 7 days and not yet past. Refreshed every minute and on every load. |
 | `leep_tokens_expired` | gauge | none | Tokens still in the tokens file whose `expires` has passed; requests with them get 401. |
+| `leep_revocations_unmatchable` | gauge | none | Entries of `signed.revoked` that no token can have, so they revoke nothing; the log names them at each load. |
 | `leep_token_expired_requests_total` | counter | `token` | Requests refused because their token had expired: an agent still using a token that ran out. |
 | `leep_config_reload_total` | counter | `result` = `ok`, `error` | Config reloads (SIGHUP) by result; both series exist from startup (ADR 0024). |
 | `leep_config_generation` | gauge | none | **Per process:** 1 at startup, plus one per successful reload, even when nothing changed. It resets on restart, so it differs between healthy servers that run identical config; do not alert on it. Use `leep_config_info` to compare servers. |
@@ -498,6 +499,13 @@ Tuning:
   all clients (see DEPLOY.md). The table holds 4096 addresses, idle ones are
   evicted, and extra active clients share one entry, so memory does not grow
   under a flood of spoofed or rotating sources.
+- Signed tokens each get the server-wide defaults, keyed by name (tokens of
+  one name share one budget, whatever their role), in a table
+  bounded the same way. In the metrics they share the label `token="signed"`.
+  Refusals by the budget that all agents below one root share have
+  `token="agents"`, and the client's message says so. Raise
+  `agents_limit_factor` on that root's entry if its fleet is meant to be that
+  busy.
 - Limits do not apply to `GET /v1/health`, `GET /v1/ready` or to unauthenticated requests
   (which fail with 401 without costing a token anything); rate-limit those at
   the proxy.
@@ -878,7 +886,7 @@ each ref an agent checks, gets its own checkout and its own
 
 ```sh
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-# Optional: compiled dependencies shared across refs and agents (see below).
+# Optional, and of no use with a new target dir per ref (see below).
 # export RUSTC_WRAPPER=sccache SCCACHE_DIR="$HOME/.cache/sccache" SCCACHE_CACHE_SIZE=10G
 
 for ref in review/a review/b; do
@@ -919,12 +927,18 @@ holds one target dir (a few GB with the settings below) only while it runs.
   `line-tables-only` for file:line in backtraces; on a small box, rerun a
   single failing test with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`
   when you need them.
-- **Speed without sharing: sccache.** With `RUSTC_WRAPPER=sccache` (and
-  incremental off, as above), the compiled dependencies, which are most of
-  a cold build, come from sccache's cache instead of being rebuilt per
-  ref. sccache only serves finished compiler outputs, so separate target
-  dirs stay separate; cap it with `SCCACHE_CACHE_SIZE` and let one
-  directory serve every agent on the box.
+- **sccache needs the same target path each time.** With
+  `RUSTC_WRAPPER=sccache` (and incremental off, as above), a second build in
+  a target dir of another path took none of its 354 Rust compilations from
+  the cache; with the dir emptied and built again at the same path, 293 of
+  the 354 came from it. So it does nothing for the loop above, where every
+  ref gets a new path. It helps an agent that checks refs one after another:
+  use one fixed path, such as `CARGO_TARGET_DIR=$HOME/leep-target`, and
+  delete it between refs. Two runs must never share it at once, so hold a
+  lock for the whole run, from the first build to the last test: the e2e
+  tests run the binaries in that directory, and another run's build would
+  replace them. `flock` does this on Linux; macOS does not come with it.
+  Cap the cache with `SCCACHE_CACHE_SIZE`.
 - **Or a read-only warm seed.** Without sccache, build the base ref once
   into a seed directory with the same toolchain and environment, leave it
   read-only, and start each ref's target dir as a copy: `cp -a
@@ -2704,7 +2718,7 @@ Choosing durations:
 
 | Setting | Must exceed | Default |
 |---|---|---|
-| `--fence` (gc) | the servers' `--request-timeout` plus clock skew between hosts plus a margin | 10m |
+| `--fence` (gc) | the servers' `--request-timeout` plus `--meta-statement-timeout` (Postgres) plus clock skew between hosts plus a margin; and the longest a delete already sent can still take effect (below) | 15m |
 | `--request-timeout` (server, `LEEP_REQUEST_TIMEOUT`) | the longest legitimate request, for example a large blob upload on a slow link | 5m |
 | `--grace` (gc) | the time a client takes from upload to commit, and the request timeout; and 1h, the longest a derived segment filter round holds a stored blob before its manifest names it (ADR 0109), with a margin: `gc` warns under 2h, safe then only while no server runs derived segment passes | 24h |
 
@@ -2712,6 +2726,29 @@ If you raise `--request-timeout`, raise `--fence` with it. `--request-timeout
 0` removes the bound the fence relies on; GC is then not safe beside servers.
 `gc` refuses `--fence 0` unless `--unsafe-no-fence` is given, which is only
 valid with every server stopped.
+
+**A gc that is killed or stalls inside a delete.** A run that cannot renew its
+lease for 50 s stops where it is, whatever the store's own timeouts and
+retries. A request it had already sent can still take effect. So the next
+`gc` that finds an unsettled delete waits one `--fence`, counted from when it
+took the lease, before it settles it, and says so in its log; expect such a
+run to take that much longer. Until then writers are answered 409 after a 30 s
+wait: uploads of the content, and for `gc --unreachable` every create, land and
+ref move that names a changeset of the interrupted batch. A `gc condemn` (or
+`--condemn-only`) in between does not end that; only a collect does. To end it
+sooner, run the collect by hand.
+
+- *Clocks.* On Postgres the database's clock decides when a lease has lapsed
+  (with SQLite, the host's). A run judges its own lease, and that wait, by its
+  own monotonic clock. Clocks of two hosts are never compared, so their skew
+  does not matter here.
+- *What is left exposed.* A delete that takes effect more than a fence after
+  the next run started: a disk call hung that long, or a bucket that applies a
+  request that late (S3 refuses one signed over 15 minutes ago, so keep the
+  default fence or a longer one). And a gc host that is suspended in the middle
+  of a delete and resumed after another gc finished: its clock stood still, so
+  it can send requests until its next renewal, at most 10 s. Don't suspend or
+  snapshot a host while gc runs on it.
 
 Run one GC at a time. A cron job such as `17 3 * * *  leep-env leep-server gc`
 works, in the server user's crontab (see [Packing blobs](#packing-blobs) for
@@ -2738,8 +2775,10 @@ ever lost (ADR 0012, "Pruning claims").
 
 Signals: a burst of 400 "missing blob" right after a condemn is normal (clients
 retry by re-uploading); 409 on `PUT /v1/blobs/{hash}` means a collect was
-killed mid-delete of that blob, so run `leep-server gc collect` again; 408
-means a request exceeded `--request-timeout`.
+killed mid-delete of that blob, so run `leep-server gc collect` again. That
+run waits up to one `--fence` before it settles the delete, since the killed
+run's last request may still be on its way; until then uploads of the blob keep
+getting 409. A 408 means a request exceeded `--request-timeout`.
 
 Upgrade note: servers built before ADR 0012 ignore condemnations. Upgrade every
 server before the first `condemn`.

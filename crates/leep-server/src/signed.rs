@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::Extension;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -45,6 +45,7 @@ use leep_core::api::{
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{reject, Principal, Role, TokenKind};
+use crate::limits::{LoginGate, LoginLimits};
 use crate::reload::RuntimeConfig;
 
 pub const PREFIX: &str = "leep1.";
@@ -90,6 +91,48 @@ pub struct GithubFile {
     /// For tests; default `https://api.github.com`.
     #[serde(default)]
     pub api_url: Option<String>,
+    /// Limits on logins; unset ones are [`LoginLimits::default`]'s.
+    #[serde(default)]
+    pub logins_per_minute: Option<u32>,
+    #[serde(default)]
+    pub logins_at_once: Option<u32>,
+    #[serde(default)]
+    pub client_address_header: Option<String>,
+    #[serde(default)]
+    pub logins_per_minute_per_address: Option<u32>,
+}
+
+impl GithubFile {
+    fn login_limits(&self) -> Result<LoginLimits, String> {
+        let d = LoginLimits::default();
+        let address_header = self
+            .client_address_header
+            .as_deref()
+            .map(|h| {
+                h.parse()
+                    .map_err(|_| format!("signed.github.client_address_header: bad name {h:?}"))
+            })
+            .transpose()?;
+        if self.logins_per_minute_per_address.is_some() && address_header.is_none() {
+            return Err(
+                "signed.github.logins_per_minute_per_address needs client_address_header".into(),
+            );
+        }
+        let at_least_one = |what: &str, set: Option<u32>, default: u32| match set {
+            Some(0) => Err(format!("signed.github.{what} must be at least 1")),
+            n => Ok(n.unwrap_or(default)),
+        };
+        Ok(LoginLimits {
+            per_minute: at_least_one("logins_per_minute", self.logins_per_minute, d.per_minute)?,
+            at_once: at_least_one("logins_at_once", self.logins_at_once, d.at_once)?,
+            address_header,
+            per_minute_per_address: at_least_one(
+                "logins_per_minute_per_address",
+                self.logins_per_minute_per_address,
+                d.per_minute_per_address,
+            )?,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +144,7 @@ pub struct Github {
     pub users: Vec<String>,
     pub role: Role,
     pub api_url: String,
+    pub login_limits: LoginLimits,
 }
 
 /// Parsed and checked signed-token configuration.
@@ -127,6 +171,11 @@ pub struct Claims {
     pub iat: i64,
     pub exp: i64,
     pub jti: String,
+    /// The `jti`s of the signed tokens this one descends from, root first,
+    /// so that revoking one by id reaches it. Empty for a token with none
+    /// above it, and absent on children issued before this claim.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<String>,
     #[serde(default)]
     pub review: bool,
     /// The GitHub login a human token was issued for.
@@ -256,6 +305,7 @@ impl Signed {
         let github = f
             .github
             .map(|g| {
+                let login_limits = g.login_limits()?;
                 let nonempty = |o: Option<String>| o.filter(|v| !v.trim().is_empty());
                 let (org, repo) = (nonempty(g.org), nonempty(g.repo));
                 if g.client_id.trim().is_empty() {
@@ -277,7 +327,7 @@ impl Signed {
                 users.sort();
                 users.dedup();
                 Ok(Github {
-                    client_id: g.client_id,
+                    client_id: g.client_id.trim().to_string(),
                     org,
                     repo,
                     users,
@@ -287,6 +337,7 @@ impl Signed {
                         .unwrap_or_else(|| "https://api.github.com".into())
                         .trim_end_matches('/')
                         .to_string(),
+                    login_limits,
                 })
             })
             .transpose()?;
@@ -350,6 +401,10 @@ impl Signed {
                 .set("signed-github-users", &g.users)
                 .str(g.role.as_str())
                 .str(&g.api_url);
+            // Only when set, so configs without them keep their fingerprint.
+            if g.login_limits != LoginLimits::default() {
+                g.login_limits.fingerprint_into(c);
+            }
         }
     }
 
@@ -378,7 +433,7 @@ impl Signed {
                             .strip_prefix(r.as_str())
                             .is_some_and(|rest| rest.starts_with('/'))
                 },
-                |j| j == c.jti,
+                |j| j == c.jti || c.ancestors.iter().any(|a| a == j),
             )
         })
     }
@@ -445,6 +500,7 @@ impl Signed {
             iat: now,
             exp: now + ttl.as_secs() as i64,
             jti: hex::encode(jti),
+            ancestors: Vec::new(),
             review: false,
             gh: None,
             grants: None,
@@ -490,6 +546,12 @@ impl Signed {
         claims.author = parent.author.clone();
         claims.review = g.review;
         claims.fr = file_rooted;
+        claims.ancestors = parent
+            .ancestors
+            .iter()
+            .chain(&parent.jti)
+            .cloned()
+            .collect();
         claims.grants = Some(ClaimGrants {
             refs: g.refs,
             paths: g.paths,
@@ -559,6 +621,7 @@ pub fn principal(c: &Claims, root: Option<&FileRoot>) -> Result<Principal, Refus
         lineage: leep_core::agent::lineage(&c.sub),
         expires: Some(c.exp),
         jti: Some(c.jti.clone()),
+        ancestors: c.ancestors.clone(),
         grants,
     })
 }
@@ -627,7 +690,18 @@ struct GhPermissions {
     push: bool,
 }
 
-async fn gh_get(api: &str, path: &str, token: &str) -> Result<(StatusCode, String), String> {
+/// GitHub's answer to a request made with an OAuth app's token names the app
+/// in this header.
+const GITHUB_APP_HEADER: &str = "x-oauth-client-id";
+
+struct GhAnswer {
+    status: StatusCode,
+    /// The client id of the app the token was issued to, if GitHub said.
+    app: Option<String>,
+    body: String,
+}
+
+async fn gh_get(api: &str, path: &str, token: &str) -> Result<GhAnswer, String> {
     let resp = reqwest::Client::new()
         .get(format!("{api}{path}"))
         .bearer_auth(token)
@@ -638,12 +712,23 @@ async fn gh_get(api: &str, path: &str, token: &str) -> Result<(StatusCode, Strin
         .await
         .map_err(|e| format!("cannot reach GitHub: {e}"))?;
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    Ok((status, resp.text().await.unwrap_or_default()))
+    let app = resp
+        .headers()
+        .get(GITHUB_APP_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    Ok(GhAnswer {
+        status,
+        app,
+        body: resp.text().await.unwrap_or_default(),
+    })
 }
 
 /// `POST /v1/auth/github`, public: a GitHub user token for a Leep token.
-pub async fn auth_github(
+pub(crate) async fn auth_github(
     cfg: Option<Extension<Arc<RuntimeConfig>>>,
+    Extension(gate): Extension<Arc<LoginGate>>,
+    headers: HeaderMap,
     Json(req): Json<GithubLoginRequest>,
 ) -> Response {
     let unavailable = || {
@@ -665,13 +750,26 @@ pub async fn auth_github(
     let Some(gh) = signed.github.as_ref() else {
         return unavailable();
     };
+    let _held = match gate.enter(&gh.login_limits, &headers) {
+        Ok(permit) => permit,
+        Err(refused) => return *refused,
+    };
     let denied = |m: String| reject(StatusCode::UNAUTHORIZED, error_code::UNAUTHORIZED, &m);
     let user: GhUser = match gh_get(&gh.api_url, "/user", &req.access_token).await {
-        Ok((StatusCode::OK, body)) => match serde_json::from_str(&body) {
+        Ok(a) if a.status != StatusCode::OK => {
+            return denied(format!("GitHub refused the token ({})", a.status))
+        }
+        Ok(a) if a.app.as_deref() != Some(gh.client_id.as_str()) => {
+            return denied(
+                "a login needs a GitHub token issued to this server's own GitHub app; \
+                 run `leep auth login`"
+                    .into(),
+            )
+        }
+        Ok(a) => match serde_json::from_str(&a.body) {
             Ok(u) => u,
             Err(e) => return denied(format!("unexpected answer from GitHub: {e}")),
         },
-        Ok((s, _)) => return denied(format!("GitHub refused the token ({s})")),
         Err(e) => return reject(StatusCode::BAD_GATEWAY, error_code::INTERNAL, &e),
     };
     let login = user.login.to_ascii_lowercase();
@@ -680,9 +778,11 @@ pub async fn auth_github(
         if let Some(org) = &gh.org {
             let path = format!("/user/memberships/orgs/{org}");
             allowed = match gh_get(&gh.api_url, &path, &req.access_token).await {
-                Ok((StatusCode::OK, body)) => serde_json::from_str::<GhMembership>(&body)
-                    .map(|m| m.state == "active")
-                    .unwrap_or(false),
+                Ok(a) if a.status == StatusCode::OK => {
+                    serde_json::from_str::<GhMembership>(&a.body)
+                        .map(|m| m.state == "active")
+                        .unwrap_or(false)
+                }
                 Ok(_) => false,
                 Err(e) => return reject(StatusCode::BAD_GATEWAY, error_code::INTERNAL, &e),
             };
@@ -694,7 +794,7 @@ pub async fn auth_github(
             // they may do there.
             allowed = match gh_get(&gh.api_url, &format!("/repos/{repo}"), &req.access_token).await
             {
-                Ok((StatusCode::OK, body)) => serde_json::from_str::<GhRepo>(&body)
+                Ok(a) if a.status == StatusCode::OK => serde_json::from_str::<GhRepo>(&a.body)
                     .map(|r| r.permissions.is_some_and(|p| p.push || p.admin))
                     .unwrap_or(false),
                 Ok(_) => false,
@@ -991,6 +1091,120 @@ mod tests {
     }
 
     #[test]
+    fn revoking_an_id_reaches_the_tokens_below_it() {
+        let mut s = setup(&[]);
+        let (alice, c) = human(&s, "alice", 1000);
+        let (other, _) = human(&s, "alice", 1000);
+        let below = |parent: &Claims, name: &str| {
+            let c = s
+                .delegate(&p(parent), name, &SpawnAsk::default(), 1000, false)
+                .unwrap();
+            (s.issue(&c).unwrap(), c)
+        };
+        let (w1, c1) = below(&c, "w1");
+        let (sub, c2) = below(&c1, "sub");
+        let (w2, _) = below(&c, "w2");
+        assert!(c.ancestors.is_empty());
+        assert_eq!(c2.ancestors, [c.jti.clone(), c1.jti.clone()]);
+
+        s.revoked = vec![format!("jti:{}", c1.jti)];
+        let refused = |t: &str| s.verify(t, 1001).err().map(|e| e.0);
+        assert_eq!(refused(&w1), Some(error_code::TOKEN_REVOKED));
+        assert_eq!(refused(&sub), Some(error_code::TOKEN_REVOKED));
+        for t in [&alice, &w2, &other] {
+            assert_eq!(refused(t), None);
+        }
+        s.revoked = vec![format!("jti:{}", c.jti)];
+        let refused = |t: &str| s.verify(t, 1001).err().map(|e| e.0);
+        for t in [&alice, &w1, &sub, &w2] {
+            assert_eq!(refused(t), Some(error_code::TOKEN_REVOKED));
+        }
+        // Another login of the same name is another token.
+        assert_eq!(refused(&other), None);
+    }
+
+    #[test]
+    fn revoking_the_root_reaches_the_deepest_child() {
+        let mut s = setup(&[]);
+        let (_, root) = human(&s, "alice", 1000);
+        let spawns = SpawnAsk {
+            spawn: Some(true),
+            ..SpawnAsk::default()
+        };
+        let mut c = root.clone();
+        for i in 0..leep_core::agent::MAX_DEPTH {
+            c = s
+                .delegate(&p(&c), &format!("l{i}"), &spawns, 1000, false)
+                .unwrap();
+        }
+        assert_eq!(c.ancestors.len(), leep_core::agent::MAX_DEPTH);
+        assert_eq!(c.ancestors[0], root.jti);
+        let deepest = s.issue(&c).unwrap();
+        assert!(s.verify(&deepest, 1001).is_ok());
+        s.revoked = vec![format!("jti:{}", root.jti)];
+        let refused = s.verify(&deepest, 1001).err().map(|e| e.0);
+        assert_eq!(refused, Some(error_code::TOKEN_REVOKED));
+    }
+
+    /// What a server from before `ancestors` issues.
+    #[test]
+    fn a_child_without_the_claim_is_reached_by_name_only() {
+        let mut s = setup(&[]);
+        let (_, c) = human(&s, "alice", 1000);
+        let mut child = s
+            .delegate(&p(&c), "w1", &SpawnAsk::default(), 1000, false)
+            .unwrap();
+        child.ancestors.clear();
+        let token = s.issue(&child).unwrap();
+        s.revoked = vec![format!("jti:{}", c.jti)];
+        assert!(s.verify(&token, 1001).is_ok());
+        s.revoked = vec!["alice".into()];
+        let refused = s.verify(&token, 1001).err().map(|e| e.0);
+        assert_eq!(refused, Some(error_code::TOKEN_REVOKED));
+    }
+
+    /// Servers from before `ancestors` read the claims with this type.
+    #[test]
+    fn the_ancestors_claim_is_optional_both_ways() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Before {
+            kid: String,
+            sub: String,
+            role: Role,
+            kind: TokenKind,
+            #[serde(default)]
+            author: Option<String>,
+            iat: i64,
+            exp: i64,
+            jti: String,
+            #[serde(default)]
+            review: bool,
+            #[serde(default)]
+            gh: Option<String>,
+            #[serde(default)]
+            grants: Option<ClaimGrants>,
+            #[serde(default)]
+            fr: bool,
+        }
+        let s = setup(&[]);
+        let (_, c) = human(&s, "alice", 1000);
+        let child = s
+            .delegate(&p(&c), "w1", &SpawnAsk::default(), 1000, false)
+            .unwrap();
+        let text = serde_json::to_string(&child).unwrap();
+        assert!(text.contains("\"ancestors\""), "{text}");
+        let before: Before = serde_json::from_str(&text).unwrap();
+        assert_eq!((before.sub, before.jti), (child.sub, child.jti));
+        // A token with nothing above it is written as it always was, and
+        // one without the claim has no ancestors.
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(!text.contains("ancestors"), "{text}");
+        let back = s.verify(&s.issue(&c).unwrap(), 1001).unwrap();
+        assert!(back.ancestors.is_empty());
+    }
+
+    #[test]
     fn expiry_revocation_and_file_names_are_enforced() {
         let s = setup(&["alice/bad", "bob"]);
         let (t, c) = human(&s, "alice", 1000);
@@ -1054,6 +1268,7 @@ mod tests {
             expires: None,
             lineage: vec!["orch".into()],
             jti: None,
+            ancestors: Vec::new(),
         };
         let c = s
             .delegate(

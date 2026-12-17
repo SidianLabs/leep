@@ -38,7 +38,11 @@ list asks for size, rate and concurrency limits per token.
   list of hashes.
 - **Order.** Authentication, then limits, then the handler. Size is checked
   first (a request that can never succeed should not spend budget), then rate,
-  then concurrency. Unauthenticated requests spend nobody's budget.
+  then concurrency. A request refused for concurrency did no work, so the rate
+  it had taken is given back (amended 2026-12-17): a client that retries while
+  its slow requests run finds its rate whole when they end. The price is that
+  such retries are not slowed by the rate limit while they go on; each is
+  refused before its handler. Unauthenticated requests spend nobody's budget.
   `GET /v1/health` is never limited, so probes and load balancers keep
   working.
 - **Configuration.** Server-wide defaults are flags with environment
@@ -66,6 +70,30 @@ list asks for size, rate and concurrency limits per token.
   in flight) are swept at most once a second, and clients that still do not
   fit share one overflow entry, so memory is bounded and the failure mode is
   over-limiting. `--read-max-body-bytes` does not apply (no roles).
+- **Signed tokens (amended 2026-12-17).** A signed token (ADR 0117) has no
+  tokens-file entry, so it gets the server-wide defaults, a `read` one the
+  read body limit too. Each name has its own state, shared by its tokens
+  whatever their role, and does not share its parent's. Whoever may spawn chooses the names, so they are kept in a table
+  bounded like the anonymous one, and the metrics label is `signed` for all.
+- **A root's agents share a budget (amended 2026-12-17).** Nothing limits how
+  many agents a root makes, so their own budgets bound no total. Everything
+  delegated below a root, at any depth, also spends from one budget kept
+  under the root's name: the defaults times `--agents-limit-factor` (10), or
+  the entry's `agents_limit_factor`. 10 leaves the limits of a small fleet
+  alone and is a starting point, not a measurement of one. An agent's own
+  budget is spent first, and what was taken is given back when either refuses,
+  so a refused request costs neither the agent nor the others anything. The shared one is looked at before that, so a root that is
+  past it adds no names to the table.
+- **What a root can do to the table of names.** A name stays until its own
+  budget has refilled, and there is no cap on names per root. Within its
+  budget a root can hold about one name per request it may make at once: the
+  shared burst, for reads and for writes, so 20 times the default burst at
+  the default factor. With a default burst above about 200 one root can fill
+  the 4096 entries for a moment, about as long as one request takes to
+  refill. New names of other roots then share the one overflow budget and may
+  be refused too early; names already in the table are not affected. With an
+  `"unlimited"` factor there is no such bound. Keep the default burst under
+  200, or lower the factor, where roots do not trust each other.
 - **Metrics and logs.** `leep_requests_limited_total{reason, token}` with
   `reason` of `rate`, `concurrency` or `size`, and `leep_requests_in_flight
   {token}`. `token` is the token's name (`anonymous` for every client address:
