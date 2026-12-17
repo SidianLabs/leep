@@ -110,7 +110,8 @@ pub struct RestoreArgs {
     /// skipped, without a `backup-verify` that passed since.
     #[arg(long)]
     accept_failed_check: bool,
-    /// Skip the check of the restored stores.
+    /// Skip the check of the restored stores. Refused for a snapshot that only
+    /// a `backup-verify` vouches for, unless given --accept-failed-check.
     #[arg(long)]
     no_check: bool,
     /// Also re-hash the bytes of every referenced blob in the check.
@@ -607,8 +608,10 @@ async fn verify_backup_inner(args: VerifyBackupArgs) -> anyhow::Result<i32> {
         print_problems(&o.report.problems, o.report.problems_total);
         outln!(
             "result: {}",
-            if o.report.ok() {
-                "clean".to_string()
+            if o.report.ok() && args.rehash {
+                "clean, every blob re-hashed".to_string()
+            } else if o.report.ok() {
+                "clean: every blob is there; their bytes were not read (--rehash does)".to_string()
             } else {
                 format!("{} problem(s) found", o.report.problems_total)
             }

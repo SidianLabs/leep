@@ -201,8 +201,12 @@ and `restore` from those blobs then accepts the snapshot even if the
 backup-time check was skipped or failed: it is the same check, made later.
 Before, backups taken with `--no-check` could be restored only with
 `--accept-failed-check`, however often `backup-verify` had passed. A later
-`backup-verify` that fails withdraws the record. A backup on a medium that
-cannot be written still verifies (exit 0, with a warning).
+`backup-verify` removes the record before it checks, so one that fails or is
+killed leaves none. A backup on a medium that cannot be written still verifies
+(exit 0, with a warning), unless it holds a record, which then cannot be
+withdrawn (exit 2). The record says what the blobs held when it was written, so
+`restore --no-check` is refused when only the record vouches for the snapshot:
+the check of the restored stores is what finds a blob lost since.
 
 **Restore is a recovery from a crash.** The GC rows in a snapshot are state
 that ADR 0012 already makes safe to resume from: a restored store is a store
@@ -240,7 +244,8 @@ GC will not delete anything for `--grace` after a restore.
    stays valid); one from a newer schema was refused in step 1. `--force` deletes
    what was there inside the same transaction. The restored row counts must
    equal the manifest's.
-5. Run the closure check on the restored stores (`--no-check` skips it).
+5. Run the closure check on the restored stores (`--no-check` skips it; not for
+   a snapshot only `verified.json` vouches for).
 
 Blobs are written before metadata, and metadata atomically, so a restore that
 dies halfway leaves a target whose metadata is empty, which is not a repository

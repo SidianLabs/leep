@@ -3808,8 +3808,12 @@ Exit `0` clean, `1` problems (with the first ones named), `2` could not run. Run
 it after copying a backup elsewhere, after a `--no-blobs` run, and from cron
 against the backup directory: bit rot in the pool shows up here, not during the
 disaster. A pass is recorded beside the manifest (`verified.json`), so
-`restore` accepts a snapshot whose own check was skipped; a later failure
-withdraws it. On a medium it cannot write to it still exits `0`, with a warning.
+`restore` accepts a snapshot whose own check was skipped, though not with
+`--no-check`: a pass says what the pool held then. Each run withdraws the earlier
+pass before it checks. On a medium it cannot write to it still exits `0`, with a
+warning, or `2` if an earlier pass there cannot be withdrawn. Without `--rehash`
+it checks that every blob is there, not its bytes; `restore` hashes what it
+copies.
 
 ### The restore drill
 

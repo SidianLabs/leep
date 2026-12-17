@@ -2044,9 +2044,10 @@ closure check found problems (the run exits 1). A run with `--no-check` is not a
 failure: it exits 0, writes `leep_backup_last_run_ok 1` and
 `leep_backup_last_run_checked 0`, and does not fire this alert unless you added
 `or leep_backup_last_run_checked == 0` to the rule. **Ticket**, same
-day. That snapshot is not proven restorable and `restore` refuses it (`this
-snapshot's closure check failed (N problem(s): ...)`, or `was skipped`) until a
-`backup-verify` of it passes.
+day. `restore` refuses that snapshot (`this snapshot's closure check failed (N
+problem(s): ...)`, or `was skipped`) until a `backup-verify` of it passes. A pass
+says what the pool held then; a restore checks again, and `leep-server verify
+--full --rehash` still comes after it, before the store serves traffic.
 
 **Impact.** None for users. Your recovery point is the last snapshot that passed,
 which may be older than you think; a failed check usually means the source stores

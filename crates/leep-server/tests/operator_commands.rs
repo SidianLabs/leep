@@ -285,12 +285,24 @@ fn backup_verify_passes_when_its_record_cannot_be_written() {
         .unwrap()
         .unwrap()
         .path();
-    // A directory in the file's place fails the rename for root too.
-    std::fs::create_dir(snap.join("verified.json")).unwrap();
+    // A directory in the temporary file's place fails the write for root too.
+    std::fs::create_dir(snap.join("verified.json.tmp")).unwrap();
     let o = run(d.path(), &["backup-verify", "--from", "b"]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert!(
         stderr(&o).contains("the backup is good, but that could not be recorded"),
+        "{}",
+        stderr(&o)
+    );
+
+    // An earlier pass that cannot be withdrawn stops the command before it
+    // checks anything: a failure would leave the pass standing.
+    std::fs::remove_dir(snap.join("verified.json.tmp")).unwrap();
+    std::fs::create_dir(snap.join("verified.json")).unwrap();
+    let o = run(d.path(), &["backup-verify", "--from", "b"]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("cannot remove the earlier pass"),
         "{}",
         stderr(&o)
     );

@@ -367,7 +367,7 @@ async fn verify_at(out: &Path, location: &str) -> backup::VerifyBackupOutcome {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_passed_backup_verify_makes_an_unchecked_snapshot_restorable() {
+async fn restore_accepts_an_unchecked_snapshot_after_a_passed_backup_verify() {
     let root = tempfile::tempdir().unwrap();
     let site = Site::new(root.path(), "src").await;
     let (tip, _, _) = site.populate().await;
@@ -409,6 +409,8 @@ async fn a_passed_backup_verify_makes_an_unchecked_snapshot_restorable() {
     assert!(refusal().await.contains("was skipped"));
     std::fs::write(&record, "{").unwrap();
     assert!(refusal().await.contains("was skipped"));
+    std::fs::write(&record, format!("{good}{}", " ".repeat(1 << 20))).unwrap();
+    assert!(refusal().await.contains("was skipped"), "an endless record");
 
     // A later failure withdraws the pass; a pass against the repaired pool
     // gives it back.
@@ -431,6 +433,61 @@ async fn a_passed_backup_verify_makes_an_unchecked_snapshot_restorable() {
     assert_eq!(dest.repo.meta().get_ref("main").await.unwrap(), Some(tip));
     // The seal is never touched.
     assert_eq!(std::fs::read(snap.join("manifest.json")).unwrap(), sealed);
+}
+
+/// A record says what the pool held when it was written. A blob lost since is
+/// found by the check of the restored stores, so a restore that only the
+/// record allows cannot go without it; nor can one from a copy of the
+/// snapshot beside an empty pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recorded_pass_does_not_hide_a_blob_lost_since() {
+    let root = tempfile::tempdir().unwrap();
+    let site = Site::new(root.path(), "src").await;
+    site.populate().await;
+    let out = root.path().join("backup");
+    let mut o = opts(&site, &out);
+    o.name = Some("20260101T000000Z".into());
+    o.check = false;
+    o.rehash = false;
+    backup::backup(o, &NoHooks, quiet()).await.unwrap();
+    assert!(verify_at(&out, backup::POOL_LOCATION).await.report.ok());
+
+    let copy = root.path().join("copy");
+    let snap = "snapshots/20260101T000000Z";
+    std::fs::create_dir_all(copy.join(snap)).unwrap();
+    std::fs::create_dir_all(copy.join("blobs")).unwrap();
+    for f in ["manifest.json", "meta.db", backup::VERIFIED_FILE] {
+        std::fs::copy(out.join(snap).join(f), copy.join(snap).join(f)).unwrap();
+    }
+    leep_store::open_blob_store(&format!("file://{}", out.join("blobs").display()))
+        .unwrap()
+        .delete(&Hash::of_blob(b"fn b() {}\n"))
+        .await
+        .unwrap();
+
+    for (from, name) in [(&out, "lost"), (&copy, "empty")] {
+        let dest = Site::new(root.path(), &format!("{name}-unchecked")).await;
+        let mut o = restore_opts(from, &dest);
+        o.check = false;
+        let err = backup::restore(o, quiet())
+            .await
+            .err()
+            .expect("restore must refuse")
+            .to_string();
+        assert!(err.contains("without --no-check"), "{name}: {err}");
+        assert!(dest.repo.meta().list_refs().await.unwrap().is_empty());
+        // Said out loud, it is the operator's.
+        let mut o = restore_opts(from, &dest);
+        o.check = false;
+        o.accept_failed_check = true;
+        assert!(backup::restore(o, quiet()).await.unwrap().report.is_none());
+
+        let dest = Site::new(root.path(), &format!("{name}-checked")).await;
+        let r = backup::restore(restore_opts(from, &dest), quiet())
+            .await
+            .unwrap();
+        assert!(!r.report.unwrap().ok(), "{name}: the check finds it");
+    }
 }
 
 #[test]
