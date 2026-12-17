@@ -878,7 +878,7 @@ each ref an agent checks, gets its own checkout and its own
 
 ```sh
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-# Optional: compiled dependencies shared across refs and agents (see below).
+# Optional, and of no use with a new target dir per ref (see below).
 # export RUSTC_WRAPPER=sccache SCCACHE_DIR="$HOME/.cache/sccache" SCCACHE_CACHE_SIZE=10G
 
 for ref in review/a review/b; do
@@ -919,12 +919,15 @@ holds one target dir (a few GB with the settings below) only while it runs.
   `line-tables-only` for file:line in backtraces; on a small box, rerun a
   single failing test with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`
   when you need them.
-- **Speed without sharing: sccache.** With `RUSTC_WRAPPER=sccache` (and
-  incremental off, as above), the compiled dependencies, which are most of
-  a cold build, come from sccache's cache instead of being rebuilt per
-  ref. sccache only serves finished compiler outputs, so separate target
-  dirs stay separate; cap it with `SCCACHE_CACHE_SIZE` and let one
-  directory serve every agent on the box.
+- **sccache needs the same target path each time.** With
+  `RUSTC_WRAPPER=sccache` (and incremental off, as above), a second build in
+  a target dir of another path took none of its 354 Rust compilations from
+  the cache; emptied and built again at the same path, it took 293. So it
+  does nothing for the loop above, where every ref gets a new path. It helps
+  an agent that checks refs one after another: use one fixed path, such as
+  `CARGO_TARGET_DIR=$HOME/leep-target`, delete it between refs, and hold a
+  lock (`flock`) so that two runs never build there at once. Cap the cache
+  with `SCCACHE_CACHE_SIZE`.
 - **Or a read-only warm seed.** Without sccache, build the base ref once
   into a seed directory with the same toolchain and environment, leave it
   read-only, and start each ref's target dir as a copy: `cp -a
