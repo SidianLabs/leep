@@ -675,7 +675,11 @@ kept)`. Before the `diff:` line, each original the changeset names
 not carried: PATH differs (leep diff X; leep diff ID)` (or `PATH is
 identical-only (src/OWNERS)` where only identical changes carry, ADR
 0092), so a reviewer can compare the two and approve again
-([ADR 0089](adr/0089-review-verdicts-carry-across-client-rebases.md)). Once the ref
+([ADR 0089](adr/0089-review-verdicts-carry-across-client-rebases.md)). With
+more than 64 originals, or more than 16 that others reviewed, none carries
+and a `refused:` line gives the reason a land would: land the change with
+`leep land --squash`, whose changeset names none, and have that reviewed
+([ADR 0085](adr/0085-review-verdicts-carry-across-identical-rebases.md)). Once the ref
 holds the changeset (the server's `on_refs` names it,
 [ADR 0087](adr/0087-review-requests-close-by-content.md)), the first line
 says `landed on main` instead of `not approved` and the exit status is 0:

@@ -2075,7 +2075,9 @@ async fn too_many_reviewed_candidates_carry_nothing_and_the_work_is_bounded() {
     let z = api
         .commit_from(&[base], &[("a", Some("y\n"))], Some(&hint.join(",")))
         .await;
-    assert!(!api.status(z).await.approved);
+    let s = api.status(z).await;
+    assert!(!s.approved);
+    assert!(s.refused.unwrap().contains("more than 16 origins"));
     let ok = api
         .commit_from(&[base], &[("a", Some("y\n"))], Some(&hint[..16].join(",")))
         .await;
@@ -2119,6 +2121,109 @@ async fn a_reject_takes_back_an_approval_stamped_later_by_a_skewed_clock() {
             c.api.land(z, "bob").await.status,
             StatusCode::UNPROCESSABLE_ENTITY
         );
+    }
+}
+
+/// Whatever the number of origins, a rejection of one of them is either
+/// counted or the land is refused for the number, also after a fresh
+/// approval.
+#[tokio::test]
+async fn a_land_is_refused_when_a_changeset_has_more_origins_than_it_reads() {
+    // Alice rejected the first origin; carol approved every other one that
+    // is reviewed. `chain`: each copy names the one before, as the server's
+    // rebases do, instead of the last naming them all.
+    for (chain, origins, reviewed, limit) in [
+        (false, 16, 16, None),
+        (false, 17, 17, Some("16 origins that others reviewed")),
+        (true, 16, 16, None),
+        (true, 17, 17, Some("16 origins that others reviewed")),
+        (false, 64, 1, None),
+        (false, 65, 1, Some("64 origins")),
+        (true, 64, 1, None),
+        (true, 65, 1, Some("64 origins")),
+    ] {
+        let case = format!("chain {chain}, {origins} origins, {reviewed} reviewed");
+        let api = Api::with(POLICY);
+        let base = api.seed_main(&[("a", Some("1\n"))]).await;
+        let change = [("a", Some("2\n"))];
+        let rejected = api.commit(&[base], &change).await;
+        let r = api.review(rejected, "alice", Verdict::Reject).await;
+        assert_eq!(r.status, StatusCode::OK);
+        let mut ids = vec![rejected.to_string()];
+        for i in 1..origins {
+            // A junk id in each hint only makes the copies distinct.
+            let hint = if chain {
+                ids[i - 1].clone()
+            } else {
+                format!("junk{i}")
+            };
+            let copy = api.commit_from(&[base], &change, Some(&hint)).await;
+            if i < reviewed {
+                api.approve(copy, "carol").await;
+            }
+            ids.push(copy.to_string());
+        }
+        // The rejected one last: what is cut off is at the end.
+        ids.reverse();
+        let hint = if chain { ids[0].clone() } else { ids.join(",") };
+        let last = api.commit_from(&[base], &change, Some(&hint)).await;
+        api.approve(last, "bob").await;
+
+        let s = api.status(last).await;
+        assert!(!s.approved, "{case}");
+        let r = api.land(last, "mallory").await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{case}");
+        let Some(limit) = limit else {
+            assert_eq!(s.refused, None, "{case}");
+            assert!(r.error().ends_with("rejected by alice"), "{}", r.error());
+            continue;
+        };
+        assert!(r.error().contains(limit), "{case}: {}", r.error());
+        assert_eq!(s.refused, Some(r.error()), "{case}");
+
+        // The way out it names: the change without its origins.
+        // (The junk names none; it only tells the copy from the first one.)
+        let again = api.commit_from(&[base], &change, Some("again")).await;
+        let r = api.land(again, "mallory").await;
+        assert!(r.error().contains("needs approval"), "{}", r.error());
+        api.approve(again, "bob").await;
+        let r = api.land(again, "mallory").await;
+        assert_eq!(r.status, StatusCode::OK, "{case}: {}", r.error());
+    }
+}
+
+/// The same limits with copies the server's own rebase makes.
+#[tokio::test]
+async fn a_changeset_rebased_too_often_is_refused() {
+    for (rebases, reviewed, limit) in [
+        (16, true, None),
+        (17, true, Some("16 origins that others reviewed")),
+        (64, false, None),
+        (65, false, Some("64 origins")),
+    ] {
+        let api = Api::with(POLICY);
+        let base = api.seed_main(&[("a", Some("1\n"))]).await;
+        let mut copy = api.commit(&[base], &[("a", Some("2\n"))]).await;
+        let mut head = base;
+        for i in 0..rebases {
+            if reviewed {
+                api.approve(copy, "carol").await;
+            }
+            let file = format!("n{i}");
+            head = api.commit(&[head], &[(&file, Some("n\n"))]).await;
+            let r = api.repo.rebase(copy, head).await.unwrap();
+            let leep_core::api::RebaseResponse::Rebased { id } = r else {
+                panic!("{r:?}");
+            };
+            assert_ne!(id, copy);
+            copy = id;
+        }
+        api.approve(copy, "bob").await;
+        let s = api.status(copy).await;
+        assert_eq!(s.approved, limit.is_none(), "{rebases}");
+        let why = s.refused.unwrap_or_default();
+        assert!(why.contains(limit.unwrap_or_default()), "{rebases}: {why}");
+        assert_eq!(why.is_empty(), limit.is_none(), "{rebases}: {why}");
     }
 }
 

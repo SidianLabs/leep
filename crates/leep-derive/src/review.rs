@@ -592,6 +592,12 @@ impl Repo {
     /// content alone. A changeset without the extra has no candidates (the
     /// server's copies always carry it), which keeps the common case free.
     pub async fn carry_candidates(&self, id: ChangesetId) -> Result<Vec<ChangesetId>> {
+        Ok(self.carry_walk(id).await?.0)
+    }
+
+    /// [`Self::carry_candidates`], and whether there are more than it names.
+    /// A judgement must know: one it does not read may hold a rejection.
+    pub async fn carry_walk(&self, id: ChangesetId) -> Result<(Vec<ChangesetId>, bool)> {
         let mut out = Vec::new();
         let mut seen = HashSet::from([id]);
         let mut queue = VecDeque::from([id]);
@@ -606,20 +612,19 @@ impl Repo {
             };
             let named = hint
                 .split(',')
-                .take(MAX_CARRY_CANDIDATES)
                 .filter_map(|s| s.trim().parse::<ChangesetId>().ok());
             let origin = self.rebased_origin(cur).await?;
             for c in origin.into_iter().chain(named) {
-                if out.len() >= MAX_CARRY_CANDIDATES {
-                    return Ok(out);
-                }
                 if seen.insert(c) {
+                    if out.len() == MAX_CARRY_CANDIDATES {
+                        return Ok((out, true));
+                    }
                     out.push(c);
                     queue.push_back(c);
                 }
             }
         }
-        Ok(out)
+        Ok((out, false))
     }
 
     /// The paths where `id` makes the change `from` made, each with how,

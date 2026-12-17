@@ -31,11 +31,13 @@ use async_trait::async_trait;
 use leep_core::api::{
     OriginReview, OriginStatus, PathReview, ReviewEntry, ReviewStatusResponse, ReviewsResponse,
 };
+use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::review::{Review, ReviewSource, Verdict, NEEDS_REVIEW_MARKER};
 use leep_core::{ChangesetId, Error, Result};
 use leep_derive::owners::OwnersResolver;
 use leep_derive::review::{
     AutoRule, Carried, CarryRefusal, CarryScope, ChangesetReview, PathRule, ReviewRules,
+    MAX_CARRY_CANDIDATES,
 };
 use leep_derive::{LandPolicy, Repo};
 use serde::Deserialize;
@@ -64,6 +66,29 @@ struct LineageFile {
 
 /// Most candidates with reviews one judgement compares (ADR 0085).
 pub const MAX_CARRY_CHECKS: usize = 16;
+
+/// More origins than one judgement reads. One left out could hold a
+/// rejection, so nothing carries and a land is refused (ADR 0085).
+#[derive(Clone, Copy)]
+enum TooManyOrigins {
+    Named,
+    Reviewed,
+}
+
+impl TooManyOrigins {
+    fn text(self, id: ChangesetId, target_ref: &str) -> String {
+        let (limit, what) = match self {
+            TooManyOrigins::Named => (MAX_CARRY_CANDIDATES, "origins"),
+            TooManyOrigins::Reviewed => (MAX_CARRY_CHECKS, "origins that others reviewed"),
+        };
+        format!(
+            "changeset {id} names more than {limit} {what} (`{EXTRA_REBASED_FROM}`, and theirs \
+             in turn), the most a land reads, so a rejection of one could be missed; land the \
+             change as a new changeset, which names none (from its branch, `leep land --squash \
+             --ref {target_ref}`), and have that one reviewed as it stands"
+        )
+    }
+}
 
 /// What one review decision (a status request, a listing or a land check)
 /// reads once and then keeps: the live delegated reviewers, whose number has
@@ -324,7 +349,7 @@ impl ReviewService {
                 None,
             )
             .await?;
-        for c in carried {
+        for c in carried.unwrap_or_default() {
             for review in c.reviews {
                 let row = repo.get_review_source(c.from, &review.reviewer).await?;
                 own.push(ReviewEntry {
@@ -361,10 +386,11 @@ impl ReviewService {
 
     /// Judge `id` for a land on `target_ref` with its own reviews and those
     /// carried from the changesets it names as its origins whose reviewed
-    /// changes it reproduces (ADR 0085, 0089). `seen` keeps the
-    /// roster and each candidate's reviews for the rest of the request or land
-    /// check;
-    /// `origins`, when given, gets what was found about each candidate.
+    /// changes it reproduces (ADR 0085, 0089). `seen` keeps the roster and
+    /// each candidate's reviews for the rest of the request or land check;
+    /// `origins`, when given, gets what was found about each candidate. With
+    /// more origins than it reads, the second answer is why a land is
+    /// refused, and the first counts `id`'s own reviews alone.
     async fn judge(
         &self,
         repo: &Repo,
@@ -373,14 +399,20 @@ impl ReviewService {
         owners: &mut OwnersResolver<'_>,
         seen: &mut CarryCache,
         origins: Option<&mut Vec<OriginStatus>>,
-    ) -> Result<ChangesetReview> {
+    ) -> Result<(ChangesetReview, Option<String>)> {
         let reviews = self.reviews_for(repo, id, seen).await?;
         let mut scope = CarryScope::for_ref(repo.carry_merges(target_ref), Some(&mut *owners));
         let carried = self
             .carried(repo, id, &reviews, &mut scope, seen, origins)
             .await?;
-        repo.review_changeset_carried(id, &self.rules, &reviews, &carried, owners)
-            .await
+        let (carried, refused) = match carried {
+            Ok(c) => (c, None),
+            Err(many) => (Vec::new(), Some(many.text(id, target_ref))),
+        };
+        let review = repo
+            .review_changeset_carried(id, &self.rules, &reviews, &carried, owners)
+            .await?;
+        Ok((review, refused))
     }
 
     /// The verdicts `id` takes from candidate origins. A reviewer with any
@@ -391,9 +423,10 @@ impl ReviewService {
     /// its own, so a resolved stack carries every entry whose reviewed
     /// changes it kept exactly.
     ///
-    /// At most [`MAX_CARRY_CHECKS`] candidates with reviews are compared.
-    /// One more and nothing carries at all: stopping early could drop a
-    /// newer reject that a later candidate holds. `scope` says where a path
+    /// At most [`MAX_CARRY_CANDIDATES`] candidates are read, and at most
+    /// [`MAX_CARRY_CHECKS`] with reviews compared. With one more the answer is
+    /// [`TooManyOrigins`]: stopping early could drop a newer reject that a
+    /// later candidate holds. `scope` says where a path
     /// may carry as the server's rebase or a union of insertions (ADR 0089,
     /// 0092).
     /// `origins`, when given, gets each compared candidate with its
@@ -406,11 +439,15 @@ impl ReviewService {
         scope: &mut CarryScope<'_, '_>,
         seen: &mut CarryCache,
         mut origins: Option<&mut Vec<OriginStatus>>,
-    ) -> Result<Vec<Carried>> {
+    ) -> Result<std::result::Result<Vec<Carried>, TooManyOrigins>> {
+        let (candidates, more) = repo.carry_walk(id).await?;
+        if more {
+            return Ok(Err(TooManyOrigins::Named));
+        }
         let mut out = Vec::new();
         let mine: HashSet<&str> = own.iter().map(|r| r.reviewer.as_str()).collect();
         let mut checks = 0;
-        for from in repo.carry_candidates(id).await? {
+        for from in candidates {
             let reviews: Vec<Review> = match seen.reviews.get(&from) {
                 Some(r) => r.clone(),
                 None => {
@@ -428,7 +465,6 @@ impl ReviewService {
             }
             checks += 1;
             if checks > MAX_CARRY_CHECKS {
-                tracing::info!(%id, "review carry: too many reviewed candidates, none carried");
                 if let Some(o) = origins {
                     for s in o.iter_mut() {
                         s.carried = false;
@@ -438,7 +474,7 @@ impl ReviewService {
                         ));
                     }
                 }
-                return Ok(Vec::new());
+                return Ok(Err(TooManyOrigins::Reviewed));
             }
             let check = repo.carry_check(from, id, &self.rules, scope).await?;
             if let Some(o) = origins.as_deref_mut() {
@@ -479,7 +515,7 @@ impl ReviewService {
                 _ => {}
             }
         }
-        Ok(out)
+        Ok(Ok(out))
     }
 
     /// After `reviewer` rejects or withdraws on `id`, the same verdict on
@@ -571,7 +607,7 @@ impl ReviewService {
         let head = repo.meta().get_ref(target_ref).await?;
         let mut owners = OwnersResolver::new(repo, head).await?;
         let mut origins = Vec::new();
-        let review = self
+        let (review, unread) = self
             .judge(
                 repo,
                 id,
@@ -588,7 +624,7 @@ impl ReviewService {
         };
         // A changeset already on a ref has nothing left to refuse.
         let refused = if on_refs.is_empty() {
-            bad_owners_text(repo, id).await?
+            bad_owners_text(repo, id).await?.or(unread)
         } else {
             None
         };
@@ -703,10 +739,14 @@ impl LandPolicy for RequireReview {
                 tracing::info!(%id, target_ref, "land refused: bad OWNERS line");
                 return Err(Error::Policy(why));
             }
-            let review = self
+            let (review, unread) = self
                 .service
                 .judge(repo, *id, target_ref, &mut owners, &mut seen, None)
                 .await?;
+            if let Some(why) = unread {
+                tracing::info!(%id, target_ref, "land refused: too many origins");
+                return Err(Error::Policy(why));
+            }
             if let Some(p) = review.first_blocker() {
                 tracing::info!(%id, target_ref, path = %p.path, "land refused: needs review");
                 return Err(Error::Policy(blocker_text(*id, p)));

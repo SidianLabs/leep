@@ -697,6 +697,16 @@ from anyone where no `OWNERS` file applies), or an enabled auto rule, and no
 owner may have rejected it. Reviewers use `leep review approve|reject REV`;
 `leep review status REV` shows what is missing. It composes with
 `--require-signatures` (both must pass), and raw ref updates are checked too.
+A changeset made from others (`leep.rebased_from`, which every rebase by the
+server writes) is judged with the reviews of those origins: at most 64 of
+them, theirs in turn included, and at most 16 that others reviewed. With more,
+the land is refused, because a rejection of one could be missed, and
+`review status` says so too (ADR 0085). A ref whose changes were rebased more
+than 64 times meets this even if nobody reviewed the copies. Its author then
+lands the change as a new changeset, which names no origins, with
+`leep land --squash --ref main` from the ref, and has that one reviewed:
+earlier reviews do not count for it. Merging `main` into a review ref instead
+of rebasing it adds no origins.
 Review endpoints answer 400 on a server without a tokens file. Reviews are
 looked up once per write token, so removing a token drops its reviews.
 
