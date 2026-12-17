@@ -71,7 +71,12 @@ pub(crate) struct TooCostly;
 #[derive(Clone)]
 pub(crate) struct MergeWork {
     left: Arc<AtomicU64>,
+    /// Set for a merge made only to compare with: it stores no merged text,
+    /// and merges the text of no file this does not name.
+    compare: Option<PathFilter>,
 }
+
+pub(crate) type PathFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 impl MergeWork {
     pub(crate) fn new() -> Self {
@@ -81,7 +86,28 @@ impl MergeWork {
     pub(crate) fn with_steps(steps: u64) -> Self {
         MergeWork {
             left: Arc::new(AtomicU64::new(steps)),
+            compare: None,
         }
+    }
+
+    /// For a merge whose outcome matters only at the paths `at` names, and
+    /// only to compare with: at others, a file both sides changed is
+    /// reported as a conflict, and no merged text is stored.
+    pub(crate) fn comparing(at: PathFilter) -> Self {
+        MergeWork {
+            compare: Some(at),
+            ..Self::new()
+        }
+    }
+
+    /// Whether the texts of `path` are to be merged.
+    pub(crate) fn merges_text_of(&self, path: &str) -> bool {
+        self.compare.as_ref().is_none_or(|at| at(path))
+    }
+
+    /// Whether a merged text is to be stored.
+    pub(crate) fn stores(&self) -> bool {
+        self.compare.is_none()
     }
 
     /// Pay for merging `base`, `ours` and `theirs`, before doing it.
