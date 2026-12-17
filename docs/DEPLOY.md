@@ -416,6 +416,34 @@ Every request body declares its type: `Content-Type: application/json` on
 blob uploads without one, keep working against a server with tokens; against
 a server without tokens, upgrade them.
 
+## Login with GitHub
+
+People can log in with `leep auth login` instead of a token you hand out
+(ADR 0117). Create a GitHub OAuth app with device flow enabled, make a key
+with `leep-server gen-signing-key signing.key`, and add a `signed` section to
+the tokens file:
+
+```json
+{ "signed": {
+    "keys": { "k1": "<the public key it printed>" },
+    "key_id": "k1", "signing_key_file": "signing.key",
+    "github": { "client_id": "<your app's client id>", "org": "your-org" } } }
+```
+
+Who may log in: members of `org`, people with write access to `repo`
+(`owner/name`), or the logins in `users`. Any one of these is enough.
+
+- **Only your own app's tokens are accepted.** GitHub names the app a token
+  was issued to in the `X-OAuth-Client-Id` header of its answers, and the
+  server refuses a login when that is missing or is not `client_id`. So a
+  personal access token cannot be exchanged. The header has been checked for
+  OAuth apps, not for GitHub Apps. After upgrading to a server with this
+  check, log in once through your own app.
+- **Servers that share a signing key accept each other's logins.** A person
+  admitted by one of them can use them all, so the most open `github` rule
+  among them is the rule for all. Give a server its own key if it must admit
+  fewer people.
+
 ## Request limits
 
 Optional, and off unless set (ADR 0020). One runaway agent should not starve
@@ -473,6 +501,23 @@ flags need a restart. A request over the rate or concurrency limit gets `429` wi
 body. `GET /v1/health` and `GET /v1/ready` are never limited. The `leep` CLI retries a throttled
 `GET` a few times and then prints the server's message. Tuning and metrics are
 in [OPERATIONS.md](OPERATIONS.md#request-limits).
+
+### Login limits
+
+Logging in with GitHub (`POST /v1/auth/github`, ADR 0117) needs no token, so
+it has limits of its own, always on, for the whole server. Set them in the
+tokens file, under `signed.github`; they reload with it:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `logins_per_minute` | 60 | Logins from all clients together, and how many may come at once after a quiet minute. |
+| `logins_at_once` | 32 | Logins in progress together. |
+| `client_address_header` | none | The header in which your proxy gives the client's address, such as `X-Forwarded-For`. Its last address is used. Name one only if every request passes a proxy that sets it; otherwise clients can write it themselves. |
+| `logins_per_minute_per_address` | 20 | Logins from one address. Needs `client_address_header`. People behind one office address share it. |
+
+A login over a limit gets `429` with `Retry-After`. A person logs in about once
+a month (`human_ttl_days`), and agents do not use this endpoint. Servers from
+before these fields refuse a tokens file that has them, so upgrade first.
 
 ### Body limits
 
