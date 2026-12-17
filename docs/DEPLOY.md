@@ -395,8 +395,12 @@ What operators should know:
   what is above them (they stay reachable by name only until they expire, a
   day by default, 30 at most), and when it verifies a token it ignores the
   record.
-- An id does not yet end the review verdicts already stored by the tokens
-  below it: they count until those tokens expire. List the name to end them.
+- For review verdicts already stored, the server holds one token for each
+  name: of those the name has reviewed with, the one that expires last. An id
+  ends the name's verdicts only when it is that token's, or the id of one
+  above it. To be sure of ending a name's verdicts, list the name. Do so too
+  while any server that stores or judges reviews is older than this version:
+  it neither records nor reads what is above a token.
 - Keep the signing key (`signing_key_file`) readable by the server's account
   only: `chmod 600`, or 640 for a mounted secret. The server warns at start
   and on reload when the file's permissions let other accounts read or write

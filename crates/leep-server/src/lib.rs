@@ -1263,12 +1263,12 @@ async fn add_review(
         && req.verdict != leep_core::review::Verdict::Withdrawn
     {
         if let (Some(expires), Some(jti)) = (who.expires, who.jti.clone()) {
-            repo.note_delegated_reviewer(&leep_core::review::DelegatedReviewer {
+            let row = leep_core::review::DelegatedReviewer {
                 name: who.name.clone(),
                 expires,
                 jti,
-            })
-            .await?;
+            };
+            repo.note_delegated_reviewer(&row, &who.ancestors).await?;
         }
     }
     let review = leep_core::review::Review {
