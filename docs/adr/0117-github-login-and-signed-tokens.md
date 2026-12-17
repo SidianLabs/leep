@@ -42,6 +42,16 @@ person gets a human token named after their lowercased login, with role
 GitHub token is discarded by both sides. `--with-token` and `--paste`
 remain, for CI and servers without a GitHub app.
 
+The exchange needs no token and calls GitHub, so the server caps it as a
+whole (amended 2026-12-17): 60 a minute and 32 at once, then 429 with
+`Retry-After`. `github.logins_per_minute` and `github.logins_at_once` change
+that. Behind a proxy all clients share one peer address, so there is no limit
+per address unless the operator names the header their proxy sets
+(`github.client_address_header`); each address then gets
+`github.logins_per_minute_per_address`, 20 by default, and what it is refused
+does not count against the server's cap. Trusting such a header unasked would
+let a client choose its own address.
+
 **Agents.** `POST /v1/auth/agent` (`leep auth agent <name>`) issues a child
 token `<caller>/<name>` to any authenticated caller, signed tokens and file
 tokens alike: kind `agent`, role and review no wider than the caller's,
