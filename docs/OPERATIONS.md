@@ -1531,7 +1531,10 @@ the list that was compiled into it. The newest applied version is the
    all or nothing, and may run beside servers of the previous version when the
    release notes say they can coexist. Run it from one place; if two run at
    once the second waits and finds nothing to do.
-4. Start the new servers. With `--no-migrate` (`LEEP_NO_MIGRATE=1`) a server
+4. Start the new servers, then run `leep-server upgrade-index` to see whether
+   this version has indexes to build ([below](#upgrading), "Derived kinds that
+   change encoding"). The commands for an install from binaries are in
+   [DEPLOY.md](DEPLOY.md#upgrades). With `--no-migrate` (`LEEP_NO_MIGRATE=1`) a server
    refuses to start while a migration is pending, which is how to make steps
    2 and 3 mandatory in a deployment.
 
@@ -2634,10 +2637,12 @@ If you raise `--request-timeout`, raise `--fence` with it. `--request-timeout
 `gc` refuses `--fence 0` unless `--unsafe-no-fence` is given, which is only
 valid with every server stopped.
 
-Run one GC at a time. A cron job such as `17 3 * * *  leep-server gc` works
-(see [Packing blobs](#packing-blobs) for the `repack` line beside it); to
-avoid a long-lived process use `17 3 * * *  leep-server gc condemn` and `47 3 *
-* *  leep-server gc collect`. The report counts blobs condemned, rescued (by an
+Run one GC at a time. A cron job such as `17 3 * * *  leep-env leep-server gc`
+works, in the server user's crontab (see [Packing blobs](#packing-blobs) for
+the whole crontab and
+[DEPLOY.md](DEPLOY.md#subcommands-and-a-first-client) for `leep-env`); to
+avoid a long-lived process use `17 3 * * *  leep-env leep-server gc condemn`
+and `47 3 * * *  leep-env leep-server gc collect`. The report counts blobs condemned, rescued (by an
 upload, by a changeset that referenced them during the fence, or by a newer
 write) and deleted. After a collect, a clients' dedup check on a deleted blob
 answers "missing" and the client uploads it.
@@ -2729,13 +2734,20 @@ that holds no lease, so this step is the guarantee.
 leep-server gc --unreachable --dry-run --grace 0      # what it would delete, read-only
 leep-server gc --unreachable --condemn-only           # cron, e.g. 02:13
 leep-server gc --unreachable --collect-only \
-  --metrics-file /var/lib/node_exporter/leep_gc_unreachable.prom   # cron, at least --fence later
+  --metrics-file /var/lib/node_exporter/textfile/leep_gc_sweep.prom   # cron, at least --fence later
 ```
 
 ```cron
-13 2 * * *  flock -n /run/leep-gc.lock  leep-cron gc_unreachable leep-server gc --unreachable --condemn-only
-43 2 * * *  flock -n /run/leep-gc.lock  leep-cron gc_unreachable leep-server gc --unreachable --collect-only --metrics-file /var/lib/node_exporter/leep_gc_unreachable.prom
+# `sudo crontab -u leep -e`
+PATH=/usr/local/bin:/usr/bin:/bin
+13 2 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc_unreachable leep-env leep-server gc --unreachable --condemn-only
+43 2 * * *  flock -n /var/lib/leep/gc.lock  leep-cron gc_unreachable leep-env leep-server gc --unreachable --collect-only --metrics-file /var/lib/node_exporter/textfile/leep_gc_sweep.prom
 ```
+
+The sweep's metrics file must not be `leep_gc_unreachable.prom`: the wrapper
+writes that one. Both files carry
+`leep_gc_unreachable_last_run_timestamp_seconds`, so node_exporter logs an
+error at each scrape; it still serves every metric.
 
 Defaults: `--changeset-grace 7d`, `--fence 15m`, `--batch 500`,
 `--rate 500` (changesets deleted a second), `--max-delete 100000` (the rest
@@ -3127,10 +3139,12 @@ GC deletes and how much the pack bytes grow between full runs. Run both after
 `gc`, so deleted objects are dropped:
 
 ```cron
+# `sudo crontab -u leep -e`
+PATH=/usr/local/bin:/usr/bin:/bin
 # 03:17 daily: collect garbage; 04:37 daily: incremental repack; Sunday 05:07: full repack
-17 3 * * *  leep-server gc
-37 4 * * *  leep-server repack
-7 5 * * 0   leep-server repack --full
+17 3 * * *  leep-env leep-server gc
+37 4 * * *  leep-env leep-server repack
+7 5 * * 0   leep-env leep-server repack --full
 ```
 The daily and weekly jobs may collide; the second one exits with "another
 repack is running" and the next day's run picks up.
@@ -3456,6 +3470,13 @@ until tokens are issued again (`leep-server gen-token`).
 
 ### Taking a backup
 
+Run every command here with the server's settings and as the server's user, for
+example `sudo -u leep leep-env leep-server backup ...` ([the `leep-env`
+wrapper](DEPLOY.md#subcommands-and-a-first-client)). The parent of `--out` must
+exist and that user must be able to write there: `sudo install -d -m 0700 -o
+leep -g leep /backups/leep`. The directory of `--metrics-file` must exist too;
+the backup does not create it.
+
 ```sh
 leep-server backup --out /backups/leep                 # uses LEEP_META and LEEP_BLOBS as the source
 leep-server backup --out /backups/leep --rehash        # also re-hash every referenced blob (slow, thorough)
@@ -3542,12 +3563,15 @@ Things to know:
 ### Schedule, retention, RPO and RTO
 
 A daily run is a reasonable start; run it from cron on a host that can reach
-both stores:
+both stores. Cron starts jobs without the server's settings, so each line goes
+through [`leep-env`](DEPLOY.md#subcommands-and-a-first-client):
 
 ```cron
+# `sudo crontab -u leep -e`
+PATH=/usr/local/bin:/usr/bin:/bin
 # 02:10 daily: take a backup; Sundays 05:20: re-read the pool and check it against the newest snapshot
-10 2 * * *  leep-server backup --out /backups/leep --metrics-file /var/lib/node_exporter/textfile/leep_backup.prom
-20 5 * * 0  leep-server backup-verify --from /backups/leep --rehash
+10 2 * * *  leep-env leep-server backup --out /backups/leep --metrics-file /var/lib/node_exporter/textfile/leep_backup.prom
+20 5 * * 0  leep-env leep-server backup-verify --from /backups/leep --rehash
 ```
 
 - **RPO** (data you can lose): everything landed after the newest sealed
@@ -3657,7 +3681,9 @@ disaster.
 Do this on a schedule (monthly is a good start, and after every Leep upgrade),
 on a scratch host or the same host with throwaway stores. It is the
 `crates/leep-e2e/tests/backup.rs` test done by hand against your real backup,
-and the only way to know the backup works:
+and the only way to know the backup works. Run it in a shell of the server's
+user (`sudo -u leep bash`, then `cd`), not through `leep-env`: the drill must not
+see the real stores or the tokens file. That user needs a writable `/scratch`.
 
 ```sh
 # 1. Restore the newest backup into scratch stores, never the real ones.

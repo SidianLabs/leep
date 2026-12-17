@@ -2,6 +2,10 @@
 //! `Repo` (no HTTP): a wide tree of nested directories, changesets touching
 //! one to three files, a few hot files. Measurement tool for deep-history
 //! runs; resumes from the target ref's head.
+//!
+//! ```sh
+//! cargo run --release -p leep-server --example history_gen -- --meta <meta> --blobs <blobs> --until 150000
+//! ```
 
 use std::collections::BTreeMap;
 use std::time::Instant;

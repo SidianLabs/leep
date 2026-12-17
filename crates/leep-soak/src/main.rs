@@ -12,6 +12,7 @@ mod config;
 mod invariants;
 mod metrics;
 mod ops;
+mod pg;
 mod repo;
 mod report;
 mod shared;
@@ -249,7 +250,7 @@ async fn run(args: Args) -> Result<bool> {
 
     // ---- stores and server ----
     let external = args.server.is_some();
-    let mut pg: Option<ops::PgDb> = None;
+    let mut pg: Option<pg::PgDb> = None;
     let mut server: Option<Arc<Server>> = None;
     let mut identity: Option<Identity> = None;
     let (base_url, stores, bin_dir);
@@ -275,7 +276,7 @@ async fn run(args: Args) -> Result<bool> {
         std::fs::create_dir_all(&blob_dir)?;
         let meta = match &admin {
             Some(u) => {
-                let db = ops::PgDb::create_in(u, &format!("leep_soak_{unix}"))
+                let db = pg::PgDb::create_in(u, &format!("leep_soak_{unix}"))
                     .context("creating the soak database")?;
                 let url = db.url.clone();
                 pg = Some(db);
@@ -406,7 +407,7 @@ async fn drive(
     bin_dir: Option<&Path>,
     server: Option<Arc<Server>>,
     identity: Option<Identity>,
-    pg: Option<&ops::PgDb>,
+    pg: Option<&pg::PgDb>,
 ) -> Result<bool> {
     let backend = match stores.as_ref().map(|s| s.meta.as_str()) {
         Some(m) if m.starts_with("postgres") => "postgres",
