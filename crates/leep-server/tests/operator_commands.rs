@@ -216,3 +216,94 @@ fn the_server_still_starts_without_settings() {
     let _ = child.wait();
     assert!(db.exists());
 }
+
+/// A nightly `backup --no-check --blobs-to` followed by `backup-verify`
+/// restores with no flag that waives a check; without the verify, the
+/// refusal says to run it.
+#[test]
+fn an_unchecked_backup_restores_once_backup_verify_passed() {
+    let d = tempfile::tempdir().unwrap();
+    stores(d.path());
+    let pool = format!("file://{}", d.path().join("elsewhere").display());
+    let o = run(
+        d.path(),
+        &["backup", "--no-check", "--out", "b", "--blobs-to", &pool],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let restore = |to: &str| {
+        let dir = d.path().join(to);
+        std::fs::create_dir_all(&dir).unwrap();
+        run(
+            d.path(),
+            &[
+                "restore",
+                "--from",
+                "b",
+                "--blobs-from",
+                &pool,
+                "--meta",
+                &format!("sqlite://{}?mode=rwc", dir.join("meta.db").display()),
+                "--blobs",
+                &format!("file://{}", dir.join("blobs").display()),
+            ],
+        )
+    };
+    let o = restore("r1");
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    let e = stderr(&o);
+    assert!(
+        e.contains("leep-server backup-verify") && e.contains("--accept-failed-check"),
+        "{e}"
+    );
+
+    let o = run(
+        d.path(),
+        &["backup-verify", "--from", "b", "--blobs-from", &pool],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(!stderr(&o).contains("warning"), "{}", stderr(&o));
+    let o = restore("r2");
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("passed backup-verify"),
+        "{}",
+        stderr(&o)
+    );
+}
+
+/// The record cannot be written: the backup is still good, so the exit code
+/// stays 0 and a warning says what is missing.
+#[test]
+fn backup_verify_passes_when_its_record_cannot_be_written() {
+    let d = tempfile::tempdir().unwrap();
+    stores(d.path());
+    let o = run(d.path(), &["backup", "--no-check", "--out", "b"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let snap = std::fs::read_dir(d.path().join("b/snapshots"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // A directory in the temporary file's place fails the write for root too.
+    std::fs::create_dir(snap.join("verified.json.tmp")).unwrap();
+    let o = run(d.path(), &["backup-verify", "--from", "b"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("the backup is good, but that could not be recorded"),
+        "{}",
+        stderr(&o)
+    );
+
+    // An earlier pass that cannot be withdrawn stops the command before it
+    // checks anything: a failure would leave the pass standing.
+    std::fs::remove_dir(snap.join("verified.json.tmp")).unwrap();
+    std::fs::create_dir(snap.join("verified.json")).unwrap();
+    let o = run(d.path(), &["backup-verify", "--from", "b"]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("cannot remove the earlier pass"),
+        "{}",
+        stderr(&o)
+    );
+}

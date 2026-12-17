@@ -71,15 +71,16 @@ ref the poster's patterns match must hold the changeset; green refs are
 promoted only for policy refs it covers). Path scopes are enforced at land,
 ref CAS and, since 2026-12-17, the base of a `rebase-onto`, over the
 changesets the new head brings that the caller or one
-of its descendants created (the `created-by` record, ADR 0086): the walk
-from the head stops at any other creator's changeset, which is work already
-on the server that this caller did not write. A copy the server made by
-rebasing counts as its original's creator's until some ref holds it
-(amended 2026-12-17). Since [0126](0126-path-scopes-hold-for-a-root.md)
-the unlanded work of every identity under the caller's root counts too. A
-merge the caller made may
-take a path unchanged from one of its other parents. Refusals are 403
-`out_of_scope` and name the identity, the scope and the path or ref.
+of its descendants created (the `created-by` record, ADR 0086). Any other
+creator's changeset is not held to the scope: this caller did not write it.
+A copy the server made by rebasing counts as its original's creator's
+(amended 2026-12-17). Since [0126](0126-path-scopes-hold-for-a-root.md) the
+work of every identity under the caller's root counts; the walk goes on
+below other creators' changesets, down to what the target ref already holds,
+or what the default ref holds if no land policy applies to the target; and a
+merge made under that root must be a clean merge outside the scope.
+Refusals are 403 `out_of_scope` and name the identity, the scope and the path
+or ref.
 
 **GitHub logins.** A spawn may carry `github`, a GitHub login the
 identity stands for, stored and listed but granting nothing, so the git
