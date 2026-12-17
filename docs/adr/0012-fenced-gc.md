@@ -315,9 +315,10 @@ Two rules close it, for blobs and changesets:
    request may take effect, as it already is for a server's request. Only then
    does collect delete, abandon or finish. It settles a rescued blob as
    *deleted*, not *abandoned*: the late delete may have followed the waiting
-   upload's bytes, and *deleted* makes that upload write them again. Condemn
-   does not condemn again what was rescued from such a delete, which would end
-   the writer's wait early.
+   upload's bytes, and *deleted* makes that upload write them again. It does not
+   prune the rows of a blob it settled, which that upload is about to read.
+   Condemn does not condemn again what was rescued from such a delete, which
+   would end the writer's wait early.
 
 Dropping the run is not the same as stopping its last step. What can still be
 applied after the drop, and only the wait covers:

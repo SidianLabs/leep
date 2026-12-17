@@ -166,6 +166,17 @@ pub struct Stash {
     pub timestamp: i64,
 }
 
+/// A local commit a switch or checkout moved away from while no branch held
+/// it. Only a list to find it again by; the commit is on the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftBehind {
+    pub id: ChangesetId,
+    /// The ref the working copy targeted then.
+    pub target_ref: String,
+    /// Unix seconds.
+    pub timestamp: i64,
+}
+
 /// A merge that stopped on conflicts. The base is still the first parent;
 /// the next `leep commit` adds `other` as the second.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,7 +261,13 @@ pub struct State {
     /// names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_switch: Option<String>,
+    /// Newest first, for `leep branch --left`; at most [`MAX_LEFT_BEHIND`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_behind: Vec<LeftBehind>,
 }
+
+/// Commits left behind that are remembered.
+pub const MAX_LEFT_BEHIND: usize = 50;
 
 /// See [`State::resolving`]. The commit made on `onto` records `from` as
 /// `leep.rebased_from`, so the server can tell which reviewed changesets it
