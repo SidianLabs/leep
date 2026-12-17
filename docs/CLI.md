@@ -636,7 +636,14 @@ insertions, deletions}`, `added` and `removed` null for a binary file.
 
 Paths after `--` limit the diff to those files or directories, as in
 `leep diff REV -- crates/leep-cli docs/CLI.md`; `--path PATH` (repeatable)
-does the same. They are relative to the current directory, `..` included,
+does the same. The `--` can be left out: `leep diff src/main.rs` shows the
+uncommitted changes to that file, and `leep diff main src` what `main`'s
+head changed there. An argument is read as a revision first and as a path
+when no revision has that name (after two revisions or a path, only as a
+path); a path must then be in the working copy. A name that is both is the
+revision, with a note on stderr; `./NAME` or `-- NAME` means the path. An
+argument that is neither fails with exit 4. Without a revision, a path that
+the working copy does not have gets a note on stderr. Paths are relative to the current directory, `..` included,
 and `.` is the whole tree; they are plain paths, not globs. Renames are
 paired only among the paths shown, so a file moved in from outside them
 shows as added (git does the same). One path also narrows the server's
