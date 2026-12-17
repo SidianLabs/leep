@@ -71,7 +71,10 @@ let a client choose its own address. The cost: an attempt counts before GitHub
 has judged it, so on a server without that header one client can use up the
 cap and hold off everyone's logins while it goes on. Tokens already issued are
 not affected. Naming the header, or a limit by address at the proxy, is what
-prevents it.
+prevents it. A login refused because too many are in progress spends nothing,
+so while every slot is busy a client without a token can send any number of
+them and no limit slows it. Each gets a 429 at once and none reaches GitHub;
+logins that are admitted stay capped per minute.
 
 **Agents.** `POST /v1/auth/agent` (`leep auth agent <name>`) issues a child
 token `<caller>/<name>` to any authenticated caller, signed tokens and file

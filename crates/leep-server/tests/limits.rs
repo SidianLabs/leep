@@ -1229,18 +1229,20 @@ async fn a_refusal_by_the_shared_rate_costs_the_agent_nothing() {
 /// A request over the concurrency limit did no work, so it costs no rate.
 #[tokio::test]
 async fn a_refusal_for_concurrency_costs_no_rate() {
-    let limits = serde_json::json!({ "rate": 1, "burst": 3, "concurrency": 1 });
+    let limits = serde_json::json!({ "rate": 1, "burst": 200, "concurrency": 1 });
     let r = rig_with(&[("a", limits)]);
     let (tx, req) = held_put(A);
     let held = spawn_request(&r.app, req);
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
-    }
+    // Its reads may be admitted until then, so the rate is made whole again;
+    // the burst is as many as it ever sends, so it never ends on the rate.
+    until_busy(&r.app, A).await;
+    r.clock.advance(Duration::from_secs(200));
     assert_eq!(statuses(&r.app, A, 5).await, [429; 5]);
     tx.send(Bytes::from_static(b"x")).await.unwrap();
     drop(tx);
     assert_eq!(held.await.unwrap().status, StatusCode::NO_CONTENT);
-    assert_eq!(statuses(&r.app, A, 4).await, [200, 200, 200, 429]);
+    assert_eq!(statuses(&r.app, A, 200).await, [200; 200]);
+    assert_eq!(get(&r.app, A).await.status, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]
