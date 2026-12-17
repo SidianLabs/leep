@@ -994,3 +994,44 @@ async fn the_row_stamp_alone_keeps_a_changeset_condemned_during_a_slow_mark() {
     assert_eq!((r.deleted, r.fence_pending), (0, 1), "{r:?}");
     assert!(stored(&w, x).await);
 }
+
+/// A land whose blob writes stall past the sweep's fence: a sweep that
+/// started after the batch had looked for one deletes the changeset, which
+/// no ref reaches yet. The ref must not move onto it then.
+#[tokio::test(start_paused = true)]
+async fn a_land_whose_flush_outlasts_the_fence_does_not_move_the_ref() {
+    let meta: Arc<dyn MetaStore> = Arc::new(leep_core::memory::MemoryMetaStore::new());
+    let blobs: Arc<dyn BlobStore> = Arc::new(leep_core::memory::MemoryBlobStore::new());
+    // As the server creates them: a land stores the trees.
+    let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(true);
+    let base = try_commit(&r, None, "base", "0", None).await.unwrap();
+    assert_eq!(try_land(&r, base, None).await, Some(base));
+    let cs = try_commit(&r, Some(base), "a", "1", None).await.unwrap();
+    let o = opts();
+    let plan = FaultPlan::new(1);
+    plan.script(Op::Put, 1, Fault::Delay(o.fence * 2));
+    let stalled = Repo::new(
+        Arc::new(FaultyBlobStore::new(blobs, plan.clone())),
+        meta.clone(),
+    )
+    .with_lazy_create_trees(true);
+    let land = tokio::spawn(async move { stalled.land(cs, "main").await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(plan.calls(Op::Put), 1, "the land's flush is under way");
+    let t = later();
+    changeset_sweep::condemn(&r, &o, &TestClock::at(t))
+        .await
+        .unwrap();
+    tokio::time::sleep(o.fence).await;
+    let swept = changeset_sweep::collect(&r, &o, &TestClock::at(t + o.fence.as_secs() as i64 + 1))
+        .await
+        .unwrap();
+    assert_eq!(swept.deleted, 1, "{swept:?}");
+    let answer = land.await.unwrap();
+    let head = meta.get_ref("main").await.unwrap().unwrap();
+    assert!(
+        meta.get_changeset(&head).await.unwrap().is_some(),
+        "main points at {head}, which the sweep deleted; the land answered {answer:?}"
+    );
+    assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+}
