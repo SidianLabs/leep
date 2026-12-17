@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use leep_core::api::{LandResponse, RebaseOntoResponse};
@@ -10,6 +11,7 @@ use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
 use leep_core::refname::NOT_FORWARD_MARKER;
 use leep_core::{ChangesetId, Error, LandId, Lease, MetaStore, Result};
+use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
 
 use crate::land_coord::{Coordinated, CoordinatorConfig, Forwarded, LandCoordinator, LandForward};
 use crate::tests::{commit, repo};
@@ -183,6 +185,50 @@ async fn a_land_id_answers_a_retry_with_the_first_result() {
         matches!(other, Err(Error::LandIdReused { .. })),
         "{other:?}"
     );
+}
+
+/// A swap that applied and whose answer was lost, or came after the call's
+/// time was up: the answer is the move, where a land id finds its record in
+/// time, or the swap's error, never that the base moved. A keyed call sent
+/// again finds the move.
+#[tokio::test(start_paused = true)]
+async fn a_swap_that_applied_unheard_is_not_answered_as_a_conflict() {
+    let late = crate::MAX_MOVE_TIME + Duration::from_secs(1);
+    for fault in [Fault::FailAfter, Fault::Stall(late)] {
+        for id in [None, Some(land_id(1))] {
+            let what = format!("{fault:?}, {id:?}");
+            let r = repo();
+            let s = split(&r).await;
+            let plan = FaultPlan::new(1);
+            plan.script(Op::CasRef, 1, fault);
+            let server = Repo::new(
+                r.blobs().clone(),
+                Arc::new(FaultyMetaStore::new(r.meta().clone(), plan.clone())),
+            );
+            let answer = server
+                .rebase_onto("main", s.t, s.base, None, id.clone())
+                .await;
+            let a2 = copy_id(&r, s.a, s.t).await;
+            let b2 = copy_id(&r, s.b, a2).await;
+            let moved = RebaseOntoResponse::Moved {
+                head: b2,
+                rebased: vec![(s.a, a2), (s.b, b2)],
+            };
+            match &answer {
+                Ok(m) if id.is_some() && fault == Fault::FailAfter => {
+                    assert_eq!(*m, moved, "{what}")
+                }
+                Err(Error::Storage(_)) if id.is_none() || fault != Fault::FailAfter => {}
+                _ => panic!("{what}: {answer:?}"),
+            }
+            if id.is_some() {
+                let again = server.rebase_onto("main", s.t, s.base, None, id).await;
+                assert_eq!(again.unwrap(), moved, "{what}");
+            }
+            assert_eq!(plan.calls(Op::CasRef), 1, "{what}");
+            assert_eq!(r.resolve("main").await.unwrap(), b2, "{what}");
+        }
+    }
 }
 
 /// Records the histories it was asked about; refuses `deny`.
