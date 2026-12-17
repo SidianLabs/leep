@@ -416,6 +416,34 @@ Every request body declares its type: `Content-Type: application/json` on
 blob uploads without one, keep working against a server with tokens; against
 a server without tokens, upgrade them.
 
+## Login with GitHub
+
+People can log in with `leep auth login` instead of a token you hand out
+(ADR 0117). Create a GitHub OAuth app with device flow enabled, make a key
+with `leep-server gen-signing-key signing.key`, and add a `signed` section to
+the tokens file:
+
+```json
+{ "signed": {
+    "keys": { "k1": "<the public key it printed>" },
+    "key_id": "k1", "signing_key_file": "signing.key",
+    "github": { "client_id": "<your app's client id>", "org": "your-org" } } }
+```
+
+Who may log in: members of `org`, people with write access to `repo`
+(`owner/name`), or the logins in `users`. Any one of these is enough.
+
+- **Only your own app's tokens are accepted.** GitHub names the app a token
+  was issued to in the `X-OAuth-Client-Id` header of its answers, and the
+  server refuses a login when that is missing or is not `client_id`. So a
+  personal access token cannot be exchanged. The header has been checked for
+  OAuth apps, not for GitHub Apps. After upgrading to a server with this
+  check, log in once through your own app.
+- **Servers that share a signing key accept each other's logins.** A person
+  admitted by one of them can use them all, so the most open `github` rule
+  among them is the rule for all. Give a server its own key if it must admit
+  fewer people.
+
 ## Request limits
 
 Optional, and off unless set (ADR 0020). One runaway agent should not starve

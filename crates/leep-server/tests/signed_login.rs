@@ -20,11 +20,13 @@ const FILE_TOKEN: &str = "file-token-for-tests";
 
 /// GitHub as the server sees it: `gh-member` is octocat, an active member
 /// of SidianLabs; `gh-outsider` is not a member; `gh-ci` is a member whose
-/// login collides with a tokens-file name.
+/// login collides with a tokens-file name. Their tokens were issued to the
+/// app `Ov23test`; `gh-other-app` and `gh-no-app` are octocat's too, issued
+/// to another app and to none.
 async fn fake_github() -> String {
     fn login(h: &HeaderMap) -> Option<&'static str> {
         match h.get(header::AUTHORIZATION)?.to_str().ok()? {
-            "Bearer gh-member" => Some("Octocat"),
+            "Bearer gh-member" | "Bearer gh-other-app" | "Bearer gh-no-app" => Some("Octocat"),
             "Bearer gh-outsider" => Some("stranger"),
             "Bearer gh-ci" => Some("ci"),
             "Bearer gh-collab" => Some("Collab"),
@@ -37,12 +39,22 @@ async fn fake_github() -> String {
         .route(
             "/user",
             get(|h: HeaderMap| async move {
-                match login(&h) {
-                    Some(l) => Ok(Json(serde_json::json!({
-                        "login": l, "id": 42, "name": "The Octocat", "email": null
-                    }))),
-                    None => Err(StatusCode::UNAUTHORIZED),
+                let Some(l) = login(&h) else {
+                    return Err(StatusCode::UNAUTHORIZED);
+                };
+                let mut answer = HeaderMap::new();
+                let app = match h[header::AUTHORIZATION].to_str().unwrap() {
+                    "Bearer gh-other-app" => Some("Ov23other"),
+                    "Bearer gh-no-app" => None,
+                    _ => Some("Ov23test"),
+                };
+                if let Some(app) = app {
+                    answer.insert("x-oauth-client-id", app.parse().unwrap());
                 }
+                let user = serde_json::json!({
+                    "login": l, "id": 42, "name": "The Octocat", "email": null
+                });
+                Ok((answer, Json(user)))
             }),
         )
         .route(
@@ -430,6 +442,33 @@ async fn repo_collaborators_and_listed_users_may_log_in() {
                     .contains("write access to SidianLabs/leep"),
                 "{body}"
             );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_login_takes_a_token_of_the_servers_own_app() {
+    let api = fake_github().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (secret, public) = generate_key().unwrap();
+    let issuer = app(auth(dir.path(), &public, &secret, &api, true, &[]));
+    for (token, want) in [
+        ("gh-member", StatusCode::OK),
+        ("gh-other-app", StatusCode::UNAUTHORIZED),
+        ("gh-no-app", StatusCode::UNAUTHORIZED),
+    ] {
+        let (s, body) = call(
+            &issuer,
+            Method::POST,
+            "/v1/auth/github",
+            None,
+            serde_json::json!({ "access_token": token }),
+        )
+        .await;
+        assert_eq!(s, want, "{token}: {body}");
+        if want != StatusCode::OK {
+            let said = body["error"].as_str().unwrap();
+            assert!(said.contains("this server's own GitHub app"), "{said}");
         }
     }
 }
