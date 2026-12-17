@@ -72,7 +72,16 @@ row, `delegated-reviewer-ancestors-v1`, holds them, keyed by the reviewing
 token's `jti` and not by its name: a row is then true of its token for good,
 and a crash after writing one for a newer token of the same name leaves the
 older token's in place. It is written first, so a crash between the two leaves
-a row nobody reads. One small row stays per token that reviewed. A verdict
+a row nobody reads.
+
+A verdict stops counting when its token expires, so the row is of no use
+after that. It carries the expiry, and each new row removes those among the
+next 100 keys whose token expired more than a day ago (the day is for servers
+whose clocks differ). Keys are hashes, so every part of the table is looked at
+in turn without a job that scans it. What stays is about a row per token that
+reviewed and expired less than a day ago or not yet: at 10,000 reviewing
+agents a day with tokens of a day, some 20,000 rows of about 75 bytes plus the
+key, and 33 bytes more for each further ancestor. A verdict
 stored by an older server has no such row, so revoking an ancestor by id does
 not end it; its name does. Like the first row, it speaks for the token of that
 name that expires last.

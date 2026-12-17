@@ -15,9 +15,16 @@ use leep_core::review::{
     DelegatedAncestors, DelegatedReviewer, Review, ReviewSource, DELEGATED_ANCESTORS_KIND,
     DELEGATED_REVIEWER_KIND, REVIEW_KIND, REVIEW_SOURCE_KIND,
 };
+use leep_core::store::unix_now;
 use leep_core::{ChangesetId, Hash, Result};
 
 use crate::Repo;
+
+/// How long after a reviewing token expired its ancestors row stays, for
+/// servers whose clocks differ.
+const EXPIRED_MARGIN_SECS: i64 = 24 * 3600;
+/// Rows one new ancestors row looks at for expired ones.
+const EXPIRED_PAGE: usize = 100;
 
 pub(crate) fn storage_key(id: ChangesetId, reviewer: &str) -> Hash {
     let mut bytes = Vec::with_capacity(32 + reviewer.len());
@@ -105,14 +112,48 @@ impl Repo {
         if !ancestors.is_empty() {
             let row = DelegatedAncestors {
                 jti: r.jti.clone(),
+                expires: r.expires,
                 ancestors: ancestors.to_vec(),
             };
             let key = delegated_ancestors_key(&r.jti);
             meta.put_derived(DELEGATED_ANCESTORS_KIND, &key, Bytes::from(row.encode()))
                 .await?;
+            // Housekeeping, which must not fail the review.
+            if let Err(e) = self.drop_expired_ancestors(key).await {
+                tracing::debug!(error = %e, "could not remove expired reviewer rows");
+            }
         }
         meta.put_derived(DELEGATED_REVIEWER_KIND, &key, Bytes::from(r.encode()))
             .await
+    }
+
+    /// Remove the rows of long expired tokens among the next
+    /// [`EXPIRED_PAGE`] after `key`. Keys are hashes, so each new row looks
+    /// at another part of the table, and the expired ones left over stay a
+    /// small fraction of it without a job that scans it all.
+    async fn drop_expired_ancestors(&self, key: Hash) -> Result<()> {
+        let before = unix_now() - EXPIRED_MARGIN_SECS;
+        let meta = self.meta();
+        let mut page = meta
+            .list_derived(DELEGATED_ANCESTORS_KIND, Some(key), EXPIRED_PAGE)
+            .await?;
+        // Past the last key the first ones are next.
+        let left = EXPIRED_PAGE - page.len();
+        if left > 0 {
+            page.extend(
+                meta.list_derived(DELEGATED_ANCESTORS_KIND, None, left)
+                    .await?,
+            );
+        }
+        let dead: Vec<_> = page
+            .into_iter()
+            .filter(|(_, v)| DelegatedAncestors::decode(v).is_ok_and(|a| a.expires < before))
+            .collect();
+        if !dead.is_empty() {
+            meta.delete_derived_values(DELEGATED_ANCESTORS_KIND, &dead)
+                .await?;
+        }
+        Ok(())
     }
 
     /// The ids of the tokens above each of the tokens `jtis`, where a row
@@ -189,5 +230,78 @@ impl Repo {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn token(jti: String, expires: i64) -> DelegatedReviewer {
+        DelegatedReviewer {
+            name: format!("root/{jti}"),
+            expires,
+            jti,
+        }
+    }
+
+    /// Agent tokens are many and short-lived: what they leave behind goes
+    /// once they expired, and nothing that may still be read does.
+    #[tokio::test]
+    async fn rows_of_expired_reviewing_tokens_are_removed() {
+        let repo = Repo::new(
+            Arc::new(leep_core::memory::MemoryBlobStore::new()),
+            Arc::new(leep_core::memory::MemoryMetaStore::new()),
+        );
+        let now = unix_now();
+        let above = ["parent".to_string()];
+        // Expired long ago, within the margin, and live; planted, so that
+        // nothing is removed yet.
+        let planted = [
+            ("old", now - 2 * EXPIRED_MARGIN_SECS, 2000),
+            ("just", now - EXPIRED_MARGIN_SECS / 2, 20),
+            ("live", now + 3600, 20),
+        ];
+        for (kind, expires, n) in planted {
+            for i in 0..n {
+                let row = DelegatedAncestors {
+                    jti: format!("{kind}{i}"),
+                    expires,
+                    ancestors: above.to_vec(),
+                };
+                let key = delegated_ancestors_key(&row.jti);
+                repo.meta()
+                    .put_derived(DELEGATED_ANCESTORS_KIND, &key, row.encode().into())
+                    .await
+                    .unwrap();
+            }
+        }
+        let count = || async {
+            let rows = repo
+                .meta()
+                .list_derived(DELEGATED_ANCESTORS_KIND, None, 10_000)
+                .await
+                .unwrap();
+            let mut by = std::collections::BTreeMap::new();
+            for (_, v) in rows {
+                let jti = DelegatedAncestors::decode(&v).unwrap().jti;
+                let kind = jti.trim_end_matches(|c: char| c.is_ascii_digit());
+                *by.entry(kind.to_string()).or_insert(0) += 1;
+            }
+            by
+        };
+        for i in 0..200 {
+            let r = token(format!("new{i}"), now + 3600);
+            repo.note_delegated_reviewer(&r, &above).await.unwrap();
+        }
+        let left = count().await;
+        assert_eq!((left["just"], left["live"], left["new"]), (20, 20, 200));
+        let old = left.get("old").copied().unwrap_or(0);
+        assert!(old < 20, "{old} of 2000 rows of expired tokens are left");
+        // A token with nothing above it leaves no row.
+        let root = token("bare".into(), now + 3600);
+        repo.note_delegated_reviewer(&root, &[]).await.unwrap();
+        assert!(!count().await.contains_key("bare"));
     }
 }

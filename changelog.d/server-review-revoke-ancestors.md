@@ -4,3 +4,4 @@
   reviewing token's ancestors in a new derived kind,
   `delegated-reviewer-ancestors-v1`, which older servers ignore. A verdict
   stored by an older server still ends by name only.
+  A row is removed once its token has been expired for a day.

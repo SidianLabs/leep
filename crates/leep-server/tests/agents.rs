@@ -968,6 +968,7 @@ async fn revoking_an_id_ends_the_verdicts_below_it() {
     let key = delegated_ancestors_key("later");
     let row = DelegatedAncestors {
         jti: "later".into(),
+        expires: i64::MAX,
         ancestors: vec!["other".into()],
     };
     let meta = repo.meta();

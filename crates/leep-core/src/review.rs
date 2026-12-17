@@ -116,6 +116,9 @@ pub const DELEGATED_ANCESTORS_KIND: &str = "delegated-reviewer-ancestors-v1";
 pub struct DelegatedAncestors {
     /// The reviewing token's `jti`.
     pub jti: String,
+    /// When that token expires, unix seconds. Its verdicts stop counting
+    /// then, so the row can go.
+    pub expires: i64,
     /// The `jti`s above it, root first; never empty.
     pub ancestors: Vec<String>,
 }
@@ -236,9 +239,10 @@ mod tests {
         assert_eq!(DelegatedReviewer::decode(&r.encode()).unwrap(), r);
         let a = DelegatedAncestors {
             jti: "xy".into(),
+            expires: 7,
             ancestors: vec!["p".into(), "q".into()],
         };
-        assert_eq!(a.encode(), b"\x02xy\x02\x01p\x01q");
+        assert_eq!(a.encode(), b"\x02xy\x0e\x02\x01p\x01q");
         assert_eq!(DelegatedAncestors::decode(&a.encode()).unwrap(), a);
         assert_eq!(
             delegated_ancestors_key("xy"),
