@@ -1,9 +1,11 @@
 //! Three-way tree merge, plus `merge` and `rebase` built on it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use leep_core::agent::Grants;
 use leep_core::api::{Conflict, DiffEntry, FileInfo, MergeRequest, MergeResponse, RebaseResponse};
 use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::{
@@ -14,6 +16,18 @@ use leep_core::{
 use crate::changeset_gc::RescueBy;
 use crate::text_merge::{merge3_async, MergeWork, TooCostly, DEFAULT_MARKER_LEN};
 use crate::{ConflictPolicy, Repo};
+
+/// Merges remembered as clean outside a path scope; forgotten together when
+/// there are more.
+const MAX_CLEAN_MERGES: usize = 10_000;
+
+/// Each with a hash of the path scopes it was found clean outside of.
+pub(crate) type CleanMerges = std::collections::HashSet<(ChangesetId, Hash)>;
+
+fn clean_key(id: ChangesetId, grants: &Grants) -> (ChangesetId, Hash) {
+    let paths: BTreeSet<&String> = grants.paths.iter().collect();
+    (id, Hash::of_blob(format!("{paths:?}").as_bytes()))
+}
 
 /// Result of merging `theirs` into `ours`: `changes` are relative to `ours`.
 pub(crate) struct TreeMerge {
@@ -142,6 +156,9 @@ impl Repo {
             if o.kind == FileKind::Symlink || t.kind == FileKind::Symlink {
                 return Ok(Resolved::Conflict(None));
             }
+            if !work.merges_text_of(o.path.as_str()) {
+                return Ok(Resolved::Conflict(None));
+            }
             let (b, ot, th) = (
                 self.text(base.as_ref()).await?,
                 self.text(Some(o)).await?,
@@ -162,7 +179,11 @@ impl Repo {
                 Ok(merged) => {
                     let bytes = Bytes::from(merged.into_bytes());
                     let size = bytes.len() as u64;
-                    let content = self.put_blob(bytes).await?;
+                    let content = if work.stores() {
+                        self.put_blob(bytes).await?
+                    } else {
+                        Hash::of_blob(&bytes)
+                    };
                     return Ok(Resolved::Set(FileChange::Modify {
                         content,
                         kind,
@@ -644,6 +665,90 @@ impl Repo {
             None => self.store_server_changeset(cs).await?,
         };
         Ok(MergeResponse::Merged { id })
+    }
+
+    /// A path outside the path scopes of `grants` where the merge `id` holds
+    /// something else than Leep's own merge of its parents would: the merge
+    /// wrote it, whichever parent its recorded changes are relative to.
+    /// `None` when there is none. A path the parents conflict on counts, as
+    /// only a writer can settle it.
+    ///
+    /// Makes that merge again, storing no merged text: a diff of the second parent
+    /// against each merge base, reads of the first parent at its paths, and
+    /// the text merge of each file outside the scopes that both sides
+    /// changed (`Invalid` if one is too large to merge). Texts inside the
+    /// scopes are not looked at. A merge found clean is remembered.
+    pub async fn merge_writes_outside(
+        &self,
+        id: ChangesetId,
+        grants: &Grants,
+    ) -> Result<Option<RepoPath>> {
+        if self.merge_known_clean(id, grants) {
+            return Ok(None);
+        }
+        let found = self.find_merge_write(id, grants).await?;
+        if found.is_none() {
+            let mut known = self.clean_merges.lock().unwrap();
+            if known.len() >= MAX_CLEAN_MERGES {
+                known.clear();
+            }
+            known.insert(clean_key(id, grants));
+        }
+        Ok(found)
+    }
+
+    /// Whether [`Repo::merge_writes_outside`] answers `None` from memory.
+    /// Both a merge and its parents are immutable, so it stays true.
+    pub fn merge_known_clean(&self, id: ChangesetId, grants: &Grants) -> bool {
+        let known = self.clean_merges.lock().unwrap();
+        known.contains(&clean_key(id, grants))
+    }
+
+    async fn find_merge_write(&self, id: ChangesetId, grants: &Grants) -> Result<Option<RepoPath>> {
+        let cs = self.get_changeset(id).await?;
+        let outside = |p: &RepoPath| !grants.path_allowed(p.as_str());
+        let &[ours, theirs] = &cs.parents[..] else {
+            // Leep makes no merge of more than two, so there is none to
+            // compare with: it must equal every parent.
+            let tree = self.root_tree(id).await?;
+            for p in cs.parents.iter() {
+                let diff = self.diff_trees(self.root_tree(*p).await?, tree, "").await?;
+                if let Some(e) = diff.into_iter().find(|e| outside(&e.path)) {
+                    return Ok(Some(e.path));
+                }
+            }
+            return Ok(None);
+        };
+        let scopes = grants.clone();
+        let work = MergeWork::comparing(Arc::new(move |p| !scopes.path_allowed(p)));
+        let clean = self.merge_changesets_at(ours, theirs, 0, &work).await?;
+        if let Some(c) = clean.conflicts.into_iter().find(|c| outside(&c.path)) {
+            return Ok(Some(c.path));
+        }
+        // Both are relative to the first parent; a recorded change may also
+        // repeat what that parent has.
+        let differ: Vec<&RepoPath> = cs
+            .changes
+            .keys()
+            .chain(clean.changes.keys())
+            .filter(|p| outside(p) && cs.changes.get(*p) != clean.changes.get(*p))
+            .collect();
+        if differ.is_empty() {
+            return Ok(None);
+        }
+        let before = self.files_at(self.root_tree(ours).await?, &differ).await?;
+        let ends = |changes: &BTreeMap<RepoPath, FileChange>, p: &RepoPath| match changes.get(p) {
+            Some(FileChange::Modify { content, kind, .. }) => Some((*content, *kind)),
+            Some(FileChange::Delete) => None,
+            None => before
+                .get(p)
+                .and_then(|f| f.as_ref())
+                .map(|f| (f.content, f.kind)),
+        };
+        Ok(differ
+            .into_iter()
+            .find(|p| ends(&cs.changes, p) != ends(&clean.changes, p))
+            .cloned())
     }
 
     /// Replay `cs`'s changes (relative to its first parent) onto `onto`.
