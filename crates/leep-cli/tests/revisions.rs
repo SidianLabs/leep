@@ -189,3 +189,45 @@ fn later_log_pages_use_the_resolved_id() {
     let c3 = c3.to_string();
     assert_eq!(mock.data.lock().unwrap().log_heads, ["main", &c3, &c3]);
 }
+
+#[test]
+fn merge_base_prints_the_newest_common_changeset() {
+    let mock = Mock::start();
+    let [c1, c2, c3] = seed_chain(&mock);
+    let apart = mock.seed(Some(c2), &[("b.txt", "b\n", FileKind::Regular)], &[]);
+    let alone = mock.seed(None, &[("z.txt", "z\n", FileKind::Regular)], &[]);
+    {
+        let mut d = mock.data.lock().unwrap();
+        d.refs.insert("main".into(), c3);
+        d.refs.insert("review/x".into(), apart);
+        d.refs.insert("orphan".into(), alone);
+    }
+    let (cache, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    // Also outside a working copy, as the other history queries.
+    let run = |args: &[&str]| leep(cache.path(), dir.path(), &mock.url, args);
+
+    let c2 = c2.to_string();
+    for (a, b) in [("main", "review/x"), ("review/x", "main"), ("main~1", "main")] {
+        assert_eq!(ok(&run(&["merge-base", a, b])), format!("{c2}\n"), "{a} {b}");
+    }
+    assert_eq!(
+        ok(&run(&["merge-base", "main", "main"])),
+        format!("{c3}\n")
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&ok(&run(&["--json", "merge-base", "main", "review/x"]))).unwrap();
+    assert_eq!(v, serde_json::json!({ "base": c2 }));
+
+    for args in [["main", "orphan"], ["main", "gone"]] {
+        let out = run(&["merge-base", args[0], args[1]]);
+        assert_eq!(out.status.code(), Some(4), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+
+    ok(&run(&["init"]));
+    ok(&run(&["checkout", "main~2"]));
+    assert_eq!(
+        ok(&run(&["merge-base", "@", "main"])),
+        format!("{c1}\n")
+    );
+}
