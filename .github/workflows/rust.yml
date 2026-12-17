@@ -35,6 +35,8 @@ jobs:
           --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
       LEEP_TEST_POSTGRES_URL: postgres://postgres:leep@localhost:5432/postgres
+      # A Postgres test that finds no URL fails instead of passing unrun.
+      LEEP_TEST_REQUIRE_POSTGRES: "1"
       # Line tables keep file:line in backtraces at a fraction of the size of
       # full debug info; the workspace's test binaries with full debug info
       # outgrew the runner's disk.
@@ -53,7 +55,11 @@ jobs:
       # No two ADRs share a number (docs/adr/README.md).
       - run: ./scripts/check-adr-numbers.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude leep-e2e
+      - run: cargo test --workspace --exclude leep-e2e 2>&1 | tee "$RUNNER_TEMP/test.log"
+        shell: bash
+      # Tests that need a tool they do not find pass and print this.
+      - name: No test skipped for want of Postgres or git
+        run: "! grep 'SKIPPED:' \"$RUNNER_TEMP/test.log\""
       # The e2e tests drive the built binaries. The crash target runs in the
       # `crash` job; every other leep-e2e test target runs here.
       - run: cargo build --workspace
@@ -95,8 +101,9 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      # Without it the Postgres variants return early and pass without running.
       LEEP_TEST_POSTGRES_URL: postgres://postgres:leep@localhost:5432/postgres
+      # A Postgres test that finds no URL fails instead of passing unrun.
+      LEEP_TEST_REQUIRE_POSTGRES: "1"
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:

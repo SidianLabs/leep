@@ -1,8 +1,7 @@
 # Proposal: CI runs the whole suite with nothing skipped
 
-Status: proposed (not applied). CI configuration changes need the
-maintainer's go-ahead; this lists what `review/test-reliability` would change
-in `.github/workflows/rust.yml` once approved.
+Status: changes 1 and 2 are applied in `.github/workflows/rust.yml`, the
+variable in the `crash` job as well. Change 3 is optional and not planned.
 
 ## Why
 
