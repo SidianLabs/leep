@@ -61,10 +61,11 @@ write both in one statement.
 **How a decision reads.** (1) The marker below. (2) One range read per
 changeset. (3) For the delegated names found, and only those, their roster rows
 and the rows of the tokens above theirs (ADR 0119), to drop expired and revoked
-tokens; a delegated name with no roster row does not count, as now. (4) The
-`review-v1` rows of the names left. Steps 3 and 4 are batched lookups for all
-the origins together. The roster is no longer read whole. A row that does not
-decode could hide a name, so that changeset is read the old way.
+tokens; a delegated name with no roster row does not count, and any other name
+counts only if the tokens file lets it review, both as now. (4) The `review-v1`
+rows of the names left. Steps 3 and 4 are batched lookups for all the origins
+together. The roster is no longer read whole. A row that does not decode could
+hide a name, so that changeset is read the old way.
 
 The range read is `MetaStore::list_derived(kind, after, limit)`, which every
 backend has and the contract test covers. It returns keys strictly greater than
@@ -137,11 +138,17 @@ marker, and running it again finishes. It runs beside servers of this version:
 they use the old lookup until the marker exists, and already write the rows of
 new reviews.
 
-**A new store** starts with the feature, the guard and a marker that lists
-nothing: the process that applies the first migration to an empty database
-writes them in that transaction. That is creation, not a migration of an
-existing store, which never gets any of the three except from the command or a
-restore. Where the backend has no guard, a new store gets none of them.
+**A new store** starts without the three, as with the features there are
+already: each is recorded just before the first row that needs it, none when the
+store is created (ADR 0055, 0103, 0104). So a fresh store can still be opened by
+an older server. The install steps in `docs/DEPLOY.md` include `index-reviews`,
+which is instant on an empty store.
+
+**The in-memory store** (`leep_core::memory`) starts with the marker and answers
+that its guard is set: no older process can write to it, so it needs none. Tests
+on it, which is most of them, then use the index, and those of the old lookup
+remove the marker first. The trait's default stays "has none", so a store that
+wraps another and does not pass the methods on fails safe.
 
 **What the fill costs.** At worst a hash for each changeset and name. One takes
 146 ns, so a million changesets with 10,000 names take about 24 minutes on one
@@ -178,8 +185,8 @@ In `MetaStore` that is three methods:
   rows must never be dropped.
 
 Both database backends implement all three, with a contract check, and a store
-that wraps another passes them on. Only `index-reviews`, its undo, `restore` and
-the creation of a store set or remove the guard.
+that wraps another passes them on. Only `index-reviews`, its undo and `restore`
+set or remove the guard, never a migration.
 
 - **Postgres.** A trigger on `derived`, `WHEN (NEW.kind = 'review-v1')`, raises
   unless the setting `leep.review_index` is on. `put_review` turns it on for
@@ -215,10 +222,9 @@ version work as before the command, on the old lookup. `verify` reports the
 state and names the two ways out: run the command again, or undo it.
 
 To go back to an older version, run `leep-server index-reviews --undo`, which
-removes the marker, then the guard, then the feature. A store created by this
-version needs it too. Rows left behind may then be incomplete, or be about a
-verdict an older server has since replaced. Nothing reads them without the
-marker, and the next `index-reviews` mends both.
+removes the marker, then the guard, then the feature. Rows left behind may then
+be incomplete, or be about a verdict an older server has since replaced.
+Nothing reads them without the marker, and the next `index-reviews` mends both.
 
 `upgrade-index` prints one line saying the command is there and what it gains,
 and never runs it, because it locks older servers out of the store.
@@ -294,7 +300,7 @@ the feature without the marker, and says so.
   adds to `docs/FORMATS.md` both kinds, the feature, `ReviewRef`, `Posted` and
   the marker's value, and to `integrity/kinds.rs` both kinds: the index is not
   rederived by `repair` but by `index-reviews`, and dropped only after the
-  marker. `docs/DEPLOY.md` gets the command, what it does to older servers on
+  marker. `docs/DEPLOY.md` gets the command, in the install steps too, what it does to older servers on
   each backend, and the undo.
 
 ## Rejected
