@@ -54,10 +54,13 @@ fn p99_ms(v: &mut [u32]) -> Option<f64> {
     percentile(v, 99.0).map(ms)
 }
 
-fn push_violation(sh: &Shared, kind: &str, detail: String) {
+/// Record what the whole run is judged on. `run_secs` is when the swarm
+/// stopped, which is what was measured: the report is written after the final
+/// verify, which can end an hour later.
+fn push_violation(sh: &Shared, run_secs: f64, kind: &str, detail: String) {
     eprintln!("VIOLATION [{kind}]: {detail}");
     sh.violations.lock().unwrap().push(Violation {
-        at_secs: sh.now_secs(),
+        at_secs: run_secs,
         kind: kind.to_string(),
         detail,
     });
@@ -145,6 +148,7 @@ pub fn write(i: Inputs) -> Result<bool> {
         if !pass {
             push_violation(
                 sh,
+                run_secs,
                 "threshold_land_p99",
                 format!("land p99 {p} ms exceeds {limit_ms} ms"),
             );
@@ -156,7 +160,7 @@ pub fn write(i: Inputs) -> Result<bool> {
             thresholds.push(json!({ "name": "server RSS slope (MiB/h)", "limit": args.max_rss_slope_mib_h, "value": round2(s), "pass": pass }));
             if !pass {
                 push_violation(
-                    sh,
+                    sh, run_secs,
                     "threshold_rss_slope",
                     format!(
                         "server RSS grows {s:.1} MiB/h over the second half (limit {}); {:?} to {:?} MiB",
@@ -175,6 +179,7 @@ pub fn write(i: Inputs) -> Result<bool> {
         if !pass {
             push_violation(
                 sh,
+                run_secs,
                 "postgres_deadlock",
                 format!("{} deadlocks reported by Postgres", p.deadlocks),
             );
@@ -195,7 +200,7 @@ pub fn write(i: Inputs) -> Result<bool> {
             thresholds.push(json!({ "name": "blob store size ratio, second half (max)", "limit": args.max_blob_store_ratio, "value": round2(worst), "last": ratios.last().copied().map(round2), "pass": pass }));
             if !pass {
                 push_violation(
-                    sh,
+                    sh, run_secs,
                     "threshold_blob_store_ratio",
                     format!(
                         "the blob store held {worst:.2} bytes per logical byte in the second half (limit {})",
@@ -253,6 +258,7 @@ pub fn write(i: Inputs) -> Result<bool> {
         if !pass {
             push_violation(
                 sh,
+                run_secs,
                 "derived_segments_idle",
                 format!(
                     "derived segment passes did not do their work: {passes} passes, {live} live \
@@ -264,7 +270,12 @@ pub fn write(i: Inputs) -> Result<bool> {
     let acks = sh.ledger.len();
     let lands = acks as f64;
     if args.duration.as_secs() >= 10 && acks == 0 {
-        push_violation(sh, "no_progress", "no land was acknowledged".into());
+        push_violation(
+            sh,
+            run_secs,
+            "no_progress",
+            "no land was acknowledged".into(),
+        );
     }
     // Shed reads and lands not admitted are 503s the clients saw and
     // counted apart (ADR 0060).
@@ -276,6 +287,7 @@ pub fn write(i: Inputs) -> Result<bool> {
     if restarts == 0 && server_5xx > 0.0 && client_5xx == 0 && !args.chaos {
         push_violation(
             sh,
+            run_secs,
             "server_5xx_unseen",
             format!("the server counted {server_5xx} 5xx answers the clients never saw"),
         );
@@ -284,6 +296,7 @@ pub fn write(i: Inputs) -> Result<bool> {
         if g.verified == Some(false) {
             push_violation(
                 sh,
+                run_secs,
                 "gc",
                 format!("a GC at {:.0}s was not verified", g.at_secs),
             );
@@ -305,6 +318,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                     if !pass {
                         push_violation(
                             sh,
+                            run_secs,
                             "baseline_regression",
                             format!(
                                 "land p99 {p} ms vs baseline {bp} ms (factor {})",
@@ -320,6 +334,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                     if !pass {
                         push_violation(
                             sh,
+                            run_secs,
                             "baseline_regression",
                             format!(
                                 "{now:.1} lands/s vs baseline {bt:.1} (factor {})",
@@ -332,6 +347,7 @@ pub fn write(i: Inputs) -> Result<bool> {
             }
             None => push_violation(
                 sh,
+                run_secs,
                 "baseline_regression",
                 format!("cannot read baseline {}", path.display()),
             ),
