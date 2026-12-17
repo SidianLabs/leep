@@ -96,11 +96,15 @@ reviewed"). Nothing lands on `main` without the coordinator's "land it",
 however small. The report names the ref, the full tip id, what ran and on
 which tree with cargo's own totals, what did not run, and `df -h /`. The
 coordinator checks the ref and its mirrored tip, and a reviewer agent reads
-the diff. Go on with other work meanwhile. If you must merge `main` before
-landing, say which paths it brought in and what you ran again. A change that
-describes a problem that is not public yet goes to the coordinator by mail
-and never onto the server before it lands, review refs, commit messages and
-notes included.
+the diff. A change to gc, land, a store backend, the ref log, auth or tokens
+is also read by a worker who did not write it. Go on with other work
+meanwhile; do not end your turn while a run is going or while you wait for an
+answer. Land with `--squash`, and `--exact` for gc, land, a store backend or
+the ref log. If you must merge `main` before landing, say which paths it
+brought in and what you ran again. The description of a problem that is not
+public yet never reaches the server before the fix lands, in a changeset, ref
+name, note, message or test name; mail the fix to the coordinator as a diff
+unless they say it may sit on a review ref under neutral wording.
 
 **Squashing.** Use `leep land --squash` (`docs/CLI.md`, "Landing a branch as
 one changeset"):

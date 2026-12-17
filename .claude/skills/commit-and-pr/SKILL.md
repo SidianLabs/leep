@@ -100,8 +100,10 @@ contributors always get a maintainer review.
   run, and `df -h /`. Do not move the ref until you have an answer.
 - Answer the review by landing more commits on the review ref, then report
   the new tip.
-- A change that describes a problem that is not public yet goes to the
-  coordinator by mail instead, and never onto the server before it lands.
+- The description of a problem that is not public yet never reaches the
+  server before the fix lands: not in a changeset, ref name, note, message or
+  test name. Mail the fix to the coordinator as a diff, unless they say it may
+  sit on a review ref under neutral wording.
 - **Squash and land**, never merge on GitHub. Once the coordinator says
   "land it" for the tip you reported:
   1. `leep switch review/<area>-<desc>`, then

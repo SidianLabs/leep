@@ -83,17 +83,22 @@ and merged every pull request.)
      (`df -h /`). It does not move the ref until it has an answer.
   3. The coordinator checks the ref's status and that the mirrored tip is the
      reported one. A reviewer agent that did not write the change reads the
-     diff.
+     diff. A change to gc, land, a store backend, the ref log or anything
+     about auth or tokens is also read by a worker who did not write it,
+     before or right after it lands, as the coordinator says.
   4. The worker fixes the findings on the same ref, runs the checks again and
      reports the new tip.
   5. The coordinator says "land it". The worker squashes and lands, with
      `--exact` for gc, land, a store backend or the ref log, and reports the
      changeset id.
 - A worker does not wait idle for an answer; it goes on with its next task.
-- A change that describes a problem that is not public yet goes to the
-  coordinator by mail, as a diff. Nothing about it reaches the server before
-  it lands: no changeset, review ref, note or message, because everything on
-  the server is mirrored to public GitHub within seconds.
+  It does not end its turn while a run is going or while it waits.
+- The description of a problem that is not public yet never reaches the
+  server before the fix lands: no changeset text, ref name, note, message or
+  test name says what is wrong, because review refs are mirrored to public
+  GitHub within seconds. The fix itself goes to the coordinator by mail, as a
+  diff, unless the coordinator says it may sit on a review ref under neutral
+  wording.
 - GitHub is a mirror, and nothing is merged there. A pull request is
   optional: it is a place to run CI. It does not replace the steps above.
 - The maintainer reviews every change from an outside contributor before it
