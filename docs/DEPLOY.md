@@ -382,6 +382,11 @@ What operators should know:
 - The identities live in their tokens only (ADR 0119): every server with
   the public key accepts them, and a revocation in `signed.revoked` takes
   effect on each server when it reloads its tokens file.
+- `jti:<id>` revokes one token and every token below it. A name revokes every
+  token of that name and below. Children issued before every server was
+  upgraded to a version that records this are reached by name only, until
+  they expire (a day by default, 30 at most). To end the review verdicts of
+  a token's children too, list the name.
 - Removing the root entry from the tokens file, letting it expire, or
   taking away its `spawn` ends every identity below it on the next request
   (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.

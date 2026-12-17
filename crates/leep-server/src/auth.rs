@@ -150,6 +150,8 @@ pub struct Principal {
     /// The signed token's id (ADR 0117), by which the operator may revoke
     /// it; none for a tokens-file entry.
     pub jti: Option<String>,
+    /// The ids of the signed tokens it descends from, root first.
+    pub ancestors: Vec<String>,
 }
 
 impl Principal {
@@ -922,6 +924,7 @@ fn file_principal(known: &Known) -> Result<Principal, Box<Response>> {
         expires: known.expires.map(|e| e.as_second()),
         lineage: vec![known.name.clone()],
         jti: None,
+        ancestors: Vec::new(),
     })
 }
 

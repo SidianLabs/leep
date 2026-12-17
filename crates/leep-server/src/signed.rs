@@ -127,6 +127,11 @@ pub struct Claims {
     pub iat: i64,
     pub exp: i64,
     pub jti: String,
+    /// The `jti`s of the signed tokens this one descends from, root first,
+    /// so that revoking one by id reaches it. Empty for a token with none
+    /// above it, and absent on children issued before this claim.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<String>,
     #[serde(default)]
     pub review: bool,
     /// The GitHub login a human token was issued for.
@@ -378,7 +383,7 @@ impl Signed {
                             .strip_prefix(r.as_str())
                             .is_some_and(|rest| rest.starts_with('/'))
                 },
-                |j| j == c.jti,
+                |j| j == c.jti || c.ancestors.iter().any(|a| a == j),
             )
         })
     }
@@ -445,6 +450,7 @@ impl Signed {
             iat: now,
             exp: now + ttl.as_secs() as i64,
             jti: hex::encode(jti),
+            ancestors: Vec::new(),
             review: false,
             gh: None,
             grants: None,
@@ -490,6 +496,12 @@ impl Signed {
         claims.author = parent.author.clone();
         claims.review = g.review;
         claims.fr = file_rooted;
+        claims.ancestors = parent
+            .ancestors
+            .iter()
+            .chain(&parent.jti)
+            .cloned()
+            .collect();
         claims.grants = Some(ClaimGrants {
             refs: g.refs,
             paths: g.paths,
@@ -559,6 +571,7 @@ pub fn principal(c: &Claims, root: Option<&FileRoot>) -> Result<Principal, Refus
         lineage: leep_core::agent::lineage(&c.sub),
         expires: Some(c.exp),
         jti: Some(c.jti.clone()),
+        ancestors: c.ancestors.clone(),
         grants,
     })
 }
@@ -991,6 +1004,80 @@ mod tests {
     }
 
     #[test]
+    fn revoking_an_id_reaches_the_tokens_below_it() {
+        let mut s = setup(&[]);
+        let (alice, c) = human(&s, "alice", 1000);
+        let (other, _) = human(&s, "alice", 1000);
+        let below = |parent: &Claims, name: &str| {
+            let c = s
+                .delegate(&p(parent), name, &SpawnAsk::default(), 1000, false)
+                .unwrap();
+            (s.issue(&c).unwrap(), c)
+        };
+        let (w1, c1) = below(&c, "w1");
+        let (sub, c2) = below(&c1, "sub");
+        let (w2, _) = below(&c, "w2");
+        assert!(c.ancestors.is_empty());
+        assert_eq!(c2.ancestors, [c.jti.clone(), c1.jti.clone()]);
+
+        s.revoked = vec![format!("jti:{}", c1.jti)];
+        let refused = |t: &str| s.verify(t, 1001).err().map(|e| e.0);
+        assert_eq!(refused(&w1), Some(error_code::TOKEN_REVOKED));
+        assert_eq!(refused(&sub), Some(error_code::TOKEN_REVOKED));
+        for t in [&alice, &w2, &other] {
+            assert_eq!(refused(t), None);
+        }
+        s.revoked = vec![format!("jti:{}", c.jti)];
+        let refused = |t: &str| s.verify(t, 1001).err().map(|e| e.0);
+        for t in [&alice, &w1, &sub, &w2] {
+            assert_eq!(refused(t), Some(error_code::TOKEN_REVOKED));
+        }
+        // Another login of the same name is another token.
+        assert_eq!(refused(&other), None);
+    }
+
+    /// Servers from before `ancestors` read the claims with this type.
+    #[test]
+    fn the_ancestors_claim_is_optional_both_ways() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Before {
+            kid: String,
+            sub: String,
+            role: Role,
+            kind: TokenKind,
+            #[serde(default)]
+            author: Option<String>,
+            iat: i64,
+            exp: i64,
+            jti: String,
+            #[serde(default)]
+            review: bool,
+            #[serde(default)]
+            gh: Option<String>,
+            #[serde(default)]
+            grants: Option<ClaimGrants>,
+            #[serde(default)]
+            fr: bool,
+        }
+        let s = setup(&[]);
+        let (_, c) = human(&s, "alice", 1000);
+        let child = s
+            .delegate(&p(&c), "w1", &SpawnAsk::default(), 1000, false)
+            .unwrap();
+        let text = serde_json::to_string(&child).unwrap();
+        assert!(text.contains("\"ancestors\""), "{text}");
+        let before: Before = serde_json::from_str(&text).unwrap();
+        assert_eq!((before.sub, before.jti), (child.sub, child.jti));
+        // A token with nothing above it is written as it always was, and
+        // one without the claim has no ancestors.
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(!text.contains("ancestors"), "{text}");
+        let back = s.verify(&s.issue(&c).unwrap(), 1001).unwrap();
+        assert!(back.ancestors.is_empty());
+    }
+
+    #[test]
     fn expiry_revocation_and_file_names_are_enforced() {
         let s = setup(&["alice/bad", "bob"]);
         let (t, c) = human(&s, "alice", 1000);
@@ -1054,6 +1141,7 @@ mod tests {
             expires: None,
             lineage: vec!["orch".into()],
             jti: None,
+            ancestors: Vec::new(),
         };
         let c = s
             .delegate(
