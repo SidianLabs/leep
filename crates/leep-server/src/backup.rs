@@ -884,11 +884,77 @@ pub fn pool_dir(snapshot_dir: &Path) -> PathBuf {
         .map_or_else(|| PathBuf::from(BLOBS_DIR), |p| p.join(BLOBS_DIR))
 }
 
+/// A passed `backup-verify`, kept beside the manifest (which is sealed and
+/// never rewritten), so `restore` accepts a snapshot whose own check was
+/// skipped or failed.
+pub const VERIFIED_FILE: &str = "verified.json";
+pub const VERIFIED_FORMAT: u32 = 1;
+/// Far more than a record takes.
+const VERIFIED_MAX_BYTES: u64 = 64 << 10;
+/// [`Verified::blobs_location`] of the backup's own pool, wherever the
+/// backup directory is copied to.
+pub const POOL_LOCATION: &str = "pool";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verified {
+    pub format: u32,
+    pub leep_version: String,
+    /// Unix seconds when the check passed.
+    pub verified_at: i64,
+    /// The metadata file that was checked; a record of another is ignored.
+    pub meta_blake3: String,
+    /// The blobs it was checked against: proof for these only.
+    pub blobs_location: String,
+    pub rehash: bool,
+}
+
+/// How a blob store URL is named in [`Verified`].
+pub fn blobs_location(snapshot_dir: &Path, url: &str) -> String {
+    let url = url.trim_end_matches('/');
+    if url == format!("file://{}", pool_dir(snapshot_dir).display()) {
+        POOL_LOCATION.into()
+    } else {
+        url.into()
+    }
+}
+
+/// The record of a passed `backup-verify` of exactly this snapshot, if one
+/// is readable. Anything else counts as none: `restore` then asks for one.
+fn read_verified(dir: &Path, m: &Manifest) -> Option<Verified> {
+    use std::io::Read;
+    let file = std::fs::File::open(dir.join(VERIFIED_FILE)).ok()?;
+    let mut text = String::new();
+    file.take(VERIFIED_MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > VERIFIED_MAX_BYTES {
+        return None;
+    }
+    let v: Verified = serde_json::from_str(&text).ok()?;
+    (v.format == VERIFIED_FORMAT && v.meta_blake3 == m.meta_blake3).then_some(v)
+}
+
+/// Remove the record of an earlier pass, if there is one.
+fn withdraw_verified(dir: &Path) -> Result<()> {
+    let path = dir.join(VERIFIED_FILE);
+    match std::fs::remove_file(&path) {
+        Ok(()) => leep_core::fsync::sync_dir(dir).map_err(storage),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(Error::Storage(format!(
+            "cannot remove the earlier pass recorded in {}: {e}. Nothing was checked: `restore` \
+             would go on accepting the snapshot by that record if this check failed",
+            path.display()
+        ))),
+    }
+}
+
 pub struct VerifyBackupOptions {
     pub from: PathBuf,
     pub snapshot: Option<String>,
     /// Blobs to check against, normally the backup's pool.
     pub blobs: Arc<dyn BlobStore>,
+    /// Their name in the record ([`blobs_location`]).
+    pub blobs_location: String,
     pub rehash: bool,
     pub max_problems: usize,
 }
@@ -896,19 +962,44 @@ pub struct VerifyBackupOptions {
 pub struct VerifyBackupOutcome {
     pub manifest: Manifest,
     pub report: integrity::VerifyReport,
+    /// Why a pass could not be recorded (a read-only medium, say). The
+    /// backup is good all the same.
+    pub not_recorded: Option<String>,
 }
 
 /// Check a sealed snapshot without restoring it: the metadata file matches
 /// its manifest and every blob it references is in `blobs` (and, with
-/// `rehash`, holds the right bytes).
+/// `rehash`, holds the right bytes). A pass is recorded for `restore`. The
+/// record of an earlier one goes before the check starts, so neither a
+/// failure nor a run that is killed leaves it standing.
 pub async fn verify_backup(
     opts: VerifyBackupOptions,
     progress: &dyn Progress,
 ) -> Result<VerifyBackupOutcome> {
     let (dir, manifest) = find_snapshot(&opts.from, opts.snapshot.as_deref())?;
     let file = check_snapshot_file(&dir, &manifest).await?;
+    withdraw_verified(&dir)?;
     let report = closure_check(&file, opts.blobs, opts.rehash, opts.max_problems, progress).await?;
-    Ok(VerifyBackupOutcome { manifest, report })
+    let mut not_recorded = None;
+    if report.ok() {
+        let v = Verified {
+            format: VERIFIED_FORMAT,
+            leep_version: env!("CARGO_PKG_VERSION").into(),
+            verified_at: leep_core::store::unix_now(),
+            meta_blake3: manifest.meta_blake3.clone(),
+            blobs_location: opts.blobs_location,
+            rehash: opts.rehash,
+        };
+        let json = serde_json::to_vec_pretty(&v).map_err(storage)?;
+        not_recorded = write_atomically(&dir.join(VERIFIED_FILE), &json)
+            .err()
+            .map(|e| e.to_string());
+    }
+    Ok(VerifyBackupOutcome {
+        manifest,
+        report,
+        not_recorded,
+    })
 }
 
 pub struct RestoreOptions {
@@ -922,6 +1013,8 @@ pub struct RestoreOptions {
     /// Blobs to restore from, normally the backup's pool; `None` when the
     /// backup holds none (`--no-blobs`) and the caller gave no source.
     pub source_blobs: Option<Arc<dyn BlobStore>>,
+    /// Their name in a `backup-verify` record ([`blobs_location`]).
+    pub source_location: String,
     /// Packs in the backup, copied whole when the target keeps packs too.
     /// A backup taken before packs were copied holds none; its objects are
     /// all loose and restore as before.
@@ -932,7 +1025,8 @@ pub struct RestoreOptions {
     /// Allow a non-empty blob store when the metadata store is empty, to
     /// continue a restore that was interrupted.
     pub resume: bool,
-    /// Restore a snapshot whose closure check found problems.
+    /// Restore a snapshot whose closure check failed or was skipped, and
+    /// that no `backup-verify` passed since.
     pub accept_failed_check: bool,
     /// Run the closure check on the restored stores.
     pub check: bool,
@@ -948,6 +1042,38 @@ pub struct RestoreOutcome {
     pub imported: snapshot::ImportInfo,
     pub report: Option<integrity::VerifyReport>,
     pub elapsed_secs: f64,
+}
+
+/// Why `restore` refuses a snapshot nothing proves complete, and the ways on.
+fn unproven(m: &Manifest, v: Option<&Verified>, source: &str) -> String {
+    let why = if m.check.mode == "skipped" {
+        "this snapshot's closure check was skipped (backup --no-check), so nothing shows that a \
+         restore from it would verify"
+            .to_string()
+    } else {
+        format!(
+            "this snapshot's closure check failed ({} problem(s){}); a restore from it would not \
+             verify",
+            m.check.problems,
+            m.check
+                .first_problems
+                .first()
+                .map(|p| format!(": {p}"))
+                .unwrap_or_default()
+        )
+    };
+    let elsewhere = v.map_or_else(String::new, |v| {
+        format!(
+            " backup-verify passed against other blobs ({}, not {source}; the two are compared as \
+             text, so run it again with the same --blobs-from as restore).",
+            v.blobs_location
+        )
+    });
+    format!(
+        "{why}.{elsewhere} Run `leep-server backup-verify` with the same --from, --snapshot and \
+         --blobs-from, which lets restore accept the snapshot if it passes; restore an earlier \
+         snapshot; or pass --accept-failed-check"
+    )
 }
 
 /// Restore a snapshot into empty stores.
@@ -968,22 +1094,31 @@ pub async fn restore(opts: RestoreOptions, progress: Arc<dyn Progress>) -> Resul
         manifest.counts.refs
     ));
     if !manifest.check.ok && !opts.accept_failed_check {
-        return Err(Error::Invalid(format!(
-            "this snapshot's closure check {} ({} problem(s){}); a restore from it would not \
-             verify. Restore an earlier snapshot, or pass --accept-failed-check",
-            if manifest.check.mode == "skipped" {
-                "was skipped"
-            } else {
-                "failed"
-            },
-            manifest.check.problems,
-            manifest
-                .check
-                .first_problems
-                .first()
-                .map(|p| format!(": {p}"))
-                .unwrap_or_default()
-        )));
+        match read_verified(&dir, &manifest) {
+            // The record says what the blobs held then, not now, and nothing
+            // before the check of the restored stores looks for a missing one.
+            Some(v) if v.blobs_location == opts.source_location && !opts.check => {
+                return Err(Error::Invalid(format!(
+                    "this snapshot's own closure check was skipped or failed, and the \
+                     backup-verify that passed at {} says nothing about blobs lost since, so \
+                     --no-check would leave that unseen. Restore without --no-check, or pass \
+                     --accept-failed-check too",
+                    utc_stamp(v.verified_at)
+                )))
+            }
+            Some(v) if v.blobs_location == opts.source_location => progress.info(&format!(
+                "restore: this snapshot passed backup-verify at {}; the restored stores are \
+                 checked again",
+                utc_stamp(v.verified_at)
+            )),
+            other => {
+                return Err(Error::Invalid(unproven(
+                    &manifest,
+                    other.as_ref(),
+                    &opts.source_location,
+                )))
+            }
+        }
     }
     let file = check_snapshot_file(&dir, &manifest).await?;
     if opts.concurrency == 0 {

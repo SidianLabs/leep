@@ -395,8 +395,12 @@ What operators should know:
   what is above them (they stay reachable by name only until they expire, a
   day by default, 30 at most), and when it verifies a token it ignores the
   record.
-- An id does not yet end the review verdicts already stored by the tokens
-  below it: they count until those tokens expire. List the name to end them.
+- For review verdicts already stored, the server holds one token for each
+  name: of those the name has reviewed with, the one that expires last. An id
+  ends the name's verdicts only when it is that token's, or the id of one
+  above it. To be sure of ending a name's verdicts, list the name. Do so too
+  while any server that stores or judges reviews is older than this version:
+  it neither records nor reads what is above a token.
 - Keep the signing key (`signing_key_file`) readable by the server's account
   only: `chmod 600`, or 640 for a mounted secret. The server warns at start
   and on reload when the file's permissions let other accounts read or write
@@ -407,10 +411,13 @@ What operators should know:
   (401 `token_revoked`); narrowing its `refs` or `paths` narrows them all.
 - `refs` and `paths` on any entry, delegated or not, are enforced at land,
   ref moves and checks posts (403 `out_of_scope`). A path scope applies to
-  changesets the identity or its descendants created, and to those any other
-  identity under the same root created until a ref holds them (ADR 0126). It
-  does not apply to other history the identity merely carries, or to work of
-  another root.
+  changesets any identity under the same root created, and to merges among
+  them, which must be clean outside the scope (ADR 0126). It does not apply
+  to work of another root, or to what the target ref already holds. Unless a
+  land policy applies to the target, it does not apply to what the default
+  ref holds either.
+- Give a release ref a land policy (`--protect-ref`) if a path scope is meant
+  to hold on it: without one, what the default ref holds may be landed there.
 - A child with `"review": true` (only if its parent may review) is a
   reviewer while it lives, provided its root entry may write, review and
   spawn. Tokens-file names may not contain `/`.

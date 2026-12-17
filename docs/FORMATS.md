@@ -38,6 +38,7 @@ skill.
 | derived `review-v1` | — | `MetaStore.derived`, key = `Hash::of_object("review", changeset_id ‖ reviewer name utf-8)`, value = postcard `Review { reviewer: String, verdict: Verdict, comment: String, timestamp: i64 }` (`leep_core::review`); `Verdict` is `Approve` (variant 0), `Reject` (variant 1) or `Withdrawn` (variant 2, ADR 0063; a policy reads it as no review) |
 | derived `review-source-v1` | — | `MetaStore.derived`, key as `review-v1` is, value = postcard `ReviewSource { via: String, source: String, timestamp: i64 }` (`leep_core::review`): the token that posted a review and its `source` string (ADR 0063); written before the review it describes, replaced by a later direct post |
 | derived `delegated-reviewer-v1` | — | `MetaStore.derived`, key = `Hash::of_object("delegated-reviewer", name)`, value = postcard `DelegatedReviewer { name: String, expires: i64, jti: String }` (`leep_core::review`): a delegated identity that posted a review with a token holding the `review` grant, that token's expiry and id (ADR 0119); a later post replaces it only with a later expiry, and it is removed once the token has been expired for a day |
+| derived `delegated-reviewer-ancestors-v1` | — | `MetaStore.derived`, key = `Hash::of_object("delegated-reviewer-ancestors", jti)`, value = postcard `DelegatedAncestors { jti: String, expires: i64, ancestors: Vec<String> }` (`leep_core::review`): the ids of the signed tokens above the token `jti`, root first, at most 8 (more do not decode), which posted a review (ADR 0119); written before the `delegated-reviewer-v1` row naming that `jti`, never changed, removed once the token has been expired for a day, and absent when there are none or when an older server stored the review. Older servers ignore the kind |
 | derived `created-by-v1` | — | `MetaStore.derived`, key = changeset id, value = postcard `CreatedBy { principal: String, timestamp: i64 }` (`leep_core::review_request`): the token that first stored the changeset and when, by the server's clock; written by `POST /v1/changesets` with authentication only in the store write that inserts the changeset, never for one already stored, never replaced (ADR 0086) |
 | derived `check-v1` | — | `MetaStore.derived`, key = `Hash::of_object("check", changeset_id ‖ check name utf-8)`, value = postcard `Check { check: String, outcome: Outcome, by: String, url: String, summary: String, timestamp: i64 }` (`leep_core::check`); `Outcome` is `Pass` (variant 0) or `Fail` (variant 1), append only; the newest result of one check on one changeset, last write wins; `by` is the posting token, never a body field (ADR 0091) |
 | derived `rebased-origin-v1` | — | `MetaStore.derived`, key = rebased copy id, value = 32 raw bytes (id it was rebased from); written by `Repo::rebase` |
@@ -2018,6 +2019,7 @@ Nothing persisted by the server or sent over `/v1` changes.
 <dir>/blobs/packs/...                     packs copied whole from a packed source (ADR 0039): the "Packs" layout above
 <dir>/snapshots/<name>/meta.db            metadata snapshot
 <dir>/snapshots/<name>/manifest.json      written last, atomically; a snapshot without one does not exist
+<dir>/snapshots/<name>/verified.json      the last `backup-verify` that passed, if any
 ```
 `name` is the UTC time the run started, `YYYYMMDDTHHMMSSZ` (or `--name`).
 
@@ -2057,9 +2059,27 @@ work on a scratch copy.
 | `check` | `mode` (`closure`, `closure+rehash`, `skipped`), `ok`, `changesets`, `tree_nodes`, `blobs_checked`, `blobs_rehashed`, `problems`, `first_problems` |
 | `elapsed_secs` | wall time of the run |
 
-A snapshot restores when `check.ok` is true (or `--accept-failed-check`), its
-`meta.db` matches `meta_blake3`, and the blob pool holds every blob its
-changesets need. Adding a manifest field is additive; changing the meaning of
+`verified.json` (UTF-8 JSON, written atomically; readers ignore unknown fields
+and treat a file they cannot read, or with another `format`, as absent):
+
+| Field | Meaning |
+|---|---|
+| `format` | `1` |
+| `leep_version`, `verified_at` | writer version, unix seconds when the check passed |
+| `meta_blake3` | the manifest's, at the time; a record for another file is ignored |
+| `blobs_location` | the blobs checked: `pool` for the backup's own `blobs/`, else the `--blobs-from` URL without trailing slashes |
+| `rehash` | whether the blobs' bytes were hashed too |
+
+`backup-verify` deletes it before it checks, and writes it again only after a
+pass. Binaries from before it ignore it. The sealed manifest is never rewritten.
+
+`restore` accepts a snapshot when its `meta.db` matches `meta_blake3` and
+`check.ok` is true, or a `verified.json` names that `meta_blake3` and the blobs
+being restored from, or it is given `--accept-failed-check`. Both `check` and
+`verified.json` say what the blobs held when they were written. `restore` does
+not look for missing blobs before it loads the metadata; it hashes every blob it
+copies, and its check of the restored stores then finds a missing one. So it
+refuses `--no-check` when only `verified.json` vouches for the snapshot. Adding a manifest field is additive; changing the meaning of
 an existing one needs a new `format`.
 
 ## Page cursors (additive API fields, no persisted change)
