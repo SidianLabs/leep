@@ -10,7 +10,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 use bytes::Bytes;
-use leep_core::api::{LandResponse, MergeRequest, MergeResponse, RebaseOntoResponse, ReviewEntry};
+use leep_core::api::{
+    CheckEntry, LandResponse, MergeRequest, MergeResponse, PostCheckRequest, RebaseOntoResponse,
+    ReviewEntry,
+};
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
 use leep_core::review::{Review, ReviewSource, Verdict};
 use leep_core::{
@@ -18,11 +21,14 @@ use leep_core::{
 };
 use leep_derive::Repo;
 use leep_git::mirror::export::{CommitStyle, Exporter};
-use leep_git::mirror::github::{GhReview, GitHubApi, GitHubConfig, Pull};
+use leep_git::mirror::github::{
+    AgentIdentity, GhCheck, GhCheckState, GhReview, GitHubApi, GitHubConfig, Identities, NewPull,
+    Pull,
+};
 use leep_git::mirror::map::Map;
 use leep_git::mirror::{
-    self, Cas, Config, LandOutcome, LandState, Leep, MergeOutcome, OnDivergence, Primary, RefSpec,
-    RefState, ReplayOutcome,
+    self, Cas, CheckPost, Config, LandOutcome, LandState, Leep, MergeOutcome, OnDivergence,
+    Primary, RefSpec, RefState, ReplayOutcome,
 };
 use leep_git::{export, import, ExportOptions, ImportOptions};
 
@@ -90,6 +96,12 @@ struct Local {
     posted: std::sync::Mutex<Vec<(ChangesetId, String, Verdict)>>,
     /// Fail every `post_review` once this many have been posted.
     fail_posts_after: std::sync::Mutex<Option<usize>>,
+    /// Checks posted, newest per (changeset, name), as the server keeps them.
+    checks: std::sync::Mutex<BTreeMap<(ChangesetId, String), CheckEntry>>,
+    /// Check names the mirror's token may post (its `checks` grant).
+    check_grant: std::sync::Mutex<Vec<String>>,
+    /// Every accepted check post, oldest first.
+    check_posts: std::sync::Mutex<u32>,
 }
 
 impl Local {
@@ -115,6 +127,9 @@ impl Local {
             reviewers: std::sync::Mutex::new(vec!["alice".into(), "bob".into()]),
             posted: std::sync::Mutex::new(Vec::new()),
             fail_posts_after: std::sync::Mutex::new(None),
+            checks: Default::default(),
+            check_grant: Default::default(),
+            check_posts: Default::default(),
         }
     }
 
@@ -420,6 +435,39 @@ impl Leep for Local {
             .push((id, reviewer.into(), verdict));
         Ok(())
     }
+
+    fn checks(&self, id: ChangesetId) -> Result<Vec<CheckEntry>> {
+        Ok(self
+            .checks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((c, _), _)| *c == id)
+            .map(|(_, e)| e.clone())
+            .collect())
+    }
+
+    fn post_check(&self, id: ChangesetId, req: &PostCheckRequest) -> Result<CheckPost> {
+        if !self.check_grant.lock().unwrap().contains(&req.check) {
+            return Ok(CheckPost::Refused(format!(
+                "token \"mirror\" may not post check {:?}",
+                req.check
+            )));
+        }
+        *self.check_posts.lock().unwrap() += 1;
+        self.checks.lock().unwrap().insert(
+            (id, req.check.clone()),
+            CheckEntry {
+                check: req.check.clone(),
+                outcome: req.outcome,
+                by: "mirror".into(),
+                url: req.url.clone(),
+                summary: req.summary.clone(),
+                timestamp: 1,
+            },
+        );
+        Ok(CheckPost::Posted)
+    }
 }
 
 /// GitHub as a map: pull requests by branch and reviews by number.
@@ -429,6 +477,16 @@ struct FakeGitHub {
     reviews: std::sync::Mutex<BTreeMap<u64, Vec<GhReview>>>,
     /// Fail every call while set.
     down: std::sync::Mutex<bool>,
+    /// Pull requests closed, by branch, newest last.
+    closed: std::sync::Mutex<Vec<(String, Pull)>>,
+    /// Comments left on pull requests, by number.
+    comments: std::sync::Mutex<Vec<(u64, String)>>,
+    /// Pull requests created or edited through the API.
+    writes: std::sync::Mutex<u32>,
+    /// Check runs and statuses by commit.
+    commit_checks: std::sync::Mutex<BTreeMap<String, Vec<GhCheck>>>,
+    /// The bare repository GitHub serves, for the head of a branch.
+    remote: std::sync::Mutex<Option<std::path::PathBuf>>,
 }
 
 impl FakeGitHub {
@@ -439,6 +497,8 @@ impl FakeGitHub {
                 number,
                 head_sha: head_sha.into(),
                 base_branch: base.into(),
+                title: "opened by a person".into(),
+                body: String::new(),
             },
         );
     }
@@ -461,7 +521,125 @@ impl FakeGitHub {
 /// The mirror's handle on a [`FakeGitHub`] the test keeps editing.
 struct SharedGitHub(Arc<FakeGitHub>);
 
+impl FakeGitHub {
+    fn check(&self, sha: &str, name: &str, state: GhCheckState) {
+        let mut all = self.commit_checks.lock().unwrap();
+        let list = all.entry(sha.into()).or_default();
+        list.retain(|c| c.name != name);
+        list.push(GhCheck {
+            name: name.into(),
+            state,
+            url: format!("https://ci.example/{name}"),
+            summary: "done".into(),
+        });
+    }
+
+    /// The branch's commit, as GitHub shows a pull request's head.
+    fn head(&self, branch: &str) -> String {
+        match &*self.remote.lock().unwrap() {
+            Some(dir) => {
+                let out = git_output(dir, &["rev-parse", &format!("refs/heads/{branch}")]);
+                if out.status.success() {
+                    String::from_utf8_lossy(&out.stdout).trim().to_string()
+                } else {
+                    String::new()
+                }
+            }
+            None => String::new(),
+        }
+    }
+
+    fn pull(&self, branch: &str) -> Option<Pull> {
+        self.pulls.lock().unwrap().get(branch).cloned()
+    }
+
+    /// A person closes the pull request on GitHub.
+    fn close_by_hand(&self, branch: &str) {
+        let mut p = self.pulls.lock().unwrap().remove(branch).unwrap();
+        p.head_sha = self.head(branch);
+        self.closed.lock().unwrap().push((branch.into(), p));
+    }
+}
+
 impl GitHubApi for SharedGitHub {
+    fn closed_pulls(&self, _: &str, _: &str, branch: &str) -> Result<Vec<Pull>> {
+        Ok(self
+            .0
+            .closed
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .filter(|(b, _)| b == branch)
+            .map(|(_, p)| p.clone())
+            .collect())
+    }
+
+    fn create_pull(&self, _: &str, _: &str, new: &NewPull) -> Result<Pull> {
+        let mut pulls = self.0.pulls.lock().unwrap();
+        assert!(
+            !pulls.contains_key(&new.branch),
+            "a second open pull request"
+        );
+        let number = 100 + *self.0.writes.lock().unwrap() as u64;
+        *self.0.writes.lock().unwrap() += 1;
+        let head = self.0.head(&new.branch);
+        let p = Pull {
+            number,
+            head_sha: head,
+            base_branch: new.base.clone(),
+            title: new.title.clone(),
+            body: new.body.clone(),
+        };
+        pulls.insert(new.branch.clone(), p.clone());
+        Ok(p)
+    }
+
+    fn update_pull(&self, _: &str, _: &str, number: u64, title: &str, body: &str) -> Result<()> {
+        *self.0.writes.lock().unwrap() += 1;
+        let mut pulls = self.0.pulls.lock().unwrap();
+        let p = pulls.values_mut().find(|p| p.number == number).unwrap();
+        p.title = title.into();
+        p.body = body.into();
+        Ok(())
+    }
+
+    fn close_pull(&self, _: &str, _: &str, number: u64, comment: &str) -> Result<()> {
+        self.0
+            .comments
+            .lock()
+            .unwrap()
+            .push((number, comment.into()));
+        let mut pulls = self.0.pulls.lock().unwrap();
+        let branch = pulls
+            .iter()
+            .find(|(_, p)| p.number == number)
+            .map(|(b, _)| b.clone())
+            .unwrap();
+        let mut p = pulls.remove(&branch).unwrap();
+        // Read before the branch is deleted, as GitHub keeps it.
+        let h = self.0.head(&branch);
+        if !h.is_empty() {
+            p.head_sha = h;
+        }
+        self.0.closed.lock().unwrap().push((branch, p));
+        Ok(())
+    }
+
+    fn commit_checks(&self, _: &str, _: &str, sha: &str) -> Result<Vec<GhCheck>> {
+        if *self.0.down.lock().unwrap() {
+            anyhow::bail!("GitHub answered 503");
+        }
+        Ok(self
+            .0
+            .commit_checks
+            .lock()
+            .unwrap()
+            .get(sha)
+            .cloned()
+            .unwrap_or_default())
+    }
+
     fn open_pull(&self, _: &str, _: &str, branch: &str) -> Result<Option<Pull>> {
         if *self.0.down.lock().unwrap() {
             anyhow::bail!("GitHub answered 503");
@@ -2330,6 +2508,12 @@ fn github_config(f: &Fixture) -> Config {
                 ("ada".to_string(), "alice".to_string()),
                 ("grace".to_string(), "bob".to_string()),
             ]),
+            reviews: true,
+            pulls: false,
+            pull_base: "main".into(),
+            checks: false,
+            check_prefix: "github.".into(),
+            identities: false,
             token: None,
             api_url: String::new(),
         }),
@@ -2618,4 +2802,313 @@ fn a_mirror_with_another_style_refuses_to_start() {
         .err()
         .expect("refused");
     assert!(err.to_string().contains("second commit id"), "{err}");
+}
+
+/// Delegated identities as a list the test edits.
+#[derive(Default)]
+struct FakeIdentities(std::sync::Mutex<Vec<AgentIdentity>>);
+
+struct SharedIdentities(Arc<FakeIdentities>);
+
+impl Identities for SharedIdentities {
+    fn agents(&self) -> Result<Vec<AgentIdentity>> {
+        Ok(self.0 .0.lock().unwrap().clone())
+    }
+}
+
+fn sync_config(f: &Fixture, pulls: bool, checks: bool) -> Config {
+    let mut c = prefix_config(f, false);
+    c.github = Some(GitHubConfig {
+        owner: "acme".into(),
+        repo: "app".into(),
+        users: BTreeMap::new(),
+        reviews: false,
+        pulls,
+        pull_base: "main".into(),
+        checks,
+        check_prefix: "github.".into(),
+        identities: false,
+        token: None,
+        api_url: String::new(),
+    });
+    c
+}
+
+fn fake_github(f: &Fixture) -> Arc<FakeGitHub> {
+    let gh = Arc::new(FakeGitHub::default());
+    *gh.remote.lock().unwrap() = Some(f.remote.clone());
+    gh
+}
+
+fn pull_counts(m: &mirror::Mirror, leep_ref: &str) -> mirror::status::GitHubPullCounts {
+    let s = m.status.lock().unwrap();
+    s.refs
+        .iter()
+        .find(|r| r.leep_ref == leep_ref)
+        .map(|r| r.github_pulls.clone())
+        .unwrap_or_default()
+}
+
+#[test]
+fn github_pulls_are_opened_kept_up_to_date_and_closed_on_landing() {
+    let f = fixture();
+    let leep = Local::new();
+    let (_, r1) = main_and_review(&leep, "review/git-a");
+    let gh = fake_github(&f);
+    let mut m = mirror::Mirror::open(sync_config(&f, true, false), &leep).unwrap();
+    m.set_github(Box::new(SharedGitHub(gh.clone())));
+    assert!(m.run_once());
+
+    let p = gh.pull("review/git-a").expect("a pull request");
+    assert_eq!(p.base_branch, "main");
+    assert_eq!(p.title, "review work");
+    let short: String = r1.to_string().chars().take(12).collect();
+    assert!(
+        p.body.contains(&format!("`{short}` review work")),
+        "{}",
+        p.body
+    );
+    assert!(p.body.contains("<!-- leep-mirror ref=review/git-a -->"));
+    assert_eq!(
+        p.head_sha,
+        remote_head(&f, "refs/heads/review/git-a").unwrap()
+    );
+    assert_eq!(pull_counts(&m, "review/git-a").opened, 1);
+    assert_eq!(
+        m.status
+            .lock()
+            .unwrap()
+            .refs
+            .iter()
+            .find(|r| r.leep_ref == "review/git-a")
+            .unwrap()
+            .pull_request,
+        Some(p.number)
+    );
+    // Main gets none: it is no prefix ref.
+    assert!(gh.pull("main").is_none());
+    // Nothing changed: nothing written.
+    assert!(m.run_once());
+    assert_eq!(*gh.writes.lock().unwrap(), 1);
+
+    // More work on the ref: the body lists the whole stack, the title stays
+    // the oldest changeset's subject.
+    let r2 = leep.native(
+        vec![r1],
+        "address review\n\nwhy it changed",
+        vec![leep.file("r", "r2\n", FileKind::Regular)],
+    );
+    leep.set_ref("review/git-a", r2);
+    assert!(m.run_once());
+    let p2 = gh.pull("review/git-a").unwrap();
+    assert_eq!(p2.number, p.number);
+    assert_eq!(p2.title, "review work");
+    assert!(p2.body.contains("address review"), "{}", p2.body);
+    assert!(
+        p2.body.find(&short) < p2.body.find("address review"),
+        "oldest first"
+    );
+    assert_eq!(pull_counts(&m, "review/git-a").updated, 1);
+
+    // A pull request a person opened is theirs: never edited or closed.
+    leep.set_ref("review/git-b", r1);
+    assert!(m.run_once());
+    gh.close_by_hand("review/git-b");
+    gh.open("review/git-b", 9, "x", "main");
+    // Main takes r1: review/git-a's body now lists only r2.
+    leep.set_ref("main", r1);
+    assert!(m.run_once());
+    assert_eq!(gh.pull("review/git-b").unwrap().title, "opened by a person");
+    let body = gh.pull("review/git-a").unwrap().body;
+    assert!(!body.contains(&short), "{body}");
+    let writes = *gh.writes.lock().unwrap();
+
+    // review/git-a landed (main fast-forwards to its head): closed with a
+    // comment, and not opened again.
+    leep.set_ref("main", r2);
+    assert!(m.run_once());
+    assert!(gh.pull("review/git-a").is_none());
+    let comments = gh.comments.lock().unwrap().clone();
+    assert!(
+        comments
+            .iter()
+            .any(|(n, c)| *n == p.number && c.starts_with("Landed in Leep")),
+        "{comments:?}"
+    );
+    assert_eq!(pull_counts(&m, "review/git-a").closed, 1);
+    assert!(m.run_once());
+    assert!(gh.pull("review/git-a").is_none());
+    assert_eq!(*gh.writes.lock().unwrap(), writes);
+}
+
+#[test]
+fn a_pull_request_closed_by_hand_waits_for_the_ref_to_move_and_goes_with_the_ref() {
+    let f = fixture();
+    let leep = Local::new();
+    let (_, r1) = main_and_review(&leep, "review/git-a");
+    let gh = fake_github(&f);
+    let mut m = mirror::Mirror::open(sync_config(&f, true, false), &leep).unwrap();
+    m.set_github(Box::new(SharedGitHub(gh.clone())));
+    assert!(m.run_once());
+    let first = gh.pull("review/git-a").unwrap().number;
+
+    gh.close_by_hand("review/git-a");
+    assert!(m.run_once());
+    assert!(
+        gh.pull("review/git-a").is_none(),
+        "not reopened at the same commit"
+    );
+
+    let r2 = leep.native(
+        vec![r1],
+        "try again",
+        vec![leep.file("r", "r2\n", FileKind::Regular)],
+    );
+    leep.set_ref("review/git-a", r2);
+    assert!(m.run_once());
+    let second = gh
+        .pull("review/git-a")
+        .expect("opened again once the ref moved");
+    assert_ne!(second.number, first);
+
+    // Deleted in Leep without landing: the branch and the pull request go.
+    leep.delete_ref("review/git-a");
+    assert!(m.run_once());
+    assert_eq!(remote_head(&f, "refs/heads/review/git-a"), None);
+    assert!(gh.pull("review/git-a").is_none());
+    let comments = gh.comments.lock().unwrap().clone();
+    assert!(
+        comments
+            .iter()
+            .any(|(n, c)| *n == second.number && c.contains("deleted without landing")),
+        "{comments:?}"
+    );
+}
+
+#[test]
+fn github_checks_on_a_pushed_commit_become_leep_checks_on_its_changeset() {
+    let f = fixture();
+    let leep = Local::new();
+    let (c1, r1) = main_and_review(&leep, "review/git-a");
+    let gh = fake_github(&f);
+    *leep.check_grant.lock().unwrap() =
+        vec!["github.unit-tests".to_string(), "github.lint".to_string()];
+    let mut m = mirror::Mirror::open(sync_config(&f, false, true), &leep).unwrap();
+    m.set_github(Box::new(SharedGitHub(gh.clone())));
+    assert!(m.run_once());
+    let main = remote_head(&f, "refs/heads/main").unwrap();
+    let review = remote_head(&f, "refs/heads/review/git-a").unwrap();
+
+    gh.check(&main, "Unit tests", GhCheckState::Pass);
+    gh.check(&main, "lint", GhCheckState::Pending);
+    gh.check(&main, "Deploy preview", GhCheckState::Fail);
+    gh.check(&review, "Unit tests", GhCheckState::Fail);
+    assert!(m.run_once());
+    let on = |id| {
+        leep.checks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((c, _), _)| *c == id)
+            .map(|((_, n), e)| (n.clone(), e.outcome))
+            .collect::<Vec<_>>()
+    };
+    use leep_core::check::Outcome;
+    assert_eq!(
+        on(c1),
+        vec![("github.unit-tests".to_string(), Outcome::Pass)]
+    );
+    assert_eq!(
+        on(r1),
+        vec![("github.unit-tests".to_string(), Outcome::Fail)]
+    );
+    {
+        let s = m.status.lock().unwrap();
+        let st = s.refs.iter().find(|r| r.leep_ref == "main").unwrap();
+        assert_eq!(st.github_checks.passed, 1);
+        assert_eq!(st.github_checks.refused, 1, "deploy preview is not granted");
+        let metrics = mirror::status::render_metrics(&s);
+        assert!(
+            metrics.contains("leep_mirror_github_checks_total{ref=\"main\",result=\"refused\"} 1"),
+            "{metrics}"
+        );
+    }
+    // The same answers again: nothing posted, the refusal not retried yet.
+    let posts = *leep.check_posts.lock().unwrap();
+    assert!(m.run_once());
+    assert_eq!(*leep.check_posts.lock().unwrap(), posts);
+    assert_eq!(
+        m.status
+            .lock()
+            .unwrap()
+            .refs
+            .iter()
+            .find(|r| r.leep_ref == "main")
+            .unwrap()
+            .github_checks
+            .refused,
+        1
+    );
+
+    // A re-run that passes, and lint finishing, are posted.
+    gh.check(&review, "Unit tests", GhCheckState::Pass);
+    gh.check(&main, "lint", GhCheckState::Fail);
+    assert!(m.run_once());
+    assert_eq!(
+        on(r1),
+        vec![("github.unit-tests".to_string(), Outcome::Pass)]
+    );
+    assert!(on(c1).contains(&("github.lint".to_string(), Outcome::Fail)));
+    assert_eq!(*leep.check_posts.lock().unwrap(), posts + 2);
+}
+
+#[test]
+fn github_reviews_count_logins_mapped_by_delegated_identities() {
+    let f = fixture();
+    let leep = Local::new();
+    let (_, r1) = main_and_review(&leep, "review/git-a");
+    leep.reviewers
+        .lock()
+        .unwrap()
+        .push("mirror/people/grace".into());
+    let gh = fake_github(&f);
+    let ids = Arc::new(FakeIdentities::default());
+    let mut cfg = github_config(&f);
+    cfg.github.as_mut().unwrap().identities = true;
+    let mut m = mirror::Mirror::open(cfg, &leep).unwrap();
+    m.set_github(Box::new(SharedGitHub(gh.clone())));
+    m.set_identities(Box::new(SharedIdentities(ids.clone())));
+    assert!(m.run_once());
+    let sha = remote_head(&f, "refs/heads/review/git-a").unwrap();
+    gh.open("review/git-a", 7, &sha, "main");
+    gh.review(7, 1, "Linus", "APPROVED", &sha);
+    assert!(m.run_once());
+    assert_eq!(
+        leep.posted.lock().unwrap().len(),
+        0,
+        "Linus is mapped by nobody yet"
+    );
+
+    // An identity claims the login (GitHub logins ignore case); one that
+    // claims a login the file maps does not take it over.
+    ids.0.lock().unwrap().extend([
+        AgentIdentity {
+            name: "mirror/people/grace".into(),
+            github: Some("linus".into()),
+            ..Default::default()
+        },
+        AgentIdentity {
+            name: "mirror/people/impostor".into(),
+            github: Some("ada".into()),
+            ..Default::default()
+        },
+    ]);
+    gh.review(7, 2, "ada", "APPROVED", &sha);
+    assert!(m.run_once());
+    assert_eq!(
+        leep.review(r1, "mirror/people/grace").unwrap().verdict,
+        Verdict::Approve
+    );
+    assert_eq!(leep.review(r1, "alice").unwrap().verdict, Verdict::Approve);
+    assert_eq!(leep.review(r1, "mirror/people/impostor"), None);
 }

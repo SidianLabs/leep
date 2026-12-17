@@ -134,6 +134,26 @@ pub struct GitHubReviewCounts {
     pub unmapped: u64,
 }
 
+/// Pull requests the mirror opened, updated and closed for a prefix ref
+/// (`--github-pulls`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubPullCounts {
+    pub opened: u64,
+    pub updated: u64,
+    pub closed: u64,
+}
+
+/// GitHub check runs and commit statuses posted to Leep as checks on the
+/// ref's head changeset (`--github-checks`), by outcome; `refused` counts
+/// results the server would not take (usually a name the mirror token's
+/// `checks` grant does not list).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubCheckCounts {
+    pub passed: u64,
+    pub failed: u64,
+    pub refused: u64,
+}
+
 /// Land branches landed onto a ref.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandCounts {
@@ -238,6 +258,10 @@ pub struct RefStatus {
     pub pull_request: Option<u64>,
     #[serde(default)]
     pub github_reviews: GitHubReviewCounts,
+    #[serde(default)]
+    pub github_pulls: GitHubPullCounts,
+    #[serde(default)]
+    pub github_checks: GitHubCheckCounts,
 }
 
 /// A branch under a `--ref-prefix` that the mirror deleted on the remote
@@ -502,6 +526,44 @@ pub fn render_metrics(s: &Status) -> String {
             let _ = writeln!(
                 o,
                 "leep_mirror_github_reviews_total{{ref=\"{}\",result=\"{k}\"}} {v}",
+                esc(&r.leep_ref)
+            );
+        }
+    }
+    head(
+        &mut o,
+        "leep_mirror_github_pulls_total",
+        "counter",
+        "Pull requests the mirror opened, updated and closed for a prefix ref.",
+    );
+    for r in &s.refs {
+        for (k, v) in [
+            ("opened", r.github_pulls.opened),
+            ("updated", r.github_pulls.updated),
+            ("closed", r.github_pulls.closed),
+        ] {
+            let _ = writeln!(
+                o,
+                "leep_mirror_github_pulls_total{{ref=\"{}\",result=\"{k}\"}} {v}",
+                esc(&r.leep_ref)
+            );
+        }
+    }
+    head(
+        &mut o,
+        "leep_mirror_github_checks_total",
+        "counter",
+        "GitHub check runs and statuses posted to Leep as checks: passed, failed; refused counts results the server would not take.",
+    );
+    for r in &s.refs {
+        for (k, v) in [
+            ("passed", r.github_checks.passed),
+            ("failed", r.github_checks.failed),
+            ("refused", r.github_checks.refused),
+        ] {
+            let _ = writeln!(
+                o,
+                "leep_mirror_github_checks_total{{ref=\"{}\",result=\"{k}\"}} {v}",
                 esc(&r.leep_ref)
             );
         }
