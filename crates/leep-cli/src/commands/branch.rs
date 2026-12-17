@@ -14,10 +14,11 @@ use leep_core::refname::{self, is_tag, tag_ref, TAGS_PREFIX};
 use leep_core::ChangesetId;
 
 use super::{print_json, Ctx};
-use crate::error::{CliError, Result};
+use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{plural, short};
 use crate::materialize::{materialize, Stats};
-use crate::state::WorkCopy;
+use crate::snapshot::now_secs;
+use crate::state::{LeftBehind, WorkCopy, MAX_LEFT_BEHIND};
 
 #[derive(Args, Debug)]
 pub struct BranchArgs {
@@ -31,6 +32,10 @@ pub struct BranchArgs {
     /// Delete the branch even if it is not merged.
     #[arg(short = 'D')]
     pub force_delete: bool,
+    /// List the local commits a switch or checkout left on no branch, with
+    /// the command that returns to each.
+    #[arg(long, conflicts_with_all = ["name", "rev", "delete", "force_delete"])]
+    pub left: bool,
 }
 
 #[derive(Args, Debug)]
@@ -58,6 +63,9 @@ pub struct TagArgs {
 }
 
 pub fn branch(ctx: &Ctx, args: &BranchArgs) -> Result<i32> {
+    if args.left {
+        return list_left(ctx);
+    }
     let Some(name) = args.name.as_deref() else {
         if args.delete || args.force_delete || args.rev.is_some() {
             return Err(CliError::user("a branch name is required"));
@@ -135,6 +143,7 @@ fn switch_to(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
     };
     ctx.wc.config.target_ref = name.to_string();
     ctx.wc.save_config()?;
+    let note = left.and_then(|l| leave_behind(ctx, l, head, name, &old_target));
     if ctx.json {
         return print_json(&serde_json::json!({
             "target_ref": name, "base": head,
@@ -155,7 +164,7 @@ fn switch_to(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
             eprintln!("{} came along", plural(kept, "uncommitted change"));
         }
     }
-    if let Some(note) = left.and_then(|l| left_behind_note(ctx, l, head, name, &old_target)) {
+    if let Some(note) = note {
         eprintln!("{note}");
     }
     Ok(0)
@@ -207,6 +216,87 @@ fn missing_branch(ctx: &Ctx, name: &str) -> CliError {
         }
     }
     CliError::not_found(msg)
+}
+
+/// [`left_behind_note`], and remember `left` for `leep branch --left` when
+/// there is one. Best effort: the working copy has already moved.
+pub fn leave_behind(
+    ctx: &mut Ctx,
+    left: ChangesetId,
+    head: ChangesetId,
+    name: &str,
+    old_target: &str,
+) -> Option<String> {
+    let note = left_behind_note(ctx, left, head, name, old_target)?;
+    let list = &mut ctx.wc.state.left_behind;
+    list.retain(|l| l.id != left);
+    list.insert(
+        0,
+        LeftBehind {
+            id: left,
+            target_ref: old_target.to_string(),
+            timestamp: now_secs(),
+        },
+    );
+    list.truncate(MAX_LEFT_BEHIND);
+    let _ = ctx.wc.save_state();
+    Some(note)
+}
+
+/// The commits left behind that nothing has picked up since: not the base's
+/// history, nor that of the branch they were made for, nor a branch's head.
+fn list_left(ctx: &Ctx) -> Result<i32> {
+    let refs = ctx.client.refs()?.refs;
+    let mut out = Vec::new();
+    for l in &ctx.wc.state.left_behind {
+        let homes = [ctx.wc.state.base, refs.get(&l.target_ref).copied()];
+        if refs.values().any(|h| *h == l.id) {
+            continue;
+        }
+        // Swept from the server since, if it is not there.
+        let cs = match ctx.client.get_changeset(&l.id) {
+            Ok(info) => info.changeset,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let mut held = false;
+        for h in homes.into_iter().flatten() {
+            held = held || contained_in(ctx, l.id, h)?;
+        }
+        if !held {
+            let subject = cs.message.lines().next().unwrap_or("").to_string();
+            out.push((l, subject));
+        }
+    }
+    if ctx.json {
+        let left: Vec<_> = out
+            .iter()
+            .map(|(l, subject)| {
+                serde_json::json!({
+                    "id": l.id, "target_ref": l.target_ref,
+                    "timestamp": l.timestamp, "subject": subject
+                })
+            })
+            .collect();
+        print_json(&serde_json::json!({ "left": left }))?;
+        return Ok(0);
+    }
+    if out.is_empty() {
+        outln!("no commit was left behind here");
+        return Ok(0);
+    }
+    let now = now_secs();
+    for (l, subject) in &out {
+        outln!(
+            "{} {subject} (left {}, made for {})",
+            short(l.id),
+            super::session::ago(now, l.timestamp),
+            l.target_ref
+        );
+        outln!("    leep checkout {}", l.id);
+    }
+    eprintln!("`leep branch NAME ID` keeps one; until then no ref points at it");
+    Ok(0)
 }
 
 /// The note `leep switch` prints when it leaves `left`, the old base, behind:
