@@ -10,6 +10,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
+use leep_core::api::{AgentInfo, SpawnAgentResponse};
 use leep_core::outln;
 use serde::{Deserialize, Serialize};
 
@@ -72,7 +73,7 @@ pub struct SpawnRequest {
     pub spawn: bool,
 }
 
-/// One child identity, as `GET /v1/agents` lists it and `POST` answers.
+/// One child identity, as `GET /v1/agents` listed it before ADR 0119.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AgentEntry {
@@ -93,15 +94,6 @@ pub struct AgentEntry {
     pub expires: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revoked: Option<i64>,
-}
-
-/// The answer to a spawn: the child and its token, shown this once.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct Spawned {
-    pub token: String,
-    #[serde(flatten)]
-    pub agent: AgentEntry,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -455,10 +447,7 @@ fn spawn(r: &Remote, a: &SpawnArgs) -> Result<i32> {
             ErrorKind::Server,
             "the server made the identity but sent no token",
         )
-        .with_hint(format!(
-            "revoke it with `leep agent revoke {}` and try again",
-            got.agent.name
-        )));
+        .with_hint("spawn it again"));
     }
     if let Some(p) = &a.token_file {
         if let Err(e) = write_token(p, &got.token) {
@@ -469,8 +458,8 @@ fn spawn(r: &Remote, a: &SpawnArgs) -> Result<i32> {
                 p.display()
             ))
             .with_hint(format!(
-                "the token is lost: `leep agent revoke {}`, then spawn it again",
-                got.agent.name
+                "the token is lost, and ends by itself at {} UTC: spawn it again",
+                utc_time(got.agent.expires)
             )));
         }
         got.token.clear();
@@ -508,9 +497,9 @@ fn write_token(path: &Path, token: &str) -> std::io::Result<()> {
 
 /// What `leep agent spawn` prints. The token, when not written to a file,
 /// is on a line of its own, `token: ...`, shown this once.
-pub fn spawned_lines(got: &Spawned, token_file: Option<&Path>, now: i64) -> Vec<String> {
+pub fn spawned_lines(got: &SpawnAgentResponse, token_file: Option<&Path>, now: i64) -> Vec<String> {
     let mut out = vec![format!("spawned {}", got.agent.name)];
-    out.extend(agent_detail(&got.agent, now));
+    out.extend(spawned_detail(&got.agent, now));
     match token_file {
         Some(p) => out.push(format!(
             "token written to {} (mode 0600); it is not shown again",
@@ -518,13 +507,32 @@ pub fn spawned_lines(got: &Spawned, token_file: Option<&Path>, now: i64) -> Vec<
         )),
         None => {
             out.push(format!("token: {}", got.token));
-            out.push(
-                "Shown once: the server keeps only its digest. Give it to the worker as \
-                 LEEP_TOKEN; `leep agent revoke NAME` ends it."
-                    .into(),
-            );
+            out.push("Shown once: no server keeps it. Give it to the worker as LEEP_TOKEN.".into());
         }
     }
+    out.push(
+        "It ends at its expiry; only the server's operator can end it sooner (`signed.revoked` \
+         in the tokens file)."
+            .into(),
+    );
+    out
+}
+
+fn spawned_detail(a: &AgentInfo, now: i64) -> Vec<String> {
+    let g = &a.grants;
+    let mut out = vec![format!("    role: {}", g.role)];
+    out.extend(grant_lines(
+        &Grants {
+            role: None,
+            refs: g.refs.clone(),
+            paths: g.paths.clone(),
+            checks: g.checks.clone(),
+            review: Some(g.review),
+            spawn: Some(g.spawn),
+        },
+        "    ",
+    ));
+    out.push(format!("    expires: {}", until(now, a.expires)));
     out
 }
 
@@ -721,17 +729,28 @@ mod tests {
 
     #[test]
     fn a_spawn_prints_the_token_once_or_only_the_file() {
-        let got: Spawned = serde_json::from_str(
-            r#"{"name":"orch/w1","token":"sekrit","role":"read","refs":[],"paths":["docs"],
-                "checks":[],"review":true,"spawn":false,"expires":120}"#,
+        let got: SpawnAgentResponse = serde_json::from_str(
+            r#"{"agent":{"name":"orch/w1","parent":"orch","state":"live","created":0,
+                "expires":120,"grants":{"role":"read","refs":["review/x"],"paths":["docs"],
+                "checks":[],"review":true,"spawn":false}},
+                "token":"sekrit","lineage":["orch","orch/w1"]}"#,
         )
         .unwrap();
         let lines = spawned_lines(&got, None, 60);
         assert_eq!(lines[0], "spawned orch/w1");
         assert_eq!(lines.iter().filter(|l| l.contains("sekrit")).count(), 1);
         assert!(lines.contains(&"token: sekrit".to_string()));
-        assert!(lines.contains(&"    paths: \"docs\"".to_string()));
-        assert!(lines.contains(&"    may review: yes, may spawn: no".to_string()));
+        for want in [
+            "    role: read",
+            "    refs: \"review/x\"",
+            "    paths: \"docs\"",
+            "    may review: yes, may spawn: no",
+            "    expires: 1970-01-01 00:02:00 UTC (in 1m)",
+        ] {
+            assert!(lines.contains(&want.to_string()), "{want}: {lines:#?}");
+        }
+        // Revoking answers 410 since ADR 0119, so it is not suggested.
+        assert!(!lines.concat().contains("agent revoke"), "{lines:#?}");
         let to_file = spawned_lines(&got, Some(Path::new("/tmp/t")), 60);
         assert!(to_file.iter().all(|l| !l.contains("sekrit")), "{to_file:?}");
     }

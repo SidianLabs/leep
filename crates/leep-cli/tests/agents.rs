@@ -12,10 +12,11 @@ use leep_cli::cache::Cache;
 use leep_cli::client::Client;
 use leep_cli::commands::agent::{
     self, AgentCmd, AgentEntry, AgentsResponse, ListArgs, RevokeArgs, Revoked, SpawnArgs,
-    SpawnRequest, Spawned,
+    SpawnRequest,
 };
 use leep_cli::commands::Remote;
 use leep_cli::error::ErrorKind;
+use leep_core::api::{AgentInfo, SpawnAgentResponse};
 
 #[derive(Default)]
 struct Data {
@@ -65,7 +66,7 @@ fn start(with_agents: bool) -> (String, Shared) {
 async fn spawn(
     State(d): State<Shared>,
     Json(req): Json<SpawnRequest>,
-) -> (StatusCode, Json<Spawned>) {
+) -> (StatusCode, Json<SpawnAgentResponse>) {
     let mut d = d.lock().unwrap();
     let agent = AgentEntry {
         name: format!("orch/{}", req.name),
@@ -80,13 +81,33 @@ async fn spawn(
         expires: req.ttl.map(|t| 4_000_000_000 + t as i64),
         revoked: None,
     };
+    let info = AgentInfo {
+        name: agent.name.clone(),
+        parent: "orch".into(),
+        state: "live".into(),
+        grants: leep_core::agent::Grants {
+            role: agent.role.clone().unwrap(),
+            refs: req.refs.clone(),
+            paths: req.paths.clone(),
+            checks: req.checks.clone(),
+            review: req.review,
+            spawn: req.spawn,
+            ..Default::default()
+        },
+        created: 1,
+        expires: agent.expires.unwrap_or(4_000_000_000),
+        revoked: None,
+        revoked_by: None,
+        github: None,
+    };
     d.spawned.push(req);
-    d.agents.push(agent.clone());
+    d.agents.push(agent);
     (
         StatusCode::CREATED,
-        Json(Spawned {
+        Json(SpawnAgentResponse {
             token: format!("tok-{}", d.agents.len()),
-            agent,
+            lineage: vec!["orch".into(), info.name.clone()],
+            agent: info,
         }),
     )
 }

@@ -838,3 +838,113 @@ async fn slow_path_lands_force_no_scan(fast: bool) {
         );
     }
 }
+
+/// A directory an unstored changeset inherits from an unstored parent is
+/// still found when the caches hold the changeset's root but no longer know
+/// who built the directory: a busy server once answered a search of such a
+/// changeset "not found: tree ...".
+#[tokio::test]
+async fn an_inherited_unstored_directory_outlives_its_origin() {
+    for views in [false, true] {
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let meta = Arc::new(MemoryMetaStore::new());
+        let r = Repo::new(blobs, meta)
+            .with_lazy_create_trees(true)
+            .with_cache_budget(64 << 20);
+        let commit = |parents: Vec<ChangesetId>, files: Vec<(String, String)>| {
+            let r = r.clone();
+            async move {
+                let refs: Vec<(&str, Option<&str>)> = files
+                    .iter()
+                    .map(|(p, c)| (p.as_str(), Some(c.as_str())))
+                    .collect();
+                let c = cs(&parents, changes(&r, &refs).await, "c");
+                r.create_changeset(c).await.unwrap()
+            }
+        };
+        let one = |p: &str, t: &str| vec![(p.to_string(), t.to_string())];
+        let mut files = one("d/sub/a", "line a\n");
+        files.extend(one("e/b", "line b\n"));
+        let base = commit(vec![], files).await;
+        r.land(base, "main").await.unwrap();
+        // `parent` builds d, `child` inherits it.
+        let parent = commit(vec![base], one("d/sub/x", "line x\n")).await;
+        r.list_dir(parent, "").await.unwrap();
+        let child = commit(vec![parent], one("e/y", "line y\n")).await;
+        let root = r.root_tree(child).await.unwrap();
+        // Other unstored trees are read meanwhile, and the child's root is
+        // too, so it alone stays cached.
+        for n in 0..24 {
+            let files = (0..700)
+                .map(|i| (format!("n{n}/m{i}/f"), format!("{n} {i}\n")))
+                .collect();
+            let other = commit(vec![base], files).await;
+            r.list_dir(other, "").await.unwrap();
+            if views {
+                r.read_tree_view(root).await.unwrap();
+            } else {
+                r.list_dir(child, "").await.unwrap();
+            }
+        }
+        if views {
+            // Views answer path history; read down as it does.
+            let mut view = r.read_tree_view(root).await.unwrap();
+            for name in ["d", "sub"] {
+                let Some(leep_core::TreeEntry::Dir { tree }) = view.get(name).unwrap() else {
+                    panic!("{name} is a directory");
+                };
+                view = r.read_tree_view(tree).await.unwrap();
+            }
+            assert!(view.get("x").unwrap().is_some());
+            continue;
+        }
+        let hits = r
+            .search(child, &crate::SearchQuery::new("line"))
+            .await
+            .unwrap();
+        assert_eq!(hits.matches.len(), 4);
+        let listed = r.list_files(child, "").await.unwrap();
+        assert_eq!(listed, cold(&r).list_files(child, "").await.unwrap());
+    }
+}
+
+/// Looking for who built a missing node must not hide damage: a stored
+/// directory that is gone is missing from the unstored trees above it too.
+#[tokio::test]
+async fn a_lost_stored_directory_stays_missing_under_an_unstored_tree() {
+    use crate::integrity::{verify, Quiet, VerifyOptions};
+    let p = pair();
+    let base = p
+        .commit(
+            &[],
+            &[("d/a", Some("line a\n")), ("e/b", Some("line b\n"))],
+            "base",
+        )
+        .await
+        .unwrap();
+    p.land(base).await;
+    let child = p
+        .commit(&[base], &[("e/y", Some("line y\n"))], "child")
+        .await
+        .unwrap();
+    let node = p.lazy.list_dir(child, "").await.unwrap();
+    let Some(leep_core::TreeEntry::Dir { tree }) = node.entries.get("d") else {
+        panic!("d is a directory: {node:?}");
+    };
+    p.lazy_blobs.delete(tree).await.unwrap();
+    let r = cold(&p.lazy);
+    for _ in 0..2 {
+        let err = r.list_files(child, "").await.unwrap_err();
+        assert!(matches!(err, leep_core::Error::NotFound(_)), "{err:?}");
+    }
+    let opts = VerifyOptions {
+        full: true,
+        ..VerifyOptions::default()
+    };
+    let report = verify(&r, &opts, &Quiet).await.unwrap();
+    assert!(
+        (report.problems.iter()).any(|p| p.code == "missing_tree"),
+        "{:#?}",
+        report.problems
+    );
+}
