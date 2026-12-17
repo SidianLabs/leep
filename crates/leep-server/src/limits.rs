@@ -1654,6 +1654,68 @@ mod tests {
         }
     }
 
+    /// Names are tracked when first seen and the table is bounded, so a root
+    /// that makes agents without end must not be able to fill it.
+    #[tokio::test]
+    async fn a_root_past_its_budget_adds_no_names_to_the_table() {
+        use tower::ServiceExt;
+        let (_, public) = crate::signed::generate_key().unwrap();
+        let auth =
+            Auth::parse(&serde_json::json!({ "signed": { "keys": { "k1": public } } }).to_string())
+                .unwrap();
+        let d = Defaults {
+            rate: Some(1.0),
+            agents_factor: Some(Quota::Limit(3.0)),
+            ..Default::default()
+        };
+        let clock = Arc::new(ManualClock::new());
+        let limiter = Limiter::with_clock(Some(&auth), &d, clock)
+            .unwrap()
+            .map(Arc::new);
+        let config = Arc::new(RuntimeConfig::fixed(
+            Some(auth),
+            None,
+            None,
+            limiter.clone(),
+            None,
+        ));
+        let app = axum::Router::new()
+            .route("/v1/refs", axum::routing::get(|| async {}))
+            .layer(axum::middleware::from_fn(enforce));
+        let ask = |name: String| {
+            let mut req = Request::builder()
+                .uri("/v1/refs")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(config.clone());
+            req.extensions_mut().insert(Principal {
+                lineage: leep_core::agent::lineage(&name),
+                name,
+                role: Role::Read,
+                author: None,
+                review: false,
+                review_for: false,
+                checks: Vec::new(),
+                kind: crate::auth::TokenKind::Agent,
+                grants: Default::default(),
+                expires: None,
+                jti: Some("id".into()),
+            });
+            app.clone().oneshot(req)
+        };
+        let mut admitted = 0;
+        for i in 0..50 {
+            let answer = ask(format!("root/a{i}")).await.unwrap();
+            admitted += usize::from(answer.status() == StatusCode::OK);
+        }
+        let l = limiter.unwrap();
+        let names = || lock(&l.signed_read.as_ref().unwrap().table).by_client.len();
+        assert_eq!((admitted, names()), (3, 3));
+        // Another root's agents are tracked and served as before.
+        let other = ask("other/a".into()).await.unwrap();
+        assert_eq!((other.status(), names()), (StatusCode::OK, 4));
+    }
+
     #[test]
     fn anonymous_state_survives_a_reload() {
         let clock = Arc::new(ManualClock::new());
