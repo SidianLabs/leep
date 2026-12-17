@@ -887,8 +887,8 @@ No changeset, tree or hash changed. Added:
   (defaults refuse), checked by `check_review_request_contract`; and
   `put_changeset_with_derived_if_new(cs, rows, if_new) -> bool`, which
   writes `if_new` only in the store write that inserts the changeset
-  (default: writes no `if_new` row and returns false), checked by
-  `check_insert_once_contract`. A request needs its target ref to exist (or a land policy to cover it),
+  (the default refuses `if_new` rows), checked by
+  `check_insert_once_contract`, which `check_meta_store_contract` includes. A request needs its target ref to exist (or a land policy to cover it),
   and a requester may have at most 100 open (`too_many_review_requests`).
 - The derived kind `created-by-v1` (table above), an attestation for verify
   and repair (checked to decode; `repair drop` refuses it) that the
