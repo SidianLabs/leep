@@ -217,9 +217,10 @@ impl ReviewService {
                 .any(|(n, exp)| n == root && exp.is_none_or(|e| now < e))
     }
 
-    fn revoked(&self, name: &str, jti: Option<&str>) -> bool {
+    /// `ids` are the token's own id and those above it.
+    fn revoked(&self, name: &str, ids: &[&str]) -> bool {
         self.revoked.iter().any(|r| match r.strip_prefix("jti:") {
-            Some(j) => jti == Some(j),
+            Some(j) => ids.contains(&j),
             None => name == r || leep_core::agent::is_descendant(name, r),
         })
     }
@@ -241,12 +242,21 @@ impl ReviewService {
             return Ok(Vec::new());
         }
         let now = leep_core::store::unix_now();
-        let rows = repo.delegated_reviewers(now).await?;
-        Ok(rows
-            .into_iter()
-            .filter(|r| self.live_root(&r.name, now) && !self.revoked(&r.name, Some(&r.jti)))
-            .map(|r| r.name)
-            .collect())
+        let mut rows = repo.delegated_reviewers(now).await?;
+        rows.retain(|r| self.live_root(&r.name, now));
+        // Only an id in the list makes what is above a token matter.
+        let above = if self.revoked.iter().any(|r| r.starts_with("jti:")) {
+            let jtis: Vec<&str> = rows.iter().map(|r| r.jti.as_str()).collect();
+            repo.delegated_ancestors(&jtis).await?
+        } else {
+            Default::default()
+        };
+        rows.retain(|r| {
+            let mut ids = vec![r.jti.as_str()];
+            ids.extend(above.get(&r.jti).into_iter().flatten().map(String::as_str));
+            !self.revoked(&r.name, &ids)
+        });
+        Ok(rows.into_iter().map(|r| r.name).collect())
     }
 
     /// Whether `name` may be asked to review now: a tokens-file reviewer,
@@ -264,7 +274,7 @@ impl ReviewService {
                 .split('/')
                 .skip(1)
                 .all(|seg| leep_core::agent::check_segment(seg).is_ok())
-            && !self.revoked(name, None))
+            && !self.revoked(name, &[]))
     }
 
     /// The policy's auto rules, for closing review requests by content.
