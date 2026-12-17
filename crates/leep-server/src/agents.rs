@@ -124,14 +124,19 @@ pub(crate) fn ref_scope(who: Option<&auth::Principal>, name: &str, verb: &str) -
     )))
 }
 
-/// The refusal when a changeset `who` (or one of its descendants) created,
-/// among those `tip` brings, changes a path outside `who`'s path scopes
-/// (ADR 0112). Walks back from `tip` through the changesets the caller's
-/// lineage created and stops at any other creator's: work already on the
-/// server, which this caller did not write. A path a merge takes unchanged
-/// from one of its other parents was not written by the merge. A copy the
-/// server made by rebasing is its original's creator's work until a ref
-/// holds it: then it landed, and was judged when it did.
+/// The refusal when a changeset created under `who`'s root, among those
+/// `tip` brings, changes a path outside `who`'s path scopes (ADR 0112): a
+/// scope must hold for a root and everything it spawns (ADR 0125). Walks
+/// back from `tip` through those changesets and stops at any other root's:
+/// work already on the server, which this caller did not write. A path a
+/// merge takes unchanged from one of its other parents was not written by
+/// the merge. A copy the server made by rebasing is its original's
+/// creator's work.
+///
+/// Copies, and work of the root by other than the caller and its
+/// descendants, stop counting once a ref holds them: then they landed, and
+/// were judged when they did. Otherwise a narrow child could not build on a
+/// trunk its wider root lands on.
 pub(crate) async fn path_scope(
     repo: &leep_derive::Repo,
     who: Option<&auth::Principal>,
@@ -144,15 +149,17 @@ pub(crate) async fn path_scope(
     if who.grants.paths.is_empty() {
         return Ok(None);
     }
-    let mine = |p: &str| p == who.name || agent::is_descendant(p, &who.name);
+    let own = |p: &str| p == who.name || agent::is_descendant(p, &who.name);
+    let root = |p: &str| p.split('/').next().unwrap_or_default().to_string();
+    let callers_root = root(&who.name);
     let mut seen = std::collections::HashSet::new();
     let mut frontier = vec![tip];
     seen.insert(tip);
     while !frontier.is_empty() {
         if seen.len() > MAX_SCOPE_WALK {
             return Ok(Some(out_of_scope(format!(
-                "{:?} has a path scope, and more than {MAX_SCOPE_WALK} changesets it created \
-                 lead to {tip}: too many to check; land in smaller steps",
+                "{:?} has a path scope, and more than {MAX_SCOPE_WALK} changesets created \
+                 under its root lead to {tip}: too many to check; land in smaller steps",
                 who.name
             ))));
         }
@@ -161,13 +168,14 @@ pub(crate) async fn path_scope(
         let mut next = Vec::new();
         for (id, created) in frontier.iter().zip(creators) {
             let mut by = created.and_then(|b| CreatedBy::decode(&b).ok());
-            if by.is_none() {
+            let copy = by.is_none();
+            if copy {
                 by = copied_from(repo, *id).await?;
-                if by.as_ref().is_some_and(|c| mine(&c.principal)) && on_a_ref(repo, *id).await? {
-                    continue;
-                }
             }
-            if !by.is_some_and(|c| mine(&c.principal)) {
+            let Some(by) = by.filter(|c| root(&c.principal) == callers_root) else {
+                continue;
+            };
+            if (copy || !own(&by.principal)) && on_a_ref(repo, *id).await? {
                 continue;
             }
             let cs = repo.get_changeset(*id).await?;
