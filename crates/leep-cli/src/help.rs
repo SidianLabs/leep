@@ -302,6 +302,13 @@ Examples:
 `leep session start` and `leep context` in one: declare the session, then
 show the context for its title, scope and claims.";
 
+pub const MERGE_BASE: &str = "\
+Examples:
+  leep merge-base main review/x         # where the two parted
+  leep merge-base main @                # is main's head in my history?
+It prints one full changeset id, and exits 4 when the two share no history.
+A is in B's history when the answer is A itself.";
+
 /// Shown under the top-level help; the full contract is docs/CLI.md.
 pub const EXIT_CODES: &str = "\
 Exit codes (ADR 0034):
@@ -349,6 +356,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "last-change",
             "search",
             "provenance",
+            "merge-base",
             "refs",
             "reflog",
         ],

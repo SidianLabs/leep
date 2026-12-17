@@ -14,7 +14,7 @@ command's options with examples for the common ones.
 |---|---|
 | Work | `init`, `checkout`, `status`, `diff`, `commit`, `amend`, `stash`, `restore`, `resolve`, `reset`, `sync`, `land` |
 | Branches | `branch`, `switch`, `tag`, `merge`, `rebase`, `cherry-pick`, `revert` |
-| History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `refs`, `reflog` |
+| History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
 | Coordinate | `work` (`start`), `session` (`start`, `update`, `end`, `show`), `who`, `note` (`add`, `list`, `show`, `retract`, `report`, `endorse`), `watch`, `context`, `whoami`, `env` (`show`, `set`, `unset`, `export`), `agent` |
 | Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config`, `cache` (`status`, `prune`), `upgrade` |
@@ -109,6 +109,22 @@ Any of these may be followed by git-style suffixes
 Walking past the first changeset, or asking for a parent that does not exist,
 fails with exit 4. A malformed suffix (`main~x`, `main^{commit}`) and git's
 reflog syntax (`main@{1}`; use `leep reflog`) fail with exit 1.
+
+### Where two revisions parted
+
+`leep merge-base A B` prints the full id of the newest changeset both have in
+their history (`--json`: `{"base": "ID"}`). When they share no history it
+exits 4. `A` is in `B`'s history exactly when the answer is `A`'s own id, so
+a script can check that a branch holds all of `main`:
+
+```sh
+head=$(leep merge-base main main)                       # main's id, read once
+[ "$(leep merge-base "$head" review/x)" = "$head" ]     # true: review/x is up to date
+```
+
+When two branches have merged each other there can be several newest common
+changesets; this prints one of them, the same one each time. `leep merge`
+takes all of them into account.
 
 ## Ignored files
 
