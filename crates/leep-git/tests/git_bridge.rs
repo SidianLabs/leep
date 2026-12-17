@@ -1177,6 +1177,11 @@ async fn halve_map(repo: &Repo, id: ChangesetId) {
     assert_eq!(n, 1);
 }
 
+async fn has_map_to_git(repo: &Repo, id: ChangesetId) -> bool {
+    let row = repo.meta().get_derived(leep_git::LEEP_TO_GIT, &id.0);
+    row.await.unwrap().is_some()
+}
+
 /// A clock a day ahead, so nothing is young, whose first sleep waits for
 /// the test: collect sleeps between batches.
 struct SteppedClock {
@@ -1279,8 +1284,53 @@ async fn an_import_sets_no_ref_to_a_changeset_already_swept() {
         set_ref: Some("main".into()),
         ..Default::default()
     };
-    let _ = import(&repo, d.path(), "main", &opts).await;
+    let again = import(&repo, d.path(), "main", &opts).await.unwrap();
+    assert_eq!((again.commits_imported, again.commits_skipped), (1, 0));
+    assert_eq!(repo.meta().get_ref("main").await.unwrap(), again.head);
     assert_main_is_stored(&repo).await;
+    assert!(has_map_to_git(&repo, again.head.unwrap()).await);
+}
+
+/// Half a map is completed in place, for the head and for the parent of a
+/// new commit, and the changeset keeps its id.
+#[tokio::test]
+async fn an_import_completes_half_a_map() {
+    use leep_derive::changeset_sweep::condemn;
+    let d = init();
+    write(d.path(), "a.txt", "1");
+    commit(d.path(), "one");
+    let repo = new_repo();
+    let opts = ImportOptions::default();
+    let one = import(&repo, d.path(), "main", &opts).await.unwrap();
+    let id = one.head.unwrap();
+
+    halve_map(&repo, id).await;
+    let r = import(&repo, d.path(), "main", &opts).await.unwrap();
+    assert_eq!(
+        (r.commits_imported, r.commits_skipped, r.maps_completed),
+        (0, 1, 1)
+    );
+    assert_eq!(r.head, Some(id));
+    assert!(has_map_to_git(&repo, id).await);
+    let c = condemn(&repo, &sweep_options(), &SteppedClock::new())
+        .await
+        .unwrap();
+    assert_eq!(c.condemned, 0, "{c:?}");
+
+    halve_map(&repo, id).await;
+    write(d.path(), "a.txt", "2");
+    commit(d.path(), "two");
+    let r = import(&repo, d.path(), "main", &opts).await.unwrap();
+    assert_eq!(
+        (r.commits_imported, r.commits_skipped, r.maps_completed),
+        (1, 1, 1)
+    );
+    let two = repo.meta().get_changeset(&r.head.unwrap()).await.unwrap();
+    assert_eq!(two.unwrap().parents, [id]);
+    assert!(has_map_to_git(&repo, id).await);
+
+    let r = import(&repo, d.path(), "main", &opts).await.unwrap();
+    assert_eq!((r.commits_skipped, r.maps_completed), (1, 0));
 }
 
 #[tokio::test]
@@ -1331,8 +1381,10 @@ async fn an_import_during_a_collect_keeps_the_head_it_sets() {
     })
     .await
     .expect("collect never slept between its batches");
-    swept.unwrap();
-    assert_eq!(imported.unwrap().head, Some(head));
+    let swept = swept.unwrap();
+    assert_eq!((swept.deleted, swept.abandoned), (1, 1), "{swept:?}");
+    let imported = imported.unwrap();
+    assert_eq!((imported.head, imported.maps_completed), (Some(head), 1));
     assert_eq!(repo.meta().get_ref("main").await.unwrap(), Some(head));
     assert_main_is_stored(&repo).await;
 }

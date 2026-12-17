@@ -517,6 +517,12 @@ async fn run(cmd: Cmd) -> Result<()> {
                 r.blobs_uploaded,
                 r.submodules_skipped
             );
+            if r.maps_completed > 0 {
+                outln!(
+                    "git maps an interrupted import left half written, completed: {}",
+                    r.maps_completed
+                );
+            }
             if let Some(h) = r.head {
                 outln!("head {h}");
             }
