@@ -207,13 +207,18 @@ fn merge_base_prints_the_newest_common_changeset() {
     let run = |args: &[&str]| leep(cache.path(), dir.path(), &mock.url, args);
 
     let c2 = c2.to_string();
-    for (a, b) in [("main", "review/x"), ("review/x", "main"), ("main~1", "main")] {
-        assert_eq!(ok(&run(&["merge-base", a, b])), format!("{c2}\n"), "{a} {b}");
+    for (a, b) in [
+        ("main", "review/x"),
+        ("review/x", "main"),
+        ("main~1", "main"),
+    ] {
+        assert_eq!(
+            ok(&run(&["merge-base", a, b])),
+            format!("{c2}\n"),
+            "{a} {b}"
+        );
     }
-    assert_eq!(
-        ok(&run(&["merge-base", "main", "main"])),
-        format!("{c3}\n")
-    );
+    assert_eq!(ok(&run(&["merge-base", "main", "main"])), format!("{c3}\n"));
     let v: serde_json::Value =
         serde_json::from_str(&ok(&run(&["--json", "merge-base", "main", "review/x"]))).unwrap();
     assert_eq!(v, serde_json::json!({ "base": c2 }));
@@ -226,8 +231,5 @@ fn merge_base_prints_the_newest_common_changeset() {
 
     ok(&run(&["init"]));
     ok(&run(&["checkout", "main~2"]));
-    assert_eq!(
-        ok(&run(&["merge-base", "@", "main"])),
-        format!("{c1}\n")
-    );
+    assert_eq!(ok(&run(&["merge-base", "@", "main"])), format!("{c1}\n"));
 }
