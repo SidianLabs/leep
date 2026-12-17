@@ -32,6 +32,7 @@ pub const COMMIT: &str = "\
 Examples:
   leep commit -m \"parse: accept empty input\"
   leep commit -m \"cli: x\" -m \"Why it changed.\"   # repeated -m: paragraphs, blank line between
+  leep commit -F ../message.txt         # the message from a file; `-F -` reads stdin
   leep commit src/parse docs/parse.md -m \"parse: accept empty input\"   # only these paths
   id=$(leep commit -m wip)              # the full id is printed on stdout
   leep commit -m \"retry on 503\" --agent-model M --agent-session S
