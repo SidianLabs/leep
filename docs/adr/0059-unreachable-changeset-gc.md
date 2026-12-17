@@ -716,9 +716,23 @@ run").
     Test: `after_an_unknown_move_no_answer_says_that_nothing_moved`.
   - A batch past its deadline without such a move answers 409: this request
     moved nothing. The ref may hold the land already, from an earlier
-    request; a resend finds that and answers "landed".
+    request. A resend with a land id finds that in the ref's record, with no
+    bound, and answers "landed". One without an id finds a rebased copy only
+    among the ref's last 1,024 changesets (`LANDED_COPY_SCAN`); past those it
+    can land a second copy. `leep land` always sends an id.
+  - A refusal at admission ("nothing was done, send it again", for a full
+    queue) speaks for that request only: the move of an earlier request for
+    the same land may still be pending.
   - A batch waiting behind a stuck move (ADR 0072) spends its own 60 s on the
     wait, so it normally fails with 409 too; nothing of it has moved.
+
+  - *A flush that stalls past the blob fence.* The flush itself has no
+    bound, so it can store a copy after blob GC deleted blobs that only the
+    copy names; no ref moves to it, and no answer gives its id. A resend
+    replays the land and writes every tree node and merged text of its copy
+    again through the rescue check, whether or not the copy is stored, so the
+    ref never names a copy with a missing blob. Test:
+    `a_copy_stored_after_its_blobs_were_deleted_is_whole_when_resent`.
 
   Tests: `a_land_that_outlasts_the_fence_does_not_move_the_ref`,
   `a_move_answered_too_late_is_found_by_its_land_id`.

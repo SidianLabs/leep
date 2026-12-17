@@ -2878,6 +2878,164 @@ async fn after_an_unknown_move(after: AfterUnknown, rebase_onto: bool) {
     assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(head), "{what}");
 }
 
+/// Two lands in one batch whose move is unknown: neither may be told that
+/// nothing moved, the one behind the first no more than the first.
+#[tokio::test(start_paused = true)]
+async fn every_land_of_a_batch_shares_its_unknown_move() {
+    for swap in [Fault::Fail, Fault::FailAfter] {
+        let w = World::new(6);
+        let clean = &w.clean;
+        let base = commit_file(6, clean, None, "base.txt", "base\n", "base").await;
+        let head = commit_file(6, clean, Some(base), "o.txt", "o\n", "other").await;
+        let mut lands = Vec::new();
+        let mut rival = head;
+        for (n, path) in ["f.txt", "g.txt"].into_iter().enumerate() {
+            let cs = commit_file(6, clean, Some(base), path, "mine\n", "land").await;
+            lands.push((cs, LandId::from_bytes(&[n as u8 + 1; 16]).unwrap()));
+            // Conflicts with both lands, once `main` is at its tip.
+            rival = commit_file(6, clean, Some(rival), path, "theirs\n", "rival").await;
+        }
+        w.meta.cas_ref("main", None, Some(head)).await.unwrap();
+        let before = w.meta.list_changesets(None, 100).await.unwrap().len();
+        let (flushes, moves) = (w.plan.calls(Op::PutChangeset), w.plan.calls(Op::CasRef));
+        w.plan.script(Op::CasRef, moves + 1, swap).script(
+            Op::PutChangeset,
+            flushes + 2,
+            Fault::Delay(Duration::from_secs(2)),
+        );
+        let server = w.server();
+        let tasks: Vec<_> = lands
+            .into_iter()
+            .map(|(cs, id)| {
+                let server = server.clone();
+                tokio::spawn(
+                    async move { server.land_keyed(cs, "main", None, false, Some(id)).await },
+                )
+            })
+            .collect();
+        while w.plan.calls(Op::CasRef) == moves {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let stored = w.meta.list_changesets(None, 100).await.unwrap().len();
+        assert_eq!(stored, before + 2, "{swap:?}: one batch holds both lands");
+        if swap == Fault::Fail {
+            while w.plan.calls(Op::PutChangeset) < flushes + 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let moved = w.meta.cas_ref("main", Some(head), Some(rival)).await;
+            assert!(moved.unwrap());
+        }
+        for task in tasks {
+            let answer = task.await.unwrap();
+            match (swap, &answer) {
+                (Fault::Fail, Err(e)) if is_injected(e) => {}
+                (Fault::FailAfter, Ok(LandResponse::Landed { .. })) => {}
+                _ => panic!("{swap:?}: {answer:?}"),
+            }
+        }
+        let history = assert_ref_sound(6, clean, "main").await;
+        assert_eq!(history.len(), 4, "{swap:?}");
+    }
+}
+
+/// A flush has no time limit, so one that stalls past the blob fence stores
+/// its copy after a collect deleted blobs that only the copy names. No ref
+/// moves to it then, and the land sent again makes the same copy and writes
+/// every blob of it again, though the copy is stored already.
+#[tokio::test(start_paused = true)]
+async fn a_copy_stored_after_its_blobs_were_deleted_is_whole_when_resent() {
+    // Trees stored with the changesets, and left out.
+    for seed in [6, 7] {
+        let w = World::new(seed);
+        let clean = &w.clean;
+        let (path, text) = ("d/m.txt", "1\n2\n3\n4\n5\n6\n7\n");
+        let base = commit_file(seed, clean, None, path, text, "base").await;
+        let ours = text.replace('7', "ours");
+        let head = commit_file(seed, clean, Some(base), path, &ours, "other").await;
+        let theirs = text.replace('1', "theirs");
+        let feature = commit_file(seed, clean, Some(base), path, &theirs, "feature").await;
+        w.meta.cas_ref("main", None, Some(head)).await.unwrap();
+        // Stored, so that the land's flush writes the copy's blobs alone.
+        clean.materialize_tree(head).await.unwrap();
+        let blobs = || async {
+            let page = w.blobs.list_page(None, 1000).await.unwrap();
+            page.into_iter().map(|b| b.hash).collect::<HashSet<_>>()
+        };
+        let changesets = || async {
+            let page = w.meta.list_changesets(None, 1000).await.unwrap();
+            page.into_iter().collect::<HashSet<_>>()
+        };
+        let (blobs_before, changesets_before) = (blobs().await, changesets().await);
+
+        let calls = w.plan.calls(Op::PutChangeset);
+        w.plan.script(
+            Op::PutChangeset,
+            calls + 1,
+            Fault::Delay(Duration::from_secs(3 * FENCE as u64)),
+        );
+        let server = w.server();
+        let id = LandId::from_bytes(&[6; 16]).unwrap();
+        let land = {
+            let (server, id) = (server.clone(), id.clone());
+            tokio::spawn(async move {
+                server
+                    .land_keyed(feature, "main", None, false, Some(id))
+                    .await
+            })
+        };
+        while w.plan.calls(Op::PutChangeset) == calls {
+            assert!(!land.is_finished(), "seed {seed}: {:?}", land.await);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let written: HashSet<_> = blobs().await.difference(&blobs_before).copied().collect();
+        let merged = theirs.replace('7', "ours");
+        let merged = leep_core::Hash::of_blob(merged.as_bytes());
+        assert!(written.contains(&merged), "seed {seed}");
+        assert_eq!(written.len(), 3, "seed {seed}: the text and two tree nodes");
+
+        age_all(&w.blobs).await;
+        let t = now();
+        gc::condemn(clean, &gc_opts(), &TestClock::at(t))
+            .await
+            .unwrap();
+        gc::collect(clean, &gc_opts(), &TestClock::at(t + FENCE + 1))
+            .await
+            .unwrap();
+        assert!(!land.is_finished(), "seed {seed}: the flush still stalls");
+        assert!(blobs().await.is_disjoint(&written), "seed {seed}");
+
+        let answer = land.await.unwrap();
+        assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}");
+        assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(head));
+        let copies: Vec<_> = changesets()
+            .await
+            .difference(&changesets_before)
+            .copied()
+            .collect();
+        let [copy] = copies[..] else {
+            panic!("seed {seed}: {copies:?}");
+        };
+        assert!(blobs().await.is_disjoint(&written), "seed {seed}");
+
+        let again = server
+            .land_keyed(feature, "main", None, false, Some(id))
+            .await
+            .unwrap();
+        assert!(
+            matches!(again, LandResponse::Landed { landed, .. } if landed == copy),
+            "seed {seed}: {again:?}"
+        );
+        assert!(blobs().await.is_superset(&written), "seed {seed}");
+        // And the old condemnation does not take them again.
+        age_all(&w.blobs).await;
+        gc::collect(clean, &gc_opts(), &TestClock::at(t + 3 * FENCE))
+            .await
+            .unwrap();
+        assert!(blobs().await.is_superset(&written), "seed {seed}");
+        assert_no_dangling(seed, &w).await;
+    }
+}
+
 /// A store whose history keeps changing (commits, keyed and unkeyed lands,
 /// branches made and deleted, changesets ageing past grace and young again),
 /// marked by runs that fail and are killed at random points: the rows only

@@ -518,9 +518,14 @@ struct InFlight {
 }
 
 impl InFlight {
-    /// The only way a land gets its answer. After a move whose outcome is
-    /// unknown that is "landed" or the move's error: a conflict, a refusal or
-    /// a 409 would all say that nothing moved.
+    /// Every answer of a batch to a land goes through here. After a move
+    /// whose outcome is unknown that is "landed" or the move's error: a
+    /// conflict, a refusal or a 409 would all say that nothing moved.
+    ///
+    /// Two ways around it, neither of which says so. [`reroute`](Self::reroute)
+    /// hands the land to another server; its one caller answers a land with
+    /// such a move here instead. And a batch that dies drops `q.reply`, which
+    /// its caller reads as "abandoned, retry" (a 500).
     fn answer(self, result: Result<LandResponse>, attempts: u32, exhausted: bool) {
         let result = match (result, self.unsettled) {
             (Ok(landed @ LandResponse::Landed { .. }), _) => Ok(landed),
