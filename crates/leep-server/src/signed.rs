@@ -1245,6 +1245,41 @@ mod tests {
         );
     }
 
+    /// A review's index row names the token it was posted with: a
+    /// tokens-file entry as listed, and any signed token by its id, a
+    /// login's as much as a spawned agent's (ADR 0128).
+    #[test]
+    fn a_review_records_the_token_it_was_posted_with() {
+        use leep_core::review_index::Posted;
+        let s = setup(&[]);
+        let (_, login) = human(&s, "alice", 1000);
+        let child = s
+            .delegate(&p(&login), "w1", &SpawnAsk::default(), 1000, false)
+            .unwrap();
+        assert_eq!(
+            p(&login).posted(),
+            Posted::Signed {
+                jti: login.jti.clone(),
+                expires: login.exp,
+                ancestors: Vec::new(),
+            }
+        );
+        assert_eq!(
+            p(&child).posted(),
+            Posted::Signed {
+                jti: child.jti.clone(),
+                expires: child.exp,
+                ancestors: vec![login.jti.clone()],
+            }
+        );
+        let mut file = p(&login);
+        (file.jti, file.expires) = (None, None);
+        assert_eq!(file.posted(), Posted::Listed);
+        let mut odd = p(&child);
+        odd.expires = None;
+        assert_eq!(odd.posted(), Posted::Unknown);
+    }
+
     /// A child of a tokens-file entry carries `fr`, works while the entry
     /// may spawn, and is narrowed by what the entry may do now.
     #[test]

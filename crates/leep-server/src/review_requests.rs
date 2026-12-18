@@ -193,8 +193,9 @@ async fn entries(
     let mut ids: Vec<ChangesetId> = out.iter().map(|e| e.request.changeset).collect();
     ids.sort();
     ids.dedup();
-    let reviewers = service.all_reviewers(repo).await?;
-    let verdicts = repo.reviews_by(&ids, &reviewers).await?;
+    let verdicts = service
+        .reviews_of(repo, &ids, &mut Default::default())
+        .await?;
     for e in &mut out {
         for r in verdicts.get(&e.request.changeset).into_iter().flatten() {
             match r.verdict {

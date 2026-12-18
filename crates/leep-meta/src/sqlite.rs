@@ -470,6 +470,18 @@ impl SqliteMetaStore {
         Ok(())
     }
 
+    /// Undo [`Self::add_feature`]; idempotent.
+    pub(crate) async fn remove_feature(&self, name: &str) -> Result<()> {
+        if self.has_features {
+            sqlx::query("DELETE FROM store_features WHERE name = ?")
+                .bind(name)
+                .execute(self.db_for("remove_feature"))
+                .await
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+
     /// Learn the changeset dictionaries added since this store last looked.
     pub(crate) async fn load_dicts(&self) -> Result<()> {
         if !self.has_dicts {

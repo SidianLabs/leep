@@ -430,6 +430,7 @@ impl Leep for Local {
                 comment: String::new(),
                 timestamp: 1,
             },
+            leep_core::review_index::Posted::Listed,
         ))?;
         self.posted
             .lock()
@@ -2637,6 +2638,7 @@ fn github_approvals_requests_and_dismissals_become_leep_reviews() {
             comment: "not like this".into(),
             timestamp: 5,
         },
+        leep_core::review_index::Posted::Listed,
     ))
     .unwrap();
     gh.review(7, 8, "ada", "APPROVED", &sha2);
