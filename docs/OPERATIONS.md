@@ -4120,7 +4120,10 @@ on with the node, so one run finds every site. It fails on a site no line
 of `scripts/lazy-read-sweep/allow.txt` allows, and on a failed test. A
 line allows a site by the exact name of the frame that does the read (the
 innermost frame that is not read machinery, which the file lists too), so
-a new read under an allowed caller still shows. The tests in `eager.txt`
+a new read under an allowed caller still shows. Which sites a run logs
+can move a little between runs (a miss that cannot go on returns an
+error, and what follows depends on test order), so run it again before
+adding a line for a new site. The tests in `eager.txt`
 assume stored trees and run in a second pass without forced lazy
 creation; `skip.txt` lists the tests it does not run, each with why. A
 name in either that is not a test fails the run, as does a second pass

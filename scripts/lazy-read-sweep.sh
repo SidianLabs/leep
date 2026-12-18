@@ -102,6 +102,7 @@ awk -f "$data/unlisted.awk" "$data/allow.txt" "$out/sites" > "$out/unlisted"
 echo "sites: $(wc -l < "$out/sites") distinct, $(wc -l < "$out/unlisted") not in allow.txt"
 if [ -s "$out/unlisted" ]; then
   echo "sites not in allow.txt (a read outside its walk's scope, or a site to add with why):"
+  echo "(the site set can move a little from run to run: run again before adding a line)"
   # One logged line per site: the one whose site is exactly it.
   awk 'NR == FNR { want[$0] = 1; next }
        /^LAZY-SWEEP-SITE / {
