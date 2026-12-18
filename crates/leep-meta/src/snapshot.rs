@@ -554,7 +554,8 @@ pub async fn destination_is_empty(url: &str, mode: SchemaMode) -> Result<bool> {
         PgSink::begin(&store.pool).await?.is_empty().await
     } else {
         Err(Error::Invalid(format!(
-            "cannot restore into a metadata store at {url:?}: only sqlite: and postgres:// are supported"
+            "cannot restore into a metadata store at {:?}: only sqlite: and postgres:// are supported",
+            leep_core::redact::url(url)
         )))
     }
 }

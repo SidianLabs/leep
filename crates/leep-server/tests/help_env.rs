@@ -5,9 +5,14 @@
 
 use std::path::Path;
 
+// The command lives in the binary's main.rs, out of an integration test's
+// reach, so hidden subcommands and options are not read here; hidden ones
+// print no help line, and `hide_env_values` covers them all the same.
+
 #[test]
 fn help_prints_no_environment_value() {
     let scan = leep_core::help_env::help_leaks(Path::new(env!("CARGO_BIN_EXE_leep-server")), None);
+    assert!(scan.usage >= 2, "{scan:?}");
     assert!(
         scan.pages.iter().any(|p| p == &["backup-verify"]),
         "{:?}",

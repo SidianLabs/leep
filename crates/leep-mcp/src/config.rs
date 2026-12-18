@@ -1,7 +1,7 @@
 use leep_cli::cache::Cache;
 
 /// Everything the server needs, normally read from the environment.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Config {
     pub server: String,
     pub token: Option<String>,
@@ -13,6 +13,22 @@ pub struct Config {
     pub agent_tests: Option<String>,
     /// Blob cache shared with the `leep` CLI; `None` disables caching.
     pub cache: Option<Cache>,
+}
+
+/// By hand, so a `{:?}` of the config never prints the token.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("server", &leep_core::redact::url(&self.server))
+            .field("token", &self.token.as_ref().map(|_| "***"))
+            .field("author", &self.author)
+            .field("agent_model", &self.agent_model)
+            .field("agent_session", &self.agent_session)
+            .field("agent_prompt", &self.agent_prompt)
+            .field("agent_tests", &self.agent_tests)
+            .field("cache", &self.cache.is_some())
+            .finish()
+    }
 }
 
 impl Config {

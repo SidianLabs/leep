@@ -385,7 +385,11 @@ async fn run(args: Args) -> Result<bool> {
     if let Some(mut db) = pg {
         if args.keep_data || failed {
             db.keep();
-            eprintln!("kept database {} ({})", db.name, db.url);
+            eprintln!(
+                "kept database {} ({})",
+                db.name,
+                leep_core::redact::url(&db.url)
+            );
         } else {
             db.close().context("dropping the soak database")?;
         }

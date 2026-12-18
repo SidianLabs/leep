@@ -59,6 +59,9 @@ mod scan {
         pub pages: Vec<Vec<String>>,
         /// The variables set to a sentinel.
         pub vars: Vec<String>,
+        /// How many of the pages read printed a usage line: a binary that
+        /// printed nothing would have none.
+        pub usage: usize,
         /// The page, flag and variable of each sentinel printed.
         pub leaks: Vec<(Vec<String>, &'static str, String)>,
     }
@@ -109,6 +112,7 @@ mod scan {
         while let Some(page) = todo.pop() {
             for flag in ["-h", "--help"] {
                 let text = help(bin, &page, flag, &[]);
+                scan.usage += usize::from(text.contains("Usage:"));
                 vars.extend(env_names(&text));
                 if page.len() < MAX_DEPTH {
                     for sub in subcommands(&text).into_iter().filter(|s| *s != name) {

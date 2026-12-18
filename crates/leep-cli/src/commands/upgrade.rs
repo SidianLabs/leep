@@ -157,7 +157,10 @@ pub fn run(
     };
     let url = release::resolve_url(&manifest_url, &artifact.url).map_err(CliError::user)?;
     if !json {
-        eprintln!("downloading {target} release {then} from {url}");
+        eprintln!(
+            "downloading {target} release {then} from {}",
+            leep_core::redact::url(&url)
+        );
     }
     let bytes = fetch.get(&url, artifact.size)?;
     let name = url.rsplit('/').next().unwrap_or(&url);
@@ -302,12 +305,13 @@ impl Fetcher {
 
     /// GET `url` whole; `size`, when known, caps and checks the length.
     fn get(&self, url: &str, size: Option<u64>) -> Result<Vec<u8>> {
+        let shown = leep_core::redact::url(url);
         let parsed = reqwest::Url::parse(url)
-            .map_err(|e| CliError::user(format!("bad release URL {url}: {e}")))?;
+            .map_err(|e| CliError::user(format!("bad release URL {shown}: {e}")))?;
         let resp = self.follow(parsed).map_err(|e| {
             CliError::new(
                 ErrorKind::Unreachable,
-                format!("cannot download {url}: {e}"),
+                format!("cannot download {shown}: {e}"),
             )
             .with_hint(format!(
                 "check the network, or point {} / --from at another release site",
@@ -328,7 +332,7 @@ impl Fetcher {
                 }
                 _ => "try again later",
             };
-            return Err(CliError::new(kind, format!("{url}: HTTP {status}")).with_hint(hint));
+            return Err(CliError::new(kind, format!("{shown}: HTTP {status}")).with_hint(hint));
         }
         let cap = size
             .unwrap_or(release::MAX_ARCHIVE_BYTES)
@@ -338,14 +342,14 @@ impl Fetcher {
         resp.take(cap + 1).read_to_end(&mut body).map_err(|e| {
             CliError::new(
                 ErrorKind::Unreachable,
-                format!("download of {url} broke off: {}", without_url(e)),
+                format!("download of {shown} broke off: {}", without_url(e)),
             )
         })?;
         if body.len() as u64 > cap || size.is_some_and(|s| s != body.len() as u64) {
             return Err(CliError::new(
                 ErrorKind::Server,
                 format!(
-                    "{url}: got {} bytes, the manifest says {}; nothing was installed",
+                    "{shown}: got {} bytes, the manifest says {}; nothing was installed",
                     body.len(),
                     size.map_or_else(|| format!("at most {cap}"), |s| s.to_string())
                 ),

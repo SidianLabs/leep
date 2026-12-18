@@ -7,21 +7,26 @@ use std::path::Path;
 
 #[test]
 fn help_prints_no_environment_value() {
-    for bin in [
-        env!("CARGO_BIN_EXE_leep-soak"),
-        env!("CARGO_BIN_EXE_leep-swarm"),
-        env!("CARGO_BIN_EXE_leep-land-bench"),
-        env!("CARGO_BIN_EXE_leep-perf-compare"),
+    for (bin, vars) in [
+        (
+            env!("CARGO_BIN_EXE_leep-soak"),
+            &["LEEP_SOAK_POSTGRES_URL", "LEEP_TOKEN"][..],
+        ),
+        // These read no environment variable through an option today; the
+        // scan still proves their help was read and prints none.
+        (env!("CARGO_BIN_EXE_leep-swarm"), &[][..]),
+        (env!("CARGO_BIN_EXE_leep-land-bench"), &[][..]),
+        (env!("CARGO_BIN_EXE_leep-perf-compare"), &[][..]),
     ] {
         let scan = leep_core::help_env::help_leaks(Path::new(bin), None);
+        assert!(scan.usage >= 2, "{bin}: no help page read: {scan:?}");
+        for v in vars {
+            assert!(
+                scan.vars.iter().any(|n| n == v),
+                "{bin}: {v} not seen: {:?}",
+                scan.vars
+            );
+        }
         assert!(scan.leaks.is_empty(), "{bin}: {:?}", scan.leaks);
-    }
-    let scan = leep_core::help_env::help_leaks(Path::new(env!("CARGO_BIN_EXE_leep-soak")), None);
-    for v in ["LEEP_SOAK_POSTGRES_URL", "LEEP_TOKEN"] {
-        assert!(
-            scan.vars.iter().any(|n| n == v),
-            "{v} not seen: {:?}",
-            scan.vars
-        );
     }
 }

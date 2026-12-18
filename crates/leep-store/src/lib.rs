@@ -78,8 +78,10 @@ fn packed_while_deleted(hash: &Hash) -> Error {
     ))
 }
 
+/// An object store's error may name the request URL, built from an
+/// `endpoint` that can carry userinfo.
 fn storage_err(e: impl std::fmt::Display) -> Error {
-    Error::Storage(e.to_string())
+    Error::Storage(leep_core::redact::text(&e.to_string()))
 }
 
 /// The path a `file://` URL names, after the scheme. A Windows drive

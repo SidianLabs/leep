@@ -21,7 +21,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    eprintln!("leep-mcp: serving {} over stdio", cfg.server);
+    eprintln!(
+        "leep-mcp: serving {} over stdio",
+        leep_core::redact::url(&cfg.server)
+    );
     let server = Server::new(cfg);
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {

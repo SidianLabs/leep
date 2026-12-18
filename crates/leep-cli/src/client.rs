@@ -1928,6 +1928,7 @@ fn next_step(e: CliError, server: &str) -> CliError {
     if e.hint().is_some() {
         return e;
     }
+    let server = leep_core::redact::url(server);
     let hint = match e.kind() {
         ErrorKind::Auth
             if e.message().contains("token lacks")

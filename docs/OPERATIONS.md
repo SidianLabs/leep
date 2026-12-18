@@ -13,11 +13,13 @@ it when it is true of your deployment, and redo the list after an upgrade.
   [LeepTokensExpiringSoon](RUNBOOKS.md#leeptokensexpiringsoon) reaches
   someone who will rotate. The `--help` of `leep`, `leep-server`,
   `leep-git` and the soak tools names the environment variables an option
-  reads but never prints their values, and a store URL in an error has its
-  userinfo and query replaced, so a help page or an error pasted into a
-  ticket or a CI log shows no password or token. That covers clap options
-  only: `leep-mcp` has no `--help`, and `LEEP_EXTRA_HEADERS` and
-  `LEEP_GITHUB_TOKEN` are read without one.
+  reads but never prints their values. That covers clap options only:
+  `leep-mcp` has no `--help`, and `LEEP_EXTRA_HEADERS` and
+  `LEEP_GITHUB_TOKEN` are read without one. Errors about a store URL and
+  the CLI's login and `auth` messages print URLs with userinfo and query
+  values replaced; a URL inside other messages and logs may still be
+  printed whole, so keep credentials out of URLs where a variable or a
+  file can hold them.
 - [ ] **TLS and the proxy.** A TLS-terminating reverse proxy sits in front;
   `leep-server` never terminates TLS ([DEPLOY.md](DEPLOY.md)). The metrics
   port is private and not published through it ([Metrics](#metrics)). Probes

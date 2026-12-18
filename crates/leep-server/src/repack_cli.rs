@@ -82,7 +82,8 @@ impl Target {
         }
         anyhow::bail!(
             "repack works on filesystem (file:// or a path) and object store (s3://) \
-             blob stores; {blobs:?} is neither"
+             blob stores; {:?} is neither",
+            leep_core::redact::url(blobs)
         )
     }
 
