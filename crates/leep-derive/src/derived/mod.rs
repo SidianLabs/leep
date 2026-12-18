@@ -489,6 +489,22 @@ struct Derived {
     rows: Vec<DerivedRow>,
 }
 
+/// The error for a parent the range walk left outside as derived whose
+/// row is not there when its child is derived. Usually not damage: another
+/// process retired the row into a derived segment this process's view has
+/// not loaded yet, and a later try finds it. It keeps the word "missing",
+/// which verify reads as a missing row.
+fn outside_parent_missing(kind: &str, parent: ChangesetId, child: ChangesetId) -> Error {
+    Error::Storage(format!(
+        "{kind} missing for {parent}, a parent of {child}: the walk took it as derived, but its \
+         row is in neither the store nor the derived segments this process has loaded. Another \
+         process may have moved it into a segment this one has not seen yet (its view refreshes \
+         every {}s), and a later try then finds it; if it stays missing, `leep-server verify` \
+         names the row and `leep-server repair` derives it again",
+        crate::derived_segments::view::REFRESH.as_secs()
+    ))
+}
+
 #[async_trait]
 impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
     type Out = Derived;
@@ -533,7 +549,7 @@ impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
                     None => meta
                         .get_derived(K::NAME, &p.0)
                         .await?
-                        .ok_or_else(|| Error::Storage(format!("{} missing for {p}", K::NAME)))?,
+                        .ok_or_else(|| outside_parent_missing(K::NAME, *p, id))?,
                 });
             }
             let started = std::time::Instant::now();
