@@ -184,20 +184,27 @@ read found sixteen places that read with nothing else to go on: GET file,
 blame, the path log, review owners, creates on an unstored parent, the
 history-tree derivations, the bounded search scan, land staging and
 replay, the restricted merge, GC mark and sweeps, repack, retention and
-verify.
+verify. The notes paths (a note's anchor, and its staleness at a head and
+at its own revision) landed after the sweep and read the same way.
 
 The rule: a read of a tree runs under the changesets whose trees it reads
-(`Repo::under(ids, read)`, a task-local list that spawned derivation tasks
-inherit). It is set where a changeset id is first turned into its root
-(GET file and tree, a head's owners, a search's start), and per step of a
-walk over history (blame's batch of steps, the path log and follow per
-changeset and first parent). A read under a list that misses a node
-derives, last, each changeset on the list whose tree is unstored, each at
-most once per read (`Repo::walked_holder`); a list set inside another
-adds to it. Correctness then rests on the list, which the caller always
-has, and not on what the caches still hold.
+(`Repo::under(ids, read)`, a task-local list). It is set where a
+changeset id is first turned into its root (GET file and tree, a head's
+owners, a search's start, a note's anchor), and per step of a walk over
+history (blame's batch of steps, the path log and follow per changeset
+and first parent). A read under a list that misses a node derives, last,
+each changeset on the list whose tree is unstored, each at most once per
+read (`Repo::walked_holder`; for a stored one that costs a root read); a
+list set inside another adds to it. Correctness then rests on the list,
+which the caller always has, and not on what the caches still hold. A
+task-local is not inherited by `tokio::spawn`: the tasks of a derivation
+wave carry it (`wavefront::scoped`), and the two other spawns that read
+trees (a search page's walk, a blame's computation) set their own list
+inside the task.
 
-- A create builds under its first parent, whose tree it is built on.
+- A create builds under its first parent, whose tree it is built on. That
+  covers the copies a land or a restricted merge stores, but not the
+  merge's own reads of the trees it merges (sites 8 and 9, below).
 - A derivation reads under the changeset and its parents (the history
   tree compares the two trees).
 - `RootTree` is the exception: it reads under its first parent alone,
@@ -210,22 +217,44 @@ has, and not on what the caches still hold.
   only that its own changesets are not searched for a node of the parent's
   tree, which the parent's chain holds anyway; its list is back in force
   when the derivation returns.
+- Inside a derivation of root tree rows, deriving an unstored tree reads
+  the root rows it needs and never derives one (`Repo::root_for_lazy`).
+  Otherwise a lost node could start a derivation of a missing row from
+  within one, and that one another for its parent's, as deep as a run of
+  ancestors whose rows are missing (dropped, or in a segment this process
+  has not loaded): nesting over history, on the heap rather than the call
+  stack. The wave derives a range's missing rows parents first and stores
+  each as it goes, and `RootTree` keeps its parent's root in the root
+  cache, so the rows such a read needs are there; one that is not fails
+  the read (NotFound), and the nesting stays one derivation deep.
 - A predecessor read only as a patch base (the search filters of a tree
   are patched on its first parent's, ADR 0094) is not needed for the
-  answer: a whole row is always valid. When its tree does not read (its
-  chain is damaged, or longer than `MAX_LAZY_CHAIN`), a server derives the
-  rows whole and counts it in `leep_search_pred_unreadable_total`, rather
-  than failing the search of a healthy changeset. A test build with the
-  check below on fails instead, so that a predecessor read under the wrong
-  list is not hidden behind the fallback.
+  answer: a whole row is always valid. When its tree does not derive (a
+  node gone below it, or no stored tree within `MAX_LAZY_CHAIN`), a server
+  derives the rows whole, counts it in `leep_search_pred_unreadable_total`
+  and logs the predecessor's changeset once per searched tree, rather than
+  failing the search of a healthy changeset. Any other error (a corrupt
+  node, a failing store) fails the derivation as before. Only the node
+  read falls back: the predecessor's rows and keyframes are read as
+  optional anyway. A test build with the check below on fails instead, so
+  that a predecessor read under the wrong list is not hidden behind the
+  fallback.
+
+Not yet under the rule, each on its own change: land staging (a
+fast-forward's tree stored before the ref moves), land replay's fast path
+(the parent's files a copy compares with), the restricted merge's reads
+(sites 7 to 9); GC mark, the changeset sweep, the repack's pack-order walk,
+retention's content and search backfill, and verify's git tree ids and
+trigram rows (sites 10 to 14); and `gc-unreachable`'s report.
 
 In a test build, `LEEP_TEST_REQUIRE_SCOPE=1` (or a handle's
 `require_scope`) makes a node answered from the lazy caches or derived
-while the task reads under no changeset an error, which names the read.
-It needs no cache to be emptied at the right moment, so a test that reaches
-such a read fails at once. It stays off by default until every place above
-reads under its changesets; `LEEP_TEST_FORGET_LAZY_TREES` empties the
-caches before every tree read, which shows a read under the wrong list.
+while the task reads under no changeset an error, which names the read
+(and is printed, since through a server it is a bare 500). It needs no
+cache to be emptied at the right moment, so a test that reaches such a
+read fails at once. It stays off by default until every place above reads
+under its changesets; `LEEP_TEST_FORGET_LAZY_TREES` empties the caches
+before every tree read, which shows a read under the wrong list.
 
 ## Consequences
 - A create writes no tree node: on the filesystem store, a create three

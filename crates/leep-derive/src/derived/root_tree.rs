@@ -32,6 +32,9 @@ impl DerivedKind for RootTree {
         // The parent's tree may be unstored (ADR 0069).
         if let Some(p) = cs.parents.first() {
             repo.note_root(*p, base);
+            // Read by a lost node's derivation below, which does not derive
+            // root rows again (`Repo::root_for_lazy`).
+            repo.remember_root(*p, base);
         }
         // Under the parent alone, whatever the caller reads under: the
         // only tree read here is the parent's, and a scope naming this

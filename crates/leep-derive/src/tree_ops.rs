@@ -518,6 +518,19 @@ impl Repo {
         Ok(out)
     }
 
+    /// The entry at `path` (`""` is the root) of `id`'s tree, read under
+    /// `id` (ADR 0069).
+    pub(crate) async fn entry_of(&self, id: ChangesetId, path: &str) -> Result<Option<TreeEntry>> {
+        Repo::under(
+            &[id],
+            Box::pin(async {
+                let root = self.root_tree(id).await?;
+                self.entry_at(root, path).await
+            }),
+        )
+        .await
+    }
+
     pub async fn lookup_file(&self, id: ChangesetId, path: &RepoPath) -> Result<Option<FileInfo>> {
         Repo::under(
             &[id],

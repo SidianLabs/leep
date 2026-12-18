@@ -260,12 +260,13 @@ async fn a_bounded_search_of_an_unstored_tree_past_the_caches() {
 
 /// A search filter derivation patches on its first parent's tree, which it
 /// does not need: when that tree does not derive (here a stored directory
-/// it is built on was lost), a server derives the rows whole. With
-/// the scope check on, as in the scope tests, it fails instead, so a
-/// predecessor read under the wrong changesets does not hide behind it.
+/// it is built on was lost), a server derives the rows whole. With the
+/// scope check on, as in the scope tests, it fails instead, so a
+/// predecessor read under the wrong changesets does not hide behind it. A
+/// corrupt node is not absorbed: the derivation fails.
 #[tokio::test]
 async fn an_unreadable_predecessor_gives_whole_rows_in_a_server_only() {
-    for check in [false, true] {
+    for (corrupt, check) in [(false, false), (false, true), (true, false)] {
         let (blobs, r, base) = between_repo().await;
         let (parent, copy) = copy_on_unstored_parent(&r, base).await;
         r.derive_search(parent).await.unwrap();
@@ -280,6 +281,10 @@ async fn an_unreadable_predecessor_gives_whole_rows_in_a_server_only() {
             panic!("a/b/c is a directory");
         };
         blobs.inner.delete(&lost).await.unwrap();
+        if corrupt {
+            let junk = bytes::Bytes::from_static(b"not a tree node");
+            blobs.inner.put_with_hash(lost, junk).await.unwrap();
+        }
         let f = cold(&r);
         let proot = f.root_tree(parent).await.unwrap();
         let err = crate::Repo::under(&[parent], f.read_tree(proot)).await;
@@ -288,19 +293,22 @@ async fn an_unreadable_predecessor_gives_whole_rows_in_a_server_only() {
             .require_scope
             .store(check, std::sync::atomic::Ordering::Relaxed);
         let got = f.derive_search(copy).await;
-        if check {
-            assert!(got.is_err(), "the check refuses");
-        } else {
-            got.unwrap();
-            let found = f.search(copy, &crate::SearchQuery::new("line")).await;
-            assert_eq!(found.unwrap().matches.len(), 5);
-            let row = r
-                .meta()
-                .get_derived(crate::search::TREE_KIND, &root)
-                .await
-                .unwrap();
-            assert!(row.is_some());
+        let case = format!("corrupt {corrupt}, check {check}");
+        if check || corrupt {
+            let e = got.expect_err(&case);
+            let corrupt_error = matches!(&e, leep_core::Error::Storage(m) if m.contains("corrupt"));
+            assert_eq!(corrupt_error, corrupt, "{case}: {e}");
+            continue;
         }
+        got.unwrap();
+        let found = f.search(copy, &crate::SearchQuery::new("line")).await;
+        assert_eq!(found.unwrap().matches.len(), 5);
+        let row = r
+            .meta()
+            .get_derived(crate::search::TREE_KIND, &root)
+            .await
+            .unwrap();
+        assert!(row.is_some());
     }
 }
 
@@ -339,4 +347,77 @@ async fn a_bounded_path_log_examines_unstored_trees_past_the_caches() {
         );
         assert_eq!(ids(got.value), [c3, c1, base], "{path}");
     }
+}
+
+/// The notes paths: a note posted at a changeset whose tree is not stored,
+/// and its staleness judged at such a head, from its own revision's tree
+/// when the head no longer has the path.
+#[tokio::test]
+async fn notes_on_unstored_trees_past_the_caches() {
+    use leep_core::api::{AddNoteRequest, NoteAnchor};
+    let (blobs, r, base) = between_repo().await;
+    let c1 = commit(&r, base, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    let c2 = commit(&r, c1, &[("a/k/m/n", Some("line n\nline 2\n"))]).await;
+    assert!(r
+        .meta()
+        .cas_ref("main", Some(base), Some(c2))
+        .await
+        .unwrap());
+    let f = strict(&blobs, &r);
+    let add = |anchor: &str| AddNoteRequest {
+        kind: "gotcha".into(),
+        anchor: NoteAnchor {
+            kind: "path".into(),
+            value: anchor.into(),
+        },
+        at: Some(c2.to_string()),
+        at_candidates: vec![],
+        lines: None,
+        title: "t".into(),
+        body: String::new(),
+        supersedes: None,
+        agent_model: None,
+    };
+    let agent = leep_core::coord::NoteTrust::Agent;
+    let file = f
+        .add_note("ada", agent, None, add("a/b/c/f"))
+        .await
+        .unwrap();
+    let dir = f.add_note("ada", agent, None, add("a/k/m")).await.unwrap();
+    let c3 = commit(&r, c2, &[("a/k/m/n", None)]).await;
+    assert!(r.meta().cas_ref("main", Some(c2), Some(c3)).await.unwrap());
+    f.forget_lazy_trees();
+    let all = f.notes(&Default::default()).await.unwrap().notes;
+    let stale = |id: u64| all.iter().find(|n| n.id == id).unwrap().stale;
+    assert_eq!(stale(file.id), Some(false));
+    assert_eq!(stale(dir.id), Some(true));
+}
+
+/// A run of changesets whose root rows are missing derives in one wave,
+/// parents first, each reading the tree of the one before past the caches:
+/// a lost node there derives the parent's tree from its row, stored a
+/// moment before, and never starts a derivation of a row from within one.
+#[tokio::test]
+async fn a_run_of_missing_root_rows_derives_once_each_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let c1 = commit(&r, base, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    let c2 = commit(&r, c1, &[("a/k/m/n", Some("line n\nline 2\n"))]).await;
+    let c3 = commit(&r, c2, &[("s/t/u/v", Some("line v\nline 2\n"))]).await;
+    use crate::derived::DerivedKind;
+    r.meta()
+        .delete_derived_keys(&[crate::derived::RootTree::NAME], &[c2.0, c3.0])
+        .await
+        .unwrap();
+    let f = strict(&blobs, &r);
+    let before = f.derive_calls.load(std::sync::atomic::Ordering::Relaxed);
+    let path = rp("a/k/m/n");
+    let read = f.read_file(c3, &path);
+    let (_, data) = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .expect("the read ends")
+        .unwrap()
+        .unwrap();
+    assert_eq!(&data[..], b"line n\nline 2\n");
+    let after = f.derive_calls.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(after - before, 2, "one derivation for each missing row");
 }

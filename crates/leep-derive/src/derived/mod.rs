@@ -105,6 +105,13 @@ tokio::task_local! {
     static HELD: std::cell::RefCell<Vec<&'static str>>;
 }
 
+/// Whether this task derives `kind` (holds its derive lock), as a
+/// derivation of it and the tasks it spawns do.
+pub(crate) fn holds(kind: &str) -> bool {
+    HELD.try_with(|h| h.borrow().contains(&kind))
+        .unwrap_or(false)
+}
+
 /// Get (deriving and caching if needed) kind `K` for `id`.
 ///
 /// Deriving a kind takes that kind's lock, so concurrent requests (and the

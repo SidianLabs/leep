@@ -47,7 +47,7 @@ pub const MAX_LAZY_CHAIN: usize = 64;
 
 /// Part of the error for a changeset whose tree is not stored and has no
 /// stored ancestor tree within [`MAX_LAZY_CHAIN`] first parents.
-const NO_STORED_TREE: &str = "is missing: not stored, and no stored tree is";
+pub(crate) const NO_STORED_TREE: &str = "is missing: not stored, and no stored tree is";
 
 /// Bytes of derived nodes kept, counted like the decoded node cache (three
 /// times their encoding).
@@ -334,7 +334,7 @@ impl Repo {
                 };
                 // Below a stored root every node is stored: one that is not
                 // is damage, which must stay visible.
-                let root = match self.root_tree(id).await {
+                let root = match self.root_for_lazy(id).await {
                     Ok(root) => root,
                     Err(Error::NotFound(_)) => continue,
                     Err(e) => return Err(e),
@@ -396,6 +396,39 @@ impl Repo {
             Err(_) => ids.into(),
         };
         UNDER.scope(ids, walk).await
+    }
+
+    /// [`Repo::root_tree`] for deriving an unstored tree. Inside a
+    /// derivation of root tree rows it reads the row and never derives it:
+    /// a node lost there would otherwise start a derivation of a missing
+    /// row from within one, and that one another for its parent's, as deep
+    /// as a run of ancestors whose rows are missing (rows dropped, or in a
+    /// segment this process has not loaded). The wave derives a range's
+    /// missing rows parents first and stores each as it goes, so the rows
+    /// it reads are there; one that is not fails this read, NotFound, and
+    /// the nesting stays one derivation deep (ADR 0069 section 5).
+    pub(crate) async fn root_for_lazy(&self, id: ChangesetId) -> Result<Hash> {
+        use crate::derived::DerivedKind;
+        if !crate::derived::holds(crate::derived::RootTree::NAME) {
+            return self.root_tree(id).await;
+        }
+        if let Some(r) = self.cached_root(id) {
+            self.note_root(id, r);
+            return Ok(r);
+        }
+        let row = self
+            .meta()
+            .get_derived(crate::derived::RootTree::NAME, &id.0)
+            .await?;
+        let Some(v) = row else {
+            return Err(Error::NotFound(format!(
+                "root tree row of {id}, which a root tree derivation does not derive again"
+            )));
+        };
+        let r = crate::derived::decode_hash(&v)?;
+        self.note_root(id, r);
+        self.remember_root(id, r);
+        Ok(r)
     }
 
     /// Run `read`, a read of the trees of `ids`, under them: the rule of
@@ -476,7 +509,7 @@ impl Repo {
     /// stored: below a stored root every node is stored, and one that is
     /// not is damage, which must stay visible.
     async fn unstored_chain(&self, id: ChangesetId) -> Result<HashMap<Hash, Arc<TreeNode>>> {
-        let root = self.root_tree(id).await?;
+        let root = self.root_for_lazy(id).await?;
         if self.read_tree_stored_opt(root).await?.is_some() {
             return Ok(HashMap::new());
         }
@@ -543,11 +576,14 @@ impl Repo {
                 .lines()
                 .filter(|l| l.contains("leep_") && !l.trim_start().starts_with("at "))
                 .collect();
-            return Err(Error::Other(format!(
+            let e = format!(
                 "unstored tree node {tree} read under no changeset: wrap the read in \
                  Repo::under (ADR 0069)\n{}",
                 frames.join("\n")
-            )));
+            );
+            // Also to stderr: through a server the error is a bare 500.
+            eprintln!("LEEP-SCOPE {e}");
+            return Err(Error::Other(e));
         }
         Ok(())
     }
@@ -659,7 +695,7 @@ impl Repo {
         // Newest first: the changesets whose trees must be built.
         let mut chain: Vec<(ChangesetId, Changeset, Hash)> = Vec::new();
         let mut cur = id;
-        let mut root = self.root_tree(id).await?;
+        let mut root = self.root_for_lazy(id).await?;
         let (mut base, mut depth) = loop {
             if chain.len() >= MAX_LAZY_CHAIN {
                 return Err(Error::Storage(format!(
@@ -672,7 +708,7 @@ impl Repo {
             let Some(p) = parent else {
                 break (empty, 0);
             };
-            let parent_root = self.root_tree(p).await?;
+            let parent_root = self.root_for_lazy(p).await?;
             root = parent_root;
             if parent_root == empty {
                 break (empty, 0);

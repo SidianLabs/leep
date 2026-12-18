@@ -1663,7 +1663,7 @@ impl Repo {
     }
 
     /// Keep `id`'s root tree for [`Repo::root_tree`], read or computed.
-    fn remember_root(&self, id: ChangesetId, root: Hash) {
+    pub(crate) fn remember_root(&self, id: ChangesetId, root: Hash) {
         if self.root_cache {
             self.ancestry.update(id, |e| e.root = Some(root));
         }
