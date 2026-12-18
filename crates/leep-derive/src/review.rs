@@ -951,27 +951,33 @@ impl Repo {
             // In a criss-cross, a change dropped relative to any of the
             // merge bases counts (ADR 0071).
             let bases = side_bases.get(self, ours, side).await?.to_vec();
-            let diff = Repo::reading_under(
-                &[side, id],
-                Box::pin(async { self.diff_trees(self.root_tree(side).await?, mine, "").await }),
-            )
-            .await?;
-            for e in diff {
-                let kept_ours = key(&self.lookup_file(ours, &e.path).await?) == key(&e.new);
-                if !kept_ours || dropped.contains(&e.path) {
-                    continue;
+            // The diff and the lookups after it read the trees of all of
+            // these, any of which may be unstored.
+            let mut scope = vec![side, id, ours];
+            scope.extend(bases.iter().copied());
+            let walk = async {
+                let diff = self
+                    .diff_trees(self.root_tree(side).await?, mine, "")
+                    .await?;
+                for e in diff {
+                    let kept_ours = key(&self.lookup_file(ours, &e.path).await?) == key(&e.new);
+                    if !kept_ours || dropped.contains(&e.path) {
+                        continue;
+                    }
+                    let mut at_bases = Vec::new();
+                    for &b in &bases {
+                        at_bases.push(key(&self.lookup_file(b, &e.path).await?));
+                    }
+                    if at_bases.is_empty() {
+                        at_bases.push(None);
+                    }
+                    if at_bases.iter().any(|at| *at != key(&e.old)) {
+                        dropped.insert(e.path);
+                    }
                 }
-                let mut at_bases = Vec::new();
-                for &b in &bases {
-                    at_bases.push(key(&self.lookup_file(b, &e.path).await?));
-                }
-                if at_bases.is_empty() {
-                    at_bases.push(None);
-                }
-                if at_bases.iter().any(|at| *at != key(&e.old)) {
-                    dropped.insert(e.path);
-                }
-            }
+                Ok::<_, leep_core::Error>(())
+            };
+            Repo::reading_under(&scope, Box::pin(walk)).await?;
         }
         Ok(dropped.into_iter().collect())
     }

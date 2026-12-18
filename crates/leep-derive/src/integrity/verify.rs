@@ -293,6 +293,13 @@ async fn readable_changesets(
 
 /// Check a store. `Err` means the run could not be completed (a store was
 /// unreachable, a named ref does not exist); damage is in the report.
+#[cfg(test)]
+thread_local! {
+    /// Empty the shadow's tree caches before each node of an unstored tree
+    /// is read, as other work on a busy server does in time.
+    pub(crate) static FORGET_BEFORE_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub async fn verify(
     repo: &Repo,
     opts: &VerifyOptions,
@@ -657,7 +664,13 @@ impl Verifier<'_> {
             // fine if the tree derives from its first parent's and matches
             // its `root_tree` row, which the derivation checks.
             let read = match read {
-                Err(("missing_tree", why)) => match self.shadow.lazy_node(tree).await {
+                Err(("missing_tree", why)) => match {
+                    #[cfg(test)]
+                    if FORGET_BEFORE_LAZY.with(|f| f.get()) {
+                        self.shadow.forget_lazy_trees();
+                    }
+                    self.shadow.lazy_node(tree).await
+                } {
                     Ok(Some(n)) => {
                         self.stats.lazy_tree_nodes += 1;
                         self.walk_node(id, Arc::unwrap_or_clone(n), &dir, &mut stack);

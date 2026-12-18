@@ -981,6 +981,8 @@ async fn a_walk_of_an_unstored_tree_outlives_the_caches() {
     let renames = leep_core::rename::RenameOptions::default();
     let want = cold(&r).list_files(child, "").await.unwrap();
     let want_diff = cold(&r).diff(None, child, "").await.unwrap();
+    // Two separate walks, one per page; the hook empties the caches inside
+    // each, and the second starts from its cursor with nothing cached.
     let pages = |r: Repo| async move {
         let first = r.list_files_page(child, "", Some(2), None).await.unwrap();
         let cursor = first.next.clone().expect("a second page");
@@ -1143,4 +1145,139 @@ async fn a_lost_stored_directory_stays_missing_under_an_unstored_tree() {
         "{:#?}",
         report.problems
     );
+}
+
+/// A repository on [`Between`] blobs that creates trees unstored, with a
+/// landed base and the hook not yet set.
+async fn between_repo() -> (Arc<Between>, Repo, ChangesetId) {
+    let blobs = Arc::new(Between {
+        inner: Arc::new(MemoryBlobStore::new()),
+        hook: Default::default(),
+    });
+    let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new())).with_lazy_create_trees(true);
+    let files = [
+        ("a/b/c/f", Some("line f\n")),
+        ("a/k/m/n", Some("line n\n")),
+        ("s/t/u/v", Some("line v\n")),
+    ];
+    let base = cs(&[], changes(&r, &files).await, "base");
+    let base = r.create_changeset(base).await.unwrap();
+    r.land(base, "main").await.unwrap();
+    (blobs, r, base)
+}
+
+async fn paths(r: &Repo, id: ChangesetId) -> Vec<String> {
+    r.list_files(id, "")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|f| f.path.to_string())
+        .collect()
+}
+
+/// `/v1/merge` and `/v1/rebase` outside a land, where no land batch keeps
+/// the nodes it derived: both walk two unstored trees while the caches
+/// drop every directory as soon as it is read.
+#[tokio::test]
+async fn a_merge_and_a_rebase_walk_unstored_trees_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let ours = cs(
+        &[base],
+        changes(&r, &[("a/b/c/g", Some("g\n"))]).await,
+        "ours",
+    );
+    let ours = r.create_changeset(ours).await.unwrap();
+    let deep = [("s/t/u/w", Some("w\n")), ("a/k/m/o", Some("o\n"))];
+    let theirs = cs(&[base], changes(&r, &deep).await, "theirs");
+    let theirs = r.create_changeset(theirs).await.unwrap();
+    let want = [
+        "a/b/c/f", "a/b/c/g", "a/k/m/n", "a/k/m/o", "s/t/u/v", "s/t/u/w",
+    ];
+
+    let forget = r.clone();
+    let _ = blobs.hook.set(Box::new(move || forget.forget_lazy_trees()));
+    r.forget_lazy_trees();
+    let req = MergeRequest {
+        parents: [ours, theirs],
+        message: "merge".into(),
+        authorship: Authorship {
+            author: "t".into(),
+            timestamp: Some(1),
+        },
+        extra: BTreeMap::new(),
+    };
+    let merged = match r.merge_by(req, None).await.unwrap() {
+        leep_core::api::MergeResponse::Merged { id } => id,
+        other => panic!("{other:?}"),
+    };
+    r.forget_lazy_trees();
+    assert_eq!(paths(&r, merged).await, want);
+    r.forget_lazy_trees();
+    let rebased = match r.rebase(theirs, ours).await.unwrap() {
+        leep_core::api::RebaseResponse::Rebased { id } => id,
+        other => panic!("{other:?}"),
+    };
+    r.forget_lazy_trees();
+    assert_eq!(paths(&r, rebased).await, want);
+}
+
+/// Verify walks unstored trees while its caches are emptied before each
+/// node it derives, and reports no damage: a lost node would be a false
+/// `missing_tree`.
+#[tokio::test]
+async fn verify_of_unstored_trees_past_the_caches_reports_no_damage() {
+    use crate::integrity::{verify, Quiet, VerifyOptions};
+    let (blobs, r, base) = between_repo().await;
+    let mut parent = base;
+    for (i, path) in ["a/b/c/g", "a/k/m/o", "s/t/u/w"].iter().enumerate() {
+        let body = format!("{i}\n");
+        let c = cs(&[parent], changes(&r, &[(path, Some(&body))]).await, "next");
+        parent = r.create_changeset(c).await.unwrap();
+    }
+    r.meta().cas_ref("side", None, Some(parent)).await.unwrap();
+    let _ = blobs;
+    let opts = VerifyOptions {
+        full: true,
+        ..VerifyOptions::default()
+    };
+    crate::integrity::verify::FORGET_BEFORE_LAZY.with(|f| f.set(true));
+    let report = verify(&r, &opts, &Quiet).await;
+    crate::integrity::verify::FORGET_BEFORE_LAZY.with(|f| f.set(false));
+    let report = report.unwrap();
+    assert!(report.ok(), "{:#?}", report.problems);
+    assert!(report.stats.lazy_tree_nodes > 0);
+}
+
+/// The content retention pass walks every head's tree as one frontier. A
+/// node it loses is looked for only in the tree of the head that reached
+/// it, so with many unstored heads a miss derives one tree, not each head
+/// in turn.
+#[tokio::test]
+async fn the_retention_pass_looks_for_a_lost_node_under_its_own_head() {
+    const HEADS: usize = 300;
+    let (blobs, r, base) = between_repo().await;
+    for i in 0..HEADS {
+        let path = format!("d{}/e{}/f{i}", i % 7, i % 3);
+        let body = format!("{i}\n");
+        let c = cs(&[base], changes(&r, &[(&path, Some(&body))]).await, "head");
+        let id = r.create_changeset(c).await.unwrap();
+        r.meta()
+            .cas_ref(&format!("h/{i}"), None, Some(id))
+            .await
+            .unwrap();
+    }
+    let want = cold(&r)
+        .content_live(None, Duration::ZERO, 0)
+        .await
+        .unwrap()
+        .live_count();
+    let forget = r.clone();
+    let _ = blobs.hook.set(Box::new(move || forget.forget_lazy_trees()));
+    r.forget_lazy_trees();
+    let before = r.lazy_tree_derivations();
+    let got = r.content_live(None, Duration::ZERO, 0).await.unwrap();
+    let derived = r.lazy_tree_derivations() - before;
+    assert_eq!(got.live_count(), want);
+    eprintln!("{HEADS} heads: {derived} derivations");
+    assert!(derived <= 4 * HEADS as u64, "{derived} derivations");
 }
