@@ -1279,7 +1279,8 @@ impl Repo {
                 // so the swap from `start` cannot repeat it.
                 self.recorded_lands(target_ref, &lands),
                 async {
-                    // A lone land reads no more than the prefetch would.
+                    // A lone land reads what it uses itself; the prefetch pays
+                    // only across a batch.
                     if ids.len() > 1 {
                         staging.prefetch(self, &ids).await;
                     }
@@ -2057,6 +2058,30 @@ impl Repo {
                 }
             }
         }
+        if lead.is_empty() {
+            return Ok(None);
+        }
+        // `rebased_copy` gives every copy its original's author, timestamp
+        // and message, so only a copy with `cs`'s can lead back to it: an
+        // unrelated change copied many times is dropped here, and neither
+        // costs reads nor meets the bound.
+        let mut ids: Vec<ChangesetId> = lead.values().copied().collect();
+        ids.push(cs);
+        let found = self.meta().get_changesets(&ids).await?;
+        let Some(Some(me)) = found.last() else {
+            return Err(Error::NotFound(format!("changeset {cs}")));
+        };
+        let like: HashSet<ChangesetId> = ids
+            .iter()
+            .zip(&found)
+            .filter(|(_, c)| {
+                c.as_ref().is_some_and(|c| {
+                    c.author == me.author && c.timestamp == me.timestamp && c.message == me.message
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        lead.retain(|_, copy| like.contains(copy));
         self.copy_of_a_copy(cs, lead, origins).await
     }
 
@@ -2064,11 +2089,19 @@ impl Repo {
     /// lands each time git moves first (ADR 0062), so a land may sit on the
     /// ref as a copy of its server copy, whose row names only that copy.
     /// `lead` maps each origin the scan found to its copy on the ref; their
-    /// origins are followed, one batched read a level, for at most
-    /// `MAX_REBASE_CHAIN` levels; a chain longer than that is refused with a
-    /// conflict rather than guessed. Run only when the scan found no direct
-    /// copy: a land found directly costs nothing more, and one not found
-    /// costs a batched read a level, usually one (the originals' rows).
+    /// origins are followed, one batched read a level, through chains of up
+    /// to `MAX_REBASE_CHAIN` copies (the cap of `rebase_chain`); a longer one
+    /// is refused (400) rather than guessed, and a row that does not decode
+    /// fails the land (500).
+    /// `landed_copy` passes only copies that look like `cs`, so neither
+    /// happens for an unrelated change. Run only when the scan found no
+    /// direct copy.
+    ///
+    /// A chain is only as long as its middle copies are kept. The sweep keeps
+    /// the original of every copy in a head's scan window (ADR 0059 root 3)
+    /// with its row, so a change copied twice is found while its copy is in
+    /// the window. The middle copy of a longer chain can be swept once the
+    /// retention has passed, and the walk then stops there, as before this.
     async fn copy_of_a_copy(
         &self,
         cs: ChangesetId,
@@ -2076,7 +2109,8 @@ impl Repo {
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
     ) -> Result<Option<ChangesetId>> {
         let mut done: HashSet<ChangesetId> = HashSet::new();
-        for _ in 0..crate::signatures::MAX_REBASE_CHAIN {
+        // The copy on the ref is the first of the chain's copies.
+        for _ in 1..crate::signatures::MAX_REBASE_CHAIN {
             lead.retain(|id, _| done.insert(*id));
             if lead.is_empty() {
                 break;
@@ -2102,8 +2136,9 @@ impl Repo {
         lead.retain(|id, _| !done.contains(id));
         if !lead.is_empty() {
             // Landing it could add it a second time; not landing it could
-            // drop it. Neither is safe to guess.
-            return Err(Error::Conflict(format!(
+            // drop it. Neither is safe to guess. Not a conflict: the same
+            // request fails again, so a client must not resend it.
+            return Err(Error::Invalid(format!(
                 "cannot tell whether {cs} is already on the ref: a change there was rebased \
                  from it more than {} times; rebase {cs} onto the ref's head and land again",
                 crate::signatures::MAX_REBASE_CHAIN

@@ -153,9 +153,13 @@ async fn land_on_a_chain(copies: usize) -> (Repo, leep_core::Result<LandResponse
     (r, resp)
 }
 
-/// A chain of [`MAX_REBASE_CHAIN`](crate::signatures::MAX_REBASE_CHAIN)
-/// copies is followed to its original; one copy more is refused with a
-/// conflict naming what to do, never landed a second time.
+/// The bound, at its edge: a chain of
+/// [`MAX_REBASE_CHAIN`](crate::signatures::MAX_REBASE_CHAIN) copies (as many
+/// as `rebase_chain` follows) is followed to its original, one copy more is
+/// refused (400, so a client does not resend it) with what to do, and
+/// nothing lands a second time. Work built on `o` is refused by
+/// replay_stack's check of its parent `o` (the land of `d` itself looks
+/// only at copies like `d`); a land of `o` again, by the land's own check.
 #[tokio::test]
 async fn a_chain_past_the_bound_is_refused_not_landed_again() {
     let at = crate::signatures::MAX_REBASE_CHAIN;
@@ -165,17 +169,65 @@ async fn a_chain_past_the_bound_is_refused_not_landed_again() {
     assert_eq!(on_ref(&r, head, "d").await, 1, "d on main once");
     let (r, refused) = land_on_a_chain(at + 1).await;
     match refused {
-        Err(leep_core::Error::Conflict(m)) => {
+        Err(leep_core::Error::Invalid(m)) => {
             assert!(m.contains("onto the ref's head"), "{m}");
         }
-        other => panic!("expected a conflict past the bound: {other:?}"),
+        other => panic!("expected a refusal past the bound: {other:?}"),
     }
     let main = r.resolve("main").await.unwrap();
     assert_eq!(on_ref(&r, main, "o").await, 1, "nothing landed");
+    // The original itself, landed again: found at the edge, refused past it.
+    for (copies, found) in [(at, true), (at + 1, false)] {
+        let (r, _) = land_on_a_chain(copies).await;
+        let main = r.resolve("main").await.unwrap();
+        let o = original(&r, main).await;
+        match (found, r.land(o, "main").await) {
+            (true, Ok(LandResponse::Landed { landed, .. })) => assert_eq!(landed, main),
+            (false, Err(leep_core::Error::Invalid(_))) => {}
+            (_, other) => panic!("{copies} copies: {other:?}"),
+        }
+        assert_eq!(r.resolve("main").await.unwrap(), main, "main did not move");
+    }
 }
 
-/// A damaged origin chain, a row naming its own copy or two rows naming
-/// each other, ends the walk: the land of unrelated work goes ahead.
+/// The changeset `o` that main's head is the last copy of.
+async fn original(r: &Repo, mut cur: ChangesetId) -> ChangesetId {
+    while let Some(o) = r.rebased_origin(cur).await.unwrap() {
+        cur = o;
+    }
+    cur
+}
+
+/// A chain past the bound of some other change does not concern a land:
+/// only copies that look like the changeset landed are followed, so the
+/// land goes ahead instead of being refused.
+#[tokio::test]
+async fn an_unrelated_chain_past_the_bound_does_not_block_a_land() {
+    let (r, refused) = land_on_a_chain(crate::signatures::MAX_REBASE_CHAIN + 1).await;
+    assert!(
+        matches!(refused, Err(leep_core::Error::Invalid(_))),
+        "{refused:?}"
+    );
+    let main = r.resolve("main").await.unwrap();
+    let mut cur = main;
+    // The chain's root changeset, below every t.
+    loop {
+        let c = r.get_changeset(cur).await.unwrap();
+        if c.message == "base" {
+            break;
+        }
+        cur = c.parents[0];
+    }
+    let e = commit(&r, &[cur], &[("e", Some("e\n"))], "e").await;
+    let head = landed(r.land(e, "main").await.unwrap());
+    assert_eq!(on_ref(&r, head, "e").await, 1);
+    assert_eq!(on_ref(&r, head, "o").await, 1);
+}
+
+/// A guard against a hang, not a test of the fix: a damaged chain on a
+/// copy like the changeset landed, a row naming its own copy or two rows
+/// naming each other, ends the walk (its visited set), and the land
+/// answers.
 #[tokio::test]
 async fn a_cyclic_origin_chain_does_not_hang_the_walk() {
     let link = Repo::rebase_link;
@@ -183,31 +235,33 @@ async fn a_cyclic_origin_chain_does_not_hang_the_walk() {
         let r = repo();
         let base = commit(&r, &[], &[("base", Some("0\n"))], "base").await;
         r.land(base, "main").await.unwrap();
-        let a = commit(&r, &[base], &[("a", Some("a\n"))], "a").await;
-        r.land(a, "main").await.unwrap();
-        let b = commit(&r, &[base], &[("b", Some("b\n"))], "b").await;
+        let o = commit(&r, &[base], &[("o", Some("o\n"))], "o").await;
+        let y = commit(&r, &[base], &[("y", Some("y\n"))], "y").await;
+        r.land(y, "main").await.unwrap();
+        // c, o's copy on main, looks like o; its row is then damaged.
+        let c = landed(r.land(o, "main").await.unwrap());
+        assert_ne!(c, o);
         let rows = if two {
-            // a was "rebased from" b, and b from a.
-            vec![link(a, b), link(b, a)]
+            vec![link(c, y), link(y, c)]
         } else {
-            vec![link(a, a)]
+            vec![link(c, c)]
         };
         r.meta().put_derived_many(&rows).await.unwrap();
-        let d = commit(&r, &[base], &[("d", Some("d\n"))], "d").await;
-        let head = tokio::time::timeout(std::time::Duration::from_secs(10), r.land(d, "main"))
+        let d = commit(&r, &[o], &[("d", Some("d\n"))], "d").await;
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), r.land(d, "main"))
             .await
-            .expect("the walk ends")
-            .unwrap();
-        let head = landed(head);
-        assert_eq!(on_ref(&r, head, "d").await, 1, "d on main once ({two})");
+            .expect("the walk ends");
+        assert!(answer.is_ok(), "two={two}: {answer:?}");
     }
 }
 
-/// A client squash links its result to nothing, so work built on a review
-/// ref's commits after the squash lands replays them. Today they replay as
+/// Not this fix: today's answer for work built on a review ref's commits
+/// after a client squash of them landed, which links the squash to nothing
+/// (ADR 0129 part C changes it). Guards that such work replays them as
 /// changesets with no changes when main still holds their result, and as a
-/// conflict when main changed the same lines since; never as a silent
-/// change to main's files.
+/// conflict when main changed the same lines since, and that the chain walk
+/// does not make them look landed. A squash reverted on main is the case
+/// part C exists for and is not covered here.
 #[tokio::test]
 async fn work_on_squashed_commits_replays_them_empty_or_conflicts() {
     for moved in [false, true] {
@@ -257,6 +311,42 @@ async fn work_on_squashed_commits_replays_them_empty_or_conflicts() {
                 assert_eq!(conflicts[0].path.as_str(), "f");
             }
             (_, other) => panic!("moved={moved}: {other:?}"),
+        }
+    }
+}
+
+/// A rebased-origin row that does not decode fails a land (500) only when
+/// it is on a chain of copies that look like the changeset landed: there
+/// it would be a guess either way. On an unrelated copy in the window the
+/// land goes ahead.
+#[tokio::test]
+async fn a_malformed_row_fails_only_a_land_whose_chain_it_is_on() {
+    let bad = || bytes::Bytes::from_static(b"bad");
+    for related in [false, true] {
+        let r = repo();
+        let base = commit(&r, &[], &[("base", Some("0\n"))], "base").await;
+        r.land(base, "main").await.unwrap();
+        r.land(base, "review/x").await.unwrap();
+        let x = commit(&r, &[base], &[("x", Some("x\n"))], "x").await;
+        r.land(x, "review/x").await.unwrap();
+        let o = commit(&r, &[base], &[("o", Some("o\n"))], "o").await;
+        let c1 = landed(r.land(o, "review/x").await.unwrap());
+        let y = commit(&r, &[base], &[("y", Some("y\n"))], "y").await;
+        r.land(y, "main").await.unwrap();
+        landed(r.land(c1, "main").await.unwrap());
+        // c1's row, which the walk from o's copy on main reads.
+        r.meta()
+            .put_derived(crate::REBASED_ORIGIN_KIND, &c1.0, bad())
+            .await
+            .unwrap();
+        let on = if related { o } else { base };
+        let d = commit(&r, &[on], &[("d", Some("d\n"))], "d").await;
+        match (related, r.land(d, "main").await) {
+            (true, Err(leep_core::Error::Encoding(_))) => {}
+            (false, Ok(LandResponse::Landed { landed: head, .. })) => {
+                assert_eq!(on_ref(&r, head, "d").await, 1);
+            }
+            (_, other) => panic!("related={related}: {other:?}"),
         }
     }
 }

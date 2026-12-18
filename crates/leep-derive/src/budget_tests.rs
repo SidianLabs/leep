@@ -62,6 +62,12 @@ const BUDGETS: &[Limit] = &[
     Limit::linear("land batch", "meta calls", 37, 1),
     Limit::fixed("land batch", "blob calls", 6),
     Limit::fixed("land batch", "land lane in flight", 4),
+    // One land onto a head with k copies of other changes in its scan
+    // window, in a new process: the scan reads each copy's row (one call
+    // each, as nothing is cached), the filter reads their changesets in one
+    // batch, and no copy is followed, so no row read beyond the k.
+    Limit::linear("land among copies", "meta calls", 37, 1),
+    Limit::linear("land among copies", "rebased-origin calls", 0, 1),
     // The first 100 entries of a log without a path (ADR 0030): changesets
     // and their summary rows a page at a time.
     Limit::fixed("log 100", "meta calls", 26),
@@ -305,6 +311,51 @@ async fn land_batch_budget() {
         usages.push_str(&format!("k = {k}:\n{u}"));
     }
     budget_check("land batch", &measured, &usages);
+}
+
+/// A land onto a head whose recent history holds the server's copies of
+/// other changes (k lands that lost their race): the landed-copy scan meets
+/// k copies, none like the land, so it reads their changesets once and
+/// follows none of them.
+async fn land_among_copies(k: usize) -> Usage {
+    let (r, blobs, meta) = plain();
+    build(&r, &[]).await;
+    let old = long_history(&r, 64, 0).await;
+    for i in 0..k {
+        let file = format!("c/{i}");
+        let cs = make(
+            &r,
+            &[old],
+            &[(file, Some(format!("{i}\n")))],
+            &format!("c{i}"),
+        )
+        .await;
+        r.land(cs, "main").await.unwrap();
+    }
+    let e = make(&r, &[old], &[("e".into(), Some("e\n".into()))], "e").await;
+    let (fresh, b) = counted(blobs, meta);
+    b.start();
+    let answer = fresh.land(e, "main").await.unwrap();
+    let u = b.stop();
+    assert!(matches!(answer, LandResponse::Landed { rebased: true, .. }));
+    u
+}
+
+#[tokio::test]
+async fn land_among_copies_budget() {
+    let mut measured = Vec::new();
+    let mut usages = String::new();
+    for k in [8u64, 32] {
+        let u = land_among_copies(k as usize).await;
+        measured.push(("meta calls", k, u.meta_calls()));
+        measured.push((
+            "rebased-origin calls",
+            k,
+            u.kind_calls(crate::REBASED_ORIGIN_KIND),
+        ));
+        usages.push_str(&format!("k = {k}:\n{u}"));
+    }
+    budget_check("land among copies", &measured, &usages);
 }
 
 #[tokio::test]
