@@ -1399,49 +1399,62 @@ impl Repo {
                 }
                 let repo = staging.repo(&l.q.repo);
                 let fast = self.land_fast_path.then_some(&writes);
-                let step = match recorded_step(&l.q, &recorded, attempt) {
-                    Some(step) => step,
-                    None if fenced => match self.rescue_land(l.q.cs, start).await {
-                        Ok(()) => {
-                            repo.land_step(
-                                l.q.cs,
-                                l.q.create,
-                                head,
-                                target_ref,
-                                attempt,
-                                &mut l.checked,
-                                &mut origins,
-                                fast,
-                                started + REPLAY_BUDGET,
-                            )
-                            .await
+                // The batch's changesets and the head it started from, this
+                // land's own first: the trees its replay and staging read are
+                // theirs, or copies the staging holds (ADR 0069 section 5).
+                let scope: Vec<ChangesetId> = std::iter::once(l.q.cs)
+                    .chain(start)
+                    .chain(ids.iter().copied().filter(|id| *id != l.q.cs))
+                    .collect();
+                let step = Repo::under(
+                    &scope,
+                    Box::pin(async {
+                        let step = match recorded_step(&l.q, &recorded, attempt) {
+                            Some(step) => step,
+                            None if fenced => match self.rescue_land(l.q.cs, start).await {
+                                Ok(()) => {
+                                    repo.land_step(
+                                        l.q.cs,
+                                        l.q.create,
+                                        head,
+                                        target_ref,
+                                        attempt,
+                                        &mut l.checked,
+                                        &mut origins,
+                                        fast,
+                                        started + REPLAY_BUDGET,
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            },
+                            None => {
+                                repo.land_step(
+                                    l.q.cs,
+                                    l.q.create,
+                                    head,
+                                    target_ref,
+                                    attempt,
+                                    &mut l.checked,
+                                    &mut origins,
+                                    fast,
+                                    started + REPLAY_BUDGET,
+                                )
+                                .await
+                            }
+                        };
+                        // The ref moves to the changeset itself: store its tree if
+                        // its create left it out (ADR 0069).
+                        match step {
+                            Ok(Step::Move(new)) if new == l.q.cs => staging
+                                .stage_tree(&repo, new)
+                                .await
+                                .map(|()| Step::Move(new)),
+                            s => s,
                         }
-                        Err(e) => Err(e),
-                    },
-                    None => {
-                        repo.land_step(
-                            l.q.cs,
-                            l.q.create,
-                            head,
-                            target_ref,
-                            attempt,
-                            &mut l.checked,
-                            &mut origins,
-                            fast,
-                            started + REPLAY_BUDGET,
-                        )
-                        .await
-                    }
-                };
-                // The ref moves to the changeset itself: store its tree if
-                // its create left it out (ADR 0069).
-                let step = match step {
-                    Ok(Step::Move(new)) if new == l.q.cs => staging
-                        .stage_tree(&repo, new)
-                        .await
-                        .map(|()| Step::Move(new)),
-                    s => s,
-                };
+                    }),
+                )
+                .await;
                 match step {
                     Ok(Step::Move(new)) => {
                         // A duplicate later in the batch answers with this.

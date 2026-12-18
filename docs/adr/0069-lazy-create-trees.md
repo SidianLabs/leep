@@ -206,6 +206,19 @@ inside the task.
   covers the copies a land or a merge stores. The merges' own reads (a
   rebase, a land's slow replay, `/v1/merge` and the merge scope check)
   read under the changesets they merge and their base.
+- A land reads under its batch: each land's replay and the staging of a
+  tree it moves the ref to read under the batch's changesets and the head
+  the attempt started from, its own first, since `walked_holder` tries
+  the list in order and stops at the first that holds the node. The heads
+  the batch moves through after that are copies or lands whose trees the
+  staging holds, which are not read through the lazy caches. A read that
+  misses derives each unstored tree on the list again (the chains last
+  one read), so on cold caches a batch of `MAX_BATCH` (64) lazy lands
+  can derive up to 64 chains for one lost node; only the lost-origin path
+  pays it, and a land's own changeset, first on its list, usually holds
+  the node. Storing a
+  changeset's unstored tree (the staging, `materialize_tree`, the sweep's
+  `store_unstored_trees`) reads under that changeset.
 - A derivation reads under the changeset and its parents (the history
   tree compares the two trees).
 - `RootTree` is the exception: it reads under its first parent alone,
@@ -248,12 +261,11 @@ inside the task.
   that a predecessor read under the wrong list is not hidden behind the
   fallback.
 
-Not yet under the rule, each on its own change: land staging (a
-fast-forward's tree stored before the ref moves) and land replay's fast
-path (the parent's files a copy compares with), sites 7 and 8; GC mark,
-the changeset sweep, the repack's pack-order walk, retention's content and
-search backfill, and verify's git tree ids and trigram rows (sites 10 to
-14); and `gc-unreachable`'s report.
+Not yet under the rule, each on its own change: GC mark, the repack's
+pack-order walk, retention's content liveness and search backfill, and
+verify's git tree ids and trigram rows (sites 10 and 12 to 14); and
+`gc-unreachable`'s report. The changeset sweep (site 11) reads only to
+store a changeset's tree, under that changeset.
 
 In a test build, `LEEP_TEST_REQUIRE_SCOPE=1` (or a handle's
 `require_scope`) makes a node answered from the lazy caches or derived
@@ -262,7 +274,18 @@ while the task reads under no changeset an error, which names the read
 cache to be emptied at the right moment, so a test that reaches such a
 read fails at once. It stays off by default until every place above reads
 under its changesets; `LEEP_TEST_FORGET_LAZY_TREES` empties the caches
-before every tree read, which shows a read under the wrong list.
+before every tree read, which shows a read under the wrong list. Few tests
+create lazily, so `LEEP_TEST_LAZY_CREATE=1` makes every handle a test
+builds create lazily, including those built with
+`with_lazy_create_trees(false)`: with the check on, one run of a crate's
+tests names the unscoped reads it reaches. Tests of eager layouts and read
+counts fail under it for that reason alone. `scripts/lazy-read-sweep.sh`
+sets it too, logging read sites instead of failing them (docs/OPERATIONS.md,
+"Lazy-read sweep"). A site the sweep no longer finds has a scope; that the
+scope is complete is a matter of reading the code. For the land sites it
+was read: `walked_holder` derives each listed changeset's whole unstored
+chain, stack members' nodes included, and `reading_under` only extends an
+outer list, never narrows it.
 
 ## Consequences
 - A create writes no tree node: on the filesystem store, a create three

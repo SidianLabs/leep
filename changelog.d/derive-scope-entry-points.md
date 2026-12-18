@@ -25,10 +25,9 @@
   instead of failing, counts it in `leep_search_pred_unreadable_total` and
   logs the parent. Other read errors, such as a corrupt node, still fail
   it.
-- **Not fixed yet.** The same error can still come from a land's staging
-  and its fast replay, and from gc's mark, the changeset sweep, repacking,
-  retention's content and search backfill, verify's git tree ids and
-  trigram rows, and gc of unreachable data.
+- **Not fixed yet.** The same error can still come from gc's mark,
+  repacking, retention's content liveness and search backfill, verify's
+  git tree ids and trigram rows, and gc of unreachable data.
 - **Docs.** ADR 0069 states the rule, its exception for root tree rows,
   and the fallback.
 - **Tests.** One test per read, through a handle that did not make the
