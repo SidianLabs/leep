@@ -252,10 +252,14 @@ const OPEN_AHEAD: usize = 4;
 /// open directories ahead of it.
 struct Opener {
     repo: Repo,
-    /// The revision searched, whose tree every directory opened is in: what
+    /// The revision searched, whose tree every directory opened is in, and
+    /// its first parent, whose tree a missing filter is derived after: what
     /// the walk reads under ([`Repo::reading_under`]), made once for every
     /// directory and file.
     scope: Arc<[ChangesetId]>,
+    /// The first parent's tree, if this process held it when the search
+    /// started: taken from the same read as `scope`.
+    pred: Option<index::Pred>,
     filter: Arc<Filter>,
     compiled: Arc<Compiled>,
     indexed: bool,
@@ -421,9 +425,6 @@ impl Opener {
 struct Walk {
     opener: Arc<Opener>,
     stats: Arc<WalkStats>,
-    /// The revision searched, whose first parent's tree is the predecessor
-    /// if the starting directory's filter must be derived.
-    id: ChangesetId,
     start: Option<(String, Hash)>,
     first_file: Option<FileRef>,
     stack: Vec<std::vec::IntoIter<Child>>,
@@ -456,7 +457,7 @@ impl Walk {
                 let row = match o.repo.search_tree_rows(&[tree]).await?.pop().flatten() {
                     Some(row) => row,
                     None => {
-                        let pred = o.repo.search_pred_at(self.id, &path).await?;
+                        let pred = o.repo.search_pred_at(o.pred, &path).await?;
                         o.repo
                             .search_tree_row_missing(tree, pred, &o.counters, &mut pool)
                             .await?
@@ -619,102 +620,114 @@ impl Repo {
             ..SearchStats::default()
         };
 
-        let root = self.root_tree(id).await?;
-        let start = q.path.trim_matches('/');
-        let mut walk = Walk {
-            opener: Arc::new(Opener {
-                repo: self.clone(),
-                scope: Arc::new([id]),
-                filter: filter.clone(),
-                compiled: compiled.clone(),
-                indexed,
-                counters: counters.clone(),
-                ahead: Arc::new(tokio::sync::Semaphore::new(OPEN_AHEAD)),
-            }),
-            stats: walk_stats.clone(),
-            id,
-            start: None,
-            first_file: None,
-            stack: Vec::new(),
-        };
-        match self.entry_at(root, start).await? {
-            None => {}
-            Some(TreeEntry::Dir { tree }) => walk.start = Some((start.to_string(), tree)),
-            Some(TreeEntry::File {
-                content,
-                kind,
-                size,
-            }) if filter.accepts_file(start) => {
-                walk_stats.considered.fetch_add(1, Ordering::Relaxed);
-                walk.first_file = Some(FileRef {
-                    path: start.to_string(),
+        // A missing filter is derived after the first parent's tree, so the
+        // walk reads that tree too: the scope and the predecessor come from
+        // one read of the parent, and every tree read below is inside it.
+        let parent = self.search_parent(id).await?;
+        let scope = index::pred_scope(id, parent);
+        let pred = self.search_pred_cached(parent);
+        let walk = async {
+            let root = self.root_tree(id).await?;
+            let start = q.path.trim_matches('/');
+            let mut walk = Walk {
+                opener: Arc::new(Opener {
+                    repo: self.clone(),
+                    scope: scope.clone(),
+                    pred,
+                    filter: filter.clone(),
+                    compiled: compiled.clone(),
+                    indexed,
+                    counters: counters.clone(),
+                    ahead: Arc::new(tokio::sync::Semaphore::new(OPEN_AHEAD)),
+                }),
+                stats: walk_stats.clone(),
+                start: None,
+                first_file: None,
+                stack: Vec::new(),
+            };
+            match self.entry_at(root, start).await? {
+                None => {}
+                Some(TreeEntry::Dir { tree }) => walk.start = Some((start.to_string(), tree)),
+                Some(TreeEntry::File {
                     content,
                     kind,
                     size,
-                    row: None,
-                    skip_lines: filter.skip_lines(start),
-                });
-            }
-            Some(TreeEntry::File { .. }) => {}
-        }
-        // After an error the walk is emptied, so the stream ends.
-        let files = stream::unfold(walk, |mut w| async move {
-            match w.next().await {
-                Ok(Some(f)) => Some((Ok(f), w)),
-                Ok(None) => None,
-                Err(e) => {
-                    (w.start, w.first_file, w.stack) = (None, None, Vec::new());
-                    Some((Err(e), w))
+                }) if filter.accepts_file(start) => {
+                    walk_stats.considered.fetch_add(1, Ordering::Relaxed);
+                    walk.first_file = Some(FileRef {
+                        path: start.to_string(),
+                        content,
+                        kind,
+                        size,
+                        row: None,
+                        skip_lines: filter.skip_lines(start),
+                    });
                 }
+                Some(TreeEntry::File { .. }) => {}
             }
-        });
-        // Owned items: a closure over `&FileRef` makes the future fail the
-        // `Send` check that axum handlers need.
-        let outcomes = files
-            .map(|f| {
-                let (compiled, counters) = (&compiled, &counters);
-                async move {
-                    let f = f?;
-                    let path = f.path.clone();
-                    let outcome = self
-                        .check_file(f, compiled, indexed, limit + 1, counters)
-                        .await?;
-                    Ok::<_, Error>((path, outcome))
-                }
-            })
-            .buffered(CONCURRENCY);
-        let mut outcomes = std::pin::pin!(outcomes);
-
-        let mut matches: Vec<SearchMatch> = Vec::new();
-        let mut truncated = false;
-        let mut resume = None;
-        // The last file finished, for a page the scan budget cut short.
-        let mut done: Option<String> = None;
-        while let Some(outcome) = outcomes.next().await {
-            let (path, outcome) = outcome?;
-            if stats.bytes_scanned + outcome.fetched() > q.max_scan_bytes {
-                truncated = true;
-                resume = done.map(|p| (p, u64::MAX));
-                break;
-            }
-            stats.bytes_scanned += outcome.fetched();
-            match outcome {
-                Outcome::Pruned => stats.files_pruned += 1,
-                Outcome::Skipped { .. } => stats.files_skipped += 1,
-                Outcome::Scanned { matches: m, .. } => {
-                    stats.files_scanned += 1;
-                    matches.extend(m);
-                    if matches.len() > limit {
-                        matches.truncate(limit);
-                        truncated = true;
-                        let last = matches.last().expect("limit is at least 1");
-                        resume = Some((last.path.as_str().to_string(), last.line_number));
-                        break;
+            // After an error the walk is emptied, so the stream ends.
+            let files = stream::unfold(walk, |mut w| async move {
+                match w.next().await {
+                    Ok(Some(f)) => Some((Ok(f), w)),
+                    Ok(None) => None,
+                    Err(e) => {
+                        (w.start, w.first_file, w.stack) = (None, None, Vec::new());
+                        Some((Err(e), w))
                     }
                 }
+            });
+            // Owned items: a closure over `&FileRef` makes the future fail the
+            // `Send` check that axum handlers need.
+            let outcomes = files
+                .map(|f| {
+                    let (compiled, counters) = (&compiled, &counters);
+                    async move {
+                        let f = f?;
+                        let path = f.path.clone();
+                        let outcome = self
+                            .check_file(f, compiled, indexed, limit + 1, counters)
+                            .await?;
+                        Ok::<_, Error>((path, outcome))
+                    }
+                })
+                .buffered(CONCURRENCY);
+            let mut outcomes = std::pin::pin!(outcomes);
+
+            let mut matches: Vec<SearchMatch> = Vec::new();
+            let mut truncated = false;
+            let mut resume = None;
+            // The last file finished, for a page the scan budget cut short.
+            let mut done: Option<String> = None;
+            while let Some(outcome) = outcomes.next().await {
+                let (path, outcome) = outcome?;
+                if stats.bytes_scanned + outcome.fetched() > q.max_scan_bytes {
+                    truncated = true;
+                    resume = done.map(|p| (p, u64::MAX));
+                    break;
+                }
+                stats.bytes_scanned += outcome.fetched();
+                match outcome {
+                    Outcome::Pruned => stats.files_pruned += 1,
+                    Outcome::Skipped { .. } => stats.files_skipped += 1,
+                    Outcome::Scanned { matches: m, .. } => {
+                        stats.files_scanned += 1;
+                        matches.extend(m);
+                        if matches.len() > limit {
+                            matches.truncate(limit);
+                            truncated = true;
+                            let last = matches.last().expect("limit is at least 1");
+                            resume = Some((last.path.as_str().to_string(), last.line_number));
+                            break;
+                        }
+                    }
+                }
+                done = Some(path);
             }
-            done = Some(path);
-        }
+            Ok::<_, Error>((matches, truncated, resume))
+        };
+        // Replaces any outer scope: no caller searches inside another walk.
+        let (matches, truncated, resume) =
+            Repo::reading_under_scope(scope.clone(), Box::pin(walk)).await?;
         stats.files_considered = walk_stats.considered.load(Ordering::Relaxed);
         stats.dirs_pruned = walk_stats.dirs_pruned.load(Ordering::Relaxed);
         stats.blob_rows_derived = counters.blob_rows();
@@ -740,23 +753,32 @@ impl Repo {
     /// Compute every missing index row for the tree of `id`, so later
     /// searches pay nothing for it. Idempotent.
     pub async fn derive_search(&self, id: ChangesetId) -> Result<SearchIndexReport> {
-        let root = self.root_tree(id).await?;
         let counters = Counters::default();
-        let pred = self.search_pred(id).await?;
-        self.tree_row_after(root, pred, &counters).await?;
+        // The parent is read once, for both the scope and the predecessor,
+        // and both roots are read inside the scope.
+        let parent = self.search_parent(id).await?;
+        let derive = async {
+            let root = self.root_tree(id).await?;
+            let pred = self.search_pred(parent).await?;
+            self.tree_row_after(root, pred, &counters).await
+        };
+        Repo::reading_under(&index::pred_scope(id, parent), Box::pin(derive)).await?;
         Ok(SearchIndexReport {
             blob_rows: counters.blob_rows(),
             tree_rows: counters.tree_rows(),
         })
     }
 
-    /// The predecessor of the directory `path` of `id`'s tree for a search
-    /// that must derive its filter: the directory there in the first
-    /// parent's tree, when this process holds that tree's root. Finding the
-    /// root costs no read; for a search under a path, the nodes on the way
-    /// down are read, from the node cache when they are there.
-    async fn search_pred_at(&self, id: ChangesetId, path: &str) -> Result<Option<index::Pred>> {
-        let Some(mut pred) = self.search_pred_cached(id) else {
+    /// The predecessor of the directory `path` for a search that must
+    /// derive its filter: the directory there in `pred`, the first parent's
+    /// tree the search started with. For a search under a path, the nodes
+    /// on the way down are read, from the node cache when they are there.
+    async fn search_pred_at(
+        &self,
+        pred: Option<index::Pred>,
+        path: &str,
+    ) -> Result<Option<index::Pred>> {
+        let Some(mut pred) = pred else {
             return Ok(None);
         };
         if path.is_empty() {
