@@ -186,7 +186,8 @@ pub struct Args {
     /// (in `retire`) row deletions happen under load; a run of a minute or
     /// more fails unless a pass sealed and, in `retire` and a run of four
     /// minutes or more, deleted rows (they are kept two minutes, see
-    /// `report::RETIRE_AFTER_SECS`).
+    /// `report::RETIRE_AFTER_SECS`; shorter runs say retirement was not
+    /// judged).
     #[arg(long, default_value = "retire")]
     pub derived_segments: String,
     /// An earlier report.json to compare against.

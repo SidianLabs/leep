@@ -35,7 +35,9 @@ use super::codec::{self, Block, Loc, Manifest, SegmentData, SegmentIndex, Segmen
 use super::MANIFEST_KIND;
 use crate::repo::{CacheScale, SizedCache};
 
-/// How old a manifest may be when a miss is decided against it.
+/// How old a manifest may be when a miss is decided against it. The soak
+/// keeps rows twice this long; `leep-soak`, which cannot import it, copies
+/// it as `MANIFEST_REFRESH_SECS`: change that with this.
 pub const REFRESH: Duration = Duration::from_secs(60);
 
 /// Bytes of decompressed blocks kept per handle (a block is about 64 KiB).

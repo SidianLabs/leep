@@ -19,8 +19,17 @@ use crate::util::{percentile, round2};
 /// limits would retire at once. The gc runs in a process of its own and
 /// decides a miss against a manifest up to a minute old
 /// (`derived_segments::view::REFRESH`), so rows it may still read must
-/// outlive that; at once, it reported live data missing.
-pub const RETIRE_AFTER_SECS: u64 = 120;
+/// outlive that; at once, it reported live data missing. Twice the
+/// refresh, for margin; the refresh's doc names this constant.
+pub const RETIRE_AFTER_SECS: u64 = 2 * MANIFEST_REFRESH_SECS;
+
+/// `leep_derive::derived_segments::view::REFRESH`, which leep-soak, a
+/// client of the server only, cannot import.
+pub const MANIFEST_REFRESH_SECS: u64 = 60;
+
+/// Shortest run asked for retired rows: the delay, plus two minutes for
+/// the first passes to seal and for one to retire after it.
+pub const RETIRE_JUDGED_FROM_SECS: u64 = RETIRE_AFTER_SECS + 120;
 
 pub struct Inputs<'a> {
     pub args: &'a Args,
@@ -235,8 +244,8 @@ pub fn write(i: Inputs) -> Result<bool> {
             crate::metrics::sum_prefix(m, "leep_derived_segments_live")
         });
         let retired = sum("leep_derived_segment_rows_retired_total");
-        let retire =
-            args.derived_segments == "retire" && run_secs >= RETIRE_AFTER_SECS as f64 + 120.0;
+        let retire_mode = args.derived_segments == "retire";
+        let retire = retire_mode && run_secs >= RETIRE_JUDGED_FROM_SECS as f64;
         // Per family: the last scrape's live segments, rows retired over
         // every incarnation.
         let of_family = |m: &BTreeMap<String, f64>, p: &str, family: &str| -> f64 {
@@ -262,7 +271,13 @@ pub fn write(i: Inputs) -> Result<bool> {
             families.push(json!({ "family": family, "live": live, "retired": retired }));
         }
         let pass = passes >= 1.0 && live >= 1.0 && (!retire || retired >= 1.0) && families_pass;
-        thresholds.push(json!({ "name": "derived segment passes (ok, live segments, rows retired)", "limit": "at least one pass sealed (and retired), in every family", "value": [passes, live, retired, families], "pass": pass }));
+        let mut t = json!({ "name": "derived segment passes (ok, live segments, rows retired)", "limit": "at least one pass sealed (and retired), in every family", "value": [passes, live, retired, families], "pass": pass });
+        if retire_mode && !retire {
+            t["note"] = json!(format!(
+                "retirement NOT JUDGED: the run is shorter than {RETIRE_JUDGED_FROM_SECS} s"
+            ));
+        }
+        thresholds.push(t);
         if !pass {
             push_violation(
                 sh,
@@ -574,7 +589,7 @@ pub fn write(i: Inputs) -> Result<bool> {
     s.push_str(&format!("invariant checks  {:?}\n", i.checker_counts));
     for t in &thresholds {
         s.push_str(&format!(
-            "threshold  {}: {} (limit {}) {}\n",
+            "threshold  {}: {} (limit {}) {}{}\n",
             t["name"].as_str().unwrap_or(""),
             t["value"],
             t["limit"],
@@ -582,7 +597,11 @@ pub fn write(i: Inputs) -> Result<bool> {
                 "ok"
             } else {
                 "EXCEEDED"
-            }
+            },
+            t["note"]
+                .as_str()
+                .map(|n| format!("; {n}"))
+                .unwrap_or_default(),
         ));
     }
     for w in &warnings {
