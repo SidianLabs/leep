@@ -223,7 +223,7 @@ pub struct LeaseClaim<'a> {
 }
 
 fn no_leases() -> Error {
-    Error::Invalid("this metadata store does not support leases".into())
+    Error::Other("this metadata store does not support leases".into())
 }
 
 /// When a lease row may be taken by another holder, and how long is left
@@ -606,10 +606,13 @@ pub trait MetaStore: Send + Sync + 'static {
     ///
     /// Every backend must implement this (see
     /// [`list_derived`](Self::list_derived)): a wrapper that does not forward
-    /// it fails loudly instead of making every changeset look new or old.
+    /// it fails loudly instead of making every changeset look new or old. A
+    /// wrapper forwards [`supports_stored_at`](Self::supports_stored_at) with
+    /// it: one that forgets says the store records no times, and its callers
+    /// take their slower way without a word.
     async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
         let _ = ids;
-        Err(Error::Invalid(
+        Err(Error::Other(
             "this metadata store cannot report when changesets were stored".into(),
         ))
     }
@@ -693,7 +696,7 @@ pub trait MetaStore: Send + Sync + 'static {
     /// that carry an id.
     async fn find_lands(&self, name: &str, ids: &[LandId]) -> Result<Vec<Option<LandRecord>>> {
         let _ = (name, ids);
-        Err(Error::Invalid(
+        Err(Error::Other(
             "this metadata store cannot look up land ids".into(),
         ))
     }
@@ -709,7 +712,7 @@ pub trait MetaStore: Send + Sync + 'static {
     /// that does not forward it fails loudly instead of deleting nothing.
     async fn delete_changesets(&self, ids: &[ChangesetId], kinds: &[&str]) -> Result<u64> {
         let _ = (ids, kinds);
-        Err(Error::Invalid(
+        Err(Error::Other(
             "this metadata store cannot delete changesets".into(),
         ))
     }
@@ -723,7 +726,7 @@ pub trait MetaStore: Send + Sync + 'static {
     /// [`delete_changesets`](Self::delete_changesets)).
     async fn delete_derived_keys(&self, kinds: &[&str], keys: &[Hash]) -> Result<u64> {
         let _ = (kinds, keys);
-        Err(Error::Invalid(
+        Err(Error::Other(
             "this metadata store cannot delete derived rows by key".into(),
         ))
     }
@@ -774,7 +777,7 @@ pub trait MetaStore: Send + Sync + 'static {
         limit: usize,
     ) -> Result<Vec<(Hash, Bytes)>> {
         let _ = (kind, after, limit);
-        Err(Error::Invalid(
+        Err(Error::Other(
             "this metadata store cannot list derived rows".into(),
         ))
     }
@@ -839,7 +842,7 @@ pub trait MetaStore: Send + Sync + 'static {
         cursor: Option<&[u8]>,
     ) -> Result<DeleteStep> {
         let _ = (kinds, cursor);
-        Err(Error::Invalid(
+        Err(Error::Other(
             "this metadata store cannot delete derived rows".into(),
         ))
     }
@@ -1147,9 +1150,17 @@ pub trait MetaStore: Send + Sync + 'static {
         None
     }
 
+    /// Whether [`changesets_stored_at`](Self::changesets_stored_at) works:
+    /// false for a store, or a schema, that does not record the times. A
+    /// caller with another way asks this, never the error's kind.
+    fn supports_stored_at(&self) -> bool {
+        false
+    }
+
     /// Whether the review request methods below work (ADR 0086). Without
-    /// them the server answers the review request endpoints with 400 and
-    /// lands close nothing.
+    /// them the server answers the review request endpoints with 400 (it asks
+    /// this first; the methods themselves refuse as a server error) and lands
+    /// close nothing.
     fn supports_review_requests(&self) -> bool {
         false
     }
@@ -1192,7 +1203,7 @@ pub trait MetaStore: Send + Sync + 'static {
 }
 
 fn no_review_requests() -> Error {
-    Error::Invalid("this metadata store does not keep review requests".into())
+    Error::Other("this metadata store does not keep review requests".into())
 }
 
 /// The state a close must move to: anything but `Open`.
