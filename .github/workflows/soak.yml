@@ -62,27 +62,36 @@ jobs:
         env:
           DURATION: ${{ inputs.duration || '30m' }}
         run: |
-          # Job budget, minutes: build 40, final steps 2 x 20 (each bounded
-          # by --final-step-timeout), evidence 10, margin 10. The swarm gets
-          # the rest; a longer request is shortened, with a warning.
-          job=355 build=40 final_step=20 evidence=10 margin=10
-          max=$(( job - build - 2 * final_step - evidence - margin ))
+          # Job budget, minutes: build 40 (the build step's own limit), then
+          # the Soak step: setup 5, the swarm, --max-overrun 2, five final
+          # steps (final check, verify, backup, restore, verify of the
+          # restore) of up to 20 each, evidence 10; margin 10. The swarm
+          # gets the rest; a longer request is shortened, with a warning.
+          job=355 build=40 margin=10 setup=5 overrun=2 final_step=20 steps=5 evidence=10
+          soak=$(( job - build - margin ))
+          max=$(( soak - setup - overrun - steps * final_step - evidence ))
           d="$DURATION"
-          case "$d" in
-            *h) mins=$(( ${d%h} * 60 )) ;;
-            *m) mins=${d%m} ;;
-            *s) mins=$(( (${d%s} + 59) / 60 )) ;;
-            *) echo "::error::duration $d: use s, m or h"; exit 1 ;;
-          esac
+          # 90s, 45m, 2h, 1h30m; nothing else.
+          if ! [[ "$d" =~ ^(([0-9]+)h)?(([0-9]+)m)?(([0-9]+)s)?$ ]] || [ -z "$d" ]; then
+            echo "::error::duration $d: use h, m and s, as in 2h, 45m or 1h30m"
+            exit 1
+          fi
+          secs=$(( 10#${BASH_REMATCH[2]:-0} * 3600 + 10#${BASH_REMATCH[4]:-0} * 60 + 10#${BASH_REMATCH[6]:-0} ))
+          if (( secs == 0 )); then echo "::error::duration $d is zero"; exit 1; fi
+          mins=$(( (secs + 59) / 60 ))
+          # leep-soak reads one unit: pass minutes, or seconds when not whole.
+          if (( secs % 60 == 0 )); then d="${mins}m"; else d="${secs}s"; fi
           if [ "$mins" -gt "$max" ]; then
-            echo "::warning::duration $d does not fit the ${job}-minute job with its final steps; running ${max}m"
+            echo "::warning::duration $DURATION does not fit the ${job}-minute job with its final steps; running ${max}m"
             d="${max}m"
           fi
           echo "duration=$d" >> "$GITHUB_OUTPUT"
           echo "final_step=${final_step}m" >> "$GITHUB_OUTPUT"
-          echo "soak_minutes=$(( job - build - margin ))" >> "$GITHUB_OUTPUT"
+          echo "soak_minutes=$soak" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p leep-soak -p leep-server -p leep-cli
+      - name: Build
+        timeout-minutes: 40
+        run: cargo build --release -p leep-soak -p leep-server -p leep-cli
       - name: Soak
         timeout-minutes: ${{ fromJSON(steps.plan.outputs.soak_minutes) }}
         env:

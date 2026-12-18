@@ -4283,8 +4283,17 @@ changing either limit.
 with `"result": "pending"` (or `fail`) and `"final_steps": "pending"`, and
 again after the final steps, with `"final_steps": "done"`. A job killed
 during the final steps still leaves the swarm's report; a `pending` result
-means the final steps never finished. While they run, a line every minute
-names the step and how long it has taken.
+means the final steps never finished. A run whose first check did not
+complete never ran: its result is `incomplete` (`"final_steps": "skipped"`),
+which is not a pass. While the final steps run, a line every minute names
+the step and how long it has taken.
+
+The Soak workflow fits the hosted runners' six hours: a 355-minute job,
+the build bounded at 40 minutes, and a plan step that budgets five final
+steps of `--final-step-timeout` 20m, evidence 10 minutes, setup and a
+margin. That leaves the swarm at most 188 minutes; a longer `duration` is
+shortened to it with a warning, and one that is not of the form `2h`,
+`45m`, `90s` or `1h30m` is refused.
 
 `summary.txt` is printed at the end and has the lines to read first:
 throughput (lands per second), client land latency (p50, p95, p99, max),
@@ -4314,26 +4323,41 @@ What fails a run, and what to do:
 | `threshold_land_p99`, `threshold_rss_slope`, `threshold_held_growth`, `threshold_rss_ceiling`, `baseline_regression` | A bound on latency, memory growth, memory at the end or a baseline was exceeded |
 | `policy`, `land_rejected`, `release` | Signing and review did not behave: an unsigned or unreviewed land was accepted, or a good one refused |
 | `verify` | `leep-server verify --full --rehash` over the stores after the swarm stopped found a problem: the message names the first ones. Run it by hand on the kept data (see Verify and repair) |
-| `final_step_timeout` | A final step ran past `--final-step-timeout` and was killed. Read the `final-*` stack dumps for where it waited, and `final-*-pg_stat_activity.json` for what the database was doing |
+| `final_step_timeout` | A final step ran past `--final-step-timeout` and was killed. Read the `final-*` stack dumps for where it waited (for the final check, which runs in the harness, they are of the server), and `final-*-pg_stat_activity.json` for what the database was doing |
 
 **A missing tree.** When a violation names `tree <hash>` (an answer the
 harness did not expect, a gc that failed), or is a 500 while `server.log`
 reports a missing tree (a 500 shows the client nothing; the newest such
 line is taken, since the log lines carry no request id), the harness saves
 `evidence-tree-<hash12>.json` during the run (at most three trees, written
-as it goes, waited for before the final steps): the violation and the
-server's version; the same request again on the same server and on a
-server started fresh on the same stores (reads only: a land is not sent
-again); whether the blob store has the tree's bytes and what gc recorded
-about it (its rows on Postgres, its lines in `gc.log`); and, from the
-changeset of the request back along first parents to one whose root tree
-is stored, whether a fresh server's listing of each directory on the
-file's path names the tree. Its `verdict` is "read outside its scope, no
-data lost" (a fresh server answers), "gc deleted live data" (the bytes are
-gone, gc recorded them, and a changeset still holds the tree or a fresh
-server fails the same way), "data missing, not by gc as far as the run
-shows", or "unclassified". The fresh servers log to
-`evidence-tree-<hash12>-server-<n>.log`.
+as it goes). Before the final steps it waits up to ten minutes for the
+captures, then aborts any still running, so no server of theirs is alive
+while the final steps run. A capture holds the violation and the server's
+version; the same request again on the same server and on servers started
+fresh on the same stores (reads only: a land is not sent again); whether
+the blob store has the tree's bytes and gc's records of it (its rows on
+Postgres, its lines in `gc.log`); and, from the changeset of the request
+back along first parents to one whose root tree is stored, whether a fresh
+server's listing of each directory on the file's path names the tree.
+
+The fresh servers run with every background worker off (`--indexing off`,
+`--warm-blame-paths 0`, `--background-repack off`,
+`--background-repack-fence 3650d`, `--auto-repack off`,
+`--auto-compact off`, `--search-retention off`, `--derived-segments off`),
+so they do not change the stores under the run. Two writes remain, as on
+any server start or read: the start's sweep of what a killed pack write
+left, under the store's repack lock (the fence keeps every retired pack),
+and an index row a read derives on demand, written only if new. They log
+to `evidence-tree-<hash12>-server-<n>.log`.
+
+The capture's `facts` and `verdict`:
+
+| Verdict | Needs |
+|---|---|
+| read outside its scope, no data lost | a fresh server reads it, and the tree is stored or the walk found a stored root it derives below (a lazily created tree is never stored, so its absence alone is no loss) |
+| gc deleted live data | not stored, gc condemned or doomed it (`blob-condemned-v1`, `blob-doom-v1`, or a `gc.log` line saying so), and it is still needed: a fresh listing names it, or a fresh server fails the read too |
+| data missing, not by gc as far as the run shows | not stored, a fresh server fails the read, and gc has no row about it and no `gc.log` line naming it |
+| unclassified | anything else |
 
 A seed replays the workload plan, not the interleaving of threads and
 processes, so a failure usually, but not always, reproduces. Server logs are

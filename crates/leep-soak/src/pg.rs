@@ -3,6 +3,7 @@
 //! the server from outside, as a client does.
 
 use std::future::Future;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
@@ -108,6 +109,21 @@ fn replace_db(admin: &str, db: &str) -> String {
     out
 }
 
+/// A connection for evidence, given up after 30 seconds: a store that
+/// hangs must not hang what is saving evidence about it. Its statements are
+/// bounded the same way.
+async fn connect_within(url: &str, what: &str) -> Result<PgConnection> {
+    let mut c = tokio::time::timeout(Duration::from_secs(30), PgConnection::connect(url))
+        .await
+        .map_err(|_| anyhow::anyhow!("{what}: no connection within 30s"))?
+        .context(what.to_string())?;
+    sqlx::query("SET statement_timeout = '30s'")
+        .execute(&mut c)
+        .await
+        .context("setting statement_timeout")?;
+    Ok(c)
+}
+
 /// pid, state, wait event type, wait event, seconds running, query.
 type ActivityRow = (
     Option<i32>,
@@ -121,9 +137,7 @@ type ActivityRow = (
 /// `pg_stat_activity` of the store's database, as JSON rows: what a final
 /// step that ran out of time was waiting on.
 pub async fn activity(url: &str) -> Result<serde_json::Value> {
-    let mut c = PgConnection::connect(url)
-        .await
-        .context("connecting for pg_stat_activity")?;
+    let mut c = connect_within(url, "connecting for pg_stat_activity").await?;
     let rows: Vec<ActivityRow> = sqlx::query_as(
         "SELECT pid, state, wait_event_type, wait_event, \
              extract(epoch FROM now() - query_start)::float8, left(query, 1000) \
@@ -147,9 +161,7 @@ pub async fn activity(url: &str) -> Result<serde_json::Value> {
 /// Every `derived` row keyed by `key` (a hash in hex), kind and value in
 /// hex: gc's records of a blob (condemned, rescued, doomed) are keyed by it.
 pub async fn rows_keyed(url: &str, key_hex: &str) -> Result<Vec<(String, String)>> {
-    let mut c = PgConnection::connect(url)
-        .await
-        .context("connecting to read derived rows")?;
+    let mut c = connect_within(url, "connecting to read derived rows").await?;
     sqlx::query_as(
         "SELECT kind, encode(value, 'hex') FROM derived WHERE key = decode($1, 'hex') ORDER BY kind",
     )

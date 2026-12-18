@@ -89,8 +89,35 @@ pub struct ServerConfig {
     pub metrics_port: u16,
     pub log: PathBuf,
     pub extra: Vec<String>,
+    /// `extra` for [`Server::fresh`]: sign-in only, background workers off.
+    pub quiet: Vec<String>,
     pub request_timeout: Duration,
 }
+
+/// Every background worker of `leep-server` off: the warmer and the blame
+/// warmer, both repacks, auto-compaction, search retention and derived
+/// segment passes. With the fence at ten years the sweep every start runs
+/// removes no retired pack; it still clears what a killed pack write left,
+/// under the store's repack lock, as any restart does. Reads still derive
+/// a missing index row on demand (written only if new, as any read does).
+pub const QUIET_FLAGS: [&str; 16] = [
+    "--indexing",
+    "off",
+    "--warm-blame-paths",
+    "0",
+    "--background-repack",
+    "off",
+    "--background-repack-fence",
+    "3650d",
+    "--auto-repack",
+    "off",
+    "--auto-compact",
+    "off",
+    "--search-retention",
+    "off",
+    "--derived-segments",
+    "off",
+];
 
 /// The `leep-server` this run owns.
 pub struct Server {
@@ -114,13 +141,15 @@ impl Server {
         format!("http://127.0.0.1:{}", self.cfg.port)
     }
 
-    /// Another server on the same stores and settings, on ports of its own,
-    /// logging to `log`: a handle with empty caches.
+    /// Another server on the same stores, on ports of its own, logging to
+    /// `log`: a handle with empty caches and no background worker
+    /// ([`QUIET_FLAGS`]), so it changes nothing the run is testing.
     pub fn fresh(&self, log: PathBuf) -> Server {
         Server::new(ServerConfig {
             port: crate::free_port(),
             metrics_port: crate::free_port(),
             log,
+            extra: self.cfg.quiet.clone(),
             ..self.cfg.clone()
         })
     }
@@ -687,7 +716,12 @@ pub async fn run_bounded(
 
 /// Two stack dumps of `pid` a minute apart, and `pg_stat_activity`, into
 /// the out directory; the names of the files written.
-async fn hung_evidence(pid: Option<u32>, what: &str, stores: &Stores, out: &Path) -> Vec<String> {
+pub(crate) async fn hung_evidence(
+    pid: Option<u32>,
+    what: &str,
+    stores: &Stores,
+    out: &Path,
+) -> Vec<String> {
     let slug: String = what
         .trim_start_matches("final ")
         .chars()

@@ -226,6 +226,8 @@ pub struct Shared {
     pub evidence: std::sync::OnceLock<std::sync::Arc<crate::evidence::Ctx>>,
     /// Trees evidence was captured for (at most a few per run).
     pub evidence_seen: Mutex<HashSet<String>>,
+    /// Set before the final steps: no capture starts after it.
+    pub evidence_closed: AtomicBool,
     /// Captures in flight; awaited before the final steps.
     pub evidence_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -249,6 +251,7 @@ impl Shared {
             final_step: Mutex::new(None),
             evidence: std::sync::OnceLock::new(),
             evidence_seen: Mutex::new(HashSet::new()),
+            evidence_closed: AtomicBool::new(false),
             evidence_tasks: Mutex::new(Vec::new()),
         }
     }

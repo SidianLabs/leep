@@ -57,6 +57,23 @@ pub fn tree_named(body: &str) -> Option<String> {
     None
 }
 
+fn is_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `s` percent-encoded for a query value; `/` is left as it is.
+fn query_value(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// The first 64-hex segment of a request path: the changeset it read.
 fn changeset_in(path: &str) -> Option<String> {
     path.split(['/', '?', '&', '='])
@@ -98,7 +115,7 @@ fn percent_decode(s: &str) -> String {
 /// tree came from there). Not during the final steps: the stores are then no
 /// longer as the run left them.
 pub fn on_violation(sh: &Shared, kind: &str, detail: &str) {
-    if sh.finishing.load(Ordering::Relaxed) {
+    if sh.finishing.load(Ordering::Relaxed) || sh.evidence_closed.load(Ordering::Relaxed) {
         return;
     }
     let Some(ctx) = sh.evidence.get().cloned() else {
@@ -137,10 +154,15 @@ pub fn on_violation(sh: &Shared, kind: &str, detail: &str) {
         "tree_from_server_log": log_line,
         "at_secs": sh.now_secs(),
     });
-    let task = rt.spawn(async move {
+    // Checked again under the lock the final steps close it with, so no
+    // capture starts that they do not wait for.
+    let mut tasks = sh.evidence_tasks.lock().unwrap();
+    if sh.evidence_closed.load(Ordering::Relaxed) {
+        return;
+    }
+    tasks.push(rt.spawn(async move {
         capture(ctx, tree, first).await;
-    });
-    sh.evidence_tasks.lock().unwrap().push(task);
+    }));
 }
 
 /// A path the harness only ever GETs.
@@ -347,16 +369,18 @@ async fn capture(ctx: Arc<Ctx>, tree: String, first: Value) {
         let parsed: Option<Value> = info["body"]
             .as_str()
             .and_then(|b| serde_json::from_str(b).ok());
+        // Ids from the server go into URLs only as 64 hex digits.
         let root = parsed
             .as_ref()
             .and_then(|p| p["root_tree"].as_str())
+            .filter(|h| is_hash(h))
             .map(str::to_string);
         let parents: Vec<String> = parsed
             .as_ref()
             .and_then(|p| p["changeset"]["parents"].as_array())
             .map(|ps| {
                 ps.iter()
-                    .filter_map(|p| p.as_str().map(str::to_string))
+                    .filter_map(|p| p.as_str().filter(|h| is_hash(h)).map(str::to_string))
                     .collect()
             })
             .unwrap_or_default();
@@ -377,7 +401,9 @@ async fn capture(ctx: Arc<Ctx>, tree: String, first: Value) {
             Ok(s) => {
                 let mut held = Vec::new();
                 for d in &dirs {
-                    let a = http.get(&s.url(), &format!("/v1/tree/{c}?path={d}")).await;
+                    let a = http
+                        .get(&s.url(), &format!("/v1/tree/{c}?path={}", query_value(d)))
+                        .await;
                     held.push(json!({
                         "dir": d,
                         "status": status(&a),
@@ -398,30 +424,79 @@ async fn capture(ctx: Arc<Ctx>, tree: String, first: Value) {
     }
 
     // d. What it was.
-    let held = walk.iter().any(|s| {
-        s["holder_check"]
-            .as_array()
-            .is_some_and(|hs| hs.iter().any(|h| h["names_tree"] == json!(true)))
-    });
-    // A gc.log line that only says gc could not read the tree is not gc
-    // having condemned it.
-    let gc_recorded = gc_rows.as_array().is_some_and(|r| !r.is_empty())
-        || gc_log
+    let facts = Facts {
+        stored: status(&doc.v["blob"]) == 200,
+        fresh_read: path.as_ref().map(|_| status(&fresh_answer) == 200),
+        stored_root_found: walk
             .iter()
-            .any(|l| !l.contains("not found") && !l.contains("missing"));
-    let blob_missing = status(&doc.v["blob"]) == 404;
-    let fresh_fails = status(&fresh_answer) >= 400;
-    let verdict = if status(&fresh_answer) == 200 {
-        "read outside its scope, no data lost: a server with empty caches answers the same request"
-    } else if blob_missing && gc_recorded && (held || fresh_fails) {
-        "gc deleted live data: the tree is still needed, its bytes are gone and gc recorded them"
-    } else if blob_missing && !gc_recorded {
-        "data missing, not by gc as far as the run shows: the tree's bytes are gone and gc recorded nothing about them"
-    } else {
-        "unclassified: see the sections above"
+            .any(|s| s["status"] == json!(200) && s["root_stored"] == json!(true)),
+        held: walk.iter().any(|s| {
+            s["holder_check"]
+                .as_array()
+                .is_some_and(|hs| hs.iter().any(|h| h["names_tree"] == json!(true)))
+        }),
+        condemned: gc_rows.as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|r| CONDEMNING_KINDS.contains(&r["kind"].as_str().unwrap_or_default()))
+        }) || gc_log
+            .iter()
+            .any(|l| l.contains("delet") || l.contains("condemn")),
+        gc_named: gc_rows.as_array().is_some_and(|r| !r.is_empty())
+            || gc_log
+                .iter()
+                .any(|l| !l.contains("not found") && !l.contains("missing")),
     };
+    doc.set("facts", serde_json::to_value(&facts).unwrap_or_default());
+    let verdict = verdict(&facts);
     doc.set("verdict", json!(verdict));
     eprintln!("evidence: tree {tag}: {verdict}");
+}
+
+/// gc's records that it meant to delete a blob.
+const CONDEMNING_KINDS: &[&str] = &["blob-condemned-v1", "blob-doom-v1"];
+
+/// What the capture found, as the verdict reads it.
+#[derive(Debug, Default, serde::Serialize)]
+struct Facts {
+    /// The blob store has the tree's bytes (a fresh server's `/v1/blobs`).
+    /// A lazily created tree is never stored, so its absence alone is no
+    /// loss.
+    stored: bool,
+    /// The failed read, asked again of a fresh server, answered 200; `None`
+    /// when the violation named no read to repeat.
+    fresh_read: Option<bool>,
+    /// The walk down first parents reached a changeset whose root tree is
+    /// stored: one below which an unstored tree derives.
+    stored_root_found: bool,
+    /// A fresh server's listing under a walked changeset names the tree.
+    held: bool,
+    /// gc condemned or doomed the blob (`blob-condemned-v1`,
+    /// `blob-doom-v1`), or `gc.log` says it deleted or condemned it.
+    condemned: bool,
+    /// gc has any row about the hash, or `gc.log` names it other than to say
+    /// gc could not read it.
+    gc_named: bool,
+}
+
+/// The verdict, and exactly what each needs:
+/// - read outside its scope, no data lost: a fresh server reads it
+///   (`fresh_read`), and the tree is stored or the walk found a stored root
+///   it derives below (`stored || stored_root_found`);
+/// - gc deleted live data: not stored, gc condemned it, and it is still
+///   needed (`held`, or a fresh server fails the read too);
+/// - data missing, not by gc as far as the run shows: not stored, a fresh
+///   server fails the read, and gc never named the hash;
+/// - otherwise unclassified.
+fn verdict(f: &Facts) -> &'static str {
+    if f.fresh_read == Some(true) && (f.stored || f.stored_root_found) {
+        "read outside its scope, no data lost: a server with empty caches reads it, and it is stored or derives below a stored root"
+    } else if !f.stored && f.condemned && (f.held || f.fresh_read == Some(false)) {
+        "gc deleted live data: the tree is still needed, its bytes are gone, and gc condemned them"
+    } else if !f.stored && f.fresh_read == Some(false) && !f.gc_named {
+        "data missing, not by gc as far as the run shows: a server with empty caches fails too, and gc never named the tree"
+    } else {
+        "unclassified: see the facts and the sections above"
+    }
 }
 
 /// "", "a", "a/b" for the file "a/b/c": the directories whose listings name
@@ -480,10 +555,81 @@ mod tests {
             vec!["", "src", "src/x", "src/x/a.rs"]
         );
         assert_eq!(dir_prefixes(None), vec![""]);
+        assert_eq!(query_value("a b/c&d"), "a%20b/c%26d");
+        assert!(is_hash(&h) && !is_hash("ab"));
         assert!(is_read(&p));
         assert!(is_read(&format!("/v1/changesets/{c}")));
         assert!(!is_read(&format!("/v1/changesets/{c}/signatures")));
         assert!(!is_read("/v1/land"));
         assert!(!is_read("/v1/refs/main"));
+    }
+
+    #[test]
+    fn each_verdict_needs_all_it_names() {
+        let v = |f: Facts| verdict(&f).split(':').next().unwrap().to_string();
+        let scope = "read outside its scope, no data lost";
+        let gc = "gc deleted live data";
+        let missing = "data missing, not by gc as far as the run shows";
+        let unclassified = "unclassified";
+        // Read on a fresh server, but neither stored nor below a stored
+        // root: not shown to be whole.
+        assert_eq!(
+            v(Facts {
+                fresh_read: Some(true),
+                ..Default::default()
+            }),
+            unclassified
+        );
+        assert_eq!(
+            v(Facts {
+                fresh_read: Some(true),
+                stored_root_found: true,
+                ..Default::default()
+            }),
+            scope
+        );
+        assert_eq!(
+            v(Facts {
+                fresh_read: Some(true),
+                stored: true,
+                ..Default::default()
+            }),
+            scope
+        );
+        // A rescue or any other row is not a condemnation.
+        assert_eq!(
+            v(Facts {
+                fresh_read: Some(false),
+                gc_named: true,
+                ..Default::default()
+            }),
+            unclassified
+        );
+        assert_eq!(
+            v(Facts {
+                fresh_read: Some(false),
+                condemned: true,
+                gc_named: true,
+                ..Default::default()
+            }),
+            gc
+        );
+        assert_eq!(
+            v(Facts {
+                held: true,
+                condemned: true,
+                gc_named: true,
+                ..Default::default()
+            }),
+            gc
+        );
+        assert_eq!(
+            v(Facts {
+                fresh_read: Some(false),
+                ..Default::default()
+            }),
+            missing
+        );
+        assert_eq!(v(Facts::default()), unclassified);
     }
 }

@@ -498,11 +498,14 @@ pub fn write(i: Inputs) -> Result<bool> {
         .map(|s| serde_json::to_value(s).unwrap())
         .collect();
     let pending = i.final_steps == "pending";
-    let result = match (passed, pending) {
+    // A run whose first check never completed was not run: not a pass.
+    let result = match (passed, i.final_steps) {
         (false, _) => "fail",
-        (true, true) => "pending",
-        (true, false) => "pass",
+        (true, "pending") => "pending",
+        (true, "skipped") => "incomplete",
+        (true, _) => "pass",
     };
+    let passed = result == "pass" || result == "pending";
     let report = json!({
         "result": result,
         "final_steps": i.final_steps,
@@ -611,6 +614,7 @@ pub fn write(i: Inputs) -> Result<bool> {
         match result {
             "pass" => "PASS",
             "pending" => "no violation yet, final steps pending",
+            "incomplete" => "INCOMPLETE (the first check did not complete; nothing ran)",
             _ => "FAIL",
         },
         run_secs,
