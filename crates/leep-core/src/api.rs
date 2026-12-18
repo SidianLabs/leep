@@ -621,6 +621,10 @@ pub const REFUSED_NOTE_LOCK: &str = "note-lock";
 /// stream) refused because the server, or the caller's principal, already
 /// had as many waiting as it allows (ADR 0099).
 pub const REFUSED_EVENTS: &str = "events";
+/// [`REFUSED_HEADER`] value: a request that waited 2 s for the store's
+/// events lock (ADR 0099), held by an append that did not finish. Nothing
+/// was written or read.
+pub const REFUSED_EVENTS_LOCK: &str = "events-lock";
 
 /// `GET /v1/auth/config` (ADR 0117), public: how a client may log in.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

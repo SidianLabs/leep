@@ -599,9 +599,10 @@ const EVENTS_LOCK_TIMEOUT: &str = "2s";
 
 /// Take the events lock (`func`: exclusive for an append, shared for a
 /// bounds read) for the rest of `tx`, waiting at most
-/// [`EVENTS_LOCK_TIMEOUT`]: a stuck appender then costs the others an
-/// error (an append is counted as dropped, a read answers 500), never a
-/// data-pool connection held behind it until the statement timeout.
+/// [`EVENTS_LOCK_TIMEOUT`]: a stuck appender then costs the others a
+/// refusal that is safe to retry (an append is counted as dropped, a read
+/// answers 503 `events-lock`), never a data-pool connection held behind it
+/// until the statement timeout.
 async fn events_lock(tx: &mut sqlx::Transaction<'_, Postgres>, func: &str) -> Result<()> {
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET LOCAL lock_timeout = '{EVENTS_LOCK_TIMEOUT}'"
@@ -613,7 +614,23 @@ async fn events_lock(tx: &mut sqlx::Transaction<'_, Postgres>, func: &str) -> Re
         .bind(EVENTS_LOCK)
         .execute(&mut **tx)
         .await
-        .map_err(storage)?;
+        .map_err(|e| {
+            let timed_out = e
+                .as_database_error()
+                .and_then(|d| d.code())
+                .is_some_and(|c| c == "55P03");
+            if timed_out {
+                Error::Refused {
+                    refused: leep_core::api::REFUSED_EVENTS_LOCK,
+                    retry_after_ms: 1000,
+                    message: "another events append is in progress; nothing was written or \
+                              read, try again"
+                        .into(),
+                }
+            } else {
+                storage(e)
+            }
+        })?;
     Ok(())
 }
 

@@ -144,79 +144,34 @@ pub fn replace_db(admin: &str, db: &str) -> String {
     out
 }
 
-/// A schema of its own in the admin URL's database, for a test that opens
-/// stores with `connect_with_schema*`. Dropped with everything in it.
+/// A schema of its own, for a test that opens stores with
+/// `connect_with_schema*`, in a database of its own: advisory locks (the
+/// events and note locks) are per database, so tests sharing one would
+/// wait on each other's keys and time out under a full run. Dropped with
+/// everything in it.
 pub struct TestSchema {
-    admin: String,
+    db: TestDb,
     pub name: String,
-    /// The admin URL with the schema's name as `application_name`, so the
-    /// drop can end the connections of stores the test left open: one idle
-    /// in a transaction would hold its locks and the drop would wait forever.
+    /// The database's URL with the schema's name as `application_name`, so
+    /// a test can tell its connections apart.
     pub url: String,
 }
 
 impl TestSchema {
-    /// A fresh `{prefix}_{pid}_{n}` schema, or `None` when
-    /// `LEEP_TEST_POSTGRES_URL` is unset.
+    /// A fresh `{prefix}_{pid}_{n}` schema in a database of the same name,
+    /// or `None` when `LEEP_TEST_POSTGRES_URL` is unset.
     pub fn create(prefix: &str) -> Option<TestSchema> {
         let admin = admin_url()?;
-        let name = unique(prefix);
-        // The name of a killed earlier process with this pid may be left.
-        let sql = vec![
-            format!("DROP SCHEMA IF EXISTS {name} CASCADE"),
-            format!("CREATE SCHEMA {name}"),
-        ];
-        let a = admin.clone();
-        blocking(async move { exec(&a, &sql).await })
+        let db = TestDb::create_in(&admin, prefix)
+            .unwrap_or_else(|e| panic!("creating a database for a schema: {e}"));
+        let name = db.name.clone();
+        let sql = vec![format!("CREATE SCHEMA {name}")];
+        let u = db.url.clone();
+        blocking(async move { exec(&u, &sql).await })
             .unwrap_or_else(|e| panic!("creating schema {name}: {e}"));
-        let sep = if admin.contains('?') { '&' } else { '?' };
-        let url = format!("{admin}{sep}application_name={name}");
-        Some(TestSchema { admin, name, url })
-    }
-
-    fn drop_now(&self) -> Result<(), sqlx::Error> {
-        let (admin, name) = (self.admin.clone(), self.name.clone());
-        blocking(async move {
-            let mut c = PgConnection::connect(&admin).await?;
-            let mut tries = 0;
-            loop {
-                sqlx::query(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                     WHERE application_name = $1 AND pid <> pg_backend_pid()",
-                )
-                .bind(&name)
-                .execute(&mut c)
-                .await?;
-                sqlx::query("SET lock_timeout = '5s'")
-                    .execute(&mut c)
-                    .await?;
-                let dropped = sqlx::query(AssertSqlSafe(format!(
-                    "DROP SCHEMA IF EXISTS {name} CASCADE"
-                )))
-                .execute(&mut c)
-                .await;
-                match dropped {
-                    // A connection opened after the terminate, by a pool
-                    // still alive, may hold a lock; end it and try again.
-                    Err(sqlx::Error::Database(e))
-                        if e.code().as_deref() == Some("55P03") && tries < 5 =>
-                    {
-                        tries += 1;
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    r => break r.map(drop),
-                }
-            }?;
-            c.close().await
-        })
-    }
-}
-
-impl Drop for TestSchema {
-    fn drop(&mut self) {
-        if let Err(e) = self.drop_now() {
-            cleanup_failed(&format!("schema {}", self.name), e);
-        }
+        let sep = if db.url.contains('?') { '&' } else { '?' };
+        let url = format!("{}{sep}application_name={name}", db.url);
+        Some(TestSchema { db, name, url })
     }
 }
 
@@ -288,21 +243,6 @@ impl Drop for TestDb {
             cleanup_failed(&format!("database {}", self.name), e);
         }
     }
-}
-
-/// Whether a schema named `name` exists in the admin URL's database, for
-/// tests that the guards leave nothing behind.
-pub fn schema_exists(admin: &str, name: &str) -> bool {
-    let (admin, name) = (admin.to_string(), name.to_string());
-    blocking(async move {
-        let mut c = PgConnection::connect(&admin).await?;
-        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_namespace WHERE nspname = $1")
-            .bind(&name)
-            .fetch_one(&mut c)
-            .await?;
-        Ok::<_, sqlx::Error>(n > 0)
-    })
-    .unwrap()
 }
 
 /// Whether a database named `name` exists on the admin URL's server.

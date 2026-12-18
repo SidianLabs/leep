@@ -673,12 +673,12 @@ where
     .is_err()
 }
 
-/// A failing test leaves no schema behind, though its store is still open
-/// and one of its connections idles in a transaction holding a lock on a
-/// table of the schema, which would make a plain `DROP SCHEMA` wait.
+/// A failing test leaves no schema (nor its database) behind, though its
+/// store is still open and one of its connections idles in a transaction
+/// holding a lock on a table of the schema.
 #[test]
 fn postgres_test_schema_is_dropped_when_the_test_panics() {
-    use crate::pg_test::schema_exists;
+    use crate::pg_test::database_exists;
     let Some(admin) = crate::pg_test::admin_url() else {
         return;
     };
@@ -696,15 +696,15 @@ fn postgres_test_schema_is_dropped_when_the_test_panics() {
     });
     assert!(panicked);
     let name = rx.recv().unwrap();
-    assert!(!schema_exists(&admin, &name), "{name} was left behind");
+    assert!(!database_exists(&admin, &name), "{name} was left behind");
 
     // And a passing one, whose store outlives the guard.
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (s, schema) = rt.block_on(pg_store("guard_pass")).unwrap();
     let name = schema.name.clone();
-    assert!(schema_exists(&admin, &name));
+    assert!(database_exists(&admin, &name));
     drop(schema);
-    assert!(!schema_exists(&admin, &name), "{name} was left behind");
+    assert!(!database_exists(&admin, &name), "{name} was left behind");
     drop(s);
 }
 

@@ -112,16 +112,19 @@ reader can see 11, move its cursor past it, and miss 10 when 10 commits a
 moment later. So each append is one transaction that takes
 `pg_advisory_xact_lock(EVENTS_LOCK, repo_id)` before it inserts:
 appends commit one at a time, in `seq` order (each waits at most 2 s for
-the lock, `lock_timeout`, and then fails and is counted, so a stuck
-appender never holds others' data-pool connections), and a reader that has seen
+the lock, `lock_timeout`, and is then refused, `Error::Refused` with
+`events-lock`, and counted as dropped, so a stuck appender never holds
+others' data-pool connections), and a reader that has seen
 `seq` N has seen every event below it that will ever exist. SQLite has one
 writer (`BEGIN IMMEDIATE`) and is ordered already; `AUTOINCREMENT` keeps
 `seq` from being handed out twice after the sweep empties the table.
 Gaps (a failed append) are allowed.
 
 `events_bounds` answers the oldest kept `seq` and the newest handed out.
-On Postgres it takes the same lock shared (also within 2 s, else it
-fails), so the sequence's value it reads is committed. The ring (section
+On Postgres it takes the same lock shared (also within 2 s, else it is
+refused the same way: a `GET /v1/events` answers 503 `Leep-Refused:
+events-lock`, safe to send again), so the sequence's value it reads is
+committed. The ring (section
 6) answers only cursors it holds everything after; a cursor past what it
 has read goes to the store, so a cursor from elsewhere is still 410. A cursor `c` has expired when the events just above
 it are gone (`c + 1 < oldest`, or nothing is kept and `c < newest`), or

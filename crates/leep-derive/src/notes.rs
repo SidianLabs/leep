@@ -100,6 +100,7 @@ fn refusal(e: &Error) -> Option<&'static str> {
         Error::Invalid(m) if m.contains(leep_core::coord::NOTES_PER_DAY_MARKER) => Some("daily"),
         Error::Invalid(_) | Error::InvalidPath(..) | Error::InvalidHash(_) => Some("invalid"),
         Error::Policy(_) | Error::Conflict(_) => Some("supersede"),
+        Error::Refused { .. } => Some("lock"),
         _ => None,
     }
 }
