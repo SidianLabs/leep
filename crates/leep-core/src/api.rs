@@ -137,7 +137,10 @@
 //! name the server allows (`--allow-host`); the probes are exempt.
 //!
 //! Errors are `{"error": "...", "code": "..."}` ([`ErrorResponse`]):
-//! `Error::Invalid` → 400, `Error::Policy` → 422, `Error::NotFound` → 404, CAS loss and
+//! `Error::Invalid` → 400, `Error::Policy` → 422, `Error::NotFound` → 404 (but a
+//! tree node missing below a changeset that exists → 500 `internal`, logged as a
+//! WARN under the `request_id`: damage or a lost read, not a missing changeset
+//! or path), CAS loss and
 //! `Error::Conflict` (e.g. a land that kept losing to concurrent lands) →
 //! 409, `Error::Indexing` → 503 with `Retry-After` and [`IndexingInfo`]
 //! (ADR 0058), anything else → 500, whose `error` is a generic message:
@@ -438,7 +441,9 @@ pub mod error_code {
     /// 404: a land onto a missing ref with `create: false`
     /// ([`crate::refname::MISSING_REF_MARKER`]).
     pub const REF_MISSING: &str = "ref_missing";
-    /// 404: anything else that does not exist.
+    /// 404: anything else the request names that does not exist (a
+    /// changeset, ref, path or blob). A tree node or content missing below
+    /// a changeset that exists is [`INTERNAL`] instead.
     pub const NOT_FOUND: &str = "not_found";
     /// 408: the server's request timeout ran out; the request may or may not
     /// have taken effect.
@@ -469,7 +474,9 @@ pub mod error_code {
     /// [`super::REFUSED_HEADER`] the request was refused before any work.
     pub const UNAVAILABLE: &str = "unavailable";
     /// 500, 502: the server failed (500), or a service it depends on, such
-    /// as GitHub for a login, could not be reached (502).
+    /// as GitHub for a login, could not be reached (502). A 500 includes a
+    /// tree node, or a content a stored tree names, missing below a
+    /// changeset that exists: damage or a lost read on the server.
     pub const INTERNAL: &str = "internal";
 
     /// Every code, for documentation tests.

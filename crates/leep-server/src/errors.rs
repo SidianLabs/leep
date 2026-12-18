@@ -23,6 +23,14 @@ use leep_core::Error;
 /// tag move.
 const TAG_IMMUTABLE_MARKERS: &[&str] = &["tags are immutable", "is immutable and cannot be moved"];
 
+/// Whether `e` is a tree node, or a content a stored tree names, missing
+/// below a changeset that exists ([`Error::is_internal_missing`]): a 500,
+/// while a missing changeset, ref, path or blob the client named keeps its
+/// 404.
+pub(crate) fn internal_missing(e: &Error) -> bool {
+    e.is_internal_missing()
+}
+
 /// Text of the error for a land id the ref recorded for another changeset.
 const LAND_ID_REUSED_MARKER: &str = "; use a new land id";
 
@@ -70,6 +78,7 @@ pub(crate) fn code_of(e: &Error) -> &'static str {
         Error::Policy(_) => error_code::INVALID,
         Error::LandIdReused { .. } => error_code::LAND_ID_REUSED,
         Error::InvalidPath(..) | Error::InvalidHash(_) => error_code::INVALID,
+        e @ Error::NotFound(_) if internal_missing(e) => error_code::INTERNAL,
         Error::NotFound(m) if m.contains(MISSING_REF_MARKER) => error_code::REF_MISSING,
         Error::NotFound(_) => error_code::NOT_FOUND,
         Error::Conflict(m) if m.contains(FORWARD_FAILED_MARKER) => error_code::FORWARD_FAILED,
@@ -201,6 +210,20 @@ mod tests {
             "ref_missing"
         );
         assert_eq!(code_of(&Error::NotFound("x".into())), "not_found");
+        let h = "ab".repeat(32);
+        let nf = |m: String| Error::NotFound(m);
+        assert_eq!(code_of(&Error::missing_tree(&h)), "internal");
+        assert_eq!(code_of(&Error::missing_named_blob(&h)), "internal");
+        // What a client named keeps its 404.
+        for m in [
+            format!("blob {h}"),
+            format!("changeset {h}"),
+            format!("file a/b at {h}"),
+            format!("tree {}", &h[..10]),
+            "tree a/b".to_string(),
+        ] {
+            assert_eq!(code_of(&nf(m.clone())), "not_found", "{m}");
+        }
         assert_eq!(code_of(&Error::Conflict("x".into())), "cas_lost");
         assert_eq!(
             code_of(&Error::Conflict(format!(
