@@ -461,18 +461,23 @@ impl Repo {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<TreeMerge>> + Send + 'a>> {
         Box::pin(async move {
             let bases = self.merge_bases(ours, theirs).await?;
-            let (ours, theirs) = (self.root_tree(ours).await?, self.root_tree(theirs).await?);
-            let first = self.tree_or_empty(bases.first().copied()).await?;
-            let mut m = self.merge_trees(first, ours, theirs, work).await?;
-            if bases.len() > 1 {
-                let mut trees = vec![first];
-                for &b in &bases[1..] {
-                    trees.push(self.root_tree(b).await?);
+            let mut under = vec![ours, theirs];
+            under.extend(&bases);
+            let merge = async {
+                let (ours, theirs) = (self.root_tree(ours).await?, self.root_tree(theirs).await?);
+                let first = self.tree_or_empty(bases.first().copied()).await?;
+                let mut m = self.merge_trees(first, ours, theirs, work).await?;
+                if bases.len() > 1 {
+                    let mut trees = vec![first];
+                    for &b in &bases[1..] {
+                        trees.push(self.root_tree(b).await?);
+                    }
+                    self.reconcile_bases(&bases, &trees, ours, theirs, &mut m, depth, work)
+                        .await?;
                 }
-                self.reconcile_bases(&bases, &trees, ours, theirs, &mut m, depth, work)
-                    .await?;
-            }
-            Ok(m)
+                Ok(m)
+            };
+            Repo::reading_under(&under, Box::pin(merge)).await
         })
     }
 
@@ -706,6 +711,17 @@ impl Repo {
 
     async fn find_merge_write(&self, id: ChangesetId, grants: &Grants) -> Result<Option<RepoPath>> {
         let cs = self.get_changeset(id).await?;
+        let mut under = vec![id];
+        under.extend(&cs.parents);
+        Repo::reading_under(&under, Box::pin(self.find_merge_write_in(id, cs, grants))).await
+    }
+
+    async fn find_merge_write_in(
+        &self,
+        id: ChangesetId,
+        cs: Changeset,
+        grants: &Grants,
+    ) -> Result<Option<RepoPath>> {
         let outside = |p: &RepoPath| !grants.path_allowed(p.as_str());
         let &[ours, theirs] = &cs.parents[..] else {
             // Leep makes no merge of more than two, so there is none to
@@ -776,15 +792,19 @@ impl Repo {
             return Ok(RebaseResponse::Rebased { id: cs });
         }
         self.get_changeset(onto).await?;
-        let m = self
-            .merge_trees_as(
+        let mut under = vec![cs, onto];
+        under.extend(orig.parents.first());
+        let merge = async {
+            self.merge_trees_as(
                 self.tree_or_empty(orig.parents.first().copied()).await?,
                 self.root_tree(onto).await?,
                 self.root_tree(cs).await?,
                 policy,
                 work,
             )
-            .await?;
+            .await
+        };
+        let m = Repo::reading_under(&under, Box::pin(merge)).await?;
         if !m.conflicts.is_empty() {
             return Ok(RebaseResponse::Conflicts {
                 conflicts: m.conflicts,

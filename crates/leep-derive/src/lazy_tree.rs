@@ -45,6 +45,9 @@ pub const MAX_LAZY_DEPTH: u32 = 8;
 /// under another bound still reads; a run this long means damage.
 pub const MAX_LAZY_CHAIN: usize = 64;
 
+/// In the refusal of a tree with no stored one within [`MAX_LAZY_CHAIN`].
+const NO_STORED_TREE: &str = "is missing: not stored, and no stored tree is";
+
 /// Bytes of derived nodes kept, counted like the decoded node cache (three
 /// times their encoding).
 pub(crate) const LAZY_NODE_CACHE_BYTES: usize = 16 << 20;
@@ -267,9 +270,8 @@ impl Repo {
                         out.insert(tree, n.clone());
                     }
                     chains.insert(id, derived.chain);
-                } else if let Some((id, chain)) = self.walked_holder(tree, &chains).await? {
-                    out.insert(tree, chain[&tree].clone());
-                    chains.insert(id, chain);
+                } else if let Some(n) = self.walked_holder(tree, &mut chains).await? {
+                    out.insert(tree, n);
                 }
                 continue;
             };
@@ -369,39 +371,85 @@ impl Repo {
     /// both a directory above a node and who built it,
     /// [`Repo::lost_origin`] has nothing to climb. The walk still knows its
     /// changesets.
+    /// A walk inside another one reads under both lists.
     pub(crate) async fn reading_under<F: std::future::Future>(
         ids: &[ChangesetId],
         walk: F,
     ) -> F::Output {
-        UNDER.scope(ids.into(), walk).await
+        let ids: Arc<[ChangesetId]> = match UNDER.try_with(|outer| outer.clone()) {
+            Ok(outer) => outer.iter().chain(ids).copied().collect(),
+            Err(_) => ids.into(),
+        };
+        UNDER.scope(ids, walk).await
+    }
+
+    /// [`Repo::reading_under`] with `scope` as the whole list, not added to
+    /// an outer one: what [`Repo::walk_scope`] gave, or a list a walk that
+    /// reads in many steps keeps rather than build it again for each.
+    pub(crate) async fn reading_under_scope<F: std::future::Future>(
+        scope: Arc<[ChangesetId]>,
+        walk: F,
+    ) -> F::Output {
+        UNDER.scope(scope, walk).await
+    }
+
+    /// The changesets the current task reads under, for a task it spawns
+    /// ([`crate::derived::wavefront::scoped`]) or for a walk that keeps them
+    /// ([`Repo::reading_under_scope`]).
+    pub(crate) fn walk_scope() -> Option<Arc<[ChangesetId]>> {
+        UNDER.try_with(|ids| ids.clone()).ok()
     }
 
     /// A changeset the current walk reads under ([`Repo::reading_under`])
-    /// whose tree is not stored, derived here, if one holds `tree`.
+    /// whose tree is not stored, derived here, if one holds `tree`. Every
+    /// changeset tried goes into `chains`, holder or not, so a call that
+    /// misses several nodes derives each at most once.
     async fn walked_holder(
         &self,
         tree: Hash,
-        chains: &HashMap<ChangesetId, HashMap<Hash, Arc<TreeNode>>>,
-    ) -> Result<Option<(ChangesetId, HashMap<Hash, Arc<TreeNode>>)>> {
-        let Ok(ids) = UNDER.try_with(|ids| ids.clone()) else {
+        chains: &mut HashMap<ChangesetId, HashMap<Hash, Arc<TreeNode>>>,
+    ) -> Result<Option<Arc<TreeNode>>> {
+        let Some(ids) = Self::walk_scope() else {
             return Ok(None);
         };
         for &id in ids.iter() {
             if chains.contains_key(&id) {
                 continue;
             }
-            // Below a stored root every node is stored: one that is not is
-            // damage, which must stay visible.
-            let root = self.root_tree(id).await?;
-            if self.read_tree_stored_opt(root).await?.is_some() {
-                continue;
-            }
-            let derived = Box::pin(self.derive_tree_with(id, false, true)).await?;
-            if derived.chain.contains_key(&tree) {
-                return Ok(Some((id, derived.chain)));
+            let chain = match self.unstored_chain(id).await {
+                Ok(chain) => chain,
+                // Not one that can hold it: the reader gets the NotFound for
+                // `tree` it got before there was this fallback. A failing
+                // store, or a tree that derives wrong, is reported.
+                Err(Error::NotFound(_)) => HashMap::new(),
+                Err(Error::Storage(m)) if m.contains(NO_STORED_TREE) => HashMap::new(),
+                Err(e) => return Err(e),
+            };
+            let found = chain.get(&tree).cloned();
+            chains.insert(id, chain);
+            if found.is_some() {
+                return Ok(found);
             }
         }
         Ok(None)
+    }
+
+    /// Every node of `id`'s tree that is not stored, or none if its root is
+    /// stored: below a stored root every node is stored, and one that is
+    /// not is damage, which must stay visible.
+    async fn unstored_chain(&self, id: ChangesetId) -> Result<HashMap<Hash, Arc<TreeNode>>> {
+        let root = self.root_tree(id).await?;
+        if self.read_tree_stored_opt(root).await?.is_some() {
+            return Ok(HashMap::new());
+        }
+        // From stored trees, not from nodes derived earlier (`cached`): a
+        // chain started from a cached ancestor's root leaves out what it
+        // inherits from it, and the node a walk lost is such a one. The cost
+        // is a store read for each ancestor root down to a stored one, paid
+        // once per changeset and call.
+        Ok(Box::pin(self.derive_tree_with(id, false, true))
+            .await?
+            .chain)
     }
 
     /// Empty the tree node caches and what is known of unstored trees, as
@@ -486,8 +534,7 @@ impl Repo {
         let (mut base, mut depth) = loop {
             if chain.len() >= MAX_LAZY_CHAIN {
                 return Err(Error::Storage(format!(
-                    "tree of changeset {id} is missing: not stored, and no stored tree is \
-                     within {MAX_LAZY_CHAIN} first parents"
+                    "tree of changeset {id} {NO_STORED_TREE} within {MAX_LAZY_CHAIN} first parents"
                 )));
             }
             let cs = self.get_changeset(cur).await?;

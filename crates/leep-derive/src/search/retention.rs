@@ -519,7 +519,21 @@ impl Repo {
         }
         let mut seen = HashSet::new();
         heads.retain(|h| seen.insert(*h));
-        let roots = walker.roots_of(&heads).await?;
+        // A long walk: a node of an unstored tree it misses is looked for in
+        // the heads' trees.
+        let walk = walker.content_live_of(&heads, seq, keep.is_none());
+        Repo::reading_under(&heads, Box::pin(walk)).await
+    }
+
+    /// [`Repo::content_live`] over the trees of `heads`.
+    async fn content_live_of(
+        &self,
+        heads: &[ChangesetId],
+        seq: Option<u64>,
+        all: bool,
+    ) -> Result<ContentLive> {
+        let walker = self;
+        let roots = walker.roots_of(heads).await?;
         // Each node's subdirectories, and the files first found in it (a
         // file under many directories, or many versions of one, is kept
         // once: the order is a locality key, so where a shared file lands
@@ -579,11 +593,7 @@ impl Repo {
         }
         drop(nodes);
         order.shrink_to_fit();
-        Ok(ContentLive {
-            seq,
-            all: keep.is_none(),
-            order,
-        })
+        Ok(ContentLive { seq, all, order })
     }
 
     /// The newest ref log entry's `seq` (`None` for an empty log): a

@@ -2065,7 +2065,10 @@ impl Visitor for Verifier<'_> {
                 self.blob_ref(*content, *size, id, path.as_str());
             }
         }
-        self.check_tree(id).await?;
+        // A full walk of `id`'s tree: a node of an unstored tree it misses
+        // is looked for in `id`'s, never reported missing for the caches'
+        // sake.
+        Repo::reading_under(&[id], Box::pin(self.check_tree(id))).await?;
         let per_changeset = self.per_changeset_kinds();
         if !per_changeset.is_empty() && self.sampled(&id, cs) {
             for kind in per_changeset {

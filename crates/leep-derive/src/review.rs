@@ -951,10 +951,12 @@ impl Repo {
             // In a criss-cross, a change dropped relative to any of the
             // merge bases counts (ADR 0071).
             let bases = side_bases.get(self, ours, side).await?.to_vec();
-            for e in self
-                .diff_trees(self.root_tree(side).await?, mine, "")
-                .await?
-            {
+            let diff = Repo::reading_under(
+                &[side, id],
+                Box::pin(async { self.diff_trees(self.root_tree(side).await?, mine, "").await }),
+            )
+            .await?;
+            for e in diff {
                 let kept_ours = key(&self.lookup_file(ours, &e.path).await?) == key(&e.new);
                 if !kept_ours || dropped.contains(&e.path) {
                     continue;
