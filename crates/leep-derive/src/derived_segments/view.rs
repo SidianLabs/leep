@@ -450,9 +450,10 @@ impl SegmentView {
         }
         let memory: usize = segs.iter().map(|l| l.idx.memory()).sum();
         metrics::gauge!("leep_derived_segment_index_bytes", "family" => family).set(memory as f64);
-        // A new or retired segment may merge runs, up to every key of the
-        // family at worst: off the async workers.
-        let merged = if base.same_members(&segs) {
+        // A new or retired segment may merge runs, and dead entries (a
+        // broken segment) may rewrite one, up to every key of the family at
+        // worst: off the async workers unless it only renumbers ranks.
+        let merged = if base.cheap_update(&segs) {
             Arc::new(base.update(&segs))
         } else {
             let segs = segs.clone();

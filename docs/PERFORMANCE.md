@@ -4685,7 +4685,8 @@ chosen at lookup by each slot's place in the manifest, so a merged segment
 the compactor puts mid-order rewrites no run. Bounds aimed at (in the
 module's doc comment): a publish of `s` keys costs `O(s log s)` plus
 `O(s * 8 * L)` entry moves amortized, `L` the levels (about 4 at 160
-million keys); a retire or broken slot `O(segments)`; a lookup at most 8
+million keys); a retire or broken slot `O(segments)`, plus a run rewrite
+once half its entries are dead (off the async workers, like a fold); a lookup at most 8
 binary searches plus one probe per level.
 
 `cargo bench -p leep-derive --bench segment_index`: families of 256-key
@@ -4721,11 +4722,12 @@ A publish costs about sorting its own keys (1 to 2 ms for 16,384) plus its
 share of level merges; the worst single one is a merge into a larger
 level. It runs off the async workers (`spawn_blocking`) while readers keep
 the previous snapshot. A retire or a broken slot copies the slot table,
-linear in segments.
+linear in segments; the next update after enough of a run died rewrites
+that run, off the async workers.
 
 Memory: the segment indexes hold 40.4 bytes a key (sorted keys, ordinal
 maps, presence bitmaps, block directories); the merged index adds 17.3 to
-17.9 (16 for the entry, under 1 for the bucket table, the rest per slot),
+17.9 (16 for the entry, 1 to 2 for the bucket table, the rest per slot),
 58 bytes a key for the family, the baseline for dropping the per-segment
 key arrays. The gauge `leep_derived_segment_merged_bytes` reports it per
 family beside `leep_derived_segment_index_bytes`.

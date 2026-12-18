@@ -26,7 +26,8 @@
 //!   amortized; the worst single publish rewrites the largest level, `O(N)`,
 //!   off the async workers, while readers keep the previous snapshot;
 //! - retire or broken slot: `O(segments)`, plus a run rewrite once half its
-//!   entries are dead, amortized against those retirements;
+//!   entries are dead, amortized against those retirements and done off the
+//!   async workers like a fold;
 //! - lookup: at most `loose_max` binary searches over loose segments plus
 //!   one bucket probe per level, whatever the number of segments.
 //!
@@ -80,6 +81,10 @@ impl Run {
         let mut slots: Vec<(u32, u32)> = counts.into_iter().collect();
         slots.sort_unstable();
         // About four entries a bucket.
+        debug_assert!(
+            u32::try_from(entries.len()).is_ok(),
+            "a run past 2^32 entries"
+        );
         let bits = (usize::BITS - (entries.len() / 4).leading_zeros()).min(32);
         let n = 1usize << bits;
         let mut buckets = Vec::with_capacity(n + 1);
@@ -148,8 +153,10 @@ struct Slot {
 /// A snapshot of the merged index of one family's live segments.
 #[derive(Clone, Debug)]
 pub struct MergedIndex {
-    /// By slot number; `None`: retired or broken. A dead slot is reused
-    /// only once no run names it.
+    /// By slot number; `None`: retired or broken. A slot any run still
+    /// names is never reused (`settle` leaves it out of `free`, and
+    /// `alloc` takes only from `free`), so an entry never points into
+    /// another segment; the full-key check in `find` is a guard on top.
     slots: Vec<Option<Slot>>,
     /// Live slots by segment index blob.
     by_index: HashMap<Hash, u32>,
@@ -183,11 +190,18 @@ impl MergedIndex {
         }
     }
 
-    /// Whether `segs` are exactly the live segments here: an update then
-    /// only renumbers ranks, cheap enough to run inline.
-    pub fn same_members(&self, segs: &[Arc<Live>]) -> bool {
+    /// Whether updating to `segs` is cheap enough to run inline: the same
+    /// live segments, so nothing folds, and no run is due a rewrite (a
+    /// broken segment, dropped by [`Self::without`], leaves its entries
+    /// dead until the next update, which may rewrite a whole run).
+    pub fn cheap_update(&self, segs: &[Arc<Live>]) -> bool {
         segs.len() == self.by_index.len()
             && segs.iter().all(|l| self.by_index.contains_key(&l.r.index))
+            && !self
+                .levels
+                .iter()
+                .flatten()
+                .any(|r| r.dead(&self.slots) * 2 > r.len())
     }
 
     /// The index of `segs` (the live segments, newest first), reusing this
@@ -297,10 +311,20 @@ impl MergedIndex {
 
     fn alloc(&mut self) -> u32 {
         match self.free.pop() {
-            Some(s) => s,
+            Some(s) => {
+                debug_assert!(
+                    !self
+                        .levels
+                        .iter()
+                        .flatten()
+                        .any(|r| r.slots.binary_search_by_key(&s, |(x, _)| *x).is_ok()),
+                    "slot {s} reused while a run names it"
+                );
+                s
+            }
             None => {
                 self.slots.push(None);
-                (self.slots.len() - 1) as u32
+                u32::try_from(self.slots.len() - 1).expect("under 2^32 slots")
             }
         }
     }
@@ -361,6 +385,7 @@ impl MergedIndex {
             let Some(sl) = &self.slots[s as usize] else {
                 continue;
             };
+            debug_assert!(u32::try_from(sl.live.idx.len()).is_ok());
             entries.extend(sl.live.idx.keys().iter().enumerate().map(|(pos, k)| Entry {
                 prefix: prefix(k),
                 slot: s,
@@ -517,6 +542,9 @@ mod tests {
     /// broken slots that fall through to an older copy and come back, and
     /// keys in several segments with the column in only some; and a
     /// snapshot taken before any of it keeps answering for its manifest.
+    /// (Reusing a slot a run still names gives no wrong answer here, since
+    /// the full-key check rejects the stale entries; the empty-index check
+    /// at the end and the assertion in `alloc` are what catch it.)
     #[test]
     fn the_merged_index_answers_like_the_walk() {
         for seed in 1..=40u64 {
@@ -638,6 +666,69 @@ mod tests {
                 check(old, segs, &probes, &format!("seed {seed} held {i}"));
             }
         }
+    }
+
+    /// The production shape (8 loose segments, 65,536-entry first level,
+    /// growth 8): 16,384-key publishes fold into level 0 and spill into
+    /// level 1, a retirement makes a run due a rewrite, and the answers
+    /// stay the walk's on a sample of keys.
+    #[test]
+    fn the_default_shape_answers_like_the_walk() {
+        let mut rng = Rng(11);
+        let mut segs: Vec<Arc<Live>> = Vec::new();
+        let mut keys: Vec<Hash> = Vec::new();
+        let mut m = MergedIndex::default();
+        for i in 0..10u64 {
+            let rows: Vec<(Hash, Vec<u8>)> = (0..16_384)
+                .map(|j| {
+                    // One key in 8 repeats an earlier segment's: overrides.
+                    let k = if j % 8 == 0 && !keys.is_empty() {
+                        keys[rng.below(keys.len() as u64) as usize]
+                    } else {
+                        let mut b = [0u8; 32];
+                        for c in b.chunks_mut(8) {
+                            c.copy_from_slice(&rng.next().to_be_bytes());
+                        }
+                        Hash(b)
+                    };
+                    (
+                        k,
+                        if j % 3 == 0 {
+                            COLS.to_vec()
+                        } else {
+                            vec![COL_GENERATION]
+                        },
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .collect();
+            keys.extend(rows.iter().map(|(k, _)| *k));
+            segs.insert(0, segment(&rows, i + 1));
+            m = m.update(&segs);
+        }
+        assert!(
+            m.levels.len() >= 2 && m.runs() >= 1,
+            "levels {:?}",
+            m.levels.len()
+        );
+        let mut sample: Vec<Hash> = (0..2_000)
+            .map(|_| keys[rng.below(keys.len() as u64) as usize])
+            .collect();
+        sample.extend(universe(&mut rng, 200));
+        check(&m, &segs, &sample, "after 10 publishes");
+        // Break the oldest segments until a run is mostly dead: the next
+        // update is not cheap, and rewrites it.
+        let mut live = segs.clone();
+        while m.cheap_update(&live) {
+            let gone = live.pop().expect("a segment to break");
+            m = m.without(&gone.r.index);
+        }
+        let before = m.entries();
+        m = m.update(&live);
+        assert!(m.entries() < before, "{} then {}", before, m.entries());
+        assert!(m.cheap_update(&live));
+        check(&m, &live, &sample, "after the rewrite");
     }
 
     /// Levels stay few and a fold keeps every key: a long run of
