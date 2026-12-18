@@ -313,6 +313,9 @@ fn sse(
                     reset(data.to_string());
                     return;
                 }
+                // The stream ends; its reader resumes from `Last-Event-ID`.
+                // A refusal (ADR 0060) is not a failure, so not logged as one.
+                Err(Error::Refused { .. }) => return,
                 Err(e) => {
                     tracing::warn!(error = %e, "reading events for a stream failed");
                     return;
