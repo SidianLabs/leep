@@ -267,7 +267,14 @@ trait Sink: Send {
     async fn put_review_request_reviewers(&mut self, rows: &[ReviewerRow]) -> Result<()>;
     /// Rows keep their ids; later notes get higher ones.
     async fn put_notes(&mut self, rows: &[NoteRow]) -> Result<()>;
+    /// The write guard of the reviews (ADR 0128).
+    async fn set_review_guard(&mut self, on: bool) -> Result<()>;
     async fn commit(self: Box<Self>) -> Result<()>;
+}
+
+fn review_guard() -> Result<(&'static str, &'static str)> {
+    let kind = leep_core::review::REVIEW_KIND;
+    Ok((kind, leep_core::store::guard_name(kind)?))
 }
 
 /// Stream everything from `src` into `dst`, in a stable order, and report it.
@@ -283,8 +290,11 @@ async fn copy(src: &mut dyn Source, dst: &mut dyn Sink) -> Result<SnapshotInfo> 
         ref_log_last_seq: 0,
         notes: 0,
     };
+    // The rows go in undeclared, and clearing a store leaves its guard.
+    dst.set_review_guard(false).await?;
     // Features first: they say how to read the rows that follow.
-    dst.put_store_features(&src.store_features().await?).await?;
+    let features = src.store_features().await?;
+    dst.put_store_features(&features).await?;
     let dicts = src.changeset_dicts().await?;
     info.changeset_dicts = dicts.len() as u64;
     dst.put_changeset_dicts(&dicts).await?;
@@ -341,6 +351,11 @@ async fn copy(src: &mut dyn Source, dst: &mut dyn Sink) -> Result<SnapshotInfo> 
         after = last.id;
         info.notes += page.len() as u64;
         dst.put_notes(&page).await?;
+    }
+    // The index's marker came with the rows, and is trusted only with it.
+    let indexed = |(name, _): &FeatureRow| name == crate::features::REVIEW_BY_CHANGESET;
+    if features.iter().any(indexed) {
+        dst.set_review_guard(true).await?;
     }
     Ok(info)
 }
@@ -953,6 +968,17 @@ impl Sink for SqliteSink {
         Ok(())
     }
 
+    async fn set_review_guard(&mut self, on: bool) -> Result<()> {
+        let (kind, name) = review_guard()?;
+        for sql in crate::sqlite::guard_sql(kind, name, on) {
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&mut *self.0)
+                .await
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+
     async fn commit(self: Box<Self>) -> Result<()> {
         self.0.commit().await.map_err(storage)
     }
@@ -1335,6 +1361,47 @@ impl Sink for PgSink {
         sqlx::query("SELECT setval(pg_get_serial_sequence('ref_log', 'seq'), $1, $2)")
             .bind(seq.max(1))
             .bind(seq > 0)
+            .execute(&mut *self.0)
+            .await
+            .map_err(storage)?;
+        Ok(())
+    }
+
+    /// As `set_write_guard` does it: after the lock every guard change
+    /// takes, which the load then holds to its end, and waiting at most
+    /// the same while for the table, behind writes of servers that should
+    /// have been stopped.
+    async fn set_review_guard(&mut self, on: bool) -> Result<()> {
+        use crate::postgres::{guard_lock_error, GUARD_LOCK, GUARD_LOCK_TIMEOUT};
+        let (kind, name) = review_guard()?;
+        let before: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+            .fetch_one(&mut *self.0)
+            .await
+            .map_err(storage)?;
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(GUARD_LOCK_TIMEOUT)
+            .execute(&mut *self.0)
+            .await
+            .map_err(storage)?;
+        // The pair `set_write_guard` takes: `guard_sql` writes into the
+        // current schema, so that schema names the lock too.
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_schema()::text))")
+            .bind(GUARD_LOCK)
+            .execute(&mut *self.0)
+            .await
+            .map_err(guard_lock_error(
+                "the guard lock, held by a server setting or removing a guard on this store",
+            ))?;
+        for sql in crate::postgres::guard_sql(kind, name, on) {
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&mut *self.0)
+                .await
+                .map_err(guard_lock_error(
+                    "its lock on `derived`, behind a long write",
+                ))?;
+        }
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(before)
             .execute(&mut *self.0)
             .await
             .map_err(storage)?;
