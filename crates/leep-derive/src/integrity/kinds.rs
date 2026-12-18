@@ -9,6 +9,7 @@ use leep_core::review::{
 use leep_core::review_index::{REVIEW_INDEX_COMPLETE_KIND, REVIEW_INDEX_KIND};
 use leep_core::review_request::CREATED_BY_KIND;
 use leep_core::signature::SIGNATURE_KIND;
+use leep_core::squash_of::SQUASH_OF_KIND;
 use leep_core::Error;
 
 use crate::changeset_gc::{CS_CONDEMNED, CS_DOOM, CS_RESCUE, GC_FENCE_ACTIVE};
@@ -328,6 +329,17 @@ static KINDS: &[KindInfo] = &[
         drop: DropPolicy::Refused(
             "the creator of a changeset is recorded once, when it is stored; it is not \
              computed from history, so a dropped row is gone for good",
+        ),
+    },
+    KindInfo {
+        name: SQUASH_OF_KIND,
+        class: KindClass::Attestation,
+        summary: "which changesets a squash holds, written with it (ADR 0129)",
+        rederive: Rederive::No("the squashed history is not in the squash's own history"),
+        drop: DropPolicy::Refused(
+            "what a squash holds is recorded once, when it is stored, from a claim the \
+             server checked; it is not computed from history, so a dropped row is gone \
+             for good and merges of branches stacked on the squash conflict again",
         ),
     },
     KindInfo {

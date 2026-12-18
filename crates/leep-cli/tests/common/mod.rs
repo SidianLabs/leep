@@ -139,6 +139,12 @@ pub struct Data {
     /// land's result (ADR 0057).
     pub land_ids: bool,
     pub land_answers: HashMap<String, LandResponse>,
+    /// What a `squash_of` claim on a create meets (ADR 0129): `None` a
+    /// server from before, which ignores it; `Some(true)` one that keeps
+    /// it; `Some(false)` one that refuses it with a 400.
+    pub squash_claims: Option<bool>,
+    /// Every claim received, in order.
+    pub claims: Vec<ChangesetId>,
     /// Apply this many more lands but answer them 500, like a server killed
     /// between the two.
     pub lose_land_answers: usize,
@@ -510,9 +516,21 @@ async fn get_blob(
 
 async fn create(
     State(s): State<Shared>,
+    Query(q): Query<leep_core::api::CreateChangesetQuery>,
     Json(cs): Json<Changeset>,
 ) -> Resp<CreateChangesetResponse> {
     let mut d = s.lock().unwrap();
+    let claim = match (d.squash_claims, q.squash_of) {
+        (Some(keeps), Some(tip)) => {
+            d.claims.push(tip);
+            if !keeps {
+                let why = format!("squash_of={tip}: the squash would hold too much");
+                return Err(err(StatusCode::BAD_REQUEST, &why));
+            }
+            Some(tip)
+        }
+        _ => None,
+    };
     for p in &cs.parents {
         if !d.changesets.contains_key(p) {
             return Err(err(StatusCode::BAD_REQUEST, "unknown parent"));
@@ -529,6 +547,7 @@ async fn create(
     Ok(Json(CreateChangesetResponse {
         id,
         notices: vec![],
+        squash_of: claim,
     }))
 }
 

@@ -3346,13 +3346,31 @@ mod tests {
         (repo, hooked, mem)
     }
 
-    /// No stored changeset may point at a blob or tree that is gone.
+    /// No stored changeset may point at a blob or tree that is gone. A tree
+    /// node created lazily (ADR 0069) is never stored, so what counts is that
+    /// it still reads, and that a repository with cold caches finds every
+    /// file of every changeset.
     async fn assert_no_dangling(r: &Repo) {
         for h in full_mark(r).await {
-            if h == TreeNode::empty_hash() {
+            if h == TreeNode::empty_hash() || r.blobs().contains(&h).await.unwrap() {
                 continue;
             }
-            assert!(r.blobs().contains(&h).await.unwrap(), "dangling {h}");
+            assert!(r.read_tree(h).await.is_ok(), "dangling {h}");
+        }
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        let mut after = None;
+        loop {
+            let ids = r.meta().list_changesets(after, 1000).await.unwrap();
+            let Some(last) = ids.last().copied() else {
+                break;
+            };
+            for id in ids {
+                for f in cold.list_files(id, "").await.unwrap() {
+                    let present = r.blobs().contains(&f.content).await.unwrap();
+                    assert!(present, "{id} lost {} at {}", f.content, f.path);
+                }
+            }
+            after = Some(last);
         }
     }
 

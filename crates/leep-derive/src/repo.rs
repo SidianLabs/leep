@@ -791,7 +791,7 @@ impl Repo {
             trees: Arc::default(),
             nodes: Arc::default(),
             lazy: Arc::default(),
-            lazy_create: crate::lazy_tree::lazy_create_default(),
+            lazy_create: crate::lazy_tree::sweep_forces_lazy_create(),
             cache_budget: DEFAULT_CACHE_BYTES,
             search_trees: Arc::default(),
             skiplists: Arc::default(),
@@ -996,7 +996,7 @@ impl Repo {
     /// them when read (ADR 0069). Off stores them, as before; either way a
     /// tree created without its nodes reads the same.
     pub fn with_lazy_create_trees(mut self, on: bool) -> Self {
-        self.lazy_create = on;
+        self.lazy_create = on || crate::lazy_tree::sweep_forces_lazy_create();
         self
     }
 
@@ -1207,16 +1207,6 @@ impl Repo {
             .await
     }
 
-    /// [`Repo::store_server_changeset`] writing `rows` with the changeset, as
-    /// in [`Repo::create_changeset_with_rows`].
-    pub(crate) async fn store_server_changeset_with_rows(
-        &self,
-        cs: Changeset,
-        rows: Vec<DerivedRow>,
-    ) -> Result<ChangesetId> {
-        self.store_changeset(cs, false, rows, Vec::new()).await
-    }
-
     /// Validate `cs`, build its tree, and store it with its root tree,
     /// generation and skiplist rows and `extra` in one write (ADR 0031). What
     /// it reads first (parents, their rows, blob condemnations) is read in two
@@ -1372,6 +1362,9 @@ impl Repo {
                                 self.blobs.flush_blobs(&named).await?;
                             }
                             lazily = true;
+                            crate::lazy_tree::sweep_shadow(
+                                built.nodes.iter().map(|(h, _, n)| (h, n)),
+                            );
                             built.root
                         }
                     }
@@ -1834,9 +1827,10 @@ impl Repo {
         if let Some(n) = self.read_tree_stored_opt(tree).await? {
             return Ok(n);
         }
-        self.lazy_node(tree)
-            .await?
-            .ok_or_else(|| Repo::tree_missing(tree))
+        match self.lazy_node(tree).await? {
+            Some(n) => Ok(n),
+            None => self.missing_tree(tree),
+        }
     }
 
     /// [`Repo::read_tree`] of a stored node (or one a land batch attempt
@@ -1944,7 +1938,9 @@ impl Repo {
                     Some(n) => {
                         nodes.insert(t, n);
                     }
-                    None => return Err(Repo::tree_missing(t)),
+                    None => {
+                        nodes.insert(t, self.missing_tree(t)?);
+                    }
                 }
             }
         }
@@ -2087,7 +2083,7 @@ impl Repo {
             None if tree == TreeNode::empty_hash() => TreeView::empty(),
             None => match self.lazy_node(tree).await? {
                 Some(n) => TreeView::parse(Bytes::from(n.encode()))?,
-                None => return Err(Repo::tree_missing(tree)),
+                None => TreeView::parse(Bytes::from(self.missing_tree(tree)?.encode()))?,
             },
         };
         let view = Arc::new(view);

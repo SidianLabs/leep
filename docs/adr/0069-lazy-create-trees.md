@@ -299,12 +299,19 @@ while the task reads under no changeset an error, which names the read
 cache to be emptied at the right moment, so a test that reaches such a
 read fails at once. Every place above now reads under its changesets;
 the check stays off by default because test helpers still read under
-none. `LEEP_TEST_FORGET_LAZY_TREES` empties the caches before every tree
-read, which shows a read under the wrong list. Few tests
+none. `LEEP_TEST_FORGET_LAZY_TREES` empties the caches
+before every tree read, which shows a read under the wrong list. Few tests
 create lazily, so `LEEP_TEST_LAZY_CREATE=1` makes every handle a test
-builds create lazily: with the check on, one run of a crate's tests names
-the unscoped reads it reaches. Tests of eager layouts and read counts fail
-under it for that reason alone.
+builds create lazily, including those built with
+`with_lazy_create_trees(false)`: with the check on, one run of a crate's
+tests names the unscoped reads it reaches. Tests of eager layouts and read
+counts fail under it for that reason alone. `scripts/lazy-read-sweep.sh`
+sets it too, logging read sites instead of failing them (docs/OPERATIONS.md,
+"Lazy-read sweep"). A site the sweep no longer finds has a scope; that the
+scope is complete is a matter of reading the code. For the land sites it
+was read: `walked_holder` derives each listed changeset's whole unstored
+chain, stack members' nodes included, and `reading_under` only extends an
+outer list, never narrows it.
 
 ## Consequences
 - A create writes no tree node: on the filesystem store, a create three

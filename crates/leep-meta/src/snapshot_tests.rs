@@ -39,6 +39,20 @@ async fn populate(store: &dyn MetaStore) {
             .unwrap();
     }
     let side = store.put_changeset(&cs(100)).await.unwrap();
+    // What a squash holds (ADR 0129): an attestation nothing derives again,
+    // so only a backup keeps it.
+    let row = leep_core::squash_of::SquashOf {
+        tip: side,
+        holds: vec![side],
+    };
+    store
+        .put_derived(
+            leep_core::squash_of::SQUASH_OF_KIND,
+            &side.0,
+            Bytes::from(row.encode()),
+        )
+        .await
+        .unwrap();
     assert!(store.cas_ref("tags/v1", None, Some(side)).await.unwrap());
     assert!(store.cas_ref("gone", None, Some(side)).await.unwrap());
     assert!(store.cas_ref("gone", Some(side), None).await.unwrap());
@@ -200,7 +214,7 @@ async fn dump(store: &dyn MetaStore) -> Dump {
         log.push(format!("{e:?}"));
     }
     let mut derived = Vec::new();
-    for kind in ["gen", "blob-claim-v1"] {
+    for kind in ["gen", "blob-claim-v1", leep_core::squash_of::SQUASH_OF_KIND] {
         let mut after = None;
         loop {
             let page = store.list_derived(kind, after, 7).await.unwrap();
@@ -349,7 +363,7 @@ async fn sqlite_round_trip_keeps_everything_and_the_ref_log_sequence() {
         .unwrap();
     assert_eq!(info.changesets, 26);
     assert_eq!(info.refs.len(), 2);
-    assert_eq!(info.derived, 26);
+    assert_eq!(info.derived, 27);
     assert_eq!(info.notes, 3, "notes are backed up (ADR 0098)");
     assert_eq!(info.schema_version, latest_schema_version());
     assert_eq!(info.ref_log_last_seq, last as u64);

@@ -3,7 +3,8 @@ Status: Proposed
 Date: 2026-12-17
 
 Would amend [0071](0071-criss-cross-merges-check-every-base.md); the sentences
-that change are under "What changes in ADR 0071".
+that change are under "What changes in ADR 0071". The first part, the row and
+the claim, is built; merges do not read the rows yet ("What is built", below).
 
 ## Context
 `leep land --squash` lands a review ref's tip T as one new changeset S. S has
@@ -28,22 +29,25 @@ squashes among them.
 **A changeset gets its row in the write that first stores it, or never.** The
 row is in the same store write as the changeset, as `created-by-v1` is
 ([0086](0086-review-requests-and-creators.md)), and only if that write inserts it. A
-changeset already stored never gets one, and a row is never replaced. There is
-no backfill and no operator command that adds rows.
+changeset already stored never gets one, and its row never changes while it is
+stored. A row that the inserting write finds was left by a deleted changeset
+(a sweep from before this kind existed leaves it), and that write replaces it.
+There is no backfill and no operator command that adds rows.
 
 **The client claims, the server checks.** `POST /v1/changesets` gains the query
 parameter `squash_of=T`, which `leep land --squash` sends when it makes S. The
 body stays the bare changeset. The server first rescues T, as a merge rescues
 its parents, so a sweep cannot remove T between the check and the write. Then
 it checks that S and T have the same root tree and that S's only parent is an
-ancestor of T. A claim that fails is a 400 and stores nothing. So is one whose
+ancestor of T. A claim that fails is a 400 and stores nothing but that rescue:
+T stays rescued as after any create that names it. So is one whose
 `holds` would pass 1,000 ids: a shortened list would bring P back as the base
 without a word. The CLI then makes S without the claim and says so.
 
 **A rebased copy gets its own row.** When a land rebases S, the copy is stored
 with a row of the same value, in the land batch's store write and under the
-same rule. That write (`put_changesets_with_derived`) cannot yet make a row
-depend on whether it inserted the changeset; it has to learn to.
+same rule (`put_changesets_with_derived_if_new`), in the batch as in the
+single write.
 
 **Merge bases use the rows.** For `merge_bases(a, b)`, take the changesets that
 only one side holds, and read their rows. An id in such a row counts as a
@@ -90,6 +94,21 @@ stay what they were.
 A row that is lost breaks this. Dropping the kind is therefore refused, backup
 and restore carry it, and verify reports a row that does not decode. A missing
 row cannot be told from a squash that never had one.
+
+## What is built
+The first part, on its own, changes no merge:
+- the `squash-of-v1` row, its encoding and the `squash_of=T` claim on
+  `POST /v1/changesets`, checked as above; the answer's `squash_of` field;
+- `leep land --squash` sending the claim, and saying on stderr when the
+  server did not keep it;
+- the copy's row in a land, in the single and the batch store write, on
+  SQLite, Postgres and the memory store;
+- the registrations under "Consequences", and `verify`'s checks of a row.
+
+Not built: `merge_bases` reading the rows, the limit of its walk and the
+refusal past it, the amendment of ADR 0071, the measurement, the row keyed by
+the held changeset, and the mirror's use of the row. Until the second part,
+the rows are written and kept and nothing reads them but `verify`.
 
 ## What changes in ADR 0071
 - "`Repo::merge_bases(a, b)` returns every best common ancestor, `merge_base`'s
@@ -143,8 +162,12 @@ unchanged.
   still has P as its base.
 
 ## Consequences
-- **What a claim costs.** Two root trees, one ancestry test, and up to 1,000
-  changesets read for the list. A create without a claim costs nothing more.
+- **What a claim costs.** Two root trees and one ancestry test, then a walk
+  over the changesets T holds that P lacks, at most 1,000: for each, its
+  generation, its parents and one ancestry test against P, each one or more
+  store reads; then one batched read of their rows. A create without a claim
+  costs nothing more. The walk is not batched; a claim near the limit makes
+  some thousands of reads, once, when the squash is made.
 - **Limits.** These merge as today:
   - squashes that landed before this, or that a client or server without it
     made;
@@ -152,6 +175,38 @@ unchanged.
     `rebased-origin-v1` links the two, but the copy does not have its
     original's tree;
   - two sides that each hold a squash of T while neither holds T.
+- **What a backfill could reach.** For squashes landed before the upgrade,
+  and squashes made without a claim, on this store, T can usually be found
+  again: the ref log holds the review ref's tip when S landed, and the
+  claim's own checks (the same root tree, S's parent an ancestor of T) tell
+  a right guess from a wrong one. A row added later changes the bases of
+  merges already made and judged, which "No row comes later" rules out, so
+  such a backfill needs its own ADR that says which past merges it changes.
+  History that came through the git mirror or an export cannot be reached:
+  T never left the server, unless the review branch was imported with it,
+  and then the same checks apply.
+- **Finding the squash that holds a changeset** (a land that replays work
+  built on a squashed ref's commits) needs a row keyed by the held
+  changeset, not anything more on this one. That kind is a pure function of
+  the `squash-of-v1` rows, so it can be built for every existing row when it
+  is added and need not be written in S's store write: no merge base depends
+  on it, and building it later gives the same rows.
+- **A row left by a deleted changeset.** A sweep from before this kind
+  existed deletes S and leaves its row. If S is stored again without a claim,
+  nothing replaces the row, so S has a row although this write made no
+  claim. The row is still true: S's id fixes its tree and parent, the claim
+  was checked against those, and T's history does not change. `verify` does
+  not report it; it checks that a row decodes, lists T first, has no id
+  twice and stays within the limit, not which write made it. A reader of the
+  rows (merge bases, or finding the squash that holds a changeset) gets a
+  true answer from it, as from any row; only a reader that took a row as
+  proof that this store write carried a claim would be wrong, and none
+  does. If T was collected meanwhile, that is the case "T may be gone"
+  above.
+- **Who may read a claim's ids.** The claim is checked, and its row read,
+  without a principal: every reader of the store may read every changeset.
+  [0130](0130-private-review-refs.md) (private review refs) must revisit
+  both before a squash of a private ref may carry a row.
 - Deleting a landed review ref lets T be collected. The row keeps no changeset
   alive and does not need to.
 - The row does not travel through the git mirror or an export. A store rebuilt
