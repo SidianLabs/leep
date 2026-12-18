@@ -1,63 +1,130 @@
 # Read sites of an unstored tree known to read outside the scope of the
-# changesets that can derive it again. Each line: the site's number in the
-# plan for review/derive-scope-entry-points and the maintenance and
-# derivation refs, then a frame (a substring of the logged stack, no
-# spaces) that names it, then why. `0` marks a miss that is caught and
-# retried, `T` a test helper that reads on its own, `D` a test of damage.
+# changesets that can derive it again (ADR 0069), one per line:
+#
+#   <class> <frame>   # why
+#
+# The frame is a whole frame as the sweep logs it, closures left out
+# (`::{closure#N}`), and matched exactly. A logged site is the stack of the
+# read, innermost first. Its read frame is the innermost one that no `P`
+# line names; a numbered or `0` line allows the site when that frame is its
+# frame. `T` and `D` lines name test code: they allow a site when their
+# frame is anywhere in the stack.
+#
+# Classes:
+#   1-16  a read site still to be scoped; the number groups the sites one
+#         fix closes, under the headings below
+#   0     not a hole: the miss is caught and derived again
+#   P     read machinery that only passes a read on; never a site itself
+#   T     a test helper that reads on its own
+#   D     a test of damage, where the tree really is gone
+#
 # Remove a line when its site is closed; scripts/lazy-read-sweep.sh fails
-# on any site no line matches.
+# on any site no line allows.
 
-# API reads.
-1  Repo>::read_file                 # GET file: lookup_file > file_at > entry_at
-3  Repo>::blame_run                 # blame
-3  Repo>::walk_chain                # blame
-3  Repo>::walk_stretch              # blame
-3  Repo>::follow                    # blame follow and follow_sides
-3  Repo>::blame_extend              # the blame warmer
-4  Repo>::log_scan_from             # path log
-4  Repo>::log_follow_from           # path log --follow
-4  Repo>::examine_path              # path log walk
-4  Repo>::rename_into               # path log --follow
-5  OwnersResolver                   # review status owners
+# Read machinery.
+P  <leep_derive::repo::Repo>::read_tree
+P  <leep_derive::repo::Repo>::read_trees
+P  <leep_derive::repo::Repo>::read_tree_shared
+P  <leep_derive::repo::Repo>::read_trees_shared
+P  <leep_derive::repo::Repo>::read_tree_view
+P  <leep_derive::repo::Repo>::read_owned
+P  <leep_derive::repo::Repo>::frame
+P  <leep_derive::repo::Repo>::lazy_first
+P  <leep_derive::repo::Repo>::lazy_nodes
+P  <leep_derive::repo::Repo>::derive_tree
+P  <leep_derive::repo::Repo>::unstored_closure
+P  <leep_derive::repo::Repo>::unstored_below
+P  <leep_derive::repo::Repo>::unstored_tree
+P  <leep_derive::repo::Repo>::entry_at
+P  <leep_derive::repo::Repo>::entries_at
+P  <leep_derive::repo::Repo>::file_at
+P  <leep_derive::repo::Repo>::lookup_file
+P  <leep_derive::repo::Repo>::lookup_files
+P  <leep_derive::repo::Repo>::files_at
+P  <leep_derive::repo::Repo>::diff_trees
+P  <leep_derive::repo::Repo>::diff_trees_after
+P  <leep_derive::repo::Repo>::materialize_tree
+P  <leep_derive::tree_ops::Reads>::read
+P  leep_derive::tree_ops::ensure_dir
+P  leep_derive::tree_ops::build_tree
+P  leep_derive::tree_ops::apply_changes_inner
+P  <leep_derive::derived::history_tree::Cursor>::load
+P  <leep_derive::derived::history_tree::Cursor>::preload
 
-# Creates and lands.
-6  apply_changes                    # a tree built on an unstored parent tree
-6  Repo>::store_changeset           # a lazy create on an unstored parent tree
-7  Staging>::stage_tree             # land staging
-8  Repo>::replay_fast               # land replay
-9  Repo>::resolve_merge             # the restricted merge
-9  Repo>::merge_trees_as            # the restricted merge
-9  walk_entries                     # the restricted merge
+# 1: GET file.
+1  <leep_derive::repo::Repo>::read_file
 
-# Maintenance.
-10 gc::walk_tree                    # gc mark
-11 store_unstored_trees             # changeset sweep
-12 pack_order                       # background repack's pack-order walk
-13 Repo>::content_live_of           # content retention
-13 retire_search_rows               # search retention: backfill and add_heads
-14 expected_git_tree_id             # verify
+# 3: blame and the blame warmer.
+3  <leep_derive::repo::Repo>::blame_run
+3  <leep_derive::repo::Repo>::walk_chain
+3  <leep_derive::repo::Repo>::walk_stretch
+3  <leep_derive::repo::Repo>::follow
+3  <leep_derive::repo::Repo>::follow_sides
+3  <leep_derive::repo::Repo>::blame_extend
 
-# Derivations.
-15 history_tree::Cursor             # history-tree derivation
-16 Repo>::recompute_tree_row        # the bounded search scan
-16 Repo>::missing_dirs              # tree_row with no predecessor
+# 4: path log, with and without --follow.
+4  <leep_derive::repo::Repo>::log_scan_from
+4  <leep_derive::repo::Repo>::log_follow_from
+4  <leep_derive::repo::Repo>::examine_path
+4  <leep_derive::repo::Repo>::rename_into
+
+# 5: review status owners.
+5  <leep_derive::owners::OwnersResolver>::read
+
+# 6: a create on an unstored parent tree.
+6  leep_derive::tree_ops::apply_changes
+6  <leep_derive::repo::Repo>::store_changeset
+
+# 7: land staging.
+7  <leep_derive::land_stage::Staging>::stage_tree
+
+# 8: land replay.
+8  <leep_derive::repo::Repo>::effective_changes
+
+# 9: the restricted merge.
+9  <leep_derive::repo::Repo>::resolve_merge
+9  <leep_derive::repo::Repo>::merge_trees_as
+9  <leep_derive::repo::Repo>::merge_trees_full
+9  <leep_derive::repo::Repo>::collides
+9  <leep_derive::repo::Repo>::walk_entries
+
+# 10: gc mark.
+10 leep_derive::gc::walk_tree
+
+# 11: the changeset sweep.
+11 leep_derive::changeset_sweep::store_unstored_trees
+
+# 12: background repack's pack-order walk.
+12 <leep_derive::pack_order::Walk>::view
+
+# 13: content and search retention.
+13 <leep_derive::repo::Repo>::content_live_of
+13 <leep_derive::repo::Repo>::add_heads
+13 <leep_derive::repo::Repo>::backfill
+
+# 14: verify.
+14 <leep_derive::repo::Repo>::expected_git_tree_id
+
+# 15: history-tree derivation.
+15 <leep_derive::derived::history_tree::HistoryTree>::derive_into
+
+# 16: tree rows: the bounded search scan and a row with no predecessor.
+16 <leep_derive::repo::Repo>::recompute_tree_row
+16 <leep_derive::repo::Repo>::missing_dirs
 
 # Not holes.
-0  Repo>::derive_tree_with          # derive_tree catches the miss and derives from stored trees
+0  <leep_derive::repo::Repo>::derive_tree_with   # derive_tree catches the miss and derives from stored trees
 
 # Test helpers that read with no scope.
-T  check_mark_closure
-T  tree_shape
-T  dirs_of
-T  every_entry_is_the_maximal_set_of_changes
-T  reads_share_cached_tree_nodes
-T  tree_nodes_are_read_once_and_in_batches
-T  FastForwardBetween
-T  GcBetween
-T  an_inherited_unstored_directory_outlives_its_origin
-T  land_fast_tests::check_strict
-T  a_restricted_merge_matches_the_full_merge
-T  assert_main_readable
+T  leep_derive::gc::check_mark_closure
+T  leep_derive::search::tests::tree_shape
+T  leep_derive::derived_segments::content_tests::dirs_of
+T  leep_derive::derived::history_tree::tests::every_entry_is_the_maximal_set_of_changes
+T  leep_derive::lazy_tree_tests::an_inherited_unstored_directory_outlives_its_origin
+T  leep_derive::land_fast_tests::check_strict
+T  auto_repack::assert_main_readable
+T  land_packs::assert_main_readable
+T  <backup::FastForwardBetween as leep_server::backup::Hooks>::after_meta_snapshot
 
 # A test of damage: the changeset whose tree is read is missing.
-D  a_missing_changeset_is_reported_with_the_child_that_needs_it
+D  leep_derive::integrity::tests::a_missing_changeset_is_reported_with_the_child_that_needs_it

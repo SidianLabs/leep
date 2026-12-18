@@ -45,14 +45,6 @@ path_page_tests::a_page_reads_only_the_trees_it_needs
 search::tests::a_gap_of_many_lands_costs_round_trips_per_level
 tests::create_rows::created_rows_match_derivation_with_and_without_batches
 
-# Pass alone without forced lazy creation, but fail with it for a reason
-# not yet read: gc reports a referenced blob as dangling, or a lazy and an
-# eager history answer differently. To look at before this list shrinks.
-gc::tests::random_interleavings_never_lose_a_referenced_blob
-gc::tests::server_merge_may_reuse_a_condemned_blob
-gc::tests::upload_racing_the_final_delete_is_not_lost
-lazy_tree_tests::random_histories_answer_the_same_eager_and_lazy
-
 # leep-server: count loose objects, packs, files or derivations.
 a_loose_object_larger_than_the_batch_is_packed
 a_single_pack_left_by_older_merges_is_consolidated

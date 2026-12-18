@@ -895,7 +895,7 @@ impl Repo {
 }
 
 /// `LEEP_TEST_FORGET_LAZY_TREES`: unset or `0` off, `log` to record each
-/// read site and go on, anything else to fail there.
+/// read site and go on, anything else (the empty string too) to fail there.
 #[cfg(any(test, feature = "test-hooks"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Sweep {
@@ -948,11 +948,11 @@ pub(crate) fn sweep_forces_lazy_create() -> bool {
 #[cfg(any(test, feature = "test-hooks"))]
 fn sweep_mode() -> Sweep {
     static MODE: std::sync::OnceLock<Sweep> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("LEEP_TEST_FORGET_LAZY_TREES") {
-        Err(_) => Sweep::Off,
-        Ok(v) if v.is_empty() || v == "0" => Sweep::Off,
-        Ok(v) if v == "log" => Sweep::Log,
-        Ok(_) => Sweep::Fail,
+    *MODE.get_or_init(|| match std::env::var_os("LEEP_TEST_FORGET_LAZY_TREES") {
+        None => Sweep::Off,
+        Some(v) if v == "0" => Sweep::Off,
+        Some(v) if v == "log" => Sweep::Log,
+        Some(_) => Sweep::Fail,
     })
 }
 

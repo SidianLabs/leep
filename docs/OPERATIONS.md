@@ -4108,7 +4108,6 @@ shard directories; leave them, the next sweep deletes the first, and a
 server's first sweep after it starts (or the next repack) puts the second
 (whole objects) back.
 
-
 **Lazy-read sweep** (ADR 0069). A tree created without its nodes is read
 by deriving them from the changesets of the walk's scope; a read outside
 the right scope works only while the caches still hold what built the
@@ -4118,11 +4117,16 @@ runs the leep-derive and leep-server tests with every create lazy
 the blob store (`LEEP_TEST_FORGET_LAZY_TREES=log`), records each read site
 that then finds nothing (its walk's scope size and stack frames) and goes
 on with the node, so one run finds every site. It fails on a site no line
-of `scripts/lazy-read-sweep/allow.txt` names, and on a failed test. The
-tests in `eager.txt` assume stored trees and run in a second pass without
-forced lazy creation; `skip.txt` lists the tests it does not run, each with
-why. Memory stores only, about an hour on 8 cores; it reports and is not a
-required check yet.
+of `scripts/lazy-read-sweep/allow.txt` allows, and on a failed test. A
+line allows a site by the exact name of the frame that does the read (the
+innermost frame that is not read machinery, which the file lists too), so
+a new read under an allowed caller still shows. The tests in `eager.txt`
+assume stored trees and run in a second pass without forced lazy
+creation; `skip.txt` lists the tests it does not run, each with why. A
+name in either that is not a test fails the run, as does a second pass
+that ran fewer tests than `eager.txt` lists. Memory stores only, about an
+hour on 8 cores; `LEEP_SWEEP_TIMEOUT` bounds each pass (default `2h`). It
+reports and is not a required check yet.
 
 ```sh
 scripts/lazy-read-sweep.sh --keep /tmp/sweep   # sites.log, lazy.log, eager.log kept
