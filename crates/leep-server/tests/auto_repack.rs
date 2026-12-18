@@ -2208,8 +2208,9 @@ async fn deleted_bytes_under_the_ratio_are_dropped_after_the_age() {
             (None, ConsolidateOutcome::Nothing | ConsolidateOutcome::Below { .. }) => {}
             (_, other) => panic!("{age:?}: {other:?}"),
         }
-        // Started again with an age the packs have by then: their files'
-        // times say how long they waited.
+        // Started again with an age the packs have by then. A restart keeps
+        // how long they waited: the largest pack's file time says it, and
+        // the others' records' `modified` times.
         let short = Duration::from_secs(1);
         tokio::time::sleep(2 * short).await;
         let mut bg = task(&store, &meta, opts(aged(age.map(|_| short))));

@@ -897,12 +897,12 @@ async fn postgres_write_guard_waits_only_for_its_own_store() {
         assert!(!waiting.is_finished(), "{:?}", waiting.await);
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert_eq!(
-        b.set_write_guard(kind, true).await.unwrap(),
-        leep_core::WriteGuard::Set
-    );
+    // `a` is let go and joined before anything is asserted.
+    let b_guard = b.set_write_guard(kind, true).await;
     writer.rollback().await.unwrap();
-    assert_eq!(waiting.await.unwrap().unwrap(), leep_core::WriteGuard::Set);
+    let a_guard = waiting.await.unwrap();
+    assert_eq!(b_guard.unwrap(), leep_core::WriteGuard::Set);
+    assert_eq!(a_guard.unwrap(), leep_core::WriteGuard::Set);
 }
 
 /// A process that knows the guards passes them on every way into a store; one
