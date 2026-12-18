@@ -185,7 +185,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_derived_segment_age_clock_resets_total` | counter | `family` | Passes that started the `content-v1` age and keyframe clocks again because this server's previous pass of the family ended more than about two pass intervals before (another server held the lease, or no pass ran): expiries by age come later. |
 | `leep_changeset_dictionary` | gauge | none | The id of the newest changeset dictionary (0: none yet). |
 | `leep_land_cancelled_total` | counter | none | Lands whose caller went away (timeout, disconnect) while queued, dropped before their batch replayed them. |
-| `leep_land_batch_deadline_total` | counter | none | Lands answered 409 because their batch was still retrying 60 s after its first attempt (`MAX_BATCH_LIFETIME`, ADR 0059) and gave up instead of moving the ref. Clients resend; keyed lands are then answered from their record. Anything but rare means a store so slow, or a ref so contended, that lands do not finish. |
+| `leep_land_batch_deadline_total` | counter | none | Lands whose batch was still retrying 60 s after its first attempt (`MAX_BATCH_LIFETIME`, ADR 0059) and gave up instead of moving the ref. They are answered 409, or 500 if an earlier ref move of the batch failed and may have applied. Clients resend; keyed lands are then answered from their record. Anything but rare means a store so slow, or a ref so contended, that lands do not finish. |
 | `leep_land_answered_from_record_total` | counter | `original` = `present`, `missing` | Keyed lands answered from their land id record instead of landing again (ADR 0057). `missing`: the changeset was no longer stored (garbage collected, ADR 0059) and the record answered without reading it. |
 | `leep_gc_changeset_doom_conflicts_total` | counter | none | Writers answered 409 because a changeset they named stayed *deleting* for 30 s: a changeset collect was killed between announcing a delete and settling it (ADR 0059). The next collect settles it. |
 | `leep_gc_fence_active` | gauge | none | 1 while a changeset condemnation round is open (`gc-fence-active-v1`), as this server last read it; writers then read fence rows for what they name. 0 when no sweep has condemned anything unresolved. |
@@ -2967,6 +2967,29 @@ condemns, waits `--fence` and collects.
   - `gc` refuses a `--backup-fence` longer than `--tombstone-retention`
     (default 7d): tombstones are dropped after the retention. Give both
     jobs the same retention.
+- **Half a git map.** An import writes two rows per commit:
+  `git-to-leep-v1`, by which later imports skip it, and `leep-to-git-v1`,
+  which keeps its changeset from being swept. Early versions wrote them one
+  after the other, so an import killed in between could leave only the first.
+  Such a changeset can be swept if nothing else names it. Nothing has to be
+  done: the next import that reaches the commit writes the missing row, or
+  imports the commit again if the changeset is gone. `verify` does not report
+  these. To list the half-mapped changesets that are still stored, on
+  Postgres:
+
+  ```sql
+  SELECT encode(g.value, 'hex') FROM derived g
+  LEFT JOIN derived l ON l.kind = 'leep-to-git-v1' AND l.key = g.value
+  WHERE g.kind = 'git-to-leep-v1' AND l.key IS NULL
+    AND EXISTS (SELECT 1 FROM changesets c WHERE c.id = g.value);
+  ```
+
+  On SQLite, use `hex(g.value)`. The query reads every map row. Some of the
+  changesets it lists are safe already: a sweep keeps one that a wholly
+  mapped descendant, a ref or anything else reaches. Without the last line
+  it also lists half maps whose changeset was swept; the `git-to-leep-v1`
+  row outlives it, and the next import that reaches the commit imports it
+  again.
 - **Reading a deleted changeset** answers 404. A rebased copy still names
   its deleted original as `via`, and a keyed land retry is answered from
   its record. A client that still has a deleted changeset's body can store
@@ -2993,8 +3016,9 @@ What every server already does (phase 1):
   every new changeset; sweeps and the dry run age changesets by it.
 - **Rescues.** Before a server stores anything that names an existing
   changeset (a child, a land, a rebase or merge, a ref move including
-  `leep undo`, a signature or review), and `leep-git export` before it
-  writes a mirror map, it checks whether a sweep condemned that changeset.
+  `leep undo`, a signature or review), and `leep-git` before an export or
+  import writes a mirror map or moves a ref, it checks whether a sweep
+  condemned that changeset.
   If so, it rescues it and its condemned ancestors, ancestors first. The
   check reads one row (`gc-fence-active-v1`) at most every 10 s per
   server while no sweep runs.

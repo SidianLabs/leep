@@ -116,7 +116,7 @@ Rules:
 | `Changeset` | `Hash::of_object("changeset-v1", postcard)` | `MetaStore::put_changeset` |
 | Ref | name → `ChangesetId` | `MetaStore`, CAS only |
 | Ref log entry | `seq` → (ref, old, new, time, actor, operation, message) | `MetaStore`, appended by `cas_ref_logged` (or `cas_ref_logged_chain`, one entry per step) in the CAS's own transaction |
-| Derived value | `(kind, key)` → bytes | `MetaStore::put_derived`; `cas_derived` for a row a holder may overwrite after losing its lease (the GC mark manifest, ADR 0103; the derived segment manifests, ADR 0104). `skiplist` and `history-tree-v4` (family `changeset-v1`, ADR 0104) and `generation`, `last_merge-v1`, `root_tree` and `log-filter-v1` values (family `changeset-v2`, ADR 0105) and the code search rows and keyframes (family `content-v1`, ADR 0106) may instead be held by derived segments in the blob store |
+| Derived value | `(kind, key)` → bytes | `MetaStore::put_derived`; `put_derived_declared` for a kind the store may guard against older servers (`set_write_guard`, ADR 0128); `cas_derived` for a row a holder may overwrite after losing its lease (the GC mark manifest, ADR 0103; the derived segment manifests, ADR 0104). `skiplist` and `history-tree-v4` (family `changeset-v1`, ADR 0104) and `generation`, `last_merge-v1`, `root_tree` and `log-filter-v1` values (family `changeset-v2`, ADR 0105) and the code search rows and keyframes (family `content-v1`, ADR 0106) may instead be held by derived segments in the blob store |
 
 `Changeset { parents, author, timestamp, message, changes, extra }`:
 - `changes: BTreeMap<RepoPath, FileChange>` is relative to `parents[0]`. A
@@ -1144,9 +1144,10 @@ moves unrecorded and a lost CAS writes nothing. Callers pass a
 `RefUpdateContext` (actor, operation, message) to `MetaStore::cas_ref_logged`,
 or one per step to `cas_ref_logged_chain`, which a land batch uses to move the
 ref once while logging each land (ADR 0032):
-`land` records `land`, the git bridge `import`, and the server passes the
-token's name and the request's operation for `POST /v1/refs/{name}` (`land`
-and `import` are reserved so clients cannot forge them). `GET /v1/reflog` and
+`land` records `land`, the git bridge `import`, a check promotion `promote`,
+and the server passes the token's name and the request's operation for
+`POST /v1/refs/{name}` (`land`, `import` and `promote` are reserved so
+clients cannot forge them). `GET /v1/reflog` and
 `/v1/reflog/{name}` page the log newest first. `leep undo` is a client of
 existing endpoints: it reads a ref's latest log entry and compare-and-swaps the
 ref from its current value to that entry's old value, with operation `undo`,

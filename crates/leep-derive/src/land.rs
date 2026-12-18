@@ -1227,12 +1227,12 @@ impl Repo {
                     let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut lands)
                         .into_iter()
                         .partition(|l| l.q.led);
-                    for l in gone {
-                        if l.unsettled.is_some() {
-                            // The new holder would not know of that move.
-                            l.answer(Err(past_deadline(target_ref)), attempt, false);
-                        } else {
-                            l.reroute();
+                    for mut l in gone {
+                        // The new holder would not know of a move that may
+                        // have applied, so its error is the answer.
+                        match l.unsettled.take() {
+                            Some(unknown) => l.answer(Err(unknown), attempt, false),
+                            None => l.reroute(),
                         }
                     }
                     lands = keep;
@@ -1575,7 +1575,7 @@ impl Repo {
                 let _ = tx.send(ahead);
             }
             // Whether an error came from the swap itself.
-            let applied = match staging.flush(self).await {
+            let applied = match staging.flush_rescued(self, fenced).await {
                 Err(e) => Err((e, false)),
                 // A flush takes as long as the store does.
                 Ok(()) if started.elapsed() >= MAX_BATCH_LIFETIME => {
@@ -1946,8 +1946,9 @@ impl Repo {
         let mut want = Vec::new();
         let mut walked = 0;
         let mut seen = HashSet::from([head]);
-        let mut stack = vec![head];
-        while let Some(id) = stack.pop() {
+        let mut next = VecDeque::from([head]);
+        // In the order the scan walks.
+        while let Some(id) = next.pop_front() {
             if !self.cached_generation(id).is_some_and(|g| g > floor) {
                 continue;
             }
@@ -1959,7 +1960,7 @@ impl Repo {
                 break;
             }
             if let Some(parents) = self.cached_parents(id) {
-                stack.extend(parents.iter().filter(|p| seen.insert(**p)));
+                next.extend(parents.iter().copied().filter(|p| seen.insert(*p)));
             }
         }
         if want.is_empty() {
@@ -1995,6 +1996,9 @@ impl Repo {
     /// A copy sits on a head that was not below `cs`, so its generation is
     /// above `cs`'s; the walk stops at that bound, and after
     /// [`LANDED_COPY_SCAN`] changesets, past which a retry may land twice.
+    /// It goes by hops from the head, not down one parent first: a long merged
+    /// branch then does not use the scan up before the ref's recent lands,
+    /// whichever parent of the merge leads to them.
     ///
     /// `origins` remembers the rows read, for the other lands of a batch.
     async fn landed_copy(
@@ -2005,9 +2009,9 @@ impl Repo {
     ) -> Result<Option<ChangesetId>> {
         let floor = self.generation(cs).await?;
         let mut seen = HashSet::from([head]);
-        let mut stack = vec![head];
+        let mut next = VecDeque::from([head]);
         let mut scanned = 0;
-        while let Some(id) = stack.pop() {
+        while let Some(id) = next.pop_front() {
             let origin = match origins.get(&id) {
                 Some(o) => *o,
                 None => {
@@ -2025,7 +2029,7 @@ impl Repo {
             }
             for &p in self.parents(id).await?.iter() {
                 if seen.insert(p) && self.generation(p).await? > floor {
-                    stack.push(p);
+                    next.push_back(p);
                 }
             }
         }
@@ -2303,16 +2307,26 @@ impl Repo {
         // Strict judges a stack as a whole: a member that made the head's
         // own change passes alone, and a later member could then change the
         // path again on top of it.
+        // The stack's whole change against the head, as one merge.
+        let mut under = vec![head, cs];
+        under.extend(fork);
+        let whole = || {
+            Repo::reading_under(
+                &under,
+                Box::pin(async {
+                    self.merge_trees_as(
+                        self.tree_or_empty(fork).await?,
+                        self.root_tree(head).await?,
+                        self.root_tree(cs).await?,
+                        policy,
+                        &work,
+                    )
+                    .await
+                }),
+            )
+        };
         if policy == ConflictPolicy::Strict && stack.len() > 1 {
-            let m = self
-                .merge_trees_as(
-                    self.tree_or_empty(fork).await?,
-                    self.root_tree(head).await?,
-                    self.root_tree(cs).await?,
-                    policy,
-                    &work,
-                )
-                .await?;
+            let m = whole().await?;
             if !m.conflicts.is_empty() {
                 return Ok(Err(LandResponse::Conflicts {
                     onto: head,
@@ -2331,15 +2345,7 @@ impl Repo {
                     onto = copy;
                 }
                 RebaseResponse::Conflicts { .. } => {
-                    let m = self
-                        .merge_trees_as(
-                            self.tree_or_empty(fork).await?,
-                            self.root_tree(head).await?,
-                            self.root_tree(cs).await?,
-                            policy,
-                            &work,
-                        )
-                        .await?;
+                    let m = whole().await?;
                     if m.conflicts.is_empty() {
                         // A member clashes with `head` alone, but the stack
                         // as a whole merges cleanly (`head` already has what
@@ -2555,7 +2561,11 @@ impl Repo {
                 new: Some(head),
                 ctx: ctx.clone(),
             };
-            let applied = match staging.flush(self).await {
+            let flushed = match self.changeset_fence_active(true).await {
+                Ok(fenced) => staging.flush_rescued(self, fenced).await,
+                Err(e) => Err(e),
+            };
+            let applied = match flushed {
                 Err(e) => Err((e, false)),
                 Ok(()) if started.elapsed() >= MAX_BATCH_LIFETIME => {
                     return Some(Err(past_deadline(target_ref)));

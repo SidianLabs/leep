@@ -20,11 +20,22 @@ use crate::plan::{FaultPlan, Op};
 pub struct FaultyMetaStore {
     inner: Arc<dyn MetaStore>,
     plan: Arc<FaultPlan>,
+    no_stored_at: bool,
 }
 
 impl FaultyMetaStore {
     pub fn new(inner: Arc<dyn MetaStore>, plan: Arc<FaultPlan>) -> Self {
-        Self { inner, plan }
+        Self {
+            inner,
+            plan,
+            no_stored_at: false,
+        }
+    }
+
+    /// As a store that does not record when changesets were stored.
+    pub fn without_stored_at(mut self) -> Self {
+        self.no_stored_at = true;
+        self
     }
 
     pub fn plan(&self) -> &Arc<FaultPlan> {
@@ -231,8 +242,15 @@ impl MetaStore for FaultyMetaStore {
             .await
     }
 
+    fn supports_stored_at(&self) -> bool {
+        !self.no_stored_at && self.inner.supports_stored_at()
+    }
+
     /// Faults as for `get_changeset`: a read of the changesets table.
     async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
+        if self.no_stored_at {
+            return Err(leep_core::Error::Other("no store times here".into()));
+        }
         self.plan
             .run(
                 Op::GetChangeset,
@@ -365,6 +383,32 @@ impl MetaStore for FaultyMetaStore {
             .run(
                 Op::PutDerived,
                 self.inner.put_derived(kind, key, value),
+                |_, v| v,
+            )
+            .await
+    }
+
+    async fn set_write_guard(&self, kind: &str, on: bool) -> Result<leep_core::WriteGuard> {
+        self.plan
+            .run(
+                Op::PutDerived,
+                self.inner.set_write_guard(kind, on),
+                |_, v| v,
+            )
+            .await
+    }
+
+    async fn write_guard(&self, kind: &str) -> Result<leep_core::WriteGuard> {
+        self.plan
+            .run(Op::GetDerived, self.inner.write_guard(kind), |_, v| v)
+            .await
+    }
+
+    async fn put_derived_declared(&self, kind: &str, rows: &[leep_core::DerivedRow]) -> Result<()> {
+        self.plan
+            .run(
+                Op::PutDerived,
+                self.inner.put_derived_declared(kind, rows),
                 |_, v| v,
             )
             .await

@@ -653,6 +653,14 @@ impl<V, const BUDGET: usize> SizedCache<V, BUDGET> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn clear(&self) {
+        let mut m = self.inner.lock().unwrap();
+        m.new.clear();
+        m.new_bytes = 0;
+        m.old.clear();
+    }
+
     /// Bytes the entries hold, as counted when they were inserted.
     #[cfg(test)]
     pub(crate) fn held_bytes(&self) -> usize {

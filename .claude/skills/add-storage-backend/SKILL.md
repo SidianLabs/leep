@@ -55,6 +55,14 @@ Backends implement `leep_core::BlobStore` (in `leep-store`) or
      rows go in the transaction that inserts the changeset, and only if it
      did. The default refuses them, so a server with tokens could store no
      commit.
+   - **Write guards (ADR 0128)** are optional: `set_write_guard`,
+     `write_guard` and `put_derived_declared`. Without them the defaults
+     answer `Unsupported` and write declared rows as any others, and the
+     operator has to stop older servers instead. A backend that has them
+     keeps the guard in the database, so it also stops a server that is
+     already running, and `check_meta_store_contract` then checks them; call
+     `check_write_guard_contract(store, true)` too if the guard refuses this
+     process's undeclared writes. A wrapper forwards all three.
    - Values returned from `get_changeset` must decode, and their id must
      match the key. Otherwise return `Error::Storage`.
 3. Register a URL scheme in `open_blob_store` / `open_meta_store`. A
@@ -68,7 +76,8 @@ Backends implement `leep_core::BlobStore` (in `leep-store`) or
    migrators, and a failing migration that rolls back fully.
 4. Tests:
    - call `leep_core::memory::check_blob_store_contract` /
-     `check_meta_store_contract`;
+     `check_meta_store_contract` (it includes the insert-once and, for a store
+     with guards, the write guard checks);
    - for MetaStore, a race: 32 tasks CAS from the same expected value, and
      exactly one wins;
    - if the backend needs a service, gate the tests on an env var

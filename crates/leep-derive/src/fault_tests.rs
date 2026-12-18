@@ -3038,6 +3038,49 @@ async fn a_copy_stored_after_its_blobs_were_deleted_is_whole_when_resent() {
     }
 }
 
+/// A land sent again without a land id finds its copy behind a merge of a
+/// branch longer than the scan, whichever parent leads to the copy: the ref's
+/// own line is the second one after a fast-forward to a branch that merged it.
+#[tokio::test]
+async fn a_landed_copy_is_found_beside_a_long_merged_branch() {
+    for branch_first in [false, true] {
+        let w = World::new(6);
+        let r = &w.clean;
+        let base = commit_file(6, r, None, "base.txt", "base\n", "base").await;
+        let other = commit_file(6, r, Some(base), "o.txt", "o\n", "other").await;
+        let feature = commit_file(6, r, Some(base), "f.txt", "f\n", "feature").await;
+        w.meta.cas_ref("main", None, Some(other)).await.unwrap();
+        let LandResponse::Landed { landed: copy, .. } = r.land(feature, "main").await.unwrap()
+        else {
+            panic!("conflicts")
+        };
+        let mut side = base;
+        for i in 0..=crate::land::LANDED_COPY_SCAN {
+            side = commit_file(6, r, Some(side), "s.txt", &format!("{i}\n"), "side").await;
+        }
+        let (ours, theirs) = if branch_first {
+            (side, copy)
+        } else {
+            (copy, side)
+        };
+        let mut merge = r.get_changeset(theirs).await.unwrap();
+        merge.parents = vec![ours, theirs];
+        merge.changes = BTreeMap::new();
+        merge.extra = BTreeMap::new();
+        let merge = r.create_changeset(merge).await.unwrap();
+        w.meta
+            .cas_ref("main", Some(copy), Some(merge))
+            .await
+            .unwrap();
+        let again = r.land(feature, "main").await.unwrap();
+        assert!(
+            matches!(again, LandResponse::Landed { landed, .. } if landed == copy),
+            "branch first {branch_first}: {again:?}"
+        );
+        assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(merge));
+    }
+}
+
 /// A store whose history keeps changing (commits, keyed and unkeyed lands,
 /// branches made and deleted, changesets ageing past grace and young again),
 /// marked by runs that fail and are killed at random points: the rows only

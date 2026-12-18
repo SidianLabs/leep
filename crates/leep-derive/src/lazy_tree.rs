@@ -45,6 +45,10 @@ pub const MAX_LAZY_DEPTH: u32 = 8;
 /// under another bound still reads; a run this long means damage.
 pub const MAX_LAZY_CHAIN: usize = 64;
 
+/// Part of the error for a changeset whose tree is not stored and has no
+/// stored ancestor tree within [`MAX_LAZY_CHAIN`] first parents.
+const NO_STORED_TREE: &str = "is missing: not stored, and no stored tree is";
+
 /// Bytes of derived nodes kept, counted like the decoded node cache (three
 /// times their encoding).
 pub(crate) const LAZY_NODE_CACHE_BYTES: usize = 16 << 20;
@@ -52,6 +56,11 @@ pub(crate) const LAZY_NODE_CACHE_BYTES: usize = 16 << 20;
 /// Entries per generation of the origin and depth maps: about 100 bytes
 /// each, so a few MiB.
 const LAZY_MAP_ENTRIES: usize = 1 << 15;
+
+tokio::task_local! {
+    /// The changesets whose trees the current walk reads.
+    static UNDER: Arc<[ChangesetId]>;
+}
 
 /// What a server knows of unstored trees, shared by a [`Repo`]'s clones.
 pub(crate) struct LazyTrees {
@@ -241,12 +250,18 @@ impl Repo {
     pub(crate) async fn lazy_nodes(&self, trees: &[Hash]) -> Result<HashMap<Hash, Arc<TreeNode>>> {
         let mut out = HashMap::with_capacity(trees.len());
         let mut chains: HashMap<ChangesetId, HashMap<Hash, Arc<TreeNode>>> = HashMap::new();
+        // Changesets of the walk's scope already tried for a lost node.
+        let mut tried = std::collections::HashSet::new();
         for &tree in trees {
             if out.contains_key(&tree) {
                 continue;
             }
             if let Some(n) = self.derived_node(&tree) {
                 out.insert(tree, n);
+                continue;
+            }
+            if let Some(n) = chains.values().find_map(|c| c.get(&tree)) {
+                out.insert(tree, n.clone());
                 continue;
             }
             let Some(id) = self.lazy.origin(&tree) else {
@@ -258,6 +273,8 @@ impl Repo {
                         out.insert(tree, n.clone());
                     }
                     chains.insert(id, derived.chain);
+                } else if let Some(n) = self.walked_holder(tree, &mut chains, &mut tried).await? {
+                    out.insert(tree, n);
                 }
                 continue;
             };
@@ -351,6 +368,120 @@ impl Repo {
         out
     }
 
+    /// Run `walk`, a read of the trees of `ids`, so that a node it misses is
+    /// looked for there last. A walk holds the directories it has yet to open
+    /// for as long as it runs. The caches do not, and once they have dropped
+    /// both a directory above a node and who built it,
+    /// [`Repo::lost_origin`] has nothing to climb. The walk still knows its
+    /// changesets.
+    /// A walk inside another one reads under both lists.
+    pub(crate) async fn reading_under<F: std::future::Future>(
+        ids: &[ChangesetId],
+        walk: F,
+    ) -> F::Output {
+        let ids: Arc<[ChangesetId]> = match UNDER.try_with(|outer| outer.clone()) {
+            Ok(outer) => outer.iter().chain(ids).copied().collect(),
+            Err(_) => ids.into(),
+        };
+        UNDER.scope(ids, walk).await
+    }
+
+    /// [`Repo::reading_under`] with `scope` as the whole list, not added to
+    /// an outer one: what [`Repo::walk_scope`] gave, or a list a walk that
+    /// reads in many steps keeps rather than build it again for each.
+    pub(crate) async fn reading_under_scope<F: std::future::Future>(
+        scope: Arc<[ChangesetId]>,
+        walk: F,
+    ) -> F::Output {
+        UNDER.scope(scope, walk).await
+    }
+
+    /// The changesets the current task reads under, for a task it spawns
+    /// ([`crate::derived::wavefront::scoped`]) or for a walk that keeps them
+    /// ([`Repo::reading_under_scope`]).
+    pub(crate) fn walk_scope() -> Option<Arc<[ChangesetId]>> {
+        UNDER.try_with(|ids| ids.clone()).ok()
+    }
+
+    /// A changeset the current walk reads under ([`Repo::reading_under`])
+    /// whose tree is not stored, derived here, if one holds `tree`. Each
+    /// changeset is tried at most once per call (`tried`), and only a chain
+    /// actually derived goes into `chains`, which the origin path reads as
+    /// "derived".
+    async fn walked_holder(
+        &self,
+        tree: Hash,
+        chains: &mut HashMap<ChangesetId, HashMap<Hash, Arc<TreeNode>>>,
+        tried: &mut std::collections::HashSet<ChangesetId>,
+    ) -> Result<Option<Arc<TreeNode>>> {
+        let Some(ids) = Self::walk_scope() else {
+            return Ok(None);
+        };
+        for &id in ids.iter() {
+            if chains.contains_key(&id) || !tried.insert(id) {
+                continue;
+            }
+            let chain = match self.unstored_chain(id).await {
+                Ok(chain) => chain,
+                // Not one that can hold it: the reader gets the NotFound for
+                // `tree` it got before there was this fallback. Logged, to
+                // show which changesets in scope were tried for the node and
+                // why each could not hold it. A failing store, or a tree that
+                // derives wrong, is reported.
+                Err(Error::NotFound(m)) => {
+                    tracing::debug!(%id, %tree, error = %m, "walk scope: changeset cannot hold the node");
+                    continue;
+                }
+                Err(Error::Storage(m)) if m.contains(NO_STORED_TREE) => {
+                    tracing::debug!(%id, %tree, error = %m, "walk scope: changeset cannot hold the node");
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if chain.is_empty() {
+                continue;
+            }
+            let found = chain.get(&tree).cloned();
+            chains.insert(id, chain);
+            if found.is_some() {
+                return Ok(found);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every node of `id`'s tree that is not stored, or none if its root is
+    /// stored: below a stored root every node is stored, and one that is
+    /// not is damage, which must stay visible.
+    async fn unstored_chain(&self, id: ChangesetId) -> Result<HashMap<Hash, Arc<TreeNode>>> {
+        let root = self.root_tree(id).await?;
+        if self.read_tree_stored_opt(root).await?.is_some() {
+            return Ok(HashMap::new());
+        }
+        // From stored trees, not from nodes derived earlier (`cached`): a
+        // chain started from a cached ancestor's root leaves out what it
+        // inherits from it, and the node a walk lost is such a one. The cost
+        // is a store read for each ancestor root down to a stored one, paid
+        // once per changeset and call.
+        Ok(Box::pin(self.derive_tree_with(id, false, true))
+            .await?
+            .chain)
+    }
+
+    /// Empty the tree node caches and what is known of unstored trees, as
+    /// other work on a busy server does in time.
+    #[cfg(test)]
+    pub(crate) fn forget_lazy_trees(&self) {
+        self.lazy.nodes.clear();
+        self.nodes.clear();
+        self.trees.clear();
+        for m in [&self.lazy.root_origins, &self.lazy.node_origins] {
+            let mut m = m.lock().unwrap();
+            m.new.clear();
+            m.old.clear();
+        }
+    }
+
     /// The nodes among `trees` known not to be stored, so not worth asking
     /// the store for: derived earlier, or roots of trees this process
     /// created without their nodes, derived now. On the filesystem store a
@@ -419,8 +550,7 @@ impl Repo {
         let (mut base, mut depth) = loop {
             if chain.len() >= MAX_LAZY_CHAIN {
                 return Err(Error::Storage(format!(
-                    "tree of changeset {id} is missing: not stored, and no stored tree is \
-                     within {MAX_LAZY_CHAIN} first parents"
+                    "tree of changeset {id} {NO_STORED_TREE} within {MAX_LAZY_CHAIN} first parents"
                 )));
             }
             let cs = self.get_changeset(cur).await?;

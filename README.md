@@ -11,6 +11,7 @@ Status: early development (v0.0.1).
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Formats and compatibility](docs/FORMATS.md)
+- [HTTP API reference](docs/HTTP-API.md)
 - [Decision records](docs/adr/)
 - [Roadmap](docs/ROADMAP.md)
 - [Deploying with Docker](docs/DEPLOY.md)

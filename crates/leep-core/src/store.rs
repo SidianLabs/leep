@@ -223,7 +223,7 @@ pub struct LeaseClaim<'a> {
 }
 
 fn no_leases() -> Error {
-    Error::Invalid("this metadata store does not support leases".into())
+    Error::Other("this metadata store does not support leases".into())
 }
 
 /// When a lease row may be taken by another holder, and how long is left
@@ -325,6 +325,31 @@ impl DerivedRow {
             value,
         }
     }
+}
+
+/// The kinds a store can guard against writers that do not declare that they
+/// know the kind's rules ([`MetaStore::set_write_guard`]), each with the name
+/// the database backends use for its guard. Append only: a name is part of
+/// the databases that have the guard.
+pub const GUARDED_KINDS: &[(&str, &str)] = &[(crate::review::REVIEW_KIND, "review_index")];
+
+/// The guard name of `kind`, for a backend.
+pub fn guard_name(kind: &str) -> Result<&'static str> {
+    GUARDED_KINDS
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, name)| *name)
+        .ok_or_else(|| Error::Invalid(format!("derived kind `{kind}` has no write guard")))
+}
+
+/// What a store answers about the write guard of a kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteGuard {
+    /// The store has no guards: only the operator can keep older servers
+    /// from writing.
+    Unsupported,
+    Unset,
+    Set,
 }
 
 /// What [`MetaStore::estimate_derived`] found.
@@ -581,10 +606,13 @@ pub trait MetaStore: Send + Sync + 'static {
     ///
     /// Every backend must implement this (see
     /// [`list_derived`](Self::list_derived)): a wrapper that does not forward
-    /// it fails loudly instead of making every changeset look new or old.
+    /// it fails loudly instead of making every changeset look new or old. A
+    /// wrapper forwards [`supports_stored_at`](Self::supports_stored_at) with
+    /// it: one that forgets says the store records no times, and its callers
+    /// take their slower way without a word.
     async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
         let _ = ids;
-        Err(Error::Invalid(
+        Err(Error::Other(
             "this metadata store cannot report when changesets were stored".into(),
         ))
     }
@@ -630,7 +658,8 @@ pub trait MetaStore: Send + Sync + 'static {
     ///
     /// Returns how many steps applied, always a prefix: `0` when `name` is not
     /// `expected`. Every step must change the ref, and the last must not
-    /// return it to `expected`; anything else is `Invalid`.
+    /// return it to `expected`; anything else is `Invalid`. A `Conflict`
+    /// means that no step applied; a land answers on the strength of that.
     ///
     /// Backends override this to apply every step in one atomic step, so the
     /// answer is `0` or `steps.len()`. The default applies the steps as
@@ -646,10 +675,13 @@ pub trait MetaStore: Send + Sync + 'static {
         check_ref_chain(expected, steps)?;
         let mut old = expected;
         for (done, step) in steps.iter().enumerate() {
-            if !self.cas_ref_logged(name, old, step.new, &step.ctx).await? {
-                return Ok(done);
+            match self.cas_ref_logged(name, old, step.new, &step.ctx).await {
+                Ok(true) => old = step.new,
+                Ok(false) => return Ok(done),
+                // A step did apply, so not a conflict: stopped part way.
+                Err(Error::Conflict(_)) if done > 0 => return Ok(done),
+                Err(e) => return Err(e),
             }
-            old = step.new;
         }
         Ok(steps.len())
     }
@@ -664,7 +696,7 @@ pub trait MetaStore: Send + Sync + 'static {
     /// that carry an id.
     async fn find_lands(&self, name: &str, ids: &[LandId]) -> Result<Vec<Option<LandRecord>>> {
         let _ = (name, ids);
-        Err(Error::Invalid(
+        Err(Error::Other(
             "this metadata store cannot look up land ids".into(),
         ))
     }
@@ -680,7 +712,7 @@ pub trait MetaStore: Send + Sync + 'static {
     /// that does not forward it fails loudly instead of deleting nothing.
     async fn delete_changesets(&self, ids: &[ChangesetId], kinds: &[&str]) -> Result<u64> {
         let _ = (ids, kinds);
-        Err(Error::Invalid(
+        Err(Error::Other(
             "this metadata store cannot delete changesets".into(),
         ))
     }
@@ -694,7 +726,7 @@ pub trait MetaStore: Send + Sync + 'static {
     /// [`delete_changesets`](Self::delete_changesets)).
     async fn delete_derived_keys(&self, kinds: &[&str], keys: &[Hash]) -> Result<u64> {
         let _ = (kinds, keys);
-        Err(Error::Invalid(
+        Err(Error::Other(
             "this metadata store cannot delete derived rows by key".into(),
         ))
     }
@@ -745,7 +777,7 @@ pub trait MetaStore: Send + Sync + 'static {
         limit: usize,
     ) -> Result<Vec<(Hash, Bytes)>> {
         let _ = (kind, after, limit);
-        Err(Error::Invalid(
+        Err(Error::Other(
             "this metadata store cannot list derived rows".into(),
         ))
     }
@@ -810,7 +842,7 @@ pub trait MetaStore: Send + Sync + 'static {
         cursor: Option<&[u8]>,
     ) -> Result<DeleteStep> {
         let _ = (kinds, cursor);
-        Err(Error::Invalid(
+        Err(Error::Other(
             "this metadata store cannot delete derived rows".into(),
         ))
     }
@@ -929,6 +961,52 @@ pub trait MetaStore: Send + Sync + 'static {
             self.put_derived(&r.kind, &r.key, r.value.clone()).await?;
         }
         Ok(())
+    }
+
+    /// Set or remove the write guard of `kind`, one of [`GUARDED_KINDS`], so
+    /// that a server from before the kind's rules cannot break them, not even
+    /// one that is already running (ADR 0128). Returns the state afterwards.
+    /// Idempotent. Any other kind is `Error::Invalid`.
+    ///
+    /// What a set guard stops depends on the backend, so
+    /// [`WriteGuard::Set`] does not mean that this process's undeclared
+    /// writes fail:
+    /// - Postgres refuses every write of the kind that does not come through
+    ///   [`put_derived_declared`](Self::put_derived_declared), whoever makes
+    ///   it;
+    /// - SQLite refuses every insert into or update of `derived` from a process that
+    ///   predates the guard, and none from this one;
+    /// - the in-memory store answers `Set` from the start and refuses
+    ///   nothing: no other process reaches it.
+    ///
+    /// The default changes nothing and answers [`WriteGuard::Unsupported`], so
+    /// a wrapper that does not forward it is never taken for guarded.
+    async fn set_write_guard(&self, kind: &str, on: bool) -> Result<WriteGuard> {
+        let _ = (kind, on);
+        Ok(WriteGuard::Unsupported)
+    }
+
+    /// Whether the write guard of `kind` is set now.
+    async fn write_guard(&self, kind: &str) -> Result<WriteGuard> {
+        let _ = kind;
+        Ok(WriteGuard::Unsupported)
+    }
+
+    /// [`put_derived_many`](Self::put_derived_many) by a writer that knows
+    /// the rules of `kind`, one of [`GUARDED_KINDS`], whose rows may be among
+    /// `rows`. The declaration holds for this write only.
+    ///
+    /// After an error, the rows stored are always the first ones of `rows`:
+    /// the caller puts a row that others depend on before them. The default
+    /// keeps that order, and must write the rows: a store without a guard has
+    /// nothing to declare to.
+    ///
+    /// Never call it inside a transaction of the caller's: on Postgres the
+    /// declaration lasts until its transaction ends, so it would let the
+    /// later statements of that transaction through too.
+    async fn put_derived_declared(&self, kind: &str, rows: &[DerivedRow]) -> Result<()> {
+        let _ = kind;
+        self.put_derived_many(rows).await
     }
 
     /// Store a changeset together with derived rows computed for it, in one
@@ -1072,9 +1150,17 @@ pub trait MetaStore: Send + Sync + 'static {
         None
     }
 
+    /// Whether [`changesets_stored_at`](Self::changesets_stored_at) works:
+    /// false for a store, or a schema, that does not record the times. A
+    /// caller with another way asks this, never the error's kind.
+    fn supports_stored_at(&self) -> bool {
+        false
+    }
+
     /// Whether the review request methods below work (ADR 0086). Without
-    /// them the server answers the review request endpoints with 400 and
-    /// lands close nothing.
+    /// them the server answers the review request endpoints with 400 (it asks
+    /// this first; the methods themselves refuse as a server error) and lands
+    /// close nothing.
     fn supports_review_requests(&self) -> bool {
         false
     }
@@ -1117,7 +1203,7 @@ pub trait MetaStore: Send + Sync + 'static {
 }
 
 fn no_review_requests() -> Error {
-    Error::Invalid("this metadata store does not keep review requests".into())
+    Error::Other("this metadata store does not keep review requests".into())
 }
 
 /// The state a close must move to: anything but `Open`.

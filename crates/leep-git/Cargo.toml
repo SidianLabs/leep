@@ -30,6 +30,7 @@ clap = { version = "4", features = ["derive", "env"] }
 gix = { version = "0.89", default-features = false, features = ["sha1", "revision", "parallel"] }
 
 [dev-dependencies]
+async-trait.workspace = true
 # The review gate (ReviewService, RequireReview) lives in the server; the
 # mirror tests need it to show a GitHub approval lets a land through.
 leep-server.workspace = true
