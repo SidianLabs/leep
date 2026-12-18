@@ -911,6 +911,36 @@ still guards. A mark that cannot be checked (a `.leep` that cannot be
 searched) counts as set. It is the stopgap that
 private review refs (ADR 0130) replace.
 
+## Notes on changed files
+
+When the working copy has changes, `leep status` asks the server once,
+with the changed paths, for the open notes on those files and the
+directories above them (ADR 0098), and prints one line:
+`2 notes on changed files: leep note list src/a.rs`, or with notes on
+several changed files `5 notes on changed files (a.rs, b.rs, c.rs and 2
+more): leep note list PATH`. It names at most three files and only your
+changed paths, never a note's text. A name with anything but letters,
+digits and `/._-+,:@%=` is single-quoted, so the hint can be pasted:
+`leep note list 'my file.rs'`. `leep --json status` carries
+`notes: [{id, path, kind, trust, stale, endorsed}]`, `path` being the
+note's own anchor, with no title or body. Staleness is judged at the
+base.
+
+Paths are sent as the server reads them, with surrounding spaces and a
+leading `./` dropped, so a file named ` a.rs` shows the notes on `a.rs`.
+One request takes at most 100 paths and 384 anchors (the paths and the
+directories above them); past either, status asks about the first changed
+paths in sorted order that fit and says so:
+`3 notes on the first 100 of 140 changed files: ...`.
+
+The notes add at most 2 s to status: it gives up on them then and prints
+no line. It also shows nothing about notes when the server is unreachable,
+refuses, or is older than repeated `path` parameters (it refuses two or
+more with a 400, so status never counts the notes on one path as all of
+them). Status still lists the changes and exits as before. Its other
+server lookups (the base against the target ref, below) use the client's
+usual request timeout.
+
 ## The base against the target ref
 
 `leep status` says where the working copy's base stands against the head of
