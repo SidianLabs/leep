@@ -7,7 +7,11 @@
 //! and one that misses; one publish of a 16,384-key segment, amortized
 //! over a stream of them; retiring one such segment; marking one broken;
 //! and the cold build. Each size also prints the bytes per key of the
-//! segment indexes and of the merged index.
+//! segment indexes and of the merged index. `LEEP_BENCH_SEGMENT_COUNTS`
+//! (comma-separated) picks the sizes, for instance `10` with 262,144 keys a
+//! segment: as many keys as 10,000 segments of 256, to tell the cost of the
+//! segment count from that of the memory touched. `LEEP_BENCH_LARGE=1` adds
+//! the walk at 10,000 segments.
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -45,6 +49,13 @@ impl Lcg {
         }
         Hash(b)
     }
+}
+
+fn segment_counts() -> Vec<usize> {
+    std::env::var("LEEP_BENCH_SEGMENT_COUNTS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+        .unwrap_or_else(|| SIZES.to_vec())
 }
 
 fn segment_keys() -> usize {
@@ -111,7 +122,7 @@ fn benches(c: &mut Criterion) {
             segment(&keys, 1_000_000 + i as u64)
         })
         .collect();
-    for n in SIZES {
+    for n in segment_counts() {
         let (segs, keys) = family(&mut rng, n, per);
         let t = Instant::now();
         let m = MergedIndex::default().update(&segs);
@@ -128,7 +139,7 @@ fn benches(c: &mut Criterion) {
             .map(|_| keys[rng.next() as usize % keys.len()])
             .collect();
         let misses: Vec<Hash> = (0..4096).map(|_| rng.key()).collect();
-        let mut g = c.benchmark_group(format!("segments/{n}"));
+        let mut g = c.benchmark_group(format!("segments/{n}x{per}"));
         g.sample_size(20).measurement_time(Duration::from_secs(3));
         for (what, probes) in [("hit", &hits), ("miss", &misses)] {
             let mut i = 0;

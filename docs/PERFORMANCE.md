@@ -4672,6 +4672,89 @@ unchanged). On an object store each data blob read is a request (50 to 150
 ms): ranged reads are the follow-up before large object-store deployments
 retire this family.
 
+### Merged segment index
+
+A derived segment lookup used to walk the family's live segments newest
+first, one binary search each. `derived_segments::merged` keeps one index
+per family in memory instead (nothing persisted): the segments published
+since the last fold (at most 8, or 65,536 keys), searched one by one, then
+levels of sorted runs of 16-byte entries (the key's first 8 bytes, a slot,
+the key's place in its segment) growing by 8 times, each with a bucket
+table on the top bits so a probe touches a few entries. The newest copy is
+chosen at lookup by each slot's place in the manifest, so a merged segment
+the compactor puts mid-order rewrites no run. Bounds aimed at (in the
+module's doc comment): a publish of `s` keys costs `O(s log s)` plus
+`O(s * 8 * L)` entry moves amortized, `L` the levels (about 4 at 160
+million keys); a retire or broken slot `O(segments)`; a lookup at most 8
+binary searches plus one probe per level.
+
+`cargo bench -p leep-derive --bench segment_index`: families of 256-key
+segments (10,000 segments of 16,384 keys would not fit in 8 GB), lookups of
+the generation column, publishes of 16,384-key segments. 8 vCPU, 8 GB
+sandbox, release build. "Walk" is the lookup before this change.
+
+| Segments x keys | find hit | walk hit | find miss | walk miss |
+|---|---|---|---|---|
+| 10 x 256 | 70 ns | 335 ns | 16 ns | 513 ns |
+| 100 x 256 | 97 ns | 3.34 us | 20 ns | 6.54 us |
+| 1,000 x 256 | 171 ns | 80.8 us | 26 ns | 233 us |
+| 10,000 x 256 | 570 ns (457 to 702) | 1.86 ms | 29 ns | 3.81 ms |
+| 10 x 262,144 | 268 ns | 4.55 us | 28 ns | 8.37 us |
+
+A miss is flat: it reads one bucket and finds no entry. A hit at 10,000
+segments costs about twice one at 10 segments holding as many keys (the
+last row, 2.6 million keys either way): past the probe, a hit reads the
+winning segment's own structures (its `Live`, index header, column vector,
+key, ordinal, presence bitmap and block directory) to build the
+location, and with 10,000 segments the headers are cold where with 10 they
+stay in cache. The 70 ns at 10 x 256 is everything in L1 and L2.
+
+| Segments | publish of 16,384 keys, mean (criterion) | mean / worst of 200 in a row | retire 16,384 keys | broken slot | cold build |
+|---|---|---|---|---|---|
+| 10 x 256 | 2.41 ms | 2.45 / 20.9 ms | 2.0 us | 0.28 us | 74 us |
+| 100 x 256 | 2.41 ms | 2.57 / 22.2 ms | 18 us | 1.6 us | 1.07 ms |
+| 1,000 x 256 | 3.46 ms | 3.56 / 28.6 ms | 183 us | 15 us | 11.9 ms |
+| 10,000 x 256 | 5.02 ms | 4.98 / 21.7 ms | 2.52 ms | 255 us | 189 ms |
+| 10 x 262,144 | 2.29 ms | 2.24 / 16.9 ms | 2.0 us | 0.29 us | 172 ms |
+
+A publish costs about sorting its own keys (1 to 2 ms for 16,384) plus its
+share of level merges; the worst single one is a merge into a larger
+level. It runs off the async workers (`spawn_blocking`) while readers keep
+the previous snapshot. A retire or a broken slot copies the slot table,
+linear in segments.
+
+Memory: the segment indexes hold 40.4 bytes a key (sorted keys, ordinal
+maps, presence bitmaps, block directories); the merged index adds 17.3 to
+17.9 (16 for the entry, under 1 for the bucket table, the rest per slot),
+58 bytes a key for the family, the baseline for dropping the per-segment
+key arrays. The gauge `leep_derived_segment_merged_bytes` reports it per
+family beside `leep_derived_segment_index_bytes`.
+
+The rank of a value inside its block is now counted by popcount over the
+presence bitmap instead of bit by bit.
+
+On a real store: `leep-soak --sqlite --keep-data --duration 7m --think 1s`
+with this change's binaries left 26,626 changesets (13,705 on `main`, 298
+refs, 762 live segments: 127 `changeset-v1`, 123 `changeset-v2`, 512
+`content-v1`, every segmented row retired). `leep-server verify --full
+--rehash` on fresh copies of it, one at a time on the quiet 8 vCPU sandbox:
+
+| | Before (main `962cfae`) | After |
+|---|---|---|
+| `verify --full --rehash` | 85 min 23 s, 0 problems | 41 min 34 s, 0 problems |
+| Peak RSS | 555 MiB | 549 MiB |
+| Segment indexes, `changeset-v1` + `changeset-v2` (gauge) | 2.21 MB, 83 bytes a changeset | the same, plus 0.98 MB merged: 120 bytes a changeset |
+| Segment indexes, `content-v1` (gauge) | 3.56 MB | the same, plus 1.63 MB merged |
+| Server RSS once the indexes are loaded | 230 MiB | 244 MiB |
+
+Before, about 45% of verify's samples were `SegmentIndex::locate` and
+the key comparisons under it, the walk over 512 `content-v1` segments.
+The merged index costs about 18 bytes a key and still grows by the key
+(the row), not by the segment. A follow-up would hold each key once, in
+the merged entries (32 bytes of key, a slot and an ordinal), and drop the
+per-segment key arrays and ordinal maps, bringing the family from about
+58 bytes a key back to about 41 to 45.
+
 ## Changeset compression
 
 ADR 0053 stores changeset rows as zstd frames compressed with a dictionary
