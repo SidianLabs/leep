@@ -653,7 +653,7 @@ impl<V, const BUDGET: usize> SizedCache<V, BUDGET> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn clear(&self) {
         let mut m = self.inner.lock().unwrap();
         m.new.clear();
