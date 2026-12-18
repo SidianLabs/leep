@@ -1097,9 +1097,34 @@ impl ColumnIndex {
         self.present[o as usize / 8] & (1 << (o % 8)) != 0
     }
 
-    /// Present ordinals in `from..to`.
+    /// Present ordinals in `from..to`, by popcount: a block can hold
+    /// thousands of ordinals and this runs on every lookup.
     fn count(&self, from: u32, to: u32) -> usize {
-        (from..to).filter(|&o| self.has(o)).count()
+        if from >= to {
+            return 0;
+        }
+        let (from, to) = (from as usize, to as usize);
+        let (fb, tb) = (from / 8, to / 8);
+        let bits = &self.present;
+        if fb == tb {
+            let span = (bits[fb] >> (from % 8)) as u32 & ((1u32 << (to - from)) - 1);
+            return span.count_ones() as usize;
+        }
+        let mut n = (bits[fb] >> (from % 8)).count_ones() as usize;
+        let mid = &bits[fb + 1..tb];
+        let mut words = mid.chunks_exact(8);
+        for w in &mut words {
+            n += u64::from_le_bytes(w.try_into().expect("8 bytes")).count_ones() as usize;
+        }
+        n += words
+            .remainder()
+            .iter()
+            .map(|b| b.count_ones() as usize)
+            .sum::<usize>();
+        if to % 8 != 0 {
+            n += (bits[tb] & ((1u8 << (to % 8)) - 1)).count_ones() as usize;
+        }
+        n
     }
 }
 
@@ -1317,6 +1342,13 @@ impl SegmentIndex {
         let i = self.keys.binary_search(key).ok()?;
         let ci = self.columns.iter().position(|c| c.id == col)?;
         self.locate_ord(self.ord_of[i], ci)
+    }
+
+    /// Where the value of `col` is for the key at `pos` in [`Self::keys`],
+    /// if there is one: for the merged index, which knows the position.
+    pub fn locate_pos(&self, pos: u32, col: u8) -> Option<Loc> {
+        let ci = self.columns.iter().position(|c| c.id == col)?;
+        self.locate_ord(*self.ord_of.get(pos as usize)?, ci)
     }
 
     fn locate_ord(&self, o: u32, ci: usize) -> Option<Loc> {
@@ -1573,4 +1605,38 @@ pub fn kind_column(kind: &str) -> Option<(u8, u8)> {
     FAMILIES
         .iter()
         .find_map(|f| f.column_of(kind).map(|c| (f.id, c)))
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    /// The popcount rank is the bit-by-bit count for every span of random
+    /// bitmaps, including spans within one byte and ending on a byte edge.
+    #[test]
+    fn count_is_the_bit_by_bit_count() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        for len in [1usize, 7, 8, 9, 63, 64, 65, 200, 1000] {
+            let present: Vec<u8> = (0..len.div_ceil(8))
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect();
+            let c = ColumnIndex {
+                id: 0,
+                present,
+                blocks: vec![],
+            };
+            let n = len as u32;
+            for from in 0..=n {
+                for to in (from..=n).step_by(1 + len / 64) {
+                    let slow = (from..to).filter(|&o| c.has(o)).count();
+                    assert_eq!(c.count(from, to), slow, "len {len} {from}..{to}");
+                }
+            }
+        }
+    }
 }

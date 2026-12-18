@@ -114,7 +114,10 @@ async fn a_schema_before_note_anchors_refuses_them() {
         (AnchorType::Review, "3"),
     ] {
         let e = c.add_note(&n(t, a)).await.unwrap_err();
-        assert!(e.to_string().contains("migration 0013"), "{e}");
+        assert!(
+            matches!(&e, Error::Storage(m) if m.contains("migration 0013")),
+            "{e}"
+        );
     }
     let new = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
     let c = new.coord_store().unwrap();
@@ -350,4 +353,78 @@ async fn a_stuck_note_writer_does_not_hold_others_for_long() {
         .unwrap();
     drop(held);
     c.add_note(&n).await.unwrap();
+}
+
+/// A note write that waits past the note lock timeout on a row another
+/// transaction holds (a report by someone else, a slow supersession) is
+/// refused like one that waits on the note lock: 503 with a retry and
+/// nothing written, never a storage error (500).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_a_note_row_held_past_the_lock_timeout_refuses_the_write() {
+    use leep_core::coord::{AnchorType, NewNote, NoteChange, NoteKind, NoteState, NoteTrust};
+    let Some((s, _schema)) = crate::tests::pg_store("coord_row_lock").await else {
+        return;
+    };
+    let c = s.coord_store().unwrap();
+    let t0 = leep_core::store::unix_now();
+    let new = |who: &str, title: &str| NewNote {
+        kind: NoteKind::Finding,
+        anchor_type: AnchorType::Path,
+        anchor: "race/a.rs".into(),
+        at_changeset: None,
+        at_blob: None,
+        lines: None,
+        title: title.into(),
+        body: String::new(),
+        principal: who.into(),
+        agent_model: None,
+        session_id: None,
+        trust: NoteTrust::Agent,
+        supersedes: None,
+        created: t0,
+        expires: Some(t0 + 3600),
+        max_open: 100,
+        max_per_hour: 1000,
+        max_per_day: 1000,
+    };
+    // Principals no other test uses: the note lock's keys are database-wide.
+    let target = c.add_note(&new("row-lock-eve", "v0")).await.unwrap();
+    let mut hold = s.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM notes WHERE id = $1 FOR UPDATE")
+        .bind(target.id as i64)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let mut next = new("row-lock-eve", "v1");
+    next.supersedes = Some(target.id);
+    // Refused for the held row, not for another test's hold on the
+    // principal's note lock.
+    let refused = |what: &str, e: leep_core::Error| {
+        assert!(
+            matches!(&e, leep_core::Error::Refused { message, .. }
+                if message.contains("holds this note")),
+            "{what}: {e:?}"
+        );
+    };
+    refused("supersede", c.add_note(&next).await.unwrap_err());
+    let report = NoteChange::Report {
+        by: "row-lock-bob".into(),
+        max_per_hour: 10,
+        owner: false,
+    };
+    refused(
+        "report",
+        c.change_note(target.id, &report, t0).await.unwrap_err(),
+    );
+    hold.rollback().await.unwrap();
+    // Nothing was written, and both go through once the row is free.
+    assert_eq!(
+        c.get_note(target.id).await.unwrap().unwrap().state,
+        NoteState::Open
+    );
+    let won = c.add_note(&next).await.unwrap();
+    assert_eq!(
+        c.get_note(target.id).await.unwrap().unwrap().superseded_by,
+        Some(won.id)
+    );
 }

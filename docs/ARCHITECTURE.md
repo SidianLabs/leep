@@ -267,6 +267,12 @@ database first, exactly as before (a row wins), then for a miss the
 in-memory indexes of the live segments, newest first, reading a manifest
 older than 60 s again before a miss is declared (with the miss, or in the
 same `get_derived_kinds` call, so statements per operation do not change).
+Those indexes are searched through one merged index per family
+(`derived_segments::merged`, in memory only): the few segments published
+since the last fold, then levelled runs of 16-byte entries, the newest
+copy chosen by each segment's place in the manifest, so a lookup costs
+about the same at 10,000 segments as at 10 and a publish about the new
+segment's size, amortized (PERFORMANCE.md, "Merged segment index").
 A background compactor in the server (`--derived-segments off|build|retire`,
 default `build`) seals rows no live segment holds once 1,024 changesets are
 unsealed (or 64 after 10 quiet minutes), merges segments by tiers of four
@@ -1730,8 +1736,9 @@ Performance is guarded by counts rather than wall time
 store calls, and of calls in flight at once overall, per lane and per
 concurrent flow, checked in `cargo test` over memory stores
 (`leep-derive/src/budget_tests.rs`); a gain of more than 20% must be
-written into the budget. On pull requests a `perf` job runs the merge
-base's server and the change's in turn on one runner and fails on counts
+written into the budget. On pull requests and on each push to `main` a
+`perf` job runs the base's server (the merge base, or on `main` the head the push moved from) and
+the change's in turn on one runner and fails on counts
 (lands not admitted, 409s, CAS losses, shed reads, pool connections,
 statements per land) and on collapses of throughput or p99.
 

@@ -1143,35 +1143,48 @@ impl PostgresMetaStore {
     }
 }
 
-/// What sets or removes the write guard `name` of `kind`.
-pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> [String; 2] {
+/// What sets or removes the write guard `name` of `kind`: each statement
+/// with the lock it may wait for, for [`guard_lock_error`].
+pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> [(&'static str, String); 2] {
+    // CREATE TRIGGER waits for writers of `derived`, DROP TRIGGER for any
+    // transaction that uses it, a read included.
+    let on_create = "its lock on `derived`, behind a long write";
+    let on_drop = "its lock on `derived`, behind a long transaction that uses it";
+    let on_function = "the lock on its trigger function, held by another change to it";
     if on {
         // The kind and the name are constants of this binary.
         [
-            format!(
+            (on_function, format!(
                 "CREATE OR REPLACE FUNCTION leep_guard_{name}() RETURNS trigger \
                  LANGUAGE plpgsql AS $$ BEGIN \
                  IF current_setting('leep.{name}', true) IS DISTINCT FROM 'on' THEN \
                    RAISE EXCEPTION 'this store needs a newer leep-server to write % rows', NEW.kind \
                      USING HINT = 'upgrade this server (ADR 0128)'; \
                  END IF; RETURN NEW; END $$"
-            ),
-            format!(
+            )),
+            (on_create, format!(
                 "CREATE OR REPLACE TRIGGER leep_guard_{name} \
                  BEFORE INSERT OR UPDATE ON derived FOR EACH ROW \
                  WHEN (NEW.kind = '{kind}') EXECUTE FUNCTION leep_guard_{name}()"
-            ),
+            )),
         ]
     } else {
         [
-            format!("DROP TRIGGER IF EXISTS leep_guard_{name} ON derived"),
-            format!("DROP FUNCTION IF EXISTS leep_guard_{name}()"),
+            (
+                on_drop,
+                format!("DROP TRIGGER IF EXISTS leep_guard_{name} ON derived"),
+            ),
+            (
+                on_function,
+                format!("DROP FUNCTION IF EXISTS leep_guard_{name}()"),
+            ),
         ]
     }
 }
 
 /// How long setting or removing a write guard waits for each of its locks
-/// (the guard lock, then `derived` behind long writes) before it gives up.
+/// (the guard lock, then `derived`: behind long writes to set it, behind any
+/// long transaction on it to remove it) before it gives up.
 pub(crate) const GUARD_LOCK_TIMEOUT: &str = "5s";
 
 /// `waited_for` names the lock, as the two waits have different causes.
@@ -2080,13 +2093,11 @@ impl MetaStore for PostgresMetaStore {
             } else {
                 guard_sql(kind, name, on).to_vec()
             };
-            for s in sql {
+            for (waits_for, s) in sql {
                 sqlx::query(AssertSqlSafe(s))
                     .execute(&mut *tx)
                     .await
-                    .map_err(guard_lock_error(
-                        "its lock on `derived`, behind a long write",
-                    ))?;
+                    .map_err(guard_lock_error(waits_for))?;
             }
             tx.commit().await.map_err(storage)?;
         }

@@ -67,7 +67,7 @@ impl Write for Stdout {
     }
 }
 
-/// `print!` through [`print`]: exits with [`BROKEN_PIPE_EXIT`] instead of
+/// `print!` through [`print()`]: exits with [`BROKEN_PIPE_EXIT`] instead of
 /// panicking when stdout's reader has gone.
 #[macro_export]
 macro_rules! out {
@@ -76,7 +76,7 @@ macro_rules! out {
     };
 }
 
-/// `println!` through [`print`]: exits with [`BROKEN_PIPE_EXIT`] instead of
+/// `println!` through [`print()`]: exits with [`BROKEN_PIPE_EXIT`] instead of
 /// panicking when stdout's reader has gone.
 #[macro_export]
 macro_rules! outln {
