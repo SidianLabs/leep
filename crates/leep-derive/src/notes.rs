@@ -778,6 +778,18 @@ mod tests {
 
     use super::*;
 
+    /// A note write refused on the note lock or a held row counts, as
+    /// `lock`; it did not before.
+    #[test]
+    fn a_lock_refusal_has_a_reason() {
+        let e = Error::Refused {
+            refused: leep_core::api::REFUSED_NOTE_LOCK,
+            retry_after_ms: 1000,
+            message: "another write holds this note".into(),
+        };
+        assert_eq!(refusal(&e), Some("lock"));
+    }
+
     fn repo() -> Repo {
         Repo::new(
             Arc::new(MemoryBlobStore::new()),
