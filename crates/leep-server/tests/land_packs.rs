@@ -22,6 +22,7 @@ use leep_derive::gc::{self, Clock, GcOptions};
 use leep_derive::Repo;
 use leep_server::background_repack::{BackgroundRepack, BackgroundRepackOptions, PackStore};
 use leep_store::{FsBlobStore, PackWriteStep, PackWrites, RepackMode, RepackOptions};
+use leep_testkit::Backstop;
 
 fn rp(s: &str) -> RepoPath {
     RepoPath::new(s).unwrap()
@@ -441,8 +442,13 @@ async fn the_background_repack_merges_land_packs_while_lands_continue() {
             }
         })
     };
+    // Until three merges, waiting in lands rather than ticks: a slow runner
+    // lands slower but packs the same. The first merge comes after about 30
+    // lands; none after ten times that is a failure.
+    const LANDS_WITHOUT_MERGE: u64 = 300;
+    let backstop = Backstop::new("merges while lands continue", Duration::from_secs(300));
     let mut merges = Vec::new();
-    for _ in 0..200 {
+    while !lander.is_finished() {
         let tick = bg.tick().await.unwrap();
         assert!(
             tick.packs <= 12,
@@ -455,9 +461,12 @@ async fn the_background_repack_merges_land_packs_while_lands_continue() {
         if merges.len() >= 3 {
             stop.store(true, Ordering::Relaxed);
         }
-        if lander.is_finished() {
-            break;
-        }
+        let lands = landed.load(Ordering::Relaxed);
+        assert!(
+            !merges.is_empty() || lands < LANDS_WITHOUT_MERGE,
+            "no merge after {lands} lands"
+        );
+        backstop.check(format_args!("{lands} lands, {} merges", merges.len()));
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     stop.store(true, Ordering::Relaxed);

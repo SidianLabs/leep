@@ -1150,9 +1150,10 @@ moves unrecorded and a lost CAS writes nothing. Callers pass a
 `RefUpdateContext` (actor, operation, message) to `MetaStore::cas_ref_logged`,
 or one per step to `cas_ref_logged_chain`, which a land batch uses to move the
 ref once while logging each land (ADR 0032):
-`land` records `land`, the git bridge `import`, and the server passes the
-token's name and the request's operation for `POST /v1/refs/{name}` (`land`
-and `import` are reserved so clients cannot forge them). `GET /v1/reflog` and
+`land` records `land`, the git bridge `import`, a check promotion `promote`,
+and the server passes the token's name and the request's operation for
+`POST /v1/refs/{name}` (`land`, `import` and `promote` are reserved so
+clients cannot forge them). `GET /v1/reflog` and
 `/v1/reflog/{name}` page the log newest first. `leep undo` is a client of
 existing endpoints: it reads a ref's latest log entry and compare-and-swaps the
 ref from its current value to that entry's old value, with operation `undo`,
