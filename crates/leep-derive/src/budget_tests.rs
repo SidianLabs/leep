@@ -79,8 +79,10 @@ const BUDGETS: &[Limit] = &[
     // spares every later miss its fallback read (ADR 0102). And the first
     // miss of a search row reads every derived segment family's manifest
     // in one batched read, at most once a minute (ADR 0106: the search rows
-    // may be sealed in family `content-v1`).
-    Limit::fixed("search", "meta calls", 32),
+    // may be sealed in family `content-v1`). And the searched changeset's
+    // own row, read for its first parent when the process does not hold
+    // it: the walk's scope and the predecessor come from that read.
+    Limit::fixed("search", "meta calls", 33),
     Limit::fixed("search", "blob calls", 297),
     // The warmer's search derivation of one land that changed one file
     // three directories deep, its parent indexed: per directory on the path
