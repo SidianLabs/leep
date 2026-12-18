@@ -361,8 +361,19 @@ async fn prepare_and_upload(
     Ok((oid, p, wanted.len()))
 }
 
-/// Whether `oid` is mapped to a stored changeset, and if so whether its map
-/// had to be completed.
+/// What [`check_map`] found for a commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mapped {
+    /// Not imported, or its changeset is gone: import it.
+    No,
+    /// Mapped both ways to a stored changeset.
+    Whole,
+    /// Its changeset is stored and the missing row was written now.
+    Completed,
+}
+
+/// Whether `oid` is mapped to a stored changeset, completing its map if
+/// half of it is missing.
 ///
 /// Imports once wrote the two rows of a map apart, git-to-leep first. One
 /// killed between them left a changeset that no root names (ADR 0059 root 5
@@ -370,23 +381,24 @@ async fn prepare_and_upload(
 /// its id and gets the missing row: importing it again could make another
 /// changeset, if an older version encoded the commit differently, beside the
 /// one refs name. Deleted, it is as good as never imported.
-async fn check_map(repo: &Repo, oid: &ObjectId) -> Result<Option<bool>> {
+async fn check_map(repo: &Repo, oid: &ObjectId) -> Result<Mapped> {
     let meta = repo.meta();
     let Some(id) = lookup_leep(&**meta, oid).await? else {
-        return Ok(None);
+        return Ok(Mapped::No);
     };
     let whole = meta.get_derived(LEEP_TO_GIT, &id.0).await?.is_some();
     if !whole {
         repo.rescue_changesets(&[id], RescueBy::Mirror).await?;
     }
     if meta.get_changeset(&id).await?.is_none() {
-        return Ok(None);
+        return Ok(Mapped::No);
     }
-    if !whole {
-        meta.put_derived(LEEP_TO_GIT, &id.0, Bytes::copy_from_slice(oid.as_bytes()))
-            .await?;
+    if whole {
+        return Ok(Mapped::Whole);
     }
-    Ok(Some(!whole))
+    meta.put_derived(LEEP_TO_GIT, &id.0, Bytes::copy_from_slice(oid.as_bytes()))
+        .await?;
+    Ok(Mapped::Completed)
 }
 
 /// What an import has to do.
@@ -414,9 +426,10 @@ async fn plan(repo: &Repo, ts: &gix::ThreadSafeRepository, head: ObjectId) -> Re
         if !seen.insert(oid) {
             continue;
         }
-        if let Some(completed) = check_map(repo, &oid).await? {
+        let mapped = check_map(repo, &oid).await?;
+        if mapped != Mapped::No {
             plan.skipped += 1;
-            plan.completed += usize::from(completed);
+            plan.completed += usize::from(mapped == Mapped::Completed);
             continue;
         }
         stack.push((oid, true));

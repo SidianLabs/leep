@@ -1241,6 +1241,8 @@ async fn assert_main_is_stored(repo: &Repo) {
     }
 }
 
+/// A control for the half-map tests: with both rows written, a sweep keeps
+/// the imported changeset. It passes without the fix too.
 #[tokio::test]
 async fn a_whole_map_keeps_an_imported_changeset_from_a_sweep() {
     use leep_derive::changeset_sweep::condemn;

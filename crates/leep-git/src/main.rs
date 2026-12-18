@@ -519,7 +519,7 @@ async fn run(cmd: Cmd) -> Result<()> {
             );
             if r.maps_completed > 0 {
                 outln!(
-                    "git maps an interrupted import left half written, completed: {}",
+                    "completed {} git maps that an interrupted import left half written",
                     r.maps_completed
                 );
             }
