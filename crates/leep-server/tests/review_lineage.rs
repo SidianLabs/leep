@@ -433,7 +433,7 @@ async fn a_carried_approval_is_judged_against_the_changeset_it_carries_to() {
         // The refusal names the approval that did not count, and why.
         needs_review(
             &r,
-            &format!(r#"the approval by "orch" of {x} does not count here"#),
+            &format!("the approval by orch of {x} does not count here"),
         );
         assert_eq!(api.repo.meta().get_ref("main").await.unwrap(), Some(main));
         let status = api.status(y).await;
@@ -448,7 +448,7 @@ async fn a_carried_approval_is_judged_against_the_changeset_it_carries_to() {
         );
         let why = origin.reason.as_deref().unwrap_or_default();
         assert!(
-            why.contains(r#"approval by "orch" does not count here"#),
+            why.contains("approval by orch does not count here"),
             "{why}"
         );
         assert!(why.contains(REVIEW_LINEAGE_MARKER), "{why}");
