@@ -466,6 +466,24 @@ impl SegmentView {
         metrics::gauge!("leep_derived_segment_merged_bytes", "family" => family)
             .set(merged.memory() as f64);
         let mut s = self.state.write().unwrap();
+        // A segment marked broken while this apply awaited its loads is not
+        // in the snapshot it started from: keep it out, as mark_broken did.
+        let late: Vec<(Hash, tokio::time::Instant)> = s
+            .broken
+            .iter()
+            .filter(|(h, t)| {
+                !broken.contains_key(*h)
+                    && t.elapsed() < self.refresh
+                    && live.iter().any(|r| r.index == **h)
+            })
+            .map(|(h, t)| (*h, *t))
+            .collect();
+        let (mut segs, mut merged) = (segs, merged);
+        for (h, t) in late {
+            broken.insert(h, t);
+            segs.retain(|l| l.r.index != h);
+            merged = Arc::new(merged.without(&h));
+        }
         s.seq = match &read {
             ManifestRead::Read(m) => Some(m.seq),
             _ => s.seq,
@@ -486,7 +504,7 @@ impl SegmentView {
 
     /// Stop using a live segment whose data cannot be read, until the
     /// manifest changes.
-    fn mark_broken(&self, index: Hash) {
+    pub(crate) fn mark_broken(&self, index: Hash) {
         let mut s = self.state.write().unwrap();
         s.segs.retain(|l| l.r.index != index);
         s.merged = Arc::new(s.merged.without(&index));
