@@ -263,3 +263,29 @@ async fn past_the_walk_limit_the_merge_is_refused() {
         vec![base]
     );
 }
+
+/// A branch on `x1` that merged the trunk after `s1` (a squash of `x2`,
+/// so of `x1` too) landed merges a later squash that names `x1` against
+/// `s1` alone: `x1` is in the row of `s1`, the common base.
+#[tokio::test]
+async fn a_common_squash_hides_what_it_holds() {
+    let w = world().await;
+    let r = &w.r;
+    let x1 = commit(r, &[w.base], &[("x1", Some("1\n"))], "x1").await;
+    let x2 = commit(r, &[x1], &[("x2", Some("2\n"))], "x2").await;
+    let s1 = landed(r, squash(r, w.base, x2).await).await;
+    // Another branch on `x1`, squashed on the squash's parent and landed
+    // over `s1`: the copy names `x1` too.
+    let y = commit(r, &[x1], &[("y", Some("y\n"))], "y").await;
+    let s2 = landed(r, squash(r, w.base, y).await).await;
+    assert_eq!(r.parents(s2).await.unwrap().to_vec(), vec![s1]);
+    assert!(r.squash_of(s2).await.unwrap().unwrap().holds.contains(&x1));
+
+    let z = commit(r, &[x1], &[("z", Some("z\n"))], "z").await;
+    let m = merged(r, z, s1).await.unwrap();
+    assert_eq!(r.merge_bases(m, s2).await.unwrap(), vec![s1]);
+    let m2 = merged(r, m, s2).await.unwrap();
+    for f in ["x1", "x2", "y", "z"] {
+        assert!(text(r, m2, f).await.is_some(), "{f}");
+    }
+}

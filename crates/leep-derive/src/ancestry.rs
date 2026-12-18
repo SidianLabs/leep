@@ -155,10 +155,15 @@ impl Repo {
         let mut heads = walk.heads;
         heads.retain(|&h| h != best);
         heads.insert(0, best);
-        let (extra, rows) = self.squash_bases(&walk.only).await?;
+        let (extra, mut rows) = self.squash_bases(&walk.only).await?;
         if extra.is_empty() {
             return Ok(heads);
         }
+        // A common base may be a squash of a changeset a row names: then
+        // that changeset is behind it. Squashes further back in the common
+        // history are not read; such a pair stays two bases, with ADR
+        // 0071's rules.
+        rows.extend(self.rows_of(&heads).await?);
         let mut cands = heads;
         cands.extend(extra.into_iter().filter(|c| !cands.contains(c)));
         let mut behind = vec![vec![false; cands.len()]; cands.len()];
@@ -183,36 +188,47 @@ impl Repo {
 
     /// The changesets the `squash-of-v1` rows of each side's `only` name
     /// that only the other side holds, and the rows read (squash, what it
-    /// holds). A row that does not decode counts as absent, as when read
-    /// singly.
+    /// holds).
     async fn squash_bases(
         &self,
         only: &[Vec<ChangesetId>; 2],
     ) -> Result<(Vec<ChangesetId>, Vec<(ChangesetId, HashSet<ChangesetId, ByKey>)>)> {
-        let held: [HashSet<ChangesetId, ByKey>; 2] = [
-            only[0].iter().copied().collect(),
-            only[1].iter().copied().collect(),
-        ];
         let mut extra = Vec::new();
         let mut rows = Vec::new();
         for side in 0..2 {
-            for ids in only[side].chunks(MAX_BATCH) {
-                let keys: Vec<_> = ids.iter().map(|c| c.0).collect();
-                let got = self.meta().get_derived_many(SQUASH_OF_KIND, &keys).await?;
-                for (&s, row) in ids.iter().zip(got) {
-                    let Some(row) = row.and_then(|b| SquashOf::decode(&b).ok()) else {
-                        continue;
-                    };
-                    for &id in &row.holds {
-                        if held[1 - side].contains(&id) && !extra.contains(&id) {
-                            extra.push(id);
-                        }
+            let read = self.rows_of(&only[side]).await?;
+            if read.is_empty() {
+                continue;
+            }
+            let other: HashSet<ChangesetId, ByKey> = only[1 - side].iter().copied().collect();
+            for (_, holds) in &read {
+                for id in holds {
+                    if other.contains(id) && !extra.contains(id) {
+                        extra.push(*id);
                     }
-                    rows.push((s, row.holds.into_iter().collect()));
+                }
+            }
+            rows.extend(read);
+        }
+        Ok((extra, rows))
+    }
+
+    /// The `squash-of-v1` rows of `ids` that decode, as (squash, holds).
+    async fn rows_of(
+        &self,
+        ids: &[ChangesetId],
+    ) -> Result<Vec<(ChangesetId, HashSet<ChangesetId, ByKey>)>> {
+        let mut out = Vec::new();
+        for ids in ids.chunks(MAX_BATCH) {
+            let keys: Vec<_> = ids.iter().map(|c| c.0).collect();
+            let got = self.meta().get_derived_many(SQUASH_OF_KIND, &keys).await?;
+            for (&s, row) in ids.iter().zip(got) {
+                if let Some(row) = row.and_then(|b| SquashOf::decode(&b).ok()) {
+                    out.push((s, row.holds.into_iter().collect()));
                 }
             }
         }
-        Ok((extra, rows))
+        Ok(out)
     }
 
     /// Whether base candidate `c` is behind `d`: in its history, or in the
