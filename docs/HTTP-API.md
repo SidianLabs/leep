@@ -1809,6 +1809,18 @@ pub struct MissingBlobsResponse {
 }
 ```
 
+### NotCounted
+
+An approval on an origin that does not count where it would carry.
+
+```rust
+pub struct NotCounted {
+    pub reviewer: String,
+    /// Why, in words: the lineage rule that refuses it.
+    pub reason: String,
+}
+```
+
 ### NoteAnchor
 
 What a note is attached to (ADR 0098): `type` is `path` (a file or
@@ -2042,6 +2054,12 @@ pub struct OriginStatus {
     /// words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Approvals on `from` that do not count on the judged changeset, with
+    /// why: an approval is judged as if posted there, so one the lineage
+    /// rules refuse is set aside (ADR 0085 rule 4). They are not in
+    /// `reviews`. Older servers leave it out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_counted: Vec<NotCounted>,
 }
 ```
 
