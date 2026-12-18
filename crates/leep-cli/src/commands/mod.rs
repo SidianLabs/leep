@@ -127,9 +127,13 @@ impl Ctx {
     /// cut off part-way (`overlaying`).
     pub fn refuse_overlaying(&self) -> Result<()> {
         if let Some(o) = &self.wc.state.overlaying {
-            let back = o
-                .base
-                .map_or_else(|| self.wc.config.target_ref.clone(), |b| b.to_string());
+            let (back, has) = match o.base {
+                Some(b) => (b.to_string(), "the base has".to_string()),
+                None => {
+                    let r = self.wc.config.target_ref.clone();
+                    (r.clone(), format!("the head of {r} has"))
+                }
+            };
             return Err(CliError::user(format!(
                 "a command that writes files (merge, rebase, cherry-pick, revert, stash \
                  apply, sync, land or apply) was cut off while writing {}; they may be a \
@@ -137,7 +141,7 @@ impl Ctx {
                 o.paths.join(", ")
             ))
             .with_hint(format!(
-                "`leep checkout --force {back}` puts every file back as the base has it, \
+                "`leep checkout --force {back}` puts every file back as {has} it, \
                  and discards every uncommitted edit in the working copy, not only \
                  these files: copy any edit you want to keep elsewhere first. Files \
                  among these that the base does not have stay; delete them. Then run \

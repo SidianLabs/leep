@@ -9,10 +9,10 @@
   never pass through a symbolic link, and binary content is unpacked only
   up to `--max-binary-mib` (256 by default), the patch read up to
   `--max-patch-mib` (512). Where the file system ignores case, paths that
-  differ only in case are refused as one file. The patch is read strictly
-  (a stray line ends a file block; a hunk, binary part or git header after
-  one is an error) and at most 8,000,000 lines; `git diff --no-prefix`
-  patches apply with their paths as they are.
+  differ only in case are refused as one file. The patch is read strictly:
+  a line that can be read two ways is refused and named, never guessed
+  (docs/CLI.md, "Applying a patch", lists the cases); at most 8,000,000
+  lines are read; a `git diff --no-prefix` block's paths are taken whole.
 - **Changed.** A command that writes files (apply, merge, rebase,
   cherry-pick, revert, stash apply, sync, land) and is killed while writing
   now leaves the working copy refusing status, commit, a checkout without
@@ -23,6 +23,7 @@
   writes through the same path, not only apply. A killed `leep sync` that
   had snapshotted your edits does not name the snapshot.
 - **Changed.** `leep diff` quotes a path with a tab, newline, quote,
-  backslash or other control character the way git does.
+  backslash or other control character the way git does, and the paths of
+  a `renamed:` line that hold ` -> ` (`leep status` too).
 - **Added.** `leep diff --binary` carries binary files whole and names each
   new or deleted file's mode, so its output applies with `leep apply`.

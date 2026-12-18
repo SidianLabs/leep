@@ -289,10 +289,12 @@ impl Item {
             return self.text();
         }
         let from = self.from.as_ref().map_or(self.path.as_str(), |(f, _)| f);
+        // A rename's paths holding ` b/` cannot be split apart unquoted.
+        let split = from != self.path && (from.contains(" b/") || self.path.contains(" b/"));
         let mut out = format!(
             "diff --git {} {}\n",
-            crate::fmt::quote_path("a/", from),
-            crate::fmt::quote_path("b/", &self.path)
+            crate::fmt::quote_if("a/", from, split),
+            crate::fmt::quote_if("b/", &self.path, split)
         );
         if let Some((from, similarity)) = &self.from {
             out.push_str(&rename_line(from, &self.path, *similarity));

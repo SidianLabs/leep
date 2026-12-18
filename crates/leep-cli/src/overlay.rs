@@ -412,8 +412,8 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
             e
         } else {
             CliError::user(format!(
-                "{e}; could not put back: {} (commands refuse until a checkout \
-                 puts them back)",
+                "{e}; could not put back: {} (commands refuse until `leep checkout \
+                 --force` puts them back)",
                 failed.join(", ")
             ))
         });

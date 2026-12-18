@@ -1043,17 +1043,27 @@ client on the way) is refused; convert it back first. Only the modes Leep
 keeps are taken: `100644`, `100755` and `120000` (a symbolic link). A
 submodule (`160000`) or any other mode is refused.
 
-The patch is read strictly: a line that is not part of a hunk ends its file
-block, so a hunk, a `GIT binary patch` or a git header line after one is an
-error rather than dropped; so is a header line after a block's first hunk,
-a block with both hunks and a binary part (or two binary parts), a block
-that changes nothing, a quoted path with an unknown escape or that is not
-UTF-8, and a `diff --git` line whose two paths cannot be told apart. A
-patch of more than 8,000,000 lines is refused before it is read further.
-Paths with a tab, newline, quote, backslash or other control character are
-quoted the way git quotes them, by `leep diff` too. A patch made with `git
-diff --no-prefix` applies with its paths as they are; without a `diff
---git` line, `a/` and `b/` are taken off only as a pair.
+The patch is read strictly, by one rule: where a line can be read two ways
+it is refused, and the message names the line; `leep apply` never picks.
+After a block's first hunk or binary part, a line that is not part of one
+ends the block, so a hunk, a `GIT binary patch` or a git header line after
+it is an error rather than dropped; before it, a line leep does not read is
+an error. So is a header line after a block's first hunk, a block with both
+hunks and a binary part, a binary part with a third block or a blank line
+too many between its two, a block that changes nothing, a quoted path with
+an unknown escape, without its closing quote or that is not UTF-8, a
+`diff --git` line whose two paths cannot be told apart, `---`/`+++` paths
+that can be read with or without `a/` and `b/`, a `renamed:` line with more
+than one unquoted ` -> `, and a last hunk line cut off with no line ending.
+Text before the first block is skipped, even a line that starts like a git
+header. A patch of more than 8,000,000 lines is refused before it is read
+further. `leep diff` quotes a path with a control character, `"` or `\` in
+C style as git does (git also quotes bytes from 0x80 unless
+`core.quotePath` is off; leep writes them as they are, and reads both), and
+also quotes the paths of a `renamed:` line holding ` -> ` and of a rename
+whose `diff --git` line holds ` b/`. A `diff --git` line naming one path
+twice is a `git diff --no-prefix` block: its paths are taken whole, `b/x b/x`
+being the file `b/x`.
 
 A patch is untrusted input. Its paths stay inside the working copy: an
 absolute path, `..`, `.leep` or `.git` is refused, and so is a path with a

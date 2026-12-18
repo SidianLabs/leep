@@ -79,9 +79,16 @@ pub fn file_diff(path: &str, old: Side, new: Side) -> String {
 }
 
 /// `renamed: old -> new (97%)`, the line `leep diff` and `leep status` print
-/// for a detected rename.
+/// for a detected rename. A path holding ` -> ` is quoted, so the line
+/// reads back one way.
 pub fn rename_line(from: &str, to: &str, similarity: u8) -> String {
-    format!("renamed: {from} -> {to} ({similarity}%)")
+    let odd = |p: &str| p.contains(" -> ") || p.starts_with('"');
+    let both = odd(from) || odd(to);
+    format!(
+        "renamed: {} -> {} ({similarity}%)",
+        quote_if("", from, both),
+        quote_if("", to, both)
+    )
 }
 
 /// [`file_diff`] for a file that moved from `from` to `to`. An unchanged
@@ -100,7 +107,8 @@ pub fn renamed_patch(from: &str, to: &str, old: Side, new: Side, binary: bool) -
     if let (Some((_, ok)), Some((_, nk))) = (old, new) {
         if ok != nk {
             out.push_str(&format!(
-                "mode change {to}: {} -> {}\n",
+                "mode change {}: {} -> {}\n",
+                quote_if("", to, to.starts_with('"')),
                 kind_name(ok),
                 kind_name(nk)
             ));
@@ -138,9 +146,16 @@ pub fn renamed_patch(from: &str, to: &str, old: Side, new: Side, binary: bool) -
 /// style when the path holds a control character, `"` or `\`. A tab would
 /// otherwise end the path where a reader expects a timestamp.
 pub fn quote_path(prefix: &str, path: &str) -> String {
-    if !path
-        .bytes()
-        .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
+    quote_if(prefix, path, false)
+}
+
+/// [`quote_path`], quoted also when `also`: where the plain path could be
+/// read another way in the line it goes in.
+pub fn quote_if(prefix: &str, path: &str, also: bool) -> String {
+    if !also
+        && !path
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
     {
         return format!("{prefix}{path}");
     }

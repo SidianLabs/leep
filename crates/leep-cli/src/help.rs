@@ -295,8 +295,9 @@ skipped, so a diff quoted in the message is not applied (git am would). The
 patch is read up to --max-patch-mib (512) and binary content unpacked up to
 --max-binary-mib (256) in all. Where the file system ignores case, paths that
 differ only in case are one file, and a patch naming both is refused. If it
-is killed while writing, commands refuse until `leep checkout --force BASE`,
-which discards every uncommitted edit, not only the files named.
+is killed while writing, commands refuse until `leep checkout --force` of the
+revision the refusal names, which discards every uncommitted edit, not only
+the files named.
 Nothing is sent to the server.";
 
 pub const PRIVATE: &str = "\
