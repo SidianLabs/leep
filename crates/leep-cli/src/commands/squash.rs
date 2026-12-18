@@ -141,8 +141,8 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
         }
         None => match prepare(ctx, &branch, tip, target, &given, args)? {
             Prepared::Squash(id) => id,
-            Prepared::Already { head, landed_as } => {
-                return already_there(ctx, &branch, tip, target, head, landed_as)
+            Prepared::Already { head, why } => {
+                return already_there(ctx, &branch, tip, target, head, why)
             }
         },
     };
@@ -213,7 +213,9 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
     }
 }
 
-/// Whether `at` has every path in `changed` as `tip` has it.
+/// Whether `at` has every path in `changed` as `tip` has it: content, kind
+/// and absence. One whole diff of `at` against `tip`, every page of it;
+/// a squash pays it once when its target has moved.
 fn holds(
     ctx: &Ctx,
     at: ChangesetId,
@@ -229,11 +231,13 @@ const NAME_WALK: usize = 200;
 /// Of those, the ones that touch the branch's paths that are checked.
 const NAME_CHECKS: usize = 8;
 
-/// The changeset on the target that made `changed` what `tip` has: the
-/// newest one, from `head` back to `base`, that holds them while its first
-/// parent does not. A squash landed once, or the copy of the branch's head
-/// when it landed commit by commit. `None` when the walk does not find it
-/// within its bounds; the caller then names none.
+/// The changeset on the target that made `changed` what `tip` has: in the
+/// log's order from `head` (newest generation first, up to `base` or
+/// [`NAME_WALK`] entries), the first that touches them, holds them, and
+/// whose first parent does not. A squash landed once, or the copy of the
+/// branch's head when it landed commit by commit. `None` when the walk
+/// does not find it within its bounds; the caller then names none, never
+/// a wrong one. Up to two diffs per changeset checked.
 fn landed_as(
     ctx: &Ctx,
     head: ChangesetId,
@@ -274,40 +278,66 @@ fn unanswered(ctx: &Ctx, tip: ChangesetId, target: &str) -> Option<ChangesetId> 
 /// What [`prepare`] found to land.
 enum Prepared {
     Squash(ChangesetId),
-    /// The target already has the branch's files as its head has them, so
-    /// a squash would land a changeset that changes nothing.
+    /// A squash would land a changeset that changes nothing.
     Already {
         head: ChangesetId,
-        /// The changeset that put them there, when it can be named.
-        landed_as: Option<ChangesetId>,
+        why: Already,
     },
 }
 
-/// Nothing is made or moved: the branch is on the target already, so this
-/// is a success (exit 0). Typically a land that is run twice.
+/// Why there is nothing to land. The two differ when the target has since
+/// changed the branch's files back: then only the second lands again.
+enum Already {
+    /// The branch's head is in the target's history. What the target did
+    /// after it, a revert included, stands: a land must not undo it.
+    InHistory,
+    /// The target has every file the branch changes as its head has it;
+    /// the changeset that put them there, when it is found.
+    HasFiles(Option<ChangesetId>),
+}
+
+/// Nothing is made or moved, so this is a success (exit 0); typically a
+/// land run twice. A squash left waiting for a review is settled with it.
+/// The working copy stays on the branch.
 fn already_there(
-    ctx: &Ctx,
+    ctx: &mut Ctx,
     branch: &str,
     tip: ChangesetId,
     target: &str,
     head: ChangesetId,
-    landed_as: Option<ChangesetId>,
+    why: Already,
 ) -> Result<i32> {
+    if ctx.wc.state.pending_squash.is_some() {
+        ctx.wc.state.pending_squash = None;
+        ctx.wc.save_state()?;
+    }
+    let (reason, landed_as) = match why {
+        Already::InHistory => ("in_history", None),
+        Already::HasFiles(id) => ("has_files", id),
+    };
     if ctx.json {
+        // The land answer's shape, so decoders keep working; `squashed`
+        // names no changeset, since none was made. `nothing_to_land` is
+        // what says that nothing landed.
         print_json(&serde_json::json!({
             "status": "landed",
             "landed": head,
             "rebased": false,
             "attempts": 0,
             "target_ref": target,
-            "squashed": { "ref": branch, "head": tip, "changeset": landed_as },
-            "nothing_to_land": { "landed_as": landed_as },
+            "squashed": { "ref": branch, "head": tip, "changeset": null },
+            "nothing_to_land": { "reason": reason, "landed_as": landed_as },
         }))?;
         return Ok(0);
     }
-    match landed_as {
-        Some(id) => outln!("nothing to land: {branch} is already on {target} as {id}"),
-        None => outln!("nothing to land: {branch} is already on {target}"),
+    match (reason, landed_as) {
+        ("in_history", _) => {
+            outln!("nothing to land: {branch}'s head {tip} is already in {target}'s history")
+        }
+        (_, Some(id)) => {
+            outln!("nothing to land: {target} already has {branch}'s files (landed as {id})")
+        }
+        _ => outln!("nothing to land: {target} already has {branch}'s files"),
     }
     Ok(0)
 }
@@ -337,14 +367,14 @@ fn prepare(
     if base == tip {
         return Ok(Prepared::Already {
             head,
-            landed_as: Some(tip),
+            why: Already::InHistory,
         });
     }
     let diff = ctx.client.diff(Some(&base), &tip, None)?;
     let changed: BTreeSet<RepoPath> = diff.entries.iter().map(|e| e.path.clone()).collect();
     if base != head && !changed.is_empty() && holds(ctx, head, tip, &changed)? {
-        let landed_as = landed_as(ctx, head, base, tip, &changed)?;
-        return Ok(Prepared::Already { head, landed_as });
+        let why = Already::HasFiles(landed_as(ctx, head, base, tip, &changed)?);
+        return Ok(Prepared::Already { head, why });
     }
     let base = fork(ctx, branch, tip, target, head, base, args.exact)?;
     if diff.entries.is_empty() {

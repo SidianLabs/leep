@@ -187,7 +187,7 @@ fn every_refusal_comes_before_anything_is_made() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(
         text(&out.stdout).trim(),
-        format!("nothing to land: review/x is already on main as {main}")
+        format!("nothing to land: review/x's head {main} is already in main's history")
     );
     env.write("a.txt", "a2\n");
     refuse(&SQUASH, 1, "uncommitted changes");
@@ -471,12 +471,14 @@ fn a_branch_squashed_onto_the_target_already_lands_nothing() {
         if json {
             let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
             assert_eq!(v["nothing_to_land"]["landed_as"], serde_json::json!(squash));
+            assert_eq!(v["nothing_to_land"]["reason"], "has_files");
+            assert_eq!(v["squashed"]["changeset"], serde_json::Value::Null);
             assert_eq!(v["landed"], serde_json::json!(after));
             assert_eq!(v["target_ref"], "main");
         } else {
             assert_eq!(
                 text(&out.stdout).trim(),
-                format!("nothing to land: review/x is already on main as {squash}")
+                format!("nothing to land: main already has review/x's files (landed as {squash})")
             );
         }
         // --exact says the same: the target moved by landing this branch.
@@ -514,12 +516,14 @@ fn a_branch_landed_commit_by_commit_lands_nothing_more() {
         assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
         assert_eq!(env.made(), made, "moved {moved}");
         assert_eq!(env.head("main"), main);
-        // The copy of the head is what put the last file there.
-        assert_eq!(
-            text(&out.stdout).trim(),
-            format!("nothing to land: review/x is already on main as {main}"),
-            "moved {moved}"
-        );
+        // As itself, the head is in main's history; as copies, main has
+        // its files, and the head's copy put the last one there.
+        let want = if moved {
+            format!("nothing to land: main already has review/x's files (landed as {main})")
+        } else {
+            format!("nothing to land: review/x's head {tip} is already in main's history")
+        };
+        assert_eq!(text(&out.stdout).trim(), want, "moved {moved}");
     }
 }
 
@@ -558,4 +562,80 @@ fn a_branch_that_changes_no_file_is_still_refused() {
     assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
     assert!(text(&out.stderr).contains("changes no file"));
     assert_eq!((env.made(), env.head("main")), (made, main));
+}
+
+/// The target reverted the branch's change after it landed. Landed as
+/// itself, the head is in the target's history and the revert stands:
+/// nothing to land. Landed as a squash, the target lacks the files, so the
+/// squash lands again and the change comes back.
+#[test]
+fn a_revert_on_the_target_stands_or_is_undone_by_how_the_branch_landed() {
+    for squashed in [false, true] {
+        let env = Env::new();
+        env.write("a.txt", "a2\n");
+        let tip = env.commit("one");
+        if squashed {
+            env.ok(&SQUASH);
+        } else {
+            env.ok(&["land", "--ref", "main"]);
+            assert_eq!(env.head("main"), tip);
+        }
+        let reverted = env
+            .mock
+            .seed(Some(env.head("main")), &[("a.txt", "a\n", REG)], &[]);
+        env.ok(&["switch", "review/x"]);
+        let made = env.made();
+        let out = env.run(&SQUASH);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        if squashed {
+            assert!(!text(&out.stdout).contains("nothing to land"));
+            // The copy the land rebased the squash into, at least: the squash
+            // itself may be the first one again (same parent, message and
+            // second).
+            assert!(env.made() > made);
+            let landed = env.head("main");
+            assert_eq!(env.changeset(landed).parents, vec![reverted]);
+            assert_eq!(env.files(landed), env.files(tip), "the change is back");
+        } else {
+            assert_eq!(
+                text(&out.stdout).trim(),
+                format!("nothing to land: review/x's head {tip} is already in main's history")
+            );
+            assert_eq!((env.made(), env.head("main")), (made, reverted));
+        }
+    }
+}
+
+/// The file test compares absence and kind too: a deletion or a mode change
+/// the target lacks still lands, though the target has the rest.
+#[cfg(unix)]
+#[test]
+fn a_missing_deletion_or_mode_change_still_lands() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [false, true] {
+        let env = Env::new();
+        env.write("a.txt", "a2\n");
+        if mode {
+            let run = env.wc.path().join("run.sh");
+            std::fs::set_permissions(run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        } else {
+            std::fs::remove_file(env.wc.path().join("gone.txt")).unwrap();
+        }
+        let tip = env.commit("one");
+        // The target has the content change, not the other one.
+        let same = env
+            .mock
+            .seed(Some(env.head("main")), &[("a.txt", "a2\n", REG)], &[]);
+        let made = env.made();
+        let out = env.run(&SQUASH);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert!(
+            !text(&out.stdout).contains("nothing to land"),
+            "mode {mode}"
+        );
+        assert_eq!(env.made(), made + 2, "squash and its copy, mode {mode}");
+        let landed = env.head("main");
+        assert_eq!(env.changeset(landed).parents, vec![same]);
+        assert_eq!(env.files(landed), env.files(tip), "mode {mode}");
+    }
 }
