@@ -538,7 +538,7 @@ async fn holders(r: &Repo, family: u8, col: u8) -> BTreeMap<Hash, usize> {
             .unwrap()
             .unwrap();
         for k in idx.keys_with(col) {
-            *out.entry(*k).or_insert(0) += 1;
+            *out.entry(k).or_insert(0) += 1;
         }
     }
     out

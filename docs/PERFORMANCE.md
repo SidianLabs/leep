@@ -4681,8 +4681,9 @@ A derived segment lookup used to walk the family's live segments newest
 first, one binary search each. `derived_segments::merged` keeps one index
 per family in memory instead (nothing persisted): the segments published
 since the last fold (at most 8, or 65,536 keys), searched one by one, then
-levels of sorted runs of 16-byte entries (the key's first 8 bytes, a slot,
-the key's place in its segment) growing by 8 times, each with a bucket
+levels of sorted runs of 40-byte entries (the key, a slot, the key's
+ordinal in its segment; 16-byte entries of the key's first 8 bytes before
+the keys-once change below) growing by 8 times, each with a bucket
 table on the top bits so a probe touches a few entries. The newest copy is
 chosen at lookup by each slot's place in the manifest, so a merged segment
 the compactor puts mid-order rewrites no run. Bounds aimed at (in the

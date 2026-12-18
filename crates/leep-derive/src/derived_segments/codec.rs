@@ -15,9 +15,13 @@
 //! content hashes instead (blobs and tree nodes) and holds the code search
 //! rows verbatim, ordered by a walk of the heads' trees.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use bytes::Bytes;
 use leep_core::{ChangesetId, Error, Hash, Result};
 
+pub(crate) use super::merged::RunKeys;
 use crate::derived::history_pack;
 use crate::derived::{
     DerivedKind, FilterRow, Generation, HistoryTree, LastMerge, LogFilterIndex, RootTree, Skiplist,
@@ -1128,21 +1132,41 @@ impl ColumnIndex {
     }
 }
 
-/// An index blob, decoded: what servers keep in memory, about 40 bytes a
-/// key.
+/// An index blob, decoded: what servers keep in memory. Its keys are held
+/// once: by the index itself as decoded (about 40 bytes a key), or, once
+/// the merged index has folded the segment, by a run of the merged index
+/// (see [`super::merged`]), which this index then reads them from.
 #[derive(Clone, Debug)]
 pub struct SegmentIndex {
     pub hash: Hash,
     pub nonce: u64,
     pub family: u8,
-    keys: Vec<Hash>,
-    /// The ordinal of `keys[i]`.
-    ord_of: Vec<u32>,
-    /// The position in `keys` of ordinal `o`.
-    key_at: Vec<u32>,
-    pub columns: Vec<ColumnIndex>,
+    n: u32,
+    keys: KeyStore,
+    pub columns: Arc<[ColumnIndex]>,
     pub data: Hash,
     pub data_len: u64,
+}
+
+/// Where a segment index's keys are. In memory only: the index blob is the
+/// same either way.
+#[derive(Clone, Debug)]
+enum KeyStore {
+    Own {
+        /// Ascending.
+        keys: Vec<Hash>,
+        /// The ordinal of `keys[i]`.
+        ord_of: Vec<u32>,
+        /// The position in `keys` of ordinal `o`.
+        key_at: Vec<u32>,
+    },
+    /// Held by a run of the merged index, as `slot`, whose ordinals start
+    /// at `base` in the run's ordinal table.
+    Shared {
+        run: Arc<RunKeys>,
+        slot: u32,
+        base: u32,
+    },
 }
 
 /// Where a key's value of one column is: its ordinal, its block and its
@@ -1174,7 +1198,7 @@ pub fn read_unchecked(index: &[u8], data: &[u8]) -> Result<(u8, Vec<Value>)> {
     let mut idx = parse_index(&Hash::of_blob(index), index)?;
     idx.data = Hash::of_blob(data);
     idx.data_len = data.len() as u64;
-    for c in &idx.columns {
+    for c in idx.columns.iter() {
         if c.blocks.iter().any(|b| {
             b.offset
                 .checked_add(b.len as u64)
@@ -1212,7 +1236,7 @@ fn parse_index(hash: &Hash, bytes: &[u8]) -> Result<SegmentIndex> {
     if !keys.windows(2).all(|w| w[0] < w[1]) {
         return Err(bad("keys not sorted"));
     }
-    let mut ord_of = Vec::with_capacity(n);
+    let mut ord_of: Vec<u32> = Vec::with_capacity(n);
     let mut key_at = vec![u32::MAX; n];
     for i in 0..n {
         let o = r.u32()?;
@@ -1291,10 +1315,13 @@ fn parse_index(hash: &Hash, bytes: &[u8]) -> Result<SegmentIndex> {
         hash: *hash,
         nonce,
         family,
-        keys,
-        ord_of,
-        key_at,
-        columns,
+        n: n as u32,
+        keys: KeyStore::Own {
+            keys,
+            ord_of,
+            key_at,
+        },
+        columns: columns.into(),
         data,
         data_len,
     })
@@ -1302,25 +1329,81 @@ fn parse_index(hash: &Hash, bytes: &[u8]) -> Result<SegmentIndex> {
 
 impl SegmentIndex {
     pub fn len(&self) -> usize {
-        self.keys.len()
+        self.n as usize
     }
 
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.n == 0
     }
 
-    /// The keys, ascending.
-    pub fn keys(&self) -> &[Hash] {
-        &self.keys
+    /// The keys, ascending. Borrowed while the index holds them itself;
+    /// gathered from the merged index's run otherwise.
+    pub fn keys(&self) -> Cow<'_, [Hash]> {
+        match &self.keys {
+            KeyStore::Own { keys, .. } => Cow::Borrowed(keys),
+            KeyStore::Shared { .. } => Cow::Owned(self.pairs().map(|(k, _)| k).collect()),
+        }
+    }
+
+    /// Each key with its ordinal, keys ascending.
+    pub fn pairs(&self) -> Box<dyn Iterator<Item = (Hash, u32)> + '_> {
+        match &self.keys {
+            KeyStore::Own { keys, ord_of, .. } => {
+                Box::new(keys.iter().copied().zip(ord_of.iter().copied()))
+            }
+            KeyStore::Shared { run, base, .. } => {
+                // A run is sorted by key, so the slot's places in it, sorted,
+                // give its keys in order.
+                let mut at: Vec<u32> = run.places(*base, self.n).to_vec();
+                at.sort_unstable();
+                Box::new(at.into_iter().map(|p| {
+                    let e = run.entry(p);
+                    (e.key, e.ord)
+                }))
+            }
+        }
+    }
+
+    /// Whether the index holds its keys itself (not folded into a run).
+    pub fn owns_keys(&self) -> bool {
+        matches!(self.keys, KeyStore::Own { .. })
+    }
+
+    /// This index with its keys read from `run`, where it is `slot` and its
+    /// ordinals start at `base`: the merged index calls it once a run holds
+    /// every key of the segment.
+    pub(crate) fn shared(&self, run: Arc<RunKeys>, slot: u32, base: u32) -> SegmentIndex {
+        SegmentIndex {
+            hash: self.hash,
+            nonce: self.nonce,
+            family: self.family,
+            n: self.n,
+            keys: KeyStore::Shared { run, slot, base },
+            columns: self.columns.clone(),
+            data: self.data,
+            data_len: self.data_len,
+        }
+    }
+
+    /// The run its keys are read from and its slot there, once folded.
+    pub(crate) fn run_slot(&self) -> Option<(&Arc<RunKeys>, u32)> {
+        match &self.keys {
+            KeyStore::Own { .. } => None,
+            KeyStore::Shared { run, slot, .. } => Some((run, *slot)),
+        }
+    }
+
+    /// Whether its keys are read from `run` as `slot` at `base`.
+    pub(crate) fn shares(&self, run: &Arc<RunKeys>, slot: u32, base: u32) -> bool {
+        matches!(&self.keys, KeyStore::Shared { run: r, slot: s, base: b }
+            if Arc::ptr_eq(r, run) && *s == slot && *b == base)
     }
 
     /// The keys with a value of `col`, ascending.
-    pub fn keys_with(&self, col: u8) -> impl Iterator<Item = &Hash> + '_ {
+    pub fn keys_with(&self, col: u8) -> impl Iterator<Item = Hash> + '_ {
         let c = self.columns.iter().find(|c| c.id == col);
-        self.keys
-            .iter()
-            .zip(&self.ord_of)
-            .filter(move |(_, o)| c.is_some_and(|c| c.has(**o)))
+        self.pairs()
+            .filter(move |(_, o)| c.is_some_and(|c| c.has(*o)))
             .map(|(k, _)| k)
     }
 
@@ -1337,18 +1420,28 @@ impl SegmentIndex {
             .any(|c| !known_column(self.family, c.id))
     }
 
-    /// Where `key`'s value of `col` is, if the segment has one.
-    pub fn locate(&self, key: &Hash, col: u8) -> Option<Loc> {
-        let i = self.keys.binary_search(key).ok()?;
-        let ci = self.columns.iter().position(|c| c.id == col)?;
-        self.locate_ord(self.ord_of[i], ci)
+    /// The ordinal of `key`, if the segment holds it.
+    fn ord(&self, key: &Hash) -> Option<u32> {
+        match &self.keys {
+            KeyStore::Own { keys, ord_of, .. } => Some(ord_of[keys.binary_search(key).ok()?]),
+            KeyStore::Shared { run, slot, .. } => run.ord(*slot, key),
+        }
     }
 
-    /// Where the value of `col` is for the key at `pos` in [`Self::keys`],
-    /// if there is one: for the merged index, which knows the position.
-    pub fn locate_pos(&self, pos: u32, col: u8) -> Option<Loc> {
+    /// Where `key`'s value of `col` is, if the segment has one.
+    pub fn locate(&self, key: &Hash, col: u8) -> Option<Loc> {
         let ci = self.columns.iter().position(|c| c.id == col)?;
-        self.locate_ord(*self.ord_of.get(pos as usize)?, ci)
+        self.locate_ord(self.ord(key)?, ci)
+    }
+
+    /// Where the value of `col` is for the key of ordinal `ord`, if there
+    /// is one: for the merged index, which knows the ordinal.
+    pub fn locate_at(&self, ord: u32, col: u8) -> Option<Loc> {
+        if ord >= self.n {
+            return None;
+        }
+        let ci = self.columns.iter().position(|c| c.id == col)?;
+        self.locate_ord(ord, ci)
     }
 
     fn locate_ord(&self, o: u32, ci: usize) -> Option<Loc> {
@@ -1372,27 +1465,30 @@ impl SegmentIndex {
 
     /// The key at ordinal `o`.
     fn key_of(&self, o: u32) -> Hash {
-        self.keys[self.key_at[o as usize] as usize]
+        match &self.keys {
+            KeyStore::Own { keys, key_at, .. } => keys[key_at[o as usize] as usize],
+            KeyStore::Shared { run, base, .. } => {
+                run.entry(run.places(*base, self.n)[o as usize]).key
+            }
+        }
     }
 
     /// Rows block `block` of column `ci` holds.
     fn block_rows(&self, ci: usize, block: usize) -> usize {
         let c = &self.columns[ci];
-        let end = c
-            .blocks
-            .get(block + 1)
-            .map_or(self.keys.len() as u32, |b| b.first);
+        let end = c.blocks.get(block + 1).map_or(self.n, |b| b.first);
         c.count(c.blocks[block].first, end)
     }
 
-    /// Bytes held in memory, about.
+    /// Bytes held in memory, about: its keys only while it holds them
+    /// itself (a run's are counted by the merged index).
     pub fn memory(&self) -> usize {
-        self.keys.len() * 40
-            + self
-                .columns
-                .iter()
-                .map(|c| c.present.len() + c.blocks.len() * 24)
-                .sum::<usize>()
+        let keys = if self.owns_keys() { self.len() * 40 } else { 0 };
+        keys + self
+            .columns
+            .iter()
+            .map(|c| c.present.len() + c.blocks.len() * 24)
+            .sum::<usize>()
     }
 }
 
@@ -1442,7 +1538,7 @@ pub fn decode_data(idx: &SegmentIndex, hash: &Hash, bytes: Bytes) -> Result<Segm
         ext.push(id);
     }
     let header = (p.len() + r.pos) as u64;
-    for c in &idx.columns {
+    for c in idx.columns.iter() {
         if c.blocks.iter().any(|b| b.offset < header) {
             return Err(bad("block inside the data header"));
         }

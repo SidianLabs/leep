@@ -129,7 +129,7 @@ async fn two_servers_taking_turns_keep_their_backfills() {
         .family(leep_derive::derived_segments::FAMILY_CHANGESET)
         .segments()
     {
-        for k in l.idx.keys() {
+        for k in l.idx.keys().iter() {
             assert!(seen.insert(*k), "{k} sealed twice");
         }
     }

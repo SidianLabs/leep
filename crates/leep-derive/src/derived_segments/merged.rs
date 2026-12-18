@@ -4,8 +4,8 @@
 //! segment indexes a view already holds.
 //!
 //! Shape: a few *loose* segments (the ones published since the last fold),
-//! searched one by one, and *levels* of sorted runs of 16-byte entries
-//! (the key's first 8 bytes, a slot, the key's place in its segment).
+//! searched one by one, and *levels* of sorted runs of 40-byte entries
+//! (the key, a slot, the key's ordinal in its segment).
 //! Level `j` holds at most one run of up to `unit * growth^j` entries. When
 //! the loose segments pass `loose_max` (or `unit` keys) they are sorted
 //! into a run and merged into level 0; a level past its size is merged into
@@ -34,6 +34,13 @@
 //! An update never changes a snapshot in place: runs are shared between
 //! snapshots and never written after they are built, so a reader holding
 //! the old one keeps getting the old manifest's answers.
+//!
+//! Keys are held once. A run also keeps, for each slot, the place of each
+//! of its ordinals among the run's entries, and a folded segment's index
+//! drops its own key arrays and reads its keys through that table (values
+//! name earlier keys of their segment by ordinal). Each update points the
+//! slots of its runs at them ([`MergedIndex::live`] gives those copies),
+//! so a run's keys are freed with the last snapshot or segment naming it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -50,36 +57,96 @@ pub const LEVEL_UNIT: usize = 1 << 16;
 /// How much bigger each level is than the one before.
 pub const GROWTH: usize = 8;
 
-/// One key of one segment: 16 bytes.
+/// One key of one segment: 40 bytes.
 #[derive(Clone, Copy, Debug)]
-struct Entry {
-    prefix: u64,
-    slot: u32,
-    pos: u32,
+pub(crate) struct Entry {
+    pub key: Hash,
+    pub slot: u32,
+    pub ord: u32,
+}
+
+/// A run's keys, never changed once built: shared by the run and by the
+/// indexes of the segments folded into it, which read their keys here.
+/// Holds no segment, so no cycle keeps it alive.
+#[derive(Debug)]
+pub struct RunKeys {
+    /// Ascending by key.
+    entries: Vec<Entry>,
+    /// `buckets[i]..buckets[i + 1]` holds the entries whose key's top
+    /// `bits` bits are `i`: a lookup touches a few entries, not a binary
+    /// search's worth of cache misses.
+    buckets: Vec<u32>,
+    bits: u32,
+    /// `places[base + o]`: where the slot's key of ordinal `o` is in
+    /// `entries`, for the slot whose ordinals start at `base`.
+    places: Vec<u32>,
+}
+
+impl RunKeys {
+    pub(crate) fn entry(&self, place: u32) -> &Entry {
+        &self.entries[place as usize]
+    }
+
+    /// The places of the `n` ordinals starting at `base`.
+    pub(crate) fn places(&self, base: u32, n: u32) -> &[u32] {
+        &self.places[base as usize..(base + n) as usize]
+    }
+
+    /// The entries of key `k`, one per slot that holds it.
+    fn equal(&self, k: &Hash) -> &[Entry] {
+        let b = top(prefix(k), self.bits) as usize;
+        let span = &self.entries[self.buckets[b] as usize..self.buckets[b + 1] as usize];
+        let from = span.partition_point(|e| e.key < *k);
+        let to = from + span[from..].partition_point(|e| e.key == *k);
+        &span[from..to]
+    }
+
+    /// The entries with keys in `lo..=hi`, ascending.
+    pub(crate) fn between(&self, lo: &Hash, hi: &Hash) -> &[Entry] {
+        let from = self.entries.partition_point(|e| e.key < *lo);
+        let to = from + self.entries[from..].partition_point(|e| e.key <= *hi);
+        &self.entries[from..to]
+    }
+
+    /// The ordinal of `k` in `slot`, if it holds it.
+    pub(crate) fn ord(&self, slot: u32, k: &Hash) -> Option<u32> {
+        self.equal(k).iter().find(|e| e.slot == slot).map(|e| e.ord)
+    }
 }
 
 /// A sorted run of entries, never changed once built.
 #[derive(Debug)]
 struct Run {
-    /// Ascending by prefix.
-    entries: Vec<Entry>,
-    /// `buckets[i]..buckets[i + 1]` holds the entries whose prefix's top
-    /// `bits` bits are `i`: a lookup touches a few entries, not a binary
-    /// search's worth of cache misses.
-    buckets: Vec<u32>,
-    bits: u32,
-    /// The slots with entries here and how many, ascending by slot.
-    slots: Vec<(u32, u32)>,
+    keys: Arc<RunKeys>,
+    /// The slots with entries here: slot, its keys, where its ordinals
+    /// start in `places`; ascending by slot.
+    slots: Vec<(u32, u32, u32)>,
 }
 
 impl Run {
+    /// A run of `entries`, ascending by key, holding every key of each of
+    /// their slots.
     fn new(entries: Vec<Entry>) -> Run {
-        let mut counts: HashMap<u32, u32> = HashMap::new();
+        // By slot number: slots are numbered densely from 0.
+        let top_slot = entries
+            .iter()
+            .map(|e| e.slot as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let mut counts = vec![0u32; top_slot];
         for e in &entries {
-            *counts.entry(e.slot).or_default() += 1;
+            counts[e.slot as usize] += 1;
         }
-        let mut slots: Vec<(u32, u32)> = counts.into_iter().collect();
-        slots.sort_unstable();
+        let mut base_of = vec![0u32; top_slot];
+        let mut slots: Vec<(u32, u32, u32)> = Vec::new();
+        let mut base = 0u32;
+        for (s, &n) in counts.iter().enumerate() {
+            if n > 0 {
+                base_of[s] = base;
+                slots.push((s as u32, n, base));
+                base += n;
+            }
+        }
         // About four entries a bucket.
         debug_assert!(
             u32::try_from(entries.len()).is_ok(),
@@ -90,43 +157,64 @@ impl Run {
         let mut buckets = Vec::with_capacity(n + 1);
         let mut i = 0;
         for b in 0..n as u64 {
-            while i < entries.len() && top(entries[i].prefix, bits) < b {
+            while i < entries.len() && top(prefix(&entries[i].key), bits) < b {
                 i += 1;
             }
             buckets.push(i as u32);
         }
         buckets.push(entries.len() as u32);
+        let mut places = vec![u32::MAX; entries.len()];
+        for (i, e) in entries.iter().enumerate() {
+            let at = (base_of[e.slot as usize] + e.ord) as usize;
+            debug_assert_eq!(
+                places[at],
+                u32::MAX,
+                "slot {} ordinal {} twice",
+                e.slot,
+                e.ord
+            );
+            places[at] = i as u32;
+        }
+        debug_assert!(
+            !places.contains(&u32::MAX),
+            "a slot in a run without all its keys"
+        );
         Run {
-            entries,
-            buckets,
-            bits,
+            keys: Arc::new(RunKeys {
+                entries,
+                buckets,
+                bits,
+                places,
+            }),
             slots,
         }
     }
 
-    /// The entries whose prefix is `p`.
-    fn equal(&self, p: u64) -> &[Entry] {
-        let b = top(p, self.bits) as usize;
-        let span = &self.entries[self.buckets[b] as usize..self.buckets[b + 1] as usize];
-        let from = span.partition_point(|e| e.prefix < p);
-        let to = from + span[from..].partition_point(|e| e.prefix == p);
-        &span[from..to]
+    fn entries(&self) -> &[Entry] {
+        &self.keys.entries
     }
 
     fn len(&self) -> usize {
-        self.entries.len()
+        self.keys.entries.len()
     }
 
     fn dead(&self, slots: &[Option<Slot>]) -> usize {
         self.slots
             .iter()
-            .filter(|(s, _)| slots[*s as usize].is_none())
-            .map(|(_, n)| *n as usize)
+            .filter(|(s, _, _)| slots[*s as usize].is_none())
+            .map(|(_, n, _)| *n as usize)
             .sum()
     }
 
+    fn names(&self, s: u32) -> bool {
+        self.slots.binary_search_by_key(&s, |(x, _, _)| *x).is_ok()
+    }
+
     fn memory(&self) -> usize {
-        self.entries.len() * size_of::<Entry>() + self.buckets.len() * 4 + self.slots.len() * 8
+        let k = &self.keys;
+        k.entries.len() * size_of::<Entry>()
+            + (k.buckets.len() + k.places.len()) * 4
+            + self.slots.len() * 12
     }
 }
 
@@ -169,8 +257,15 @@ pub struct MergedIndex {
 }
 
 impl Default for MergedIndex {
+    /// The production shape; in this crate's unit tests a tiny one, so the
+    /// view and the compactor meet folded segments (keys read from a run)
+    /// in every test, not only past 8 segments.
     fn default() -> Self {
-        MergedIndex::with_shape(LOOSE_MAX, LEVEL_UNIT, GROWTH)
+        if cfg!(test) {
+            MergedIndex::with_shape(2, 8, 2)
+        } else {
+            MergedIndex::with_shape(LOOSE_MAX, LEVEL_UNIT, GROWTH)
+        }
     }
 }
 
@@ -267,19 +362,15 @@ impl MergedIndex {
                 best = Some((sl.rank, &sl.live, loc));
             }
         }
-        let p = prefix(key);
         for run in self.levels.iter().flatten() {
-            for e in run.equal(p) {
+            for e in run.keys.equal(key) {
                 let Some(sl) = &self.slots[e.slot as usize] else {
                     continue;
                 };
                 if !beats(&best, sl.rank) || !sl.live.r.has(col) {
                     continue;
                 }
-                if sl.live.idx.keys().get(e.pos as usize) != Some(key) {
-                    continue;
-                }
-                if let Some(loc) = sl.live.idx.locate_pos(e.pos, col) {
+                if let Some(loc) = sl.live.idx.locate_at(e.ord, col) {
                     best = Some((sl.rank, &sl.live, loc));
                 }
             }
@@ -313,11 +404,7 @@ impl MergedIndex {
         match self.free.pop() {
             Some(s) => {
                 debug_assert!(
-                    !self
-                        .levels
-                        .iter()
-                        .flatten()
-                        .any(|r| r.slots.binary_search_by_key(&s, |(x, _)| *x).is_ok()),
+                    !self.levels.iter().flatten().any(|r| r.names(s)),
                     "slot {s} reused while a run names it"
                 );
                 s
@@ -349,7 +436,7 @@ impl MergedIndex {
             let dead = run.dead(&self.slots);
             if dead * 2 > run.len() {
                 let kept: Vec<Entry> = run
-                    .entries
+                    .entries()
                     .iter()
                     .filter(|e| self.slots[e.slot as usize].is_some())
                     .copied()
@@ -364,7 +451,7 @@ impl MergedIndex {
             .levels
             .iter()
             .flatten()
-            .flat_map(|r| r.slots.iter().map(|(s, _)| *s))
+            .flat_map(|r| r.slots.iter().map(|(s, _, _)| *s))
             .collect();
         self.free = (0..self.slots.len() as u32)
             .filter(|s| self.slots[*s as usize].is_none() && !named.contains(s))
@@ -376,6 +463,36 @@ impl MergedIndex {
             self.free.pop();
             self.slots.pop();
         }
+        self.share_keys();
+    }
+
+    /// Point every live slot of a run at the run's keys, so its segment
+    /// index drops its own: the keys are then held once. A slot already
+    /// pointing there is left alone, so an update that builds no run
+    /// clones nothing.
+    fn share_keys(&mut self) {
+        for run in self.levels.iter().flatten() {
+            for &(s, _, base) in &run.slots {
+                let Some(sl) = &mut self.slots[s as usize] else {
+                    continue;
+                };
+                if sl.live.idx.shares(&run.keys, s, base) {
+                    continue;
+                }
+                sl.live = Arc::new(Live {
+                    r: sl.live.r,
+                    idx: Arc::new(sl.live.idx.shared(run.keys.clone(), s, base)),
+                });
+            }
+        }
+    }
+
+    /// The copy of the live segment `index` this snapshot holds: once
+    /// folded, one whose index reads its keys from a run. The view keeps
+    /// these, not the ones it loaded, or the keys would be held twice.
+    pub fn live(&self, index: &Hash) -> Option<Arc<Live>> {
+        let s = *self.by_index.get(index)?;
+        self.slots[s as usize].as_ref().map(|sl| sl.live.clone())
     }
 
     /// Sort the loose segments into a run and merge it down the levels.
@@ -386,14 +503,15 @@ impl MergedIndex {
                 continue;
             };
             debug_assert!(u32::try_from(sl.live.idx.len()).is_ok());
-            entries.extend(sl.live.idx.keys().iter().enumerate().map(|(pos, k)| Entry {
-                prefix: prefix(k),
-                slot: s,
-                pos: pos as u32,
-            }));
+            entries.extend(
+                sl.live
+                    .idx
+                    .pairs()
+                    .map(|(key, ord)| Entry { key, slot: s, ord }),
+            );
         }
         self.loose.clear();
-        entries.sort_unstable_by_key(|e| e.prefix);
+        entries.sort_unstable_by_key(|e| e.key);
         if entries.is_empty() {
             return;
         }
@@ -414,7 +532,7 @@ impl MergedIndex {
                 cap = cap.saturating_mul(self.growth);
                 continue;
             }
-            if !merged.entries.is_empty() {
+            if merged.len() > 0 {
                 self.levels[j] = Some(merged);
             }
             return;
@@ -425,12 +543,12 @@ impl MergedIndex {
     fn merge(&self, a: &Run, b: &Run) -> Run {
         let live = |e: &&Entry| self.slots[e.slot as usize].is_some();
         let mut out = Vec::with_capacity(a.len() + b.len());
-        let mut x = a.entries.iter().filter(live).peekable();
-        let mut y = b.entries.iter().filter(live).peekable();
+        let mut x = a.entries().iter().filter(live).peekable();
+        let mut y = b.entries().iter().filter(live).peekable();
         loop {
             let e = match (x.peek(), y.peek()) {
                 (Some(p), Some(q)) => {
-                    if p.prefix <= q.prefix {
+                    if p.key <= q.key {
                         x.next()
                     } else {
                         y.next()
@@ -586,7 +704,7 @@ mod tests {
                         let at = rng.below((live.len() - k + 1) as u64) as usize;
                         let mut union: BTreeMap<Hash, Vec<u8>> = BTreeMap::new();
                         for l in &live[at..at + k] {
-                            for key in l.idx.keys() {
+                            for key in l.idx.keys().iter() {
                                 let cols: Vec<u8> = COLS
                                     .iter()
                                     .copied()
@@ -677,7 +795,7 @@ mod tests {
         let mut rng = Rng(11);
         let mut segs: Vec<Arc<Live>> = Vec::new();
         let mut keys: Vec<Hash> = Vec::new();
-        let mut m = MergedIndex::default();
+        let mut m = MergedIndex::with_shape(LOOSE_MAX, LEVEL_UNIT, GROWTH);
         for i in 0..10u64 {
             let rows: Vec<(Hash, Vec<u8>)> = (0..16_384)
                 .map(|j| {
@@ -717,6 +835,21 @@ mod tests {
             .collect();
         sample.extend(universe(&mut rng, 200));
         check(&m, &segs, &sample, "after 10 publishes");
+        // Keys are held once: the folded segments' indexes hold none, and
+        // the whole costs well under the 56 bytes a key of a per-segment
+        // key array plus a 16-byte entry.
+        let copies: Vec<Arc<Live>> = segs.iter().map(|l| m.live(&l.r.index).unwrap()).collect();
+        let keys: usize = copies.iter().map(|l| l.idx.len()).sum();
+        let folded = copies.iter().filter(|l| !l.idx.owns_keys()).count();
+        assert!(folded >= 8, "{folded} folded");
+        let bytes = m.memory() + copies.iter().map(|l| l.idx.memory()).sum::<usize>();
+        let per_key = bytes as f64 / keys as f64;
+        assert!(per_key < 50.0, "{per_key:.1} bytes a key");
+        let before: usize = segs.iter().map(|l| l.idx.memory()).sum();
+        assert!(
+            bytes < before + m.entries() * 16,
+            "{bytes} against {before}"
+        );
         // Break the oldest segments until a run is mostly dead: the next
         // update is not cheap, and rewrites it.
         let mut live = segs.clone();

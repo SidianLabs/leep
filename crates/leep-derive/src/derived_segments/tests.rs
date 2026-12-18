@@ -228,6 +228,68 @@ async fn every_row_of_real_histories_round_trips() {
     );
 }
 
+/// Once the merged index folds segments of real histories, the copies it
+/// gives (their keys read from its runs) answer every lookup and read every
+/// value as the segments as decoded do: values name earlier keys of their
+/// segment by ordinal, so this reads keys through the run's ordinal table.
+/// A held snapshot keeps its answers after later folds rebuild the runs.
+#[tokio::test]
+async fn folded_segments_read_every_value_as_decoded() {
+    let r = repo();
+    build(&r, None).await;
+    let rows = seal_rows(&r).await;
+    let mut segs: Vec<(Arc<view::Live>, codec::SegmentData)> = Vec::new();
+    let mut m = merged::MergedIndex::with_shape(2, 16, 2);
+    let mut held = Vec::new();
+    for (i, chunk) in rows.chunks(9).enumerate() {
+        let (enc, bad) = codec::encode(codec::FAMILY_CHANGESET, chunk, i as u64).unwrap();
+        assert!(bad.is_empty());
+        let (idx, data) = decode_both(&enc);
+        segs.insert(
+            0,
+            (
+                Arc::new(view::Live {
+                    r: enc.seg,
+                    idx: Arc::new(idx),
+                }),
+                data,
+            ),
+        );
+        let lives: Vec<Arc<view::Live>> = segs.iter().map(|(l, _)| l.clone()).collect();
+        m = m.update(&lives);
+        if i % 3 == 0 {
+            held.push((m.clone(), segs.len()));
+        }
+    }
+    let check = |m: &merged::MergedIndex, segs: &[(Arc<view::Live>, codec::SegmentData)]| {
+        let mut folded = 0;
+        for (l, data) in segs {
+            let c = m.live(&l.r.index).expect("live in the index");
+            folded += usize::from(!c.idx.owns_keys());
+            assert_eq!(c.idx.keys(), l.idx.keys());
+            assert_eq!(
+                c.idx.pairs().collect::<Vec<_>>(),
+                l.idx.pairs().collect::<Vec<_>>()
+            );
+            for col in [COL_SKIPLIST, COL_HISTORY_TREE] {
+                assert!(c.idx.keys_with(col).eq(l.idx.keys_with(col)));
+                for k in l.idx.keys().iter() {
+                    assert_eq!(c.idx.locate(k, col), l.idx.locate(k, col));
+                }
+                assert_eq!(c.idx.locate(&h(0xee), col), None);
+            }
+            let want = codec::read_all(&l.idx, data).unwrap();
+            assert_eq!(codec::read_all(&c.idx, data).unwrap(), want);
+        }
+        folded
+    };
+    assert!(check(&m, &segs) > segs.len() / 2, "most segments folded");
+    let n = segs.len();
+    for (old, len) in held {
+        check(&old, &segs[n - len..]);
+    }
+}
+
 /// decode(encode(rows)) is the rows for arbitrary orders (generations that
 /// say nothing of ancestry), ids inside and outside the segment, keys with
 /// one column or the other, and empty skiplists.
@@ -1793,6 +1855,104 @@ async fn four_segments(r: &Repo, st: &mut CompactState) -> Vec<SegmentRef> {
     m.live
 }
 
+/// A memory store that records which blobs it reads (a presence check is
+/// not a read).
+struct RecordGets {
+    inner: MemoryBlobStore,
+    gets: Mutex<Vec<Hash>>,
+}
+
+#[async_trait]
+impl leep_core::BlobStore for RecordGets {
+    async fn put_with_hash(&self, hash: Hash, data: Bytes) -> leep_core::Result<()> {
+        self.inner.put_with_hash(hash, data).await
+    }
+
+    async fn get(&self, hash: &Hash) -> leep_core::Result<Option<Bytes>> {
+        self.gets.lock().unwrap().push(*hash);
+        self.inner.get(hash).await
+    }
+
+    async fn get_many(&self, hashes: &[Hash]) -> leep_core::Result<Vec<Option<Bytes>>> {
+        self.gets.lock().unwrap().extend_from_slice(hashes);
+        self.inner.get_many(hashes).await
+    }
+
+    async fn contains(&self, hash: &Hash) -> leep_core::Result<bool> {
+        self.inner.contains(hash).await
+    }
+
+    async fn list_page(
+        &self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+
+    async fn delete(&self, hash: &Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// A pass reuses the indexes the view holds, the folded ones (their keys
+/// read from a run of the merged index) included: it reads no index blob of
+/// a segment the view has loaded, and still lists, seals and finds every
+/// key's holder through them.
+#[tokio::test]
+async fn a_pass_reads_no_index_the_view_holds_folded_or_not() {
+    let blobs = Arc::new(RecordGets {
+        inner: MemoryBlobStore::new(),
+        gets: Mutex::new(Vec::new()),
+    });
+    let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new()));
+    let mut st = CompactState::default();
+    let opts = CompactOptions {
+        fanout: 64,
+        ..CompactOptions::small(Mode::Build)
+    };
+    let mut tip = commit(&r, &[], &[("f", Some("0"))], "0").await;
+    for b in 0..6 {
+        for i in 0..4 {
+            tip = commit(&r, &[tip], &[("f", Some(&format!("{b}.{i}")))], "x").await;
+        }
+        derive::<HistoryTree>(&r, tip).await.unwrap();
+        pass(&r, &opts, &mut st, None).await;
+    }
+    r.segments().refresh(&**r.row_meta()).await.unwrap();
+    let segs = r.segments().family(codec::FAMILY_CHANGESET).segments();
+    assert!(segs.len() >= 4, "{} segments", segs.len());
+    assert!(
+        segs.iter().any(|l| !l.idx.owns_keys()),
+        "the tiny test shape folds some"
+    );
+    let held: std::collections::HashSet<Hash> = segs.iter().map(|l| l.r.index).collect();
+    for i in 0..4 {
+        tip = commit(&r, &[tip], &[("f", Some(&format!("late {i}")))], "x").await;
+    }
+    derive::<HistoryTree>(&r, tip).await.unwrap();
+    blobs.gets.lock().unwrap().clear();
+    let p = pass(&r, &opts, &mut st, None).await;
+    assert!(p.sealed_keys > 0, "{p:?}");
+    let read: Vec<Hash> = blobs
+        .gets
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|h| held.contains(h))
+        .copied()
+        .collect();
+    assert!(read.is_empty(), "index blobs read again: {read:?}");
+    // Every row still reads as it did.
+    let f = fresh(&r);
+    for (k, v) in rows(&r, Skiplist::NAME).await {
+        assert_eq!(
+            f.row_meta().get_derived(Skiplist::NAME, &k).await.unwrap(),
+            Some(v)
+        );
+    }
+}
+
 /// A merge whose run holds a segment it cannot read skips that segment for
 /// the rest of the pass instead of picking the same run forever (with the
 /// lease held). On a store with the feature the next passes drop it once
@@ -1920,7 +2080,7 @@ async fn a_backfill_reads_generations_over_several_passes() {
             .unwrap()
             .unwrap();
         let mut g = Vec::new();
-        for k in idx.keys() {
+        for k in idx.keys().iter() {
             g.push(r.generation(ChangesetId(*k)).await.unwrap());
         }
         gens.push((*g.iter().min().unwrap(), *g.iter().max().unwrap()));

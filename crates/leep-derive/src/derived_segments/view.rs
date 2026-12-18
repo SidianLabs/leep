@@ -474,7 +474,13 @@ impl SegmentView {
             .filter(|(h, t)| start.get(*h) != Some(*t) && live.iter().any(|r| r.index == **h))
             .map(|(h, t)| (*h, *t))
             .collect();
-        let (mut segs, mut merged) = (segs, merged);
+        // The merged index's copies: a folded segment's index reads its
+        // keys from a run, so the ones loaded here would hold them twice.
+        let mut segs: Vec<Arc<Live>> = segs
+            .into_iter()
+            .map(|l| merged.live(&l.r.index).unwrap_or(l))
+            .collect();
+        let mut merged = merged;
         for (h, t) in late {
             broken.insert(h, t);
             segs.retain(|l| l.r.index != h);
@@ -680,11 +686,7 @@ impl SegmentView {
             if !l.r.has(col) {
                 continue;
             }
-            for k in l.idx.keys() {
-                if l.idx.has(k, col) {
-                    out.insert(*k);
-                }
-            }
+            out.extend(l.idx.keys_with(col));
         }
         out
     }

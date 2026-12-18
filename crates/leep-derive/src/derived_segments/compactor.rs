@@ -849,6 +849,10 @@ const CONTENT_LIVE_AGE: Duration = Duration::from_secs(3600);
 /// old version, a row sealed while live): after every walked one.
 const UNWALKED: u64 = 1 << 40;
 
+/// A run of the merged index, and the live segments whose keys it holds:
+/// slot, then the segment's place in the live list and the segment.
+type RunSlots<'a> = (&'a Arc<codec::RunKeys>, HashMap<u32, (u32, &'a Live)>);
+
 pub(crate) struct Pass<'a> {
     repo: &'a Repo,
     fam: &'static Family,
@@ -1642,7 +1646,7 @@ impl<'a> Pass<'a> {
                     continue;
                 }
                 for k in l.idx.keys_with(col) {
-                    if let Some(r) = rows.get_mut(k) {
+                    if let Some(r) = rows.get_mut(&k) {
                         if r.have & bit(col) != 0 && r.holder[slot(col)] == NONE {
                             r.holder[slot(col)] = i as u32;
                         }
@@ -1838,25 +1842,55 @@ impl<'a> Pass<'a> {
     /// The newest live segment holding each of `page`'s keys (ascending, as
     /// listed) for `col`, as its position in the live list: each segment's
     /// keys in the page's range are walked once, so a whole listing costs
-    /// about the sealed keys plus a few searches per page and segment.
+    /// about the sealed keys plus a few searches per page and segment. The
+    /// segments whose keys a run of the merged index holds are walked
+    /// through the run, once per run.
     fn page_holders(&self, page: &[Hash], col: u8) -> Vec<u32> {
         let mut out = vec![NONE; page.len()];
         let (Some(lo), Some(hi)) = (page.first(), page.last()) else {
             return out;
         };
-        for (i, s) in self.man.live.iter().enumerate().rev() {
+        let mut take = |j: usize, i: u32| {
+            if out[j] == NONE || i > out[j] {
+                out[j] = i;
+            }
+        };
+        // Per run: its slots, as their place in this pass's live list.
+        let mut runs: Vec<RunSlots<'_>> = Vec::new();
+        for (i, s) in self.man.live.iter().enumerate() {
             if !s.has(col) {
                 continue;
             }
             let Some(l) = self.segs.get(&s.index) else {
                 continue;
             };
+            if let Some((run, slot)) = l.idx.run_slot() {
+                match runs.iter_mut().find(|(r, _)| Arc::ptr_eq(r, run)) {
+                    Some((_, slots)) => {
+                        slots.insert(slot, (i as u32, &**l));
+                    }
+                    None => runs.push((run, HashMap::from([(slot, (i as u32, &**l))]))),
+                }
+                continue;
+            }
             let keys = l.idx.keys();
             let start = keys.partition_point(|k| k < lo);
             for k in keys[start..].iter().take_while(|k| *k <= hi) {
                 if let Ok(j) = page.binary_search(k) {
-                    if out[j] == NONE && l.idx.has(k, col) {
-                        out[j] = i as u32;
+                    if l.idx.has(k, col) {
+                        take(j, i as u32);
+                    }
+                }
+            }
+        }
+        for (run, slots) in runs {
+            for e in run.between(lo, hi) {
+                let Some(&(i, l)) = slots.get(&e.slot) else {
+                    continue;
+                };
+                if let Ok(j) = page.binary_search(&e.key) {
+                    if l.idx.locate_at(e.ord, col).is_some() {
+                        take(j, i);
                     }
                 }
             }
@@ -2486,7 +2520,7 @@ impl<'a> Pass<'a> {
                     .idx
                     .keys_with(codec::COL_TREE_TRIGRAMS)
                     .filter(|k| !live.live(k))
-                    .map(|k| (*k, 0))
+                    .map(|k| (k, 0))
                     .collect(),
             };
             if dead.is_empty() {

@@ -269,10 +269,12 @@ older than 60 s again before a miss is declared (with the miss, or in the
 same `get_derived_kinds` call, so statements per operation do not change).
 Those indexes are searched through one merged index per family
 (`derived_segments::merged`, in memory only): the few segments published
-since the last fold, then levelled runs of 16-byte entries, the newest
-copy chosen by each segment's place in the manifest, so a lookup costs
-about the same at 10,000 segments as at 10 and a publish about the new
-segment's size, amortized (PERFORMANCE.md, "Merged segment index").
+since the last fold, then levelled runs of 40-byte entries (the key, a
+slot, the key's ordinal), the newest copy chosen by each segment's place in
+the manifest, so a lookup costs about the same at 10,000 segments as at 10
+and a publish about the new segment's size, amortized (PERFORMANCE.md,
+"Merged segment index"). Keys are held once: a folded segment's index drops
+its own key arrays and reads its keys, by ordinal, from its run.
 A background compactor in the server (`--derived-segments off|build|retire`,
 default `build`) seals rows no live segment holds once 1,024 changesets are
 unsealed (or 64 after 10 quiet minutes), merges segments by tiers of four
