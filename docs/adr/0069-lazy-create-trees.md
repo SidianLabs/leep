@@ -281,7 +281,11 @@ builds create lazily, including those built with
 tests names the unscoped reads it reaches. Tests of eager layouts and read
 counts fail under it for that reason alone. `scripts/lazy-read-sweep.sh`
 sets it too, logging read sites instead of failing them (docs/OPERATIONS.md,
-"Lazy-read sweep").
+"Lazy-read sweep"). A site the sweep no longer finds has a scope; that the
+scope is complete is a matter of reading the code. For the land sites it
+was read: `walked_holder` derives each listed changeset's whole unstored
+chain, stack members' nodes included, and `reading_under` only extends an
+outer list, never narrows it.
 
 ## Consequences
 - A create writes no tree node: on the filesystem store, a create three
