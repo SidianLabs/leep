@@ -12,7 +12,8 @@ and the CLI. `/v1` only grows (FORMATS.md, rule 4).
 
 1. **Types in `leep-core/src/api.rs`:**
    - Add the request and response structs. Add the row to the endpoint table
-     in the module doc.
+     of its area (changesets and blobs, refs and lands, review, ...) in the
+     module doc.
    - New fields on existing types must be `Option` or `#[serde(default)]`.
    - Tagged result enums use `#[serde(tag = "status", rename_all = "snake_case")]`.
      This is allowed because API types are JSON-only and never persisted.
