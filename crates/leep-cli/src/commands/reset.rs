@@ -16,9 +16,11 @@ use crate::status::{status, Change};
 #[derive(Args, Debug)]
 pub struct ResetArgs {
     /// Revision to move the base to (default: the base's first parent, which
-    /// undoes the last commit and keeps its changes).
+    /// undoes the last commit and keeps its changes). Required with `--hard`.
     pub rev: Option<String>,
-    /// Also make the files match REV, discarding uncommitted changes.
+    /// Also make the files match REV, discarding uncommitted changes. Needs
+    /// a REV: the base to discard only the changes, its parent to undo the
+    /// last commit too.
     #[arg(long)]
     pub hard: bool,
     /// With `--hard`: allow it with uncommitted changes, and overwrite
@@ -40,18 +42,24 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
         .ok_or_else(|| CliError::user("nothing to reset: no commits yet"))?;
     let target = match args.rev.as_deref() {
         Some(r) => ctx.remote().resolve(r)?,
-        None => *ctx
-            .client
-            .get_changeset(&old)?
-            .changeset
-            .parents
-            .first()
-            .ok_or_else(|| {
+        None => {
+            let parent = ctx
+                .client
+                .get_changeset(&old)?
+                .changeset
+                .parents
+                .first()
+                .copied();
+            if args.hard {
+                return Err(hard_needs_rev(old, parent));
+            }
+            parent.ok_or_else(|| {
                 CliError::user(format!(
                     "{} has no parent to reset to; give a REV",
                     short(old)
                 ))
-            })?,
+            })?
+        }
     };
     // Resolves the content before anything changes: an unknown or broken REV
     // fails here.
@@ -101,6 +109,24 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
         after.entries.len(),
     )?;
     Ok(0)
+}
+
+/// `reset --hard` with no REV: in git that keeps the commit, here the
+/// default would also undo it, so the caller says which.
+fn hard_needs_rev(base: ChangesetId, parent: Option<ChangesetId>) -> CliError {
+    let mut msg = format!(
+        "reset --hard needs a REV, so that it never drops a commit unasked:\n  \
+         leep reset --hard {}    discard uncommitted changes, keep the last commit",
+        short(base)
+    );
+    if let Some(p) = parent {
+        msg.push_str(&format!(
+            "\n  leep reset --hard {}    undo the last commit too",
+            short(p)
+        ));
+    }
+    msg.push_str("\n(add --force if there are uncommitted changes)");
+    CliError::user(msg)
 }
 
 fn report(
