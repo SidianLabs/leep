@@ -293,8 +293,10 @@ impl Drop for Server {
         self.kill();
         // A failing test shows the server's side in CI, where the log file
         // is gone with the runner.
+        // Not eprintln!: a failed write would panic, and a panic in a drop
+        // during unwinding aborts the process.
         if std::thread::panicking() {
-            eprintln!("{}", log_tail(&self.log, LOG_TAIL_LINES));
+            let _ = writeln!(std::io::stderr(), "{}", log_tail(&self.log, LOG_TAIL_LINES));
         }
     }
 }

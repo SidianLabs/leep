@@ -369,9 +369,9 @@ where
 
 /// After `POST /v1/changesets` stored the changeset of `seed` as `id`: infer the creator's
 /// session from it (design D.2). Awaited, for at most [`CREATE_HOOK_BOUND`]
-/// (or what [`set_create_hook_bound`] set),
-/// so the session holds the changeset before its creator can land it: the
-/// land's own hook then finds it. The answer is the same either way; a slow
+/// or the bound [`set_create_hook_bound`] set, so the session holds the
+/// changeset before its creator can land it: the land's own hook then finds
+/// it. The answer is the same either way; a slow
 /// or failing store only costs the session this update. Answers the
 /// session's notices (ADR 0096), within their own bound, with the
 /// changeset's paths probed first.
@@ -657,6 +657,8 @@ mod tests {
             .into(),
         };
         let seed = SessionSeed::of(&cs).unwrap();
+        // No unit test sets the bound: it is process-wide.
+        assert_eq!(create_hook_bound(), CREATE_HOOK_BOUND);
         let started = tokio::time::Instant::now();
         let notices = after_create(&repo, seed, cs.id(), &None, &HeaderMap::new()).await;
         assert_eq!(started.elapsed(), CREATE_HOOK_BOUND);

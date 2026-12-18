@@ -568,7 +568,7 @@ struct Args {
     /// update before it answers without it (default 250ms). The end-to-end
     /// tests raise it, so a loaded machine cannot drop the update a test
     /// reads next.
-    #[arg(long, hide = true, value_parser = parse_interval)]
+    #[arg(long, hide = true, value_parser = parse_nonzero_interval)]
     debug_session_create_bound: Option<std::time::Duration>,
     /// Testing only: when the first search row retention pass runs after
     /// start (default 10 minutes, plus up to 5 of jitter).
@@ -1289,6 +1289,18 @@ fn parse_interval(s: &str) -> Result<std::time::Duration, String> {
         )),
         None => parse_grace(s),
     }
+}
+
+/// [`parse_interval`], refusing zero: for a bound that zero would turn into
+/// "give up at once".
+fn parse_nonzero_interval(s: &str) -> Result<std::time::Duration, String> {
+    let d = parse_interval(s)?;
+    if d.is_zero() {
+        return Err(format!(
+            "{s:?} is zero, which would drop every update; use e.g. 10s"
+        ));
+    }
+    Ok(d)
 }
 
 /// `--blob-fsync-window`: every upload with company may wait this long.
@@ -3619,6 +3631,25 @@ mod tests {
             .map(|e| e.to_string_lossy().into_owned())
             .collect();
         assert_eq!(listed, read, "{path} and the flags' variables differ");
+    }
+
+    /// The session create bound takes any positive duration and refuses
+    /// zero, which would drop every session update.
+    #[test]
+    fn debug_session_create_bound_refuses_zero() {
+        let a = parse_args(["leep-server"]).unwrap();
+        assert_eq!(a.debug_session_create_bound, None);
+        let a = parse_args(["leep-server", "--debug-session-create-bound", "10s"]).unwrap();
+        assert_eq!(
+            a.debug_session_create_bound,
+            Some(std::time::Duration::from_secs(10))
+        );
+        for zero in ["0", "0ms", "0s"] {
+            let e = parse_args(["leep-server", "--debug-session-create-bound", zero])
+                .err()
+                .unwrap_or_else(|| panic!("{zero} accepted"));
+            assert_eq!(e.kind(), clap::error::ErrorKind::ValueValidation, "{zero}");
+        }
     }
 
     /// Unset, `small` and `quick` keep retiring at once; set, it wins, and
