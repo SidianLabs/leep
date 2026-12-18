@@ -161,16 +161,18 @@ jobs:
             awk '{ printf "%s%s", (NR > 1 ? "%0A" : "::error::"), $0 } END { print "" }' || true
 
   # The ratio bench (ADR 0081; docs/PERFORMANCE.md, "Ratio bench in CI"):
-  # the merge base's server and this change's, built on one runner and run
+  # the base's server and this change's, built on one runner and run
   # in turn (A B A B) under a short land bench and a 200-agent swarm.
   # Counts gate hard; wall-time ratios only on collapses, and a check whose
   # two A runs disagree is reported inconclusive, not failed. The per-flow
   # operation budgets in `cargo test` are the primary guard; this catches
   # what only a real server and Postgres show. Its own runner, so it adds
-  # no time to `test`.
+  # no time to `test`. The base is a pull request's merge base, or for a
+  # push to main the main it moved from (HEAD^), so a change that landed
+  # without a pull request is still measured. docker builds on the same.
   perf:
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     timeout-minutes: 60
     services:
       postgres:
@@ -194,9 +196,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/perf/pr"
           cp target/release/leep-{server,land-bench,swarm,perf-compare} "$RUNNER_TEMP/perf/pr/"
       # The same target directory: dependencies build once for both.
-      - name: Build the merge base
+      - name: Build the base
         run: |
-          base=$(git merge-base HEAD "origin/${{ github.base_ref }}")
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            base=$(git merge-base HEAD "origin/${{ github.base_ref }}")
+          else
+            base=$(git rev-parse HEAD^)
+          fi
           git worktree add "$RUNNER_TEMP/perf/base-src" "$base"
           (cd "$RUNNER_TEMP/perf/base-src" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --release -p leep-server)
           mkdir -p "$RUNNER_TEMP/perf/base"
@@ -211,7 +217,7 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     steps:
       - uses: actions/checkout@v7
       - run: docker build .

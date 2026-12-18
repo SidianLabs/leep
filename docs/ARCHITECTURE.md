@@ -1730,8 +1730,9 @@ Performance is guarded by counts rather than wall time
 store calls, and of calls in flight at once overall, per lane and per
 concurrent flow, checked in `cargo test` over memory stores
 (`leep-derive/src/budget_tests.rs`); a gain of more than 20% must be
-written into the budget. On pull requests a `perf` job runs the merge
-base's server and the change's in turn on one runner and fails on counts
+written into the budget. On pull requests and on each push to `main` a
+`perf` job runs the base's server (the merge base, or `HEAD^` on `main`) and
+the change's in turn on one runner and fails on counts
 (lands not admitted, 409s, CAS losses, shed reads, pool connections,
 statements per land) and on collapses of throughput or p99.
 

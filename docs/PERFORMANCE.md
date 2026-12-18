@@ -93,8 +93,10 @@ in flight: 5 is over its budget of 4`). The land-only bench gained from both.
 
 ### Ratio bench in CI
 
-The `perf` job builds the merge base's `leep-server` and the change's on
-one runner and runs `scripts/perf-ratio.sh`: each server in turn, A B A B,
+The `perf` job runs on pull requests and on each push to `main`. It builds
+the base's `leep-server` and the change's on one runner (the base is a pull
+request's merge base, or for a push to `main` the `main` it moved from,
+`HEAD^`) and runs `scripts/perf-ratio.sh`: each server in turn, A B A B,
 on a fresh database, pinned to CPUs 0-1 with the generators on 2-3, under
 
 - `leep-land-bench --agents 32 --duration 8 --files 2`, and
