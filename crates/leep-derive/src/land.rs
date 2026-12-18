@@ -21,6 +21,7 @@ use tokio::sync::oneshot;
 use crate::changeset_gc::RescueBy;
 use crate::land_fast::{ConflictPolicy, Lookup, WriteMap};
 use crate::land_stage::Staging;
+use crate::squash_of::StackSquashes;
 use crate::text_merge::MergeWork;
 use crate::Repo;
 
@@ -1412,49 +1413,62 @@ impl Repo {
                 }
                 let repo = staging.repo(&l.q.repo);
                 let fast = self.land_fast_path.then_some(&writes);
-                let step = match recorded_step(&l.q, &recorded, attempt) {
-                    Some(step) => step,
-                    None if fenced => match self.rescue_land(l.q.cs, start).await {
-                        Ok(()) => {
-                            repo.land_step(
-                                l.q.cs,
-                                l.q.create,
-                                head,
-                                target_ref,
-                                attempt,
-                                &mut l.checked,
-                                &mut origins,
-                                fast,
-                                started + REPLAY_BUDGET,
-                            )
-                            .await
+                // The batch's changesets and the head it started from, this
+                // land's own first: the trees its replay and staging read are
+                // theirs, or copies the staging holds (ADR 0069 section 5).
+                let scope: Vec<ChangesetId> = std::iter::once(l.q.cs)
+                    .chain(start)
+                    .chain(ids.iter().copied().filter(|id| *id != l.q.cs))
+                    .collect();
+                let step = Repo::under(
+                    &scope,
+                    Box::pin(async {
+                        let step = match recorded_step(&l.q, &recorded, attempt) {
+                            Some(step) => step,
+                            None if fenced => match self.rescue_land(l.q.cs, start).await {
+                                Ok(()) => {
+                                    repo.land_step(
+                                        l.q.cs,
+                                        l.q.create,
+                                        head,
+                                        target_ref,
+                                        attempt,
+                                        &mut l.checked,
+                                        &mut origins,
+                                        fast,
+                                        started + REPLAY_BUDGET,
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            },
+                            None => {
+                                repo.land_step(
+                                    l.q.cs,
+                                    l.q.create,
+                                    head,
+                                    target_ref,
+                                    attempt,
+                                    &mut l.checked,
+                                    &mut origins,
+                                    fast,
+                                    started + REPLAY_BUDGET,
+                                )
+                                .await
+                            }
+                        };
+                        // The ref moves to the changeset itself: store its tree if
+                        // its create left it out (ADR 0069).
+                        match step {
+                            Ok(Step::Move(new)) if new == l.q.cs => staging
+                                .stage_tree(&repo, new)
+                                .await
+                                .map(|()| Step::Move(new)),
+                            s => s,
                         }
-                        Err(e) => Err(e),
-                    },
-                    None => {
-                        repo.land_step(
-                            l.q.cs,
-                            l.q.create,
-                            head,
-                            target_ref,
-                            attempt,
-                            &mut l.checked,
-                            &mut origins,
-                            fast,
-                            started + REPLAY_BUDGET,
-                        )
-                        .await
-                    }
-                };
-                // The ref moves to the changeset itself: store its tree if
-                // its create left it out (ADR 0069).
-                let step = match step {
-                    Ok(Step::Move(new)) if new == l.q.cs => staging
-                        .stage_tree(&repo, new)
-                        .await
-                        .map(|()| Step::Move(new)),
-                    s => s,
-                };
+                    }),
+                )
+                .await;
                 match step {
                     Ok(Step::Move(new)) => {
                         // A duplicate later in the batch answers with this.
@@ -2408,6 +2422,7 @@ impl Repo {
         self.note_lookup(stack[0], Lookup::Hit);
         let mut onto = head;
         let mut pairs = Vec::with_capacity(stack.len());
+        let mut squashes = StackSquashes::new(stack);
         for (&id, c) in stack.iter().zip(members).rev() {
             deadline.check()?;
             let parent = c.parents[0];
@@ -2420,7 +2435,8 @@ impl Repo {
             self.rescue_changesets(&[id, onto], RescueBy::Create)
                 .await?;
             let changes = self.effective_changes(parent, &c.changes).await?;
-            let copy = self.rebased_copy(id, onto, changes).await?;
+            let squash = squashes.get(self, id).await?;
+            let copy = self.rebased_copy(id, onto, changes, squash).await?;
             pairs.push((id, copy));
             onto = copy;
         }
@@ -2481,9 +2497,13 @@ impl Repo {
         }
         let mut onto = head;
         let mut pairs = Vec::with_capacity(stack.len());
+        let mut squashes = StackSquashes::new(stack);
         for &id in stack.iter().rev() {
             deadline.check()?;
-            match self.rebase_as(id, onto, policy, &work).await? {
+            match self
+                .rebase_in(id, onto, policy, &work, &mut squashes)
+                .await?
+            {
                 RebaseResponse::Rebased { id: copy } => {
                     pairs.push((id, copy));
                     onto = copy;
@@ -2495,7 +2515,8 @@ impl Repo {
                         // as a whole merges cleanly (`head` already has what
                         // the stack ends with). Land the stack as one copy of
                         // `cs`; an empty change is a legitimate copy.
-                        let copy = self.rebased_copy(cs, head, m.changes).await?;
+                        let squash = squashes.get(self, cs).await?;
+                        let copy = self.rebased_copy(cs, head, m.changes, squash).await?;
                         return Ok(Ok(vec![(cs, copy)]));
                     }
                     debug_assert!(!m.conflicts.is_empty());

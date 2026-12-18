@@ -451,6 +451,17 @@ impl MetaStore for BatchedMeta {
             .await
     }
 
+    async fn put_changesets_with_derived_if_new(
+        &self,
+        changesets: &[Changeset],
+        rows: &[DerivedRow],
+        if_new: &[(ChangesetId, DerivedRow)],
+    ) -> Result<Vec<ChangesetId>> {
+        self.inner
+            .put_changesets_with_derived_if_new(changesets, rows, if_new)
+            .await
+    }
+
     async fn schema_version(&self) -> Result<Option<u64>> {
         self.inner.schema_version().await
     }

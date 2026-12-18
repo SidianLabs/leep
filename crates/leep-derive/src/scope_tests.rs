@@ -515,3 +515,108 @@ async fn nested_root_derivations_stop_at_the_bound_naming_the_repair() {
         "{err:?}"
     );
 }
+
+/// The lands' answers, which must all be `Landed`, and whether each was
+/// rebased.
+fn landed(resp: leep_core::api::LandResponse) -> bool {
+    match resp {
+        leep_core::api::LandResponse::Landed { rebased, .. } => rebased,
+        other => panic!("not landed: {other:?}"),
+    }
+}
+
+/// Site 7: a land that moves a ref to a changeset as it is stores the tree
+/// its create left out, reading it from the parent's.
+#[tokio::test]
+async fn a_fast_forward_stages_an_unstored_tree_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let id = commit(&r, base, &[("a/b/c/g", Some("line g\n"))]).await;
+    let f = strict(&blobs, &r);
+    assert!(!landed(f.land(id, "main").await.unwrap()));
+    let root = r.root_tree(id).await.unwrap();
+    assert!(r.read_tree_stored_opt(root).await.unwrap().is_some());
+}
+
+/// Site 8: the fast path copies each member of a stack with its own
+/// changes, less those its parent already had, read from the parent's
+/// unstored tree.
+#[tokio::test]
+async fn a_fast_replay_reads_unstored_members_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let other = commit(&r, base, &[("s/t/u/w", Some("line w\n"))]).await;
+    // Stored, so its own land is site 7's and not this test's.
+    assert!(r.materialize_tree(other).await.unwrap());
+    let c1 = commit(&r, base, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    // The second member repeats a file its parent has: a change of nothing.
+    let c2 = commit(
+        &r,
+        c1,
+        &[
+            ("a/b/c/f", Some("line f\nline 2\n")),
+            ("a/k/m/n", Some("line n\nline 2\n")),
+        ],
+    )
+    .await;
+    let f = strict(&blobs, &r);
+    assert!(!landed(f.land(other, "main").await.unwrap()));
+    assert!(landed(f.land(c2, "main").await.unwrap()));
+    let lookups = f.land_queues.lookups.lock().unwrap().clone();
+    assert_eq!(
+        lookups.last().map(|(_, l)| *l),
+        Some(crate::land_fast::Lookup::Hit),
+        "{lookups:?}"
+    );
+    let head = r.meta().get_ref("main").await.unwrap().unwrap();
+    let (_, data) = r.read_file(head, &rp("a/k/m/n")).await.unwrap().unwrap();
+    assert_eq!(&data[..], b"line n\nline 2\n");
+    let (_, data) = r.read_file(head, &rp("s/t/u/w")).await.unwrap().unwrap();
+    assert_eq!(&data[..], b"line w\n");
+}
+
+/// Site 9: the slow path merges each member onto the head, reading the
+/// head's tree only at the member's paths (the restricted merge).
+#[tokio::test]
+async fn a_slow_replay_merges_unstored_members_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let other = commit(&r, base, &[("a/b/c/f", Some("line 0\nline f\n"))]).await;
+    // Stored, so its own land is site 7's and not this test's.
+    assert!(r.materialize_tree(other).await.unwrap());
+    let c1 = commit(&r, base, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    let c2 = commit(&r, c1, &[("a/k/m/n", Some("line n\nline 2\n"))]).await;
+    let f = strict(&blobs, &r).with_land_fast_path(false);
+    assert!(!landed(f.land(other, "main").await.unwrap()));
+    assert!(landed(f.land(c2, "main").await.unwrap()));
+    let head = r.meta().get_ref("main").await.unwrap().unwrap();
+    let (_, data) = r.read_file(head, &rp("a/b/c/f")).await.unwrap().unwrap();
+    assert_eq!(&data[..], b"line 0\nline f\nline 2\n");
+}
+
+/// Site 7 in a batch: lands queued together replay and stage under the
+/// batch's changesets, each its own first.
+#[tokio::test]
+async fn a_batch_of_unstored_lands_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let ids = [
+        commit(&r, base, &[("a/b/c/g", Some("line g\n"))]).await,
+        commit(&r, base, &[("a/k/m/x", Some("line x\n"))]).await,
+        commit(&r, base, &[("s/t/u/y", Some("line y\n"))]).await,
+    ];
+    let f = strict(&blobs, &r);
+    // Spawned before the leader runs, so it takes them as one batch.
+    let tasks: Vec<_> = ids
+        .iter()
+        .map(|&id| {
+            let f = f.clone();
+            tokio::spawn(async move { f.land(id, "main").await })
+        })
+        .collect();
+    for t in tasks {
+        landed(t.await.unwrap().unwrap());
+    }
+    let batches = f.land_queues.batches.lock().unwrap().clone();
+    assert!(batches.iter().any(|b| b.len() > 1), "{batches:?}");
+    let head = r.meta().get_ref("main").await.unwrap().unwrap();
+    for p in ["a/b/c/g", "a/k/m/x", "s/t/u/y"] {
+        assert!(r.read_file(head, &rp(p)).await.unwrap().is_some(), "{p}");
+    }
+}

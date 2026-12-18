@@ -466,7 +466,12 @@ impl Repo {
     /// whose tree is not stored, derived here, if one holds `tree`. Each
     /// changeset is tried at most once per call (`tried`), and only a chain
     /// actually derived goes into `chains`, which the origin path reads as
-    /// "derived".
+    /// "derived". The list is tried in order: first holder, first error. A
+    /// changeset that cannot hold the node is skipped, but a real error (a
+    /// corrupt node, a failing store) from one ends the walk before a later
+    /// changeset that holds the node is tried. `chains` and `tried` last
+    /// one `lazy_nodes` call, so each read that misses derives the list's
+    /// unstored trees again.
     async fn walked_holder(
         &self,
         tree: Hash,
@@ -864,13 +869,20 @@ impl Repo {
     }
 
     /// `id`'s tree nodes the store lacks, children before parents (the root
-    /// last). Empty when its tree is stored (its root node present).
+    /// last). Empty when its tree is stored (its root node present). Read
+    /// under `id`, which can derive any of them again.
     pub(crate) async fn unstored_tree(
         &self,
         id: ChangesetId,
     ) -> Result<Vec<(Hash, Bytes, Arc<TreeNode>)>> {
-        let root = self.root_tree(id).await?;
-        self.unstored_closure(vec![root], &HashMap::new()).await
+        Repo::under(
+            &[id],
+            Box::pin(async {
+                let root = self.root_tree(id).await?;
+                self.unstored_closure(vec![root], &HashMap::new()).await
+            }),
+        )
+        .await
     }
 
     /// Whether the tree with root `root` is stored: one read, none for the
