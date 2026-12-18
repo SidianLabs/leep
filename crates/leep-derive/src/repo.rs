@@ -1122,16 +1122,6 @@ impl Repo {
             .await
     }
 
-    /// [`Repo::store_server_changeset`] writing `rows` with the changeset, as
-    /// in [`Repo::create_changeset_with_rows`].
-    pub(crate) async fn store_server_changeset_with_rows(
-        &self,
-        cs: Changeset,
-        rows: Vec<DerivedRow>,
-    ) -> Result<ChangesetId> {
-        self.store_changeset(cs, false, rows, Vec::new()).await
-    }
-
     /// Validate `cs`, build its tree, and store it with its root tree,
     /// generation and skiplist rows and `extra` in one write (ADR 0031). What
     /// it reads first (parents, their rows, blob condemnations) is read in two

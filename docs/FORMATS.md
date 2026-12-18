@@ -42,6 +42,7 @@ skill.
 | derived `created-by-v1` | — | `MetaStore.derived`, key = changeset id, value = postcard `CreatedBy { principal: String, timestamp: i64 }` (`leep_core::review_request`): the token that first stored the changeset and when, by the server's clock; written by `POST /v1/changesets` with authentication only in the store write that inserts the changeset, never for one already stored, never replaced (ADR 0086) |
 | derived `check-v1` | — | `MetaStore.derived`, key = `Hash::of_object("check", changeset_id ‖ check name utf-8)`, value = postcard `Check { check: String, outcome: Outcome, by: String, url: String, summary: String, timestamp: i64 }` (`leep_core::check`); `Outcome` is `Pass` (variant 0) or `Fail` (variant 1), append only; the newest result of one check on one changeset, last write wins; `by` is the posting token, never a body field (ADR 0091) |
 | derived `rebased-origin-v1` | — | `MetaStore.derived`, key = rebased copy id, value = 32 raw bytes (id it was rebased from); written by `Repo::rebase` |
+| derived `squash-of-v1` | — | `MetaStore.derived`, key = squash id, value = postcard `SquashOf { tip: ChangesetId, holds: Vec<ChangesetId> }` (`leep_core::squash_of`): the review ref tip T whose tree the squash has, and T with its ancestors that the squash's parent lacks, newest first, then the ids in the rows of squashes among them (at most 1,000, T first); written only in the store write that first stores the squash, for a `POST /v1/changesets?squash_of=T` claim the server checked, and for the copy a land rebases it into; never for a changeset already stored, never replaced, no backfill (ADR 0129) |
 | derived `blob-claim-v1` | — | `MetaStore.derived`, key = blob hash, value = unix seconds as 8-byte big-endian `i64`; deleted by `gc condemn` once older than its grace plus fence (ADR 0012, "Pruning claims") |
 | derived `blob-condemned-v1` | — | `MetaStore.derived`, key = blob hash, value = condemnation time, unix seconds as 8-byte big-endian `i64`, from the GC host's clock |
 | derived `blob-rescue-v1` | — | `MetaStore.derived`, key = blob hash, value = the condemnation time the writer observed, 8-byte big-endian `i64` |
@@ -905,7 +906,11 @@ No changeset, tree or hash changed. Added:
   `put_changeset_with_derived_if_new(cs, rows, if_new) -> bool`, which
   writes `if_new` only in the store write that inserts the changeset
   (the default refuses `if_new` rows), checked by
-  `check_insert_once_contract`, which `check_meta_store_contract` includes. A
+  `check_insert_once_contract`, which `check_meta_store_contract` includes;
+  and `put_changesets_with_derived_if_new(changesets, rows, if_new) ->
+  inserted ids`, the same rule for a batch, each `if_new` row paired with
+  the changeset whose insert it waits on (ADR 0129; a land batch's rebased
+  copies of a squash), checked by the same contract. A
   request needs its target ref to exist (or a land policy to cover it), and a
   requester may have at most 100 open (`too_many_review_requests`).
 - The derived kind `created-by-v1` (table above), an attestation for verify

@@ -431,3 +431,40 @@ fn a_squash_can_be_signed() {
     let signed = env.mock.data.lock().unwrap().signatures[0].0;
     assert_eq!(env.head("main"), signed);
 }
+
+/// What a squash holds (ADR 0129): the squash claims the branch's tip, and
+/// whatever the server does with the claim, the branch lands; the user is
+/// told when the claim was not kept.
+#[test]
+fn a_squash_claims_its_tip_and_lands_whatever_the_server_does_with_it() {
+    for (server, note) in [
+        (Some(true), None),
+        (None, Some("the server does not record what a squash holds")),
+        (
+            Some(false),
+            Some("the server did not record what the squash holds"),
+        ),
+    ] {
+        let env = Env::new();
+        env.mock.data.lock().unwrap().squash_claims = server;
+        env.write("new.txt", "n\n");
+        let tip = env.commit("one");
+        let out = env.run(&SQUASH);
+        let err = text(&out.stderr);
+        assert!(out.status.success(), "{server:?}: {err}");
+        let landed = env.head("main");
+        assert_eq!(env.files(landed), env.files(tip), "{server:?}");
+        let d = env.mock.data.lock().unwrap();
+        // An old server never saw the claim; the others saw it once.
+        let want = if server.is_some() { vec![tip] } else { vec![] };
+        assert_eq!(d.claims, want, "{server:?}");
+        match note {
+            Some(n) => assert!(
+                err.contains(n)
+                    && err.contains("may conflict with this squash when it merges main"),
+                "{server:?}: {err}"
+            ),
+            None => assert!(!err.contains("note:"), "{server:?}: {err}"),
+        }
+    }
+}

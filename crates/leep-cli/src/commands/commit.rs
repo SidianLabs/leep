@@ -248,6 +248,7 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
         print_json(&leep_core::api::CreateChangesetResponse {
             id,
             notices: vec![],
+            squash_of: None,
         })?;
     } else {
         let summary = format!(

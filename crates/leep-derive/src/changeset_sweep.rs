@@ -673,6 +673,7 @@ fn keep_ancestors(
 const WRITTEN_WITH_CHANGESET: &[&str] = &[
     crate::signatures::REBASED_ORIGIN_KIND,
     leep_core::review_request::CREATED_BY_KIND,
+    leep_core::squash_of::SQUASH_OF_KIND,
 ];
 
 /// After the index fence, remove the per-changeset rows of every deleted

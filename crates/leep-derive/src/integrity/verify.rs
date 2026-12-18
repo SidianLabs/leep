@@ -24,6 +24,7 @@ use leep_core::review::{
 };
 use leep_core::review_request::{CreatedBy, CREATED_BY_KIND};
 use leep_core::signature::{key_id as signature_key_id, Signature, SIGNATURE_KIND};
+use leep_core::squash_of::{SquashOf, MAX_SQUASH_HOLDS, SQUASH_OF_KIND};
 use leep_core::{
     BlobStore, Changeset, ChangesetId, Error, FileChange, Hash, MetaStore, RepoPath, Result,
     TreeEntry, TreeNode,
@@ -1373,6 +1374,33 @@ impl Verifier<'_> {
                             CREATED_BY_KIND,
                             &key,
                             format!("created-by row {key} does not decode: {e}"),
+                        );
+                    }
+                }
+                self.tick();
+            }
+        }
+        if self.has(SQUASH_OF_KIND) {
+            let mut scan = RowScan::new(SQUASH_OF_KIND, full, self.opts.sample);
+            while let Some(page) = scan.next(&*meta).await? {
+                for (key, value) in page {
+                    self.kstats(SQUASH_OF_KIND).checked += 1;
+                    let bad = match SquashOf::decode(&value) {
+                        Err(e) => Some(format!("does not decode: {e}")),
+                        Ok(row) if row.holds.first() != Some(&row.tip) => {
+                            Some("does not list its tip first".to_string())
+                        }
+                        Ok(row) if row.holds.len() > MAX_SQUASH_HOLDS => Some(format!(
+                            "lists {} ids, more than {MAX_SQUASH_HOLDS}",
+                            row.holds.len()
+                        )),
+                        Ok(_) => None,
+                    };
+                    if let Some(why) = bad {
+                        self.attestation_problem(
+                            SQUASH_OF_KIND,
+                            &key,
+                            format!("squash-of row {key} {why}"),
                         );
                     }
                 }
