@@ -576,13 +576,14 @@ fn plan_file(
         .or(old.as_ref().map(|(_, k)| *k))
         .unwrap_or(FileKind::Regular);
     if let Some((_, now)) = &old {
-        // git writes a symlink that becomes a file (or back) as a deletion
-        // and an addition; a mode line saying it would keep the link's
-        // target as the file's content.
-        if (*now == FileKind::Symlink) != (kind == FileKind::Symlink) {
+        // A symlink that becomes a file (or back) with no content in the
+        // block would keep the link's target as the file's content. git
+        // writes it as a deletion and an addition, leep with the content.
+        let content = !p.hunks.is_empty() || p.binary.is_some();
+        if (*now == FileKind::Symlink) != (kind == FileKind::Symlink) && !content {
             return Err(CliError::user(format!(
                 "{name}: the patch changes a symlink into a file or a file into a \
-                 symlink with a mode line; git writes that as a deletion and an addition"
+                 symlink with a mode line and no content"
             )));
         }
         // The mode the patch says the file had must be the one it has.

@@ -366,7 +366,14 @@ fn git_patches(a: &Tree, b: &Tree) -> Vec<(&'static str, Vec<u8>)> {
         ("git diff", &["diff", "--cached", "-M"]),
         (
             "git diff --binary, diff.mnemonicPrefix",
-            &["-c", "diff.mnemonicPrefix=true", "diff", "--cached", "-M", "--binary"],
+            &[
+                "-c",
+                "diff.mnemonicPrefix=true",
+                "diff",
+                "--cached",
+                "-M",
+                "--binary",
+            ],
         ),
     ] {
         out.push((what, git(r, args).stdout));
@@ -462,8 +469,16 @@ fn case(mock: &Mock, seed: u64, with_git: bool, tally: &mut Tally) {
                 t.0 += 1;
             } else {
                 let msg = say(&format!("{what} ({how})"), bad.as_bytes(), &out);
-                assert_eq!(out.status.code(), Some(1), "{msg}");
-                assert_eq!(wc.tree(), a, "{msg}");
+                match out.status.code() {
+                    Some(1) => assert_eq!(wc.tree(), a, "{msg}"),
+                    // A file kept as it is, named in the report: told, not
+                    // silent.
+                    Some(5) => {
+                        let said = String::from_utf8_lossy(&out.stdout);
+                        assert!(said.contains("kept as it is"), "{msg}");
+                    }
+                    _ => panic!("{msg}"),
+                }
                 t.1 += 1;
             }
         }
@@ -521,7 +536,8 @@ fn mutate(rng: &mut Rng, patch: &str) -> Option<(String, String)> {
                     "+++ /dev/null\n".to_string()
                 }
             } else if l.starts_with("rename ") || l.starts_with("new file") {
-                l.replacen("mode 100644", "mode 100755", 1).replacen(" to ", " to z", 1)
+                l.replacen("mode 100644", "mode 100755", 1)
+                    .replacen(" to ", " to z", 1)
             } else {
                 l.replacen("100644", "100755", 1)
                     .replacen("100755\n", "100644\n", 1)
@@ -530,7 +546,9 @@ fn mutate(rng: &mut Rng, patch: &str) -> Option<(String, String)> {
             out[i] = new;
         }
         _ => {
-            let l = out[at].replacen("diff --git a/", "diff --git i/", 1).replacen(" b/", " w/", 1);
+            let l = out[at]
+                .replacen("diff --git a/", "diff --git i/", 1)
+                .replacen(" b/", " w/", 1);
             how = format!("changed the prefixes: {}", l.trim_end());
             out[at] = l;
         }
@@ -560,7 +578,10 @@ fn patches_of_random_trees_apply_exactly_or_not_at_all() {
         let required = ["CI", "LEEP_TEST_REQUIRE_GIT"]
             .iter()
             .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0"));
-        assert!(!required, "git is not on PATH, and CI or LEEP_TEST_REQUIRE_GIT is set");
+        assert!(
+            !required,
+            "git is not on PATH, and CI or LEEP_TEST_REQUIRE_GIT is set"
+        );
         eprintln!("git not found: only leep's own patches are checked");
     }
     let mut tally = Tally::new();

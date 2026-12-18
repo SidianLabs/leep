@@ -796,15 +796,24 @@ fn a_patch_that_says_two_things_or_the_wrong_mode_changes_nothing() {
             "diff --git i/a.txt w/a.txt\n--- i/a.txt\n+++ w/a.txt\n@@ -1 +1 @@\n-one\n+ONE\n",
             "default prefixes",
         ),
-        (
-            "diff --git a/run.sh b/run.sh\nold mode 100755\nnew mode 100644\n",
-            "its mode is 100644, not the 100755",
-        ),
     ] {
         let err = refused(&b.apply(text, &[]));
         assert!(err.contains(want), "{text}: {err}");
         assert_eq!(b.tree(), before);
     }
+    // A mode the file does not have keeps it as it is, as a content that
+    // differs does.
+    let out = b.apply(
+        "diff --git a/run.sh b/run.sh\nold mode 100755\nnew mode 100644\n",
+        &[],
+    );
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert!(
+        said.contains("its mode is 100644, not the 100755"),
+        "{said}"
+    );
+    assert_eq!(b.tree(), before);
 }
 
 #[cfg(unix)]

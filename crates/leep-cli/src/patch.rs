@@ -125,7 +125,13 @@ impl FilePatch {
     }
 
     /// Claims for both sides from a pair of paths, `None` being absent.
-    fn claim_pair(&mut self, old: &Option<String>, new: &Option<String>, line: usize, what: &'static str) {
+    fn claim_pair(
+        &mut self,
+        old: &Option<String>,
+        new: &Option<String>,
+        line: usize,
+        what: &'static str,
+    ) {
         for (is_old, p) in [(true, old), (false, new)] {
             let said = p.clone().map_or(Said::Absent, Said::Path);
             self.claim(is_old, said, line, what);
@@ -730,7 +736,10 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             }
             open = true;
             let p = out.last_mut().unwrap();
-            p.claim(true, Said::Path(path.to_string()), n, "mode change");
+            // After `renamed:` it names the new path; on its own, both.
+            if !reuse {
+                p.claim(true, Said::Path(path.to_string()), n, "mode change");
+            }
             p.claim(false, Said::Path(path.to_string()), n, "mode change");
             p.old_kind = kind_of_name(o);
             p.new_kind = kind_of_name(k);
@@ -906,7 +915,12 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
                 ));
             }
             p.claim(true, old.clone().map_or(Said::Absent, Said::Path), n, "---");
-            p.claim(false, new.clone().map_or(Said::Absent, Said::Path), n + 1, "+++");
+            p.claim(
+                false,
+                new.clone().map_or(Said::Absent, Said::Path),
+                n + 1,
+                "+++",
+            );
             if !(reuse && p.named) {
                 p.old_path = old;
                 p.new_path = new;
@@ -2007,7 +2021,11 @@ diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
             .unwrap_err()
             .to_string();
         assert!(e.contains("ambiguously"), "{e}");
-        let p = one("diff --git a/x b/y b/z\n--- a/x b/y\n+++ b/z\n@@ -1 +1 @@\n-a\n+b\n");
+        // Read from `---`/`+++`, which name two paths and no rename.
+        let e = err("diff --git a/x b/y b/z\n--- a/x b/y\n+++ b/z\n@@ -1 +1 @@\n-a\n+b\n");
+        assert!(e.contains("no rename"), "{e}");
+        let p = one("diff --git a/x b/y b/z\nrename from x b/y\nrename to z\n\
+             --- a/x b/y\n+++ b/z\n@@ -1 +1 @@\n-a\n+b\n");
         assert_eq!(
             (p.old_path.as_deref(), p.new_path.as_deref()),
             (Some("x b/y"), Some("z"))
@@ -2110,10 +2128,10 @@ diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
              rename from b/a/x\nrename to \"back\\\\slash\"\n",
         );
         assert_eq!(both(&p), (Some("b/a/x".into()), Some("back\\slash".into())));
-        let p = one("diff --git a/p q \"b/r\\ts\"\nold mode 100644\nnew mode 100755\n");
+        let p = one("diff --git a/p q \"b/r\\ts\"\nrename from p q\nrename to \"r\\ts\"\n");
         assert_eq!(both(&p), (Some("p q".into()), Some("r\ts".into())));
         // A ` "` inside the first path is not where it splits.
-        let p = one("diff --git a/u \"v \"b/w\"\nold mode 100644\nnew mode 100755\n");
+        let p = one("diff --git a/u \"v \"b/w\"\nrename from u \"v\nrename to w\n");
         assert_eq!(both(&p), (Some("u \"v".into()), Some("w".into())));
         assert!(!whole_quoted("\"x\" \"y\""));
         assert!(!whole_quoted("\"x\\q\""));
@@ -2233,7 +2251,12 @@ diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
 
     #[test]
     fn a_header_line_that_says_something_before_the_first_block_is_refused() {
-        for h in ["rename to x", "new mode 100644", "new file mode 100755", "similarity index 9%"] {
+        for h in [
+            "rename to x",
+            "new mode 100644",
+            "new file mode 100755",
+            "similarity index 9%",
+        ] {
             let e = err(&format!("{h}\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+b\n"));
             assert!(e.contains("outside a file block"), "{h}: {e}");
         }
@@ -2308,7 +2331,8 @@ diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
         assert_eq!(both(&p), (None, Some("x".into())));
         let p = one("diff --git a/a b/x\nsimilarity index 90%\nrename from a\nrename to x\n--- a/a\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
         assert_eq!(both(&p), (Some("a".into()), Some("x".into())));
-        let p = one("diff --git x x\nnew file mode 100644\n--- /dev/null\n+++ x\n@@ -0,0 +1 @@\n+a\n");
+        let p =
+            one("diff --git x x\nnew file mode 100644\n--- /dev/null\n+++ x\n@@ -0,0 +1 @@\n+a\n");
         assert_eq!(both(&p), (None, Some("x".into())));
     }
 
