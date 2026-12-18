@@ -787,7 +787,7 @@ what lands. Before anything is made, it refuses:
 | The branch has commits this copy lacks | 1 | `leep sync`, look at them |
 | With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
 | The target has moved, and the two have merged each other, or the branch has more than 64 changesets | 5 | the same; the branch's own changes cannot be told from the target's |
-| The branch changes no file | 6 | nothing to land |
+| The branch changes no file, and its head is not on the target | 6 | nothing to land |
 
 Then it compares the new changeset with the branch's head, and lands it only
 if no file differs.
@@ -808,6 +808,16 @@ if no file differs.
 - **Running it again** is safe. After a lost answer it sends the same land
   again, which cannot land twice; after a refusal for review it uses the same
   changeset, as long as the branch, the target and the message are the same.
+- **Already landed.** When the target already has every file the branch
+  changes as the branch's head has it (the squash landed, or the branch
+  landed commit by commit), nothing is made or moved, and it exits 0 with
+  `nothing to land: BRANCH is already on TARGET as ID`. `ID` is the
+  changeset that put the files there, looked for among the target's last 200
+  changesets; when it is not found the line ends at the target's name. This
+  holds with `--exact` too. `--json` prints the land's answer with `landed`
+  the target's head, `attempts` 0, and an added
+  `nothing_to_land: {landed_as}` (`null` when not found). A branch only part
+  of which is on the target lands the rest.
 - **Reviews do not carry over.** The changeset is new, and it does not name
   the ones it replaces. On a ref that requires reviews, have the squash
   itself approved; the refusal prints its id.
