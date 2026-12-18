@@ -8,12 +8,14 @@ use bytes::Bytes;
 use leep_core::agent::Grants;
 use leep_core::api::{Conflict, DiffEntry, FileInfo, MergeRequest, MergeResponse, RebaseResponse};
 use leep_core::changeset::EXTRA_REBASED_FROM;
+use leep_core::squash_of::SquashOf;
 use leep_core::{
     Changeset, ChangesetId, Error, FileChange, FileKind, Hash, RepoPath, Result, TreeEntry,
     TreeNode,
 };
 
 use crate::changeset_gc::RescueBy;
+use crate::squash_of::StackSquashes;
 use crate::text_merge::{merge3_async, MergeWork, TooCostly, DEFAULT_MARKER_LEN};
 use crate::{ConflictPolicy, Repo};
 
@@ -781,6 +783,21 @@ impl Repo {
         policy: ConflictPolicy,
         work: &MergeWork,
     ) -> Result<RebaseResponse> {
+        let ids = [cs];
+        self.rebase_in(cs, onto, policy, work, &mut StackSquashes::new(&ids))
+            .await
+    }
+
+    /// [`Repo::rebase_as`] as one member of a land's stack, whose squash
+    /// rows `squashes` reads together.
+    pub(crate) async fn rebase_in(
+        &self,
+        cs: ChangesetId,
+        onto: ChangesetId,
+        policy: ConflictPolicy,
+        work: &MergeWork,
+        squashes: &mut StackSquashes<'_>,
+    ) -> Result<RebaseResponse> {
         // The copy's link names `cs`, and its parent is `onto`.
         self.rescue_changesets(&[cs, onto], RescueBy::Create)
             .await?;
@@ -811,7 +828,8 @@ impl Repo {
                 clean: m.changes,
             });
         }
-        let id = self.rebased_copy(cs, onto, m.changes).await?;
+        let squash = squashes.get(self, cs).await?;
+        let id = self.rebased_copy(cs, onto, m.changes, squash).await?;
         Ok(RebaseResponse::Rebased { id })
     }
 
@@ -819,11 +837,13 @@ impl Repo {
     /// written with the copy, so a copy never exists without it (on stores
     /// with atomic writes) and is never linked before it exists (on any
     /// store). `changes` may be empty: `onto` already has what `cs` does.
+    /// `squash` is `cs`'s `squash-of-v1` row, if it has one.
     pub(crate) async fn rebased_copy(
         &self,
         cs: ChangesetId,
         onto: ChangesetId,
         changes: BTreeMap<RepoPath, FileChange>,
+        squash: Option<SquashOf>,
     ) -> Result<ChangesetId> {
         let orig = self.get_changeset(cs).await?;
         let mut extra = orig.extra;
@@ -839,7 +859,7 @@ impl Repo {
         let link = Self::rebase_link(copy.id(), cs);
         // A squash's copy holds what the squash holds (ADR 0129), under the
         // same rule: only the write that inserts the copy writes the row.
-        let if_new = match self.squash_of(cs).await? {
+        let if_new = match squash {
             Some(row) => vec![crate::squash_of::squash_row(copy.id(), &row)],
             None => Vec::new(),
         };

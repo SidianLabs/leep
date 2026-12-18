@@ -2,7 +2,7 @@
 //! squash S with a `squash-of-v1` row naming what it holds, after the server
 //! checked the claim.
 
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use bytes::Bytes;
 use leep_core::squash_of::{SquashOf, MAX_SQUASH_HOLDS, SQUASH_OF_KIND};
@@ -133,6 +133,56 @@ impl Repo {
             }
         }
         Ok(holds)
+    }
+}
+
+/// The `squash-of-v1` rows of the changesets a land copies, read in one
+/// batch when the first copy is made, so a land of k changesets does not
+/// make k reads (the copy of a squash gets its row, ADR 0129).
+pub(crate) struct StackSquashes<'a> {
+    ids: &'a [ChangesetId],
+    /// Read at the first ask; `Some(None)` when the store refused a batch.
+    rows: Option<Option<HashMap<ChangesetId, SquashOf>>>,
+}
+
+impl<'a> StackSquashes<'a> {
+    pub(crate) fn new(ids: &'a [ChangesetId]) -> Self {
+        StackSquashes { ids, rows: None }
+    }
+
+    /// The row of `id`: one of the stack's from the batch, any other read
+    /// singly, as all are when the store refuses the batch. A row that does
+    /// not decode counts as absent.
+    pub(crate) async fn get(&mut self, repo: &Repo, id: ChangesetId) -> Result<Option<SquashOf>> {
+        if self.ids.len() < 2 || !self.ids.contains(&id) {
+            return repo.squash_of(id).await;
+        }
+        if self.rows.is_none() {
+            self.rows = Some(Self::read(repo, self.ids).await);
+        }
+        match &self.rows {
+            Some(Some(rows)) => Ok(rows.get(&id).cloned()),
+            _ => repo.squash_of(id).await,
+        }
+    }
+
+    /// The rows of `ids`, in batches; `None` if the store refuses one.
+    async fn read(repo: &Repo, ids: &[ChangesetId]) -> Option<HashMap<ChangesetId, SquashOf>> {
+        let mut rows = HashMap::new();
+        for ids in ids.chunks(crate::prefetch::MAX_BATCH) {
+            let keys: Vec<_> = ids.iter().map(|c| c.0).collect();
+            let got = repo
+                .meta()
+                .get_derived_many(SQUASH_OF_KIND, &keys)
+                .await
+                .ok()?;
+            for (&c, row) in ids.iter().zip(got) {
+                if let Some(row) = row.and_then(|b| SquashOf::decode(&b).ok()) {
+                    rows.insert(c, row);
+                }
+            }
+        }
+        Some(rows)
     }
 }
 
