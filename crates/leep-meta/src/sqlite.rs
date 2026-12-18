@@ -1476,7 +1476,7 @@ impl MetaStore for SqliteMetaStore {
         let inserted = self.insert_changeset(&mut tx, &id, &data).await?;
         put_rows(&mut tx, rows).await?;
         if inserted {
-            put_rows_if_absent(&mut tx, if_new).await?;
+            put_rows(&mut tx, if_new).await?;
         }
         tx.commit().await.map_err(storage)?;
         Ok(inserted)
@@ -1535,7 +1535,7 @@ impl MetaStore for SqliteMetaStore {
             .filter(|(id, _)| inserted.contains(id))
             .map(|(_, r)| r.clone())
             .collect();
-        put_rows_if_absent(&mut tx, &new).await?;
+        put_rows(&mut tx, &new).await?;
         tx.commit().await.map_err(storage)?;
         Ok(inserted)
     }
@@ -1557,24 +1557,6 @@ async fn put_rows(conn: &mut SqliteConnection, rows: &[DerivedRow]) -> Result<()
             "INSERT INTO derived (kind, key, value) VALUES (?, ?, ?) \
              ON CONFLICT (kind, key) DO UPDATE SET value = excluded.value \
              WHERE derived.value IS NOT excluded.value",
-        )
-        .bind(&r.kind)
-        .bind(r.key.as_bytes().as_slice())
-        .bind(r.value.as_ref())
-        .execute(&mut *conn)
-        .await
-        .map_err(storage)?;
-    }
-    Ok(())
-}
-
-/// `if_new` rows never replace a row already there: a row written before its
-/// changeset (by a claim that lost, or a backfill) keeps its value.
-async fn put_rows_if_absent(conn: &mut SqliteConnection, rows: &[DerivedRow]) -> Result<()> {
-    for r in rows {
-        sqlx::query(
-            "INSERT INTO derived (kind, key, value) VALUES (?, ?, ?) \
-             ON CONFLICT (kind, key) DO NOTHING",
         )
         .bind(&r.kind)
         .bind(r.key.as_bytes().as_slice())

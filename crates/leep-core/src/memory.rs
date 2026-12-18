@@ -823,8 +823,7 @@ impl MetaStore for MemoryMetaStore {
         }
         if inserted {
             for r in if_new {
-                all.entry((r.kind.clone(), r.key))
-                    .or_insert_with(|| r.value.clone());
+                all.insert((r.kind.clone(), r.key), r.value.clone());
             }
         }
         Ok(inserted)
@@ -865,8 +864,7 @@ impl MetaStore for MemoryMetaStore {
         }
         for (id, r) in if_new {
             if inserted.contains(id) {
-                all.entry((r.kind.clone(), r.key))
-                    .or_insert_with(|| r.value.clone());
+                all.insert((r.kind.clone(), r.key), r.value.clone());
             }
         }
         Ok(inserted)
@@ -1021,8 +1019,9 @@ async fn check_batch_insert_once(store: &dyn MetaStore) {
             .as_deref(),
         Some(&[42u8][..])
     );
-    // A row already there before its changeset is inserted keeps its value,
-    // in the single and the batch call; a row repeated in one batch is fine.
+    // A row already there before its changeset is inserted was left by a
+    // deleted changeset: the write that inserts it replaces the row, in the
+    // single and the batch call. A row repeated in one batch is fine.
     let (c, d) = (cs(3), cs(4));
     let (idc, idd) = (c.id(), d.id());
     for id in [idc, idd] {
@@ -1050,8 +1049,29 @@ async fn check_batch_insert_once(store: &dyn MetaStore) {
                 .await
                 .unwrap()
                 .as_deref(),
-            Some(&[7u8][..]),
-            "a row present before its changeset keeps its value"
+            Some(&[9u8][..]),
+            "the write that inserts the changeset replaces a row left before it"
+        );
+    }
+    // Posted again, both stored: nothing is written, the rows keep values.
+    assert!(!store
+        .put_changeset_with_derived_if_new(&c, &[], &[once(idc, 5).1])
+        .await
+        .unwrap());
+    assert!(store
+        .put_changesets_with_derived_if_new(std::slice::from_ref(&d), &[], &[once(idd, 5)])
+        .await
+        .unwrap()
+        .is_empty());
+    for id in [idc, idd] {
+        assert_eq!(
+            store
+                .get_derived("batch-once", &id.0)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(&[9u8][..]),
+            "a stored changeset's row never changes"
         );
     }
     let (e, ide) = (cs(5), cs(5).id());

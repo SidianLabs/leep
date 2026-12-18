@@ -29,8 +29,10 @@ squashes among them.
 **A changeset gets its row in the write that first stores it, or never.** The
 row is in the same store write as the changeset, as `created-by-v1` is
 ([0086](0086-review-requests-and-creators.md)), and only if that write inserts it. A
-changeset already stored never gets one, and a row is never replaced. There is
-no backfill and no operator command that adds rows.
+changeset already stored never gets one, and its row never changes while it is
+stored. A row that the inserting write finds was left by a deleted changeset
+(a sweep from before this kind existed leaves it), and that write replaces it.
+There is no backfill and no operator command that adds rows.
 
 **The client claims, the server checks.** `POST /v1/changesets` gains the query
 parameter `squash_of=T`, which `leep land --squash` sends when it makes S. The
@@ -44,9 +46,8 @@ without a word. The CLI then makes S without the claim and says so.
 
 **A rebased copy gets its own row.** When a land rebases S, the copy is stored
 with a row of the same value, in the land batch's store write and under the
-same rule (`put_changesets_with_derived_if_new`). Such a row never replaces one
-already stored under its key, in either write: a row that is there before its
-changeset keeps its value.
+same rule (`put_changesets_with_derived_if_new`), in the batch as in the
+single write.
 
 **Merge bases use the rows.** For `merge_bases(a, b)`, take the changesets that
 only one side holds, and read their rows. An id in such a row counts as a
@@ -190,6 +191,18 @@ unchanged.
   the `squash-of-v1` rows, so it can be built for every existing row when it
   is added and need not be written in S's store write: no merge base depends
   on it, and building it later gives the same rows.
+- **A row left by a deleted changeset.** A sweep from before this kind
+  existed deletes S and leaves its row. If S is stored again without a claim,
+  nothing replaces the row, so S has a row although this write made no
+  claim. The row is still true: S's id fixes its tree and parent, the claim
+  was checked against those, and T's history does not change. `verify` does
+  not report it; it checks that a row decodes, lists T first, has no id
+  twice and stays within the limit, not which write made it. A reader of the
+  rows (merge bases, or finding the squash that holds a changeset) gets a
+  true answer from it, as from any row; only a reader that took a row as
+  proof that this store write carried a claim would be wrong, and none
+  does. If T was collected meanwhile, that is the case "T may be gone"
+  above.
 - **Who may read a claim's ids.** The claim is checked, and its row read,
   without a principal: every reader of the store may read every changeset.
   [0130](0130-private-review-refs.md) (private review refs) must revisit

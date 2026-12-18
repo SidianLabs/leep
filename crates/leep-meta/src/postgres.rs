@@ -2214,7 +2214,7 @@ impl MetaStore for PostgresMetaStore {
              n AS (INSERT INTO derived (kind, key, value) \
                SELECT * FROM UNNEST($6::text[], $7::bytea[], $8::bytea[]) \
                WHERE EXISTS (SELECT 1 FROM c) ORDER BY 1, 2 \
-               ON CONFLICT (kind, key) DO NOTHING) \
+               ON CONFLICT (kind, key) DO UPDATE SET value = excluded.value) \
              SELECT EXISTS (SELECT 1 FROM c)"
         );
         let mut q = sqlx::query_scalar(AssertSqlSafe(sql))
@@ -2308,8 +2308,8 @@ impl MetaStore for PostgresMetaStore {
         let (kinds, keys, values) = derived_columns(rows);
         // Columns of one length: `derived_columns` would drop a repeated
         // row from the values but not from the ids, and UNNEST pads the
-        // short arrays with NULLs. The first of a repeated row stands, as
-        // with DO NOTHING against a stored one.
+        // short arrays with NULLs, and DO UPDATE may not touch one row
+        // twice in a statement. The first of a repeated row stands.
         let mut seen = std::collections::HashSet::new();
         let first: Vec<&(ChangesetId, DerivedRow)> = if_new
             .iter()
@@ -2342,7 +2342,7 @@ impl MetaStore for PostgresMetaStore {
                SELECT t.k, t.y, t.v \
                FROM UNNEST($6::bytea[], $7::text[], $8::bytea[], $9::bytea[]) AS t (cs, k, y, v) \
                WHERE t.cs IN (SELECT id FROM c) ORDER BY 1, 2 \
-               ON CONFLICT (kind, key) DO NOTHING) \
+               ON CONFLICT (kind, key) DO UPDATE SET value = excluded.value) \
              SELECT id FROM c"
         );
         let mut q = sqlx::query_scalar::<_, Vec<u8>>(AssertSqlSafe(sql))
