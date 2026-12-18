@@ -1981,14 +1981,16 @@ impl Repo {
     }
 
     /// Read the rebased-origin rows of `want` into `origins`, in one batched
-    /// read.
+    /// read. A row that does not decode is not recorded and comes back in
+    /// the answer, for the caller to judge.
     async fn read_origins(
         &self,
         want: Vec<ChangesetId>,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
-    ) -> Result<()> {
+    ) -> Result<HashSet<ChangesetId>> {
+        let mut bad = HashSet::new();
         if want.is_empty() {
-            return Ok(());
+            return Ok(bad);
         }
         let keys: Vec<_> = want.iter().map(|id| id.0).collect();
         let rows = self
@@ -1996,16 +1998,19 @@ impl Repo {
             .get_derived_many(crate::REBASED_ORIGIN_KIND, &keys)
             .await?;
         for (id, row) in want.into_iter().zip(rows) {
-            let origin = match row {
-                None => None,
-                Some(v) => Some(ChangesetId(leep_core::Hash(
-                    <[u8; 32]>::try_from(v.as_ref())
-                        .map_err(|_| Error::Encoding("bad rebased-origin value".into()))?,
-                ))),
-            };
-            origins.insert(id, origin);
+            match row.map(|v| <[u8; 32]>::try_from(v.as_ref())) {
+                None => {
+                    origins.insert(id, None);
+                }
+                Some(Ok(arr)) => {
+                    origins.insert(id, Some(ChangesetId(leep_core::Hash(arr))));
+                }
+                Some(Err(_)) => {
+                    bad.insert(id);
+                }
+            }
         }
-        Ok(())
+        Ok(bad)
     }
 
     /// The server's rebased copy of `cs` among `head`'s ancestors, if an
@@ -2058,30 +2063,6 @@ impl Repo {
                 }
             }
         }
-        if lead.is_empty() {
-            return Ok(None);
-        }
-        // `rebased_copy` gives every copy its original's author, timestamp
-        // and message, so only a copy with `cs`'s can lead back to it: an
-        // unrelated change copied many times is dropped here, and neither
-        // costs reads nor meets the bound.
-        let mut ids: Vec<ChangesetId> = lead.values().copied().collect();
-        ids.push(cs);
-        let found = self.meta().get_changesets(&ids).await?;
-        let Some(Some(me)) = found.last() else {
-            return Err(Error::NotFound(format!("changeset {cs}")));
-        };
-        let like: HashSet<ChangesetId> = ids
-            .iter()
-            .zip(&found)
-            .filter(|(_, c)| {
-                c.as_ref().is_some_and(|c| {
-                    c.author == me.author && c.timestamp == me.timestamp && c.message == me.message
-                })
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        lead.retain(|_, copy| like.contains(copy));
         self.copy_of_a_copy(cs, lead, origins).await
     }
 
@@ -2090,12 +2071,12 @@ impl Repo {
     /// ref as a copy of its server copy, whose row names only that copy.
     /// `lead` maps each origin the scan found to its copy on the ref; their
     /// origins are followed, one batched read a level, through chains of up
-    /// to `MAX_REBASE_CHAIN` copies (the cap of `rebase_chain`); a longer one
-    /// is refused (400) rather than guessed, and a row that does not decode
-    /// fails the land (500).
-    /// `landed_copy` passes only copies that look like `cs`, so neither
-    /// happens for an unrelated change. Run only when the scan found no
-    /// direct copy.
+    /// to `MAX_REBASE_CHAIN` copies (the cap of `rebase_chain`). Past the
+    /// first level only copies that look like `cs` are followed; a longer
+    /// chain of those is refused (400) rather than guessed, and a damaged
+    /// row on one fails the land (500). Run only when the scan found no
+    /// direct copy: a land among copies of other changes costs one batched
+    /// read of small rows, nearly always absent.
     ///
     /// A chain is only as long as its middle copies are kept. The sweep keeps
     /// the original of every copy in a head's scan window (ADR 0059 root 3)
@@ -2109,6 +2090,8 @@ impl Repo {
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
     ) -> Result<Option<ChangesetId>> {
         let mut done: HashSet<ChangesetId> = HashSet::new();
+        // Whether the leads left are known to look like `cs`.
+        let mut alike = false;
         // The copy on the ref is the first of the chain's copies.
         for _ in 1..crate::signatures::MAX_REBASE_CHAIN {
             lead.retain(|id, _| done.insert(*id));
@@ -2120,9 +2103,15 @@ impl Repo {
                 .filter(|id| !origins.contains_key(id))
                 .copied()
                 .collect();
-            self.read_origins(want, origins).await?;
+            let bad = self.read_origins(want, origins).await?;
             let mut deeper = HashMap::new();
+            // Leads whose row does not decode, by copy.
+            let mut damaged = Vec::new();
             for (id, copy) in lead {
+                if bad.contains(&id) {
+                    damaged.push(copy);
+                    continue;
+                }
                 match origins.get(&id).copied().flatten() {
                     Some(o) if o == cs => return Ok(Some(copy)),
                     Some(o) => {
@@ -2130,6 +2119,26 @@ impl Repo {
                     }
                     None => {}
                 }
+            }
+            // Only a lead that goes on (a copy of a copy, rare) or whose row
+            // is damaged is compared with `cs`: every copy keeps its
+            // original's author, timestamp and message (`rebased_copy`), so
+            // one that does not look like `cs` cannot lead back to it. A
+            // land among copies of other changes reads no changeset here,
+            // and an unrelated long chain never meets the bound.
+            if !alike && (!deeper.is_empty() || !damaged.is_empty()) {
+                let mut copies: Vec<ChangesetId> = deeper.values().copied().collect();
+                copies.extend(&damaged);
+                let like = self.looks_like(cs, copies).await?;
+                deeper.retain(|_, c| like.contains(c));
+                damaged.retain(|c| like.contains(c));
+                alike = true;
+            }
+            if let Some(copy) = damaged.first() {
+                return Err(Error::Encoding(format!(
+                    "bad rebased-origin value on the rebase chain of {copy}, a copy that may \
+                     be of {cs}"
+                )));
             }
             lead = deeper;
         }
@@ -2145,6 +2154,30 @@ impl Repo {
             )));
         }
         Ok(None)
+    }
+
+    /// Those of `copies` with `cs`'s author, timestamp and message, read in
+    /// one batch with `cs`.
+    async fn looks_like(
+        &self,
+        cs: ChangesetId,
+        mut copies: Vec<ChangesetId>,
+    ) -> Result<HashSet<ChangesetId>> {
+        copies.push(cs);
+        let found = self.meta().get_changesets(&copies).await?;
+        let Some(Some(me)) = found.last() else {
+            return Err(Error::NotFound(format!("changeset {cs}")));
+        };
+        Ok(copies
+            .iter()
+            .zip(&found)
+            .filter(|(_, c)| {
+                c.as_ref().is_some_and(|c| {
+                    c.author == me.author && c.timestamp == me.timestamp && c.message == me.message
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect())
     }
 
     /// `MetaStore::cas_ref` for callers outside `land`, with the ref rules and

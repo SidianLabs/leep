@@ -263,6 +263,46 @@ fn land(c: &mut Criterion) {
                 )
             });
         }
+
+        // As on a busy ref: the head's last 1,024 changesets are the server's
+        // copies of lands that lost their race, so the landed-copy scan of a
+        // land of new work meets a copy at every step.
+        let copies = rt.block_on(async {
+            repo.meta().cas_ref("copies", None, Some(root)).await.ok();
+            for k in 0..1024 {
+                let cs = edit(&repo, root, 3000 + k).await;
+                let cs = repo.create_changeset(cs).await.unwrap();
+                repo.land(cs, "copies").await.unwrap();
+            }
+            repo.meta().get_ref("copies").await.unwrap().unwrap()
+        });
+        g.bench_function(BenchmarkId::new("replay_among_copies_1024", n), |b| {
+            rt.block_on(repo.meta().cas_ref("among", None, Some(copies)))
+                .ok();
+            timed(
+                &rt,
+                b,
+                || {
+                    let repo = repo.clone();
+                    async move {
+                        let cur = repo.meta().get_ref("among").await.unwrap();
+                        repo.meta()
+                            .cas_ref("among", cur, Some(copies))
+                            .await
+                            .unwrap();
+                        let i = SEQ.load(Ordering::Relaxed) as usize % 400;
+                        let cs = edit(&repo, root, i).await;
+                        repo.create_changeset(cs).await.unwrap()
+                    }
+                },
+                |cs| {
+                    let repo = repo.clone();
+                    async move {
+                        repo.land(cs, "among").await.unwrap();
+                    }
+                },
+            )
+        });
     }
     g.finish();
 }

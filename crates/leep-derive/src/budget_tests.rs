@@ -62,12 +62,17 @@ const BUDGETS: &[Limit] = &[
     Limit::linear("land batch", "meta calls", 37, 1),
     Limit::fixed("land batch", "blob calls", 6),
     Limit::fixed("land batch", "land lane in flight", 4),
-    // One land onto a head with k copies of other changes in its scan
-    // window, in a new process: the scan reads each copy's row (one call
-    // each, as nothing is cached), the filter reads their changesets in one
-    // batch, and no copy is followed, so no row read beyond the k.
-    Limit::linear("land among copies", "meta calls", 37, 1),
-    Limit::linear("land among copies", "rebased-origin calls", 0, 1),
+    // A land onto a head with k copies of other changes in its scan window.
+    // Cold (a new process): the scan reads each copy's row, one call each as
+    // no generation is cached, then one batched read of their originals'
+    // rows. Warm, with 1,024 copies: the prefetch reads the window's rows in
+    // one call and the walk its originals' in one more (main: 19 calls, 2 of
+    // them rows); no changeset is read but those the land itself reads.
+    Limit::linear("land among copies", "cold meta calls", 38, 1),
+    Limit::linear("land among copies", "cold rebased-origin calls", 1, 1),
+    Limit::fixed("land among copies", "warm meta calls", 20),
+    Limit::fixed("land among copies", "warm rebased-origin calls", 3),
+    Limit::fixed("land among copies", "warm changesets read", 4),
     // The first 100 entries of a log without a path (ADR 0030): changesets
     // and their summary rows a page at a time.
     Limit::fixed("log 100", "meta calls", 26),
@@ -313,11 +318,12 @@ async fn land_batch_budget() {
     budget_check("land batch", &measured, &usages);
 }
 
-/// A land onto a head whose recent history holds the server's copies of
-/// other changes (k lands that lost their race): the landed-copy scan meets
-/// k copies, none like the land, so it reads their changesets once and
-/// follows none of them.
-async fn land_among_copies(k: usize) -> Usage {
+/// Lands onto a head whose last `k` changesets are the server's copies of
+/// other changes (lands that lost their race, as on a busy ref): the first
+/// in a new process (nothing cached), then a second in the same process.
+/// Neither is a copy of a copy, so the landed-copy walk reads their
+/// originals' rows once and no changeset.
+async fn land_among_copies(k: usize) -> (Usage, Usage) {
     let (r, blobs, meta) = plain();
     build(&r, &[]).await;
     let old = long_history(&r, 64, 0).await;
@@ -332,28 +338,50 @@ async fn land_among_copies(k: usize) -> Usage {
         .await;
         r.land(cs, "main").await.unwrap();
     }
-    let e = make(&r, &[old], &[("e".into(), Some("e\n".into()))], "e").await;
+    let e1 = make(&r, &[old], &[("e1".into(), Some("e\n".into()))], "e1").await;
+    let e2 = make(&r, &[old], &[("e2".into(), Some("e\n".into()))], "e2").await;
     let (fresh, b) = counted(blobs, meta);
-    b.start();
-    let answer = fresh.land(e, "main").await.unwrap();
-    let u = b.stop();
-    assert!(matches!(answer, LandResponse::Landed { rebased: true, .. }));
-    u
+    let mut usage = Vec::new();
+    for e in [e1, e2] {
+        b.start();
+        let answer = fresh.land(e, "main").await.unwrap();
+        usage.push(b.stop());
+        assert!(matches!(answer, LandResponse::Landed { rebased: true, .. }));
+    }
+    let warm = usage.pop().unwrap();
+    (usage.pop().unwrap(), warm)
 }
 
 #[tokio::test]
 async fn land_among_copies_budget() {
     let mut measured = Vec::new();
     let mut usages = String::new();
-    for k in [8u64, 32] {
-        let u = land_among_copies(k as usize).await;
-        measured.push(("meta calls", k, u.meta_calls()));
-        measured.push((
-            "rebased-origin calls",
-            k,
-            u.kind_calls(crate::REBASED_ORIGIN_KIND),
-        ));
-        usages.push_str(&format!("k = {k}:\n{u}"));
+    for k in [8u64, 32, 1024] {
+        let (cold, warm) = land_among_copies(k as usize).await;
+        if k < 1024 {
+            measured.push(("cold meta calls", k, cold.meta_calls()));
+            measured.push((
+                "cold rebased-origin calls",
+                k,
+                cold.kind_calls(crate::REBASED_ORIGIN_KIND),
+            ));
+        } else {
+            measured.push(("warm meta calls", 0, warm.meta_calls()));
+            measured.push((
+                "warm rebased-origin calls",
+                0,
+                warm.kind_calls(crate::REBASED_ORIGIN_KIND),
+            ));
+            measured.push((
+                "warm changesets read",
+                0,
+                ["meta.get_changesets", "meta.get_changeset"]
+                    .iter()
+                    .map(|op| warm.ops.get(op).map_or(0, |t| t.keys))
+                    .sum(),
+            ));
+        }
+        usages.push_str(&format!("k = {k}, cold:\n{cold}k = {k}, warm:\n{warm}"));
     }
     budget_check("land among copies", &measured, &usages);
 }
