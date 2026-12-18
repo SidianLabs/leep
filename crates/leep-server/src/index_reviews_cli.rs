@@ -1,0 +1,371 @@
+//! `leep-server index-reviews` (ADR 0128): give every stored review its
+//! index row, then let decisions trust the index. `--undo` goes back to what
+//! older servers can share.
+//!
+//! Exit codes: 0 done; 1 the index cannot be trusted yet (any index rows
+//! written stay, unused without the marker; marker, feature and guard are as
+//! before this run); 2 could not run (the feature may be recorded and the
+//! guard set). After 1 or 2: run it again, or `--undo`.
+
+use std::sync::atomic::Ordering;
+
+use clap::Args;
+use leep_core::outln;
+use leep_core::review::REVIEW_KIND;
+use leep_core::review_index::MAX_ORPHANS;
+use leep_core::store::WriteGuard;
+use leep_derive::{FillReport, Repo};
+use leep_meta::features::{
+    add_store_feature, has_store_feature, remove_store_feature, REVIEW_BY_CHANGESET,
+};
+use leep_meta::SchemaMode;
+
+use crate::repair::{open, EXIT_COULD_NOT_RUN};
+
+const EXIT_DONE: i32 = 0;
+const EXIT_NOT_TRUSTED: i32 = 1;
+
+#[derive(Args)]
+pub struct IndexReviewsArgs {
+    /// Go back: decisions stop using the index, and older servers may start
+    /// on the store and post reviews again.
+    #[arg(long, conflicts_with = "old_servers_stopped")]
+    undo: bool,
+    /// Acknowledge that no older server runs against this store any more.
+    /// Needed only where the database cannot refuse their reviews itself;
+    /// Postgres and SQLite can.
+    #[arg(long)]
+    old_servers_stopped: bool,
+}
+
+pub async fn run_index_reviews(meta: &str, blobs: &str, args: IndexReviewsArgs) -> i32 {
+    match inner(meta, blobs, args).await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            EXIT_COULD_NOT_RUN
+        }
+    }
+}
+
+async fn inner(meta: &str, blobs: &str, args: IndexReviewsArgs) -> anyhow::Result<i32> {
+    let repo = open(meta, blobs).await?;
+    let mode = if crate::NO_MIGRATE.load(Ordering::Relaxed) {
+        SchemaMode::RequireCurrent
+    } else {
+        SchemaMode::Migrate
+    };
+    let feature = StoreFeature { meta, mode };
+    run(&repo, &feature, args.undo, args.old_servers_stopped).await
+}
+
+/// The store feature `review-by-changeset`, which servers that check
+/// features read at start (ADR 0055).
+#[async_trait::async_trait]
+trait Feature: Sync {
+    async fn has(&self) -> anyhow::Result<bool>;
+    async fn add(&self) -> anyhow::Result<()>;
+    async fn remove(&self) -> anyhow::Result<()>;
+}
+
+struct StoreFeature<'a> {
+    meta: &'a str,
+    mode: SchemaMode,
+}
+
+#[async_trait::async_trait]
+impl Feature for StoreFeature<'_> {
+    async fn has(&self) -> anyhow::Result<bool> {
+        Ok(has_store_feature(self.meta, self.mode, REVIEW_BY_CHANGESET).await?)
+    }
+    async fn add(&self) -> anyhow::Result<()> {
+        Ok(add_store_feature(self.meta, self.mode, REVIEW_BY_CHANGESET).await?)
+    }
+    async fn remove(&self) -> anyhow::Result<()> {
+        Ok(remove_store_feature(self.meta, self.mode, REVIEW_BY_CHANGESET).await?)
+    }
+}
+
+async fn run(
+    repo: &Repo,
+    feature: &dyn Feature,
+    undo: bool,
+    old_servers_stopped: bool,
+) -> anyhow::Result<i32> {
+    if undo {
+        // The marker first: nothing may trust the rows once an older server
+        // can write a review without one.
+        repo.unmark_review_index().await?;
+        repo.meta().set_write_guard(REVIEW_KIND, false).await?;
+        feature.remove().await?;
+        outln!(
+            "index-reviews: undone; older servers may use this store again, and decisions look \
+             every reviewer up"
+        );
+        return Ok(EXIT_DONE);
+    }
+    // Nothing is recorded before it is known that the run can end in an
+    // index decisions may trust.
+    let guard = repo.meta().write_guard(REVIEW_KIND).await?;
+    if guard == WriteGuard::Unsupported && !old_servers_stopped {
+        eprintln!(
+            "index-reviews: this database cannot refuse a review that an older server stores \
+             without its index row, and a rejection would be missed. Nothing was changed. Stop \
+             every older server, then run this again with --old-servers-stopped"
+        );
+        return Ok(EXIT_NOT_TRUSTED);
+    }
+    let had_feature = feature.has().await?;
+    feature.add().await?;
+    let report = index(repo).await?;
+    if report.orphans_unlisted > 0 {
+        // Marker, guard and feature back to how this run found them: an
+        // earlier run's stay. The rows written stay too; without the marker
+        // nothing reads them.
+        if repo.review_index_complete().await?.is_none() {
+            if guard == WriteGuard::Unset {
+                repo.meta().set_write_guard(REVIEW_KIND, false).await?;
+            }
+            if !had_feature {
+                feature.remove().await?;
+            }
+        }
+        eprintln!(
+            "index-reviews: {} reviews are of changesets that are not stored, and at most \
+             {MAX_ORPHANS} can be kept apart, so the index is not marked complete and decisions \
+             go on looking every reviewer up. The index rows written stay, unused; the store \
+             feature and the guard against older servers are as they were before this run. \
+             Restore those changesets and run this again, or run it with --undo to go back to \
+             what older servers can share",
+            report.orphans.len() as u64 + report.orphans_unlisted
+        );
+        return Ok(EXIT_NOT_TRUSTED);
+    }
+    repo.mark_review_index_complete(report.orphans).await?;
+    outln!("index-reviews: complete; decisions read only the reviews that exist");
+    Ok(EXIT_DONE)
+}
+
+/// Set the guard and write every missing row.
+async fn index(repo: &Repo) -> anyhow::Result<FillReport> {
+    let guard = repo.meta().set_write_guard(REVIEW_KIND, true).await?;
+    let report = repo
+        .fill_review_index(&|left| eprintln!("index-reviews: {left} review(s) left to match"))
+        .await?;
+    // Asked again, not remembered: a store handle that does not pass the
+    // guard on must not end in success.
+    if guard == WriteGuard::Set && repo.meta().write_guard(REVIEW_KIND).await? != WriteGuard::Set {
+        anyhow::bail!("the guard against older servers was removed meanwhile; run this again");
+    }
+    print_fill(&report);
+    Ok(report)
+}
+
+fn print_fill(r: &FillReport) {
+    outln!(
+        "index-reviews: {} review(s), {} row(s) added, {} replaced",
+        r.reviews,
+        r.written,
+        r.replaced
+    );
+    for key in &r.undecodable {
+        outln!("  skipped {REVIEW_KIND} {key}: it does not decode, and counts for nobody");
+    }
+    if r.undecodable_unlisted > 0 {
+        outln!(
+            "  and {} more {REVIEW_KIND} row(s) that do not decode",
+            r.undecodable_unlisted
+        );
+    }
+    for o in &r.orphans {
+        outln!(
+            "  {REVIEW_KIND} {} by {} is of a changeset that is not stored",
+            o.review_key,
+            o.reviewer
+        );
+    }
+    if r.orphans_unlisted > 0 {
+        outln!(
+            "  and {} more review(s) of changesets that are not stored",
+            r.orphans_unlisted
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    use bytes::Bytes;
+    use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+    use leep_core::review::{review_key, Review, Verdict};
+    use leep_core::{ChangesetId, Hash, MetaStore};
+    use leep_testkit::{FaultPlan, FaultyMetaStore};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Recorded(AtomicBool);
+
+    #[async_trait::async_trait]
+    impl Feature for Recorded {
+        async fn has(&self) -> anyhow::Result<bool> {
+            Ok(self.0.load(Ordering::SeqCst))
+        }
+        async fn add(&self) -> anyhow::Result<()> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn remove(&self) -> anyhow::Result<()> {
+            self.0.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// As an older server stores a review: without its index row.
+    async fn old_review(meta: &dyn MetaStore, id: ChangesetId) {
+        let review = Review {
+            reviewer: "ann".into(),
+            verdict: Verdict::Approve,
+            comment: String::new(),
+            timestamp: 7,
+        };
+        meta.put_derived(
+            REVIEW_KIND,
+            &review_key(id, "ann"),
+            Bytes::from(review.encode()),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// A memory store as one without the index: no marker, no guard.
+    async fn unindexed() -> Repo {
+        let repo = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        );
+        repo.unmark_review_index().await.unwrap();
+        repo.meta()
+            .set_write_guard(REVIEW_KIND, false)
+            .await
+            .unwrap();
+        repo
+    }
+
+    /// A database that cannot refuse an older server's review changes
+    /// nothing, unless the operator says that none runs.
+    #[tokio::test]
+    async fn without_a_guard_nothing_changes_until_old_servers_are_stopped() {
+        let repo = unindexed().await;
+        let meta: Arc<dyn MetaStore> =
+            Arc::new(FaultyMetaStore::new(repo.meta().clone(), FaultPlan::new(0)).without_guards());
+        let repo = Repo::new(repo.blobs().clone(), meta);
+        let feature = Recorded::default();
+        assert_eq!(
+            run(&repo, &feature, false, false).await.unwrap(),
+            EXIT_NOT_TRUSTED
+        );
+        assert!(!feature.has().await.unwrap());
+        assert!(repo.review_index_complete().await.unwrap().is_none());
+
+        assert_eq!(run(&repo, &feature, false, true).await.unwrap(), EXIT_DONE);
+        assert!(feature.has().await.unwrap());
+        assert!(repo.review_index_complete().await.unwrap().is_some());
+    }
+
+    /// One stored changeset with a review, and `n` reviews of changesets that
+    /// are not.
+    async fn with_orphans(repo: &Repo, n: usize) -> ChangesetId {
+        let cs = leep_core::Changeset {
+            parents: vec![],
+            author: "t".into(),
+            timestamp: 0,
+            message: "kept".into(),
+            changes: Default::default(),
+            extra: Default::default(),
+        };
+        let kept = repo.create_changeset(cs).await.unwrap();
+        old_review(&**repo.meta(), kept).await;
+        for n in 0..n {
+            let gone = ChangesetId(Hash::of_blob(format!("gone {n}").as_bytes()));
+            old_review(&**repo.meta(), gone).await;
+        }
+        kept
+    }
+
+    async fn index_rows(repo: &Repo) -> usize {
+        let kind = leep_core::review_index::REVIEW_INDEX_KIND;
+        repo.meta()
+            .list_derived(kind, None, 1000)
+            .await
+            .unwrap()
+            .len()
+    }
+
+    /// Too many reviews of changesets that are not stored: the rows written
+    /// stay, unused without the marker; the guard and feature go back to how
+    /// the run found them.
+    #[tokio::test]
+    async fn past_the_orphan_limit_only_index_rows_are_left() {
+        let repo = unindexed().await;
+        with_orphans(&repo, MAX_ORPHANS + 1).await;
+        let feature = Recorded::default();
+        assert_eq!(
+            run(&repo, &feature, false, false).await.unwrap(),
+            EXIT_NOT_TRUSTED
+        );
+        assert!(!feature.has().await.unwrap());
+        assert!(repo.review_index_complete().await.unwrap().is_none());
+        assert_eq!(
+            repo.meta().write_guard(REVIEW_KIND).await.unwrap(),
+            WriteGuard::Unset
+        );
+        assert_eq!(index_rows(&repo).await, 1);
+        // One fewer is within the limit.
+        let one = review_key(
+            ChangesetId(Hash::of_blob(format!("gone {MAX_ORPHANS}").as_bytes())),
+            "ann",
+        );
+        repo.meta()
+            .delete_derived_keys(&[REVIEW_KIND], &[one])
+            .await
+            .unwrap();
+        assert_eq!(run(&repo, &feature, false, false).await.unwrap(), EXIT_DONE);
+        assert!(feature.has().await.unwrap());
+        let complete = repo.review_index_complete().await.unwrap().unwrap();
+        assert_eq!(complete.orphans.len(), MAX_ORPHANS);
+    }
+
+    /// The feature and guard an interrupted run left stay when this run
+    /// cannot finish, as its message says; `--undo` clears them.
+    #[tokio::test]
+    async fn past_the_orphan_limit_an_earlier_runs_feature_and_guard_stay() {
+        let repo = unindexed().await;
+        with_orphans(&repo, MAX_ORPHANS + 1).await;
+        let feature = Recorded::default();
+        feature.add().await.unwrap();
+        repo.meta()
+            .set_write_guard(REVIEW_KIND, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            run(&repo, &feature, false, false).await.unwrap(),
+            EXIT_NOT_TRUSTED
+        );
+        assert!(feature.has().await.unwrap());
+        assert_eq!(
+            repo.meta().write_guard(REVIEW_KIND).await.unwrap(),
+            WriteGuard::Set
+        );
+        assert!(repo.review_index_complete().await.unwrap().is_none());
+
+        assert_eq!(run(&repo, &feature, true, false).await.unwrap(), EXIT_DONE);
+        assert!(!feature.has().await.unwrap());
+        assert_eq!(
+            repo.meta().write_guard(REVIEW_KIND).await.unwrap(),
+            WriteGuard::Unset
+        );
+    }
+}

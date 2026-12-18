@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::prefix::IdPrefix;
+use crate::review_index::{complete_key, Complete, REVIEW_INDEX_COMPLETE_KIND};
 use crate::review_request::{
     NewReviewRequest, ReviewRequest, ReviewRequestFilter, ReviewRequestState,
 };
@@ -110,7 +111,6 @@ impl BlobStore for MemoryBlobStore {
     }
 }
 
-#[derive(Default)]
 pub struct MemoryMetaStore {
     changesets: Mutex<BTreeMap<ChangesetId, Changeset>>,
     /// When each changeset was first stored; written under the
@@ -128,6 +128,27 @@ pub struct MemoryMetaStore {
     /// The kinds whose write guard was removed. Guards start set and refuse
     /// nothing: no older process can write to this store (ADR 0128).
     unguarded: Mutex<BTreeSet<String>>,
+}
+
+/// Empty, but for the marker of the review index (ADR 0128): every review
+/// stored here comes from this version, so its row is never missing.
+impl Default for MemoryMetaStore {
+    fn default() -> Self {
+        let marker = (REVIEW_INDEX_COMPLETE_KIND.to_string(), complete_key());
+        let complete = Bytes::from(Complete::default().encode());
+        MemoryMetaStore {
+            changesets: Default::default(),
+            stored_at: Default::default(),
+            refs: Default::default(),
+            derived: Mutex::new(BTreeMap::from([(marker, complete)])),
+            leases: Default::default(),
+            lease_clock: Default::default(),
+            review_requests: Default::default(),
+            coord: Default::default(),
+            identities: Default::default(),
+            unguarded: Default::default(),
+        }
+    }
 }
 
 /// The clock land leases are judged by, in milliseconds. The system clock
