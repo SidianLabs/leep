@@ -214,6 +214,9 @@ impl Server {
         let child = Command::new(bin("leep-server"))
             .args(["--listen", &addr.to_string()])
             .args(["--meta", &stores.meta, "--blobs", &stores.blobs])
+            // A loaded machine must not drop the session update a test reads
+            // right after a commit (the default bound is 250ms).
+            .args(["--debug-session-create-bound", "10s"])
             .args(extra)
             .env("RUST_LOG", rust_log)
             .stdin(Stdio::null())

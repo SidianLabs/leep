@@ -564,6 +564,12 @@ struct Args {
     /// How often the search row retention runs (ADR 0102).
     #[arg(long, env = "LEEP_SEARCH_RETENTION_INTERVAL", default_value = "1h", value_parser = parse_interval)]
     search_retention_interval: std::time::Duration,
+    /// Testing only: how long a changeset create waits for its session
+    /// update before it answers without it (default 250ms). The end-to-end
+    /// tests raise it, so a loaded machine cannot drop the update a test
+    /// reads next.
+    #[arg(long, hide = true, value_parser = parse_interval)]
+    debug_session_create_bound: Option<std::time::Duration>,
     /// Testing only: when the first search row retention pass runs after
     /// start (default 10 minutes, plus up to 5 of jitter).
     #[arg(long, hide = true, value_parser = parse_interval)]
@@ -2771,6 +2777,13 @@ async fn run() -> anyhow::Result<()> {
     match repo.coord() {
         Some(_) => tracing::info!("keeping sessions (ADR 0095)"),
         None => tracing::info!("keeping no sessions: /v1/sessions answers 404"),
+    }
+    if let Some(bound) = args.debug_session_create_bound {
+        tracing::warn!(
+            ?bound,
+            "testing only: session update bound of a create changed"
+        );
+        leep_server::sessions::set_create_hook_bound(bound);
     }
     leep_server::sessions::spawn_session_tasks(repo.clone());
     let read_limits = leep_server::read_limits::ReadLimits::new(&read_concurrency);

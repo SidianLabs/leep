@@ -15,6 +15,7 @@
 //! lowest level wanted, or `off`. They are computed after the answer is
 //! decided and within a bound, past which they are left out.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,8 +44,24 @@ use crate::{auth, parse_json, ApiResult, S};
 const HOOK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a changeset create waits for its session update. Dropping the
-/// update past it rolls its transaction back.
+/// update past it rolls its transaction back: finishing it after the answer
+/// could revive a session the creator's land has already ended.
 const CREATE_HOOK_BOUND: Duration = Duration::from_millis(250);
+
+/// [`CREATE_HOOK_BOUND`] unless a test server set its own, in milliseconds.
+static CREATE_BOUND_MS: AtomicU64 = AtomicU64::new(CREATE_HOOK_BOUND.as_millis() as u64);
+
+/// Testing only: let a create wait `bound` for its session update, so a
+/// test on a loaded machine can read the session right after the create
+/// (`--debug-session-create-bound`).
+pub fn set_create_hook_bound(bound: Duration) {
+    let ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX);
+    CREATE_BOUND_MS.store(ms, Ordering::Relaxed);
+}
+
+fn create_hook_bound() -> Duration {
+    Duration::from_millis(CREATE_BOUND_MS.load(Ordering::Relaxed))
+}
 
 /// Hooks in flight at once; past it a hook is skipped and counted, so a
 /// slow coordination store cannot pile up tasks behind changeset creates.
@@ -351,7 +368,8 @@ where
 }
 
 /// After `POST /v1/changesets` stored the changeset of `seed` as `id`: infer the creator's
-/// session from it (design D.2). Awaited, for at most [`CREATE_HOOK_BOUND`],
+/// session from it (design D.2). Awaited, for at most [`CREATE_HOOK_BOUND`]
+/// (or what [`set_create_hook_bound`] set),
 /// so the session holds the changeset before its creator can land it: the
 /// land's own hook then finds it. The answer is the same either way; a slow
 /// or failing store only costs the session this update. Answers the
@@ -376,7 +394,7 @@ pub(crate) async fn after_create(
         .map(str::to_string);
     let focus = seed.touch.clone();
     let noted = tokio::time::timeout(
-        CREATE_HOOK_BOUND,
+        create_hook_bound(),
         repo.note_created_session(seed, id, &principal),
     )
     .await;
