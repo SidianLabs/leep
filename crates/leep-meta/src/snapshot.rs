@@ -1396,7 +1396,9 @@ impl Sink for PgSink {
             sqlx::query(AssertSqlSafe(sql))
                 .execute(&mut *self.0)
                 .await
-                .map_err(guard_lock_error("its lock on `derived`, behind a long write"))?;
+                .map_err(guard_lock_error(
+                    "its lock on `derived`, behind a long write",
+                ))?;
         }
         sqlx::query("SELECT set_config('lock_timeout', $1, true)")
             .bind(before)

@@ -1175,7 +1175,9 @@ pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> [String; 2] {
 pub(crate) const GUARD_LOCK_TIMEOUT: &str = "5s";
 
 /// `waited_for` names the lock, as the two waits have different causes.
-pub(crate) fn guard_lock_error(waited_for: &str) -> impl FnOnce(sqlx::Error) -> leep_core::Error + '_ {
+pub(crate) fn guard_lock_error(
+    waited_for: &str,
+) -> impl FnOnce(sqlx::Error) -> leep_core::Error + '_ {
     move |e| {
         // 55P03 lock_not_available: `lock_timeout` expired.
         if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("55P03") {
