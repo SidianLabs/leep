@@ -17,7 +17,7 @@ command's options with examples for the common ones.
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
 | Coordinate | `work` (`start`), `session` (`start`, `update`, `end`, `show`), `who`, `note` (`add`, `list`, `show`, `retract`, `report`, `endorse`), `watch`, `context`, `whoami`, `env` (`show`, `set`, `unset`, `export`), `agent` |
-| Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config`, `cache` (`status`, `prune`), `completions`, `upgrade` |
+| Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config`, `cache` (`status`, `prune`), `completions`, `upgrade`, `private` (`on`, `off`) |
 
 Global options, accepted by every command and listed only in `leep --help`:
 
@@ -854,6 +854,36 @@ land.require-ref` prints `{"require_ref": ..., "source": ...}`.
 Where a message or this page says to run `leep land` again, add the `--ref`
 you used. The setting is the `leep` command's own: the server and the MCP
 tools do not read it.
+
+## A private checkout
+
+Work that must not reach the server yet (a fix for a problem that is not
+public) is kept in a checkout marked private:
+
+```sh
+leep private on --note "until the release"   # mark this checkout
+leep private                                  # is it? `leep --json private`: {"private": true, "since": ..., "note": ...}
+leep private off                              # clear it once the work may be published
+```
+
+While the mark is set, every command that would write to the server refuses
+(exit 1) before it connects, and names the mark and `leep private off`:
+`commit`, `amend`, `stash` (push, `apply`, `pop`), `merge`, `rebase`,
+`cherry-pick`, `revert`, `land`, `sync`, creating or deleting a branch or
+tag, `switch -c`, `undo`, review verdicts, `review request` and `cancel`,
+`checks post`, `session start`, `update` and `end`, `work start`, note
+writes, `agent spawn` and `revoke`, and an `auth login` or `auth agent` that
+has the server issue a token. As a second line, the client refuses any
+request that writes (any method but GET and HEAD, except the POSTs that only
+read) for a path the list above did not foresee. `leep status` prints the
+mark first, and `leep --json status` has it as `private`.
+
+Reads still work, and still send what they ask (a search term, a path,
+the context text) to the server. The mark is the file `.leep/private.json`,
+and one that cannot be read counts as set. **It guards against a slip in
+this checkout, not against another client**: a fresh `leep init`, an older
+`leep`, the MCP server or any other tool is not stopped. It is the stopgap
+that private review refs (ADR 0130) replace.
 
 ## The base against the target ref
 

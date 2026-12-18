@@ -33,6 +33,10 @@ struct Report<'a> {
     /// A bisect in progress (`.leep/bisect.json`).
     #[serde(skip_serializing_if = "Option::is_none")]
     bisecting: Option<Bisecting>,
+    /// Set by `leep private on` (`.leep/private.json`): commands that write
+    /// to the server refuse here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    private: Option<crate::private::Private>,
     /// Whether the base is in the target ref's history; `None` when the
     /// server could not be asked or the ref does not exist.
     on_target: Option<bool>,
@@ -159,6 +163,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     let stashes = ctx.wc.state.stashes.len();
     let renames = renames(ctx, &st);
     let bisect = crate::bisect::BisectState::load(&ctx.wc.root)?;
+    let private = crate::private::Private::load(&ctx.wc.root)?;
     if ctx.json {
         print_json(&Report {
             base: ctx.wc.state.base.map(|b| b.to_string()),
@@ -190,6 +195,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                 original_base: b.original_base,
                 original_ref: b.original_ref,
             }),
+            private: private.clone(),
             on_target: rel.as_ref().map(|r| matches!(r, Relation::OnTarget)),
             ahead,
             ahead_not_on_main: own,
@@ -202,6 +208,9 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         return Ok(0);
     }
     let target = &ctx.wc.config.target_ref;
+    if let Some(p) = &private {
+        outln!("{}", crate::private::status_line(p));
+    }
     match ctx.wc.state.base {
         Some(b) => outln!("base {} (target {target})", short(b)),
         None => outln!("no base yet (target {target})"),

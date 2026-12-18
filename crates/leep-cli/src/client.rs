@@ -714,6 +714,7 @@ impl Client {
         self.usable()?;
         let (http, built) = self.named(req).build_split();
         let built = built.map_err(|e| CliError::user(format!("bad request: {e}")))?;
+        crate::private::check_request(built.method(), built.url().path())?;
         // `POST /v1/context` is a query (ADR 0097): sent again on a shed
         // or a rate limit like a search.
         let idempotent = built.method() == reqwest::Method::GET

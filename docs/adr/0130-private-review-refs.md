@@ -263,6 +263,14 @@ which is the part to design.
 
 **Build it first.** If fixes of this kind stay rare, it may be enough.
 
+## The private checkout is the stopgap this replaces
+`leep private on` marks a checkout so that every command that would write
+to the server refuses there before it sends anything. It guards against a
+slip in that one checkout, not against another client, and it was built so
+that today's way (no commit, diffs by mail) is safer until private refs
+exist. Once they do, the mark can become "this checkout lands only on a
+private ref".
+
 ## Alternatives considered
 
 - **A mark on ordinary rows and a check in every route.** Less storage code,

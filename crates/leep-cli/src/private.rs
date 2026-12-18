@@ -1,0 +1,323 @@
+//! A private checkout (`.leep/private.json`): every command that would write
+//! to the server refuses here before it sends anything, so a slip in this
+//! checkout cannot publish work that must stay off the server. It guards
+//! this checkout only, not another client, and it is the stopgap private
+//! review refs (ADR 0130) replace.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+
+use crate::cli::Command;
+use crate::commands::{
+    agent::AgentCmd, auth::AuthCommand, checks::ChecksCmd, note::NoteCmd, review::ReviewCmd,
+    session::SessionCmd, stash::StashCmd,
+};
+use leep_core::outln;
+
+use crate::commands::print_json;
+use crate::error::{CliError, Result};
+use crate::state::{atomic_write, DIR};
+
+const FILE: &str = "private.json";
+
+/// What `leep private on` records. Not an API: only this CLI reads it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Private {
+    /// Unix seconds when it was set.
+    pub since: i64,
+    /// Why, in the setter's words; shown by `leep status`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+fn path(root: &Path) -> PathBuf {
+    root.join(DIR).join(FILE)
+}
+
+impl Private {
+    pub fn load(root: &Path) -> Result<Option<Self>> {
+        match fs::read(path(root)) {
+            Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| {
+                // Unreadable must not mean public.
+                CliError::user(format!(
+                    "bad .leep/{FILE}: {e}; this checkout stays private until \
+                     `leep private off` removes it"
+                ))
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(CliError::user(format!("cannot read .leep/{FILE}: {e}"))),
+        }
+    }
+
+    pub fn save(&self, root: &Path) -> Result<()> {
+        atomic_write(&path(root), &serde_json::to_vec_pretty(self)?)
+    }
+
+    pub fn remove(root: &Path) -> Result<()> {
+        match fs::remove_file(path(root)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The checkout `start` is in, if it is private: the nearest directory
+/// holding `.leep`, as `WorkCopy::discover` finds it, but without reading
+/// its state, so a checkout whose state cannot be read stays guarded.
+pub fn private_root(start: &Path) -> Option<PathBuf> {
+    let start = crate::paths::canonical(start).ok()?;
+    let root = start.ancestors().find(|d| d.join(DIR).is_dir())?;
+    path(root).exists().then(|| root.to_path_buf())
+}
+
+/// The refusal for `what` in a private checkout.
+pub fn refusal(what: &str) -> CliError {
+    CliError::user(format!(
+        "this checkout is private (.leep/{FILE}): `leep {what}` would write to the \
+         server, so it was not sent"
+    ))
+    .with_hint(
+        "`leep private off` clears the mark once the work may be published; reads \
+         still work here",
+    )
+}
+
+/// Set for the whole process once the command runs in a private checkout:
+/// the client then refuses any request that writes, a second line behind
+/// [`writes`] for a path it does not foresee.
+static GUARD: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn arm(root: &Path) {
+    let _ = GUARD.set(root.to_path_buf());
+}
+
+/// The refusal for a request `send` was about to make, if it writes and
+/// the guard is armed.
+pub fn check_request(method: &reqwest::Method, path: &str) -> Result<()> {
+    if GUARD.get().is_some() && request_writes(method, path) {
+        return Err(CliError::user(format!(
+            "this checkout is private (.leep/{FILE}): refused to send {method} {path}, \
+             which writes to the server"
+        ))
+        .with_hint("`leep private off` clears the mark once the work may be published"));
+    }
+    Ok(())
+}
+
+/// Whether a request writes, as the server judges it (`needs_write`): any
+/// method but GET and HEAD, except the POSTs that only read.
+pub fn request_writes(method: &reqwest::Method, path: &str) -> bool {
+    use reqwest::Method;
+    if *method == Method::GET || *method == Method::HEAD {
+        return false;
+    }
+    let read_post = ["/v1/blobs/missing", "/v1/blobs/batch", "/v1/context"]
+        .iter()
+        .any(|p| path.ends_with(p));
+    !(*method == Method::POST && read_post)
+}
+
+/// The command as typed, if it can write to the server: a changeset or blob,
+/// a ref, a land, a review, check, note, session or agent, or a token. Every
+/// variant is named so a new command has to be placed here.
+pub fn writes(cmd: &Command) -> Option<&'static str> {
+    match cmd {
+        Command::Commit(_) => Some("commit"),
+        Command::Amend(_) => Some("amend"),
+        // A push uploads the shelved files as a changeset; apply and pop
+        // rebase it on the server.
+        Command::Stash(a) => match &a.cmd {
+            None | Some(StashCmd::Push(_)) => Some("stash"),
+            Some(StashCmd::Apply(_)) => Some("stash apply"),
+            Some(StashCmd::Pop(_)) => Some("stash pop"),
+            Some(StashCmd::List | StashCmd::Show(_) | StashCmd::Drop(_)) => None,
+        },
+        // Each may ask the server to merge or rebase, which stores the result.
+        Command::Merge(a) if !a.abort => Some("merge"),
+        Command::Rebase(_) => Some("rebase"),
+        Command::CherryPick(a) if !a.abort => Some("cherry-pick"),
+        Command::Revert(a) if !a.abort => Some("revert"),
+        Command::Merge(_) | Command::CherryPick(_) | Command::Revert(_) => None,
+        Command::Land(_) => Some("land"),
+        Command::Sync(a) if !a.no_rebase => Some("sync"),
+        Command::Sync(_) => None,
+        Command::Branch(a) if a.name.is_some() && !a.left => Some("branch"),
+        Command::Branch(_) => None,
+        Command::Switch(a) if a.create => Some("switch -c"),
+        Command::Switch(_) => None,
+        Command::Tag(a) if a.name.is_some() => Some("tag"),
+        Command::Tag(_) => None,
+        Command::Undo(_) => Some("undo"),
+        Command::Review(c) => match c {
+            ReviewCmd::Approve(_) => Some("review approve"),
+            ReviewCmd::Reject(_) => Some("review reject"),
+            ReviewCmd::Withdraw(_) => Some("review withdraw"),
+            ReviewCmd::Request(_) => Some("review request"),
+            ReviewCmd::Cancel(_) => Some("review cancel"),
+            ReviewCmd::Status(_)
+            | ReviewCmd::List(_)
+            | ReviewCmd::Inbox(_)
+            | ReviewCmd::Show(_) => None,
+        },
+        Command::Checks(c) => match c {
+            ChecksCmd::Post(_) => Some("checks post"),
+            ChecksCmd::Status(_)
+            | ChecksCmd::Ref(_)
+            | ChecksCmd::Culprits(_)
+            | ChecksCmd::Pending(_) => None,
+        },
+        Command::Session(c) => match c {
+            SessionCmd::Start(_) => Some("session start"),
+            SessionCmd::Update(_) => Some("session update"),
+            SessionCmd::End(_) => Some("session end"),
+            SessionCmd::Show(_) | SessionCmd::List(_) => None,
+        },
+        Command::Note(c) => match c {
+            NoteCmd::Add(_) => Some("note add"),
+            NoteCmd::Retract(_) => Some("note retract"),
+            NoteCmd::Report(_) => Some("note report"),
+            NoteCmd::Endorse(_) => Some("note endorse"),
+            NoteCmd::List(_) | NoteCmd::Show(_) => None,
+        },
+        Command::Work(_) => Some("work start"),
+        Command::Agent(c) => match c {
+            AgentCmd::Spawn(_) => Some("agent spawn"),
+            AgentCmd::Revoke(_) => Some("agent revoke"),
+            AgentCmd::List(_) => None,
+        },
+        // A browser login and a delegated token are issued by the server.
+        Command::Auth(c) => match c {
+            AuthCommand::Login(a) if !a.with_token && !a.paste => Some("auth login"),
+            AuthCommand::Agent(_) => Some("auth agent"),
+            AuthCommand::Login(_)
+            | AuthCommand::Status
+            | AuthCommand::Logout
+            | AuthCommand::Token => None,
+        },
+        Command::Init(_)
+        | Command::Checkout(_)
+        | Command::Status
+        | Command::Diff(_)
+        | Command::Keygen(_)
+        | Command::Config(_)
+        | Command::Restore(_)
+        | Command::Resolve(_)
+        | Command::Reset(_)
+        | Command::Log(_)
+        | Command::Bisect(_)
+        | Command::LastChange(_)
+        | Command::Show(_)
+        | Command::Cat(_)
+        | Command::Search(_)
+        | Command::Blame(_)
+        | Command::Provenance(_)
+        | Command::MergeBase(_)
+        | Command::Refs
+        | Command::Reflog(_)
+        | Command::Reviews(_)
+        | Command::Who(_)
+        | Command::Watch(_)
+        | Command::Context(_)
+        | Command::Whoami
+        | Command::Env(_)
+        | Command::Completions(_)
+        | Command::Cache(_)
+        | Command::Upgrade(_)
+        | Command::Private(_) => None,
+    }
+}
+
+/// `leep private`: set, clear or show the mark.
+#[derive(clap::Args, Debug)]
+pub struct PrivateArgs {
+    #[command(subcommand)]
+    pub cmd: Option<PrivateCmd>,
+}
+
+#[derive(clap::Subcommand, Debug)]
+pub enum PrivateCmd {
+    /// Mark this checkout private: commands that write to the server refuse.
+    On {
+        /// Why, shown by `leep status` (kept in the checkout only).
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Clear the mark, once the work may be published.
+    Off,
+}
+
+#[derive(Serialize)]
+struct Report<'a> {
+    private: bool,
+    #[serde(flatten)]
+    mark: Option<&'a Private>,
+}
+
+pub fn run(root: &Path, args: &PrivateArgs, json: bool) -> Result<i32> {
+    let mark = match &args.cmd {
+        Some(PrivateCmd::On { note }) => {
+            let mark = Private {
+                since: crate::notices::now(),
+                note: note.clone().filter(|n| !n.trim().is_empty()),
+            };
+            mark.save(root)?;
+            Some(mark)
+        }
+        Some(PrivateCmd::Off) => {
+            Private::remove(root)?;
+            None
+        }
+        None => Private::load(root)?,
+    };
+    if json {
+        print_json(&Report {
+            private: mark.is_some(),
+            mark: mark.as_ref(),
+        })?;
+        return Ok(0);
+    }
+    match (&mark, &args.cmd) {
+        (Some(m), _) => outln!("{}", status_line(m)),
+        (None, Some(PrivateCmd::Off)) => {
+            outln!("this checkout is no longer private: commands may write to the server")
+        }
+        (None, _) => outln!("this checkout is not private"),
+    }
+    Ok(0)
+}
+
+/// The line `leep private` and `leep status` print for a private checkout.
+pub fn status_line(m: &Private) -> String {
+    let note = m
+        .note
+        .as_deref()
+        .map(|n| format!(" ({n})"))
+        .unwrap_or_default();
+    format!(
+        "private{note}: commands that write to the server refuse here \
+         (`leep private off` clears it)"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::Method;
+
+    #[test]
+    fn writes_are_judged_as_the_server_judges_them() {
+        assert!(!request_writes(&Method::GET, "/v1/refs/main"));
+        assert!(!request_writes(&Method::HEAD, "/v1/blobs/x"));
+        assert!(!request_writes(&Method::POST, "/v1/blobs/missing"));
+        assert!(!request_writes(&Method::POST, "/v1/blobs/batch"));
+        assert!(!request_writes(&Method::POST, "/r/v1/context"));
+        assert!(request_writes(&Method::PUT, "/v1/blobs/x"));
+        assert!(request_writes(&Method::POST, "/v1/changesets"));
+        assert!(request_writes(&Method::POST, "/v1/land"));
+        assert!(request_writes(&Method::DELETE, "/v1/notes/1"));
+        assert!(request_writes(&Method::PATCH, "/v1/anything"));
+    }
+}

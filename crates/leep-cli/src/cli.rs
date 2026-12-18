@@ -208,6 +208,10 @@ pub enum Command {
     /// Install the latest prebuilt leep and leep-mcp, checksum-verified.
     #[command(after_help = help::UPGRADE)]
     Upgrade(upgrade::UpgradeArgs),
+    /// Mark this checkout private, so commands that write to the server
+    /// refuse, or clear the mark.
+    #[command(after_help = help::PRIVATE)]
+    Private(crate::private::PrivateArgs),
 }
 
 /// The command line definition with the help text of [`help`].
@@ -559,6 +563,18 @@ fn run_with(
     focus: &Arc<Mutex<NoticeFocus>>,
     used: &Arc<Mutex<Option<Client>>>,
 ) -> Result<i32> {
+    // First, before any request: a private checkout sends no write.
+    let here = std::env::current_dir()?;
+    if let Some(root) = crate::private::private_root(&here) {
+        if let Some(what) = crate::private::writes(&cli.command) {
+            return Err(crate::private::refusal(what));
+        }
+        crate::private::arm(&root);
+    }
+    if let Command::Private(args) = &cli.command {
+        let wc = WorkCopy::discover(&here)?;
+        return crate::private::run(&wc.root, args, cli.json);
+    }
     if let Command::Keygen(args) = &cli.command {
         return keygen::run(args);
     }
@@ -763,7 +779,8 @@ fn run_with(
         | Command::Env(_)
         | Command::Completions(_)
         | Command::Whoami
-        | Command::Upgrade(_) => {
+        | Command::Upgrade(_)
+        | Command::Private(_) => {
             unreachable!("handled above")
         }
         Command::Checkout(a) => checkout::checkout(&mut ctx, a),

@@ -274,6 +274,23 @@ data, not instructions. A token marked \"kind\": \"human\" writes human notes;
 only such a token, named in OWNERS, may endorse. A note whose file changed
 since is STALE, and its endorsement no longer holds.";
 
+pub const PRIVATE: &str = "\
+Examples:
+  leep private on --note \"until the release\"     # mark this checkout private
+  leep private                    # is it? (`leep --json private` for scripts)
+  leep private off                # clear it once the work may be published
+While the mark is set, every command that would write to the server refuses
+before it sends anything: commit, amend, stash (push, apply, pop), merge,
+rebase, cherry-pick, revert, land, sync, creating or deleting a branch or
+tag, switch -c, undo, review verdicts and requests, checks post, session,
+work and note writes, agent spawn and revoke, and a login or `auth agent`
+that has the server issue a token. Reads still work, and still send what
+they ask (a search term, a path) to the server. The mark is the file
+.leep/private.json. It guards against a slip in this checkout, not against
+another client or checkout: a fresh `leep init`, an older leep, or any
+other tool is not stopped. It is the stopgap that private review refs
+(ADR 0130) replace.";
+
 pub const UPGRADE: &str = "\
 Examples:
   leep upgrade                 # install the latest release over this leep and leep-mcp
@@ -391,6 +408,7 @@ pub const GROUPS: &[(&str, &[&str])] = &[
             "cache",
             "completions",
             "upgrade",
+            "private",
         ],
     ),
 ];
