@@ -920,6 +920,20 @@ pub(crate) fn sweep_shadow<'a>(nodes: impl IntoIterator<Item = (&'a Hash, &'a Ar
 #[inline(always)]
 pub(crate) fn sweep_shadow<'a>(_nodes: impl IntoIterator<Item = (&'a Hash, &'a Arc<TreeNode>)>) {}
 
+/// `LEEP_TEST_LAZY_CREATE=1`: every repository creates trees without their
+/// nodes, so a sweep reaches the reads of suites that create them stored.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn sweep_forces_lazy_create() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEEP_TEST_LAZY_CREATE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline(always)]
+pub(crate) fn sweep_forces_lazy_create() -> bool {
+    false
+}
+
 #[cfg(any(test, feature = "test-hooks"))]
 fn sweep_mode() -> Sweep {
     static MODE: std::sync::OnceLock<Sweep> = std::sync::OnceLock::new();

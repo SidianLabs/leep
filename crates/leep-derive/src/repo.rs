@@ -788,7 +788,7 @@ impl Repo {
             trees: Arc::default(),
             nodes: Arc::default(),
             lazy: Arc::default(),
-            lazy_create: false,
+            lazy_create: crate::lazy_tree::sweep_forces_lazy_create(),
             search_trees: Arc::default(),
             skiplists: Arc::default(),
             skip_reads: Arc::default(),
@@ -992,7 +992,7 @@ impl Repo {
     /// them when read (ADR 0069). Off stores them, as before; either way a
     /// tree created without its nodes reads the same.
     pub fn with_lazy_create_trees(mut self, on: bool) -> Self {
-        self.lazy_create = on;
+        self.lazy_create = on || crate::lazy_tree::sweep_forces_lazy_create();
         self
     }
 
