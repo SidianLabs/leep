@@ -204,6 +204,10 @@ pub fn github_device_flow(
 /// token is in the body, which a followed redirect would send on to wherever
 /// it points, over http too, so none is followed.
 pub fn exchange(server: &str, access_token: &str) -> Result<IssuedToken> {
+    // Its own HTTP client, not `Client`: checked here instead.
+    let url = reqwest::Url::parse(&server_url(server, "/v1/auth/github"))
+        .map_err(|e| CliError::user(format!("bad server URL {server}: {e}")))?;
+    crate::private::check_request(&reqwest::Method::POST, &url, "/v1/auth/github")?;
     let resp = http_with(reqwest::redirect::Policy::none())?
         .post(server_url(server, "/v1/auth/github"))
         .json(&GithubLoginRequest {
@@ -230,6 +234,9 @@ pub fn exchange(server: &str, access_token: &str) -> Result<IssuedToken> {
 
 /// `POST /v1/auth/agent` with the caller's token.
 pub fn delegate(server: &str, token: &str, req: &AgentTokenRequest) -> Result<IssuedToken> {
+    let url = reqwest::Url::parse(&server_url(server, "/v1/auth/agent"))
+        .map_err(|e| CliError::user(format!("bad server URL {server}: {e}")))?;
+    crate::private::check_request(&reqwest::Method::POST, &url, "/v1/auth/agent")?;
     let resp = http_with(same_address_only())?
         .post(server_url(server, "/v1/auth/agent"))
         .bearer_auth(token)

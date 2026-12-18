@@ -41,6 +41,14 @@ pub const DERIVED_SEGMENTS_2: &str = "derived-segments-2";
 /// refuse the store.
 pub const DERIVED_SEGMENTS_3: &str = "derived-segments-3";
 
+/// Every review has its `review-by-changeset-v1` row and decisions trust
+/// that (ADR 0128). A binary from before it would store a review without one.
+pub const REVIEW_BY_CHANGESET: &str = "review-by-changeset";
+
+/// The features a tool may remove again ([`remove_store_feature`]): what each
+/// added is derived from rows that older versions still write in full.
+const REMOVABLE: &[&str] = &[REVIEW_BY_CHANGESET];
+
 /// Every feature this binary can read.
 pub const KNOWN: &[&str] = &[
     CHANGESET_ZSTD_DICT,
@@ -48,6 +56,7 @@ pub const KNOWN: &[&str] = &[
     DERIVED_SEGMENTS,
     DERIVED_SEGMENTS_2,
     DERIVED_SEGMENTS_3,
+    REVIEW_BY_CHANGESET,
 ];
 
 /// Record `name` in the store at `url` (idempotent). `mem://` stores are
@@ -64,6 +73,31 @@ pub async fn add_store_feature(url: &str, mode: crate::SchemaMode, name: &str) -
     } else if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         let store = crate::PostgresMetaStore::connect_with(url, mode).await?;
         let r = store.add_feature(name).await;
+        store.pool.close().await;
+        r
+    } else if url.starts_with("mem://") {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!("unsupported meta store url: {url}")))
+    }
+}
+
+/// Take `name` off the store at `url` again, so that older servers start on
+/// it (idempotent). Only for a feature whose rows no longer matter.
+pub async fn remove_store_feature(url: &str, mode: crate::SchemaMode, name: &str) -> Result<()> {
+    if !REMOVABLE.contains(&name) {
+        return Err(Error::Invalid(format!(
+            "store feature {name} cannot be removed"
+        )));
+    }
+    if url.starts_with("sqlite:") {
+        let store = crate::SqliteMetaStore::connect_with(url, mode).await?;
+        let r = store.remove_feature(name).await;
+        store.pool.close().await;
+        r
+    } else if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        let store = crate::PostgresMetaStore::connect_with(url, mode).await?;
+        let r = store.remove_feature(name).await;
         store.pool.close().await;
         r
     } else if url.starts_with("mem://") {

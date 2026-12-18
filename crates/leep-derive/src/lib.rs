@@ -52,6 +52,7 @@ pub mod read_stats;
 mod renames;
 mod repo;
 pub mod review;
+mod review_index;
 mod review_requests;
 mod reviews;
 mod revision;
@@ -137,6 +138,7 @@ pub use repo::{
     default_derive_jobs, CacheUsage, PrefixMatch, Repo, DEFAULT_CACHE_BYTES,
     MAX_DEFAULT_DERIVE_JOBS, MAX_PREFIX_CANDIDATES,
 };
+pub use review_index::FillReport;
 pub use search::{SearchIndexReport, SearchQuery};
 pub use signatures::{LandPolicy, PolicySet, REBASED_ORIGIN_KIND};
 pub use write_batch::WriteBatch;

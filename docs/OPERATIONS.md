@@ -54,7 +54,9 @@ it when it is true of your deployment, and redo the list after an upgrade.
 - [ ] **Upgrade steps written down.** Back up, `migrate --status` and
   `--dry-run` with the new binary, read the CHANGELOG, then roll out as
   [Upgrading](#upgrading) and [DEPLOY.md](DEPLOY.md#upgrades) describe.
-  There is no downgrade except restoring the backup.
+  There is no downgrade except restoring the backup, and once
+  `index-reviews` has run, `index-reviews --undo` first ([Format
+  features](#format-features)).
 - [ ] **Limits tuned for your fleet.** Per-token rate, burst and concurrency
   ([Request limits](#request-limits)); the body budget against container
   memory ([Body limits](#body-limits-and-the-in-flight-budget)); the search
@@ -1611,13 +1613,17 @@ The metadata schema is versioned (ADR 0023). Each database records the
 migrations applied to it in the `schema_migrations` table; the server knows
 the list that was compiled into it. The newest applied version is the
 `leep_schema_version` gauge, and `leep-server migrate --status` prints it.
+After the history it prints whether each write guard is set (ADR 0128): those
+are made by `index-reviews`, not by a migration.
 
 **Procedure.** For every upgrade, whether or not it changes the schema:
 
 1. **Back up** metadata and blobs (`leep-server backup`, [Backup and
    restore](#backup-and-restore)) and check it (`backup-verify`). There is no
    downgrade: going back means restoring the backup, which needs a binary at
-   least as new as the schema in the backup.
+   least as new as the schema in the backup. The one exception is the review
+   index (ADR 0128): `leep-server index-reviews --undo`, run with the newer
+   binary, lets an older one back in without a restore.
 2. Look at what the new version would do. With the new binary (for example
    `docker compose run --rm leep-server migrate --status`, or `docker run --rm leep:new migrate --status` with the same `LEEP_META`):
    ```sh
@@ -1640,14 +1646,18 @@ the list that was compiled into it. The newest applied version is the
    [DEPLOY.md](DEPLOY.md#upgrades). With `--no-migrate` (`LEEP_NO_MIGRATE=1`) a server
    refuses to start while a migration is pending, which is how to make steps
    2 and 3 mandatory in a deployment.
+5. Once every server runs a version with the review index (ADR 0128), run
+   `leep-server index-reviews` once. From then on older servers are locked out
+   until `index-reviews --undo` has run with this version, so keep it
+   installed until then (DEPLOY.md lists what the command exits 1 for).
 
 **Default: servers migrate on start.** Without `--no-migrate`, a starting
 server applies pending migrations itself, as it always created its tables.
 This is what a single-container deployment wants, and the same transaction and
 lock apply, so a fleet that starts together migrates once. Use `--no-migrate`
 whenever you want a change window or the server's database account may not
-alter the schema. `gc`, `derive-search`, `verify`, `repair` and `upgrade-index` follow the same
-flag.
+alter the schema. `gc`, `derive-search`, `verify`, `repair`, `upgrade-index` and `index-reviews`
+follow the same flag.
 
 **First start after the versioning release.** A database made by an older
 Leep has no `schema_migrations` table. The first server or `migrate` to open it
@@ -2248,6 +2258,14 @@ Upgrade that binary. Do not delete the row: the rows it describes are
 already written, and an older binary would fail on them anyway.
 `leep-server verify` and backups behave the same way, and backups carry the
 table.
+
+One feature can be taken back: `review-by-changeset`, which
+`leep-server index-reviews` records (ADR 0128). To go back to a binary from
+before it, run `leep-server index-reviews --undo` with the newer binary. A
+backup taken after `index-reviews` carries the feature, so an older binary
+refuses to restore it, as it refuses `verify` and `backup` on the store. To go
+back through a backup, run `--undo` before taking it, or restore it with the
+newer binary and then run `--undo`.
 
 `gc --retire-mark-rows` records `gc-mark-segments` (ADR 0103) before it
 deletes the `gc-mark-v1` rows, because a `gc` from before ADR 0103 would
@@ -3556,6 +3574,7 @@ history, trees and blobs first, derived rows after.
 | `derived_unverifiable` | A row could not be recomputed because something it reads is damaged | Fix the damaged tree node, blob or parent, then verify again |
 | `corrupt_history_node`, `missing_history_node` | A part of a history pack fails its checksum or does not decode, a `history-node-v4` row holds another part than its key says, a split node's chunk does not fit its list, a patch does not fit its keyframe, or a `history-tree-v4` row, chunk list or patch points at nothing | `repair rederive --kind history-tree-v4` rewrites the packs. Or `repair drop --kind history-tree-v4` and let the index rebuild on the next path query (slow on a long history: it derives the whole index at once) |
 | `bad_attestation`, `invalid_signature` | A signature or review row does not decode, does not belong to any changeset, or a signature does not verify | These are not derived from history and are never rewritten by `repair`. Restore the row from a backup, or delete it with SQL if it is junk, and have the author sign again |
+| `missing_review_index`, `stale_review_index` | The review index (ADR 0128). Missing: while the index is in use, a review has no `review-by-changeset-v1` row, so a land would not see it (`--full` only: a review row alone does not say its changeset). Stale: an index row names a review that is not stored; decisions read the review and find none, so it only costs a read (the rows checked, in either mode). An index row that does not decode or sits under another key is `bad_attestation` | Missing: `leep-server index-reviews` writes it. Stale or `bad_attestation`: `leep-server repair drop --kind review-by-changeset-v1`, then `leep-server index-reviews`. `repair rederive` does not write these rows |
 | `bad_rebased_origin`, `bad_gc_row` | Bookkeeping rows that are malformed or name changesets that do not exist (a rebased-origin row may name a swept original, but must agree with its copy's `leep.rebased_from`) | Restore from a backup. A bad GC row can be deleted with SQL while no `gc` runs; `repair` refuses to touch them |
 | `bad_gc_segment` | A GC mark segment the manifest names does not decode, or holds a different number of marks (ADR 0103). One that is not stored is only a note (normal after restoring a backup taken while `gc` ran) | Nothing is lost: the next `gc` trusts only the segments before it, walks the rest and stops naming it. Run `gc` (or `gc --full`) |
 | `bad_derived_manifest` | The `derived-segments-v1` row does not decode (ADR 0104). No derived segment is read (rows still are), and `gc` keeps every blob that starts like a derived segment (it cannot tell live segments from orphans) while collecting the rest | In mode `build` every row is still stored: the next derived segments pass replaces the row. After `retire`, a pass refuses to; run `repair drop --kind skiplist --kind history-tree-v4` (it replaces the manifest with an empty one and drops the rows), then `repair rederive --kind history-tree-v4 --missing` or let reads derive them |
@@ -3639,12 +3658,14 @@ their patches read.
 
 Kinds that cannot be rederived (and so are refused by `drop` with an
 explanation and exit status 2): `signature-v1`, `review-v1` and `review-source-v1` (clients wrote
-them), `rebased-origin-v1` (written by rebase; `land`'s retry detection depends
+them), `review-by-changeset-complete-v1` (`index-reviews --undo` removes it), `rebased-origin-v1` (written by rebase; `land`'s retry detection depends
 on it), `blob-claim-v1`, `blob-condemned-v1`, `blob-rescue-v1`, `blob-doom-v1`, `blob-doom-seen-v1`, `gc-mark-v1`,
 `gc-mark-segments-v1` (the GC fence and marks, ADR 0012, 0033, 0103), `derived-segments-v1` (ADR 0104; drop `skiplist` or `history-tree-v4` instead), `history-node-v4` (or `-v3`, `-v2`, `-v1`) and
 `tree-trigrams-keyframe-v2` on their own, and the ref log. The full table
 with reasons is in ADR 0025. `blame-v2` can be dropped but not rederived: its rows
 are keyed by a hash of (changeset, path) and cannot be listed.
+`review-by-changeset-v1` can be dropped too: lands then look every reviewer up,
+and `leep-server index-reviews` writes it again (ADR 0128).
 
 **Restart servers after a repair of the search kinds.** A running server
 keeps the `tree-trigrams-v2` and `tree-trigrams-keyframe-v2` rows its
@@ -3862,6 +3883,13 @@ after losing the stores:
 5. Start the servers. Clients with work that landed after the snapshot find
    their refs behind: they `leep sync` and land again; nothing else changes.
    The ref log continues from the snapshot's last entry.
+
+**Write guards (ADR 0128).** In the transaction that loads the metadata,
+`restore` first removes the review guard of the target, whether `index-reviews`
+or an operator set it there before, and sets it again at the end only if the
+backup records the feature `review-by-changeset`. So a restore never fails on
+the guard, and the restored store is guarded exactly when its index is in use.
+A backup's own `meta.db` carries the guard the same way.
 
 Refusals, which are the point:
 
