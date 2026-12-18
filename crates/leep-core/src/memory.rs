@@ -3225,7 +3225,7 @@ mod tests {
         };
         let id = store.put_changeset(&cs).await.unwrap();
         let e = store.delete_changesets(&[id], &[]).await.unwrap_err();
-        assert!(matches!(e, crate::Error::Invalid(_)), "{e}");
+        assert!(matches!(e, crate::Error::Other(_)), "{e}");
         assert!(store.delete_derived_keys(&["k"], &[id.0]).await.is_err());
         assert!(store.get_changeset(&id).await.unwrap().is_some());
     }
