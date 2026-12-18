@@ -448,6 +448,10 @@ async fn having(
 /// generation is at most `LANDED_COPY_SCAN - 1` below the head's. On a line
 /// without merges the scan in `land` visits nothing outside that band; past a
 /// merge it may, as a parent can be many generations below its child.
+///
+/// Each original's own original is kept too, along the chain as far as
+/// `land` follows it (`MAX_REBASE_CHAIN` links): a copy of a copy is told
+/// from new work only through every middle copy's row.
 async fn window_originals(repo: &Repo) -> Result<Vec<ChangesetId>> {
     let heads: HashSet<ChangesetId> = repo.meta().list_refs().await?.into_values().collect();
     let band = crate::land::LANDED_COPY_SCAN as u64 - 1;
@@ -482,6 +486,34 @@ async fn window_originals(repo: &Repo) -> Result<Vec<ChangesetId>> {
                 .map(|(id, _)| id)
                 .collect();
         }
+    }
+    let mut seen: HashSet<ChangesetId> = HashSet::new();
+    let mut level: Vec<ChangesetId> = out.into_iter().filter(|o| seen.insert(*o)).collect();
+    let mut out = level.clone();
+    for _ in 1..crate::signatures::MAX_REBASE_CHAIN {
+        let mut next = Vec::new();
+        for chunk in level.chunks(BATCH) {
+            let keys: Vec<Hash> = chunk.iter().map(|id| id.0).collect();
+            for v in repo
+                .meta()
+                .get_derived_many(REBASED_ORIGIN_KIND, &keys)
+                .await?
+                .into_iter()
+                .flatten()
+            {
+                if let Ok(a) = <[u8; 32]>::try_from(v.as_ref()) {
+                    let o = ChangesetId(Hash(a));
+                    if seen.insert(o) {
+                        next.push(o);
+                    }
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        out.extend(&next);
+        level = next;
     }
     Ok(out)
 }
@@ -561,8 +593,13 @@ pub(crate) async fn unreachable_oracle(repo: &Repo, opts: &ReachOptions) -> Vec<
         while let Some(id) = queue.pop_front() {
             let g = repo.generation(id).await.unwrap();
             if g + crate::land::LANDED_COPY_SCAN as u64 > top {
-                if let Some(o) = repo.rebased_origin(id).await.unwrap() {
+                let mut at = id;
+                for _ in 0..crate::signatures::MAX_REBASE_CHAIN {
+                    let Some(o) = repo.rebased_origin(at).await.unwrap() else {
+                        break;
+                    };
                     roots.push(o);
+                    at = o;
                 }
             }
             for p in &parents[&id] {
@@ -672,6 +709,49 @@ mod tests {
         assert!(third.unreachable.is_empty(), "{:?}", third.unreachable);
         assert!(third.rows_written > 0);
         check_reach_rows(&r).await.unwrap();
+    }
+
+    /// A copy in a head's scan window keeps its whole chain of originals,
+    /// so a chain of three copies stays walkable after the sweep.
+    #[tokio::test]
+    async fn a_chain_of_three_copies_stays_walkable() {
+        use leep_core::api::RebaseResponse;
+        let meta = Arc::new(MemoryMetaStore::new());
+        let r = Repo::new(Arc::new(MemoryBlobStore::new()), meta.clone());
+        let base = commit(&r, &[], &[("f", Some("0"))], "base").await;
+        let o = commit(&r, &[base], &[("o", Some("1"))], "o").await;
+        let mut at = o;
+        let mut chain = vec![o];
+        for i in 0..3 {
+            let onto = commit(&r, &[base], &[(&format!("x{i}"), Some("1"))], "x").await;
+            let RebaseResponse::Rebased { id } = r.rebase(at, onto).await.unwrap() else {
+                panic!("rebase conflicted");
+            };
+            chain.push(id);
+            at = id;
+        }
+        r.meta().cas_ref("main", None, Some(at)).await.unwrap();
+        let o_ = later();
+        let run = mark(&r, &o_).await.unwrap();
+        // Each middle copy and `o` are reachable only through the rows.
+        for id in &chain {
+            assert!(!run.unreachable.contains(id), "{id} swept: {:?}", run.unreachable);
+        }
+        assert_eq!(run.unreachable, unreachable_oracle(&r, &o_).await);
+        let report = crate::gc_unreachable::report(
+            &r,
+            &crate::gc_unreachable::UnreachableOptions {
+                now: o_.now,
+                grace: o_.grace,
+                ref_log_retention: Duration::from_secs(u64::MAX / 4),
+                exact_trees: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.window_originals, 3);
+        assert_eq!(report.log_kept.unreachable, 0);
+        assert!(run.unreachable.is_empty(), "{:?}", run.unreachable);
     }
 
     #[tokio::test]

@@ -83,6 +83,14 @@ reachable changesets are kept. The roots are exactly:
      id then gets "not found" instead of "landed"; with one it is answered
      from its record.
    - The band only moves up as the head advances.
+   - *Amended 2026-12-18:* the original's own `rebased-origin-v1` value is
+     a root too, and so on along the chain for up to `MAX_REBASE_CHAIN`
+     (64) links. A change copied twice (onto a review ref, then onto
+     `main`) is found from the last copy only through each middle copy's
+     row: the land's landed-copy walk follows the rows in turn and stops
+     at the first missing one. With only the first original kept, a middle
+     copy could be swept once grace had passed, and work built on the
+     original could then land it again.
 4. **Attestations.** Every changeset with a `signature-v1` or `review-v1`
    row. These rows are keyed by `hash(changeset, key id or reviewer)`.
    Policies check them on the original, not on the copy (ARCHITECTURE §10),
