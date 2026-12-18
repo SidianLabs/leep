@@ -393,12 +393,13 @@ impl SegmentView {
                 return Ok(());
             }
         };
-        let (have, mut broken, base) = {
+        let (have, start, base) = {
             let s = self.state.read().unwrap();
             let have: BTreeMap<Hash, Arc<Live>> =
                 s.segs.iter().map(|l| (l.r.index, l.clone())).collect();
             (have, s.broken.clone(), s.merged.clone())
         };
+        let mut broken = start.clone();
         broken.retain(|h, t| live.iter().any(|s| s.index == *h) && t.elapsed() < self.refresh);
         // Indexes not in memory yet, fetched a few at a time.
         let wanted: Vec<SegmentRef> = live
@@ -450,8 +451,6 @@ impl SegmentView {
                 None => {}
             }
         }
-        let memory: usize = segs.iter().map(|l| l.idx.memory()).sum();
-        metrics::gauge!("leep_derived_segment_index_bytes", "family" => family).set(memory as f64);
         // A new or retired segment may merge runs, and dead entries (a
         // broken segment) may rewrite one, up to every key of the family at
         // worst: off the async workers unless it only renumbers ranks.
@@ -463,9 +462,28 @@ impl SegmentView {
                 .await
                 .map_err(|e| Error::Other(format!("merging the segment indexes: {e}")))?
         };
+        let mut s = self.state.write().unwrap();
+        // A segment marked broken while this apply awaited (new since the
+        // snapshot, or stamped again) is kept out from its mark, as
+        // mark_broken did, however long the apply took. Age cannot tell it
+        // apart: an entry that had expired at the snapshot is also old, and
+        // this apply has just tried it again.
+        let late: Vec<(Hash, tokio::time::Instant)> = s
+            .broken
+            .iter()
+            .filter(|(h, t)| start.get(*h) != Some(*t) && live.iter().any(|r| r.index == **h))
+            .map(|(h, t)| (*h, *t))
+            .collect();
+        let (mut segs, mut merged) = (segs, merged);
+        for (h, t) in late {
+            broken.insert(h, t);
+            segs.retain(|l| l.r.index != h);
+            merged = Arc::new(merged.without(&h));
+        }
+        let memory: usize = segs.iter().map(|l| l.idx.memory()).sum();
+        metrics::gauge!("leep_derived_segment_index_bytes", "family" => family).set(memory as f64);
         metrics::gauge!("leep_derived_segment_merged_bytes", "family" => family)
             .set(merged.memory() as f64);
-        let mut s = self.state.write().unwrap();
         s.seq = match &read {
             ManifestRead::Read(m) => Some(m.seq),
             _ => s.seq,
@@ -484,9 +502,9 @@ impl SegmentView {
         self.segments().iter().map(|l| l.idx.memory()).sum()
     }
 
-    /// Stop using a live segment whose data cannot be read, until the
-    /// manifest changes.
-    fn mark_broken(&self, index: Hash) {
+    /// Stop using a live segment whose data cannot be read: it is left out
+    /// for the refresh interval, then tried again by the next apply.
+    pub(crate) fn mark_broken(&self, index: Hash) {
         let mut s = self.state.write().unwrap();
         s.segs.retain(|l| l.r.index != index);
         s.merged = Arc::new(s.merged.without(&index));
