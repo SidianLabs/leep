@@ -526,20 +526,34 @@ fn background_merges_killed_inside_the_fence_do_not_grow_the_pack_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path();
     let stores = Stores::sqlite(&work.join("site"));
-    let flags = |fence: &'static str| {
-        [
+    // A merge every interval. The fence is long enough that every kill below
+    // is inside it, which the test asserts; the last server's is short, so
+    // that it sweeps.
+    const INTERVAL: Duration = Duration::from_secs(1);
+    const FENCE: Duration = Duration::from_secs(3600);
+    // How many intervals the packs directory stays unchanged before a kill.
+    const QUIET_INTERVALS: u32 = 3;
+    let port = free_port();
+    let start = |fence: Duration| {
+        let (interval, fence) = (
+            format!("{}s", INTERVAL.as_secs()),
+            format!("{}s", fence.as_secs()),
+        );
+        let flags = [
             "--land-pack-min-objects",
             "1",
             "--background-repack-packs",
             "2",
             "--background-repack-interval",
-            "1s",
+            &interval,
             "--background-repack-fence",
-            fence,
-        ]
+            &fence,
+        ];
+        Server::start_with(port, &stores, work, &flags)
     };
-    let port = free_port();
-    let mut server = Server::start_with(port, &stores, work, &flags("1h"));
+    // Before anything is merged, so before any pack is retired.
+    let began = Instant::now();
+    let mut server = start(FENCE);
     let client = Client::new(&server.url, &work.join("cache"));
     let wc = work.join("wc");
     client.ok(work, &["init", wc.to_str().unwrap()]);
@@ -557,10 +571,7 @@ fn background_merges_killed_inside_the_fence_do_not_grow_the_pack_dir() {
             client.ok(&wc, &["land"]);
         }
         // Wait for a background merge to retire packs, then for the merges
-        // to settle, and kill the server inside the fence. A kill between a
-        // merge's publish and its retire leaves its packs unretired until
-        // the next merge (ADR 0080, accepted); the store's own tests kill
-        // merges at every step, this one checks what restarts do.
+        // to settle, and kill the server inside the fence.
         let deadline = Instant::now() + Duration::from_secs(60);
         while retired_ids(&stores).len() <= retired_before {
             assert!(
@@ -571,10 +582,22 @@ fn background_merges_killed_inside_the_fence_do_not_grow_the_pack_dir() {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
-        // Unchanged for three merge intervals: no merge is under way.
+        // A merge changes the directory when it starts (a temp file), at its
+        // index rename and at its retire append. A kill between the last
+        // two leaves the packs it replaced unretired until the next merge,
+        // a window ADR 0080 accepts, and the store test
+        // `a_merge_stopped_anywhere_after_publishing_leaves_one_copy_after_a_restart`
+        // kills merges in it. After a quiet spell a kill inside it is
+        // unlikely, not impossible: a merge that stalls longer than the spell
+        // between the two (a slow directory fsync on a loaded machine) is
+        // still hit. So if "searched twice" fails here, either that happened,
+        // and the duplicates are one published pack's objects and the packs
+        // it replaced, or a retirement was lost across a restart, the bug
+        // this test is for.
+        let quiet = INTERVAL * QUIET_INTERVALS;
         let deadline = Instant::now() + Duration::from_secs(60);
         let (mut state, mut since) = (dir_state(&packs_dir), Instant::now());
-        while since.elapsed() < Duration::from_secs(3) {
+        while since.elapsed() < quiet {
             assert!(
                 Instant::now() < deadline,
                 "round {round}: merges never settled; packs {:?}\n{}",
@@ -587,6 +610,10 @@ fn background_merges_killed_inside_the_fence_do_not_grow_the_pack_dir() {
                 (state, since) = (now, Instant::now());
             }
         }
+        assert!(
+            began.elapsed() < FENCE,
+            "round {round}: past the fence of the packs retired so far"
+        );
         server.kill();
         let dup: Vec<_> = pack_copies(&stores, true)
             .into_iter()
@@ -594,7 +621,7 @@ fn background_merges_killed_inside_the_fence_do_not_grow_the_pack_dir() {
             .collect();
         assert!(dup.is_empty(), "round {round}: searched twice: {dup:?}");
         sizes.push(dir_bytes(&packs_dir));
-        server = Server::start_with(port, &stores, work, &flags("1h"));
+        server = start(FENCE);
     }
     let log = client.json(&wc, &["log", "main", "-n", "1000"]);
     let files = checkout(&client, work, "co-before");
@@ -603,7 +630,7 @@ fn background_merges_killed_inside_the_fence_do_not_grow_the_pack_dir() {
 
     // After the fence a new server deletes every retired pack.
     std::thread::sleep(Duration::from_secs(3));
-    let server = Server::start_with(port, &stores, work, &flags("1s"));
+    let server = start(Duration::from_secs(1));
     let deadline = Instant::now() + Duration::from_secs(30);
     while !retired_ids(&stores).is_empty() {
         assert!(
