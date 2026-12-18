@@ -20,6 +20,7 @@ use crate::plan::{FaultPlan, Op};
 pub struct FaultyMetaStore {
     inner: Arc<dyn MetaStore>,
     plan: Arc<FaultPlan>,
+    no_guards: bool,
     no_stored_at: bool,
 }
 
@@ -28,6 +29,7 @@ impl FaultyMetaStore {
         Self {
             inner,
             plan,
+            no_guards: false,
             no_stored_at: false,
         }
     }
@@ -35,6 +37,13 @@ impl FaultyMetaStore {
     /// As a store that does not record when changesets were stored.
     pub fn without_stored_at(mut self) -> Self {
         self.no_stored_at = true;
+        self
+    }
+
+    /// As a backend without write guards: it says so, and a declared write
+    /// is a plain one.
+    pub fn without_guards(mut self) -> Self {
+        self.no_guards = true;
         self
     }
 
@@ -389,6 +398,9 @@ impl MetaStore for FaultyMetaStore {
     }
 
     async fn set_write_guard(&self, kind: &str, on: bool) -> Result<leep_core::WriteGuard> {
+        if self.no_guards {
+            return Ok(leep_core::WriteGuard::Unsupported);
+        }
         self.plan
             .run(
                 Op::PutDerived,
@@ -399,12 +411,18 @@ impl MetaStore for FaultyMetaStore {
     }
 
     async fn write_guard(&self, kind: &str) -> Result<leep_core::WriteGuard> {
+        if self.no_guards {
+            return Ok(leep_core::WriteGuard::Unsupported);
+        }
         self.plan
             .run(Op::GetDerived, self.inner.write_guard(kind), |_, v| v)
             .await
     }
 
     async fn put_derived_declared(&self, kind: &str, rows: &[leep_core::DerivedRow]) -> Result<()> {
+        if self.no_guards {
+            return self.put_derived_many(rows).await;
+        }
         self.plan
             .run(
                 Op::PutDerived,

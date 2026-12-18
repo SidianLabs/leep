@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
+use leep_core::review_index::REVIEW_INDEX_KIND;
 use leep_core::{Changeset, ChangesetId, DeleteStep, Error, Hash, Result};
 use serde::Serialize;
 
@@ -811,6 +812,11 @@ async fn drop_kinds_inner(
             lease
         };
         let _lease = LeaseGuard(lease);
+        // Before any of its rows go, or a land would miss the reviews they
+        // name (ADR 0128).
+        if order.contains(&REVIEW_INDEX_KIND) {
+            repo.unmark_review_index().await?;
+        }
         progress.info(&format!("repair: dropping {}", order.join(" ")));
         let mut ticks = Ticker::new(Duration::from_secs(10));
         let mut cursor: Option<Vec<u8>> = None;

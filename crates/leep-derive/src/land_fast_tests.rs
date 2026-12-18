@@ -851,7 +851,9 @@ async fn approve(p: &Pair, id: ChangesetId) {
         timestamp: 1,
     };
     for r in [&p.fast, &p.slow] {
-        r.put_review(id, &review).await.unwrap();
+        r.put_review(id, &review, leep_core::review_index::Posted::Listed)
+            .await
+            .unwrap();
     }
 }
 

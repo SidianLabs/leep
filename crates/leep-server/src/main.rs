@@ -20,6 +20,7 @@ use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::EnvFilter;
 
 mod backup_cli;
+mod index_reviews_cli;
 mod repack_cli;
 mod repair;
 mod sweep_cli;
@@ -1034,6 +1035,15 @@ enum Cmd {
     /// Without --yes it only plans. Exit status 0 done or nothing to do, 1
     /// work to do, 2 could not run.
     UpgradeIndex(upgrade_cli::UpgradeIndexArgs),
+    /// Index the stored reviews by changeset, so a land reads the reviews
+    /// that exist and not every possible reviewer (ADR 0128; uses --meta and
+    /// --blobs). Once, after every server is upgraded: from then on an older
+    /// server cannot post a review here, and on SQLite cannot write at all.
+    /// Safe beside servers of this version, and safe to repeat. Exit status
+    /// 0 done; 1 not complete (index rows written stay, unused; marker,
+    /// feature and guard as before this run); 2 could not run. After 1 or 2:
+    /// run it again, or --undo.
+    IndexReviews(index_reviews_cli::IndexReviewsArgs),
 }
 
 #[derive(Subcommand, Clone, Copy)]
@@ -1156,6 +1166,22 @@ async fn run_migrate(meta: &str, dry_run: bool, status: bool) -> anyhow::Result<
         outln!("{verb:<8} v{:04} {}", m.version, m.name);
         if dry_run {
             outln!("{}", m.sql.trim_end());
+        }
+    }
+    // Made at run time, not by migrations, so not in the history above
+    // (ADR 0128).
+    if status && r.is_current() {
+        // Only read: a status never migrates.
+        let store = leep_meta::open_meta_store_with(meta, leep_meta::SchemaMode::RequireCurrent)
+            .await
+            .context("opening meta store")?;
+        for (kind, name) in leep_core::store::GUARDED_KINDS {
+            let state = match store.write_guard(kind).await? {
+                leep_core::WriteGuard::Set => "set",
+                leep_core::WriteGuard::Unset => "not set",
+                leep_core::WriteGuard::Unsupported => "not supported by this database",
+            };
+            outln!("write guard {name} ({kind}): {state}");
         }
     }
     if r.is_current() && !r.performed {
@@ -1966,7 +1992,8 @@ fn run_command(cmd: Cmd) -> anyhow::Result<()> {
         | Cmd::Backup(_)
         | Cmd::Restore(_)
         | Cmd::BackupVerify(_)
-        | Cmd::UpgradeIndex(_) => {
+        | Cmd::UpgradeIndex(_)
+        | Cmd::IndexReviews(_) => {
             unreachable!("handled in main")
         }
         Cmd::GenSigningKey { file } => {
@@ -2227,7 +2254,8 @@ fn check_settings(args: &Args) -> anyhow::Result<()> {
             | Cmd::Verify(_)
             | Cmd::Repair(_)
             | Cmd::Backup(_)
-            | Cmd::UpgradeIndex(_),
+            | Cmd::UpgradeIndex(_)
+            | Cmd::IndexReviews(_),
         ) => true,
     };
     let meta = args.default_stores.meta && !std::path::Path::new("./leep-data/meta.db").exists();
@@ -2314,6 +2342,7 @@ async fn run() -> anyhow::Result<()> {
                 | Cmd::Restore(_)
                 | Cmd::BackupVerify(_)
                 | Cmd::UpgradeIndex(_)
+                | Cmd::IndexReviews(_)
         )
     ) {
         (
@@ -2366,7 +2395,13 @@ async fn run() -> anyhow::Result<()> {
         // These report "could not run" as 2.
         if matches!(
             args.command,
-            Some(Cmd::Verify(_) | Cmd::Repair(_) | Cmd::Backup(_) | Cmd::UpgradeIndex(_))
+            Some(
+                Cmd::Verify(_)
+                    | Cmd::Repair(_)
+                    | Cmd::Backup(_)
+                    | Cmd::UpgradeIndex(_)
+                    | Cmd::IndexReviews(_)
+            )
         ) {
             eprintln!("error: {e:#}");
             std::process::exit(backup_cli::EXIT_COULD_NOT_RUN);
@@ -2599,6 +2634,9 @@ async fn run() -> anyhow::Result<()> {
         Some(Cmd::UpgradeIndex(u)) => {
             std::process::exit(upgrade_cli::run_upgrade_index(&args.meta, &args.blobs, u).await)
         }
+        Some(Cmd::IndexReviews(a)) => std::process::exit(
+            index_reviews_cli::run_index_reviews(&args.meta, &args.blobs, a).await,
+        ),
         Some(cmd) => return run_command(cmd),
         None => {}
     }
