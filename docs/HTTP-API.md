@@ -13,19 +13,19 @@ answers. [FORMATS.md](FORMATS.md) says how the API may change (it only grows),
 |---|---|---|---|
 | GET  | `/v1/health` | – | `"ok"` (liveness: the process is up and serving HTTP; checks nothing else). Like every answer, it carries `Leep-Version` and `Leep-Features` (`version`, ADR 0120) |
 | GET  | `/v1/whoami` | – | [`WhoAmIResponse`](#whoamiresponse) (the calling token's name, role, optional `author`, and the checks it may post; null when authentication is off; with `lineage`, `grants` and `expires`, ADR 0112) |
-| POST | `/v1/agents` | [`SpawnAgentRequest`](#spawnagentrequest) | [`SpawnAgentResponse`](#spawnagentresponse) (create the child identity `<caller>/<name>` and return its token, once; needs the `spawn` grant; 422 `forbidden`-free policy refusal naming the rule when a grant would be wider than the caller's; a name may be issued again; ADR 0112, 0119) |
+| POST | `/v1/agents` | [`SpawnAgentRequest`](#spawnagentrequest) | [`SpawnAgentResponse`](#spawnagentresponse) (create the child identity `<caller>/<name>` and return its token, once; needs the `spawn` grant; 422 `invalid` naming the rule when a grant would be wider than the caller's (`POST /v1/auth/agent` answers 403 `forbidden` for the same rule); a name may be issued again; ADR 0112, 0119) |
 | GET  | `/v1/agents` | – | 410: identities are signed tokens that no server stores (ADR 0119), so there is nothing to list |
 | DELETE | `/v1/agents/{name}` | – | 410: to revoke one, the operator lists its name or `jti:<id>` in the tokens file's `signed.revoked` (ADR 0119) |
 | GET  | `/v1/auth/config` | – | [`AuthConfigResponse`](#authconfigresponse) (how a client may log in; needs no token; ADR 0117) |
-| POST | `/v1/auth/github` | [`GithubLoginRequest`](#githubloginrequest) | [`IssuedToken`](#issuedtoken) (exchange a GitHub token for a Leep one; needs no token; 404 `login_unavailable` where it is not set up; ADR 0117) |
-| POST | `/v1/auth/agent` | [`AgentTokenRequest`](#agenttokenrequest) | [`IssuedToken`](#issuedtoken) (a child token with at most the caller's grants; 403 when it asks for more; 404 `login_unavailable` on a server that signs no tokens; ADR 0119) |
+| POST | `/v1/auth/github` | [`GithubLoginRequest`](#githubloginrequest) | [`IssuedToken`](#issuedtoken) (exchange a GitHub token for a Leep one; needs no token; 404 `login_unavailable` where it is not set up, 503 `login_unavailable` when the server cannot sign the token; 401 `unauthorized` when GitHub refuses the token or it was not issued to this server's GitHub app; 403 `forbidden` for a GitHub user this server does not admit; 409 `invalid` when the login's name is taken by a token in the tokens file; 502 `internal` when GitHub cannot be reached; ADR 0117) |
+| POST | `/v1/auth/agent` | [`AgentTokenRequest`](#agenttokenrequest) | [`IssuedToken`](#issuedtoken) (a child token with at most the caller's grants; 403 when it asks for more; 404 `login_unavailable` on a server that signs no tokens, 503 `login_unavailable` when it cannot sign one; ADR 0119) |
 | GET  | `/v1/ready` | – | [`ReadyResponse`](#readyresponse) (readiness: 200 `{"status":"ready","features":[...]}` when the metadata and blob stores each answered a cheap read within the server's ready timeout, else 503 with `failed` naming the stores; `features` lists optional behaviours such as `land-id`, ADR 0057) |
-| PUT  | `/v1/blobs/{hash}` | raw bytes | 204; 400 if `Hash::of_blob(body) != hash` |
+| PUT  | `/v1/blobs/{hash}` | raw bytes | 204; 400 unless `hash` is the body's blob hash (BLAKE3 of the raw bytes, docs/FORMATS.md, "Hashing") |
 | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
-| POST | `/v1/blobs/missing` | [`MissingBlobsRequest`](#missingblobsrequest) | [`MissingBlobsResponse`](#missingblobsresponse); 400 if over `MAX_MISSING_BLOBS` hashes |
-| POST | `/v1/blobs/batch` | [`BlobBatchRequest`](#blobbatchrequest) | many blobs in one `application/octet-stream` answer, framed as `blob_batch` says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap `MAX_BLOB_BATCH_BYTES`) unless it is the first; 400 if over `MAX_BLOB_BATCH` hashes; advertised as `FEATURE_BLOB_BATCH`; a query, so a read token may call it (ADR 0111) |
+| POST | `/v1/blobs/missing` | [`MissingBlobsRequest`](#missingblobsrequest) | [`MissingBlobsResponse`](#missingblobsresponse); 400 if over `100000` hashes |
+| POST | `/v1/blobs/batch` | [`BlobBatchRequest`](#blobbatchrequest) | many blobs in one `application/octet-stream` answer, framed as docs/FORMATS.md, "Batched blob download", says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap `8388608`) unless it is the first; 400 if over `1024` hashes; advertised as `blob-batch`; a query, so a read token may call it (ADR 0111) |
 | POST | `/v1/changesets` | [`Changeset`](#changeset) | [`CreateChangesetResponse`](#createchangesetresponse) (with `notices` for the creator's session, ADR 0096) |
-| GET  | `/v1/changesets/{id}` | – | [`ChangesetInfo`](#changesetinfo) (`id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`; the answer then carries `RESOLVED_HEADER`; ADR 0082) |
+| GET  | `/v1/changesets/{id}` | – | [`ChangesetInfo`](#changesetinfo) (`id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`; the answer then carries `leep-resolved`; ADR 0082) |
 | GET  | `/v1/refs` | – | [`RefsResponse`](#refsresponse) |
 | GET  | `/v1/refs/{name}` | – | [`RefResponse`](#refresponse) |
 | POST | `/v1/refs/{name}` | [`CasRefRequest`](#casrefrequest) | [`CasRefResponse`](#casrefresponse) (409 if it lost) |
@@ -34,9 +34,9 @@ answers. [FORMATS.md](FORMATS.md) says how the API may change (it only grows),
 | GET  | `/v1/resolve/{rev}` | – | [`ResolveResponse`](#resolveresponse) (`rev` = ref name, full 64-hex id or short tag name, optionally followed by `~N` / `^N` steps; 404 if a step walks past a root, 400 if the suffix is malformed or uses `@{...}`; ADR 0064) |
 | GET  | `/v1/resolve-prefix/{prefix}` | – | [`ResolvePrefixResponse`](#resolveprefixresponse) (the one changeset whose id starts with `prefix`, 4 to 64 hex digits in any case; 404 if none; 400 [`AmbiguousPrefixResponse`](#ambiguousprefixresponse) listing up to 10 `candidates` if several; 400 if the prefix is shorter than 4 digits, longer than 64 or not hex; ADR 0035) |
 | GET  | `/v1/tree/{id}?path=dir` | – | [`TreeResponse`](#treeresponse) (one directory level) |
-| GET  | `/v1/files/{id}?prefix=dir&limit=n&after=cursor` | – | [`FilesResponse`](#filesresponse) (recursive listing, sorted by path; without `limit` the whole listing, as before; `limit` is capped at `MAX_PATHS_LIMIT`, 0 or not a number is 400; `after` is a page cursor) |
+| GET  | `/v1/files/{id}?prefix=dir&limit=n&after=cursor` | – | [`FilesResponse`](#filesresponse) (recursive listing, sorted by path; without `limit` the whole listing, as before; `limit` is capped at `10000`, 0 or not a number is 400; `after` is a page cursor) |
 | GET  | `/v1/file/{id}?path=p` | – | raw bytes + `x-leep-kind` header, or 404 |
-| GET  | `/v1/log/{id}?path=p&limit=n&author=a&extra=k:v` | – | [`LogResponse`](#logresponse) (newest first; `limit` defaults to 100, capped at 10000). `author` is a case-insensitive substring; `extra` repeats, is ANDed, and is `key:value` (exact) or `key` (present). `limit` counts matches. With `path` the walk follows the path-history index; without it, or for `author` and `extra`, a selective filter scans changesets linearly. `follow=true` (needs a file `path`; 400 otherwise) continues the history of a renamed file under its old name and marks entries with `path_at` and `renamed` (ADR 0016). `after` is a page cursor. `fields=summary` answers [`LogSummaryResponse`](#logsummaryresponse) instead: the same entries, cursors and fields, each entry a [`LogSummaryEntry`](#logsummaryentry) (the message's first line, `agent.*` keys, the number of changed paths, no paths); `fields=full` is the default; anything else is 400. `id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`: the answer then carries `RESOLVED_HEADER`, and later pages are asked for by that id (ADR 0082) |
+| GET  | `/v1/log/{id}?path=p&limit=n&author=a&extra=k:v` | – | [`LogResponse`](#logresponse) (newest first; `limit` defaults to 100, capped at 10000). `author` is a case-insensitive substring; `extra` repeats, is ANDed, and is `key:value` (exact) or `key` (present). `limit` counts matches. With `path` the walk follows the path-history index; without it, or for `author` and `extra`, a selective filter scans changesets linearly. `follow=true` (needs a file `path`; 400 otherwise) continues the history of a renamed file under its old name and marks entries with `path_at` and `renamed` (ADR 0016). `after` is a page cursor. `fields=summary` answers [`LogSummaryResponse`](#logsummaryresponse) instead: the same entries, cursors and fields, each entry a [`LogSummaryEntry`](#logsummaryentry) (the message's first line, `agent.*` keys, the number of changed paths, no paths); `fields=full` is the default; anything else is 400. `id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`: the answer then carries `leep-resolved`, and later pages are asked for by that id (ADR 0082) |
 | GET  | `/v1/last-change/{id}?path=p` | – | [`LastChangeResponse`](#lastchangeresponse) (the newest changeset reachable from `id` that changed file or directory `p`, answered from the path-history index; a deleted path answers with the deleting changeset; 404 if `p` never existed) |
 | GET  | `/v1/diff?from=a&to=b&prefix=dir&renames=bool&rename_threshold=n&limit=n&after=cursor` | – | [`DiffResponse`](#diffresponse) (`from` omitted = empty tree; `renames=true` adds detected renames, `rename_threshold` is 0 to 100 and defaults to 50, anything else is 400; ADR 0016. `limit` and `after` page `entries` as for `/v1/files`; each rename rides on the page holding its `to` entry) |
 | GET  | `/v1/blame/{id}?path=p` | – | [`BlameResponse`](#blameresponse) (with per-changeset [`ChangesetSummary`](#changesetsummary)) |
@@ -52,18 +52,18 @@ answers. [FORMATS.md](FORMATS.md) says how the API may change (it only grows),
 | GET  | `/v1/changesets/{id}/checks?ref=r` | – | [`ChecksResponse`](#checksresponse) (the newest result of every check the server knows by name, and the green refs that hold the changeset; with `ref`, also the checks the checks policy requires for that ref, by name or pattern, and the ones with no result on the changeset) |
 | GET  | `/v1/refs/{name}/checks` | – | [`RefChecksResponse`](#refchecksresponse) (the ref's head, its known-good `green/<name>`, how far green is behind, and whether the head is red; 404 if the ref does not exist; a ref literally named `{name}/checks` is answered as that ref only when `name` does not exist; ADR 0091) |
 | GET  | `/v1/refs/{name}/culprits?bad=rev&good=rev&limit=n&before=seq` | – | [`CulpritsResponse`](#culpritsresponse) (suspects: the lands in the range, the ref log entries of `name` above `good` up to the one that brought `bad`, newest first; `limit` defaults to 100, capped at 500, and `before` pages by the previous page's `next`; finding `bad`'s entry reads at most 1024 entries (`truncated`); `good` defaults to `green/<name>` and `bad` to the head; never a verdict: a land whose test fails only together with a later one shows that later one as a suspect too; 400 if `bad` is at or below green (without `good`), `good` is not below `bad`, or `bad` is not on the ref; a ref literally named `{name}/culprits` is answered as that ref only when `name` does not exist; ADR 0091) |
-| POST | `/v1/review-requests` | [`CreateReviewRequest`](#createreviewrequest) | [`CreateReviewRequestResponse`](#createreviewrequestresponse) (ask for a review of `changeset` before it lands on `target_ref`; the requester is the token's name; `reviewers` must be tokens that may review, and default to the owners of the paths the changeset still needs approved; an open request of the same requester, changeset, ref and reviewers is answered instead of a second one; 400 without authentication; 404 if the changeset is unknown, or `target_ref` is missing and no land policy covers it; 400 `too_many_review_requests` when the requester already has `MAX_OPEN_REQUESTS` (100) open; ADR 0086) |
+| POST | `/v1/review-requests` | [`CreateReviewRequest`](#createreviewrequest) | [`CreateReviewRequestResponse`](#createreviewrequestresponse) (ask for a review of `changeset` before it lands on `target_ref`; the requester is the token's name; `reviewers` must be tokens that may review, and default to the owners of the paths the changeset still needs approved; an open request of the same requester, changeset, ref and reviewers is answered instead of a second one; 400 without authentication; 404 if the changeset is unknown, or `target_ref` is missing and no land policy covers it; 400 `too_many_review_requests` when the requester already has 100 open; ADR 0086) |
 | GET  | `/v1/review-requests?reviewer=n&requester=n&changeset=id&ref=r&state=s&open=bool&before=id&limit=n` | – | [`ReviewRequestsResponse`](#reviewrequestsresponse) (newest first; `reviewer` matches requests that name it and requests open to any reviewer made by someone else; `state` is `open`, `landed` or `withdrawn`, `open=true` is `state=open` and `open=false` every closed state; `limit` defaults to 50, capped at 500; `before` pages by id; ADR 0086) |
 | GET  | `/v1/review-requests/{id}` | – | [`ReviewRequestEntry`](#reviewrequestentry) (404 if unknown) |
 | POST | `/v1/review-requests/{id}/withdraw` | – | [`ReviewRequestEntry`](#reviewrequestentry) (only its requester may; 403 otherwise; a request no longer open is answered as it is) |
-| POST | `/v1/sessions` | [`DeclareSessionRequest`](#declaresessionrequest) | [`DeclareSessionResponse`](#declaresessionresponse) (declare or update the caller's session of `session`, keyed by (principal, `session`); absent fields are kept; the principal is the token's name, `anonymous` without authentication; 400 `too_many_sessions` when starting one would give the principal more than `MAX_ACTIVE_PER_PRINCIPAL` (1000) active; 404 if sessions are off; ADR 0095; `notices` holds overlaps and possible duplicates, ADR 0096) |
+| POST | `/v1/sessions` | [`DeclareSessionRequest`](#declaresessionrequest) | [`DeclareSessionResponse`](#declaresessionresponse) (declare or update the caller's session of `session`, keyed by (principal, `session`); absent fields are kept; the principal is the token's name, `anonymous` without authentication; 400 `too_many_sessions` when starting one would give the principal more than 1000 active; 404 if sessions are off; ADR 0095; `notices` holds overlaps and possible duplicates, ADR 0096) |
 | GET  | `/v1/sessions?path=p&task=k&principal=n&session=k&mine=bool&state=s&all=bool&before=id&limit=n` | – | [`SessionsResponse`](#sessionsresponse) (newest first; `path` matches sessions whose scope, claims or touched paths are `p`, a directory above it, or below it; `state` is one state, default `active` (which includes `idle`); `all=true` every state; `mine=true` the caller's own; `limit` defaults to 50, capped at 500; `before` pages by id; ADR 0095) |
 | GET  | `/v1/sessions/{id}` | – | [`SessionEntry`](#sessionentry) (404 if unknown) |
 | DELETE | `/v1/sessions/{id}` | – | [`SessionEntry`](#sessionentry) (ends it as `abandoned`; only its principal may, 403 otherwise; an ended session is answered as it is) |
 | GET  | `/v1/sessions/{id}/overlaps` | – | [`OverlapsResponse`](#overlapsresponse) (every overlap of the session now, every level, highest first, at most 50; 404 if unknown; ADR 0096) |
 | GET  | `/v1/notices` | – | [`NoticesResponse`](#noticesresponse) (notices for the caller's session named by `Leep-Session`, at most 3, each said once; empty without the header; ADR 0096) |
 | POST | `/v1/context` | [`ContextRequest`](#contextrequest) | [`ContextPack`](#contextpack) (what the server knows that bears on a task, assembled without a model: files (the request's paths, files where the task's identifiers occur, files that changed with the paths), owners and `carry` directives, the newest change to each file and who made it, live work overlapping them, the ref's known-good state and suspects touching them, possible duplicates of the task, notes on the files and the directories above them (ADR 0098: endorsed, then human, then agent; stale agent notes left out; agent notes as titles only); deterministic; cut to `budget_bytes` by per-section quotas, `cut` saying what was left out; a part that fails or runs out of time is listed in `omitted` and the rest still comes; a read: a read token may call it, and it marks no notice said; 404 if `ref` does not exist; ADR 0097) |
-| POST | `/v1/notes` | [`AddNoteRequest`](#addnoterequest) | [`NoteEntry`](#noteentry) (a note on a path or changeset, written by the caller's token: `trust` is `human` for a `"kind": "human"` token, else `agent`; a path anchor is resolved at `at` (default the caller's session's target ref, else the default ref) and must exist there; 400 `too_many_notes` past 200 open notes of the principal, 429 `rate_limited` past 30 in an hour; `supersedes` replaces an open note of the caller's (403 another's, 409 one not open); needs a write token; 404 if notes are off; ADR 0098) |
+| POST | `/v1/notes` | [`AddNoteRequest`](#addnoterequest) | [`NoteEntry`](#noteentry) (a note on a path or changeset, written by the caller's token: `trust` is `human` for a `"kind": "human"` token, else `agent`; a path anchor is resolved at `at` (default the caller's session's target ref, else the default ref) and must exist there; 400 `too_many_notes` past 200 open notes of the principal, 429 `rate_limited` past 30 in an hour or 100 in a day; `supersedes` replaces an open note of the caller's (403 another's, 409 one not open); needs a write token; 404 if notes are off; ADR 0098) |
 | GET  | `/v1/notes?path=p&changeset=id&anchor_ref=r&review=n&principal=n&mine=bool&state=s&all=bool&before=id&limit=n&ref=r` | – | [`NotesResponse`](#notesresponse) (newest first; `path` matches notes on `p` and on directories above it, planned ones (`anchor_type: planned`, ADR 0115) included; `anchor_ref` notes on a ref, `review` notes on a review request; `state` one state, default `open`; `all=true` every state; `limit` 50, at most 100; title, body and anchor only under `untrusted`; `stale` and `endorsed` judged at `ref`'s head, or at the revision `ref` names when it is no ref (a working copy sends its base's id; ADR 0115) (default the server's default ref; 404 if `ref` names nothing); a planned note is never stale, a ref note is stale once its ref is gone and a review note once its request closed, by the same function as the context pack's notes; ADR 0098) |
 | GET  | `/v1/notes/{id}?ref=r` | – | [`NoteEntry`](#noteentry) (404 if unknown; `stale` judged at `ref`'s head as for the listing; the answers of `POST /v1/notes` and `DELETE /v1/notes/{id}` carry no `stale`) |
 | DELETE | `/v1/notes/{id}` | – | [`NoteEntry`](#noteentry) (retracts it; only its principal may, 403 otherwise; a closed note is answered as it is) |
@@ -79,12 +79,12 @@ answers. [FORMATS.md](FORMATS.md) says how the API may change (it only grows),
 
 Ref names may contain `/` (e.g. `release/1.0`); `{name}` and `{rev}` match
 the rest of the path. Every ref write (`POST /v1/refs/{name}` and the
-`target_ref` of `land`) checks the name with `validate`
-and answers 400 if it is invalid. Refs under `tags/` are tags: they can be
-created (`expected: null`) or deleted (`new: null`) but a move from one
-changeset to another is 400, and `land` onto one is 400. Deleting a ref
-that a land policy protects is 400. `{rev}` tries a ref, then a full id,
-then `tags/{rev}`.
+`target_ref` of `land`) checks the name against the rules in
+docs/FORMATS.md, "Ref names", and answers 400 if it breaks them. Refs
+under `tags/` are tags: they can be created (`expected: null`) or deleted
+(`new: null`) but a move from one changeset to another is 400, and `land`
+onto one is 400. Deleting a ref that a land policy protects is 400.
+`{rev}` tries a ref, then a full id, then `tags/{rev}`.
 
 A `POST` body is sent with `Content-Type: application/json` and a `PUT`
 body with `application/octet-stream`; another type is 415 `invalid`. A
@@ -116,11 +116,11 @@ none) by its HTTP status. `error` stays human-readable and may change.
 | 422 | `promotion_only` | a land onto, create or move of any `green/` ref, or a delete of one the checks policy names: only the server moves known-good refs (ADR 0091) |
 | 400 | `tag_immutable` | a move of a tag, or a land onto one |
 | 400 | `land_id_reused` | a land id the ref already recorded for another changeset (ADR 0057); `land` ([`LandRefusal`](#landrefusal)) carries the record |
-| 400 | `invalid_name` | a ref name `validate` refuses |
+| 400 | `invalid_name` | a ref name that breaks the rules in docs/FORMATS.md, "Ref names" |
 | 400 | `ambiguous_prefix` | a short id matching several changesets ([`AmbiguousPrefixResponse`](#ambiguousprefixresponse)) |
 | 400 | `cursor_unrepresentable` | a paged `GET /v1/files` or `/v1/diff` whose page ends at a path too long for a cursor: repeat the request without `limit` |
-| 400 | `too_many_review_requests` | a review request from a principal with `MAX_OPEN_REQUESTS` open ones already (ADR 0086) |
-| 400 | `too_many_sessions` | a session declared by a principal with `MAX_ACTIVE_PER_PRINCIPAL` active ones already (ADR 0095) |
+| 400 | `too_many_review_requests` | a review request from a principal with `100` open ones already (ADR 0086) |
+| 400 | `too_many_sessions` | a session declared by a principal with `1000` active ones already (ADR 0095) |
 | 400 | `too_many_notes` | a note from a principal with as many open notes as the server allows (ADR 0098) |
 | 400 | `invalid` | any other bad request; also sent with other statuses (410, 415, 422) that no code here names |
 | 401 | `unauthorized` | no token, or an unknown one |
@@ -139,16 +139,18 @@ none) by its HTTP status. `error` stays human-readable and may change.
 | 413 | `too_large` | the body is over the server's or the token's limit (`--max-body-bytes`, `--max-blob-bytes`, `--max-json-body-bytes`, `max_body`) |
 | 429 | `rate_limited` | a request limit (rate or concurrency), or a token over its share of the body budget; see `Retry-After` |
 | 500 | `internal` | the server failed |
+| 502 | `internal` | a service the server depends on could not be reached (GitHub, for `POST /v1/auth/github`) |
+| 503 | `login_unavailable` | the server could not sign a token it would issue (ADR 0117) |
 | 503 | `indexing` | the index is too far behind; see `indexing` and `Retry-After` (ADR 0058) |
 | 503 | `not_leader` | the server no longer coordinates lands on that ref; send again (ADR 0056) |
-| 503 | `unavailable` | overloaded or busy, including request bodies in flight at the server's limit (`--max-inflight-bytes`), an expensive read whose class is full (`--read-concurrency`) and a land whose ref's queue is full (`--land-queue-batches`), with `Retry-After` when known: back off and retry. With `REFUSED_HEADER` the server refused before any work and the request may be sent again; without it nothing is promised |
+| 503 | `unavailable` | overloaded or busy, including request bodies in flight at the server's limit (`--max-inflight-bytes`), an expensive read whose class is full (`--read-concurrency`) and a land whose ref's queue is full (`--land-queue-batches`), with `Retry-After` when known: back off and retry. With `leep-refused` the server refused before any work and the request may be sent again; without it nothing is promised |
 
 A lost `POST /v1/refs/{name}` swap is not an error body: it is 409 with
 [`CasRefResponse`](#casrefresponse) (`ok: false`). The constants are in `error_code`.
 
 ## Request ids
 
-A client may send `REQUEST_ID_HEADER` (`X-Request-Id`). The server keeps
+A client may send `x-request-id`. The server keeps
 a value that passes `valid_request_id` (1 to 128 characters of
 `A-Z a-z 0-9 . _ : / -`) and otherwise picks 32 random hex digits, logs the request
 under it, answers with it in the same header on every response, and adds
@@ -159,10 +161,10 @@ it to JSON error bodies as `request_id`.
 Log with a path or filters, last-change, blame and search use indexes that
 one server per group may build behind the head. Such a server never
 derives them in a request: it scans what is missing up to a budget. Over
-the budget the request header `INDEXING_HEADER` decides: `retry` gets
+the budget the request header `leep-indexing` decides: `retry` gets
 503, `stale-ok` an answer at the newest indexed first-parent ancestor
 (`answered_at`, `behind`), and no header a wait, a larger scan, then 503.
-Successful indexed reads carry `INDEX_SCANNED_HEADER`.
+Successful indexed reads carry `leep-index-scanned`.
 
 ## Server-Timing
 
@@ -198,10 +200,11 @@ records `land`, `POST /v1/refs/{name}` records the request's `operation`
 (default `cas`), and the entry's `actor` is the token's name, never a name
 from the body, or null when authentication is off. A client may label its
 own moves with `operation` and `message` (`leep undo` sends `undo`); the
-server-owned labels `land` and `import` are 400. Refused and lost moves
-write nothing. Entries are never removed. An entry of a land that carried
-a `land_id` (ADR 0057) has `land_id` and `land_changeset` (the changeset
-the land asked for); both are omitted otherwise and by older servers.
+server-owned labels `land`, `import` and `promote` are 400. Refused and
+lost moves write nothing. Entries are never removed. An entry of a land
+that carried a `land_id` (ADR 0057) has `land_id` and `land_changeset`
+(the changeset the land asked for); both are omitted otherwise and by
+older servers.
 
 ## Authentication
 
@@ -232,7 +235,7 @@ every changeset the land would add is approved.
 ## Signatures
 
 A signature attests to a changeset id and is stored beside the changeset
-(ADR 0010). The signed bytes are `signing_message`. The
+(ADR 0010). The signed bytes are given in docs/FORMATS.md, "Signatures". The
 server accepts only keys listed in its signing keys file. Servers started
 with `--require-signatures REF` answer `POST /v1/land` onto `REF` with 422
 (`changeset X is not signed by a trusted key`) unless every changeset the
@@ -530,8 +533,8 @@ pub struct CasRefRequest {
     pub expected: Option<ChangesetId>,
     pub new: Option<ChangesetId>,
     /// Short label stored in the ref log entry: lowercase letters, digits and
-    /// `-_.`, up to 32 bytes. Defaults to `cas`; `land` and `import` are
-    /// reserved for the server.
+    /// `-_.`, up to 32 bytes. Defaults to `cas`; `land`, `import` and
+    /// `promote` are reserved for the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
     /// Free text stored in the ref log entry, up to 256 bytes, no control

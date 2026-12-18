@@ -1,7 +1,16 @@
-//! `docs/HTTP-API.md` is made from the doc comments of `leep_core::api`, and
-//! its tables are checked against the routes and codes in the source.
+//! `docs/HTTP-API.md` is made from the doc comments of `leep_core::api`.
 //!
-//! `LEEP_WRITE_DOCS=1 cargo test -p leep-server --test http_api_doc` writes it.
+//! What is checked: the file is what the doc comments make; the endpoint
+//! table has a row for every `METHOD /v1/...` that a `.route(...)` call in
+//! the server's source names, and no row that none names (but three sub-paths
+//! served by another route's handler); the server routes nothing in a way
+//! these checks cannot read (`.nest(`, `.merge(`, `any(`, ...); and the error
+//! table has every `error_code` constant with the statuses its doc names.
+//! The statuses and wording of each row are not checked against the
+//! handlers.
+//!
+//! `LEEP_WRITE_DOCS=1 cargo test -p leep-server --test http_api_doc` writes
+//! the file; the other checks still run.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -126,7 +135,53 @@ fn types() -> BTreeMap<String, Type> {
 
 /// `text` with rustdoc's links as Markdown's: to the type below when it is
 /// there, else only the name.
+/// The value of every `pub const NAME: T = <literal>;` in `leep_core`, so the
+/// reference shows wire names and numbers (`leep-resolved`, `100`), not Rust
+/// names. A name with two values is left out.
+fn constants() -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut twice = BTreeSet::new();
+    for file in rust_files(&crates_dir().join("leep-core/src")) {
+        for line in source(&file).lines() {
+            let Some(rest) = line.strip_prefix("pub const ") else {
+                continue;
+            };
+            let (Some((name, _)), Some((_, value))) =
+                (rest.split_once(':'), rest.split_once(" = "))
+            else {
+                continue;
+            };
+            let value = value.trim_end_matches(';');
+            let value = if value.len() > 1 && value.starts_with('"') && value.ends_with('"') {
+                value.trim_matches('"').to_string()
+            } else if let Some(n) = number(value) {
+                n.to_string()
+            } else {
+                continue;
+            };
+            if out
+                .insert(name.to_string(), value.clone())
+                .is_some_and(|v| v != value)
+            {
+                twice.insert(name.to_string());
+            }
+        }
+    }
+    out.retain(|name, _| !twice.contains(name));
+    out
+}
+
+/// `100_000`, or `8 << 20` as constants write sizes.
+fn number(text: &str) -> Option<u64> {
+    let int = |t: &str| t.trim().replace('_', "").parse::<u64>().ok();
+    match text.split_once(" << ") {
+        Some((a, b)) => int(a)?.checked_shl(u32::try_from(int(b)?).ok()?),
+        None => int(text),
+    }
+}
+
 fn links(text: &str, shown: &BTreeSet<String>) -> String {
+    let constants = constants();
     let mut out = String::new();
     let mut rest = text;
     while let Some(at) = rest.find("[`") {
@@ -143,6 +198,8 @@ fn links(text: &str, shown: &BTreeSet<String>) -> String {
         }
         if shown.contains(name) {
             out.push_str(&format!("[`{name}`](#{})", name.to_lowercase()));
+        } else if let Some(value) = constants.get(name) {
+            out.push_str(&format!("`{value}`"));
         } else {
             out.push_str(&format!("`{name}`"));
         }
@@ -194,6 +251,8 @@ fn the_reference_is_up_to_date() {
     let path = crates_dir().join("../docs/HTTP-API.md");
     let want = document();
     if std::env::var_os("LEEP_WRITE_DOCS").is_some() {
+        // The route and code checks are tests of their own, run beside
+        // this one; writing the file skips only the comparison.
         std::fs::write(&path, &want).unwrap();
         return;
     }
@@ -243,9 +302,14 @@ fn documented() -> BTreeSet<String> {
         .collect()
 }
 
-/// `METHOD /path` of every `.route(...)` in the server's source.
-fn routed() -> BTreeSet<String> {
+/// Routes outside `/v1`, which the reference does not cover.
+const NOT_V1: [&str; 1] = ["GET /metrics"];
+
+/// `METHOD /path` of every `.route(...)` in the server's source, `/v1` ones
+/// and the rest apart.
+fn routed() -> (BTreeSet<String>, BTreeSet<String>) {
     let mut out = BTreeSet::new();
+    let mut other = BTreeSet::new();
     for file in rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src")) {
         let text = source(&file);
         for call in text.split(".route(").skip(1) {
@@ -269,36 +333,46 @@ fn routed() -> BTreeSet<String> {
                 p => p.trim_matches('"'),
             };
             assert!(path.starts_with('/'), "{path}: name this constant's path");
-            if !path.starts_with("/v1/") {
-                continue;
-            }
+            let set = if path.starts_with("/v1/") {
+                &mut out
+            } else {
+                &mut other
+            };
             for method in ["get", "put", "post", "delete", "patch"] {
                 let calls = format!("{method}(");
                 let found = handlers.match_indices(&calls).any(|(i, _)| {
                     !handlers[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
                 });
                 if found {
-                    out.insert(format!("{} {}", method.to_uppercase(), shape(path)));
+                    set.insert(format!("{} {}", method.to_uppercase(), shape(path)));
                 }
             }
         }
     }
-    out
+    (out, other)
 }
 
 #[test]
 fn the_endpoint_table_lists_every_route() {
-    let (documented, routed) = (documented(), routed());
+    let (documented, (routed, other)) = (documented(), routed());
+    let other: Vec<_> = other.iter().map(String::as_str).collect();
+    assert_eq!(other, NOT_V1, "routes outside /v1");
     assert!(routed.len() > 50, "the routes were not found: {routed:?}");
     let missing: Vec<_> = routed.difference(&documented).collect();
     assert!(
         missing.is_empty(),
         "not in leep_core::api's table: {missing:?}"
     );
-    // Served by the handler of `/v1/refs/{name}`, whose name may hold `/`.
+    // Ref names may hold `/`, so the router cannot tell `{name}/checks` from
+    // a ref named `.../checks`: these are routed as `/v1/refs/{*name}`, whose
+    // handler looks at the suffix (lib.rs, `CHECKS_SUFFIX`, `CULPRITS_SUFFIX`
+    // and `REBASE_ONTO_SUFFIX`).
     let shared = [
+        // `GET /v1/refs/{name}` answers the ref's checks for this suffix.
         "GET /v1/refs/{}/checks",
+        // `GET /v1/refs/{name}` answers the ref's suspects for this suffix.
         "GET /v1/refs/{}/culprits",
+        // `POST /v1/refs/{name}` rebases instead of moving for this suffix.
         "POST /v1/refs/{}/rebase-onto",
     ];
     let gone: Vec<_> = documented
@@ -316,18 +390,36 @@ fn the_error_table_lists_every_code_with_its_status() {
     let module = &text[text.find("pub mod error_code {").unwrap()..];
     let module = &module[..module.find("\n}\n").unwrap()];
     let mut want = BTreeSet::new();
-    let mut status = None;
+    // A code's doc starts with its statuses: `404: ...` or `404, 503: ...`,
+    // each perhaps with a note: `422 (400 before ADR 0085): ...`.
+    let mut statuses: Option<Vec<String>> = None;
     for line in module.lines().map(str::trim) {
         if let Some(doc) = line.strip_prefix("/// ") {
-            status = status.or_else(|| doc.get(..3).map(str::to_string));
+            statuses = statuses.or_else(|| {
+                let head = doc.split_once(':')?.0;
+                Some(
+                    head.split(", ")
+                        .filter_map(|s| s.get(..3))
+                        .map(str::to_string)
+                        .collect(),
+                )
+            });
         } else if line.starts_with("pub const ") && line.contains(": &str =") {
             let code = line.split('"').nth(1).unwrap();
-            want.insert(format!("{} {code}", status.take().unwrap()));
+            let statuses = statuses.take().unwrap();
+            for status in statuses {
+                assert!(
+                    status.parse::<u16>().is_ok(),
+                    "{code}: no status in {status:?}"
+                );
+                want.insert(format!("{status} {code}"));
+            }
         } else {
-            status = None;
+            statuses = None;
         }
     }
-    assert_eq!(want.len(), leep_core::api::error_code::ALL.len());
+    let codes: BTreeSet<_> = want.iter().map(|w| &w[4..]).collect();
+    assert_eq!(codes.len(), leep_core::api::error_code::ALL.len());
     let have: BTreeSet<String> = module_doc()
         .lines()
         .filter_map(|l| {
@@ -337,4 +429,51 @@ fn the_error_table_lists_every_code_with_its_status() {
         })
         .collect();
     assert_eq!(have, want);
+}
+
+/// The route check reads `.route("/path", method(handler))` calls only. A
+/// router built another way would serve endpoints it cannot see.
+#[test]
+fn the_server_routes_only_in_ways_the_check_reads() {
+    let forms = [
+        ".nest(",
+        ".nest_service(",
+        ".merge(",
+        ".route_service(",
+        ".fallback(",
+    ];
+    // Uses that route nothing the reference should list.
+    let allowed = [
+        // The 404 `not_found` answer for a path no route serves.
+        "lib.rs: .fallback(",
+        // A repack's own `merge` method, not a router's.
+        "background_repack.rs: .merge(",
+        // A local closure: a zero timeout flag means none.
+        "main.rs: on(",
+    ];
+    let mut found = Vec::new();
+    for file in rust_files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src")) {
+        let text = source(&file);
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        for form in forms {
+            if text.contains(form) {
+                found.push(format!("{name}: {form}"));
+            }
+        }
+        // `any(...)` and `on(...)` route every method; `.any(` on an
+        // iterator is not one of them.
+        for form in ["any(", "on("] {
+            let routes = text.match_indices(form).any(|(i, _)| {
+                !text[..i].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            });
+            if routes {
+                found.push(format!("{name}: {form}"));
+            }
+        }
+    }
+    found.retain(|f| !allowed.contains(&f.as_str()));
+    assert!(
+        found.is_empty(),
+        "routes the endpoint check cannot read: {found:?}"
+    );
 }
