@@ -108,6 +108,7 @@ impl NodeMemo {
     }
 
     pub(crate) fn insert_derived(&self, nodes: &HashMap<Hash, Arc<TreeNode>>) {
+        crate::lazy_tree::sweep_shadow(nodes);
         let mut d = self.derived.lock().unwrap_or_else(|e| e.into_inner());
         for (h, n) in nodes {
             d.entry(*h).or_insert_with(|| n.clone());
