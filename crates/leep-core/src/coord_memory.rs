@@ -1277,7 +1277,7 @@ pub async fn check_note_anchors_contract(store: &dyn CoordStore) {
         [on_review.id, on_ref.id, planned.id, path.id]
     );
     let at = |p: &str| NoteFilter {
-        path: Some(p.into()),
+        paths: vec![p.into()],
         ..all.clone()
     };
     assert_eq!(list(at("anc/b/c.rs")).await, [planned.id]);
@@ -1285,6 +1285,49 @@ pub async fn check_note_anchors_contract(store: &dyn CoordStore) {
     assert_eq!(list(at("anc/a.rs")).await, [path.id]);
     assert!(list(at("review/anc")).await.is_empty(), "a ref is no path");
     assert!(list(at("17")).await.is_empty(), "a review is no path");
+    // Several paths: the notes on any, each once, newest first.
+    let on_any = |ps: &[&str]| NoteFilter {
+        paths: ps.iter().map(|p| p.to_string()).collect(),
+        ..all.clone()
+    };
+    assert_eq!(
+        list(on_any(&[
+            "anc/a.rs",
+            "anc/b/c.rs/d",
+            "anc/b/c.rs",
+            "nowhere"
+        ]))
+        .await,
+        [planned.id, path.id]
+    );
+    assert!(list(on_any(&["review/anc", "17"])).await.is_empty());
+    let too_many: Vec<String> = (0..=crate::coord::MAX_NOTE_FILTER_PATHS)
+        .map(|i| format!("p{i}"))
+        .collect();
+    let f = NoteFilter {
+        paths: too_many,
+        ..all.clone()
+    };
+    assert!(store.list_notes(&f).await.is_err(), "past the path cap");
+    // Under the path cap, but past the anchor cap: 4 trees of 99 levels.
+    let deep: Vec<String> = (0..4)
+        .map(|t| format!("t{t}/{}", vec!["d"; 98].join("/")))
+        .collect();
+    let f = NoteFilter {
+        paths: deep.clone(),
+        ..all.clone()
+    };
+    assert!(
+        f.path_anchors().len() > crate::coord::MAX_NOTE_FILTER_ANCHORS,
+        "{}",
+        f.path_anchors().len()
+    );
+    assert!(store.list_notes(&f).await.is_err(), "past the anchor cap");
+    let f = NoteFilter {
+        paths: deep[..3].to_vec(),
+        ..all.clone()
+    };
+    assert!(store.list_notes(&f).await.is_ok(), "at most the anchor cap");
     let by_ref = NoteFilter {
         anchor_ref: Some("review/anc".into()),
         ..all.clone()
@@ -1412,7 +1455,7 @@ pub async fn check_notes_contract(store: &dyn CoordStore) {
         [below.id, sib.id, on_cs.id, dir.id, a.id]
     );
     let at = |p: &str| NoteFilter {
-        path: Some(p.into()),
+        paths: vec![p.into()],
         ..all.clone()
     };
     assert_eq!(list(at("src/auth/token.rs")).await, [dir.id, a.id]);
@@ -1444,7 +1487,7 @@ pub async fn check_notes_contract(store: &dyn CoordStore) {
     .is_empty());
     // Probes are bounded: a path past MAX_PATH_BYTES, or too many anchors.
     let long = NoteFilter {
-        path: Some("a/".repeat(200)),
+        paths: vec!["a/".repeat(200)],
         ..all.clone()
     };
     assert!(store.list_notes(&long).await.is_err());
