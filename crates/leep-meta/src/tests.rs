@@ -682,9 +682,25 @@ fn test_database_names_carry_their_minute() {
         "leep_test_x_4242_7_29511234_xyz1",
         "leep_test_x_4242_7_123_0a9f",
         "other_test_x_4242_7_29511234_0a9f",
+        // Not one of the test prefixes.
+        "leep_x_1_2_29511234_abcd",
+        "leep_prod_1_2_29511234_abcd",
+        // Not a plain identifier, though it ends like one of ours.
+        "leep_test_a\"; DROP TABLE x; --_1_2_29511234_abcd",
+        "leep_test_A_1_2_29511234_abcd",
+        // A date, not a minute: before the first minute.
+        "leep_test_x_1_2_20261218_abcd",
+        "leep_x_1_2_20261218_abcd",
+        // After now.
+        "leep_test_x_1_2_999999999_abcd",
     ] {
         assert_eq!(made_minute(not), None, "{not}");
     }
+    assert_eq!(made_minute("leep_e2e_1_2_29511234_abcd"), Some(29_511_234));
+    assert_eq!(
+        made_minute("leep_measure_ds_backfill_1_2_29511234_abcd"),
+        Some(29_511_234)
+    );
 }
 
 /// A leftover older than the bound with nobody connected is dropped; a
@@ -696,8 +712,8 @@ fn postgres_old_leftover_test_databases_are_dropped() {
         return;
     };
     let tag = std::process::id();
-    let old = format!("leep_test_left_{tag}_0_10000000_0abc");
-    let used = format!("leep_test_left_{tag}_1_10000000_0abc");
+    let old = format!("leep_test_left_{tag}_0_29500000_0abc");
+    let used = format!("leep_test_left_{tag}_1_29500000_0abc");
     let fresh = TestDb::create("leep_test_left").unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let held = rt.block_on(async {

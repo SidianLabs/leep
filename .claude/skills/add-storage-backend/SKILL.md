@@ -90,7 +90,8 @@ Backends implement `leep_core::BlobStore` (in `leep-store`) or
      leaves piles up. `pg_test` names each database with its pid, a random
      tag and the minute it was made, and the first guard of a run drops
      those older than two days that nobody is connected to: a killed run's
-     leftovers.
+     leftovers. It touches only names with one of
+     `pg_test::TEST_DB_PREFIXES`, and a guard refuses any other prefix.
      A namespace must also hold every lock the store takes: Postgres
      advisory locks are per database, so a `TestSchema` gets a database of
      its own, or parallel tests wait on each other's keys and time out.

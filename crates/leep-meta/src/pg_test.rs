@@ -205,12 +205,10 @@ fn unique(prefix: &str) -> String {
         NEXT.fetch_add(1, Ordering::Relaxed),
         now_minute()
     );
+    assert!(plain(&name), "not a plain Postgres identifier: {name}");
     assert!(
-        name.len() <= 63
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
-        "not a plain Postgres identifier: {name}"
+        TEST_DB_PREFIXES.iter().any(|p| name.starts_with(p)),
+        "a test database prefix starts with one of {TEST_DB_PREFIXES:?}: {prefix}"
     );
     name
 }
@@ -220,10 +218,30 @@ fn unique(prefix: &str) -> String {
 /// purpose ([`TestDb::keep`]) has been looked at by then.
 pub const LEFTOVER_MINUTES: u64 = 2 * 24 * 60;
 
-/// The minute a test database's name says it was made, if it is one: a
-/// `leep_` name ending in `_{pid}_{n}_{minute}_{tag}`.
+/// The prefixes every test database name starts with: the sweep touches
+/// nothing else, and [`unique`] refuses a prefix outside them, so a new
+/// suite cannot make databases the sweep would never clear.
+pub const TEST_DB_PREFIXES: [&str; 3] = ["leep_test_", "leep_e2e_", "leep_measure_"];
+
+/// No test database was made before this minute (2026-01-01 UTC), so a
+/// smaller number in a name is not a minute: a date such as `20261218`
+/// would otherwise read as one long past.
+pub const FIRST_MINUTE: u64 = 29_453_760;
+
+/// Whether `name` is a plain identifier, as [`unique`] makes them.
+fn plain(name: &str) -> bool {
+    name.len() <= 63
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The minute a test database's name says it was made, if it is one of
+/// ours: a plain name with one of [`TEST_DB_PREFIXES`], ending in
+/// `_{pid}_{n}_{minute}_{tag}`, whose minute is between [`FIRST_MINUTE`]
+/// and now.
 pub fn made_minute(name: &str) -> Option<u64> {
-    if !name.starts_with("leep_") {
+    if !plain(name) || !TEST_DB_PREFIXES.iter().any(|p| name.starts_with(p)) {
         return None;
     }
     let mut parts = name.rsplit('_');
@@ -232,10 +250,12 @@ pub fn made_minute(name: &str) -> Option<u64> {
     let n = parts.next()?;
     let pid = parts.next()?;
     let hex = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    (hex(tag) && digits(n) && digits(pid) && digits(minute) && minute.len() >= 8)
-        .then(|| minute.parse().ok())
-        .flatten()
+    let digits = |s: &str| !s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_digit());
+    if !(hex(tag) && digits(n) && digits(pid) && digits(minute)) {
+        return None;
+    }
+    let m: u64 = minute.parse().ok()?;
+    (FIRST_MINUTE..=now_minute()).contains(&m).then_some(m)
 }
 
 /// Drop, once per process, the test databases killed runs left (see
@@ -270,7 +290,7 @@ pub fn drop_leftovers(admin: &str) -> Result<u64, sqlx::Error> {
         for name in names {
             let old = made_minute(&name).is_some_and(|m| now.saturating_sub(m) > LEFTOVER_MINUTES);
             if old
-                && sqlx::query(AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name}")))
+                && sqlx::query(AssertSqlSafe(format!("DROP DATABASE IF EXISTS \"{name}\"")))
                     .execute(&mut c)
                     .await
                     .is_ok()

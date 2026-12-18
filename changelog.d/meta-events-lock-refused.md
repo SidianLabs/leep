@@ -18,4 +18,6 @@
   timeout. Test databases are named with the pid, a random tag and the
   minute they were made, so runs on two hosts sharing a server never take
   one another's; the first guard of a run drops those older than two days
-  that nobody is connected to, which killed runs leave behind.
+  that nobody is connected to, which killed runs leave behind. It drops
+  only plain names with a test prefix (`leep_test_`, `leep_e2e_`,
+  `leep_measure_`) whose minute is plausible.
