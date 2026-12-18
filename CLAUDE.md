@@ -17,7 +17,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 cargo bench -p leep-derive                   # criterion; LEEP_BENCH_LARGE=1 adds 100k cases; see docs/PERFORMANCE.md
 ```
-Windows runs the unit and integration tests; Linux and macOS also run the e2e, soak and crash tests.
+The unit and integration tests run on Windows, macOS and Linux; the e2e,
+soak and crash tests need Linux or macOS. CI runs Linux on pull requests and on
+pushes to `main` and review refs. Windows and macOS run nightly, and on review refs named `review/platforms-*`
+(`.github/workflows/platforms.yml`).
 CI runs fmt check, `scripts/check-version.sh` (versions stay below 0.1.0),
 `scripts/check-runbooks.sh`, `scripts/check-adr-numbers.sh` (no two ADRs
 share a number), clippy with `-D warnings`, and tests against Postgres 16

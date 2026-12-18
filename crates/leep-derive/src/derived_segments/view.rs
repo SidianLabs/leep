@@ -34,7 +34,7 @@ use leep_core::{
 use super::codec::{self, Block, Loc, Manifest, SegmentData, SegmentIndex, SegmentRef, FAMILIES};
 use super::merged::MergedIndex;
 use super::MANIFEST_KIND;
-use crate::repo::{CacheScale, SizedCache};
+use crate::repo::{CacheScale, CacheUsage, SizedCache};
 
 /// How old a manifest may be when a miss is decided against it.
 pub const REFRESH: Duration = Duration::from_secs(60);
@@ -138,6 +138,14 @@ impl Segments {
             blocks: SizedCache::scaled(s),
             datas: SizedCache::scaled(s),
         });
+    }
+
+    pub(crate) fn cache_usage(&self) -> [CacheUsage; 2] {
+        let c = self.caches.read().unwrap();
+        [
+            c.blocks.usage("segment-blocks"),
+            c.datas.usage("segment-data"),
+        ]
     }
 
     /// The view of `family`. Every family this binary knows has one.

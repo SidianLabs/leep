@@ -2790,6 +2790,7 @@ async fn status_names_the_origin_that_did_not_carry_and_why() {
             carried: false,
             differs: vec![RepoPath::new("src/a.rs").unwrap()],
             reason: None,
+            not_counted: Vec::new(),
         }]
     );
     // A reviewer with a review of `y` itself is not listed for `x`; with

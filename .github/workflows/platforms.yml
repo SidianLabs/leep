@@ -1,0 +1,134 @@
+name: Platforms
+
+# Windows and macOS, for which leep and leep-mcp are released. rust.yml
+# covers Linux on pull requests and on pushes to main and review refs; these
+# runners cost more and share nearly all
+# the code, so they run nightly on main, by hand, and on review refs named
+# review/platforms-* (use that name for a change that needs them before it
+# lands). A workflow of its own, not skipped jobs in rust.yml: GitHub counts
+# a skipped job as a success, so a run that tested nothing would look green.
+on:
+  schedule:
+    - cron: "11 2 * * *"
+  push:
+    branches: ["review/platforms-*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The test binaries with debug info are most of target/.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # No Postgres here: those tests print SKIPPED and run on Linux (rust.yml).
+  test:
+    name: test (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            runner: windows-2022
+          - name: macos
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --exclude leep-e2e --no-fail-fast 2>&1 | tee test.log
+      # The e2e tests are Unix only; the crash target is too long for here.
+      - name: End-to-end tests, all but crash
+        if: matrix.name == 'macos'
+        run: |
+          cargo build --workspace
+          targets=$(cargo metadata --no-deps --format-version 1 | jq -r '
+            .packages[] | select(.name == "leep-e2e") | .targets[]
+            | select(.kind[0] == "test" and .name != "crash") | "--test=\(.name)"')
+          test -n "$targets"
+          cargo test -p leep-e2e --no-fail-fast $targets 2>&1 | tee -a test.log
+      # A log needs a GitHub sign-in to read; an annotation does not.
+      - name: Name the failed tests
+        if: failure()
+        run: |
+          touch test.log
+          grep -E '^test .* FAILED' test.log | head -n 5 | sed 's/^/::error::/' || true
+          grep -A 2 -E "panicked at" test.log | grep -v '^--' | head -n 12 |
+            awk '{ printf "%s%s", (NR > 1 ? "%0A" : "::error::"), $0 } END { print "" }' || true
+
+  # Builds the archive a release would hold and installs it with the real
+  # installer from a local copy of the release site. Publishes nothing
+  # (docs/RELEASING.md).
+  release-archive:
+    name: release archive (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2022
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup show active-toolchain || rustup toolchain install
+      - name: Build the archive
+        run: |
+          rustup target add ${{ matrix.target }}
+          # Name the Leep changeset the mirror exported, else the commit.
+          id=$(git log -1 --format='%(trailers:key=Leep-Changeset,valueonly)' | head -n 1)
+          id=${id:-$GITHUB_SHA}
+          scripts/release.sh --source "${id:0:12}" --target ${{ matrix.target }}
+      - name: Check the checksums
+        run: |
+          cd dist/*/
+          if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS; else shasum -a 256 -c SHA256SUMS; fi
+      - name: Install with install.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dist = Join-Path $PWD 'dist'
+          $server = Start-Process python -ArgumentList '-m','http.server','8765','--bind','127.0.0.1','--directory',$dist -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 3
+          try {
+            $env:LEEP_RELEASES_URL = 'http://127.0.0.1:8765'
+            $env:LEEP_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'leep-install'
+            & "$dist/install.ps1"
+            if ($LASTEXITCODE) { throw "install.ps1 exited $LASTEXITCODE" }
+            $leep = Join-Path $env:LEEP_INSTALL_DIR 'leep.exe'
+            & $leep --version
+            if ($LASTEXITCODE) { throw 'installed leep did not run' }
+            & (Join-Path $env:LEEP_INSTALL_DIR 'leep-mcp.exe') --version
+            if ($LASTEXITCODE) { throw 'installed leep-mcp did not run' }
+            & $leep upgrade --check --from $env:LEEP_RELEASES_URL --dir $env:LEEP_INSTALL_DIR
+            if ($LASTEXITCODE) { throw 'leep upgrade --check failed' }
+          } finally {
+            Stop-Process -Id $server.Id -Force
+          }
+      - name: Install with install.sh
+        if: runner.os != 'Windows'
+        run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory dist &
+          trap 'kill %1' EXIT
+          sleep 3
+          url=http://127.0.0.1:8765 dir="$RUNNER_TEMP/leep-install"
+          sh dist/install.sh --from "$url" --dir "$dir"
+          "$dir/leep" --version
+          "$dir/leep-mcp" --version
+          "$dir/leep" upgrade --check --from "$url" --dir "$dir"
