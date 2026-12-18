@@ -125,7 +125,8 @@ impl DerivedKind for GitCommit {
     ) -> Result<Bytes> {
         let style = repo.git_style_or_default().await?;
         let root = repo.root_tree(id).await?;
-        let tree = repo.git_tree_id(root).await?;
+        // A full walk of the tree: a node it misses is looked for in `id`'s.
+        let tree = Repo::reading_under(&[id], Box::pin(repo.git_tree_id(root))).await?;
         let parents = parents
             .iter()
             .map(|p| oid_of(p, GIT_COMMIT_KIND))
