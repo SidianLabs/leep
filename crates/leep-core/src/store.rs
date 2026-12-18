@@ -607,6 +607,7 @@ pub trait MetaStore: Send + Sync + 'static {
     /// Every backend must implement this (see
     /// [`list_derived`](Self::list_derived)): a wrapper that does not forward
     /// it fails loudly instead of making every changeset look new or old.
+    /// [`supports_stored_at`](Self::supports_stored_at) says whether it works.
     async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
         let _ = ids;
         Err(Error::Other(
@@ -1141,6 +1142,13 @@ pub trait MetaStore: Send + Sync + 'static {
     /// only tokens-file entries authenticate.
     fn identity_store(&self) -> Option<std::sync::Arc<dyn crate::agent::IdentityStore>> {
         None
+    }
+
+    /// Whether [`changesets_stored_at`](Self::changesets_stored_at) works:
+    /// false for a store, or a schema, that does not record the times. A
+    /// caller with another way asks this, never the error's kind.
+    fn supports_stored_at(&self) -> bool {
+        false
     }
 
     /// Whether the review request methods below work (ADR 0086). Without

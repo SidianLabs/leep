@@ -661,6 +661,10 @@ impl MetaStore for SqliteMetaStore {
 
     /// One `IN (...)` query per [`BATCH_PARAMS`] distinct ids; rows from
     /// before migration 0007 read as stored when it was applied.
+    fn supports_stored_at(&self) -> bool {
+        self.has_stored_at
+    }
+
     async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
         if !self.has_stored_at {
             return Err(leep_core::Error::Invalid(

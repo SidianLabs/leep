@@ -498,6 +498,10 @@ impl MetaStore for MemoryMetaStore {
         Ok(n)
     }
 
+    fn supports_stored_at(&self) -> bool {
+        true
+    }
+
     async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
         let _changesets = self.changesets.lock().unwrap();
         let at = self.stored_at.lock().unwrap();
@@ -1636,6 +1640,11 @@ pub async fn check_meta_store_contract(store: &dyn MetaStore) {
     check_ref_log(store).await;
     check_ref_chain_log(store).await;
     check_land_ids(store).await;
+    // Every backend records them on a current schema.
+    assert!(
+        store.supports_stored_at(),
+        "a backend must report store times"
+    );
     check_stored_at(store, &cs).await;
     check_delete_changesets(store).await;
 

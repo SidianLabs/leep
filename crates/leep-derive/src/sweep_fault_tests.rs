@@ -728,6 +728,10 @@ impl MetaStore for BeforeRowDelete {
     ) -> Result<Vec<Option<leep_core::LandRecord>>> {
         self.inner.find_lands(name, ids).await
     }
+    fn supports_stored_at(&self) -> bool {
+        self.inner.supports_stored_at()
+    }
+
     async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
         self.inner.changesets_stored_at(ids).await
     }

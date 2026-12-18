@@ -20,11 +20,22 @@ use crate::plan::{FaultPlan, Op};
 pub struct FaultyMetaStore {
     inner: Arc<dyn MetaStore>,
     plan: Arc<FaultPlan>,
+    no_stored_at: bool,
 }
 
 impl FaultyMetaStore {
     pub fn new(inner: Arc<dyn MetaStore>, plan: Arc<FaultPlan>) -> Self {
-        Self { inner, plan }
+        Self {
+            inner,
+            plan,
+            no_stored_at: false,
+        }
+    }
+
+    /// As a store that does not record when changesets were stored.
+    pub fn without_stored_at(mut self) -> Self {
+        self.no_stored_at = true;
+        self
     }
 
     pub fn plan(&self) -> &Arc<FaultPlan> {
@@ -232,7 +243,14 @@ impl MetaStore for FaultyMetaStore {
     }
 
     /// Faults as for `get_changeset`: a read of the changesets table.
+    fn supports_stored_at(&self) -> bool {
+        !self.no_stored_at && self.inner.supports_stored_at()
+    }
+
     async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
+        if self.no_stored_at {
+            return Err(leep_core::Error::Other("no store times here".into()));
+        }
         self.plan
             .run(
                 Op::GetChangeset,
