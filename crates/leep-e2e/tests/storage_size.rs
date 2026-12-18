@@ -244,9 +244,13 @@ const WIDE_LANDS: usize = 48;
 const WIDE_PACE: Duration = Duration::from_millis(400);
 /// Blob store bytes per wide land, settled. Measured when set (ADR 0107,
 /// nine runs over both backends): 414-422, against 1,900 with
-/// consolidation off. The budget keeps 25% over the worst run and fails
-/// without consolidation.
-const WIDE_BLOB_PER_LAND: u64 = 530;
+/// consolidation off. The figure depends on how a runner splits the lands
+/// into delta runs: the runs after the last consolidation stay whole when
+/// what compressing them would save is under the rewrite threshold, as it
+/// should. A slow CI runner measured 657 that way (one consolidation, the
+/// runs after it left alone). So the budget allows one such remainder, and
+/// that a consolidation ran at all is checked on its own.
+const WIDE_BLOB_PER_LAND: u64 = 800;
 
 struct Rng(u64);
 
@@ -660,6 +664,17 @@ fn derived_segment_bytes(stores: &Stores) -> Vec<(&'static str, u64, u64, usize)
         }
         out
     })
+}
+
+/// The repack and consolidation counters, by outcome, which say whether a
+/// consolidation ran, was held, or had its walk cut short.
+fn repack_counters(addr: SocketAddr) -> String {
+    let (status, _, body) = http_get(addr, "/metrics", None);
+    assert_eq!(status, 200);
+    body.lines()
+        .filter(|l| l.starts_with("leep_repack_") && l.contains("_total"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn metric(addr: SocketAddr, name: &str) -> Option<f64> {
@@ -1081,7 +1096,11 @@ fn storage_stays_within_its_budgets() {
         ),
         "leep-server repack --full, before the wide lands",
     );
-    let server = Server::start_with(free_port(), &stores, work, FLAGS);
+    let wide_metrics: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let listen = wide_metrics.to_string();
+    let mut flags = FLAGS.to_vec();
+    flags.extend(["--metrics-listen", &listen]);
+    let server = Server::start_with(free_port(), &stores, work, &flags);
     let wide_before = settle(&stores, &server, true);
     for k in 0..WIDE_LANDS {
         let files = corpus.edit_nth(k);
@@ -1090,6 +1109,11 @@ fn storage_stays_within_its_budgets() {
         std::thread::sleep(WIDE_PACE);
     }
     let wide_after = settle(&stores, &server, true);
+    let counters = repack_counters(wide_metrics);
+    let consolidations = metric(
+        wide_metrics,
+        "leep_repack_consolidate_runs_total{outcome=\"ran\"}",
+    );
     drop(server);
     let wide_per_land = wide_after.blobs.saturating_sub(wide_before.blobs) / WIDE_LANDS as u64;
     println!(
@@ -1097,8 +1121,12 @@ fn storage_stays_within_its_budgets() {
         wide_before.blobs, wide_after.blobs
     );
     assert!(
+        consolidations.unwrap_or(0.0) >= 1.0,
+        "no consolidation during the wide lands: {counters}"
+    );
+    assert!(
         wide_per_land <= WIDE_BLOB_PER_LAND,
-        "blob store bytes per wide land over budget ({WIDE_BLOB_PER_LAND}): {} -> {}",
+        "blob store bytes per wide land over budget ({WIDE_BLOB_PER_LAND}): {} -> {}; {counters}",
         wide_before.blobs,
         wide_after.blobs
     );
