@@ -216,6 +216,11 @@ fn author_falls_back_to_git_below_the_leep_settings() {
     let wc = home.init(&mock);
     let wc = wc.path();
     if !home.git(wc, &["init", "-q"]) {
+        let installed = Command::new("git")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(!installed, "`git init -q` failed, with git installed");
         // On the real stderr: `eprintln!` is captured and the test reads `ok`.
         use std::io::Write;
         let _ = writeln!(
