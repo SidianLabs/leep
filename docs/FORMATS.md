@@ -2394,6 +2394,22 @@ It is a JSON object:
 Every key but `original_base` and `original_ref` may be absent and defaults
 to empty, so later CLIs can add keys the same way.
 
+## Private checkout mark (new client file, no server change)
+
+`leep private on` writes `.leep/private.json`; `leep private off` removes
+it. While anything is at that path (in this checkout's `.leep` or in any
+directory above it), `leep` and the programs on its client refuse to send a
+request that writes (CLI.md, "A private checkout"). It is not an API and
+is never sent to the server; an older CLI ignores it. It is a JSON object:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `since` | integer | Unix seconds when it was set. |
+| `note` | string, optional | Why, in the setter's words; shown by `leep status`. |
+
+A file that does not parse, a link to nothing, or a `.leep` that cannot be
+searched still counts as set.
+
 ## Author settings (optional client config field, no server change)
 
 The CLI's `.leep/config.json` (the working copy's settings: `server`,
