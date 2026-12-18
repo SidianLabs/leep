@@ -5,14 +5,17 @@
 //! |---|---|---|---|
 //! | GET  | `/v1/health` | – | `"ok"` (liveness: the process is up and serving HTTP; checks nothing else). Like every answer, it carries `Leep-Version` and `Leep-Features` ([`crate::version`], ADR 0120) |
 //! | GET  | `/v1/whoami` | – | [`WhoAmIResponse`] (the calling token's name, role, optional `author`, and the checks it may post; null when authentication is off; with `lineage`, `grants` and `expires`, ADR 0112) |
-//! | POST | `/v1/agents` | [`SpawnAgentRequest`] | [`SpawnAgentResponse`] (create the child identity `<caller>/<name>` and return its token, once; needs the `spawn` grant; 422 `forbidden`-free policy refusal naming the rule when a grant would be wider than the caller's; 409 when the name was ever used; ADR 0112) |
-//! | GET  | `/v1/agents` | `?after=NAME&limit=N` | [`ListAgentsResponse`] (the caller's descendants, revoked and expired ones too, by name; ADR 0112) |
-//! | DELETE | `/v1/agents/{name}` | – | [`RevokeAgentResponse`] (revoke a descendant, named in full or relative to the caller, and every descendant of it; 404 for a name that is not the caller's descendant; ADR 0112) |
+//! | POST | `/v1/agents` | [`SpawnAgentRequest`] | [`SpawnAgentResponse`] (create the child identity `<caller>/<name>` and return its token, once; needs the `spawn` grant; 422 `invalid` naming the rule when a grant would be wider than the caller's (`POST /v1/auth/agent` answers 403 `forbidden` for the same rule); a name may be issued again; ADR 0112, 0119) |
+//! | GET  | `/v1/agents` | – | 410: identities are signed tokens that no server stores (ADR 0119), so there is nothing to list |
+//! | DELETE | `/v1/agents/{name}` | – | 410: to revoke one, the operator lists its name or `jti:<id>` in the tokens file's `signed.revoked` (ADR 0119) |
+//! | GET  | `/v1/auth/config` | – | [`AuthConfigResponse`] (how a client may log in; needs no token; ADR 0117) |
+//! | POST | `/v1/auth/github` | [`GithubLoginRequest`] | [`IssuedToken`] (exchange a GitHub token for a Leep one; needs no token; 404 `login_unavailable` where it is not set up, 503 `login_unavailable` when the server cannot sign the token; 401 `unauthorized` when GitHub refuses the token or it was not issued to this server's GitHub app; 403 `forbidden` for a GitHub user this server does not admit; 409 `invalid` when the login's name is taken by a token in the tokens file; 502 `internal` when GitHub cannot be reached; ADR 0117) |
+//! | POST | `/v1/auth/agent` | [`AgentTokenRequest`] | [`IssuedToken`] (a child token with at most the caller's grants; 403 when it asks for more; 404 `login_unavailable` on a server that signs no tokens, 503 `login_unavailable` when it cannot sign one; ADR 0119) |
 //! | GET  | `/v1/ready` | – | [`ReadyResponse`] (readiness: 200 `{"status":"ready","features":[...]}` when the metadata and blob stores each answered a cheap read within the server's ready timeout, else 503 with `failed` naming the stores; `features` lists optional behaviours such as `land-id`, ADR 0057) |
-//! | PUT  | `/v1/blobs/{hash}` | raw bytes | 204; 400 if `Hash::of_blob(body) != hash` |
+//! | PUT  | `/v1/blobs/{hash}` | raw bytes | 204; 400 unless `hash` is the body's blob hash (BLAKE3 of the raw bytes, docs/FORMATS.md, "Hashing") |
 //! | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
 //! | POST | `/v1/blobs/missing` | [`MissingBlobsRequest`] | [`MissingBlobsResponse`]; 400 if over [`MAX_MISSING_BLOBS`] hashes |
-//! | POST | `/v1/blobs/batch` | [`BlobBatchRequest`] | many blobs in one `application/octet-stream` answer, framed as [`crate::blob_batch`] says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap [`MAX_BLOB_BATCH_BYTES`]) unless it is the first; 400 if over [`MAX_BLOB_BATCH`] hashes; advertised as [`FEATURE_BLOB_BATCH`]; a query, so a read token may call it (ADR 0111) |
+//! | POST | `/v1/blobs/batch` | [`BlobBatchRequest`] | many blobs in one `application/octet-stream` answer, framed as docs/FORMATS.md, "Batched blob download", says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap [`MAX_BLOB_BATCH_BYTES`]) unless it is the first; 400 if over [`MAX_BLOB_BATCH`] hashes; advertised as [`FEATURE_BLOB_BATCH`]; a query, so a read token may call it (ADR 0111) |
 //! | POST | `/v1/changesets` | [`Changeset`] | [`CreateChangesetResponse`] (with `notices` for the creator's session, ADR 0096) |
 //! | GET  | `/v1/changesets/{id}` | – | [`ChangesetInfo`] (`id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`; the answer then carries [`RESOLVED_HEADER`]; ADR 0082) |
 //! | GET  | `/v1/refs` | – | [`RefsResponse`] |
@@ -41,18 +44,18 @@
 //! | GET  | `/v1/changesets/{id}/checks?ref=r` | – | [`ChecksResponse`] (the newest result of every check the server knows by name, and the green refs that hold the changeset; with `ref`, also the checks the checks policy requires for that ref, by name or pattern, and the ones with no result on the changeset) |
 //! | GET  | `/v1/refs/{name}/checks` | – | [`RefChecksResponse`] (the ref's head, its known-good `green/<name>`, how far green is behind, and whether the head is red; 404 if the ref does not exist; a ref literally named `{name}/checks` is answered as that ref only when `name` does not exist; ADR 0091) |
 //! | GET  | `/v1/refs/{name}/culprits?bad=rev&good=rev&limit=n&before=seq` | – | [`CulpritsResponse`] (suspects: the lands in the range, the ref log entries of `name` above `good` up to the one that brought `bad`, newest first; `limit` defaults to 100, capped at 500, and `before` pages by the previous page's `next`; finding `bad`'s entry reads at most 1024 entries (`truncated`); `good` defaults to `green/<name>` and `bad` to the head; never a verdict: a land whose test fails only together with a later one shows that later one as a suspect too; 400 if `bad` is at or below green (without `good`), `good` is not below `bad`, or `bad` is not on the ref; a ref literally named `{name}/culprits` is answered as that ref only when `name` does not exist; ADR 0091) |
-//! | POST | `/v1/review-requests` | [`CreateReviewRequest`] | [`CreateReviewRequestResponse`] (ask for a review of `changeset` before it lands on `target_ref`; the requester is the token's name; `reviewers` must be tokens that may review, and default to the owners of the paths the changeset still needs approved; an open request of the same requester, changeset, ref and reviewers is answered instead of a second one; 400 without authentication; 404 if the changeset is unknown, or `target_ref` is missing and no land policy covers it; 400 `too_many_review_requests` when the requester already has `MAX_OPEN_REQUESTS` (100) open; ADR 0086) |
+//! | POST | `/v1/review-requests` | [`CreateReviewRequest`] | [`CreateReviewRequestResponse`] (ask for a review of `changeset` before it lands on `target_ref`; the requester is the token's name; `reviewers` must be tokens that may review, and default to the owners of the paths the changeset still needs approved; an open request of the same requester, changeset, ref and reviewers is answered instead of a second one; 400 without authentication; 404 if the changeset is unknown, or `target_ref` is missing and no land policy covers it; 400 `too_many_review_requests` when the requester already has 100 open; ADR 0086) |
 //! | GET  | `/v1/review-requests?reviewer=n&requester=n&changeset=id&ref=r&state=s&open=bool&before=id&limit=n` | – | [`ReviewRequestsResponse`] (newest first; `reviewer` matches requests that name it and requests open to any reviewer made by someone else; `state` is `open`, `landed` or `withdrawn`, `open=true` is `state=open` and `open=false` every closed state; `limit` defaults to 50, capped at 500; `before` pages by id; ADR 0086) |
 //! | GET  | `/v1/review-requests/{id}` | – | [`ReviewRequestEntry`] (404 if unknown) |
 //! | POST | `/v1/review-requests/{id}/withdraw` | – | [`ReviewRequestEntry`] (only its requester may; 403 otherwise; a request no longer open is answered as it is) |
-//! | POST | `/v1/sessions` | [`DeclareSessionRequest`] | [`DeclareSessionResponse`] (declare or update the caller's session of `session`, keyed by (principal, `session`); absent fields are kept; the principal is the token's name, `anonymous` without authentication; 400 `too_many_sessions` when starting one would give the principal more than `MAX_ACTIVE_PER_PRINCIPAL` (1000) active; 404 if sessions are off; ADR 0095; `notices` holds overlaps and possible duplicates, ADR 0096) |
+//! | POST | `/v1/sessions` | [`DeclareSessionRequest`] | [`DeclareSessionResponse`] (declare or update the caller's session of `session`, keyed by (principal, `session`); absent fields are kept; the principal is the token's name, `anonymous` without authentication; 400 `too_many_sessions` when starting one would give the principal more than 1000 active; 404 if sessions are off; ADR 0095; `notices` holds overlaps and possible duplicates, ADR 0096) |
 //! | GET  | `/v1/sessions?path=p&task=k&principal=n&session=k&mine=bool&state=s&all=bool&before=id&limit=n` | – | [`SessionsResponse`] (newest first; `path` matches sessions whose scope, claims or touched paths are `p`, a directory above it, or below it; `state` is one state, default `active` (which includes `idle`); `all=true` every state; `mine=true` the caller's own; `limit` defaults to 50, capped at 500; `before` pages by id; ADR 0095) |
 //! | GET  | `/v1/sessions/{id}` | – | [`SessionEntry`] (404 if unknown) |
 //! | DELETE | `/v1/sessions/{id}` | – | [`SessionEntry`] (ends it as `abandoned`; only its principal may, 403 otherwise; an ended session is answered as it is) |
 //! | GET  | `/v1/sessions/{id}/overlaps` | – | [`OverlapsResponse`] (every overlap of the session now, every level, highest first, at most 50; 404 if unknown; ADR 0096) |
 //! | GET  | `/v1/notices` | – | [`NoticesResponse`] (notices for the caller's session named by `Leep-Session`, at most 3, each said once; empty without the header; ADR 0096) |
 //! | POST | `/v1/context` | [`ContextRequest`] | [`ContextPack`] (what the server knows that bears on a task, assembled without a model: files (the request's paths, files where the task's identifiers occur, files that changed with the paths), owners and `carry` directives, the newest change to each file and who made it, live work overlapping them, the ref's known-good state and suspects touching them, possible duplicates of the task, notes on the files and the directories above them (ADR 0098: endorsed, then human, then agent; stale agent notes left out; agent notes as titles only); deterministic; cut to `budget_bytes` by per-section quotas, `cut` saying what was left out; a part that fails or runs out of time is listed in `omitted` and the rest still comes; a read: a read token may call it, and it marks no notice said; 404 if `ref` does not exist; ADR 0097) |
-//! | POST | `/v1/notes` | [`AddNoteRequest`] | [`NoteEntry`] (a note on a path or changeset, written by the caller's token: `trust` is `human` for a `"kind": "human"` token, else `agent`; a path anchor is resolved at `at` (default the caller's session's target ref, else the default ref) and must exist there; 400 `too_many_notes` past 200 open notes of the principal, 429 `rate_limited` past 30 in an hour; `supersedes` replaces an open note of the caller's (403 another's, 409 one not open); needs a write token; 404 if notes are off; ADR 0098) |
+//! | POST | `/v1/notes` | [`AddNoteRequest`] | [`NoteEntry`] (a note on a path or changeset, written by the caller's token: `trust` is `human` for a `"kind": "human"` token, else `agent`; a path anchor is resolved at `at` (default the caller's session's target ref, else the default ref) and must exist there; 400 `too_many_notes` past 200 open notes of the principal, 429 `rate_limited` past 30 in an hour or 100 in a day; `supersedes` replaces an open note of the caller's (403 another's, 409 one not open); needs a write token; 404 if notes are off; ADR 0098) |
 //! | GET  | `/v1/notes?path=p&changeset=id&anchor_ref=r&review=n&principal=n&mine=bool&state=s&all=bool&before=id&limit=n&ref=r` | – | [`NotesResponse`] (newest first; `path` matches notes on `p` and on directories above it, planned ones (`anchor_type: planned`, ADR 0115) included; `anchor_ref` notes on a ref, `review` notes on a review request; `state` one state, default `open`; `all=true` every state; `limit` 50, at most 100; title, body and anchor only under `untrusted`; `stale` and `endorsed` judged at `ref`'s head, or at the revision `ref` names when it is no ref (a working copy sends its base's id; ADR 0115) (default the server's default ref; 404 if `ref` names nothing); a planned note is never stale, a ref note is stale once its ref is gone and a review note once its request closed, by the same function as the context pack's notes; ADR 0098) |
 //! | GET  | `/v1/notes/{id}?ref=r` | – | [`NoteEntry`] (404 if unknown; `stale` judged at `ref`'s head as for the listing; the answers of `POST /v1/notes` and `DELETE /v1/notes/{id}` carry no `stale`) |
 //! | DELETE | `/v1/notes/{id}` | – | [`NoteEntry`] (retracts it; only its principal may, 403 otherwise; a closed note is answered as it is) |
@@ -64,16 +67,16 @@
 //! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
 //! | GET  | `/v1/git/style` | – | [`GitStyleResponse`] (the store's git commit style, or null if none was recorded; ADR 0090) |
 //! | POST | `/v1/git/style` | [`GitStyleRequest`] | [`GitStyleResponse`] (records the style when none is; the same style again is answered as it is; another is 409, since it is chosen once; an unknown style is 400; needs a write token; ADR 0090) |
-//! | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`] | [`RebaseOntoResponse`] (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 400 on a `--protect-ref` ref; needs a write token; ADR 0062) |
+//! | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`] | [`RebaseOntoResponse`] (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
 //!
 //! Ref names may contain `/` (e.g. `release/1.0`); `{name}` and `{rev}` match
 //! the rest of the path. Every ref write (`POST /v1/refs/{name}` and the
-//! `target_ref` of `land`) checks the name with [`crate::refname::validate`]
-//! and answers 400 if it is invalid. Refs under `tags/` are tags: they can be
-//! created (`expected: null`) or deleted (`new: null`) but a move from one
-//! changeset to another is 400, and `land` onto one is 400. Deleting a ref
-//! that a land policy protects is 400. `{rev}` tries a ref, then a full id,
-//! then `tags/{rev}`.
+//! `target_ref` of `land`) checks the name against the rules in
+//! docs/FORMATS.md, "Ref names", and answers 400 if it breaks them. Refs
+//! under `tags/` are tags: they can be created (`expected: null`) or deleted
+//! (`new: null`) but a move from one changeset to another is 400, and `land`
+//! onto one is 400. Deleting a ref that a land policy protects is 400.
+//! `{rev}` tries a ref, then a full id, then `tags/{rev}`.
 //!
 //! A `POST` body is sent with `Content-Type: application/json` and a `PUT`
 //! body with `application/octet-stream`; another type is 415 `invalid`. A
@@ -84,7 +87,7 @@
 //! name the server allows (`--allow-host`); the probes are exempt.
 //!
 //! Errors are `{"error": "...", "code": "..."}` ([`ErrorResponse`]):
-//! `Error::Invalid` → 400, `Error::NotFound` → 404, CAS loss and
+//! `Error::Invalid` → 400, `Error::Policy` → 422, `Error::NotFound` → 404, CAS loss and
 //! `Error::Conflict` (e.g. a land that kept losing to concurrent lands) →
 //! 409, `Error::Indexing` → 503 with `Retry-After` and [`IndexingInfo`]
 //! (ADR 0058), anything else → 500, whose `error` is a generic message:
@@ -99,29 +102,37 @@
 //!
 //! | Status | `code` | Condition |
 //! |---|---|---|
-//! | 400 | `needs_review` | a land onto a ref whose review policy some changeset does not meet |
-//! | 400 | `not_signed` | a land onto a ref that needs every changeset signed by a trusted key |
+//! | 422 | `needs_review` | a land onto a ref whose review policy some changeset does not meet |
+//! | 422 | `not_signed` | a land onto a ref that needs every changeset signed by a trusted key |
 //! | 422 | `not_forward` | a move of a land-policy-protected ref, or of a protected ref (`--protect-ref`), that is not a fast-forward |
 //! | 422 | `promotion_only` | a land onto, create or move of any `green/` ref, or a delete of one the checks policy names: only the server moves known-good refs (ADR 0091) |
 //! | 400 | `tag_immutable` | a move of a tag, or a land onto one |
 //! | 400 | `land_id_reused` | a land id the ref already recorded for another changeset (ADR 0057); `land` ([`LandRefusal`]) carries the record |
-//! | 400 | `invalid_name` | a ref name [`crate::refname::validate`] refuses |
+//! | 400 | `invalid_name` | a ref name that breaks the rules in docs/FORMATS.md, "Ref names" |
 //! | 400 | `ambiguous_prefix` | a short id matching several changesets ([`AmbiguousPrefixResponse`]) |
 //! | 400 | `cursor_unrepresentable` | a paged `GET /v1/files` or `/v1/diff` whose page ends at a path too long for a cursor: repeat the request without `limit` |
 //! | 400 | `too_many_review_requests` | a review request from a principal with [`crate::review_request::MAX_OPEN_REQUESTS`] open ones already (ADR 0086) |
 //! | 400 | `too_many_sessions` | a session declared by a principal with [`crate::coord::MAX_ACTIVE_PER_PRINCIPAL`] active ones already (ADR 0095) |
-//! | 400 | `invalid` | any other bad request |
+//! | 400 | `too_many_notes` | a note from a principal with as many open notes as the server allows (ADR 0098) |
+//! | 400 | `invalid` | any other bad request; also sent with other statuses (410, 415, 422) that no code here names |
 //! | 401 | `unauthorized` | no token, or an unknown one |
 //! | 401 | `token_expired` | a known token past its `expires` (ADR 0007): fetch a new one; retrying will not help |
+//! | 401 | `token_revoked` | a signed token the operator revoked, or whose root may no longer spawn (ADR 0117, 0119): ask for a new one |
 //! | 403 | `forbidden` | a `read` token on a write, a `"review": false` token posting a review, or a check result from a token whose `checks` does not name that check or that created the changeset (ADR 0091) |
+//! | 403 | `review_lineage` | a verdict from, or a review request to, the changeset's creator or its ancestor or descendant identity (ADR 0113) |
+//! | 403 | `out_of_scope` | the identity's ref patterns or path scopes do not cover what the request would land, move or attest (ADR 0112) |
+//! | 404 | `login_unavailable` | signed login is not set up on this server (ADR 0117) |
 //! | 404 | `ref_missing` | a land onto a missing ref with `create: false` (ADR 0036) |
 //! | 404 | `not_found` | anything else that does not exist |
 //! | 408 | `timeout` | the request timeout ran out; the request may or may not have applied |
 //! | 409 | `cas_lost` | a concurrent update won repeatedly; read again and retry |
 //! | 409 | `forward_failed` | the land could not reach the server coordinating its ref; retry (ADR 0056) |
+//! | 410 | `cursor_expired` | an events cursor older than the oldest event kept, or from another store ([`CursorExpiredResponse`], ADR 0099) |
 //! | 413 | `too_large` | the body is over the server's or the token's limit (`--max-body-bytes`, `--max-blob-bytes`, `--max-json-body-bytes`, `max_body`) |
 //! | 429 | `rate_limited` | a request limit (rate or concurrency), or a token over its share of the body budget; see `Retry-After` |
 //! | 500 | `internal` | the server failed |
+//! | 502 | `internal` | a service the server depends on could not be reached (GitHub, for `POST /v1/auth/github`) |
+//! | 503 | `login_unavailable` | the server could not sign a token it would issue (ADR 0117) |
 //! | 503 | `indexing` | the index is too far behind; see `indexing` and `Retry-After` (ADR 0058) |
 //! | 503 | `not_leader` | the server no longer coordinates lands on that ref; send again (ADR 0056) |
 //! | 503 | `unavailable` | overloaded or busy, including request bodies in flight at the server's limit (`--max-inflight-bytes`), an expensive read whose class is full (`--read-concurrency`) and a land whose ref's queue is full (`--land-queue-batches`), with `Retry-After` when known: back off and retry. With [`REFUSED_HEADER`] the server refused before any work and the request may be sent again; without it nothing is promised |
@@ -131,7 +142,7 @@
 //!
 //! # Request ids
 //!
-//! A client may send [`REQUEST_ID_HEADER`] (`X-Request-Id`). The server keeps
+//! A client may send [`REQUEST_ID_HEADER`]. The server keeps
 //! a value that passes [`valid_request_id`] (1 to 128 characters of
 //! `A-Z a-z 0-9 . _ : / -`) and otherwise picks 32 random hex digits, logs the request
 //! under it, answers with it in the same header on every response, and adds
@@ -181,16 +192,19 @@
 //! (default `cas`), and the entry's `actor` is the token's name, never a name
 //! from the body, or null when authentication is off. A client may label its
 //! own moves with `operation` and `message` (`leep undo` sends `undo`); the
-//! server-owned labels `land` and `import` are 400. Refused and lost moves
-//! write nothing. Entries are never removed. An entry of a land that carried
-//! a `land_id` (ADR 0057) has `land_id` and `land_changeset` (the changeset
-//! the land asked for); both are omitted otherwise and by older servers.
+//! server-owned labels `land`, `import` and `promote` are 400. Refused and
+//! lost moves write nothing. Entries are never removed. An entry of a land
+//! that carried a `land_id` (ADR 0057) has `land_id` and `land_changeset`
+//! (the changeset the land asked for); both are omitted otherwise and by
+//! older servers.
 //!
 //! # Authentication
 //!
 //! A server started with a tokens file requires `Authorization: Bearer
 //! <token>` on every endpoint except `GET /v1/health` and `GET /v1/ready`,
-//! which stay public for load balancers and orchestrator probes. A missing or unknown token is 401 with
+//! which stay public for load balancers and orchestrator probes, and `GET
+//! /v1/auth/config` and `POST /v1/auth/github`, which a client calls before
+//! it has a token. A missing or unknown token is 401 with
 //! `WWW-Authenticate: Bearer`. A `read` token may call every `GET` endpoint and
 //! `POST /v1/blobs/missing` and `POST /v1/blobs/batch` (queries); any other
 //! request with it is 403. A
@@ -207,15 +221,15 @@
 //! by looking up each known principal, so a server without a tokens file
 //! answers all three review endpoints with 400. Servers started with
 //! `--require-review REF` or a review policy file answer `POST /v1/land`
-//! onto a protected ref with 400 (`changeset X needs review: ...`) unless
+//! onto a protected ref with 422 (`changeset X needs review: ...`) unless
 //! every changeset the land would add is approved.
 //!
 //! # Signatures
 //!
 //! A signature attests to a changeset id and is stored beside the changeset
-//! (ADR 0010). The signed bytes are [`crate::signature::signing_message`]. The
+//! (ADR 0010). The signed bytes are given in docs/FORMATS.md, "Signatures". The
 //! server accepts only keys listed in its signing keys file. Servers started
-//! with `--require-signatures REF` answer `POST /v1/land` onto `REF` with 400
+//! with `--require-signatures REF` answer `POST /v1/land` onto `REF` with 422
 //! (`changeset X is not signed by a trusted key`) unless every changeset the
 //! land would add to the ref is signed.
 
@@ -355,7 +369,8 @@ pub mod error_code {
     /// delegated one whose tokens-file root is gone, expired or may no
     /// longer spawn. Ask for a new one.
     pub const TOKEN_REVOKED: &str = "token_revoked";
-    /// Signed login is not configured on this server (ADR 0117).
+    /// 404, 503: signed login is not configured on this server (404), or
+    /// the server could not sign the token it would issue (503) (ADR 0117).
     pub const LOGIN_UNAVAILABLE: &str = "login_unavailable";
     /// 403: a `read` token on a write, or a `"review": false` token posting
     /// a review (ADR 0011).
@@ -403,7 +418,8 @@ pub mod error_code {
     /// land whose ref's queue is full (ADR 0060). Back off and retry. With
     /// [`super::REFUSED_HEADER`] the request was refused before any work.
     pub const UNAVAILABLE: &str = "unavailable";
-    /// 500: the server failed.
+    /// 500, 502: the server failed (500), or a service it depends on, such
+    /// as GitHub for a login, could not be reached (502).
     pub const INTERNAL: &str = "internal";
 
     /// Every code, for documentation tests.
@@ -419,6 +435,8 @@ pub mod error_code {
         CURSOR_UNREPRESENTABLE,
         CURSOR_EXPIRED,
         TOO_MANY_REVIEW_REQUESTS,
+        TOO_MANY_SESSIONS,
+        TOO_MANY_NOTES,
         INVALID,
         UNAUTHORIZED,
         TOKEN_EXPIRED,
@@ -427,6 +445,7 @@ pub mod error_code {
         REVIEW_LINEAGE,
         OUT_OF_SCOPE,
         REF_MISSING,
+        LOGIN_UNAVAILABLE,
         NOT_FOUND,
         TIMEOUT,
         CAS_LOST,
@@ -2262,8 +2281,8 @@ pub struct CasRefRequest {
     pub expected: Option<ChangesetId>,
     pub new: Option<ChangesetId>,
     /// Short label stored in the ref log entry: lowercase letters, digits and
-    /// `-_.`, up to 32 bytes. Defaults to `cas`; `land` and `import` are
-    /// reserved for the server.
+    /// `-_.`, up to 32 bytes. Defaults to `cas`; `land`, `import` and
+    /// `promote` are reserved for the server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
     /// Free text stored in the ref log entry, up to 256 bytes, no control
