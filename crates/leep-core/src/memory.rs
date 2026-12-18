@@ -1,6 +1,6 @@
 //! In-memory stores for tests and single-process use.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex};
 
@@ -14,9 +14,9 @@ use crate::review_request::{
 use crate::store::{
     check_close_state, check_land_key, check_ref_chain, land_id_taken, lease_remaining_ms,
     unix_now, BlobMeta, DeleteStep, DerivedRow, LandId, LandRecord, Lease, LeaseClaim, LeaseKey,
-    LeaseTiming, RefLogEntry, RefStep, RefUpdateContext,
+    LeaseTiming, RefLogEntry, RefStep, RefUpdateContext, WriteGuard,
 };
-use crate::{BlobStore, Changeset, ChangesetId, Hash, MetaStore, Result};
+use crate::{BlobStore, Changeset, ChangesetId, Error, Hash, MetaStore, Result};
 
 pub use crate::coord_memory::{
     check_coord_contract, check_events_contract, check_notes_contract, CoordFaults,
@@ -125,6 +125,9 @@ pub struct MemoryMetaStore {
     coord: Arc<MemoryCoordStore>,
     /// Delegated identities (ADR 0112), handed out by `identity_store`.
     identities: Arc<crate::agent::MemoryIdentityStore>,
+    /// The kinds whose write guard was removed. Guards start set and refuse
+    /// nothing: no older process can write to this store (ADR 0128).
+    unguarded: Mutex<BTreeSet<String>>,
 }
 
 /// The clock land leases are judged by, in milliseconds. The system clock
@@ -737,6 +740,33 @@ impl MetaStore for MemoryMetaStore {
         Ok(())
     }
 
+    async fn set_write_guard(&self, kind: &str, on: bool) -> Result<WriteGuard> {
+        crate::store::guard_name(kind)?;
+        {
+            let mut unguarded = self.unguarded.lock().unwrap();
+            if on {
+                unguarded.remove(kind);
+            } else {
+                unguarded.insert(kind.to_string());
+            }
+        }
+        self.write_guard(kind).await
+    }
+
+    async fn write_guard(&self, kind: &str) -> Result<WriteGuard> {
+        crate::store::guard_name(kind)?;
+        Ok(if self.unguarded.lock().unwrap().contains(kind) {
+            WriteGuard::Unset
+        } else {
+            WriteGuard::Set
+        })
+    }
+
+    async fn put_derived_declared(&self, kind: &str, rows: &[DerivedRow]) -> Result<()> {
+        crate::store::guard_name(kind)?;
+        self.put_derived_many(rows).await
+    }
+
     /// Both maps are locked together, so no reader sees the changeset
     /// without its rows.
     async fn put_changeset_with_derived(
@@ -1285,6 +1315,155 @@ async fn check_one_lease_scope(store: &dyn MetaStore, key: &LeaseKey, meta: &str
     assert_eq!((x.epoch, y.epoch), (1, 1));
 }
 
+/// The write guard of every guarded kind can be set, read and removed, and a
+/// declared write passes it. `refuses` says whether the store then refuses a
+/// write that does not declare the kind: Postgres does. SQLite's guard stops
+/// older processes only, and no older process reaches the in-memory store.
+/// [`check_meta_store_contract`] runs it, without `refuses`, for every store
+/// that has guards. It leaves the guards removed.
+///
+/// That `put_derived_declared` stores a first part of its rows when it fails
+/// is checked through a wrapper that fails part way, on the trait's default.
+/// Postgres writes all the rows in one statement or none, which is such a
+/// first part.
+pub async fn check_write_guard_contract(store: &dyn MetaStore, refuses: bool) {
+    let value = |v: &DerivedRow| v.value.clone();
+    for (kind, _) in crate::store::GUARDED_KINDS {
+        let row = |kind: &str, key: &[u8], value: &'static [u8]| DerivedRow {
+            kind: kind.into(),
+            key: Hash::of_blob(key),
+            value: Bytes::from_static(value),
+        };
+        let off = store.set_write_guard(kind, false).await.unwrap();
+        assert_eq!(off, WriteGuard::Unset);
+        assert_eq!(store.write_guard(kind).await.unwrap(), WriteGuard::Unset);
+        let before = row(kind, b"guard-before", b"1");
+        store
+            .put_derived(kind, &before.key, value(&before))
+            .await
+            .unwrap();
+        // A declared write needs no guard.
+        let early = row(kind, b"guard-early", b"1");
+        store
+            .put_derived_declared(kind, std::slice::from_ref(&early))
+            .await
+            .unwrap();
+
+        for _ in 0..2 {
+            let on = store.set_write_guard(kind, true).await.unwrap();
+            assert_eq!(on, WriteGuard::Set);
+            assert_eq!(store.write_guard(kind).await.unwrap(), WriteGuard::Set);
+        }
+
+        // Many of each, interleaved: a declaration must not stay behind on a
+        // pooled connection for the next writer to pass with.
+        for i in 0..24u8 {
+            let rows = [
+                row("guard-index", &[i, 1], b"index"),
+                row(kind, &[i, 2], b"declared"),
+            ];
+            store.put_derived_declared(kind, &rows).await.unwrap();
+            for r in &rows {
+                let got = store.get_derived(&r.kind, &r.key).await.unwrap();
+                assert_eq!(got, Some(value(r)), "{}", r.kind);
+            }
+            if !refuses {
+                continue;
+            }
+            let other = row("guard-index", &[i, 3], b"other");
+            let sneaked = row(kind, &[i, 3], b"undeclared");
+            let both = [other.clone(), sneaked.clone()];
+            let cs = Changeset {
+                message: format!("guard {kind} {i}"),
+                ..blank_changeset()
+            };
+            let failed = [
+                store
+                    .put_derived(kind, &sneaked.key, value(&sneaked))
+                    .await
+                    .is_err(),
+                store.put_derived_many(&both).await.is_err(),
+                store.put_changeset_with_derived(&cs, &both).await.is_err(),
+                store
+                    .put_derived_if_absent(kind, &sneaked.key, value(&sneaked))
+                    .await
+                    .is_err(),
+                store
+                    .cas_derived(kind, &sneaked.key, None, value(&sneaked))
+                    .await
+                    .is_err(),
+                store
+                    .cas_derived(kind, &rows[1].key, Some(b"declared"), value(&sneaked))
+                    .await
+                    .is_err(),
+            ];
+            assert_eq!(failed, [true; 6], "an undeclared write passed");
+            assert_eq!(
+                store.get_derived(kind, &sneaked.key).await.unwrap(),
+                None,
+                "a refused write stored its row"
+            );
+            assert_eq!(
+                store.get_derived(&other.kind, &other.key).await.unwrap(),
+                None,
+                "a refused write stored another row"
+            );
+        }
+
+        // A declared write replaces, other kinds need no declaration, and
+        // what is stored can be read and deleted.
+        let again = row(kind, b"guard-before", b"2");
+        store
+            .put_derived_declared(kind, std::slice::from_ref(&again))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_derived(kind, &again.key).await.unwrap(),
+            Some(value(&again))
+        );
+        let free = row("guard-free", b"guard-free", b"1");
+        store
+            .put_derived_many(std::slice::from_ref(&free))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .delete_derived_values(kind, &[(again.key, value(&again))])
+                .await
+                .unwrap(),
+            1
+        );
+
+        for _ in 0..2 {
+            let off = store.set_write_guard(kind, false).await.unwrap();
+            assert_eq!(off, WriteGuard::Unset);
+        }
+        store
+            .put_derived(kind, &before.key, value(&before))
+            .await
+            .unwrap();
+    }
+    let unknown = "no-such-guarded-kind";
+    for r in [
+        store.set_write_guard(unknown, true).await.map(drop),
+        store.write_guard(unknown).await.map(drop),
+        store.put_derived_declared(unknown, &[]).await,
+    ] {
+        assert!(matches!(r, Err(Error::Invalid(_))), "{r:?}");
+    }
+}
+
+fn blank_changeset() -> Changeset {
+    Changeset {
+        parents: vec![],
+        author: "guard".into(),
+        message: String::new(),
+        timestamp: 0,
+        changes: Default::default(),
+        extra: Default::default(),
+    }
+}
+
 /// `cas_derived` swaps only from the exact expected row (`None` = none),
 /// and of concurrent swaps from one value, or from no row, exactly one wins.
 pub async fn check_cas_derived_contract(store: &dyn MetaStore) {
@@ -1479,6 +1658,11 @@ pub async fn check_meta_store_contract(store: &dyn MetaStore) {
     check_put_derived_if_absent(store).await;
     check_cas_derived_contract(store).await;
     check_insert_once_contract(store).await;
+    // A store may have no guards (the operator then keeps older servers
+    // away), but one that says it has them is held to them.
+    if store.write_guard(crate::review::REVIEW_KIND).await.unwrap() != WriteGuard::Unsupported {
+        check_write_guard_contract(store, false).await;
+    }
     check_list_derived(store).await;
     check_delete_derived_steps(store).await;
     check_batched_reads(store).await;
@@ -2879,6 +3063,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_memory_store_is_guarded_from_the_start() {
+        let s = MemoryMetaStore::new();
+        for (kind, _) in crate::store::GUARDED_KINDS {
+            assert_eq!(s.write_guard(kind).await.unwrap(), WriteGuard::Set);
+        }
+        check_write_guard_contract(&s, false).await;
+    }
+
+    /// A store that has no guards, or a wrapper that forgets to forward
+    /// them, says so, and its declared writes still write, in order.
+    #[tokio::test]
+    async fn a_store_without_guards_says_so_and_writes_declared_rows() {
+        let store = DefaultChain::new();
+        let kind = crate::review::REVIEW_KIND;
+        for on in [true, false] {
+            let got = store.set_write_guard(kind, on).await.unwrap();
+            assert_eq!(got, WriteGuard::Unsupported);
+        }
+        assert_eq!(
+            store.write_guard(kind).await.unwrap(),
+            WriteGuard::Unsupported
+        );
+        let row = |kind: &str| DerivedRow {
+            kind: kind.into(),
+            key: Hash::of_blob(b"k"),
+            value: Bytes::from_static(b"v"),
+        };
+        let rows = [row("first"), row(FAILING_KIND), row(kind)];
+        assert!(store.put_derived_declared(kind, &rows).await.is_err());
+        let stored = |kind: &'static str| {
+            let store = &store;
+            async move { store.get_derived(kind, &Hash::of_blob(b"k")).await.unwrap() }
+        };
+        assert!(stored("first").await.is_some(), "the rows before the error");
+        assert!(stored(kind).await.is_none(), "none after it");
+        store
+            .put_derived_declared(kind, &[row("first"), row(kind)])
+            .await
+            .unwrap();
+        assert!(stored(kind).await.is_some());
+    }
+
+    #[tokio::test]
     async fn memory_review_requests_pass_contract() {
         check_review_request_contract(&MemoryMetaStore::new()).await;
     }
@@ -2886,7 +3113,7 @@ mod tests {
     /// A store without review requests says so, and its calls refuse.
     #[tokio::test]
     async fn stores_without_review_requests_refuse_them() {
-        let store = DefaultChain(MemoryMetaStore::new());
+        let store = DefaultChain::new();
         assert!(!store.supports_review_requests());
         let f = ReviewRequestFilter::default();
         assert!(store.list_review_requests(&f).await.is_err());
@@ -2901,7 +3128,7 @@ mod tests {
     /// A store without leases says so, and its lease calls refuse.
     #[tokio::test]
     async fn stores_without_leases_refuse_lease_calls() {
-        let store = DefaultChain(MemoryMetaStore::new());
+        let store = DefaultChain::new();
         assert!(!store.supports_leases());
         let timing = LeaseTiming {
             ttl: std::time::Duration::from_secs(2),
@@ -2911,8 +3138,34 @@ mod tests {
     }
 
     /// Forwards everything but `cas_ref_logged_chain`, so the trait's
-    /// default (consecutive swaps) is what runs.
-    struct DefaultChain(MemoryMetaStore);
+    /// default (consecutive swaps) is what runs. `conflict_at` makes that
+    /// call of `cas_ref_logged` (1-based) answer `Conflict` and move nothing.
+    struct DefaultChain(MemoryMetaStore, ConflictAt);
+
+    #[derive(Default)]
+    struct ConflictAt {
+        call: std::sync::atomic::AtomicUsize,
+        at: usize,
+    }
+
+    impl DefaultChain {
+        fn new() -> Self {
+            Self(MemoryMetaStore::new(), ConflictAt::default())
+        }
+
+        fn conflict_at(at: usize) -> Self {
+            Self(
+                MemoryMetaStore::new(),
+                ConflictAt {
+                    at,
+                    ..Default::default()
+                },
+            )
+        }
+    }
+
+    /// `DefaultChain` refuses to write rows of this kind.
+    const FAILING_KIND: &str = "failing";
 
     #[async_trait]
     impl MetaStore for DefaultChain {
@@ -2939,6 +3192,14 @@ mod tests {
             new: Option<ChangesetId>,
             ctx: &RefUpdateContext,
         ) -> Result<bool> {
+            let call = self
+                .1
+                .call
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if call == self.1.at {
+                return Err(crate::Error::Conflict("injected".into()));
+            }
             self.0.cas_ref_logged(name, expected, new, ctx).await
         }
         async fn find_lands(
@@ -2964,6 +3225,9 @@ mod tests {
             self.0.get_derived(kind, key).await
         }
         async fn put_derived(&self, kind: &str, key: &Hash, value: Bytes) -> Result<()> {
+            if kind == FAILING_KIND {
+                return Err(Error::Storage("refused".into()));
+            }
             self.0.put_derived(kind, key, value).await
         }
         async fn cas_derived(
@@ -2981,7 +3245,7 @@ mod tests {
     /// deletes nothing.
     #[tokio::test]
     async fn a_wrapper_that_does_not_forward_deletes_refuses_them() {
-        let store = DefaultChain(MemoryMetaStore::new());
+        let store = DefaultChain::new();
         let cs = Changeset {
             parents: vec![],
             author: "t".into(),
@@ -3001,7 +3265,7 @@ mod tests {
     /// refuses such rows and stores nothing. It takes a changeset with none.
     #[tokio::test]
     async fn a_store_that_cannot_insert_once_refuses_such_rows() {
-        let store = DefaultChain(MemoryMetaStore::new());
+        let store = DefaultChain::new();
         let cs = Changeset {
             parents: vec![],
             author: "t".into(),
@@ -3026,6 +3290,48 @@ mod tests {
 
     #[tokio::test]
     async fn the_default_ref_chain_meets_the_contract() {
-        check_ref_chain_log(&DefaultChain(MemoryMetaStore::new())).await;
+        check_ref_chain_log(&DefaultChain::new()).await;
+    }
+
+    /// The default chain stops part way when a later step's swap conflicts:
+    /// that is `Ok` with the steps that applied, never `Conflict`, which
+    /// would tell a land that nothing moved. A conflict on the first step is
+    /// still a conflict.
+    #[tokio::test]
+    async fn the_default_chain_reports_a_later_conflict_as_a_partial_move() {
+        for (at, want) in [(2, Ok(1)), (1, Err(()))] {
+            let store = DefaultChain::conflict_at(at);
+            let mut ids = Vec::new();
+            for n in 0..3 {
+                let cs = Changeset {
+                    parents: vec![],
+                    author: "t".into(),
+                    timestamp: n,
+                    message: format!("step {n}"),
+                    changes: BTreeMap::new(),
+                    extra: BTreeMap::new(),
+                };
+                ids.push(store.put_changeset(&cs).await.unwrap());
+            }
+            // Past the counter, so call 1 is the chain's first step.
+            assert!(store.0.cas_ref("x", None, Some(ids[0])).await.unwrap());
+            let step = |new| RefStep {
+                new: Some(new),
+                ctx: RefUpdateContext::new("land"),
+            };
+            let chain = [step(ids[1]), step(ids[2])];
+            let got = store.cas_ref_logged_chain("x", Some(ids[0]), &chain).await;
+            match want {
+                Ok(n) => {
+                    assert_eq!(got.unwrap(), n, "conflict at call {at}");
+                    assert_eq!(store.get_ref("x").await.unwrap(), Some(ids[n]));
+                }
+                Err(()) => {
+                    let e = got.unwrap_err();
+                    assert!(matches!(e, crate::Error::Conflict(_)), "{e}");
+                    assert_eq!(store.get_ref("x").await.unwrap(), Some(ids[0]));
+                }
+            }
+        }
     }
 }

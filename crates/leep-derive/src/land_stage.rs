@@ -13,6 +13,7 @@ use bytes::Bytes;
 use leep_core::store::{BlobMeta, DerivedRow, RefLogEntry, RefUpdateContext};
 use leep_core::{BlobStore, Changeset, ChangesetId, Error, Hash, MetaStore, Result, TreeNode};
 
+use crate::changeset_gc::RescueBy;
 use crate::derived::{DerivedKind, Generation, RootTree, SkipPlan};
 use crate::gc::BLOB_CONDEMNED;
 use crate::signatures::REBASED_ORIGIN_KIND;
@@ -137,8 +138,11 @@ struct Staged {
     /// Blobs found in durable storage by this attempt: the contents of the
     /// batch's changesets, asked once by [`Staging::prefetch`], and any
     /// other blob a `contains` found. Each is named by a stored changeset
-    /// (an original the batch lands, or the head's history), which every GC
-    /// mark covers, so it stays stored for the attempt.
+    /// (an original the batch lands, or the head's history), which blob
+    /// GC's mark covers, and ADR 0012's fence covers a delete already under
+    /// way, so it stays stored for the attempt. A blob only a copy names
+    /// (a merged file) is staged and written under that fence too, so the
+    /// copy rescue (ADR 0059) rescues no blobs.
     stored_blobs: HashSet<Hash>,
 }
 
@@ -409,6 +413,20 @@ impl Staging {
         repo.lazy.forget_depth(&id);
         metrics::counter!("leep_lazy_tree_materialized_total").increment(1);
         Ok(())
+    }
+
+    /// [`flush`](Self::flush) for a batch about to move a ref to what it
+    /// staged. A copy is not always new: `/v1/rebase`, or an attempt that
+    /// stored it and moved nothing, may have left the same one, which a
+    /// sweep may have condemned since (ADR 0059). So while one is under way
+    /// (`fenced`) the copies are rescued first, as the lands themselves are;
+    /// one that is deleted all the same is stored again here.
+    pub(crate) async fn flush_rescued(&self, repo: &Repo, fenced: bool) -> Result<()> {
+        if fenced {
+            let copies = self.lock().changeset_order.clone();
+            repo.rescue_condemned(&copies, RescueBy::Land).await?;
+        }
+        self.flush(repo).await
     }
 
     /// Store what the batch wrote, in the order a lone write keeps: blobs
@@ -854,6 +872,22 @@ impl MetaStore for StagedMeta {
     async fn cas_derived(&self, _: &str, _: &Hash, _: Option<&[u8]>, _: Bytes) -> Result<bool> {
         Err(Error::Other(
             "a staged land batch cannot compare-and-swap a derived row".into(),
+        ))
+    }
+
+    async fn set_write_guard(&self, kind: &str, on: bool) -> Result<leep_core::WriteGuard> {
+        self.inner.set_write_guard(kind, on).await
+    }
+
+    async fn write_guard(&self, kind: &str) -> Result<leep_core::WriteGuard> {
+        self.inner.write_guard(kind).await
+    }
+
+    /// Staged rows are written with the batch's others, which declares
+    /// nothing; a land never writes a guarded kind.
+    async fn put_derived_declared(&self, _: &str, _: &[DerivedRow]) -> Result<()> {
+        Err(Error::Other(
+            "a staged land batch cannot write rows of a guarded kind".into(),
         ))
     }
 

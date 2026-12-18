@@ -7,10 +7,10 @@ use leep_core::prefix::IdPrefix;
 use leep_core::review_request::{
     NewReviewRequest, ReviewRequest, ReviewRequestFilter, ReviewRequestState,
 };
-use leep_core::store::unix_now;
+use leep_core::store::{guard_name, unix_now, GUARDED_KINDS};
 use leep_core::{
     check_land_key, check_ref_chain, Changeset, ChangesetId, DeleteStep, DerivedRow, Hash, LandId,
-    LandRecord, MetaStore, RefLogEntry, RefStep, RefUpdateContext, Result,
+    LandRecord, MetaStore, RefLogEntry, RefStep, RefUpdateContext, Result, WriteGuard,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::{AssertSqlSafe, Row, SqliteConnection, SqlitePool};
@@ -127,6 +127,16 @@ pub struct SqliteMetaStore {
     pub(crate) identities: Option<std::sync::Arc<dyn leep_core::agent::IdentityStore>>,
 }
 
+/// How every connection that may write is opened: with the collations the
+/// write guards name (ADR 0128), which is how this process passes them.
+fn connect_options(url: &str) -> Result<SqliteConnectOptions> {
+    let mut opts = SqliteConnectOptions::from_str(&sqlite_url(url)).map_err(storage)?;
+    for (_, name) in GUARDED_KINDS {
+        opts = opts.collation(format!("leep_{name}"), |a, b| a.cmp(b));
+    }
+    Ok(opts)
+}
+
 /// `sqlite:///C:/path` (a Windows drive letter after the third slash, as
 /// in a `file://` URL) becomes `sqlite://C:/path`: sqlx takes what follows
 /// `sqlite://` as the file name, and `/C:/path` is no Windows path.
@@ -208,8 +218,7 @@ impl SqliteMetaStore {
     /// rollback-journal mode: a snapshot is written once, by one writer, and
     /// ends as a single file with no write-ahead log to carry along.
     pub(crate) async fn create_single(url: &str) -> Result<Self> {
-        let opts = SqliteConnectOptions::from_str(&sqlite_url(url))
-            .map_err(storage)?
+        let opts = connect_options(url)?
             .journal_mode(SqliteJournalMode::Delete)
             .busy_timeout(std::time::Duration::from_secs(30));
         let pool = SqlitePoolOptions::new()
@@ -226,7 +235,7 @@ impl SqliteMetaStore {
     }
 
     async fn pool_with(url: &str, file_max: u32) -> Result<SqlitePool> {
-        let opts = SqliteConnectOptions::from_str(&sqlite_url(url)).map_err(storage)?;
+        let opts = connect_options(url)?;
         let memory = url.contains(":memory:") || url.contains("mode=memory");
         let (opts, max) = if memory {
             (opts, 1)
@@ -615,6 +624,25 @@ impl SqliteMetaStore {
             unit: "rows",
         })
     }
+}
+
+/// What sets or removes the write guard `name` of `kind`: a trigger on
+/// inserts and one on updates, as the Postgres guard covers both.
+pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> Vec<String> {
+    // The kind and the name are constants of this binary.
+    [("", "INSERT"), ("_update", "UPDATE")]
+        .iter()
+        .map(|(suffix, op)| {
+            if on {
+                format!(
+                    "CREATE TRIGGER IF NOT EXISTS leep_guard_{name}{suffix} BEFORE {op} ON derived \
+                     WHEN NEW.kind = '{kind}' COLLATE leep_{name} BEGIN SELECT 1; END"
+                )
+            } else {
+                format!("DROP TRIGGER IF EXISTS leep_guard_{name}{suffix}")
+            }
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -1347,6 +1375,52 @@ impl MetaStore for SqliteMetaStore {
             .map_err(storage)?;
         put_rows(&mut tx, rows).await?;
         tx.commit().await.map_err(storage)
+    }
+
+    /// A trigger that does nothing but name a collation
+    /// ([`connect_options`]). SQLite compiles a table's triggers into every
+    /// insert, so a process without the collation cannot insert into
+    /// `derived` at all, rows of other kinds included. It stops older
+    /// processes only: this one passes, declared or not.
+    async fn set_write_guard(&self, kind: &str, on: bool) -> Result<WriteGuard> {
+        let name = guard_name(kind)?;
+        let mut tx = self
+            .db_for("set_write_guard")
+            .begin()
+            .await
+            .map_err(storage)?;
+        for sql in guard_sql(kind, name, on) {
+            sqlx::query(AssertSqlSafe(sql))
+                .execute(&mut *tx)
+                .await
+                .map_err(storage)?;
+        }
+        tx.commit().await.map_err(storage)?;
+        self.write_guard(kind).await
+    }
+
+    async fn write_guard(&self, kind: &str) -> Result<WriteGuard> {
+        // Both, for inserts and for updates.
+        let name = guard_name(kind)?;
+        let set: bool = sqlx::query_scalar(
+            "SELECT COUNT(*) = 2 FROM sqlite_master \
+             WHERE type = 'trigger' AND tbl_name = 'derived' AND name IN (?, ?)",
+        )
+        .bind(format!("leep_guard_{name}"))
+        .bind(format!("leep_guard_{name}_update"))
+        .fetch_one(self.db_for("write_guard"))
+        .await
+        .map_err(storage)?;
+        Ok(if set {
+            WriteGuard::Set
+        } else {
+            WriteGuard::Unset
+        })
+    }
+
+    async fn put_derived_declared(&self, kind: &str, rows: &[DerivedRow]) -> Result<()> {
+        guard_name(kind)?;
+        self.put_derived_many(rows).await
     }
 
     /// One transaction whose first statement is a write, so SQLite takes the
