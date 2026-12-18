@@ -777,6 +777,16 @@ run").
   stored again. The wait is at most 30 s, and the batch's deadline is checked
   after it. Test:
   `a_copy_left_by_an_earlier_attempt_is_kept_when_the_ref_moves_to_it`.
+  A copy stored again that way keeps its old `cs-condemned-v1` row and gets
+  no rescue (the rescue skips a changeset that is gone). That is safe: its
+  new `stored_at` makes it grace-young, so while it is young every mark keeps
+  it as a root (root 6), and the first collect in that time writes a rescue
+  by reference; a later condemn condemns it again with a new time. If no
+  collect runs while it is young, it is still condemned: the flag has been
+  up since, or a condemn raises it at least a fence before the next collect,
+  so a writer that names it rescues it, as for any condemned changeset. The
+  collect that deleted it visits each id once and does not delete it a
+  second time, and the tombstone pass leaves stored ids alone.
 - **In-flight uploads and creates.** Deleting a changeset deletes no blob.
   A create naming a deleted parent fails with "unknown parent", and the
   client can post the body again. Existence checks that decide a write
