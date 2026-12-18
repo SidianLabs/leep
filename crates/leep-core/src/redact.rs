@@ -92,10 +92,12 @@ fn scrub(s: &str, mark: &str) -> String {
 
 /// The colon of an authority with no `@` that reads `name:secret`: a colon
 /// not followed by a port alone. `host`, `host:5432`, `[::1]` and
-/// `[::1]:5432` are hosts.
+/// `[::1]:5432` are hosts. A password of digits only cannot be told from a
+/// port, so `postgres://leep:12345678` is left as it is.
 fn lost_userinfo(authority: &str) -> Option<usize> {
+    // An unclosed `[` is no IPv6 host: the colon rule applies from the start.
     let host_end = match authority.strip_prefix('[') {
-        Some(v6) => v6.find(']')? + 2,
+        Some(v6) => v6.find(']').map_or(0, |e| e + 2),
         None => 0,
     };
     let colon = host_end + authority[host_end..].find(':')?;
@@ -108,44 +110,56 @@ const AFTER_URL: &[char] = &['"', '\'', '`', ')', ']', '}', '>', ',', '.', ';', 
 
 /// `text` (an error message, say) with [`url`] applied to every URL in it.
 ///
-/// A URL runs from its scheme to the next whitespace, less closing
-/// punctuation after its last `@` (a quote or bracket before it stays
-/// inside, as part of a password). A space in a password cannot be told
-/// from the end of the URL, so when the rest of the line holds an `@`
-/// before another `://`, the URL runs on to the whitespace after it. A
-/// space in a query value, or in a password whose `@` was lost, still ends
-/// the URL, and what follows it is printed.
+/// A URL starts at a `://`, with whatever run of scheme characters comes
+/// before it, even none or one starting with a digit (`1postgres://`,
+/// `://`): a mistyped scheme still names a credential. It runs to the next
+/// whitespace, less closing punctuation after its last `@` (a quote or
+/// bracket before it stays inside, as part of a password). A space in a
+/// password cannot be told from the end of the URL: when what came before
+/// the space reads `name:rest` after the scheme (a userinfo with a colon,
+/// or with no `@` a colon whose rest is no port), the URL runs on to the
+/// whitespace after the last `@` on the line, if one comes before another
+/// `://`. A URL with no such shape (`http://host:7070`, `https://h/x`)
+/// never takes an e-mail address later on the line as its own; one that
+/// has it may, and then shows that address's host, its credential still
+/// masked.
+///
+/// Limits, besides [`url`]'s: a credential with no `://` before it
+/// (`u:pw@host`, `//u:pw@host`) is not found, and a space in a query
+/// value, or in a password whose `@` was lost, ends the URL, and what
+/// follows it is printed. Each URL rescans the rest of its line, which is
+/// quadratic in the line's length; error lines are short.
 pub fn text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("://") {
-        let start = rest[..i]
-            .char_indices()
-            .rev()
-            .find(|&(_, c)| !is_scheme_char(c))
-            .map_or(0, |(j, c)| j + c.len_utf8());
-        if start == i {
-            // No scheme before it: not a URL.
-            out.push_str(&rest[..i + 3]);
-            rest = &rest[i + 3..];
-            continue;
-        }
         let whitespace_after = |from: usize| {
             rest[from..]
                 .find(char::is_whitespace)
                 .map_or(rest.len(), |j| from + j)
         };
         let mut end = whitespace_after(i);
-        let line = &rest[end..rest[end..].find('\n').map_or(rest.len(), |j| end + j)];
-        let line = &line[..line.find("://").unwrap_or(line.len())];
-        if let Some(at) = line.rfind('@') {
-            end = whitespace_after(end + at);
+        let body = &rest[i + 3..end];
+        let authority = &body[..body.find(['/', '?', '#']).unwrap_or(body.len())];
+        // `name:rest` before the space: the password may go on after it.
+        let password_open = match body.rfind('@') {
+            Some(at) => body[..at].contains(':'),
+            None => lost_userinfo(authority).is_some(),
+        };
+        if password_open {
+            let line = &rest[end..rest[end..].find('\n').map_or(rest.len(), |j| end + j)];
+            let line = &line[..line.find("://").unwrap_or(line.len())];
+            // The last `@`: a password may hold more than one.
+            if let Some(at) = line.rfind('@') {
+                end = whitespace_after(end + at);
+            }
         }
-        let token = &rest[start..end];
+        let token = &rest[i + 3..end];
         let after_at = token.rfind('@').map_or(0, |a| a + 1);
         let core = after_at + token[after_at..].trim_end_matches(AFTER_URL).len();
-        out.push_str(&rest[..start]);
-        out.push_str(&url(&token[..core]));
+        out.push_str(&rest[..i + 3]);
+        // As an authority after `//`, whatever the scheme was.
+        out.push_str(&url(&format!("//{}", &token[..core]))[2..]);
         out.push_str(&token[core..]);
         rest = &rest[end..];
     }
@@ -216,6 +230,8 @@ mod tests {
             ("postgres://leep:SENTINEL/db", "postgres://leep:***"),
             ("postgres://leep:SENTINEL", "postgres://leep:***"),
             ("postgres://h:5432/db", "postgres://h:5432/db"),
+            // An unclosed `[` falls to the colon rule.
+            ("postgres://[u:SENTINEL/db", "postgres://[u:***"),
             ("postgres://[::1]:5432/db", "postgres://[::1]:5432/db"),
             ("postgres://[::1]:SENTINEL/db", "postgres://[::1]:***"),
             ("s3://bucket?endpoint=http://u:SENTINEL@m:9000", "s3://***"),
@@ -269,10 +285,33 @@ mod tests {
             ("→ https://u:SENTINEL@h/é → ok", "→ https://***@h/é → ok"),
             ("a «b» ünïcode", "a «b» ünïcode"),
             ("no url :// here", "no url :// here"),
+            // A scheme run that is not a scheme still starts a URL.
+            ("connect 1postgres://u:SENTINEL failed", "connect 1postgres://u:*** failed"),
+            ("connect +pg://u:SENTINEL failed", "connect +pg://u:*** failed"),
+            ("connect ://u:SENTINEL failed", "connect ://u:*** failed"),
+            ("é://u:SENTINEL@h", "é://***@h"),
+            ("postgres://[u:SENTINEL", "postgres://[u:***"),
+            ("postgres://[::1]:5432/db ok", "postgres://[::1]:5432/db ok"),
+            // An address later on the line is not this URL's.
+            (
+                "connect http://localhost:7070 failed: mail admin@example.com",
+                "connect http://localhost:7070 failed: mail admin@example.com",
+            ),
+            (
+                "got 5xx from https://api.example.com/v1/x; email ops@example.com",
+                "got 5xx from https://api.example.com/v1/x; email ops@example.com",
+            ),
+            // Named limits: no `://`, and a password of digits only.
+            ("login u:SECRET@h failed", "login u:SECRET@h failed"),
+            ("x //u:SECRET@h y", "x //u:SECRET@h y"),
+            ("postgres://leep:12345678 failed", "postgres://leep:12345678 failed"),
+            ("tab\tpostgres://u:SENTINEL@h\tx", "tab\tpostgres://***@h\tx"),
+            ("a\npostgres://u:SENTINEL@h\nb", "a\npostgres://***@h\nb"),
             ("", ""),
         ];
         for (input, want) in cases {
             assert_eq!(text(input), want, "{input}");
+            assert!(!text(input).contains("SENTINEL"), "{input}");
         }
     }
 
@@ -341,11 +380,14 @@ mod tests {
             for (s, secret) in &urls {
                 no_window(secret, &url(s), s);
             }
+            let seps = [" ", "\t", "\n", " « ", " → "];
+            let mut sep = || seps[(word(1, b"01234").as_bytes()[0] - b'0') as usize];
+            let (s1, s2) = (sep(), sep());
             let before = word(6, &printable);
             let after = word(6, &printable);
             // text() finds a URL by its scheme; the scheme-less shapes are not.
             for (s, secret) in urls.iter().filter(|(s, _)| s.starts_with("postgres://")) {
-                let line = format!("{before} {s} {after}");
+                let line = format!("{before}{s1}{s}{s2}{after}");
                 no_window(secret, &text(&line), &line);
             }
         }

@@ -475,7 +475,8 @@ fn whoami_local(
     source: Option<auth::TokenSource>,
 ) -> agent::Local {
     agent::Local {
-        server: Some(server.to_string()),
+        server: Some(leep_core::redact::without_credentials(server)),
+        server_shown: Some(leep_core::redact::url(server)),
         server_source: Some(server_source(cli).to_string()),
         token_source: source.map(|s| s.describe().to_string()),
         token_file: source
