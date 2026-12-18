@@ -1,8 +1,9 @@
 //! `leep status`.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
-use leep_core::api::RenameEntry;
+use leep_core::api::{NoteEntry, RenameEntry};
 use leep_core::outln;
 use leep_core::rename::RenameOptions;
 use leep_core::ChangesetId;
@@ -55,6 +56,94 @@ struct Report<'a> {
     /// lists both paths, so readers that ignore this see what they always did.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     renames: Vec<RenameEntry>,
+    /// Open notes on the changed files or the directories above them, with
+    /// no title or body (`leep note list PATH` shows those). Absent when
+    /// there are none, or the server could not say within 2 s.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<StatusNote>,
+}
+
+#[derive(Serialize)]
+struct StatusNote {
+    id: u64,
+    /// The file or directory the note is on, as the server lists it under
+    /// `untrusted`.
+    path: String,
+    kind: String,
+    trust: String,
+    stale: Option<bool>,
+    endorsed: bool,
+}
+
+impl From<&NoteEntry> for StatusNote {
+    fn from(n: &NoteEntry) -> Self {
+        StatusNote {
+            id: n.id,
+            path: n.untrusted.anchor.clone(),
+            kind: n.kind.clone(),
+            trust: n.trust.clone(),
+            stale: n.stale,
+            endorsed: n.endorsed,
+        }
+    }
+}
+
+/// How long status waits for the notes on the changed files.
+const NOTES_WITHIN: Duration = Duration::from_secs(2);
+
+/// The open notes on the changed files (the first 100), in one request.
+/// Best effort, like [`relation`]: offline, slow, failing or older servers
+/// give none. A server from before repeated `path` parameters refuses two
+/// or more (400), so it never answers for the first path alone.
+fn changed_notes(ctx: &Ctx, st: &Status) -> Vec<NoteEntry> {
+    let mut paths: Vec<String> = st.entries.iter().map(|e| e.path.clone()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths.truncate(leep_core::coord::MAX_NOTE_FILTER_PATHS);
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let judged = ctx.wc.state.base.map(|b| b.to_string());
+    ctx.client
+        .notes_on(&paths, judged.as_deref(), NOTES_WITHIN)
+        .map(|r| r.notes)
+        .unwrap_or_default()
+}
+
+/// The status line for `notes`, naming the changed files they are on (ours,
+/// not the notes' own text): `None` when there are none.
+fn notes_line(st: &Status, notes: &[NoteEntry]) -> Option<String> {
+    if notes.is_empty() {
+        return None;
+    }
+    let mut changed: Vec<&str> = st.entries.iter().map(|e| e.path.as_str()).collect();
+    changed.sort_unstable();
+    let mut on: Vec<&str> = Vec::new();
+    for n in notes {
+        let anchor = n.untrusted.anchor.as_str();
+        let hit = changed
+            .iter()
+            .find(|p| **p == anchor || leep_core::coord::ancestors(p).contains(&anchor));
+        if let Some(p) = hit {
+            if !on.contains(p) {
+                on.push(p);
+            }
+        }
+    }
+    on.sort_unstable();
+    let count = plural(notes.len(), "note");
+    Some(match on.as_slice() {
+        [one] => format!("{count} on changed files: leep note list {one}"),
+        [] => format!("{count} on changed files: leep note list PATH"),
+        some => {
+            let shown = some.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+            let more = match some.len().saturating_sub(3) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            format!("{count} on changed files ({shown}{more}): leep note list PATH")
+        }
+    })
 }
 
 #[derive(Serialize)]
@@ -165,6 +254,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     let bisect = crate::bisect::BisectState::load(&ctx.wc.root)?;
     let marked = crate::private::marked_root(&ctx.wc.root);
     let private = marked.as_deref().and_then(crate::private::Private::load);
+    let notes = changed_notes(ctx, &st);
     if ctx.json {
         print_json(&Report {
             base: ctx.wc.state.base.map(|b| b.to_string()),
@@ -205,6 +295,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                 _ => None,
             },
             renames,
+            notes: notes.iter().map(StatusNote::from).collect(),
         })?;
         return Ok(0);
     }
@@ -298,6 +389,9 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             _ => "",
         };
         outln!("{}{note}", paint_letter(&line));
+    }
+    if let Some(line) = notes_line(&st, &notes) {
+        outln!("{line}");
     }
     if st.has_conflicts() {
         outln!(

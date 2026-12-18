@@ -88,7 +88,7 @@ fn human(name: &str) -> NoteActor<'_> {
 
 async fn listed(r: &Repo, path: &str) -> Vec<NoteEntry> {
     r.notes(&NoteQuery {
-        path: Some(path.into()),
+        paths: vec![path.into()],
         ..Default::default()
     })
     .await

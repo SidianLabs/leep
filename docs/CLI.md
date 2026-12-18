@@ -911,6 +911,23 @@ still guards. A mark that cannot be checked (a `.leep` that cannot be
 searched) counts as set. It is the stopgap that
 private review refs (ADR 0130) replace.
 
+## Notes on changed files
+
+When the working copy has changes, `leep status` asks the server once,
+with every changed path (the first 100), for the open notes on those files
+and the directories above them (ADR 0098), and prints one line:
+`2 notes on changed files: leep note list src/a.rs`, or with notes on
+several changed files `5 notes on changed files (docs/c.md, src/a.rs and 1
+more): leep note list PATH`. It names only your changed paths, never a
+note's text. `leep --json status` carries
+`notes: [{id, path, kind, trust, stale, endorsed}]`, `path` being the
+note's own anchor, with no title or body. Staleness is judged at the
+base. Status waits at most 2 s for this, and shows nothing about notes
+when the server is offline, slow, refuses, or is older than repeated
+`path` parameters (it refuses two or more with a 400, so status never
+counts the notes on one path as all of them). Status still lists the
+changes and exits as before.
+
 ## The base against the target ref
 
 `leep status` says where the working copy's base stands against the head of

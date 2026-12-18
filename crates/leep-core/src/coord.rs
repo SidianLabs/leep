@@ -1282,8 +1282,10 @@ pub enum NoteChange {
 /// first. Every set field must match.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NoteFilter {
-    /// Path notes (planned ones too) on this path or a directory above it.
-    pub path: Option<String>,
+    /// Path notes (planned ones too) on any of these paths or a directory
+    /// above one; empty means notes on any anchor. At most
+    /// [`MAX_NOTE_FILTER_PATHS`].
+    pub paths: Vec<String>,
     /// Notes on this changeset (hex id).
     pub changeset: Option<String>,
     /// Notes on this ref, by name (ADR 0115).
@@ -1298,6 +1300,13 @@ pub struct NoteFilter {
     /// At most this many; 0 means none.
     pub limit: usize,
 }
+
+/// Most paths one [`NoteFilter`] names: the changed files `leep status`
+/// asks about at once.
+pub const MAX_NOTE_FILTER_PATHS: usize = 100;
+/// Most distinct anchors (the paths and the directories above them) one
+/// [`NoteFilter`] probes, so a store binds a bounded number of values.
+pub const MAX_NOTE_FILTER_ANCHORS: usize = 2048;
 
 /// Most anchors one [`CoordStore::notes_at`] call probes.
 pub const MAX_NOTE_ANCHORS: usize = 512;
@@ -1325,9 +1334,20 @@ impl NoteFilter {
     /// [`MAX_PATH_BYTES`] (at most 128 ancestors then) or a changeset that is
     /// not a 64-digit id. Every store calls it.
     pub fn check(&self) -> Result<()> {
-        if self.path.as_ref().is_some_and(|p| p.len() > MAX_PATH_BYTES) {
+        if self.paths.iter().any(|p| p.len() > MAX_PATH_BYTES) {
             return Err(Error::Invalid(format!(
                 "a note path is at most {MAX_PATH_BYTES} bytes"
+            )));
+        }
+        if self.paths.len() > MAX_NOTE_FILTER_PATHS {
+            return Err(Error::Invalid(format!(
+                "too many note paths: at most {MAX_NOTE_FILTER_PATHS} per request"
+            )));
+        }
+        if self.path_anchors().len() > MAX_NOTE_FILTER_ANCHORS {
+            return Err(Error::Invalid(format!(
+                "the note paths and the directories above them are more than \
+                 {MAX_NOTE_FILTER_ANCHORS}: ask about fewer paths at once"
             )));
         }
         if self.changeset.as_ref().is_some_and(|c| c.len() > 64) {
@@ -1346,14 +1366,31 @@ impl NoteFilter {
         Ok(())
     }
 
+    /// Every anchor a path note must have to pass: each of `paths` and the
+    /// directories above it, each once, sorted.
+    pub fn path_anchors(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .paths
+            .iter()
+            .flat_map(|p| std::iter::once(p.as_str()).chain(ancestors(p)))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// Whether `n` passes, for stores that filter in memory.
     pub fn matches(&self, n: &Note) -> bool {
-        self.path.as_ref().is_none_or(|p| {
-            n.anchor_type.on_path() && (n.anchor == *p || ancestors(p).contains(&n.anchor.as_str()))
-        }) && self
-            .changeset
-            .as_ref()
-            .is_none_or(|c| n.anchor_type == AnchorType::Changeset && n.anchor == *c)
+        (self.paths.is_empty()
+            || n.anchor_type.on_path()
+                && self
+                    .paths
+                    .iter()
+                    .any(|p| n.anchor == *p || ancestors(p).contains(&n.anchor.as_str())))
+            && self
+                .changeset
+                .as_ref()
+                .is_none_or(|c| n.anchor_type == AnchorType::Changeset && n.anchor == *c)
             && self
                 .anchor_ref
                 .as_ref()

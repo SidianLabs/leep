@@ -418,11 +418,10 @@ macro_rules! list_notes {
         let mut q = QueryBuilder::<$db>::new(format!(
             "SELECT {NOTE_COLUMNS} FROM notes WHERE repo_id = 1"
         ));
-        if let Some(p) = &f.path {
+        if !f.paths.is_empty() {
             q.push(" AND anchor_type IN ('path', 'planned') AND anchor IN (");
             let mut sep = q.separated(", ");
-            sep.push_bind(p.clone());
-            for a in ancestors(p) {
+            for a in f.path_anchors() {
                 sep.push_bind(a.to_string());
             }
             q.push(")");
