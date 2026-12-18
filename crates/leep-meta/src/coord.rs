@@ -49,12 +49,14 @@ pub(crate) const EVENTS_SCHEMA_VERSION: i64 = 11;
 pub(crate) const NOTE_ANCHORS_SCHEMA_VERSION: i64 = 13;
 
 /// Refuse a note whose anchor type a database before migration 0013 may
-/// not hold: an older server sharing it could not read the row.
+/// not hold: an older server sharing it could not read the row. A storage
+/// error, since the operator and not the client can fix it: the client gets
+/// a 500 and the server log, under its request id, says what to run.
 fn check_anchor_schema(n: &NewNote, note_anchors: bool) -> Result<()> {
     if note_anchors || matches!(n.anchor_type, AnchorType::Path | AnchorType::Changeset) {
         return Ok(());
     }
-    Err(Error::Invalid(
+    Err(Error::Storage(
         "this server's database predates notes on planned paths, refs and review requests \
          (migration 0013); run `leep-server migrate`"
             .into(),
