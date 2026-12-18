@@ -3546,18 +3546,15 @@ fn encode_capped(
 /// ADR 0059), and once `generation` is sealed a generation proves nothing.
 async fn stored(repo: &Repo, ids: &[Hash]) -> Result<Vec<bool>> {
     let cs: Vec<ChangesetId> = ids.iter().map(|h| ChangesetId(*h)).collect();
-    match repo.row_meta().changesets_stored_at(&cs).await {
-        Ok(at) if at.len() == cs.len() => Ok(at.iter().map(Option::is_some).collect()),
-        Ok(_) => Err(Error::Storage("changesets_stored_at answered short".into())),
+    let meta = repo.row_meta();
+    if !meta.supports_stored_at() {
         // A store that cannot say when: read the changesets.
-        Err(Error::Invalid(_)) => Ok(repo
-            .row_meta()
-            .get_changesets(&cs)
-            .await?
-            .iter()
-            .map(Option::is_some)
-            .collect()),
-        Err(e) => Err(e),
+        let found = meta.get_changesets(&cs).await?;
+        return Ok(found.iter().map(Option::is_some).collect());
+    }
+    match meta.changesets_stored_at(&cs).await? {
+        at if at.len() == cs.len() => Ok(at.iter().map(Option::is_some).collect()),
+        _ => Err(Error::Storage("changesets_stored_at answered short".into())),
     }
 }
 
@@ -3592,4 +3589,44 @@ async fn generations(repo: &Repo, ids: &[Hash], batch: usize) -> Result<Vec<Opti
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod stored_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+    use leep_core::{Changeset, MetaStore};
+    use leep_testkit::{FaultPlan, FaultyMetaStore};
+
+    use super::*;
+
+    /// Which changesets are stored, from a store that records when and
+    /// from one that does not, which is asked for the changesets instead.
+    #[tokio::test]
+    async fn a_store_without_store_times_is_asked_for_the_changesets() {
+        for times in [true, false] {
+            let mut faulty =
+                FaultyMetaStore::new(Arc::new(MemoryMetaStore::new()), FaultPlan::new(0));
+            if !times {
+                faulty = faulty.without_stored_at();
+            }
+            let meta: Arc<dyn MetaStore> = Arc::new(faulty);
+            assert_eq!(meta.supports_stored_at(), times);
+            let repo = Repo::new(Arc::new(MemoryBlobStore::new()), meta);
+            let cs = Changeset {
+                parents: vec![],
+                author: "t".into(),
+                timestamp: 0,
+                message: "stored".into(),
+                changes: BTreeMap::new(),
+                extra: BTreeMap::new(),
+            };
+            let id = repo.create_changeset(cs).await.unwrap();
+            let absent = Hash::of_blob(b"absent");
+            let here = stored(&repo, &[id.0, absent]).await.unwrap();
+            assert_eq!(here, [true, false], "store times: {times}");
+        }
+    }
 }

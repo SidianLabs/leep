@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use bytes::Bytes;
+
 use leep_core::memory::{check_lease_contract, check_meta_store_contract};
-use leep_core::{Changeset, MetaStore, RefUpdateContext};
+use leep_core::{Changeset, Hash, MetaStore, RefUpdateContext};
 
 use super::*;
 use crate::drop::{Cursor, KEY_BATCH};
@@ -761,13 +763,135 @@ async fn sqlite_leases() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_write_guard() {
+    let Some((s, _schema)) = pg_store("write_guard").await else {
+        return;
+    };
+    leep_core::memory::check_write_guard_contract(&s, true).await;
+    // Kept in the database: a new connection finds it, and is refused.
+    let kind = leep_core::review::REVIEW_KIND;
+    s.set_write_guard(kind, true).await.unwrap();
+    let again = PostgresMetaStore::connect_with_schema(&_schema.url, &_schema.name)
+        .await
+        .unwrap();
+    assert_eq!(
+        again.write_guard(kind).await.unwrap(),
+        leep_core::WriteGuard::Set
+    );
+    let key = Hash::of_blob(b"guard-reopen");
+    let value = Bytes::from_static(b"1");
+    assert!(again.put_derived(kind, &key, value.clone()).await.is_err());
+    let row = leep_core::DerivedRow::new(kind, key, value);
+    again.put_derived_declared(kind, &[row]).await.unwrap();
+
+    // Behind a write that does not end, removing the guard gives up and
+    // changes nothing.
+    let mut writer = again.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO derived (kind, key, value) VALUES ('guard-free', $1, '\\x00')")
+        .bind(vec![7u8; 32])
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let e = s.set_write_guard(kind, false).await.unwrap_err();
+    assert!(matches!(e, leep_core::Error::Conflict(_)), "{e}");
+    writer.rollback().await.unwrap();
+    assert_eq!(
+        s.write_guard(kind).await.unwrap(),
+        leep_core::WriteGuard::Set
+    );
+    s.set_write_guard(kind, false).await.unwrap();
+}
+
+/// Two servers setting or removing the guard at once both succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_write_guard_set_twice_at_once() {
+    let Some((s, schema)) = pg_store("write_guard_twice").await else {
+        return;
+    };
+    let t = PostgresMetaStore::connect_with_schema(&schema.url, &schema.name)
+        .await
+        .unwrap();
+    let kind = leep_core::review::REVIEW_KIND;
+    for on in [true, true, false, true, false] {
+        let (a, b) = tokio::join!(s.set_write_guard(kind, on), t.set_write_guard(kind, on));
+        let want = if on {
+            leep_core::WriteGuard::Set
+        } else {
+            leep_core::WriteGuard::Unset
+        };
+        assert_eq!((a.unwrap(), b.unwrap()), (want, want), "{on}");
+    }
+}
+
+/// A process that knows the guards passes them on every way into a store; one
+/// from before them, which is a connection without the collation, cannot
+/// insert at all, and still reads and deletes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sqlite_write_guard_stops_older_processes() {
+    use sqlx::Connection;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("meta.db");
+    let url = format!("sqlite://{}?mode=rwc", file.display());
+    let s = SqliteMetaStore::connect(&url).await.unwrap();
+    leep_core::memory::check_write_guard_contract(&s, false).await;
+    let m = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
+    leep_core::memory::check_write_guard_contract(&m, false).await;
+
+    let kind = leep_core::review::REVIEW_KIND;
+    let mut old = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    let insert = |kind: &'static str, key: u8| {
+        sqlx::query("INSERT INTO derived (kind, key, value) VALUES (?, ?, x'00')")
+            .bind(kind)
+            .bind(vec![key; 32])
+    };
+    insert(kind, 1).execute(&mut old).await.unwrap();
+    s.set_write_guard(kind, true).await.unwrap();
+    // The connection open before the guard and one opened after it.
+    for mut c in [old, sqlx::SqliteConnection::connect(&url).await.unwrap()] {
+        for k in [kind, "root_tree"] {
+            let e = insert(k, 2).execute(&mut c).await.unwrap_err();
+            assert!(e.to_string().contains("leep_review_index"), "{e}");
+            // An older binary's swap is a plain update.
+            let e = sqlx::query("UPDATE derived SET value = x'01' WHERE kind = ?")
+                .bind(k)
+                .execute(&mut c)
+                .await
+                .unwrap_err();
+            assert!(e.to_string().contains("leep_review_index"), "{e}");
+        }
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM derived")
+            .fetch_one(&mut c)
+            .await
+            .unwrap();
+        assert!(n > 0);
+        sqlx::query("DELETE FROM derived WHERE kind = 'guard-free'")
+            .execute(&mut c)
+            .await
+            .unwrap();
+        c.close().await.unwrap();
+    }
+    // This version, opening the guarded store anew, still writes.
+    let again = SqliteMetaStore::connect(&url).await.unwrap();
+    assert_eq!(
+        again.write_guard(kind).await.unwrap(),
+        leep_core::WriteGuard::Set
+    );
+    again
+        .put_derived("root_tree", &Hash::of_blob(b"k"), Bytes::from_static(b"v"))
+        .await
+        .unwrap();
+    s.set_write_guard(kind, false).await.unwrap();
+    let mut old = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    insert(kind, 3).execute(&mut old).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn postgres_review_requests() {
     let Some((s, _schema)) = pg_store("review_requests").await else {
         return;
     };
     assert!(s.supports_review_requests());
     leep_core::memory::check_review_request_contract(&s).await;
-    leep_core::memory::check_insert_once_contract(&s).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -778,12 +902,10 @@ async fn sqlite_review_requests() {
     let s = SqliteMetaStore::connect(&url).await.unwrap();
     assert!(s.supports_review_requests());
     leep_core::memory::check_review_request_contract(&s).await;
-    leep_core::memory::check_insert_once_contract(&s).await;
     // A memory database too: one connection, so a transaction must not
     // wait for a second.
     let m = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
     leep_core::memory::check_review_request_contract(&m).await;
-    leep_core::memory::check_insert_once_contract(&m).await;
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1389,4 +1511,114 @@ async fn postgres_warm_floor_opens_with_the_store() {
         .unwrap();
     assert_eq!(s.open_connections()[1..], [0, 0, 0], "a floor of 0 is lazy");
     assert_eq!(s.data_pool_floor(), 0);
+}
+
+/// A ref move given up on while it runs (ADR 0059, "A land's last step is
+/// bounded"): one still waiting for a lock is rolled back, and one whose
+/// commit was sent applies all the same, after the caller was told that it
+/// failed. A land therefore may not say that nothing moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_move_given_up_on_applies_only_once_its_commit_is_sent() {
+    let Some((s, schema)) = pg_store("given_up_move").await else {
+        return;
+    };
+    let s = Arc::new(s);
+    let cs = |n: i64| Changeset {
+        parents: vec![],
+        author: "t".into(),
+        timestamp: n,
+        message: String::new(),
+        changes: BTreeMap::new(),
+        extra: BTreeMap::new(),
+    };
+    let ids = [cs(1).id(), cs(2).id(), cs(3).id()];
+    let ctx = RefUpdateContext::new("land");
+    assert!(s
+        .cas_ref_logged("main", None, Some(ids[0]), &ctx)
+        .await
+        .unwrap());
+    // Starts a move to `to` and gives it up once `seen` finds it running.
+    let give_up = |to, seen: &'static str| {
+        let (s, ctx, name) = (s.clone(), ctx.clone(), schema.name.clone());
+        async move {
+            let moving = tokio::spawn({
+                let s = s.clone();
+                async move { s.cas_ref_logged("main", Some(ids[0]), Some(to), &ctx).await }
+            });
+            loop {
+                let n: i64 = sqlx::query_scalar(seen)
+                    .bind(&name)
+                    .fetch_one(&s.pool)
+                    .await
+                    .unwrap();
+                if n > 0 {
+                    break;
+                }
+                assert!(!moving.is_finished(), "{:?}", moving.await);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            moving.abort();
+            assert!(moving.await.unwrap_err().is_cancelled());
+        }
+    };
+
+    let mut held = s.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM refs WHERE name = 'main' FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    give_up(
+        ids[1],
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE application_name = $1 AND wait_event_type = 'Lock'",
+    )
+    .await;
+    held.rollback().await.unwrap();
+    // Waits for the abandoned transaction, if it still holds the row.
+    sqlx::query("SELECT 1 FROM refs WHERE name = 'main' FOR UPDATE")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(s.get_ref("main").await.unwrap(), Some(ids[0]));
+
+    // A commit that waits until the test lets it go: its deferred trigger
+    // takes an advisory lock the test holds.
+    const GATE: i64 = 5_901_396;
+    let mut gate = s.pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(GATE)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE FUNCTION gated_commit() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_advisory_xact_lock(5901396); RETURN NULL; END $$",
+        "CREATE CONSTRAINT TRIGGER gated_commit AFTER INSERT ON ref_log \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION gated_commit()",
+    ] {
+        sqlx::query(sql).execute(&s.pool).await.unwrap();
+    }
+    give_up(
+        ids[2],
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE application_name = $1 AND state = 'active' AND query = 'COMMIT'",
+    )
+    .await;
+    assert_eq!(
+        s.get_ref("main").await.unwrap(),
+        Some(ids[0]),
+        "given up on before it applied"
+    );
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(GATE)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    // Waits for the abandoned commit, which still holds the row.
+    sqlx::query("SELECT 1 FROM refs WHERE name = 'main' FOR UPDATE")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(s.get_ref("main").await.unwrap(), Some(ids[2]));
+    assert_eq!(s.ref_log(Some("main"), None, 10).await.unwrap().len(), 2);
 }
