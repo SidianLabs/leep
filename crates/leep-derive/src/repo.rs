@@ -1821,7 +1821,7 @@ impl Repo {
         }
         self.lazy_node(tree)
             .await?
-            .ok_or_else(|| Error::NotFound(format!("tree {tree}")))
+            .ok_or_else(|| Error::missing_tree(tree))
     }
 
     /// [`Repo::read_tree`] of a stored node (or one a land batch attempt
@@ -1928,7 +1928,7 @@ impl Repo {
                     Some(n) => {
                         nodes.insert(t, n);
                     }
-                    None => return Err(Error::NotFound(format!("tree {t}"))),
+                    None => return Err(Error::missing_tree(t)),
                 }
             }
         }
@@ -2067,7 +2067,7 @@ impl Repo {
             None if tree == TreeNode::empty_hash() => TreeView::empty(),
             None => match self.lazy_node(tree).await? {
                 Some(n) => TreeView::parse(Bytes::from(n.encode()))?,
-                None => return Err(Error::NotFound(format!("tree {tree}"))),
+                None => return Err(Error::missing_tree(tree)),
             },
         };
         let view = Arc::new(view);

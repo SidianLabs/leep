@@ -24,26 +24,12 @@ use leep_core::Error;
 const TAG_IMMUTABLE_MARKERS: &[&str] = &["tags are immutable", "is immutable and cannot be moved"];
 
 /// Whether `e` is a tree node, or a content a stored tree names, missing
-/// below a changeset that exists: damage or a lost read on the server, not
-/// an answer about what the client asked for. No route takes a tree hash,
-/// so `tree <hash>` is always internal; a missing changeset, ref, path or
-/// blob the client named reads otherwise and keeps its 404.
+/// below a changeset that exists ([`Error::is_internal_missing`]): a 500,
+/// while a missing changeset, ref, path or blob the client named keeps its
+/// 404.
 pub(crate) fn internal_missing(e: &Error) -> bool {
-    let Error::NotFound(m) = e else {
-        return false;
-    };
-    let hash = |h: &str| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit());
-    if let Some(h) = m.strip_prefix("tree ") {
-        return hash(h);
-    }
-    m.strip_prefix("blob ")
-        .and_then(|r| r.strip_suffix(NAMED_BY_A_TREE))
-        .is_some_and(hash)
+    e.is_internal_missing()
 }
-
-/// Ends the error for a content a stored tree names that the store lacks
-/// (`leep_derive`'s git mapping).
-const NAMED_BY_A_TREE: &str = " named by a stored tree";
 
 /// Text of the error for a land id the ref recorded for another changeset.
 const LAND_ID_REUSED_MARKER: &str = "; use a new land id";
@@ -226,11 +212,8 @@ mod tests {
         assert_eq!(code_of(&Error::NotFound("x".into())), "not_found");
         let h = "ab".repeat(32);
         let nf = |m: String| Error::NotFound(m);
-        assert_eq!(code_of(&nf(format!("tree {h}"))), "internal");
-        assert_eq!(
-            code_of(&nf(format!("blob {h} named by a stored tree"))),
-            "internal"
-        );
+        assert_eq!(code_of(&Error::missing_tree(&h)), "internal");
+        assert_eq!(code_of(&Error::missing_named_blob(&h)), "internal");
         // What a client named keeps its 404.
         for m in [
             format!("blob {h}"),

@@ -252,8 +252,7 @@ impl Repo {
             let data = self.blobs().get_many(&chunk).await?;
             let mut rows = Vec::with_capacity(chunk.len() * 2);
             for (h, d) in chunk.iter().zip(data) {
-                let d =
-                    d.ok_or_else(|| Error::NotFound(format!("blob {h} named by a stored tree")))?;
+                let d = d.ok_or_else(|| Error::missing_named_blob(h))?;
                 let oid = leep_gitobj::blob_id(&d)?;
                 // A blob's reverse row is a function of its key (one content,
                 // one sha1), so racing writers write the same bytes.
