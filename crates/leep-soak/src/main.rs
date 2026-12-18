@@ -9,6 +9,7 @@ mod agent;
 mod api;
 mod cli_agent;
 mod config;
+mod evidence;
 mod invariants;
 mod metrics;
 mod ops;
@@ -178,7 +179,7 @@ fn write_policy(args: &Args, dir: &Path) -> Result<(Identity, Vec<String>)> {
     ))
 }
 
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .expect("bind")
         .local_addr()
@@ -426,6 +427,15 @@ async fn drive(
         .map(|i| i.ops.clone())
         .or(args.token.clone());
     let ops_api = Api::new(sh.clone(), base_url, ops_token.clone(), "ops");
+    if let (Some(srv), Some(st)) = (&server, stores) {
+        let _ = sh.evidence.set(Arc::new(evidence::Ctx {
+            server: srv.clone(),
+            stores: st.clone(),
+            out: out.to_path_buf(),
+            base: ops_api.base().to_string(),
+            token: ops_token.clone(),
+        }));
+    }
     let layout = repo::Layout::new(args.files);
 
     // ---- setup: the repository and the release lineage ----
@@ -476,6 +486,7 @@ async fn drive(
             layout,
             base_url,
             backend,
+            "skipped",
         )
         .await;
     }
@@ -691,25 +702,82 @@ async fn drive(
         .insert("run_secs_x1000", (run_secs * 1000.0) as u64);
 
     // ---- final checks, with the swarm stopped ----
+    // Evidence for a tree violation is taken while the stores are as the run
+    // left them, before the final steps change anything.
+    let pending: Vec<_> = std::mem::take(&mut *sh.evidence_tasks.lock().unwrap());
+    if !pending.is_empty() {
+        eprintln!("waiting for {} evidence captures ...", pending.len());
+        let all = async {
+            for t in pending {
+                let _ = t.await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(600), all)
+            .await
+            .is_err()
+        {
+            eprintln!("evidence captures still running after 10 minutes; going on");
+        }
+    }
+    // Written now and again after the final steps: a job killed while they
+    // run still leaves the swarm's report.
+    finish(
+        args,
+        sh,
+        out,
+        &trends,
+        &gc_runs,
+        &derive_runs,
+        &checker,
+        server.as_deref(),
+        layout,
+        base_url,
+        backend,
+        "pending",
+    )
+    .await?;
     sh.finishing
         .store(true, std::sync::atomic::Ordering::Relaxed);
     sh.stop.store(false, std::sync::atomic::Ordering::Relaxed);
     eprintln!("final checks after {run_secs:.0}s ...");
+    let progress = {
+        let sh = sh.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                if let Some((step, t0)) = sh.final_step.lock().unwrap().clone() {
+                    eprintln!(
+                        "[final] {step}: {:.0}s so far (limit {:?})",
+                        t0.elapsed().as_secs_f64(),
+                        sh.args.final_step_timeout
+                    );
+                }
+            }
+        })
+    };
+    sh.final_step("final check");
+    let limit = args.final_step_timeout;
     let fin = {
         let mut c = checker.lock().await;
-        c.tick(true).await
+        tokio::time::timeout(limit, c.tick(true)).await
     };
-    if let Err(e) = fin {
-        eprintln!("final check did not complete: {e:?}");
+    match fin {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("final check did not complete: {e:?}"),
+        Err(_) => sh.violate(
+            "final_step_timeout",
+            format!("the final check did not finish within {limit:?}"),
+        ),
     }
     if let (Some(st), Some(bins)) = (stores.as_ref(), bin_dir) {
         eprintln!("final verify ...");
-        ops::final_verify(bins, st, sh).await;
+        ops::final_verify(bins, st, sh, out, "final verify").await;
         if args.backup_every().is_some() {
             eprintln!("final backup and restore drill ...");
-            ops::final_restore_drill(bins, st, sh, &out.join("backup")).await;
+            ops::final_restore_drill(bins, st, sh, &out.join("backup"), out).await;
         }
     }
+    progress.abort();
     sh.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     finish(
         args,
@@ -723,6 +791,7 @@ async fn drive(
         layout,
         base_url,
         backend,
+        "done",
     )
     .await
 }
@@ -807,6 +876,7 @@ async fn finish(
     layout: repo::Layout,
     base_url: &str,
     backend: &str,
+    final_steps: &str,
 ) -> Result<bool> {
     let _ = server;
     let c = checker.lock().await;
@@ -822,6 +892,7 @@ async fn finish(
         layout,
         base_url,
         backend,
+        final_steps,
     })?;
     Ok(ok)
 }

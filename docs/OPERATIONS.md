@@ -4229,6 +4229,7 @@ history's depth.
 | `--max-blob-store-ratio`, `--auto-repack-max-age` | 0.9, 2m | Most `leep_blob_store_size_ratio` (blob store bytes over the bytes they hold) in the second half, after the server's first automatic delta repack (not judged if none ran): the repack keeps up (ADR 0101). The second is passed to the server so the repack runs within a short soak |
 | `--baseline`, `--max-regression` | none, 1.5 | Compare p99 and throughput with an earlier `report.json` |
 | `--no-fail-fast` | off | Keep running after the first violation: the agents go on, and so do the invariant rounds, each checking again |
+| `--final-step-timeout` | 20m | Longest each final step may run: the last check, verify, the final backup and its restore. Past it the step is killed, after two stack dumps a minute apart (`eu-stack` or `gdb`, when installed) and `pg_stat_activity` (on Postgres) go to `final-<step>-*`; the run fails with `final_step_timeout` |
 
 **Size `--think` to the machine.** Lands to one ref are replayed one after
 another in the server (in batches, ADR 0032), so a ref takes only as many lands
@@ -4278,6 +4279,13 @@ changing either limit.
 
 ### Reading the report
 
+`summary.txt` and `report.json` are written twice: when the swarm stops,
+with `"result": "pending"` (or `fail`) and `"final_steps": "pending"`, and
+again after the final steps, with `"final_steps": "done"`. A job killed
+during the final steps still leaves the swarm's report; a `pending` result
+means the final steps never finished. While they run, a line every minute
+names the step and how long it has taken.
+
 `summary.txt` is printed at the end and has the lines to read first:
 throughput (lands per second), client land latency (p50, p95, p99, max),
 the server's own view (attempts per land, CAS losses), the workload mix, the
@@ -4306,6 +4314,26 @@ What fails a run, and what to do:
 | `threshold_land_p99`, `threshold_rss_slope`, `threshold_held_growth`, `threshold_rss_ceiling`, `baseline_regression` | A bound on latency, memory growth, memory at the end or a baseline was exceeded |
 | `policy`, `land_rejected`, `release` | Signing and review did not behave: an unsigned or unreviewed land was accepted, or a good one refused |
 | `verify` | `leep-server verify --full --rehash` over the stores after the swarm stopped found a problem: the message names the first ones. Run it by hand on the kept data (see Verify and repair) |
+| `final_step_timeout` | A final step ran past `--final-step-timeout` and was killed. Read the `final-*` stack dumps for where it waited, and `final-*-pg_stat_activity.json` for what the database was doing |
+
+**A missing tree.** When a violation names `tree <hash>` (an answer the
+harness did not expect, a gc that failed), or is a 500 while `server.log`
+reports a missing tree (a 500 shows the client nothing; the newest such
+line is taken, since the log lines carry no request id), the harness saves
+`evidence-tree-<hash12>.json` during the run (at most three trees, written
+as it goes, waited for before the final steps): the violation and the
+server's version; the same request again on the same server and on a
+server started fresh on the same stores (reads only: a land is not sent
+again); whether the blob store has the tree's bytes and what gc recorded
+about it (its rows on Postgres, its lines in `gc.log`); and, from the
+changeset of the request back along first parents to one whose root tree
+is stored, whether a fresh server's listing of each directory on the
+file's path names the tree. Its `verdict` is "read outside its scope, no
+data lost" (a fresh server answers), "gc deleted live data" (the bytes are
+gone, gc recorded them, and a changeset still holds the tree or a fresh
+server fails the same way), "data missing, not by gc as far as the run
+shows", or "unclassified". The fresh servers log to
+`evidence-tree-<hash12>-server-<n>.log`.
 
 A seed replays the workload plan, not the interleaving of threads and
 processes, so a failure usually, but not always, reproduces. Server logs are

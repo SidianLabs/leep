@@ -35,8 +35,9 @@ env:
 jobs:
   soak:
     runs-on: ubuntu-latest
-    # The run, plus the build, setup and final checks.
-    timeout-minutes: 600
+    # Below the hosted runners' 6 hours, so the job ends on our terms and
+    # uploads what it has. The plan step fits the run inside it.
+    timeout-minutes: 355
     services:
       postgres:
         image: postgres:16
@@ -50,11 +51,43 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
+      # eu-stack dumps a final step that runs out of time; leep-soak starts
+      # it beside the stuck process, not above it, hence ptrace_scope 0.
+      - name: Stack dump tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq elfutils
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+      - name: Plan
+        id: plan
+        env:
+          DURATION: ${{ inputs.duration || '30m' }}
+        run: |
+          # Job budget, minutes: build 40, final steps 2 x 20 (each bounded
+          # by --final-step-timeout), evidence 10, margin 10. The swarm gets
+          # the rest; a longer request is shortened, with a warning.
+          job=355 build=40 final_step=20 evidence=10 margin=10
+          max=$(( job - build - 2 * final_step - evidence - margin ))
+          d="$DURATION"
+          case "$d" in
+            *h) mins=$(( ${d%h} * 60 )) ;;
+            *m) mins=${d%m} ;;
+            *s) mins=$(( (${d%s} + 59) / 60 )) ;;
+            *) echo "::error::duration $d: use s, m or h"; exit 1 ;;
+          esac
+          if [ "$mins" -gt "$max" ]; then
+            echo "::warning::duration $d does not fit the ${job}-minute job with its final steps; running ${max}m"
+            d="${max}m"
+          fi
+          echo "duration=$d" >> "$GITHUB_OUTPUT"
+          echo "final_step=${final_step}m" >> "$GITHUB_OUTPUT"
+          echo "soak_minutes=$(( job - build - margin ))" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release -p leep-soak -p leep-server -p leep-cli
       - name: Soak
+        timeout-minutes: ${{ fromJSON(steps.plan.outputs.soak_minutes) }}
         env:
-          DURATION: ${{ inputs.duration || '30m' }}
+          DURATION: ${{ steps.plan.outputs.duration }}
+          FINAL_STEP: ${{ steps.plan.outputs.final_step }}
           AGENTS: ${{ inputs.agents || '50' }}
           THINK: ${{ inputs.think || '10s' }}
           CHAOS: ${{ inputs.chaos && '--chaos' || '' }}
@@ -65,8 +98,10 @@ jobs:
           # secret leep-soak makes for each run.
           ./target/release/leep-soak \
             --duration "$DURATION" --agents "$AGENTS" --think "$THINK" --seed "$SEED" $CHAOS \
-            --out soak-out
-      # The report and the server's log are what a failure is diagnosed from.
+            --final-step-timeout "$FINAL_STEP" --out soak-out
+      # The report and the server's log are what a failure is diagnosed from;
+      # final-* is a final step that ran out of time, evidence-* a missing
+      # tree (docs/OPERATIONS.md, "Soak tests").
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -76,5 +111,7 @@ jobs:
             soak-out/summary.txt
             soak-out/server.log
             soak-out/gc.log
+            soak-out/final-*
+            soak-out/evidence-*
           if-no-files-found: warn
           retention-days: 30

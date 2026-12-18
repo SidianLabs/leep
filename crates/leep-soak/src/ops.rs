@@ -81,6 +81,7 @@ pub fn dir_size(dir: &Path) -> u64 {
     total
 }
 
+#[derive(Clone)]
 pub struct ServerConfig {
     pub bin_dir: PathBuf,
     pub stores: Stores,
@@ -111,6 +112,17 @@ impl Server {
 
     pub fn url(&self) -> String {
         format!("http://127.0.0.1:{}", self.cfg.port)
+    }
+
+    /// Another server on the same stores and settings, on ports of its own,
+    /// logging to `log`: a handle with empty caches.
+    pub fn fresh(&self, log: PathBuf) -> Server {
+        Server::new(ServerConfig {
+            port: crate::free_port(),
+            metrics_port: crate::free_port(),
+            log,
+            ..self.cfg.clone()
+        })
     }
 
     pub fn metrics_url(&self) -> String {
@@ -518,19 +530,24 @@ pub async fn derive_loop(
 /// One `leep-server backup` (ADR 0026) into `dir`; returns the manifest, or
 /// says why not. A backup that exits 1 sealed a snapshot whose check found
 /// problems, which is the violation this exists to catch.
-async fn run_backup(
-    bin_dir: &Path,
-    stores: &Stores,
-    dir: &Path,
-) -> Result<(std::process::Output, Option<serde_json::Value>)> {
-    let out = Command::new(bin_dir.join("leep-server"))
-        .args(["--meta", &stores.meta, "--blobs", &stores.blobs])
+fn backup_command(bin_dir: &Path, stores: &Stores, dir: &Path) -> Command {
+    let mut c = Command::new(bin_dir.join("leep-server"));
+    c.args(["--meta", &stores.meta, "--blobs", &stores.blobs])
         .args(["backup", "--out"])
         .arg(dir)
         .arg("--json")
         .env("RUST_LOG", "warn")
         .stdin(Stdio::null())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    c
+}
+
+async fn run_backup(
+    bin_dir: &Path,
+    stores: &Stores,
+    dir: &Path,
+) -> Result<(std::process::Output, Option<serde_json::Value>)> {
+    let out = backup_command(bin_dir, stores, dir)
         .output()
         .await
         .context("running leep-server backup")?;
@@ -621,19 +638,142 @@ pub async fn backup_loop(
     }
 }
 
+/// How a final step's process ended.
+pub enum Ran {
+    Done(std::process::Output),
+    /// It passed `--final-step-timeout` and was killed, after what it was
+    /// doing was saved; a violation says so.
+    TimedOut,
+}
+
+/// Run a final step's process for at most `--final-step-timeout`. A process
+/// that runs past it is not a pass: before it is killed, two stack dumps a
+/// minute apart (eu-stack or gdb, when either is installed) and
+/// `pg_stat_activity` (on Postgres) go into the out directory, and the run
+/// gets a `final_step_timeout` violation naming them.
+pub async fn run_bounded(
+    mut cmd: Command,
+    what: &str,
+    sh: &Shared,
+    stores: &Stores,
+    out: &Path,
+) -> Result<Ran> {
+    let limit = sh.args.final_step_timeout;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd.spawn().with_context(|| format!("starting {what}"))?;
+    let pid = child.id();
+    let mut wait = Box::pin(child.wait_with_output());
+    tokio::select! {
+        out = &mut wait => Ok(Ran::Done(out.with_context(|| format!("running {what}"))?)),
+        _ = tokio::time::sleep(limit) => {
+            eprintln!("{what} passed {limit:?}; saving what it is doing, then killing it");
+            let saved = hung_evidence(pid, what, stores, out).await;
+            // Dropping the wait drops the child, which kills it.
+            drop(wait);
+            sh.violate(
+                "final_step_timeout",
+                format!(
+                    "{what} did not finish within {limit:?} and was killed; saved: {}",
+                    if saved.is_empty() { "nothing".to_string() } else { saved.join(", ") }
+                ),
+            );
+            Ok(Ran::TimedOut)
+        }
+    }
+}
+
+/// Two stack dumps of `pid` a minute apart, and `pg_stat_activity`, into
+/// the out directory; the names of the files written.
+async fn hung_evidence(pid: Option<u32>, what: &str, stores: &Stores, out: &Path) -> Vec<String> {
+    let slug: String = what
+        .trim_start_matches("final ")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let mut saved = Vec::new();
+    let tool = ["eu-stack", "gdb"].into_iter().find(|t| on_path(t));
+    for n in 1..=2 {
+        if n == 2 {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+        let (Some(pid), Some(tool)) = (pid, tool) else {
+            break;
+        };
+        let pid = pid.to_string();
+        let mut c = Command::new(tool);
+        if tool == "gdb" {
+            c.args(["-p", &pid, "-batch", "-ex", "thread apply all bt"]);
+        } else {
+            c.args(["-p", &pid]);
+        }
+        c.stdin(Stdio::null()).kill_on_drop(true);
+        let text = match tokio::time::timeout(Duration::from_secs(120), c.output()).await {
+            Ok(Ok(o)) => format!(
+                "{tool} -p {pid}: {}\n{}\n{}",
+                o.status,
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            ),
+            Ok(Err(e)) => format!("{tool}: {e}"),
+            Err(_) => format!("{tool} took more than 120s"),
+        };
+        let name = format!("final-{slug}-stack-{n}.txt");
+        if std::fs::write(out.join(&name), text).is_ok() {
+            saved.push(name);
+        }
+    }
+    if tool.is_none() {
+        eprintln!("neither eu-stack nor gdb is installed: no stack dumps of {what}");
+    }
+    if stores.meta.starts_with("postgres") {
+        let name = format!("final-{slug}-pg_stat_activity.json");
+        let rows = crate::pg::activity(&stores.meta)
+            .await
+            .unwrap_or_else(|e| serde_json::json!({ "error": format!("{e:#}") }));
+        if std::fs::write(
+            out.join(&name),
+            serde_json::to_string_pretty(&rows).unwrap_or_default(),
+        )
+        .is_ok()
+        {
+            saved.push(name);
+        }
+    }
+    saved
+}
+
+fn on_path(tool: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
+        .unwrap_or(false)
+}
+
 /// With the swarm stopped: take a last backup, restore it into scratch SQLite
 /// and file stores (whatever the source backend is: a snapshot restores into
 /// either), and verify what came back. Violations are reported under `backup`
 /// and `restore`.
-pub async fn final_restore_drill(bin_dir: &Path, stores: &Stores, sh: &Shared, dir: &Path) {
+pub async fn final_restore_drill(
+    bin_dir: &Path,
+    stores: &Stores,
+    sh: &Shared,
+    dir: &Path,
+    out_dir: &Path,
+) {
     let t0 = Instant::now();
-    let (out, manifest) = match run_backup(bin_dir, stores, dir).await {
-        Ok(r) => r,
+    sh.final_step("final backup");
+    let cmd = backup_command(bin_dir, stores, dir);
+    let out = match run_bounded(cmd, "final backup", sh, stores, out_dir).await {
+        Ok(Ran::Done(o)) => o,
+        Ok(Ran::TimedOut) => return,
         Err(e) => {
             sh.violate("backup", format!("could not run the final backup: {e:#}"));
             return;
         }
     };
+    let manifest: Option<serde_json::Value> = serde_json::from_slice(&out.stdout).ok();
     sh.stats
         .add("backup_millis", t0.elapsed().as_millis() as u64);
     let manifest = match manifest {
@@ -665,20 +805,19 @@ pub async fn final_restore_drill(bin_dir: &Path, stores: &Stores, sh: &Shared, d
     let meta = format!("sqlite://{}?mode=rwc", scratch.join("meta.db").display());
     let blobs = format!("file://{}", scratch.join("blobs").display());
     let t1 = Instant::now();
-    let restored = Command::new(bin_dir.join("leep-server"))
-        .args(["--meta", &meta, "--blobs", &blobs])
+    sh.final_step("restore of the final backup");
+    let mut cmd = Command::new(bin_dir.join("leep-server"));
+    cmd.args(["--meta", &meta, "--blobs", &blobs])
         .args(["restore", "--from"])
         .arg(dir)
         .args(["--rehash", "--json"])
-        .env("RUST_LOG", "warn")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await;
-    let restored = match restored {
-        Ok(o) => o,
+        .env("RUST_LOG", "warn");
+    let restored = match run_bounded(cmd, "restore of the final backup", sh, stores, out_dir).await
+    {
+        Ok(Ran::Done(o)) => o,
+        Ok(Ran::TimedOut) => return,
         Err(e) => {
-            sh.violate("restore", format!("could not run restore: {e}"));
+            sh.violate("restore", format!("could not run restore: {e:#}"));
             return;
         }
     };
@@ -706,6 +845,8 @@ pub async fn final_restore_drill(bin_dir: &Path, stores: &Stores, sh: &Shared, d
             blob_dir: Some(scratch.join("blobs")),
         },
         sh,
+        out_dir,
+        "verify of the restored stores",
     )
     .await;
     // The scratch stores are as large as the soak's; keep them only for --keep-data.
@@ -718,20 +859,24 @@ pub async fn final_restore_drill(bin_dir: &Path, stores: &Stores, sh: &Shared, d
 /// stopped (ADR 0025): everything the run wrote must be reachable, intact and
 /// derived correctly, however many restarts, collects and rebases it took.
 /// Violations are reported under `verify`.
-pub async fn final_verify(bin_dir: &Path, stores: &Stores, sh: &Shared) {
+pub async fn final_verify(
+    bin_dir: &Path,
+    stores: &Stores,
+    sh: &Shared,
+    out_dir: &Path,
+    what: &str,
+) {
     let t0 = Instant::now();
-    let out = Command::new(bin_dir.join("leep-server"))
-        .args(["--meta", &stores.meta, "--blobs", &stores.blobs])
+    sh.final_step(what);
+    let mut cmd = Command::new(bin_dir.join("leep-server"));
+    cmd.args(["--meta", &stores.meta, "--blobs", &stores.blobs])
         .args(["verify", "--full", "--rehash", "--json"])
-        .env("RUST_LOG", "warn")
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await;
-    let out = match out {
-        Ok(o) => o,
+        .env("RUST_LOG", "warn");
+    let out = match run_bounded(cmd, what, sh, stores, out_dir).await {
+        Ok(Ran::Done(o)) => o,
+        Ok(Ran::TimedOut) => return,
         Err(e) => {
-            sh.violate("verify", format!("could not run verify: {e}"));
+            sh.violate("verify", format!("could not run verify: {e:#}"));
             return;
         }
     };

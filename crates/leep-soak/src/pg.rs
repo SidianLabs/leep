@@ -108,6 +108,57 @@ fn replace_db(admin: &str, db: &str) -> String {
     out
 }
 
+/// pid, state, wait event type, wait event, seconds running, query.
+type ActivityRow = (
+    Option<i32>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<f64>,
+    Option<String>,
+);
+
+/// `pg_stat_activity` of the store's database, as JSON rows: what a final
+/// step that ran out of time was waiting on.
+pub async fn activity(url: &str) -> Result<serde_json::Value> {
+    let mut c = PgConnection::connect(url)
+        .await
+        .context("connecting for pg_stat_activity")?;
+    let rows: Vec<ActivityRow> = sqlx::query_as(
+        "SELECT pid, state, wait_event_type, wait_event, \
+             extract(epoch FROM now() - query_start)::float8, left(query, 1000) \
+             FROM pg_stat_activity WHERE datname = current_database() ORDER BY query_start",
+    )
+    .fetch_all(&mut c)
+    .await
+    .context("reading pg_stat_activity")?;
+    Ok(serde_json::Value::Array(
+        rows.into_iter()
+            .map(|(pid, state, wt, w, secs, q)| {
+                serde_json::json!({
+                    "pid": pid, "state": state, "wait_event_type": wt,
+                    "wait_event": w, "running_secs": secs, "query": q,
+                })
+            })
+            .collect(),
+    ))
+}
+
+/// Every `derived` row keyed by `key` (a hash in hex), kind and value in
+/// hex: gc's records of a blob (condemned, rescued, doomed) are keyed by it.
+pub async fn rows_keyed(url: &str, key_hex: &str) -> Result<Vec<(String, String)>> {
+    let mut c = PgConnection::connect(url)
+        .await
+        .context("connecting to read derived rows")?;
+    sqlx::query_as(
+        "SELECT kind, encode(value, 'hex') FROM derived WHERE key = decode($1, 'hex') ORDER BY kind",
+    )
+    .bind(key_hex)
+    .fetch_all(&mut c)
+    .await
+    .context("reading derived rows")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
