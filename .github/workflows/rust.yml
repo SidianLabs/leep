@@ -168,8 +168,10 @@ jobs:
   # operation budgets in `cargo test` are the primary guard; this catches
   # what only a real server and Postgres show. Its own runner, so it adds
   # no time to `test`. The base is a pull request's merge base, or for a
-  # push to main the main it moved from (HEAD^), so a change that landed
-  # without a pull request is still measured. docker builds on the same.
+  # push to main the main it moved from (the push's `before`, so the
+  # landings of one push are measured together; HEAD^ when there is none,
+  # or it is not in the clone), so a change that landed without a pull
+  # request is still measured. docker builds on the same.
   perf:
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
@@ -198,8 +200,12 @@ jobs:
       # The same target directory: dependencies build once for both.
       - name: Build the base
         run: |
+          before="${{ github.event.before }}"
           if [ "${{ github.event_name }}" = pull_request ]; then
             base=$(git merge-base HEAD "origin/${{ github.base_ref }}")
+          elif [ "${{ github.event_name }}" = push ] && [ -n "${before//0/}" ] &&
+            git cat-file -e "$before^{commit}" 2>/dev/null; then
+            base=$before
           else
             base=$(git rev-parse HEAD^)
           fi
