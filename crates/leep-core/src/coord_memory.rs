@@ -1495,24 +1495,42 @@ pub async fn check_notes_contract(store: &dyn CoordStore) {
     };
     assert_eq!(list(closed).await, [a.id]);
 
-    // Concurrent supersessions of one note: one winner, the rest refused
-    // and stored nothing.
+    // Concurrent supersessions of one note: at most one winner, the rest
+    // refused and stored nothing. A loser is told the note is no longer
+    // open (409) or, on a loaded database where it waited out the note
+    // lock, to try again (503); if every writer waited it out, nothing was
+    // stored and the next try wins.
     let target = store
         .add_note(&note("eve", "race/a.rs", "v0"))
         .await
         .unwrap();
-    let tasks = (0..16).map(|i| {
-        let mut n = note("eve", "race/a.rs", &format!("v{}", i + 1));
+    let superseding = |title: &str| {
+        let mut n = note("eve", "race/a.rs", title);
         n.supersedes = Some(target.id);
+        n
+    };
+    let tasks = (0..16).map(|i| {
+        let n = superseding(&format!("v{}", i + 1));
         async move { store.add_note(&n).await }
     });
     let results = futures_util::future::join_all(tasks).await;
-    let won: Vec<&Note> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
-    assert_eq!(won.len(), 1, "one winner");
+    let mut won: Vec<Note> = results
+        .iter()
+        .filter_map(|r| r.as_ref().ok().cloned())
+        .collect();
+    assert!(won.len() <= 1, "one winner at most: {}", won.len());
     for r in &results {
         if let Err(e) = r {
-            assert!(matches!(e, Error::Conflict(_)), "{e}");
+            assert!(
+                matches!(e, Error::Conflict(_))
+                    || matches!(e, Error::Refused { refused, .. }
+                        if *refused == crate::api::REFUSED_NOTE_LOCK),
+                "{e}"
+            );
         }
+    }
+    if won.is_empty() {
+        won.push(store.add_note(&superseding("v17")).await.unwrap());
     }
     let eve = NoteFilter {
         principal: Some("eve".into()),

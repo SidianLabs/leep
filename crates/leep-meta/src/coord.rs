@@ -573,23 +573,41 @@ async fn note_lock(tx: &mut sqlx::Transaction<'_, Postgres>, principal: &str) ->
         .execute(&mut **tx)
         .await
         .map_err(|e| {
-            let timed_out = e
-                .as_database_error()
-                .and_then(|d| d.code())
-                .is_some_and(|c| c == "55P03");
-            if timed_out {
-                Error::Refused {
-                    refused: leep_core::api::REFUSED_NOTE_LOCK,
-                    retry_after_ms: 1000,
-                    message: "another note write of this principal is in progress; nothing was \
-                              written, try again"
-                        .into(),
-                }
+            if lock_timed_out(&e) {
+                note_refused("another note write of this principal is in progress")
             } else {
                 storage(e)
             }
         })?;
     Ok(())
+}
+
+fn lock_timed_out(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|d| d.code())
+        .is_some_and(|c| c == "55P03")
+}
+
+/// A note write refused after waiting [`NOTE_LOCK_TIMEOUT`]: nothing was
+/// written and it is safe to retry.
+fn note_refused(why: &str) -> Error {
+    Error::Refused {
+        refused: leep_core::api::REFUSED_NOTE_LOCK,
+        retry_after_ms: 1000,
+        message: format!("{why}; nothing was written, try again"),
+    }
+}
+
+/// The error of a statement in a transaction under [`note_lock`]: the
+/// lock timeout covers every lock it waits for, so a row another write
+/// holds (a report of the note, another supersession) past it is refused
+/// like the note lock, never reported as a storage failure.
+fn note_err(e: sqlx::Error) -> Error {
+    if lock_timed_out(&e) {
+        note_refused("another write holds this note")
+    } else {
+        storage(e)
+    }
 }
 
 /// How long an events append or bounds read waits for the events lock.
@@ -1019,7 +1037,7 @@ impl CoordStore for PgCoordStore {
             .bind(to_i64(old))
             .fetch_optional(&mut *tx)
             .await
-            .map_err(storage)?;
+            .map_err(note_err)?;
             let found = match &row {
                 Some((p, s)) => Some((p.as_str(), NoteState::parse(s).map_err(storage)?)),
                 None => None,
@@ -1034,7 +1052,7 @@ impl CoordStore for PgCoordStore {
         .bind(to_i64(n.max_open as u64 + 1))
         .fetch_one(&mut *tx)
         .await
-        .map_err(storage)?;
+        .map_err(note_err)?;
         check_open(n, open)?;
         let recent: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM (SELECT 1 FROM notes WHERE repo_id = 1 AND principal = $1 \
@@ -1045,7 +1063,7 @@ impl CoordStore for PgCoordStore {
         .bind(to_i64(n.max_per_hour as u64))
         .fetch_one(&mut *tx)
         .await
-        .map_err(storage)?;
+        .map_err(note_err)?;
         check_rate(n, recent)?;
         let today: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM (SELECT 1 FROM notes WHERE repo_id = 1 AND principal = $1 \
@@ -1056,7 +1074,7 @@ impl CoordStore for PgCoordStore {
         .bind(to_i64(n.max_per_day as u64))
         .fetch_one(&mut *tx)
         .await
-        .map_err(storage)?;
+        .map_err(note_err)?;
         if today as usize >= n.max_per_day {
             return Err(notes_per_day(&n.principal, n.max_per_day));
         }
@@ -1064,7 +1082,7 @@ impl CoordStore for PgCoordStore {
             .build_query_scalar()
             .fetch_one(&mut *tx)
             .await
-            .map_err(storage)?;
+            .map_err(note_err)?;
         if let Some(old) = n.supersedes {
             let done = sqlx::query(
                 "UPDATE notes SET state = 'superseded', superseded_by = $1, \
@@ -1077,7 +1095,7 @@ impl CoordStore for PgCoordStore {
             .bind(&n.principal)
             .execute(&mut *tx)
             .await
-            .map_err(storage)?
+            .map_err(note_err)?
             .rows_affected();
             if done != 1 {
                 return Err(Error::Conflict(format!("note {old} is no longer open")));
@@ -1161,7 +1179,7 @@ impl CoordStore for PgCoordStore {
         .bind(to_i64(*max_per_hour as u64))
         .fetch_one(&mut *tx)
         .await
-        .map_err(storage)?;
+        .map_err(note_err)?;
         if hid as usize >= *max_per_hour {
             return Err(reports_per_hour(by, *max_per_hour));
         }
@@ -1169,7 +1187,7 @@ impl CoordStore for PgCoordStore {
             .build()
             .execute(&mut *tx)
             .await
-            .map_err(storage)?
+            .map_err(note_err)?
             .rows_affected();
         tx.commit().await.map_err(storage)?;
         Ok(n == 1)
