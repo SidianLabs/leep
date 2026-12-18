@@ -710,11 +710,33 @@ impl Client {
         }
     }
 
+    /// The refusal for a request that writes from inside a private
+    /// checkout (`crate::private`). Every request goes through here: through
+    /// [`Client::send`], or [`Client::send_once`] for one sent as built.
+    fn guard(&self, req: &reqwest::blocking::Request) -> Result<()> {
+        let path = req.url().path();
+        let base = reqwest::Url::parse(&self.base)
+            .map(|u| u.path().trim_end_matches('/').to_string())
+            .unwrap_or_default();
+        let path = path.strip_prefix(base.as_str()).unwrap_or(path);
+        crate::private::check_request(req.method(), path)
+    }
+
+    /// One attempt, as built: what callers that read the status themselves
+    /// send, still through [`Client::guard`].
+    fn send_once(&self, req: RequestBuilder) -> Result<Response> {
+        self.usable()?;
+        let (http, built) = req.build_split();
+        let built = built.map_err(|e| CliError::user(format!("bad request: {e}")))?;
+        self.guard(&built)?;
+        http.execute(built).map_err(|e| self.unreachable(e))
+    }
+
     fn send(&self, req: RequestBuilder) -> Result<Response> {
         self.usable()?;
         let (http, built) = self.named(req).build_split();
         let built = built.map_err(|e| CliError::user(format!("bad request: {e}")))?;
-        crate::private::check_request(built.method(), built.url().path())?;
+        self.guard(&built)?;
         // `POST /v1/context` is a query (ADR 0097): sent again on a shed
         // or a rate limit like a search.
         let idempotent = built.method() == reqwest::Method::GET
@@ -871,11 +893,7 @@ impl Client {
     /// `/v1/ready`). A server that cannot be asked is an error, so a client
     /// never mistakes an outage for an old server.
     pub fn server_features(&self) -> Result<Vec<String>> {
-        self.usable()?;
-        let resp = self
-            .named(self.http.get(self.url("/v1/ready")))
-            .send()
-            .map_err(|e| self.unreachable(e))?;
+        let resp = self.send_once(self.named(self.http.get(self.url("/v1/ready"))))?;
         crate::skew::observe(resp.headers());
         match resp.status() {
             StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE => Ok(resp
@@ -1195,7 +1213,7 @@ impl Client {
         let req = self
             .named(self.http.get(self.url("/v1/events")).query(&query))
             .timeout(wait + NOTICE_TIMEOUT);
-        let resp = req.send().map_err(|e| self.unreachable(e))?;
+        let resp = self.send_once(req)?;
         match resp.status() {
             StatusCode::OK => Ok(EventsRead::Page(resp.json().map_err(bad_response)?)),
             StatusCode::GONE => Ok(EventsRead::Expired(resp.json().map_err(bad_response)?)),
@@ -1358,15 +1376,13 @@ impl Client {
 
     /// Compare-and-swap a ref. A lost race (409) is `ok: false`, not an error.
     pub fn cas_ref(&self, name: &str, req: &CasRefRequest) -> Result<CasRefResponse> {
-        self.usable()?;
-        let resp = self
-            .named(
+        let resp = self.send_once(
+            self.named(
                 self.http
                     .post(self.url(&format!("/v1/refs/{}", enc(name))))
                     .json(req),
-            )
-            .send()
-            .map_err(|e| self.unreachable(e))?;
+            ),
+        )?;
         if resp.status().is_success() || resp.status() == StatusCode::CONFLICT {
             return resp.json().map_err(bad_response);
         }

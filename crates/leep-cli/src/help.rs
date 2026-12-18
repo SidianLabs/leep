@@ -284,12 +284,14 @@ before it sends anything: commit, amend, stash (push, apply, pop), merge,
 rebase, cherry-pick, revert, land, sync, creating or deleting a branch or
 tag, switch -c, undo, review verdicts and requests, checks post, session,
 work and note writes, agent spawn and revoke, and a login or `auth agent`
-that has the server issue a token. Reads still work, and still send what
-they ask (a search term, a path) to the server. The mark is the file
-.leep/private.json. It guards against a slip in this checkout, not against
-another client or checkout: a fresh `leep init`, an older leep, or any
-other tool is not stopped. It is the stopgap that private review refs
-(ADR 0130) replace.";
+that has the server issue a token. Behind that list, the client refuses any
+request that writes while the current directory is in a marked checkout, so
+leep-mcp and leep-git started there are stopped too. Reads still work, and
+still send what they ask (a search term, a path) to the server. The mark is
+the file .leep/private.json; a mark in any directory above counts too. It
+stops any Leep program started inside the marked checkout; not one started
+elsewhere, and not another client. It is the stopgap that private review
+refs (ADR 0130) replace.";
 
 pub const UPGRADE: &str = "\
 Examples:

@@ -36,7 +36,7 @@ struct Report<'a> {
     /// Set by `leep private on` (`.leep/private.json`): commands that write
     /// to the server refuse here.
     #[serde(skip_serializing_if = "Option::is_none")]
-    private: Option<crate::private::Private>,
+    private: Option<crate::private::Mark>,
     /// Whether the base is in the target ref's history; `None` when the
     /// server could not be asked or the ref does not exist.
     on_target: Option<bool>,
@@ -163,7 +163,8 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     let stashes = ctx.wc.state.stashes.len();
     let renames = renames(ctx, &st);
     let bisect = crate::bisect::BisectState::load(&ctx.wc.root)?;
-    let private = crate::private::Private::load(&ctx.wc.root)?;
+    let private =
+        crate::private::marked_root(&ctx.wc.root).and_then(|r| crate::private::Private::load(&r));
     if ctx.json {
         print_json(&Report {
             base: ctx.wc.state.base.map(|b| b.to_string()),

@@ -2,7 +2,8 @@
 Status: Proposed
 Date: 2026-12-17
 
-Nothing here is built. It would build on
+Only the stopgap, the private checkout (below), is built; the rest of this
+record is proposed. It would build on
 [0007](0007-token-authentication.md) (tokens),
 [0011](0011-review-service.md) (reviews),
 [0059](0059-unreachable-changeset-gc.md) (changeset gc) and
@@ -265,10 +266,12 @@ which is the part to design.
 
 ## The private checkout is the stopgap this replaces
 `leep private on` marks a checkout so that every command that would write
-to the server refuses there before it sends anything. It guards against a
-slip in that one checkout, not against another client, and it was built so
-that today's way (no commit, diffs by mail) is safer until private refs
-exist. Once they do, the mark can become "this checkout lands only on a
+to the server refuses there before it sends anything, and the client
+refuses any request that writes from a process started inside it, so it
+stops `leep-mcp` and `leep-git` there too. It guards against a slip in that
+checkout, not against a program started elsewhere or another client, and
+it was built so that today's way (no commit, diffs by mail) is safer until
+private refs exist. Once they do, the mark can become "this checkout lands only on a
 private ref".
 
 ## Alternatives considered

@@ -1,12 +1,13 @@
 //! A private checkout (`.leep/private.json`): every command that would write
-//! to the server refuses here before it sends anything, so a slip in this
-//! checkout cannot publish work that must stay off the server. It guards
-//! this checkout only, not another client, and it is the stopgap private
-//! review refs (ADR 0130) replace.
+//! to the server refuses inside it before it sends anything, so a slip there
+//! cannot publish work that must stay off the server. The client checks
+//! every request that writes too, so any Leep program started inside the
+//! checkout (the CLI, `leep-mcp`, `leep-git`) is stopped; one started
+//! elsewhere, or another client, is not. It is the stopgap private review
+//! refs (ADR 0130) replace.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +22,7 @@ use crate::commands::print_json;
 use crate::error::{CliError, Result};
 use crate::state::{atomic_write, DIR};
 
-const FILE: &str = "private.json";
+pub const FILE: &str = "private.json";
 
 /// What `leep private on` records. Not an API: only this CLI reads it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,91 +34,152 @@ pub struct Private {
     pub note: Option<String>,
 }
 
+/// The mark as `leep status` and `leep private` report it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Mark {
+    Set(Private),
+    /// There, but not a mark this version can read: it still guards.
+    Unreadable {
+        unreadable: String,
+    },
+}
+
 fn path(root: &Path) -> PathBuf {
     root.join(DIR).join(FILE)
 }
 
+/// Whether anything is at `path`, a dangling link or a directory included:
+/// whatever is there counts as a mark.
+fn present(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
 impl Private {
-    pub fn load(root: &Path) -> Result<Option<Self>> {
-        match fs::read(path(root)) {
-            Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| {
-                // Unreadable must not mean public.
-                CliError::user(format!(
-                    "bad .leep/{FILE}: {e}; this checkout stays private until \
-                     `leep private off` removes it"
-                ))
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(CliError::user(format!("cannot read .leep/{FILE}: {e}"))),
+    /// The mark in `root`'s `.leep`, if any.
+    pub fn load(root: &Path) -> Option<Mark> {
+        let p = path(root);
+        if !present(&p) {
+            return None;
         }
+        Some(match fs::read(&p) {
+            Ok(b) => match serde_json::from_slice(&b) {
+                Ok(m) => Mark::Set(m),
+                Err(e) => Mark::Unreadable {
+                    unreadable: e.to_string(),
+                },
+            },
+            Err(e) => Mark::Unreadable {
+                unreadable: e.to_string(),
+            },
+        })
     }
 
     pub fn save(&self, root: &Path) -> Result<()> {
         atomic_write(&path(root), &serde_json::to_vec_pretty(self)?)
     }
 
+    /// Removes whatever is at the mark's path, a link or a file.
     pub fn remove(root: &Path) -> Result<()> {
-        match fs::remove_file(path(root)) {
+        let p = path(root);
+        let gone = match fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => fs::remove_dir_all(&p),
+            _ => fs::remove_file(&p),
+        };
+        match gone {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         }
     }
 }
 
-/// The checkout `start` is in, if it is private: the nearest directory
-/// holding `.leep`, as `WorkCopy::discover` finds it, but without reading
-/// its state, so a checkout whose state cannot be read stays guarded.
-pub fn private_root(start: &Path) -> Option<PathBuf> {
-    let start = crate::paths::canonical(start).ok()?;
-    let root = start.ancestors().find(|d| d.join(DIR).is_dir())?;
-    path(root).exists().then(|| root.to_path_buf())
-}
-
-/// The refusal for `what` in a private checkout.
-pub fn refusal(what: &str) -> CliError {
-    CliError::user(format!(
-        "this checkout is private (.leep/{FILE}): `leep {what}` would write to the \
-         server, so it was not sent"
-    ))
-    .with_hint(
-        "`leep private off` clears the mark once the work may be published; reads \
-         still work here",
-    )
-}
-
-/// Set for the whole process once the command runs in a private checkout:
-/// the client then refuses any request that writes, a second line behind
-/// [`writes`] for a path it does not foresee.
-static GUARD: OnceLock<PathBuf> = OnceLock::new();
-
-pub fn arm(root: &Path) {
-    let _ = GUARD.set(root.to_path_buf());
-}
-
-/// The refusal for a request `send` was about to make, if it writes and
-/// the guard is armed.
-pub fn check_request(method: &reqwest::Method, path: &str) -> Result<()> {
-    if GUARD.get().is_some() && request_writes(method, path) {
-        return Err(CliError::user(format!(
-            "this checkout is private (.leep/{FILE}): refused to send {method} {path}, \
-             which writes to the server"
-        ))
-        .with_hint("`leep private off` clears the mark once the work may be published"));
+/// The directories `start` is in, nearest first: its ancestors as given and,
+/// if it resolves, as resolved, so neither a symlinked path nor one that
+/// cannot be resolved lifts a mark.
+fn ancestors(start: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = start.ancestors().map(Path::to_path_buf).collect();
+    if let Ok(real) = crate::paths::canonical(start) {
+        for a in real.ancestors() {
+            if !out.iter().any(|o| o == a) {
+                out.push(a.to_path_buf());
+            }
+        }
     }
-    Ok(())
+    out
 }
 
-/// Whether a request writes, as the server judges it (`needs_write`): any
-/// method but GET and HEAD, except the POSTs that only read.
+/// The nearest directory at or above `start` whose `.leep` holds a mark:
+/// a mark in any ancestor guards, so a `.leep` made inside a marked
+/// checkout does not lift it. `None` when there is none.
+pub fn marked_root(start: &Path) -> Option<PathBuf> {
+    ancestors(start).into_iter().find(|d| present(&path(d)))
+}
+
+/// The nearest directory at or above `start` holding a `.leep` directory,
+/// for `leep private on`; nothing in it is read.
+fn checkout_root(start: &Path) -> Option<PathBuf> {
+    ancestors(start).into_iter().find(|d| d.join(DIR).is_dir())
+}
+
+/// [`marked_root`] of the process's current directory. A current directory
+/// that cannot be read is answered as marked: it cannot be shown not to be.
+pub fn marked_here() -> std::result::Result<Option<PathBuf>, String> {
+    match std::env::current_dir() {
+        Ok(d) => Ok(marked_root(&d)),
+        Err(e) => Err(format!("the current directory cannot be read ({e})")),
+    }
+}
+
+fn shown(root: &Path) -> String {
+    path(root).display().to_string()
+}
+
+/// The refusal for `what` in the checkout marked at `root`.
+pub fn refusal(what: &str, root: &Path) -> CliError {
+    CliError::user(format!(
+        "this checkout is private ({}): `leep {what}` would write to the server, so \
+         it was not sent",
+        shown(root)
+    ))
+    .with_hint(format!(
+        "`leep private off` in {} clears the mark once the work may be published; \
+         reads still work here",
+        root.display()
+    ))
+}
+
+/// The refusal for a request that writes (`method` to `path`, the part of
+/// the URL after the server's own base), if the process runs inside a
+/// marked checkout. Looked up on every such request, not cached, so a mark
+/// set after a long-running program (an MCP server) started still counts.
+pub fn check_request(method: &reqwest::Method, path: &str) -> Result<()> {
+    if !request_writes(method, path) {
+        return Ok(());
+    }
+    let why = match marked_here() {
+        Ok(None) => return Ok(()),
+        Ok(Some(root)) => format!("this checkout is private ({})", shown(&root)),
+        Err(e) => format!("{e}, so it may be in a private checkout"),
+    };
+    Err(CliError::user(format!(
+        "{why}: refused to send {method} {path}, which writes to the server"
+    ))
+    .with_hint("`leep private off` where the mark is clears it once the work may be published"))
+}
+
+/// Whether a request writes, exactly as the server judges it
+/// (`needs_write`): any method but GET and HEAD, except the POSTs that only
+/// read. `path` is the server's path, without the base URL's own prefix.
 pub fn request_writes(method: &reqwest::Method, path: &str) -> bool {
     use reqwest::Method;
-    if *method == Method::GET || *method == Method::HEAD {
-        return false;
+    match *method {
+        Method::GET | Method::HEAD => false,
+        Method::POST => !matches!(
+            path,
+            "/v1/blobs/missing" | "/v1/blobs/batch" | "/v1/context"
+        ),
+        _ => true,
     }
-    let read_post = ["/v1/blobs/missing", "/v1/blobs/batch", "/v1/context"]
-        .iter()
-        .any(|p| path.ends_with(p));
-    !(*method == Method::POST && read_post)
 }
 
 /// The command as typed, if it can write to the server: a changeset or blob,
@@ -253,24 +315,33 @@ pub enum PrivateCmd {
 struct Report<'a> {
     private: bool,
     #[serde(flatten)]
-    mark: Option<&'a Private>,
+    mark: Option<&'a Mark>,
 }
 
-pub fn run(root: &Path, args: &PrivateArgs, json: bool) -> Result<i32> {
+/// `leep private`. Needs only a `.leep` directory, not a readable checkout,
+/// so a broken one can still be marked and cleared.
+pub fn run(here: &Path, args: &PrivateArgs, json: bool) -> Result<i32> {
+    let not_a_checkout = || {
+        CliError::user("not a leep working copy (no .leep found here or in any parent directory)")
+    };
     let mark = match &args.cmd {
         Some(PrivateCmd::On { note }) => {
+            let root = checkout_root(here).ok_or_else(not_a_checkout)?;
             let mark = Private {
                 since: crate::notices::now(),
                 note: note.clone().filter(|n| !n.trim().is_empty()),
             };
-            mark.save(root)?;
-            Some(mark)
+            mark.save(&root)?;
+            Some(Mark::Set(mark))
         }
         Some(PrivateCmd::Off) => {
-            Private::remove(root)?;
-            None
+            // The nearest mark; one further up still guards, and says so.
+            if let Some(root) = marked_root(here) {
+                Private::remove(&root)?;
+            }
+            marked_root(here).and_then(|r| Private::load(&r))
         }
-        None => Private::load(root)?,
+        None => marked_root(here).and_then(|r| Private::load(&r)),
     };
     if json {
         print_json(&Report {
@@ -290,12 +361,15 @@ pub fn run(root: &Path, args: &PrivateArgs, json: bool) -> Result<i32> {
 }
 
 /// The line `leep private` and `leep status` print for a private checkout.
-pub fn status_line(m: &Private) -> String {
-    let note = m
-        .note
-        .as_deref()
-        .map(|n| format!(" ({n})"))
-        .unwrap_or_default();
+pub fn status_line(m: &Mark) -> String {
+    let note = match m {
+        Mark::Set(p) => p
+            .note
+            .as_deref()
+            .map(|n| format!(" ({n})"))
+            .unwrap_or_default(),
+        Mark::Unreadable { unreadable } => format!(" (the mark cannot be read: {unreadable})"),
+    };
     format!(
         "private{note}: commands that write to the server refuse here \
          (`leep private off` clears it)"
@@ -313,7 +387,10 @@ mod tests {
         assert!(!request_writes(&Method::HEAD, "/v1/blobs/x"));
         assert!(!request_writes(&Method::POST, "/v1/blobs/missing"));
         assert!(!request_writes(&Method::POST, "/v1/blobs/batch"));
-        assert!(!request_writes(&Method::POST, "/r/v1/context"));
+        // As the server matches: the whole path, so a ref named like a
+        // read endpoint is still a write.
+        assert!(request_writes(&Method::POST, "/v1/refs/x/v1/context"));
+        assert!(request_writes(&Method::POST, "/v1/refs/x/v1/blobs/missing"));
         assert!(request_writes(&Method::PUT, "/v1/blobs/x"));
         assert!(request_writes(&Method::POST, "/v1/changesets"));
         assert!(request_writes(&Method::POST, "/v1/land"));

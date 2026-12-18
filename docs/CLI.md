@@ -867,23 +867,34 @@ leep private off                              # clear it once the work may be pu
 ```
 
 While the mark is set, every command that would write to the server refuses
-(exit 1) before it connects, and names the mark and `leep private off`:
-`commit`, `amend`, `stash` (push, `apply`, `pop`), `merge`, `rebase`,
-`cherry-pick`, `revert`, `land`, `sync`, creating or deleting a branch or
-tag, `switch -c`, `undo`, review verdicts, `review request` and `cancel`,
-`checks post`, `session start`, `update` and `end`, `work start`, note
-writes, `agent spawn` and `revoke`, and an `auth login` or `auth agent` that
-has the server issue a token. As a second line, the client refuses any
-request that writes (any method but GET and HEAD, except the POSTs that only
-read) for a path the list above did not foresee. `leep status` prints the
-mark first, and `leep --json status` has it as `private`.
+(exit 1) before it connects, and names where the mark is and `leep private
+off`: `commit`, `amend`, `stash` (push, `apply`, `pop`), `merge`, `rebase`,
+`cherry-pick` and `revert` (not their `--abort`), `land`, `sync` (not with
+`--no-rebase`), creating or deleting a branch or tag, `switch -c`, `undo`,
+review verdicts, `review request` and `cancel`, `checks post`, `session
+start`, `update` and `end`, `work start`, note writes, `agent spawn` and
+`revoke`, and an `auth login` or `auth agent` that has the server issue a
+token. `leep status` prints the mark first, and `leep --json status` has it
+as `private`: `{"since": ..., "note": ...}`, or `{"unreadable": "..."}`
+for a mark this version cannot read, which still guards.
 
-Reads still work, and still send what they ask (a search term, a path,
-the context text) to the server. The mark is the file `.leep/private.json`,
-and one that cannot be read counts as set. **It guards against a slip in
-this checkout, not against another client**: a fresh `leep init`, an older
-`leep`, the MCP server or any other tool is not stopped. It is the stopgap
-that private review refs (ADR 0130) replace.
+Behind that list, the client itself refuses any request that writes (any
+method but GET and HEAD, except the POSTs that only read, exactly as the
+server judges a write) while the process's current directory is in a marked
+checkout. It looks for the mark on each such request, so this also stops
+`leep-mcp`, `leep-git` and any other Leep program started inside the
+checkout, including one started before the mark was set.
+
+Reads still work, and still send what they ask (a search term, a path, the
+context text) to the server. The mark is `.leep/private.json` (FORMATS.md);
+anything at that path counts, a file that cannot be read or a dangling link
+included, and a mark in any directory above guards too, so a `.leep` made
+inside a marked checkout does not lift it. `leep private off` removes the
+nearest mark and needs only the `.leep` directory, not a readable checkout.
+**It stops any Leep program started inside the marked checkout; not one
+started elsewhere, and not another client**: a fresh `leep init` elsewhere,
+an older `leep` or any other tool is not stopped. It is the stopgap that
+private review refs (ADR 0130) replace.
 
 ## The base against the target ref
 

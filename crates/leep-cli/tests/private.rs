@@ -200,18 +200,133 @@ fn the_json_shapes() {
     );
 }
 
-/// A mark that cannot be read keeps the checkout private, and `off` still
-/// clears it.
+/// A mark that cannot be read keeps the checkout private, `status` shows
+/// it as set and unreadable, and `off` still clears it, even with the
+/// checkout's own state unreadable.
 #[test]
 fn an_unreadable_mark_still_guards() {
     let wc = Wc::new();
-    std::fs::write(wc.dir.path().join(".leep/private.json"), "not json").unwrap();
+    let mark = wc.dir.path().join(".leep/private.json");
+    std::fs::write(&mark, "not json").unwrap();
     let (url, connections) = counting_server();
     let out = wc.run_at(&url, &["commit", "-m", "x"]);
     assert!(!out.status.success());
     assert_eq!(connections.load(Ordering::SeqCst), 0);
+    let text = ok(&wc.run(&["status"]));
+    assert!(
+        text.starts_with("private (the mark cannot be read:"),
+        "{text}"
+    );
+    let status = wc.json(&["status"]);
+    assert!(status["private"]["unreadable"].is_string(), "{status}");
+    assert_eq!(wc.json(&["private"])["private"], true);
+
+    std::fs::write(wc.dir.path().join(".leep/state.json"), "broken").unwrap();
     ok(&wc.run(&["private", "off"]));
-    assert!(!wc.dir.path().join(".leep/private.json").exists());
+    assert!(!mark.exists());
+}
+
+/// A dangling link where the mark goes is a mark.
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_is_a_mark() {
+    let wc = Wc::new();
+    std::os::unix::fs::symlink(
+        "/nonexistent/leep-mark",
+        wc.dir.path().join(".leep/private.json"),
+    )
+    .unwrap();
+    let (url, connections) = counting_server();
+    let out = wc.run_at(&url, &["commit", "-m", "x"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("this checkout is private"));
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+    ok(&wc.run(&["private", "off"]));
+    assert!(std::fs::symlink_metadata(wc.dir.path().join(".leep/private.json")).is_err());
+}
+
+/// A `.leep` made inside a marked checkout does not lift the mark, and the
+/// refusal names where the mark is.
+#[test]
+fn a_nested_leep_directory_is_still_guarded() {
+    let wc = Wc::new();
+    ok(&wc.run(&["private", "on"]));
+    let sub = wc.dir.path().join("sub");
+    std::fs::create_dir_all(sub.join(".leep")).unwrap();
+    let (url, connections) = counting_server();
+    let out = Command::new(env!("CARGO_BIN_EXE_leep"))
+        .current_dir(&sub)
+        .env("LEEP_CACHE_DIR", wc.cache.path())
+        .env_remove("LEEP_TOKEN")
+        .args(["--server", &url, "commit", "-m", "x"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    let outer = std::fs::canonicalize(wc.dir.path()).unwrap();
+    let named = err.contains(&wc.dir.path().display().to_string())
+        || err.contains(&outer.display().to_string());
+    assert!(named, "{err}");
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
+}
+
+/// Every request leaves through the guarded sends in `Client`: a request
+/// sent another way would skip the check for a private checkout. A new one
+/// must be routed through `Client::send` or `Client::send_once`, or, for a
+/// client of its own, call `private::check_request` and be counted here.
+#[test]
+fn no_request_skips_the_private_check() {
+    let allowed: &[(&str, &str, usize)] = &[
+        // `send` and `send_once` themselves, after `guard`.
+        ("client.rs", ".execute(", 2),
+        // GitHub's device flow and the two Leep writes, which call
+        // `check_request` first, and `GET /v1/auth/config`.
+        ("auth_device.rs", ".send()", 5),
+        // Release downloads, reads only.
+        ("upgrade.rs", ".send()", 1),
+    ];
+    let mut found = Vec::new();
+    let mut dirs = vec![std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src"
+    ))];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            for pat in [".send()", ".execute("] {
+                let n = text.matches(pat).count();
+                if n > 0 {
+                    found.push((name.clone(), pat, n));
+                }
+            }
+        }
+    }
+    found.sort();
+    let mut want: Vec<(String, &str, usize)> = allowed
+        .iter()
+        .map(|(f, p, n)| (f.to_string(), *p, *n))
+        .collect();
+    want.sort();
+    assert_eq!(found, want);
+    let auth = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/commands/auth_device.rs"
+    ))
+    .unwrap();
+    for endpoint in ["/v1/auth/github", "/v1/auth/agent"] {
+        assert!(
+            auth.contains(&format!(
+                "check_request(&reqwest::Method::POST, \"{endpoint}\")"
+            )),
+            "{endpoint}"
+        );
+    }
 }
 
 /// From a subdirectory too.

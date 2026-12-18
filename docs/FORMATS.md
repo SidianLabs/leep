@@ -2383,6 +2383,21 @@ It is a JSON object:
 | `skip` | array of changeset ids | Skipped changesets. |
 | `log` | array of `{op, id, subject}` | Every mark, oldest first, for `bisect log`: `op` is `bad`, `good`, `skip` or `first_bad` (the answer, logged once found), `subject` the first line of the changeset's message. |
 
+## Private checkout mark (new client file, no server change)
+
+`leep private on` writes `.leep/private.json`; `leep private off` removes
+it. While anything is at that path (in this checkout's `.leep` or in any
+directory above it), Leep programs refuse to send a request that writes
+(CLI.md, "A private checkout"). It is not an API and is never sent to the
+server; an older CLI ignores it. It is a JSON object:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `since` | integer | Unix seconds when it was set. |
+| `note` | string, optional | Why, in the setter's words; shown by `leep status`. |
+
+A file that does not parse, or a link to nothing, still counts as set.
+
 Every key but `original_base` and `original_ref` may be absent and defaults
 to empty, so later CLIs can add keys the same way.
 

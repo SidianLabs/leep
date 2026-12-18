@@ -563,17 +563,21 @@ fn run_with(
     focus: &Arc<Mutex<NoticeFocus>>,
     used: &Arc<Mutex<Option<Client>>>,
 ) -> Result<i32> {
-    // First, before any request: a private checkout sends no write.
-    let here = std::env::current_dir()?;
-    if let Some(root) = crate::private::private_root(&here) {
-        if let Some(what) = crate::private::writes(&cli.command) {
-            return Err(crate::private::refusal(what));
+    // First, before any request: a private checkout sends no write. The
+    // client checks each request too (`private::check_request`).
+    if let Some(what) = crate::private::writes(&cli.command) {
+        match crate::private::marked_here() {
+            Ok(None) => {}
+            Ok(Some(root)) => return Err(crate::private::refusal(what, &root)),
+            Err(e) => {
+                return Err(CliError::user(format!(
+                    "{e}, so it may be in a private checkout: `leep {what}` was not sent"
+                )))
+            }
         }
-        crate::private::arm(&root);
     }
     if let Command::Private(args) = &cli.command {
-        let wc = WorkCopy::discover(&here)?;
-        return crate::private::run(&wc.root, args, cli.json);
+        return crate::private::run(&std::env::current_dir()?, args, cli.json);
     }
     if let Command::Keygen(args) = &cli.command {
         return keygen::run(args);
