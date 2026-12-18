@@ -98,8 +98,13 @@ if [ $failed = 1 ]; then
 fi
 
 grep '^LAZY-SWEEP-SITE ' "$LEEP_TEST_SWEEP_LOG" | sed -E 's/.* (scope=[0-9]+ )/\1/' | sort -u > "$out/sites" || true
-awk -f "$data/unlisted.awk" "$data/allow.txt" "$out/sites" > "$out/unlisted"
+awk -v unused="$out/unused" -f "$data/unlisted.awk" "$data/allow.txt" "$out/sites" > "$out/unlisted"
 echo "sites: $(wc -l < "$out/sites") distinct, $(wc -l < "$out/unlisted") not in allow.txt"
+if [ -s "$out/unused" ]; then
+  echo "lines of allow.txt no site used (closed: remove them):"
+  sort "$out/unused" | sed 's/^/  /'
+  failed=1
+fi
 if [ -s "$out/unlisted" ]; then
   echo "sites not in allow.txt (a read outside its walk's scope, or a site to add with why):"
   echo "(the site set can move a little from run to run: run again before adding a line)"

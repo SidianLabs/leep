@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use leep_core::{Changeset, ChangesetId, Hash, Result, TreeNode};
@@ -30,8 +32,21 @@ impl DerivedKind for RootTree {
         // The parent's tree may be unstored (ADR 0069).
         if let Some(p) = cs.parents.first() {
             repo.note_root(*p, base);
+            // Read by a lost node's derivation below, which does not derive
+            // root rows again (`Repo::root_for_lazy`).
+            repo.remember_root(*p, base);
         }
-        let tree = apply_changes(repo, base, &cs.changes).await?;
+        // Under the parent alone, whatever the caller reads under: the
+        // only tree read here is the parent's, and a scope naming this
+        // changeset would send a lost node of it to derive this very row
+        // again (ADR 0069).
+        let tree = match cs.parents.first() {
+            Some(p) => {
+                let apply = apply_changes(repo, base, &cs.changes);
+                Repo::reading_under_scope(Arc::from([*p]), Box::pin(apply)).await?
+            }
+            None => apply_changes(repo, base, &cs.changes).await?,
+        };
         Ok(Bytes::copy_from_slice(tree.as_bytes()))
     }
 }

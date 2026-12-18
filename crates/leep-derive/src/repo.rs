@@ -1334,37 +1334,49 @@ impl Repo {
         // restart, after the checks above found them. A lazy create
         // flushes the contents alone.
         let mut lazily = false;
-        let tree = match lazy_depth {
-            None => apply_changes(self, base, &cs.changes).await?,
-            Some(_) => {
-                let built = build_tree(self, Reads::Repo, base, &cs.changes).await?;
-                // Not exact (ADR 0070): nearly every lazy create misses here.
-                // A loose root is read directly; one in a pack another
-                // process published a moment ago has its whole tree below it
-                // (packs are written whole, roots after their nodes), and
-                // taking it for unstored only makes this tree lazy over
-                // stored nodes, which readers derive alike.
-                if self
-                    .read_tree_stored_with(built.root, false)
-                    .await?
-                    .is_some()
-                {
-                    // A root that is stored must have its whole tree below
-                    // it, and this one may be left from an interrupted
-                    // write: store the tree after all.
-                    lazy_depth = None;
-                    apply_changes(self, base, &cs.changes).await?
-                } else {
-                    let named = named_contents(&cs.changes);
-                    if !named.is_empty() {
-                        self.blobs.flush_blobs(&named).await?;
+        // Under the parent, whose tree this one is built on, which may be
+        // unstored (ADR 0069).
+        let scope: Vec<ChangesetId> = cs.parents.first().copied().into_iter().collect();
+        let tree = Repo::under(
+            &scope,
+            Box::pin(async {
+                Ok::<_, Error>(match lazy_depth {
+                    None => apply_changes(self, base, &cs.changes).await?,
+                    Some(_) => {
+                        let built = build_tree(self, Reads::Repo, base, &cs.changes).await?;
+                        // Not exact (ADR 0070): nearly every lazy create
+                        // misses here. A loose root is read directly; one in
+                        // a pack another process published a moment ago has
+                        // its whole tree below it (packs are written whole,
+                        // roots after their nodes), and taking it for
+                        // unstored only makes this tree lazy over stored
+                        // nodes, which readers derive alike.
+                        if self
+                            .read_tree_stored_with(built.root, false)
+                            .await?
+                            .is_some()
+                        {
+                            // A root that is stored must have its whole
+                            // tree below it, and this one may be left from
+                            // an interrupted write: store the tree after all.
+                            lazy_depth = None;
+                            apply_changes(self, base, &cs.changes).await?
+                        } else {
+                            let named = named_contents(&cs.changes);
+                            if !named.is_empty() {
+                                self.blobs.flush_blobs(&named).await?;
+                            }
+                            lazily = true;
+                            crate::lazy_tree::sweep_shadow(
+                                built.nodes.iter().map(|(h, _, n)| (h, n)),
+                            );
+                            built.root
+                        }
                     }
-                    lazily = true;
-                    crate::lazy_tree::sweep_shadow(built.nodes.iter().map(|(h, _, n)| (h, n)));
-                    built.root
-                }
-            }
-        };
+                })
+            }),
+        )
+        .await?;
 
         let started = std::time::Instant::now();
         let mut parent_generations = Vec::with_capacity(cs.parents.len());
@@ -1654,7 +1666,7 @@ impl Repo {
     }
 
     /// Keep `id`'s root tree for [`Repo::root_tree`], read or computed.
-    fn remember_root(&self, id: ChangesetId, root: Hash) {
+    pub(crate) fn remember_root(&self, id: ChangesetId, root: Hash) {
         if self.root_cache {
             self.ancestry.update(id, |e| e.root = Some(root));
         }

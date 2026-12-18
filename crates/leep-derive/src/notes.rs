@@ -318,8 +318,7 @@ impl Repo {
         }
         if let Some(a) = at.map(str::trim).filter(|a| !a.is_empty()) {
             let id = self.resolve(a).await?;
-            let root = self.root_tree(id).await?;
-            return match self.entry_at(root, path).await? {
+            return match self.entry_of(id, path).await? {
                 Some(e) => Ok((id, Some(e))),
                 None if planned => Ok((id, None)),
                 None => Err(Error::Invalid(format!(
@@ -347,8 +346,7 @@ impl Repo {
             if tried.iter().any(|(t, _)| *t == id) {
                 continue;
             }
-            let root = self.root_tree(id).await?;
-            if let Some(e) = self.entry_at(root, path).await? {
+            if let Some(e) = self.entry_of(id, path).await? {
                 return Ok((id, Some(e)));
             }
             tried.push((id, why));
@@ -614,7 +612,7 @@ impl Repo {
         let until = tokio::time::Instant::now() + SECTION_BOUND;
         let checked = tokio::time::timeout_at(until, async {
             let root = self.root_tree(head).await.ok()?;
-            self.stale_of(Some(root), &n).await
+            self.stale_of(Some((head, root)), &n).await
         })
         .await
         .ok()

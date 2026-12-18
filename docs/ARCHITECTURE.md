@@ -353,7 +353,13 @@ parents iteratively to a stored (or cached) tree, rebuilds each tree up
 the chain in memory with the create's code, checks each against its
 `root_tree` row, and keeps the nodes in a bounded cache (a land batch
 attempt also keeps every node it derived, so a slow-path merge derives the
-land's tree once); reads never store them. GC marks, `gc-unreachable`, `verify` and the pack order walk derived
+land's tree once); reads never store them. Those maps are caches: every
+read of a tree runs under the changesets whose trees it reads
+(`Repo::under`, a task-local list set where a changeset is turned into its
+root and per step of a history walk), and a node whose origin the caches
+dropped is derived from a changeset on that list. A create builds under
+its first parent, and `RootTree` derives under its first parent alone (ADR
+0069 section 5). GC marks, `gc-unreachable`, `verify` and the pack order walk derived
 nodes like stored ones (ADR 0069 section 4).
 
 `root_tree`, `generation`, `skiplist` and `last_merge-v1` are computed
