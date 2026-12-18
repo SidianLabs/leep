@@ -45,6 +45,23 @@ pub const MAX_LAZY_DEPTH: u32 = 8;
 /// under another bound still reads; a run this long means damage.
 pub const MAX_LAZY_CHAIN: usize = 64;
 
+/// Whether a new handle creates trees lazily before any
+/// `with_lazy_create_trees`: in a test build, `LEEP_TEST_LAZY_CREATE=1`
+/// makes every handle of a suite do so, which with
+/// `LEEP_TEST_REQUIRE_SCOPE=1` sweeps the suite for unscoped reads (ADR
+/// 0069 section 5). Tests of eager layouts and read counts fail under it.
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) fn lazy_create_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEEP_TEST_LAZY_CREATE").is_some_and(|v| v != "0"))
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline(always)]
+pub(crate) fn lazy_create_default() -> bool {
+    false
+}
+
 /// How many root tree derivations may nest, each for a row missing above
 /// a present one ([`Repo::root_for_lazy`]).
 pub(crate) const MAX_ROOT_NESTING: usize = 8;
@@ -859,13 +876,20 @@ impl Repo {
     }
 
     /// `id`'s tree nodes the store lacks, children before parents (the root
-    /// last). Empty when its tree is stored (its root node present).
+    /// last). Empty when its tree is stored (its root node present). Read
+    /// under `id`, which can derive any of them again.
     pub(crate) async fn unstored_tree(
         &self,
         id: ChangesetId,
     ) -> Result<Vec<(Hash, Bytes, Arc<TreeNode>)>> {
-        let root = self.root_tree(id).await?;
-        self.unstored_closure(vec![root], &HashMap::new()).await
+        Repo::under(
+            &[id],
+            Box::pin(async {
+                let root = self.root_tree(id).await?;
+                self.unstored_closure(vec![root], &HashMap::new()).await
+            }),
+        )
+        .await
     }
 
     /// Whether the tree with root `root` is stored: one read, none for the

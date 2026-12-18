@@ -788,7 +788,7 @@ impl Repo {
             trees: Arc::default(),
             nodes: Arc::default(),
             lazy: Arc::default(),
-            lazy_create: false,
+            lazy_create: crate::lazy_tree::lazy_create_default(),
             search_trees: Arc::default(),
             skiplists: Arc::default(),
             skip_reads: Arc::default(),

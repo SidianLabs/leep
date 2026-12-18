@@ -21,6 +21,25 @@ use leep_testkit::{is_injected, Fault, FaultPlan, FaultyBlobStore, FaultyMetaSto
 
 use crate::Repo;
 
+/// Poll `done` until it holds, sleeping `step` between polls (virtual time
+/// under a paused clock). Panics after a minute of wall time naming `what`,
+/// so a land that fails before the step a test waits for (an unscoped read
+/// under `LEEP_TEST_REQUIRE_SCOPE`, say) fails the test instead of hanging
+/// the suite.
+pub(crate) async fn wait_until(what: &str, step: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + WALL_LIMIT;
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waited {WALL_LIMIT:?} for {what}"
+        );
+        tokio::time::sleep(step).await;
+    }
+}
+
+/// The wall time a fault test waits for a step before it fails.
+pub(crate) const WALL_LIMIT: Duration = Duration::from_secs(60);
+
 /// Land admission per ref (ADR 0060), in the same sweep.
 #[path = "admission_fault_tests.rs"]
 mod admission;
@@ -2651,7 +2670,12 @@ async fn cancelled_land_whose_batch_commits_later_is_fenced() {
             tokio::time::timeout(Duration::from_secs(1), server.land(b, "main")).await
         })
     };
+    let deadline = std::time::Instant::now() + WALL_LIMIT;
     while w.plan.calls(Op::CasRef) == calls {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the batch never swapped"
+        );
         tokio::task::yield_now().await;
     }
     assert!(land.await.unwrap().is_err(), "the client gave up");
@@ -2662,7 +2686,12 @@ async fn cancelled_land_whose_batch_commits_later_is_fenced() {
         .unwrap();
     crate::changeset_gc::condemn_for_test(clean, &[a, b], 3_000).await;
     // The batch goes on: its next attempt rescues, then lands.
+    let deadline = std::time::Instant::now() + WALL_LIMIT;
     let landed = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the batch never landed"
+        );
         tokio::time::sleep(Duration::from_secs(1)).await;
         let head = w.meta.get_ref("main").await.unwrap().unwrap();
         if head != other {

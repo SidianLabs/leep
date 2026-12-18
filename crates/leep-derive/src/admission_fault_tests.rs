@@ -13,7 +13,9 @@ use leep_core::{ChangesetId, Error, LandId, Lease, MetaStore};
 use leep_testkit::{is_injected, Fault, Op, Rng};
 use tokio::time::Instant;
 
-use super::{assert_lands_kept, assert_ref_log_replays, commit_file, retry, seeds, Agent, World};
+use super::{
+    assert_lands_kept, assert_ref_log_replays, commit_file, retry, seeds, wait_until, Agent, World,
+};
 use crate::land_coord::{Coordinated, Forwarded, LandForward};
 use crate::land_coord_tests::{
     bounded_node, leader, lease_now, net, seed_main, wait_for_leader, world, Fwd, Net, NoForward,
@@ -174,9 +176,10 @@ async fn hold_a_batch(
     w.plan.script(Op::CasRef, swaps + 1, Fault::Delay(hold));
     let r = repo.clone();
     let task = tokio::spawn(async move { r.land(cs, REF).await });
-    while w.plan.calls(Op::CasRef) == swaps {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    wait_until("the held batch's swap", Duration::from_millis(1), || {
+        w.plan.calls(Op::CasRef) != swaps
+    })
+    .await;
     task
 }
 
@@ -193,9 +196,10 @@ async fn queue_lands(
             tokio::spawn(async move { r.land(cs, REF).await })
         })
         .collect();
-    while repo.land_queues.pending(REF) < before + ids.len() {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    wait_until("the lands to queue", Duration::from_millis(1), || {
+        repo.land_queues.pending(REF) >= before + ids.len()
+    })
+    .await;
     tasks
 }
 
@@ -399,9 +403,12 @@ async fn forwarded_land_refused_by_full_leader() {
                 .await
         })
     };
-    while leader.repo.land_queues.batches(REF) == 0 || w.plan.calls(Op::CasRef) == swaps {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    wait_until(
+        "the leader's batch and swap",
+        Duration::from_millis(1),
+        || leader.repo.land_queues.batches(REF) != 0 && w.plan.calls(Op::CasRef) != swaps,
+    )
+    .await;
 
     let fwd = Counting {
         inner: Fwd {
@@ -666,9 +673,10 @@ async fn a_land_cancelled_between_admission_and_enqueue_gives_its_place_back() {
     let r = server.clone();
     let cs = ids[0];
     let stalled = tokio::spawn(async move { r.land(cs, REF).await });
-    while w.plan.calls(Op::GetChangeset) == reads {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
+    wait_until("the stalled read", Duration::from_millis(1), || {
+        w.plan.calls(Op::GetChangeset) != reads
+    })
+    .await;
     assert_eq!(server.land_queues.batches(REF), 1, "the admitted place");
     assert_eq!(server.land_queues.pending(REF), 0, "not queued yet");
 
