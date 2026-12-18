@@ -122,9 +122,26 @@ pub fn write(i: Inputs) -> Result<bool> {
     // ---- trends ----
     let fit = rss_slope(&tr.samples, run_secs, args.rss_min_window_secs as f64);
     let held = held_per_land(&tr.samples, run_secs, args.rss_min_window_secs as f64);
+    // The held slope over time, on its own window; `None` with the reason.
+    let held_slope_min = args.held_slope_min_window_secs as f64;
+    let held_slope = match (held.mib_per_hour, &held.why_not) {
+        (Some(m), _) if held.window_secs >= held_slope_min => Ok(m),
+        (Some(_), _) => Err(format!(
+            "second half {:.0}s; judged from {held_slope_min:.0}s",
+            held.window_secs
+        )),
+        (None, why) => Err(why.clone().unwrap_or_else(|| "no samples".into())),
+    };
     // The bounds the gauges leave out: the blob cache, the pack cache and
-    // the freed memory the malloc trim leaves (64 MiB each by default).
-    let ceiling = rss_ceiling(&tr.samples, run_secs, args.cache_mib as f64 + 64.0 + 64.0);
+    // the 64 MiB of freed memory the malloc trim waits for. That last is
+    // where the next trim starts, above what the previous one could not
+    // give back, not a bound: fragmentation can hold more.
+    let ceiling = rss_ceiling(
+        &tr.samples,
+        run_secs,
+        args.cache_mib as f64 + 64.0 + 64.0,
+        3.0 * args.sample_interval.as_secs_f64(),
+    );
     let server = server_side(&tr.scrapes);
     let first = |f: fn(&crate::metrics::Sample) -> Option<f64>| tr.samples.iter().find_map(f);
     let last = |f: fn(&crate::metrics::Sample) -> Option<f64>| tr.samples.iter().rev().find_map(f);
@@ -209,6 +226,23 @@ pub fn write(i: Inputs) -> Result<bool> {
             }
         }
         _ => thresholds.push(json!({ "name": "server memory outside caches (KiB per land)", "limit": args.max_held_kib_per_land, "value": held.kib_per_land, "pass": true, "note": held.why_not })),
+    }
+    match &held_slope {
+        Ok(m) => {
+            let pass = *m <= args.max_held_mib_h;
+            thresholds.push(json!({ "name": "server memory outside caches (MiB/h)", "limit": args.max_held_mib_h, "value": round2(*m), "pass": pass }));
+            if !pass {
+                push_violation(
+                    sh, run_secs,
+                    "threshold_held_slope",
+                    format!(
+                        "server memory outside its caches grows {m:.1} MiB/h over the second half (limit {}); {:?} to {:?} MiB",
+                        args.max_held_mib_h, held.start_mib, held.end_mib
+                    ),
+                );
+            }
+        }
+        Err(why) => thresholds.push(json!({ "name": "server memory outside caches (MiB/h)", "limit": args.max_held_mib_h, "value": held.mib_per_hour.map(round2), "pass": true, "note": why })),
     }
     if let Some(p) = &tr.pg {
         let pass = p.deadlocks == 0;
@@ -454,6 +488,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 "max_land_p99_ms": limit_ms,
                 "max_rss_slope_mib_h": args.max_rss_slope_mib_h,
                 "max_held_kib_per_land": args.max_held_kib_per_land,
+                "max_held_mib_h": args.max_held_mib_h,
                 "max_rss_over_bounds_mib": args.max_rss_over_bounds_mib,
             },
         },
@@ -589,27 +624,35 @@ pub fn write(i: Inputs) -> Result<bool> {
         cpu_mean.map_or("n/a".into(), |x| format!("{x:.2}")),
         server.cache_hit_ratio.map_or("n/a".into(), |x| format!("{:.0}%", x * 100.0)),
     ));
+    // A memory check that could not run says why, so a soak on a platform
+    // without the gauges (macOS, musl) does not read as a pass on memory.
+    let judged = |ok: bool, why: Option<&str>| {
+        if ok {
+            "judged".to_string()
+        } else {
+            format!("NOT JUDGED: {}", why.unwrap_or("no reason given"))
+        }
+    };
     s.push_str(&format!(
-        "server  outside caches {} -> {} MiB, {} KiB per land over {:.0} lands ({})\n",
+        "server  outside caches {} -> {} MiB, {} KiB per land over {:.0} lands ({}), {} MiB/h ({})\n",
         held.start_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
         held.end_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
         held.kib_per_land
             .map_or("n/a".into(), |x| format!("{x:.2}")),
         held.lands,
-        if held.evaluated {
-            "judged"
-        } else {
-            "not judged"
-        },
+        judged(held.evaluated, held.why_not.as_deref()),
+        held.mib_per_hour.map_or("n/a".into(), |x| format!("{x:.1}")),
+        judged(held_slope.is_ok(), held_slope.as_ref().err().map(String::as_str)),
     ));
     s.push_str(&format!(
-        "server  RSS at the end {} MiB, bounds {} MiB, over by {} MiB (allowance {})\n",
+        "server  RSS at the end {} MiB, bounds {} MiB, over by {} MiB (allowance {}; {})\n",
         ceiling.rss_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
         ceiling
             .bounds_mib
             .map_or("n/a".into(), |x| format!("{x:.0}")),
         ceiling.over_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
         args.max_rss_over_bounds_mib,
+        judged(ceiling.evaluated, ceiling.why_not.as_deref()),
     ));
     s.push_str(&format!(
         "storage  database {} -> {} MiB, blobs {} -> {} MiB; harness RSS {} -> {} MiB\n",

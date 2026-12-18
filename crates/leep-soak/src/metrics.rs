@@ -281,8 +281,11 @@ pub struct RssCeiling {
 }
 
 /// [`RssCeiling`]; `fixed_mib` is the bounds the gauges leave out (the blob
-/// and pack caches, the freed memory malloc may keep).
-pub fn rss_ceiling(samples: &[Sample], run_secs: f64, fixed_mib: f64) -> RssCeiling {
+/// and pack caches, and the 64 MiB of freed memory the malloc trim waits
+/// for, which is a threshold above what the last trim could not give back,
+/// not a bound: fragmentation can hold more). Judged only on a sample at
+/// most `max_age` seconds before the end.
+pub fn rss_ceiling(samples: &[Sample], run_secs: f64, fixed_mib: f64, max_age: f64) -> RssCeiling {
     let mut c = RssCeiling::default();
     let Some(last_inc) = samples.iter().rev().find(|s| s.server_rss_mib.is_some()) else {
         c.why_not = Some("no RSS samples (server pid unknown)".into());
@@ -298,6 +301,14 @@ pub fn rss_ceiling(samples: &[Sample], run_secs: f64, fixed_mib: f64) -> RssCeil
         c.why_not = Some("no cache limit gauges in the server's metrics".into());
         return c;
     };
+    if s.t < run_secs - max_age {
+        c.why_not = Some(format!(
+            "the last sample with RSS and the cache limit gauges is at {:.0}s, \
+             more than {max_age:.0}s before the end ({run_secs:.0}s)",
+            s.t
+        ));
+        return c;
+    }
     let (rss, bounds) = (
         s.server_rss_mib.unwrap(),
         s.server_bound_mib.unwrap() + fixed_mib,
@@ -366,6 +377,9 @@ pub fn held_per_land(samples: &[Sample], run_secs: f64, min_window: f64) -> Held
         fit.kib_per_land = Some(slope);
         fit.r = Some(r);
     }
+    let hours: Vec<f64> = pts.iter().map(|p| p.0 / 3600.0).collect();
+    let mibs: Vec<f64> = pts.iter().map(|p| p.2).collect();
+    fit.mib_per_hour = linear_fit(&hours, &mibs).map(|(slope, _)| slope);
     if fit.window_secs < min_window || fit.lands < 100.0 {
         fit.why_not = Some(format!(
             "{:.0} lands over {:.0}s; reported, not judged under 100 lands or {:.0}s",
@@ -382,6 +396,12 @@ pub struct HeldFit {
     pub evaluated: bool,
     pub why_not: Option<String>,
     pub kib_per_land: Option<f64>,
+    /// The same growth over time. Unlike RSS it leaves out freed memory
+    /// malloc keeps, so a steady leak shows here when the land rate hides
+    /// it per land; judged on its own window ([`Args::held_slope_min_window_secs`]).
+    ///
+    /// [`Args::held_slope_min_window_secs`]: crate::config::Args::held_slope_min_window_secs
+    pub mib_per_hour: Option<f64>,
     pub r: Option<f64>,
     pub samples: usize,
     pub window_secs: f64,
@@ -629,6 +649,29 @@ mod tests {
         assert!(!rss_slope(&samples, 1000.0, 9000.0).evaluated);
     }
 
+    /// Held memory rising 100 MiB an hour at 3 lands a second: both fits.
+    #[test]
+    fn held_growth_is_fitted_per_land_and_per_hour() {
+        let samples: Vec<Sample> = (0..=360)
+            .map(|i| {
+                let t = i as f64 * 10.0;
+                Sample {
+                    t,
+                    incarnation: 1,
+                    lands_total: (t * 3.0) as u64,
+                    server_held_mib: Some(200.0 + 100.0 * t / 3600.0),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let h = held_per_land(&samples, 3600.0, 300.0);
+        assert!(h.evaluated, "{h:?}");
+        assert!((h.mib_per_hour.unwrap() - 100.0).abs() < 0.5, "{h:?}");
+        // 100 MiB over 10,800 lands.
+        let want = 100.0 * 1024.0 / 10_800.0;
+        assert!((h.kib_per_land.unwrap() - want).abs() < 0.1, "{h:?}");
+    }
+
     #[test]
     fn the_ceiling_reads_the_last_sample_of_the_last_incarnation_in_the_run() {
         let sample = |t: f64, incarnation, rss: f64, bound| Sample {
@@ -644,7 +687,7 @@ mod tests {
             sample(30.0, 2, 350.0, None),
             sample(40.0, 2, 999.0, Some(100.0)),
         ];
-        let c = rss_ceiling(&samples, 35.0, 50.0);
+        let c = rss_ceiling(&samples, 35.0, 50.0, 20.0);
         assert!(c.evaluated);
         assert_eq!(
             (c.t, c.rss_mib, c.bounds_mib),
@@ -668,6 +711,10 @@ mod tests {
         assert_eq!(bound_bytes(&m), Some(12.0));
         assert_eq!(bound_bytes(&BTreeMap::new()), None);
         let old = vec![sample(10.0, 1, 900.0, None)];
-        assert!(!rss_ceiling(&old, 35.0, 50.0).evaluated);
+        assert!(!rss_ceiling(&old, 35.0, 50.0, 20.0).evaluated);
+        // The last sample with both is too long before the end: not judged.
+        let c = rss_ceiling(&samples, 35.0, 50.0, 10.0);
+        assert!(!c.evaluated);
+        assert!(c.why_not.unwrap().contains("at 20s"));
     }
 }

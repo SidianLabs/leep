@@ -11,8 +11,11 @@
   part's bound, and the flags for a host with many small repositories.
 - **Tests.** The soak no longer fails on the RSS slope, which measured
   caches filling (`--max-rss-slope-mib-h` still judges it when set). It
-  judges what the server holds outside its bounded caches per land
-  (`--max-held-kib-per-land`) and RSS at the end against the sum of the
-  bounds (`--max-rss-over-bounds-mib`), and runs with a 64 MiB derive cache
-  (`--derive-cache-mib`). With `--no-fail-fast` its checks go on after one
-  fails.
+  judges what the server holds outside its bounded caches, per land
+  (`--max-held-kib-per-land`) and per hour in runs of an hour or more
+  (`--max-held-mib-h`), and RSS at the end against the sum of the bounds
+  (`--max-rss-over-bounds-mib`); a memory check that cannot run (no malloc
+  gauge off Linux with glibc) says "NOT JUDGED" and why in the summary. It
+  runs with a 64 MiB derive cache (`--derive-cache-mib`). With
+  `--no-fail-fast` the invariant rounds also go on after one fails, where
+  they stopped before.

@@ -190,12 +190,24 @@ pub struct Args {
     /// Fail when the server's memory outside its bounded caches grows by
     /// more than this many KiB per acknowledged land over the second half of
     /// the run (`leep_malloc_bytes{state="used"}` less the derive, blob and
-    /// pack caches). Not judged without that gauge; the RSS slope is then
-    /// the only bound.
+    /// pack caches). Not judged without that gauge, which only Linux with
+    /// glibc has; the summary then says "not judged" and why.
     /// A 30-minute run reads 14 to 18 here while caches bounded by entries
     /// fill, an hour-long one 8 to 10.
     #[arg(long, default_value_t = 24.0)]
     pub max_held_kib_per_land: f64,
+    /// Fail when that same memory grows faster than this many MiB per hour
+    /// over the second half: per land, a steady leak hides behind a high
+    /// land rate. Hour-long runs at 50 agents read 110 to 130 MiB/h, nearly
+    /// all of it caches bounded by entries filling and indexes that grow
+    /// with history (OPERATIONS, "Soak tests").
+    #[arg(long, default_value_t = 160.0)]
+    pub max_held_mib_h: f64,
+    /// Shortest second half (seconds) over which `--max-held-mib-h` is
+    /// judged: in a shorter run the caches bounded by entries are still
+    /// filling fast (a 30-minute run reads about 200 MiB/h).
+    #[arg(long, default_value_t = 1800)]
+    pub held_slope_min_window_secs: u64,
     /// Fail when `leep_blob_store_size_ratio` (blob store bytes over the
     /// logical bytes they hold, ADR 0100) exceeds this in the second half of
     /// the run, once the automatic delta repack has run (ADR 0101): it

@@ -2307,7 +2307,7 @@ in brackets shows each part.
 | Repack's base objects | while a repack runs | up to 256 MiB |
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
 | Pack and derived segment indexes, segment profiles | the repository's size | about 40 to 50 B per object or row |
-| Freed memory malloc keeps | `--malloc-trim-bytes` | 64 MiB |
+| Freed memory malloc keeps | `--malloc-trim-bytes` paces the trim; not a bound | 64 MiB above what the last trim could not give back |
 
 The caches fill over hours: the ancestry cache holds 2^19 changesets, and
 the byte-bounded caches fill as reads reach older history. A process that
@@ -2360,7 +2360,9 @@ resident memory with what malloc has handed out, and when more than
 `--malloc-trim-bytes` (64 MiB) is free it calls `malloc_trim`, which gives
 back every free page. Some memory cannot be given back (pages that still
 hold one live object, thread stacks), so after a trim the server waits until
-64 MiB more than that is free. `leep_malloc_trims_total` and
+64 MiB more than that is free. That makes 64 MiB a pace, not a bound: what
+a trim cannot give back is the floor the next one starts from, and
+fragmentation can raise it without limit. `leep_malloc_trims_total` and
 `leep_malloc_trim_seconds` show how often it trims and how long that takes.
 Set `--malloc-trim-bytes 0` to turn it off.
 
@@ -4147,11 +4149,12 @@ history's depth.
 | `--stall-timeout` | 120s | An agent with no progress for this long is a deadlock |
 | `--max-land-p99` | 5s | Client-side p99 of land requests |
 | `--max-rss-slope-mib-h`, `--rss-min-window-secs` | not judged, 300 | The RSS slope over the second half is reported; it fails the run only when this is set. The window is also the shortest the held-memory bound is judged over |
-| `--max-rss-over-bounds-mib` | 384 | Most the server's RSS at the end may exceed its bounded parts: every derive cache's limit and the derived segment indexes from its gauges, plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB the malloc trim leaves. Not judged against a server without the cache limit gauges |
-| `--max-held-kib-per-land` | 24 | Leak bound on what the server holds outside its bounded caches (`leep_malloc_bytes{state="used"}` less the derive, blob and pack caches), per acknowledged land over the second half. Per land because indexes of history grow with it; not judged without the malloc gauge |
+| `--max-rss-over-bounds-mib` | 384 | Most the server's RSS at the end may exceed its bounded parts: every derive cache's limit and the derived segment indexes from its gauges, plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB the malloc trim waits for (a pace, not a bound: fragmentation can hold more). Judged on a sample from the last three sample intervals of the run; not judged against a server without the cache limit gauges, and the summary says so |
+| `--max-held-kib-per-land` | 24 | Leak bound on what the server holds outside its bounded caches (`leep_malloc_bytes{state="used"}` less the derive, blob and pack caches), per acknowledged land over the second half. Per land because indexes of history grow with it. Not judged without the malloc gauge (Linux with glibc only), and the summary says "NOT JUDGED" with the reason |
+| `--max-held-mib-h`, `--held-slope-min-window-secs` | 160, 1800 | The same memory's growth per hour over the second half, judged when that half is at least 30 minutes long. Hour-long runs at 50 agents read 110 to 130 MiB/h |
 | `--max-blob-store-ratio`, `--auto-repack-max-age` | 0.9, 2m | Most `leep_blob_store_size_ratio` (blob store bytes over the bytes they hold) in the second half, after the server's first automatic delta repack (not judged if none ran): the repack keeps up (ADR 0101). The second is passed to the server so the repack runs within a short soak |
 | `--baseline`, `--max-regression` | none, 1.5 | Compare p99 and throughput with an earlier `report.json` |
-| `--no-fail-fast` | off | Keep running after the first violation |
+| `--no-fail-fast` | off | Keep running after the first violation: the agents go on, and so do the invariant rounds, each checking again |
 
 **Size `--think` to the machine.** Lands to one ref are replayed one after
 another in the server (in batches, ADR 0032), so a ref takes only as many lands
@@ -4174,11 +4177,30 @@ history, and those bounded by entries (ancestry, skiplists, the origins of
 unstored trees) over hours to a day. RSS grows while they fill, 225 MiB/h
 in an hour-long run with the default caches and the malloc trim on, and
 the old bound of 64 MiB/h failed every such run without a leak. Two checks
-replace it: memory outside the caches per land (`--max-held-kib-per-land`),
-which a leak moves and caches filling do not, and RSS at the end against the
-sum of the bounds (`--max-rss-over-bounds-mib`), which catches memory the
-caches' own accounting misses. Set `--max-rss-slope-mib-h` to judge the
-slope again, for a run long enough that the caches are full.
+replace it, on memory outside the caches (malloc in use less what the
+caches count, so neither caches filling nor freed memory malloc keeps moves
+it): its growth per land (`--max-held-kib-per-land`) and per hour
+(`--max-held-mib-h`); and RSS at the end against the sum of the bounds
+(`--max-rss-over-bounds-mib`), which catches memory the caches' own
+accounting misses. Set `--max-rss-slope-mib-h` to judge the RSS slope
+again, for a run long enough that the caches are full.
+
+What each catches, for a steady leak at the workflow's load (50 agents,
+about 13,000 lands an hour), from hour-long runs:
+
+| Check | Runs read | Limit | Smallest leak it fails |
+|---|---|---|---|
+| Held per land | 8 to 10 KiB | 24 KiB | about 180 to 200 MiB/h |
+| Held per hour | 110 to 130 MiB/h | 160 MiB/h | about 30 to 50 MiB/h |
+| RSS over the bounds at the end | -20 (default caches) to 270 MiB (`--derive-cache-mib 64`) | 384 MiB | about 115 MiB/h in an hour with the small caches; the leak times the run's length must pass the headroom |
+
+Most of the 110 to 130 MiB/h is caches bounded by entries filling and
+indexes that grow with history (Memory per process). Over a run of hours
+the first part flattens, so the per-hour check gets tighter in effect; but
+the indexes keep growing, and RSS over the bounds with them. A run much
+longer than an hour can therefore approach the 384 MiB allowance without a
+leak. Read `held_fit.mib_per_hour` and `rss_ceiling` in such a run before
+changing either limit.
 
 ### Reading the report
 
