@@ -7,9 +7,10 @@
 //! file or a deletion that does not match is kept as it is and left
 //! unresolved. Either way `leep commit` waits for `leep resolve`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
+use std::path::PathBuf;
 
 use clap::Args;
 use leep_core::api::FileInfo;
@@ -19,7 +20,7 @@ use serde::Serialize;
 use super::{print_json, Ctx};
 use crate::error::{exit, CliError, Result};
 use crate::overlay::{self, Plan, Want};
-use crate::patch::{self, apply_delta, apply_text, BinaryHunk, FilePatch, Fit};
+use crate::patch::{self, apply_delta, apply_text, BinaryHunk, Budget, FilePatch, Fit};
 use crate::status::{read_content, status, Change};
 use leep_core::outln;
 
@@ -31,6 +32,10 @@ pub struct ApplyArgs {
     /// Say what would happen, and write nothing.
     #[arg(long)]
     pub check: bool,
+    /// The most binary content the patch may unpack, in MiB, all files
+    /// together.
+    #[arg(long, value_name = "MIB", default_value_t = patch::DEFAULT_MAX_BINARY_MIB)]
+    pub max_binary_mib: usize,
 }
 
 /// What happens to one file.
@@ -71,13 +76,15 @@ struct Report<'a> {
 pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
     ctx.refuse_in_progress()?;
     let text = read_patch(&args.file)?;
-    let patches = patch::parse(&text)?;
+    let mut budget = Budget::mib(args.max_binary_mib);
+    let patches = patch::parse(&text, &mut budget)?;
     if patches.is_empty() {
         return Err(CliError::user(format!(
             "{} holds no file changes (a unified diff from `leep diff` or `git diff`)",
             args.file
         )));
     }
+    refuse_repeated_paths(&patches)?;
     let Some(base) = ctx.wc.state.base else {
         return Err(CliError::user(
             "the working copy has no base yet; check out a revision first",
@@ -133,7 +140,7 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
     let mut blobs: Vec<(Hash, Vec<u8>)> = Vec::new();
     let mut problems = Vec::new();
     for p in &patches {
-        match plan_file(ctx, p, &mut want, &mut blobs) {
+        match plan_file(ctx, p, &mut want, &mut blobs, &mut budget) {
             Ok(o) => {
                 if o.conflicts > 0 {
                     conflicts.push(o.path.clone());
@@ -144,6 +151,29 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
                 outcomes.push(o);
             }
             Err(e) => problems.push(e.to_string()),
+        }
+        if budget.exceeded() {
+            return Err(CliError::user(format!(
+                "nothing applied: the patch unpacks more than {} MiB of binary content \
+                 (raise it with --max-binary-mib)",
+                budget.limit_mib()
+            )));
+        }
+    }
+    // A file the patch makes may not sit inside another file it makes
+    // (`link` a symbolic link, then `link/x`): the second would be
+    // written through the first.
+    for p in &patches {
+        if let Some(path) = &p.new_path {
+            let mut at = 0;
+            while let Some(i) = path[at..].find('/') {
+                let parent = &path[..at + i];
+                if want.contains_key(parent) {
+                    problems.push(format!("{path}: {parent} is a file, not a directory"));
+                    break;
+                }
+                at += i + 1;
+            }
         }
     }
     if !problems.is_empty() {
@@ -286,9 +316,60 @@ fn read_patch(file: &str) -> Result<String> {
     })
 }
 
+/// Refuse a patch that names one path in two blocks. Each block is worked
+/// out against the file on disk, so a second change to it would silently
+/// replace the first.
+fn refuse_repeated_paths(patches: &[FilePatch]) -> Result<()> {
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for p in patches {
+        let paths: BTreeSet<&str> = p
+            .old_path
+            .iter()
+            .chain(&p.new_path)
+            .map(String::as_str)
+            .collect();
+        for path in paths {
+            if let Some(first) = seen.insert(path, p.line) {
+                return Err(CliError::user(format!(
+                    "{path} is in two file blocks of the patch (lines {first} and {}); \
+                     apply such patches one at a time",
+                    p.line
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Where `path` is, refused when a directory on the way is a symbolic link:
+/// what is behind it is outside the working copy, and nothing there may be
+/// read, written, or reported on.
+fn inside(ctx: &Ctx, path: &str) -> Result<PathBuf> {
+    let mut dir = ctx.wc.root.clone();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            break;
+        }
+        dir.push(part);
+        match fs::symlink_metadata(&dir) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(CliError::user(format!(
+                    "{path}: {} is a symbolic link; leep apply does not read or write \
+                     through one",
+                    dir.strip_prefix(&ctx.wc.root).unwrap_or(&dir).display()
+                )));
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    Ok(ctx.wc.root.join(path))
+}
+
 /// The file at `path` as it is on disk, if there is one.
 fn on_disk(ctx: &Ctx, path: &str) -> Result<Option<(Vec<u8>, FileKind)>> {
-    let abs = ctx.wc.abs(path);
+    let abs = inside(ctx, path)?;
     let md = match fs::symlink_metadata(&abs) {
         Ok(md) => md,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -296,6 +377,12 @@ fn on_disk(ctx: &Ctx, path: &str) -> Result<Option<(Vec<u8>, FileKind)>> {
     };
     if md.is_dir() {
         return Err(CliError::user(format!("{path} is a directory")));
+    }
+    if !md.is_file() && !md.file_type().is_symlink() {
+        // A FIFO or a device would block or never end.
+        return Err(CliError::user(format!(
+            "{path} is not a regular file or a symbolic link"
+        )));
     }
     let kind = if md.file_type().is_symlink() {
         FileKind::Symlink
@@ -337,6 +424,7 @@ fn plan_file(
     p: &FilePatch,
     want: &mut BTreeMap<String, Want>,
     blobs: &mut Vec<(Hash, Vec<u8>)>,
+    budget: &mut Budget,
 ) -> Result<FileOutcome> {
     let name = p.path().to_string();
     if p.binary_without_content {
@@ -347,6 +435,7 @@ fn plan_file(
     }
     for path in p.old_path.iter().chain(&p.new_path) {
         check_path(ctx, p, path)?;
+        inside(ctx, path)?;
     }
     let mut out = FileOutcome {
         path: name.clone(),
@@ -375,7 +464,7 @@ fn plan_file(
         let expected: Option<Vec<u8>> = match &p.binary {
             Some(b) => match &b.reverse {
                 Some(BinaryHunk::Literal(d)) => Some(d.clone()),
-                Some(BinaryHunk::Delta(d)) => apply_delta(&[], d).ok(),
+                Some(BinaryHunk::Delta(d)) => apply_delta(&[], d, budget).ok(),
                 None => None,
             },
             None => Some(patch::whole(&p.hunks).0.into_bytes()),
@@ -414,14 +503,14 @@ fn plan_file(
                     // A reverse delta, when given, must give back the file.
                     match &b.reverse {
                         Some(BinaryHunk::Delta(r))
-                            if apply_delta(d, r).ok().as_deref() != Some(base) =>
+                            if apply_delta(d, r, budget).ok().as_deref() != Some(base) =>
                         {
                             Err("it differs from what the patch changes".into())
                         }
                         _ => Ok(d.clone()),
                     }
                 }
-                (BinaryHunk::Delta(d), _) => apply_delta(base, d)
+                (BinaryHunk::Delta(d), _) => apply_delta(base, d, budget)
                     .map_err(|e| format!("the patch's delta does not fit it ({e})")),
             }
         }

@@ -288,8 +288,10 @@ one that matches nowhere is written between conflict markers with what the
 file holds, what the patch expected and what it wants. A binary file or a
 deletion that does not match what the patch expects is kept as it is. Either
 way the exit code is 5 and `leep commit` waits for `leep resolve`. Any other
-problem (a file missing, a path taken) applies nothing. Nothing is sent to
-the server.";
+problem (a file missing, a path taken, a path outside the working copy or
+behind a symbolic link, a path in two blocks) applies nothing. Binary content
+is unpacked up to --max-binary-mib (256) in all. Nothing is sent to the
+server.";
 
 pub const UPGRADE: &str = "\
 Examples:

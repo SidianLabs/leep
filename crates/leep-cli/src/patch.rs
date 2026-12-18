@@ -10,10 +10,15 @@
 //!   `old mode` / `new mode`, `rename from` / `rename to`, `index`, and
 //!   `GIT binary patch` blocks, literal or delta.
 //!
-//! Text before the first file block (mail headers, a commit message, a
-//! diffstat) is skipped. Applying never guesses: a hunk applies where its
-//! old lines match exactly, at its line or the nearest other place, and
-//! otherwise becomes a conflict with both versions in markers.
+//! Text before the first file block (a diffstat, a note) is skipped; in a
+//! mail everything up to the `---` after the message is. Applying never
+//! guesses: a hunk applies where its old lines match exactly, at its line
+//! or the nearest other place, and otherwise becomes a conflict with both
+//! versions in markers. A hunk with no old lines applies only at its line.
+//!
+//! The patch is untrusted input: sizes it states are charged to a
+//! [`Budget`] before anything is unpacked, and it never decides how much
+//! memory is reserved.
 
 use std::io::Read;
 
@@ -40,6 +45,10 @@ pub struct FilePatch {
     pub line: usize,
     /// Seen `---`/`+++` or a hunk: later headers start a new file.
     has_body: bool,
+    /// The paths come from a `renamed:`, `rename from`/`to` or
+    /// `mode change` line, which name them exactly: a `---`/`+++` pair
+    /// in the block must agree.
+    named: bool,
 }
 
 impl FilePatch {
@@ -82,12 +91,18 @@ pub enum BinaryHunk {
     Delta(Vec<u8>),
 }
 
-fn kind_of_mode(mode: &str) -> Option<FileKind> {
+/// The kind of a git mode. Any other mode (a submodule link `160000`, a
+/// directory, odd permission bits) is refused rather than turned into a
+/// regular file.
+fn kind_of_mode(mode: &str, line: usize, path: &str) -> Result<FileKind> {
     match mode.trim() {
-        "100644" | "100664" => Some(FileKind::Regular),
-        "100755" => Some(FileKind::Executable),
-        "120000" => Some(FileKind::Symlink),
-        _ => None,
+        "100644" => Ok(FileKind::Regular),
+        "100755" => Ok(FileKind::Executable),
+        "120000" => Ok(FileKind::Symlink),
+        m => Err(bad(
+            line,
+            format!("{path}: mode {m} is not one Leep keeps (100644, 100755 or 120000)"),
+        )),
     }
 }
 
@@ -107,6 +122,73 @@ fn kind_of_name(name: &str) -> Option<FileKind> {
         "symlink" => Some(FileKind::Symlink),
         _ => None,
     }
+}
+
+/// The default of `leep apply --max-binary-mib`.
+pub const DEFAULT_MAX_BINARY_MIB: usize = 256;
+
+/// How much binary content one patch may unpack in all: inflated blocks and
+/// delta results. A patch is untrusted input, and a few MB of zlib can
+/// claim gigabytes, so every size it states is charged here before any
+/// memory is used for it.
+#[derive(Clone, Debug)]
+pub struct Budget {
+    left: usize,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl Budget {
+    pub fn mib(mib: usize) -> Self {
+        let limit = mib.saturating_mul(1 << 20);
+        Budget {
+            left: limit,
+            limit,
+            exceeded: false,
+        }
+    }
+
+    /// Charge `n` bytes, or say the limit is passed.
+    pub fn take(&mut self, n: usize) -> std::result::Result<(), String> {
+        if n > self.left {
+            self.exceeded = true;
+            return Err(format!(
+                "the patch unpacks more than {} MiB of binary content \
+                 (raise it with --max-binary-mib)",
+                self.limit >> 20
+            ));
+        }
+        self.left -= n;
+        Ok(())
+    }
+
+    /// Whether a charge was refused: the whole apply stops, whatever the
+    /// caller made of the error.
+    pub fn exceeded(&self) -> bool {
+        self.exceeded
+    }
+
+    pub fn limit_mib(&self) -> usize {
+        self.limit >> 20
+    }
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Budget::mib(DEFAULT_MAX_BINARY_MIB)
+    }
+}
+
+/// A `From <sha> <date>` line: the start of a `git format-patch` mail.
+fn is_mail_start(line: &str) -> bool {
+    line.strip_prefix("From ")
+        .and_then(|r| r.split(' ').next())
+        .is_some_and(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The `A and B` of a `Binary files A and B differ` line.
+fn binary_files(line: &str) -> Option<&str> {
+    line.strip_prefix("Binary files ")?.strip_suffix(" differ")
 }
 
 fn bad(line: usize, what: impl std::fmt::Display) -> CliError {
@@ -141,9 +223,11 @@ fn unquote(s: &str) -> String {
                 b't' => out.push(b'\t'),
                 b'"' => out.push(b'"'),
                 b'\\' => out.push(b'\\'),
-                d @ b'0'..=b'7' if i + 2 < b.len() => {
-                    let oct = &inner[i..i + 3];
-                    out.push(u8::from_str_radix(oct, 8).unwrap_or(d));
+                b'0'..=b'3'
+                    if b.get(i + 1).is_some_and(|c| (b'0'..=b'7').contains(c))
+                        && b.get(i + 2).is_some_and(|c| (b'0'..=b'7').contains(c)) =>
+                {
+                    out.push((b[i] - b'0') * 64 + (b[i + 1] - b'0') * 8 + (b[i + 2] - b'0'));
                     i += 2;
                 }
                 c => out.push(c),
@@ -161,10 +245,12 @@ fn hunk_header(line: &str) -> Option<(usize, usize, usize)> {
     let rest = line.strip_prefix("@@ -")?;
     let (ranges, _) = rest.split_once(" @@")?;
     let (old, new) = ranges.split_once(" +")?;
+    // u32: no file has more lines, and the arithmetic on them cannot wrap.
+    let num = |s: &str| s.parse::<u32>().ok().map(|n| n as usize);
     let range = |r: &str| -> Option<(usize, usize)> {
         match r.split_once(',') {
-            Some((s, n)) => Some((s.parse().ok()?, n.parse().ok()?)),
-            None => Some((r.parse().ok()?, 1)),
+            Some((s, n)) => Some((num(s)?, num(n)?)),
+            None => Some((num(r)?, 1)),
         }
     };
     let (a, b) = range(old)?;
@@ -172,12 +258,19 @@ fn hunk_header(line: &str) -> Option<(usize, usize, usize)> {
     Some((a, b, d))
 }
 
-/// Parse every file block of `text`.
-pub fn parse(text: &str) -> Result<Vec<FilePatch>> {
+/// Parse every file block of `text`, unpacking binary content within
+/// `budget`.
+///
+/// In a `git format-patch` mail the patch starts after the `---` line
+/// that ends the commit message, as `git am` reads it, so a message that
+/// quotes a diff is not taken for one.
+pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut out: Vec<FilePatch> = Vec::new();
     // Whether the last block may still take header lines.
     let mut open = false;
+    // Inside a mail's headers and message, before its `---`.
+    let mut in_message = false;
     let mut i = 0;
     let start = |out: &mut Vec<FilePatch>, line: usize| {
         out.push(FilePatch {
@@ -189,6 +282,17 @@ pub fn parse(text: &str) -> Result<Vec<FilePatch>> {
         let raw = lines[i];
         let line = raw.trim_end_matches('\n').trim_end_matches('\r');
         let n = i + 1;
+        if is_mail_start(line) {
+            in_message = true;
+            open = false;
+            i += 1;
+            continue;
+        }
+        if in_message {
+            in_message = line != "---";
+            i += 1;
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("diff --git ") {
             start(&mut out, n);
             open = true;
@@ -224,6 +328,7 @@ pub fn parse(text: &str) -> Result<Vec<FilePatch>> {
             let p = out.last_mut().unwrap();
             p.old_path = Some(a.to_string());
             p.new_path = Some(b.to_string());
+            p.named = true;
             i += 1;
             continue;
         }
@@ -244,6 +349,7 @@ pub fn parse(text: &str) -> Result<Vec<FilePatch>> {
                 let p = out.last_mut().unwrap();
                 p.old_path = Some(path.to_string());
                 p.new_path = Some(path.to_string());
+                p.named = true;
             }
             open = true;
             let p = out.last_mut().unwrap();
@@ -260,34 +366,40 @@ pub fn parse(text: &str) -> Result<Vec<FilePatch>> {
         if let Some(m) = header("new file mode ") {
             let p = out.last_mut().unwrap();
             p.old_path = None;
-            p.new_kind = kind_of_mode(m);
+            p.new_kind = Some(kind_of_mode(m, n, p.path())?);
             i += 1;
             continue;
         }
         if let Some(m) = header("deleted file mode ") {
             let p = out.last_mut().unwrap();
             p.new_path = None;
-            p.old_kind = kind_of_mode(m);
+            p.old_kind = Some(kind_of_mode(m, n, p.path())?);
             i += 1;
             continue;
         }
         if let Some(m) = header("old mode ") {
-            out.last_mut().unwrap().old_kind = kind_of_mode(m);
+            let p = out.last_mut().unwrap();
+            p.old_kind = Some(kind_of_mode(m, n, p.path())?);
             i += 1;
             continue;
         }
         if let Some(m) = header("new mode ") {
-            out.last_mut().unwrap().new_kind = kind_of_mode(m);
+            let p = out.last_mut().unwrap();
+            p.new_kind = Some(kind_of_mode(m, n, p.path())?);
             i += 1;
             continue;
         }
         if let Some(a) = header("rename from ") {
-            out.last_mut().unwrap().old_path = Some(unquote(a));
+            let p = out.last_mut().unwrap();
+            p.old_path = Some(unquote(a));
+            p.named = true;
             i += 1;
             continue;
         }
         if let Some(b) = header("rename to ") {
-            out.last_mut().unwrap().new_path = Some(unquote(b));
+            let p = out.last_mut().unwrap();
+            p.new_path = Some(unquote(b));
+            p.named = true;
             i += 1;
             continue;
         }
@@ -313,8 +425,22 @@ pub fn parse(text: &str) -> Result<Vec<FilePatch>> {
                 start(&mut out, n);
             }
             let p = out.last_mut().unwrap();
-            p.old_path = old;
-            p.new_path = new;
+            // `/dev/null` on a side is how a new or deleted file is said.
+            let agrees =
+                |said: &Option<String>, named: &Option<String>| said.is_none() || said == named;
+            if reuse && p.named && !(agrees(&old, &p.old_path) && agrees(&new, &p.new_path)) {
+                return Err(bad(
+                    n,
+                    format!(
+                        "the `---`/`+++` lines name other paths than the header at line {}",
+                        p.line
+                    ),
+                ));
+            }
+            if !(reuse && p.named) {
+                p.old_path = old;
+                p.new_path = new;
+            }
             p.has_body = true;
             open = true;
             i += 2;
@@ -322,6 +448,16 @@ pub fn parse(text: &str) -> Result<Vec<FilePatch>> {
         }
         if line.starts_with("@@ -") && open {
             let (a, b, d) = hunk_header(line).ok_or_else(|| bad(n, "a bad hunk header"))?;
+            // Diff tools end their own lines with LF; a CRLF here means
+            // the whole patch was converted on the way (a mail client), and
+            // its lines would match nothing.
+            if raw.ends_with("\r\n") {
+                return Err(bad(
+                    n,
+                    "the patch's line endings were changed to CRLF on the way; \
+                     convert them back (for example with dos2unix) and apply again",
+                ));
+            }
             let p = out.last_mut().unwrap();
             p.has_body = true;
             let mut hunk = Hunk {
@@ -377,6 +513,20 @@ pub fn parse(text: &str) -> Result<Vec<FilePatch>> {
                 no_newline(&mut hunk, last);
                 i += 1;
             }
+            // More hunk lines than the header counts: the patch was cut or
+            // edited by hand, and applying part of a hunk would be wrong.
+            if let Some(l) = lines.get(i) {
+                let t = l.trim_end_matches(['\n', '\r']);
+                let next_file = t.starts_with("--- ")
+                    && lines.get(i + 1).is_some_and(|l| l.starts_with("+++ "));
+                let signature = t == "--" || t == "-- ";
+                if t.starts_with(['+', '-', ' ']) && !next_file && !signature {
+                    return Err(bad(
+                        i + 1,
+                        format!("the hunk at line {n} has more lines than its header counts"),
+                    ));
+                }
+            }
             p.hunks.push(hunk);
             continue;
         }
@@ -385,14 +535,13 @@ pub fn parse(text: &str) -> Result<Vec<FilePatch>> {
             && out.last().is_some_and(|p| {
                 p.hunks.is_empty() && p.binary.is_none() && !p.binary_without_content
             });
-        if line.starts_with("Binary files ") && line.ends_with(" differ") && header_only {
+        let binary_line = binary_files(line);
+        if let (Some(body), true) = (binary_line, header_only) {
             let p = out.last_mut().unwrap();
             p.has_body = true;
             p.binary_without_content = true;
             // leep's form names the paths here; take them when none are set.
-            if let Some((a, b)) =
-                line["Binary files ".len()..line.len() - " differ".len()].split_once(" and ")
-            {
+            if let Some((a, b)) = body.split_once(" and ") {
                 if p.old_path.is_none() && p.new_path.is_none() {
                     p.old_path = header_path(a, "a/");
                     p.new_path = header_path(b, "b/");
@@ -401,9 +550,8 @@ pub fn parse(text: &str) -> Result<Vec<FilePatch>> {
             i += 1;
             continue;
         }
-        if line.starts_with("Binary files ") && line.ends_with(" differ") {
+        if let Some(body) = binary_line {
             // leep without a `---` header first.
-            let body = &line["Binary files ".len()..line.len() - " differ".len()];
             start(&mut out, n);
             open = true;
             let p = out.last_mut().unwrap();
@@ -418,11 +566,11 @@ pub fn parse(text: &str) -> Result<Vec<FilePatch>> {
         }
         if line == "GIT binary patch" && open {
             i += 1;
-            let (forward, next) = binary_hunk(&lines, i)?;
+            let (forward, next) = binary_hunk(&lines, i, budget)?;
             i = next;
             let (reverse, next) = match lines.get(i) {
                 Some(l) if l.starts_with("literal ") || l.starts_with("delta ") => {
-                    let (r, next) = binary_hunk(&lines, i)?;
+                    let (r, next) = binary_hunk(&lines, i, budget)?;
                     (Some(r), next)
                 }
                 _ => (None, i),
@@ -471,7 +619,7 @@ fn no_newline(hunk: &mut Hunk, last: (bool, bool)) {
 
 /// A `literal N` or `delta N` block from line `i`: base85 lines up to a
 /// blank one, zlib inside. Returns the block and the line after it.
-fn binary_hunk(lines: &[&str], mut i: usize) -> Result<(BinaryHunk, usize)> {
+fn binary_hunk(lines: &[&str], mut i: usize, budget: &mut Budget) -> Result<(BinaryHunk, usize)> {
     let head = lines
         .get(i)
         .map(|l| l.trim_end_matches(['\n', '\r']))
@@ -484,6 +632,7 @@ fn binary_hunk(lines: &[&str], mut i: usize) -> Result<(BinaryHunk, usize)> {
         return Err(bad(i + 1, "expected `literal N` or `delta N`"));
     };
     let size: usize = size.parse().map_err(|_| bad(i + 1, "a bad binary size"))?;
+    budget.take(size).map_err(|e| bad(i + 1, e))?;
     let at = i + 1;
     i += 1;
     let mut packed = Vec::new();
@@ -495,10 +644,19 @@ fn binary_hunk(lines: &[&str], mut i: usize) -> Result<(BinaryHunk, usize)> {
         }
         packed.extend(base85_line(l).map_err(|e| bad(i, e))?);
     }
-    let mut data = Vec::with_capacity(size);
+    // Never more than the header's size and one byte: enough to tell the
+    // stream is longer than it says, without inflating the rest.
+    let mut data = Vec::new();
     flate2::read::ZlibDecoder::new(&packed[..])
+        .take(size as u64 + 1)
         .read_to_end(&mut data)
         .map_err(|e| bad(at, format!("binary data does not inflate: {e}")))?;
+    if data.len() > size {
+        return Err(bad(
+            at,
+            format!("binary data is longer than the {size} bytes its header says"),
+        ));
+    }
     if data.len() != size {
         return Err(bad(
             at,
@@ -586,15 +744,15 @@ pub fn literal_block(data: &[u8]) -> String {
 }
 
 fn varint(d: &[u8], at: &mut usize) -> std::result::Result<usize, String> {
-    let mut v: usize = 0;
+    let mut v: u64 = 0;
     let mut shift = 0;
     loop {
         let b = *d.get(*at).ok_or("a delta ends inside its header")?;
         *at += 1;
-        v |= ((b & 0x7f) as usize) << shift;
+        v |= ((b & 0x7f) as u64) << shift;
         shift += 7;
         if b & 0x80 == 0 {
-            return Ok(v);
+            return usize::try_from(v).map_err(|_| "a delta header out of range".into());
         }
         if shift > 56 {
             return Err("a delta header out of range".into());
@@ -602,8 +760,13 @@ fn varint(d: &[u8], at: &mut usize) -> std::result::Result<usize, String> {
     }
 }
 
-/// Apply a git delta to `base`.
-pub fn apply_delta(base: &[u8], delta: &[u8]) -> std::result::Result<Vec<u8>, String> {
+/// Apply a git delta to `base`. Its result is charged to `budget` at the
+/// size the delta states, and the delta may not write a byte past it.
+pub fn apply_delta(
+    base: &[u8],
+    delta: &[u8],
+    budget: &mut Budget,
+) -> std::result::Result<Vec<u8>, String> {
     let mut at = 0;
     let src = varint(delta, &mut at)?;
     if src != base.len() {
@@ -613,7 +776,9 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> std::result::Result<Vec<u8>, St
         ));
     }
     let dst = varint(delta, &mut at)?;
-    let mut out = Vec::with_capacity(dst);
+    budget.take(dst)?;
+    let mut out = Vec::new();
+    let too_long = || format!("the delta makes more than the {dst} bytes its header says");
     while at < delta.len() {
         let op = delta[at];
         at += 1;
@@ -634,12 +799,18 @@ pub fn apply_delta(base: &[u8], delta: &[u8]) -> std::result::Result<Vec<u8>, St
             let piece = base
                 .get(off..off.checked_add(len).ok_or("a copy out of range")?)
                 .ok_or("a delta copies past the end of the file")?;
+            if out.len() + piece.len() > dst {
+                return Err(too_long());
+            }
             out.extend_from_slice(piece);
         } else if op != 0 {
             let n = op as usize;
             let piece = delta
                 .get(at..at + n)
                 .ok_or("a delta ends inside an insert")?;
+            if out.len() + piece.len() > dst {
+                return Err(too_long());
+            }
             out.extend_from_slice(piece);
             at += n;
         } else {
@@ -683,15 +854,19 @@ pub fn apply_text(text: &str, hunks: &[Hunk]) -> (String, Vec<Fit>) {
     // How far the previous hunks moved, so the next is looked for there.
     let mut drift: isize = 0;
     for h in hunks {
-        let want = (h.old_start.max(1) as isize - 1 + drift).max(cursor as isize) as usize;
-        // An empty old side (an insertion at a line) matches anywhere: it
-        // goes after line `old_start`, as unified diffs number it.
-        let want = if h.old.is_empty() {
-            ((h.old_start as isize + drift).max(cursor as isize) as usize).min(lines.len())
+        let (want, found) = if h.old.is_empty() {
+            // An insertion with no context (`diff -U0`) has nothing to be
+            // found by: it goes after line `old_start`, as unified diffs
+            // number it, moved only as far as the hunks before it moved,
+            // and is a conflict when that line is not there.
+            let at = h.old_start as isize + drift;
+            let fits = at >= cursor as isize && at <= lines.len() as isize;
+            let want = (at.max(cursor as isize) as usize).min(lines.len());
+            (want, fits.then_some(want))
         } else {
-            want
+            let want = (h.old_start.max(1) as isize - 1 + drift).max(cursor as isize) as usize;
+            (want, find(&lines, &h.old, cursor, want))
         };
-        let found = find(&lines, &h.old, cursor, want);
         match found {
             Some(at) => {
                 for l in &lines[cursor..at] {
@@ -766,11 +941,9 @@ fn closest(lines: &[&str], old: &[String], from: usize, want: usize) -> Option<u
     best.map(|(_, _, at)| at)
 }
 
-/// The place nearest `want` at or after `from` where `old` matches.
+/// The place nearest `want` at or after `from` where `old` (not empty)
+/// matches.
 fn find(lines: &[&str], old: &[String], from: usize, want: usize) -> Option<usize> {
-    if old.is_empty() {
-        return Some(want.clamp(from, lines.len()));
-    }
     let last = lines.len().checked_sub(old.len())?;
     if from > last {
         return None;
@@ -809,8 +982,12 @@ pub fn whole(hunks: &[Hunk]) -> (String, String) {
 mod tests {
     use super::*;
 
+    fn parse_t(text: &str) -> Result<Vec<FilePatch>> {
+        parse(text, &mut Budget::default())
+    }
+
     fn one(text: &str) -> FilePatch {
-        let mut v = parse(text).unwrap();
+        let mut v = parse_t(text).unwrap();
         assert_eq!(v.len(), 1, "{v:?}");
         v.remove(0)
     }
@@ -818,7 +995,7 @@ mod tests {
     #[test]
     fn reads_a_leep_diff_with_a_rename_and_a_mode_change() {
         let text = "renamed: a.txt -> b.txt (80%)\n--- a/a.txt\n+++ b/b.txt\n@@ -1,2 +1,2 @@\n x\n-y\n+z\nmode change run.sh: regular -> executable\n";
-        let v = parse(text).unwrap();
+        let v = parse_t(text).unwrap();
         assert_eq!(v.len(), 2, "{v:?}");
         assert_eq!(v[0].old_path.as_deref(), Some("a.txt"));
         assert_eq!(v[0].new_path.as_deref(), Some("b.txt"));
@@ -831,9 +1008,10 @@ mod tests {
 
     #[test]
     fn a_mode_change_joins_the_diff_of_its_file() {
-        let v =
-            parse("mode change s: regular -> executable\n--- a/s\n+++ b/s\n@@ -1 +1 @@\n-a\n+b\n")
-                .unwrap();
+        let v = parse_t(
+            "mode change s: regular -> executable\n--- a/s\n+++ b/s\n@@ -1 +1 @@\n-a\n+b\n",
+        )
+        .unwrap();
         assert_eq!(v.len(), 1, "{v:?}");
         assert_eq!(v[0].new_kind, Some(FileKind::Executable));
         assert_eq!(v[0].hunks.len(), 1);
@@ -845,7 +1023,7 @@ mod tests {
 diff --git a/new.sh b/new.sh\nnew file mode 100755\nindex 0000000..e69de29\n--- /dev/null\n+++ b/new.sh\n@@ -0,0 +1 @@\n+echo\n\
 diff --git a/old b/old\ndeleted file mode 100644\nindex 1..0\n--- a/old\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n\
 diff --git a/x y b/z\nsimilarity index 100%\nrename from x y\nrename to z\n-- \n2.40.0\n";
-        let v = parse(text).unwrap();
+        let v = parse_t(text).unwrap();
         assert_eq!(v.len(), 3, "{v:?}");
         assert_eq!(
             (v[0].old_path.as_deref(), v[0].new_path.as_deref()),
@@ -911,8 +1089,11 @@ diff --git a/x y b/z\nsimilarity index 100%\nrename from x y\nrename to z\n-- \n
     fn a_git_delta_copies_and_inserts() {
         // src 5, dst 7: copy 0..3 ("abc"), insert "XY", copy 3..5 ("de").
         let delta = [5u8, 7, 0x91, 0, 3, 2, b'X', b'Y', 0x91, 3, 2];
-        assert_eq!(apply_delta(b"abcde", &delta).unwrap(), b"abcXYde");
-        assert!(apply_delta(b"abcd", &delta).is_err());
+        assert_eq!(
+            apply_delta(b"abcde", &delta, &mut Budget::default()).unwrap(),
+            b"abcXYde"
+        );
+        assert!(apply_delta(b"abcd", &delta, &mut Budget::default()).is_err());
     }
 
     #[test]
@@ -925,7 +1106,7 @@ diff --git a/x y b/z\nsimilarity index 100%\nrename from x y\nrename to z\n-- \n
 
     #[test]
     fn a_binary_line_after_a_text_file_starts_its_own_block() {
-        let v = parse("--- a/t\n+++ b/t\n@@ -1 +1 @@\n-a\n+b\nBinary files a/i and b/i differ\n")
+        let v = parse_t("--- a/t\n+++ b/t\n@@ -1 +1 @@\n-a\n+b\nBinary files a/i and b/i differ\n")
             .unwrap();
         assert_eq!(v.len(), 2, "{v:?}");
         assert!(!v[0].binary_without_content);
@@ -934,6 +1115,232 @@ diff --git a/x y b/z\nsimilarity index 100%\nrename from x y\nrename to z\n-- \n
 
     #[test]
     fn a_short_hunk_is_an_error() {
-        assert!(parse("--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n a\n").is_err());
+        assert!(parse_t("--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n a\n").is_err());
+    }
+
+    /// zlib of `n` zero bytes, as base85 lines.
+    fn packed_zeros(n: usize) -> String {
+        let block = literal_block(&vec![0u8; n]);
+        block.split_once('\n').unwrap().1.to_string()
+    }
+
+    #[test]
+    fn an_inflate_bomb_stops_at_its_stated_size() {
+        // 8 MiB of zeros packs into a few KB; the header claims 10 bytes.
+        let text = format!(
+            "--- a/b\n+++ b/b\nGIT binary patch\nliteral 10\n{}",
+            packed_zeros(8 << 20)
+        );
+        let e = parse_t(&text).unwrap_err().to_string();
+        assert!(e.contains("longer than the 10 bytes"), "{e}");
+    }
+
+    #[test]
+    fn a_stated_size_past_the_budget_is_refused_before_inflating() {
+        for size in ["18446744073709551615", "268435457"] {
+            let text = format!(
+                "--- a/b\n+++ b/b\nGIT binary patch\nliteral {size}\n{}",
+                packed_zeros(4)
+            );
+            let e = parse_t(&text).unwrap_err().to_string();
+            assert!(e.contains("--max-binary-mib"), "{e}");
+        }
+        let text = format!(
+            "--- a/b\n+++ b/b\nGIT binary patch\nliteral 3000000\n{}",
+            packed_zeros(3_000_000)
+        );
+        let e = parse(&text, &mut Budget::mib(2)).unwrap_err().to_string();
+        assert!(e.contains("more than 2 MiB"), "{e}");
+        assert!(parse(&text, &mut Budget::mib(3)).is_ok());
+    }
+
+    #[test]
+    fn a_delta_may_not_write_past_its_stated_size() {
+        // src 4, dst 4, then copies of the whole base, again and again.
+        let mut delta = vec![4u8, 4];
+        for _ in 0..1000 {
+            delta.extend([0x91, 0, 4]);
+        }
+        let e = apply_delta(b"abcd", &delta, &mut Budget::default()).unwrap_err();
+        assert!(e.contains("more than the 4 bytes"), "{e}");
+        // A huge stated size is charged before anything is made.
+        let mut huge = vec![4u8];
+        huge.extend([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]);
+        let e = apply_delta(b"abcd", &huge, &mut Budget::default()).unwrap_err();
+        assert!(e.contains("--max-binary-mib"), "{e}");
+    }
+
+    #[test]
+    fn malformed_deltas_are_errors() {
+        let b = &mut Budget::default();
+        for delta in [
+            &[4u8, 4, 0x91, 2, 4][..],                // copy past the end
+            &[4, 4, 0x9f, 0xff, 0xff, 0xff, 0xff, 1], // offset far out
+            &[4, 4, 0x91, 0],                         // ends inside a copy
+            &[4, 4, 5, b'a'],                         // ends inside an insert
+            &[4, 4, 0],                               // zero opcode
+            &[4],                                     // no dst size
+            &[4, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 1], // varint
+            &[4, 2, 1, b'x'],                         // short of its size
+        ] {
+            assert!(apply_delta(b"abcd", delta, b).is_err(), "{delta:?}");
+        }
+    }
+
+    #[test]
+    fn quoted_paths_are_read_and_odd_ones_do_not_panic() {
+        let p = one("--- \"a/sp\\303\\251cial \\\"q\\\"\"\n+++ \"b/sp\\303\\251cial \\\"q\\\"\"\n@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(p.new_path.as_deref(), Some("spécial \"q\""));
+        for odd in ["\"a/\\1x€\"", "\"a/\\", "\"a/\\7\"", "\"\\777\"", "\"€\\"] {
+            let _ = parse_t(&format!("--- {odd}\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n"));
+        }
+    }
+
+    #[test]
+    fn a_binary_files_line_without_paths_does_not_panic() {
+        assert!(parse_t("Binary files differ\n").unwrap().is_empty());
+        let _ = parse_t("--- a/x\n+++ b/x\nBinary files differ\n");
+    }
+
+    #[test]
+    fn an_insertion_without_context_applies_only_at_its_line() {
+        let p = one("--- a/f\n+++ b/f\n@@ -100,0 +101 @@\n+x\n");
+        let (t, fits) = apply_text("a\nb\nc\n", &p.hunks);
+        assert_eq!(fits, [Fit::Conflict]);
+        assert!(t.starts_with("a\nb\nc\n<<<<<<< working copy\n"), "{t}");
+        let p = one("--- a/f\n+++ b/f\n@@ -3,0 +4 @@\n+x\n");
+        let (t, fits) = apply_text("a\nb\nc\n", &p.hunks);
+        assert_eq!((t.as_str(), fits), ("a\nb\nc\nx\n", vec![Fit::Exact]));
+        // -U0: a change moved by one line carries the insertion after it.
+        let p = one("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+A\n@@ -2,0 +3 @@\n+x\n");
+        let (t, fits) = apply_text("0\na\nb\nc\n", &p.hunks);
+        assert_eq!(fits, [Fit::Moved(1), Fit::Exact]);
+        assert_eq!(t, "0\nA\nb\nx\nc\n");
+    }
+
+    #[test]
+    fn a_hunk_longer_than_its_header_is_an_error() {
+        let e = parse_t("--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n-a\n+b\n-c\n+d\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("more lines than its header counts"), "{e}");
+        // The next file's header and a mail signature are not hunk lines.
+        let v = parse_t("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n-- \n2.40\n").unwrap();
+        assert_eq!(v.len(), 2);
+    }
+
+    #[test]
+    fn a_mail_that_quotes_a_diff_in_its_message_applies_only_its_patch() {
+        let text = "From 0123456789abcdef0123456789abcdef01234567 Mon Sep 17 00:00:00 2001\n\
+From: A <a@example.com>\nSubject: [PATCH] fix\n\nThe old code did this:\n\n\
+diff --git a/evil b/evil\n--- a/evil\n+++ b/evil\n@@ -1 +1 @@\n-x\n+y\n\n\
+---\n f | 2 +-\n 1 file changed\n\n\
+diff --git a/f b/f\nindex 1..2 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n-- \n2.40.0\n\n\
+From 1123456789abcdef0123456789abcdef01234567 Mon Sep 17 00:00:00 2001\n\
+Subject: [PATCH 2/2] more\n\n--- a/q\n+++ b/q\n@@ -1 +1 @@\n-q\n+r\n---\n\
+diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
+        let v = parse_t(text).unwrap();
+        let paths: Vec<&str> = v.iter().map(FilePatch::path).collect();
+        assert_eq!(paths, ["f", "g"]);
+    }
+
+    #[test]
+    fn modes_leep_does_not_keep_are_refused() {
+        for (header, mode) in [
+            ("new file mode 160000", "160000"),
+            ("old mode 100644\nnew mode 104755", "104755"),
+            ("deleted file mode 040000", "040000"),
+            ("new file mode 100664", "100664"),
+        ] {
+            let e = parse_t(&format!("diff --git a/sub b/sub\n{header}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("sub: mode") && e.contains(mode), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_patch_converted_to_crlf_on_the_way_is_refused() {
+        let e = parse_t("--- a/f\r\n+++ b/f\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("CRLF"), "{e}");
+        // CRLF inside the lines of a CRLF file is content.
+        let p = one("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\r\n+b\r\n");
+        assert_eq!(p.hunks[0].new, ["b\r\n"]);
+    }
+
+    #[test]
+    fn hunk_numbers_past_u32_are_refused() {
+        assert!(parse_t("--- a/f\n+++ b/f\n@@ -9223372036854775808 +1 @@\n-a\n+b\n").is_err());
+    }
+
+    /// Truncations and byte changes of valid patches: the parser and the
+    /// appliers may refuse them, never panic.
+    #[test]
+    fn damaged_patches_never_panic() {
+        let seeds = [
+            "renamed: a.txt -> b.txt (80%)\n--- a/a.txt\n+++ b/b.txt\n@@ -1,2 +1,2 @@\n x\n-y\n+z\nmode change run.sh: regular -> executable\n".to_string(),
+            "diff --git a/n b/n\nnew file mode 100755\n--- /dev/null\n+++ b/n\n@@ -0,0 +1,2 @@\n+a\n+b\n\\ No newline at end of file\ndiff --git \"a/q\\303\\251\" \"b/q\\303\\251\"\nrename from \"q\\303\\251\"\nrename to z\n".to_string(),
+            format!(
+                "diff --git a/b.bin b/b.bin\n--- a/b.bin\n+++ b/b.bin\nGIT binary patch\n{}{}Binary files a/x and b/x differ\n",
+                literal_block(b"\0\x01new"),
+                literal_block(b"old")
+            ),
+            "From 0123456789abcdef0123456789abcdef01234567 Mon\nSubject: x\n\nmsg\n---\n f | 1\n\n--- a/f\n+++ b/f\n@@ -2,3 +2,0 @@\n-a\n-b\n-c\n@@ -9,0 +7 @@\n+d\n-- \n".to_string(),
+        ];
+        let base = "x\ny\na\nb\nc\nd\ne\nf\ng\nh\n";
+        let try_one = |bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes);
+            if let Ok(v) = parse_t(&text) {
+                for p in v {
+                    let _ = apply_text(base, &p.hunks);
+                    let _ = apply_text("", &p.hunks);
+                    if let Some(b) = &p.binary {
+                        for h in std::iter::once(&b.forward).chain(&b.reverse) {
+                            if let BinaryHunk::Delta(d) = h {
+                                let _ = apply_delta(b"old", d, &mut Budget::default());
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        let mut rng: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for seed in &seeds {
+            let b = seed.as_bytes();
+            for cut in 0..=b.len() {
+                try_one(&b[..cut]);
+                try_one(&b[cut..]);
+            }
+            for _ in 0..3000 {
+                let mut m = b.to_vec();
+                for _ in 0..1 + next() % 3 {
+                    let at = (next() as usize) % m.len();
+                    m[at] = match next() % 6 {
+                        0 => b'\n',
+                        1 => b'\\',
+                        2 => b'"',
+                        3 => b'0' + (next() % 10) as u8,
+                        4 => m[at] ^ 0x80,
+                        _ => next() as u8,
+                    };
+                }
+                try_one(&m);
+            }
+        }
+        // Random deltas against a small base.
+        for _ in 0..20000 {
+            let n = (next() % 24) as usize;
+            let mut d = vec![3u8];
+            d.extend((0..n).map(|_| next() as u8));
+            let _ = apply_delta(b"old", &d, &mut Budget::mib(1));
+        }
     }
 }

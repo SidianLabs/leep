@@ -50,6 +50,10 @@ impl<'a> Wc<'a> {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.cmd(args).output().unwrap()
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_leep"));
         for (k, _) in std::env::vars() {
             if k.starts_with("LEEP_") {
@@ -60,9 +64,18 @@ impl<'a> Wc<'a> {
             .env("LEEP_CACHE_DIR", self.cache.path())
             .arg("--server")
             .arg(&self.mock.url)
-            .args(args)
-            .output()
-            .unwrap()
+            .args(args);
+        c
+    }
+
+    /// `leep apply` of `text`, with `extra` arguments before the file.
+    fn apply(&self, text: &str, extra: &[&str]) -> Output {
+        let f = tempfile::NamedTempFile::new().unwrap();
+        fs::write(f.path(), text).unwrap();
+        let mut args = vec!["apply"];
+        args.extend(extra);
+        args.push(f.path().to_str().unwrap());
+        self.run(&args)
     }
 
     fn path(&self, p: &str) -> std::path::PathBuf {
@@ -102,7 +115,10 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, (Vec<u8>, bool)>) {
         if rel == ".leep" || rel == ".git" {
             continue;
         }
-        if p.is_dir() {
+        if fs::symlink_metadata(&p).unwrap().file_type().is_symlink() {
+            let target = fs::read_link(&p).unwrap();
+            out.insert(rel, (target.to_string_lossy().as_bytes().to_vec(), false));
+        } else if p.is_dir() {
             walk(root, &p, out);
         } else {
             out.insert(rel, (fs::read(&p).unwrap(), executable(&p)));
@@ -311,4 +327,246 @@ fn a_git_patch_applies() {
         t.into_iter().map(|(p, (b, _))| (p, b)).collect()
     };
     assert_eq!(strip(b.tree()), strip(want));
+}
+
+fn refused(out: &Output) -> String {
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// A new file `path` holding `x`.
+fn adds(path: &str) -> String {
+    format!("--- /dev/null\n+++ b/{path}\n@@ -0,0 +1 @@\n+x\n")
+}
+
+#[test]
+fn paths_out_of_the_checkout_or_into_its_metadata_are_refused() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    let before = b.tree();
+    let state = fs::read(b.path(".leep/state.json")).unwrap();
+    for path in [
+        "../outside",
+        "src/../../outside",
+        "/tmp/outside",
+        ".leep/state.json",
+        ".leep/x",
+        ".git/config",
+        "src/.git/hooks/pre-commit",
+    ] {
+        let err = refused(&b.apply(&adds(path), &[]));
+        assert!(!err.contains("panicked"), "{err}");
+        // As the old side of a change and of a rename, too.
+        let change = format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n");
+        refused(&b.apply(&change, &[]));
+        refused(&b.apply(&format!("renamed: a.txt -> {path} (100%)\n"), &[]));
+        refused(&b.apply(&format!("renamed: {path} -> z.txt (100%)\n"), &[]));
+    }
+    assert_eq!(b.tree(), before);
+    assert_eq!(fs::read(b.path(".leep/state.json")).unwrap(), state);
+    assert!(!b.dir.path().parent().unwrap().join("outside").exists());
+}
+
+/// Runs `leep apply` and fails the test, rather than hanging it, when it
+/// does not finish.
+#[cfg(unix)]
+fn apply_within(b: &Wc, text: &str, secs: u64) -> Output {
+    let f = tempfile::NamedTempFile::new().unwrap();
+    fs::write(f.path(), text).unwrap();
+    let mut child = b
+        .cmd(&["apply", f.path().to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed().as_secs() > secs {
+            child.kill().unwrap();
+            panic!("leep apply did not finish in {secs}s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn nothing_is_read_or_written_through_a_symlinked_directory() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("secret"), "s\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), b.path("link")).unwrap();
+    std::os::unix::fs::symlink("/dev", b.path("dev")).unwrap();
+    let before = b.tree();
+    for text in [
+        "--- a/link/secret\n+++ b/link/secret\n@@ -1 +1 @@\n-s\n+t\n".to_string(),
+        "--- a/link/secret\n+++ /dev/null\n@@ -1 +0,0 @@\n-s\n".to_string(),
+        adds("link/secret"),
+        adds("link/new"),
+        "renamed: a.txt -> link/new (100%)\n".to_string(),
+        // Reading these would block or never end.
+        "--- a/dev/zero\n+++ b/dev/zero\n@@ -1 +1 @@\n-a\n+b\n".to_string(),
+        "--- a/dev/stdin\n+++ b/dev/stdin\n@@ -1 +1 @@\n-a\n+b\n".to_string(),
+    ] {
+        let err = refused(&apply_within(&b, &text, 20));
+        assert!(err.contains("is a symbolic link"), "{text}: {err}");
+        // Nothing about what is behind the link comes back.
+        assert!(
+            !err.contains("already exists") && !err.contains("differs"),
+            "{err}"
+        );
+    }
+    assert_eq!(b.tree(), before);
+    let names: Vec<_> = fs::read_dir(outside.path()).unwrap().collect();
+    assert_eq!(names.len(), 1);
+    assert_eq!(fs::read(outside.path().join("secret")).unwrap(), b"s\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_the_patch_makes_is_not_written_through() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().to_str().unwrap();
+    let link = format!(
+        "diff --git a/link b/link\nnew file mode 120000\n--- /dev/null\n+++ b/link\n\
+@@ -0,0 +1 @@\n+{target}\n\\ No newline at end of file\n"
+    );
+    let before = b.tree();
+    for text in [
+        format!("{link}{}", adds("link/x")),
+        format!("{}{link}", adds("link/x")),
+    ] {
+        let err = refused(&b.apply(&text, &[]));
+        assert!(err.contains("link is a file, not a directory"), "{err}");
+    }
+    assert_eq!(b.tree(), before);
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_in_the_working_copy_is_refused_not_read() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    let made = Command::new("mkfifo").arg(b.path("pipe")).status();
+    if !made.is_ok_and(|s| s.success()) {
+        eprintln!("skipped: no mkfifo");
+        return;
+    }
+    let text = "--- a/pipe\n+++ b/pipe\n@@ -1 +1 @@\n-a\n+b\n";
+    let err = refused(&apply_within(&b, text, 20));
+    assert!(err.contains("not a regular file"), "{err}");
+}
+
+#[test]
+fn a_path_in_two_blocks_is_refused() {
+    let mock = seeded();
+    let a = Wc::new(&mock);
+    let b = Wc::new(&mock);
+    a.write("a.txt", b"ONE\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    let first = ok(&a.run(&["diff"]));
+    // A second patch made on top of the first, as `cat p1 p2` joins them.
+    let second = "--- a/a.txt\n+++ b/a.txt\n@@ -7 +7 @@\n-seven\n+SEVEN\n";
+    let before = b.tree();
+    let err = refused(&b.apply(&format!("{first}{second}"), &[]));
+    assert!(err.contains("a.txt is in two file blocks"), "{err}");
+    assert_eq!(b.tree(), before);
+    // A rename onto a path another block changes, too.
+    let text = format!(
+        "renamed: c.txt -> a.txt (80%)\n--- a/c.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-moved\n+Moved\n{}",
+        "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+1\n"
+    );
+    let err = refused(&b.apply(&text, &[]));
+    assert!(err.contains("two file blocks"), "{err}");
+    // And a `---`/`+++` pair naming other paths than its `renamed:` line.
+    let text = "renamed: c.txt -> d.txt (100%)\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+1\n";
+    let err = refused(&b.apply(text, &[]));
+    assert!(err.contains("other paths"), "{err}");
+    assert_eq!(b.tree(), before);
+}
+
+#[test]
+fn damaged_patches_are_errors_not_panics() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    for text in [
+        "Binary files differ\n",
+        "--- \"a/\\1x\u{20ac}\"\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+1\n",
+        "--- a/a.txt\n+++ b/a.txt\n@@ -9223372036854775808,1 +1 @@\n-one\n+1\n",
+        "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,1 @@\n-one\n+1\n-two\n+2\n",
+        "diff --git a/m b/m\nnew file mode 160000\n--- /dev/null\n+++ b/m\n@@ -0,0 +1 @@\n+Subproject commit 0\n",
+    ] {
+        let out = b.apply(text, &[]);
+        assert_eq!(out.status.code(), Some(1), "{text}: {out:?}");
+    }
+}
+
+#[test]
+fn binary_content_past_the_limit_is_refused() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    let data = vec![7u8; 3 << 20];
+    let text = format!(
+        "diff --git a/big.bin b/big.bin\nnew file mode 100644\nGIT binary patch\n{}{}",
+        leep_cli::patch::literal_block(&data),
+        leep_cli::patch::literal_block(b"")
+    );
+    let err = refused(&b.apply(&text, &["--max-binary-mib", "2"]));
+    assert!(err.contains("--max-binary-mib"), "{err}");
+    assert!(!b.path("big.bin").exists());
+    ok(&b.apply(&text, &["--max-binary-mib", "3"]));
+    assert_eq!(fs::read(b.path("big.bin")).unwrap(), data);
+}
+
+/// Killed while writing, `leep apply` leaves its conflicts on record: the
+/// markers it wrote show as conflicts and `leep commit` refuses them.
+#[cfg(unix)]
+#[test]
+fn a_kill_while_writing_leaves_the_conflicts_on_record() {
+    let mock = seeded();
+    let a = Wc::new(&mock);
+    let b = Wc::new(&mock);
+    a.write("a.txt", b"one\ntwo\nTHREE\nfour\nfive\nsix\nseven\n");
+    for i in 0..3000 {
+        a.write(
+            &format!("z/f{i:04}.txt"),
+            format!("{i}\n").repeat(50).as_bytes(),
+        );
+    }
+    let f = a.patch_file(&["diff"]);
+    // a.txt does not fit, and is written first: the files after it are
+    // the window.
+    b.write("a.txt", b"one\ntwo\n3\nfour\nfive\nsix\nseven\n");
+    let mut landed = 0;
+    for _ in 0..5 {
+        let _ = fs::remove_dir_all(b.path("z"));
+        let mut child = b
+            .cmd(&["apply", f.path().to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let killed = loop {
+            if fs::read_to_string(b.path("a.txt")).is_ok_and(|t| t.contains("<<<<<<<")) {
+                break child.kill().is_ok() && child.wait().unwrap().code().is_none();
+            }
+            if child.try_wait().unwrap().is_some() {
+                break false;
+            }
+        };
+        let commit = b.run(&["commit", "-m", "with markers"]);
+        let err = String::from_utf8_lossy(&commit.stderr);
+        assert!(
+            !commit.status.success() && err.contains("unresolved conflicts in a.txt"),
+            "killed: {killed}, {commit:?}"
+        );
+        landed += killed as usize;
+        b.write("a.txt", b"one\ntwo\n3\nfour\nfive\nsix\nseven\n");
+        ok(&b.run(&["resolve", "a.txt"]));
+    }
+    eprintln!("the kill landed inside the window {landed} of 5 times");
 }

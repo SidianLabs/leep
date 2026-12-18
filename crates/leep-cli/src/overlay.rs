@@ -292,6 +292,26 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
         }
     }
 
+    let before = ctx.wc.state.clone();
+    // The journal lives in memory, so a process killed while writing
+    // cannot roll back. Record the conflicts before the first marker is
+    // written: then a kill leaves files that `leep status` shows as
+    // conflicted and `leep commit` refuses, never markers that pass for
+    // plain edits. (A conflict counts only while its file holds markers.)
+    let early = !plan.conflicts.is_empty() || !plan.unmerged.is_empty();
+    if early && !todo.is_empty() {
+        let state = &mut ctx.wc.state;
+        for (p, s) in &plan.sides {
+            state.sides.insert(p.clone(), s.clone());
+        }
+        state.conflicts = union(&state.conflicts, &plan.conflicts);
+        state.unresolved = union(&state.unresolved, &plan.unmerged);
+        if let Err(e) = ctx.wc.save_state() {
+            ctx.wc.state = before;
+            return Err(e);
+        }
+    }
+
     let mut journal: Vec<Undo> = Vec::new();
     let mut stats = Stats::default();
     let mut written: HashSet<&str> = HashSet::new();
@@ -332,7 +352,6 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
         }
         Ok(())
     })();
-    let before = ctx.wc.state.clone();
     let outcome = outcome.and_then(|()| {
         let mut files = BTreeMap::new();
         for (p, nb) in &plan.base_files {
@@ -377,6 +396,11 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
     if let Err(e) = outcome {
         ctx.wc.state = before;
         let failed = rollback(ctx, journal);
+        if early {
+            // Best effort: the conflicts recorded early must not outlive
+            // the files put back.
+            let _ = ctx.wc.save_state();
+        }
         return Err(if failed.is_empty() {
             e
         } else {
@@ -387,6 +411,12 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
         });
     }
     Ok(stats)
+}
+
+fn union(a: &[String], b: &[String]) -> Vec<String> {
+    let mut out = a.to_vec();
+    out.extend(b.iter().filter(|p| !a.contains(p)).cloned());
+    out
 }
 
 /// Undo the journal newest first; returns the paths that could not be put back.

@@ -969,6 +969,33 @@ conflict in progress must be finished first. `--json` gives each file's
 `change` (`added`, `modified`, `deleted`, `renamed`, `unchanged`), the
 hunks that `moved` and by how much, `conflicts`, and why a file was `kept`.
 
+A hunk with no old lines (an insertion from `diff -U0`) has nothing to be
+found by: it applies at the line it names, moved only as far as the hunks
+before it moved, and is a conflict if the file is shorter.
+
+In a `git format-patch` mail the patch starts at the `---` line after the
+commit message, as `git am` reads it; a message that quotes a diff is not
+applied. Several mails may follow each other in one file (`cat 1.patch
+2.patch`), but a path may be in only one file block: apply patches that
+change the same file one at a time. A patch whose lines all end in CRLF
+(converted by a mail client on the way) is refused; convert it back first.
+Only the modes Leep keeps are taken: `100644`, `100755` and `120000` (a
+symbolic link). A submodule (`160000`) or any other mode is refused.
+
+A patch is untrusted input. Its paths stay inside the working copy: an
+absolute path, `..`, `.leep` or `.git` is refused, and so is a path whose
+directory on disk is a symbolic link, before anything behind it is read,
+as is a FIFO or device the patch would read. A file the patch makes may
+not be the directory of another it makes. Binary content is unpacked up
+to `--max-binary-mib` (default 256) in all, counted at the sizes the patch
+states, before any of it is inflated.
+
+The writes are undone if one fails. A `leep apply` that is killed while
+writing cannot undo them: the files written so far stay, and the
+conflicts were recorded before the first marker was written, so `leep
+status` shows them and `leep commit` refuses them. `leep restore PATH`
+puts a file back to its base version.
+
 ## Resolving a conflicted file
 
 Fix the markers by hand and run `leep resolve PATH`, or take one side of
