@@ -1292,6 +1292,19 @@ impl Repo {
                     origins
                 }
             );
+            // The lands' own rebased-origin rows: a later land's scan meets an
+            // earlier one's copy and follows it back past its original
+            // (`copy_of_a_copy`), which would otherwise read once per land.
+            // After the reads above and before the skiplist plan, so it never
+            // competes with them for the land lane's connections.
+            if ids.len() > 1 {
+                let want = ids
+                    .iter()
+                    .filter(|id| !origins.contains_key(id))
+                    .copied()
+                    .collect();
+                let _ = staged.read_origins(want, &mut origins).await;
+            }
             // The rows the copies' skiplists are built from, read a level at
             // a time for the whole batch beside its replays, which wait for
             // them only to build a copy (ADR 0079). Started after the reads
@@ -1963,29 +1976,35 @@ impl Repo {
                 next.extend(parents.iter().copied().filter(|p| seen.insert(*p)));
             }
         }
+        let _ = self.read_origins(want, origins).await;
+    }
+
+    /// Read the rebased-origin rows of `want` into `origins`, in one batched
+    /// read.
+    async fn read_origins(
+        &self,
+        want: Vec<ChangesetId>,
+        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+    ) -> Result<()> {
         if want.is_empty() {
-            return;
+            return Ok(());
         }
         let keys: Vec<_> = want.iter().map(|id| id.0).collect();
-        let Ok(rows) = self
+        let rows = self
             .meta()
             .get_derived_many(crate::REBASED_ORIGIN_KIND, &keys)
-            .await
-        else {
-            return;
-        };
+            .await?;
         for (id, row) in want.into_iter().zip(rows) {
-            match row {
-                None => {
-                    origins.insert(id, None);
-                }
-                Some(v) => {
-                    if let Ok(arr) = <[u8; 32]>::try_from(v.as_ref()) {
-                        origins.insert(id, Some(ChangesetId(leep_core::Hash(arr))));
-                    }
-                }
-            }
+            let origin = match row {
+                None => None,
+                Some(v) => Some(ChangesetId(leep_core::Hash(
+                    <[u8; 32]>::try_from(v.as_ref())
+                        .map_err(|_| Error::Encoding("bad rebased-origin value".into()))?,
+                ))),
+            };
+            origins.insert(id, origin);
         }
+        Ok(())
     }
 
     /// The server's rebased copy of `cs` among `head`'s ancestors, if an
@@ -2067,23 +2086,7 @@ impl Repo {
                 .filter(|id| !origins.contains_key(id))
                 .copied()
                 .collect();
-            if !want.is_empty() {
-                let keys: Vec<_> = want.iter().map(|id| id.0).collect();
-                let rows = self
-                    .meta()
-                    .get_derived_many(crate::REBASED_ORIGIN_KIND, &keys)
-                    .await?;
-                for (id, row) in want.into_iter().zip(rows) {
-                    let origin = match row {
-                        None => None,
-                        Some(v) => Some(ChangesetId(leep_core::Hash(
-                            <[u8; 32]>::try_from(v.as_ref())
-                                .map_err(|_| Error::Encoding("bad rebased-origin value".into()))?,
-                        ))),
-                    };
-                    origins.insert(id, origin);
-                }
-            }
+            self.read_origins(want, origins).await?;
             let mut deeper = HashMap::new();
             for (id, copy) in lead {
                 match origins.get(&id).copied().flatten() {

@@ -203,6 +203,11 @@ fn assert_aborted(st: std::process::ExitStatus, point: &str) {
 impl Drop for Mirror {
     fn drop(&mut self) {
         self.kill();
+        // As the server's: a failing test shows the mirror's side in CI.
+        if std::thread::panicking() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "{}", log_tail(&self.log, LOG_TAIL_LINES));
+        }
     }
 }
 
@@ -786,14 +791,37 @@ fn assert_landed_once(client: &Client, wc: &Path, msg: &str) {
 }
 
 fn assert_landed_once_on(client: &Client, wc: &Path, name: &str, msg: &str) {
+    assert_each_landed_once_on(client, wc, name, &[msg.to_string()]);
+}
+
+/// Every message in `msgs` is on Leep `name` exactly once. Checks them all
+/// before failing, and names each repeat's changesets with their parents
+/// and the change each was rebased from, so one run shows the whole picture.
+fn assert_each_landed_once_on(client: &Client, wc: &Path, name: &str, msgs: &[String]) {
     let log = client.json(wc, &["log", name, "-n", "10000"]);
-    let n = log["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["changeset"]["message"].as_str().map(str::trim) == Some(msg))
-        .count();
-    assert_eq!(n, 1, "{msg:?} is on Leep {name} {n} times");
+    let entries = log["entries"].as_array().unwrap();
+    let mut wrong = Vec::new();
+    for msg in msgs {
+        let hits: Vec<_> = entries
+            .iter()
+            .filter(|e| e["changeset"]["message"].as_str().map(str::trim) == Some(msg.as_str()))
+            .collect();
+        if hits.len() == 1 {
+            continue;
+        }
+        let mut line = format!("{msg:?} is on Leep {name} {} times", hits.len());
+        for e in hits {
+            let c = &e["changeset"];
+            line.push_str(&format!(
+                "\n  {} parents {} rebased from {}",
+                e["id"].as_str().unwrap_or("?"),
+                c["parents"],
+                c["extra"]["leep.rebased_from"].as_str().unwrap_or("-")
+            ));
+        }
+        wrong.push(line);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// SIGKILL the mirror at seeded random moments while it exports a backlog,
@@ -940,9 +968,7 @@ fn kill_sweep(extra: &[&str], default_rounds: u64) {
     if git_primary {
         assert_lands_on_main(&server, &client, &agent.wc, &agent_lands);
     }
-    for msg in &landed {
-        assert_landed_once(&client, &agent.wc, msg);
-    }
+    assert_each_landed_once_on(&client, &agent.wc, "main", &landed);
     assert_histories_match(&client, &agent.wc, &remote);
     assert_remote_only_fast_forwarded(&remote);
     assert_trees_match(&client, root, &remote, "kills");
@@ -1604,13 +1630,14 @@ fn agents_land_while_a_person_merges_on_a_git_primary_remote() {
     assert_eq!(code, 0, "{all}");
 
     let files = assert_trees_match(&client, root, &remote, "git-primary");
+    let mut msgs = Vec::new();
     for n in 0..AGENTS {
         for k in 0..LANDS {
             assert!(
                 files.contains_key(&format!("agents/{n}-{k}.txt")),
                 "agent {n} land {k} lost"
             );
-            assert_landed_once(&client, &first.wc, &format!("add agents/{n}-{k}.txt"));
+            msgs.push(format!("add agents/{n}-{k}.txt"));
         }
     }
     for k in 0..MERGES {
@@ -1618,8 +1645,9 @@ fn agents_land_while_a_person_merges_on_a_git_primary_remote() {
             files.contains_key(&format!("people/{k}.txt")),
             "merge {k} lost"
         );
-        assert_landed_once(&client, &first.wc, &format!("person adds people/{k}.txt"));
+        msgs.push(format!("person adds people/{k}.txt"));
     }
+    assert_each_landed_once_on(&client, &first.wc, "main", &msgs);
     assert_lands_on_main(&server, &client, &first.wc, &landed);
     assert_histories_match(&client, &first.wc, &remote);
     assert_remote_only_fast_forwarded(&remote);
