@@ -755,6 +755,14 @@ impl Repo {
         ids: &[ChangesetId],
         path: &RepoPath,
     ) -> Result<Vec<Option<FileInfo>>> {
+        Repo::under(ids, Box::pin(self.lookup_files_in(ids, path))).await
+    }
+
+    async fn lookup_files_in(
+        &self,
+        ids: &[ChangesetId],
+        path: &RepoPath,
+    ) -> Result<Vec<Option<FileInfo>>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }

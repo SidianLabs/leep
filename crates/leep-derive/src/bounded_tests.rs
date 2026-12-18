@@ -207,7 +207,7 @@ async fn put(
 
 /// Take every index lease for a holder that never renews: the frozen lease
 /// clock keeps them live.
-async fn hold_leases(meta: &dyn MetaStore) {
+pub(crate) async fn hold_leases(meta: &dyn MetaStore) {
     let timing = LeaseTiming {
         ttl: Duration::from_secs(15),
         stale_after: Duration::from_secs(6),
@@ -231,7 +231,7 @@ async fn hold_leases(meta: &dyn MetaStore) {
     }
 }
 
-fn bounded(r: &Repo, budgets: Budgets) -> Repo {
+pub(crate) fn bounded(r: &Repo, budgets: Budgets) -> Repo {
     bounded_scanning(r, budgets, crate::filter_log::SCAN_FIRST)
 }
 

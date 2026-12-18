@@ -42,15 +42,19 @@ fn pair() -> Pair {
 }
 
 /// A handle on `r`'s stores with nothing cached.
-fn cold(r: &Repo) -> Repo {
+pub(crate) fn cold(r: &Repo) -> Repo {
     Repo::new(r.blobs().clone(), r.meta().clone())
 }
 
-fn rp(s: &str) -> RepoPath {
+pub(crate) fn rp(s: &str) -> RepoPath {
     RepoPath::new(s).unwrap()
 }
 
-fn cs(parents: &[ChangesetId], changes: BTreeMap<RepoPath, FileChange>, msg: &str) -> Changeset {
+pub(crate) fn cs(
+    parents: &[ChangesetId],
+    changes: BTreeMap<RepoPath, FileChange>,
+    msg: &str,
+) -> Changeset {
     Changeset {
         parents: parents.to_vec(),
         author: "t".into(),
@@ -61,7 +65,10 @@ fn cs(parents: &[ChangesetId], changes: BTreeMap<RepoPath, FileChange>, msg: &st
     }
 }
 
-async fn changes(r: &Repo, files: &[(&str, Option<&str>)]) -> BTreeMap<RepoPath, FileChange> {
+pub(crate) async fn changes(
+    r: &Repo,
+    files: &[(&str, Option<&str>)],
+) -> BTreeMap<RepoPath, FileChange> {
     let mut out = BTreeMap::new();
     for (p, c) in files {
         let ch = match c {
@@ -911,11 +918,11 @@ async fn an_inherited_unstored_directory_outlives_its_origin() {
 /// Runs a hook before each batched read of stored nodes, which a walk makes
 /// between reading a directory and reading the ones in it when some of them
 /// are stored.
-struct Between {
-    inner: Arc<MemoryBlobStore>,
-    hook: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+pub(crate) struct Between {
+    pub(crate) inner: Arc<MemoryBlobStore>,
+    pub(crate) hook: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// Runs before each single read, when set.
-    single: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    pub(crate) single: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 #[async_trait::async_trait]
@@ -1156,7 +1163,7 @@ async fn a_lost_stored_directory_stays_missing_under_an_unstored_tree() {
 
 /// A repository on [`Between`] blobs that creates trees unstored, with a
 /// landed base and the hook not yet set.
-async fn between_repo() -> (Arc<Between>, Repo, ChangesetId) {
+pub(crate) async fn between_repo() -> (Arc<Between>, Repo, ChangesetId) {
     let blobs = Arc::new(Between {
         inner: Arc::new(MemoryBlobStore::new()),
         hook: Default::default(),
@@ -1293,7 +1300,10 @@ async fn the_retention_pass_looks_for_a_lost_node_under_its_own_head() {
 
 /// A client commit, its tree not stored, on `base`, and another on `base`
 /// to put on top of it.
-async fn unstored_parent_and_other(r: &Repo, base: ChangesetId) -> (ChangesetId, ChangesetId) {
+pub(crate) async fn unstored_parent_and_other(
+    r: &Repo,
+    base: ChangesetId,
+) -> (ChangesetId, ChangesetId) {
     let parent = cs(
         &[base],
         changes(r, &[("a/b/c/g", Some("line g\n"))]).await,
@@ -1414,7 +1424,10 @@ async fn deriving_a_rebased_copys_index_reads_its_parents_unstored_tree() {
 }
 
 /// A rebased copy of an unstored client commit, `parent`.
-async fn copy_on_unstored_parent(r: &Repo, base: ChangesetId) -> (ChangesetId, ChangesetId) {
+pub(crate) async fn copy_on_unstored_parent(
+    r: &Repo,
+    base: ChangesetId,
+) -> (ChangesetId, ChangesetId) {
     let (parent, other) = unstored_parent_and_other(r, base).await;
     let copy = match r.rebase(other, parent).await.unwrap() {
         leep_core::api::RebaseResponse::Rebased { id } => id,
@@ -1563,7 +1576,7 @@ async fn the_warmer_derives_a_heads_search_index_after_its_unstored_parent() {
 
 /// A cold handle whose caches are emptied before every read of a stored
 /// node, single and batched, and `extra` after each single one.
-fn cold_forgetting(
+pub(crate) fn cold_forgetting(
     blobs: &Between,
     r: &Repo,
     extra: impl Fn(&Repo) + Send + Sync + 'static,
