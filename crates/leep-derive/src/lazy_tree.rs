@@ -513,7 +513,8 @@ impl Repo {
     #[inline(always)]
     pub(crate) fn forget_before_tree_read(&self) {}
 
-    /// The error for a tree node nothing could read or derive. Under
+    /// The error for a tree node nothing could read or derive (a 500,
+    /// [`Error::missing_tree`]). Under
     /// `LEEP_TEST_FORGET_LAZY_TREES`, also prints the walk's changesets and
     /// where it was read, which names the read that needs a wider scope.
     pub(crate) fn tree_missing(tree: Hash) -> Error {
@@ -525,7 +526,7 @@ impl Repo {
                 std::backtrace::Backtrace::force_capture()
             );
         }
-        Error::NotFound(format!("tree {tree}"))
+        Error::missing_tree(tree)
     }
 
     /// The nodes among `trees` known not to be stored, so not worth asking

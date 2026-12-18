@@ -68,9 +68,8 @@ pub(crate) async fn add(
     }
 }
 
-#[derive(Deserialize)]
-pub(crate) struct ListQuery {
-    path: Option<String>,
+/// The parameters of `GET /v1/notes` but `path`, each given at most once.
+struct ListQuery {
     changeset: Option<String>,
     principal: Option<String>,
     mine: Option<String>,
@@ -78,10 +77,35 @@ pub(crate) struct ListQuery {
     all: Option<String>,
     before: Option<String>,
     limit: Option<String>,
-    #[serde(rename = "ref")]
     target_ref: Option<String>,
     anchor_ref: Option<String>,
     review: Option<String>,
+}
+
+impl ListQuery {
+    /// Unknown parameters are ignored, as before `path` could repeat.
+    fn from_pairs(pairs: &[(String, String)]) -> ApiResult<ListQuery> {
+        let one = |name: &str| -> ApiResult<Option<String>> {
+            let mut given = pairs.iter().filter(|(k, _)| k == name).map(|(_, v)| v);
+            let v = given.next().cloned();
+            if given.next().is_some() {
+                return Err(Error::Invalid(format!("{name} given more than once")).into());
+            }
+            Ok(v)
+        };
+        Ok(ListQuery {
+            changeset: one("changeset")?,
+            principal: one("principal")?,
+            mine: one("mine")?,
+            state: one("state")?,
+            all: one("all")?,
+            before: one("before")?,
+            limit: one("limit")?,
+            target_ref: one("ref")?,
+            anchor_ref: one("anchor_ref")?,
+            review: one("review")?,
+        })
+    }
 }
 
 fn flag(name: &str, v: Option<&str>) -> ApiResult<bool> {
@@ -100,19 +124,35 @@ fn number<T: std::str::FromStr>(name: &str, v: Option<&str>) -> ApiResult<Option
     .transpose()
 }
 
-/// `GET /v1/notes`.
+/// `GET /v1/notes`. `path` may be given up to
+/// [`leep_core::coord::MAX_NOTE_FILTER_PATHS`] times, matching notes on any
+/// of them; the other parameters once each.
 pub(crate) async fn list(
     State(repo): S,
     auth::MaybePrincipal(who): auth::MaybePrincipal,
-    Query(q): Query<ListQuery>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> ApiResult<Json<NotesResponse>> {
+    let (paths, rest): (Vec<_>, Vec<_>) = pairs.into_iter().partition(|(k, _)| k == "path");
+    let paths: Vec<String> = paths
+        .into_iter()
+        .map(|(_, v)| v)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if paths.len() > leep_core::coord::MAX_NOTE_FILTER_PATHS {
+        return Err(Error::Invalid(format!(
+            "too many paths: at most {} per request",
+            leep_core::coord::MAX_NOTE_FILTER_PATHS
+        ))
+        .into());
+    }
+    let q = ListQuery::from_pairs(&rest)?;
     let limit: Option<usize> = number("limit", q.limit.as_deref())?;
     if limit == Some(0) {
         return Err(Error::Invalid("bad limit 0: expected a number from 1 to 100".into()).into());
     }
     let mine = flag("mine", q.mine.as_deref())?;
     let query = NoteQuery {
-        path: q.path.filter(|p| !p.is_empty()),
+        paths,
         changeset: q.changeset.filter(|c| !c.is_empty()),
         anchor_ref: q.anchor_ref.filter(|r| !r.is_empty()),
         review: number("review", q.review.as_deref().filter(|r| !r.is_empty()))?,
@@ -223,4 +263,28 @@ fn rate_limited(m: &str) -> Response {
     resp.headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::extract::Query;
+    use serde::Deserialize;
+
+    /// How a server from before repeated paths answers them: its query
+    /// extractor refuses a field given twice, so `leep status` sees a 400
+    /// and shows nothing rather than the notes on one path. One path it
+    /// answers as ever.
+    #[test]
+    fn a_server_before_repeated_paths_refuses_them() {
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Before {
+            path: Option<String>,
+            state: Option<String>,
+        }
+        let uri: axum::http::Uri = "/v1/notes?path=a&path=b".parse().unwrap();
+        assert!(Query::<Before>::try_from_uri(&uri).is_err());
+        let uri: axum::http::Uri = "/v1/notes?path=a&state=open".parse().unwrap();
+        assert!(Query::<Before>::try_from_uri(&uri).is_ok());
+    }
 }

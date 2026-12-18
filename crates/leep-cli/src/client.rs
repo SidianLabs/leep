@@ -1288,6 +1288,32 @@ impl Client {
         Ok(r)
     }
 
+    /// `GET /v1/notes` for the open notes on any of `paths` (at most 100),
+    /// staleness judged at `judged`, in one try within `within`: for
+    /// `leep status`, which shows nothing when this fails. A server from
+    /// before repeated paths refuses two or more with a 400. Not taken as
+    /// read: status shows only a count.
+    pub fn notes_on(
+        &self,
+        paths: &[String],
+        judged: Option<&str>,
+        within: Duration,
+    ) -> Result<NotesResponse> {
+        let mut query: Vec<(&str, &str)> = paths.iter().map(|p| ("path", p.as_str())).collect();
+        query.push(("limit", "100"));
+        if let Some(j) = judged {
+            query.push(("ref", j));
+        }
+        let req = self
+            .named(self.http.get(self.url("/v1/notes")).query(&query))
+            .timeout(within);
+        let resp = self.send_once(req)?;
+        if !resp.status().is_success() {
+            return Err(self.error_from(resp));
+        }
+        resp.json().map_err(bad_response)
+    }
+
     /// `GET /v1/notes/{id}`.
     pub fn note(&self, id: u64) -> Result<NoteEntry> {
         let r: NoteEntry = self.json(self.http.get(self.url(&format!("/v1/notes/{id}"))))?;
