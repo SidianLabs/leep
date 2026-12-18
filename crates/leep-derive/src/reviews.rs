@@ -11,11 +11,12 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use leep_core::review::{
-    check_comment, check_source, delegated_ancestors_key, delegated_reviewer_key,
+    check_comment, check_source, delegated_ancestors_key, delegated_reviewer_key, review_key,
     DelegatedAncestors, DelegatedReviewer, Review, ReviewSource, DELEGATED_ANCESTORS_KIND,
     DELEGATED_REVIEWER_KIND, REVIEW_KIND, REVIEW_SOURCE_KIND,
 };
-use leep_core::store::unix_now;
+use leep_core::review_index::{Posted, ReviewRef, REVIEW_INDEX_KIND};
+use leep_core::store::{unix_now, DerivedRow};
 use leep_core::{ChangesetId, Hash, Result};
 
 use crate::Repo;
@@ -32,27 +33,27 @@ const EXPIRED_PAGE: usize = 100;
 /// Rows one lookup of many names.
 const LOOKUP_BATCH: usize = 512;
 
-pub(crate) fn storage_key(id: ChangesetId, reviewer: &str) -> Hash {
-    let mut bytes = Vec::with_capacity(32 + reviewer.len());
-    bytes.extend_from_slice(id.0.as_bytes());
-    bytes.extend_from_slice(reviewer.as_bytes());
-    Hash::of_object("review", &bytes)
-}
-
 impl Repo {
     /// Store `review` for `id`, replacing the reviewer's earlier verdict.
-    pub async fn put_review(&self, id: ChangesetId, review: &Review) -> Result<()> {
+    /// `posted` is the token it was posted with, kept in its index row.
+    pub async fn put_review(&self, id: ChangesetId, review: &Review, posted: Posted) -> Result<()> {
         self.rescue_changesets(&[id], crate::changeset_gc::RescueBy::Attest)
             .await?;
         self.get_changeset(id).await?;
         check_comment(&review.comment)?;
-        self.meta()
-            .put_derived(
+        // The index row first: a write that stops between the two leaves a
+        // row without its review, which counts for nothing, never a review
+        // that the index does not know (ADR 0128).
+        let index = ReviewRef::new(id, review, posted);
+        let rows = [
+            DerivedRow::new(REVIEW_INDEX_KIND, index.key(), index.encode().into()),
+            DerivedRow::new(
                 REVIEW_KIND,
-                &storage_key(id, &review.reviewer),
-                Bytes::from(review.encode()),
-            )
-            .await
+                review_key(id, &review.reviewer),
+                review.encode().into(),
+            ),
+        ];
+        self.meta().put_derived_declared(REVIEW_KIND, &rows).await
     }
 
     /// Store where `reviewer`'s review of `id` came from (ADR 0063).
@@ -66,7 +67,7 @@ impl Repo {
         self.meta()
             .put_derived(
                 REVIEW_SOURCE_KIND,
-                &storage_key(id, reviewer),
+                &review_key(id, reviewer),
                 Bytes::from(source.encode()),
             )
             .await
@@ -81,7 +82,7 @@ impl Repo {
     ) -> Result<Option<ReviewSource>> {
         let row = self
             .meta()
-            .get_derived(REVIEW_SOURCE_KIND, &storage_key(id, reviewer))
+            .get_derived(REVIEW_SOURCE_KIND, &review_key(id, reviewer))
             .await?;
         Ok(row.and_then(|b| ReviewSource::decode(&b).ok()))
     }
@@ -90,7 +91,7 @@ impl Repo {
     pub async fn get_review(&self, id: ChangesetId, reviewer: &str) -> Result<Option<Review>> {
         match self
             .meta()
-            .get_derived(REVIEW_KIND, &storage_key(id, reviewer))
+            .get_derived(REVIEW_KIND, &review_key(id, reviewer))
             .await?
         {
             Some(b) => Ok(Some(Review::decode(&b)?)),
@@ -230,6 +231,32 @@ impl Repo {
         }
     }
 
+    /// [`Self::delegated_reviewers`] for the identities `names` alone, in
+    /// batched lookups.
+    pub async fn delegated_reviewers_named(
+        &self,
+        names: &[&str],
+        now: i64,
+    ) -> Result<Vec<DelegatedReviewer>> {
+        let mut out = Vec::new();
+        for chunk in names.chunks(LOOKUP_BATCH) {
+            let keys: Vec<_> = chunk.iter().map(|n| delegated_reviewer_key(n)).collect();
+            let rows = self
+                .meta()
+                .get_derived_many(DELEGATED_REVIEWER_KIND, &keys)
+                .await?;
+            out.extend(
+                chunk
+                    .iter()
+                    .zip(rows)
+                    .filter_map(|(n, v)| Some((n, DelegatedReviewer::decode(&v?).ok()?)))
+                    .filter(|(n, r)| r.name == **n && now < r.expires)
+                    .map(|(_, r)| r),
+            );
+        }
+        Ok(out)
+    }
+
     /// The stored reviews of each of `ids` by each of `reviewers`, read in
     /// batched lookups instead of one per pair. Rows that do not decode or
     /// name another reviewer count as absent; ids with none are left out.
@@ -238,26 +265,50 @@ impl Repo {
         ids: &[ChangesetId],
         reviewers: &[String],
     ) -> Result<HashMap<ChangesetId, Vec<Review>>> {
-        let mut out: HashMap<ChangesetId, Vec<Review>> = HashMap::new();
+        let mut out = HashMap::new();
         // The pairs are numbered, not collected: a page of requests times
         // thousands of reviewers.
         let total = ids.len() * reviewers.len();
         for start in (0..total).step_by(LOOKUP_BATCH) {
-            let chunk: Vec<(ChangesetId, &String)> = (start..total.min(start + LOOKUP_BATCH))
-                .map(|i| (ids[i / reviewers.len()], &reviewers[i % reviewers.len()]))
+            let chunk: Vec<(ChangesetId, &str)> = (start..total.min(start + LOOKUP_BATCH))
+                .map(|i| {
+                    let name = &reviewers[i % reviewers.len()];
+                    (ids[i / reviewers.len()], name.as_str())
+                })
                 .collect();
-            let keys: Vec<Hash> = chunk.iter().map(|(id, r)| storage_key(*id, r)).collect();
-            let rows = self.meta().get_derived_many(REVIEW_KIND, &keys).await?;
-            for ((id, name), row) in chunk.iter().zip(rows) {
-                let Some(review) = row.and_then(|b| Review::decode(&b).ok()) else {
-                    continue;
-                };
-                if &review.reviewer == *name {
-                    out.entry(*id).or_default().push(review);
-                }
-            }
+            self.read_reviews(&chunk, &mut out).await?;
         }
         Ok(out)
+    }
+
+    /// [`Self::reviews_by`] for each (changeset, reviewer) of `pairs`.
+    pub async fn reviews_at(
+        &self,
+        pairs: &[(ChangesetId, &str)],
+    ) -> Result<HashMap<ChangesetId, Vec<Review>>> {
+        let mut out = HashMap::new();
+        for chunk in pairs.chunks(LOOKUP_BATCH) {
+            self.read_reviews(chunk, &mut out).await?;
+        }
+        Ok(out)
+    }
+
+    async fn read_reviews(
+        &self,
+        pairs: &[(ChangesetId, &str)],
+        out: &mut HashMap<ChangesetId, Vec<Review>>,
+    ) -> Result<()> {
+        let keys: Vec<Hash> = pairs.iter().map(|(id, r)| review_key(*id, r)).collect();
+        let rows = self.meta().get_derived_many(REVIEW_KIND, &keys).await?;
+        for ((id, name), row) in pairs.iter().zip(rows) {
+            let Some(review) = row.and_then(|b| Review::decode(&b).ok()) else {
+                continue;
+            };
+            if review.reviewer == *name {
+                out.entry(*id).or_default().push(review);
+            }
+        }
+        Ok(())
     }
 }
 

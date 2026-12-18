@@ -1277,13 +1277,14 @@ async fn add_review(
         comment: req.comment,
         timestamp,
     };
-    repo.put_review(id, &review).await?;
+    let posted = who.posted();
+    repo.put_review(id, &review, posted.clone()).await?;
     // A reject or withdrawal also takes back the approvals by the same
     // reviewer that carried to `id` (ADR 0085).
     let taken_back = match config.review.as_ref() {
         Some(service) => {
             service
-                .take_back(&repo, id, &origins, &review, &who.name)
+                .take_back(&repo, id, &origins, &review, &who.name, posted)
                 .await?
         }
         None => Vec::new(),

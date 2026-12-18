@@ -33,7 +33,8 @@ use leep_core::api::{
     ReviewsResponse,
 };
 use leep_core::changeset::EXTRA_REBASED_FROM;
-use leep_core::review::{Review, ReviewSource, Verdict, NEEDS_REVIEW_MARKER};
+use leep_core::review::{DelegatedReviewer, Review, ReviewSource, Verdict, NEEDS_REVIEW_MARKER};
+use leep_core::review_index::{Complete, Posted};
 use leep_core::{ChangesetId, Error, RepoPath, Result};
 use leep_derive::owners::OwnersResolver;
 use leep_derive::review::{
@@ -110,11 +111,18 @@ impl TooManyOrigins {
 }
 
 /// What one review decision (a status request, a listing or a land check)
-/// reads once and then keeps: the live delegated reviewers, whose number has
-/// no limit, and the reviews of each carry candidate.
+/// reads once and then keeps.
 #[derive(Default)]
 pub struct CarryCache {
+    /// The review index's marker (ADR 0128), once read; `None` inside: the
+    /// store has none, so each reviewer is looked up.
+    complete: Option<Option<Arc<Complete>>>,
+    /// Every live delegated reviewer, whose number has no limit. Read only
+    /// for a changeset that the index cannot answer for.
     delegated: Option<Vec<String>>,
+    /// Whether the verdicts of a delegated reviewer found by the index count.
+    counts: HashMap<String, bool>,
+    /// The reviews of each carry candidate.
     reviews: HashMap<ChangesetId, Vec<Review>>,
 }
 
@@ -239,13 +247,6 @@ impl ReviewService {
         })
     }
 
-    /// The tokens-file reviewers, then [`Self::delegated`].
-    pub async fn all_reviewers(&self, repo: &Repo) -> Result<Vec<String>> {
-        let mut out = self.reviewers.clone();
-        out.extend(self.delegated(repo).await?);
-        Ok(out)
-    }
-
     /// The delegated identities that posted a review here with the `review`
     /// grant (ADR 0119's roster), while the token they reviewed with is live
     /// and unrevoked and their root may still write, review and spawn. Read
@@ -256,7 +257,17 @@ impl ReviewService {
             return Ok(Vec::new());
         }
         let now = leep_core::store::unix_now();
-        let mut rows = repo.delegated_reviewers(now).await?;
+        let rows = repo.delegated_reviewers(now).await?;
+        self.counting(repo, rows, now).await
+    }
+
+    /// The names among the live roster rows `rows` whose verdicts count.
+    async fn counting(
+        &self,
+        repo: &Repo,
+        mut rows: Vec<DelegatedReviewer>,
+        now: i64,
+    ) -> Result<Vec<String>> {
         rows.retain(|r| self.live_root(&r.name, now));
         // Only an id in the list makes what is above a token matter.
         let above = if self.revoked.iter().any(|r| r.starts_with("jti:")) {
@@ -301,35 +312,99 @@ impl ReviewService {
         &self.reviewers
     }
 
-    /// Stored reviews of exactly `id`, one lookup per principal, sorted by
-    /// reviewer. A row that does not decode or names another reviewer counts
-    /// as absent. `seen` is the decision's, which reads the roster once.
+    /// Stored reviews of exactly `id`, sorted by reviewer.
     async fn reviews_for(
         &self,
         repo: &Repo,
         id: ChangesetId,
         seen: &mut CarryCache,
     ) -> Result<Vec<Review>> {
-        let mut out = Vec::new();
-        for name in &self.reviewers {
-            match repo.get_review(id, name).await {
-                Ok(Some(r)) if &r.reviewer == name => out.push(r),
-                Ok(_) | Err(Error::Encoding(_)) => {}
-                Err(e) => return Err(e),
+        let mut found = self.reviews_of(repo, &[id], seen).await?;
+        Ok(found.remove(&id).unwrap_or_default())
+    }
+
+    /// The stored reviews of each of `ids` that count, sorted by reviewer;
+    /// ids with none are left out. A row that does not decode or names
+    /// another reviewer counts as absent. Where the index is complete it
+    /// names who reviewed (ADR 0128); otherwise every possible reviewer is
+    /// looked up, with the same answer.
+    pub async fn reviews_of(
+        &self,
+        repo: &Repo,
+        ids: &[ChangesetId],
+        seen: &mut CarryCache,
+    ) -> Result<HashMap<ChangesetId, Vec<Review>>> {
+        let named = match self.index_marker(repo, seen).await? {
+            Some(complete) => repo.indexed_reviewers(&complete, ids).await?,
+            None => HashMap::new(),
+        };
+        let (found, unread): (Vec<_>, Vec<_>) = ids.iter().partition(|id| named.contains_key(*id));
+        self.note_counting(repo, named.values().flatten(), seen)
+            .await?;
+        let mut pairs: Vec<(ChangesetId, &str)> = Vec::new();
+        for id in found {
+            pairs.extend(
+                named[&id]
+                    .iter()
+                    .filter(|n| seen.counts.get(*n) == Some(&true))
+                    .map(|n| (id, n.as_str())),
+            );
+        }
+        let mut out = repo.reviews_at(&pairs).await?;
+        if !unread.is_empty() {
+            if seen.delegated.is_none() {
+                seen.delegated = Some(self.delegated(repo).await?);
+            }
+            let mut all = self.reviewers.clone();
+            all.extend(seen.delegated.iter().flatten().cloned());
+            out.extend(repo.reviews_by(&unread, &all).await?);
+        }
+        for reviews in out.values_mut() {
+            reviews.sort_by(|a, b| a.reviewer.cmp(&b.reviewer));
+        }
+        Ok(out)
+    }
+
+    /// The index's marker as the decision first read it. Never kept for the
+    /// next decision: an undo or a restore may have removed it.
+    async fn index_marker(
+        &self,
+        repo: &Repo,
+        seen: &mut CarryCache,
+    ) -> Result<Option<Arc<Complete>>> {
+        if let Some(c) = &seen.complete {
+            return Ok(c.clone());
+        }
+        let c = repo.review_index_complete().await?.map(Arc::new);
+        seen.complete = Some(c.clone());
+        Ok(c)
+    }
+
+    /// Find out whether the verdicts of each of `names` count, for those
+    /// `seen` does not know yet, by the rows of those names alone.
+    async fn note_counting(
+        &self,
+        repo: &Repo,
+        names: impl Iterator<Item = &String>,
+        seen: &mut CarryCache,
+    ) -> Result<()> {
+        let now = leep_core::store::unix_now();
+        let mut ask = Vec::new();
+        for name in names {
+            if seen.counts.contains_key(name) {
+                continue;
+            }
+            let listed = self.reviewers.contains(name);
+            seen.counts.insert(name.clone(), listed);
+            if !listed && self.live_root(name, now) {
+                ask.push(name.as_str());
             }
         }
-        // Delegated reviewers (ADR 0112), in batched lookups: there may be
-        // thousands.
-        if seen.delegated.is_none() {
-            seen.delegated = Some(self.delegated(repo).await?);
+        let rows = repo.delegated_reviewers_named(&ask, now).await?;
+        for name in self.counting(repo, rows, now).await? {
+            seen.counts.insert(name, true);
         }
-        let delegated = seen.delegated.as_deref().unwrap_or_default();
-        if !delegated.is_empty() {
-            let mut found = repo.reviews_by(&[id], delegated).await?;
-            out.extend(found.remove(&id).unwrap_or_default());
-        }
-        out.sort_by(|a, b| a.reviewer.cmp(&b.reviewer));
-        Ok(out)
+        Ok(())
     }
 
     /// [`Self::reviews_for`] with each review's `review-source-v1` row, when
@@ -496,6 +571,21 @@ impl ReviewService {
         // `id`'s creator, read for the first carried approval (see below).
         let mut creator: Option<Option<String>> = None;
         let mut checks = 0;
+        // With the index the candidates' reviews are read together. Looking
+        // each reviewer up costs more than the loop often needs, so that
+        // goes one candidate at a time.
+        if self.index_marker(repo, seen).await?.is_some() {
+            let new: Vec<_> = candidates
+                .iter()
+                .filter(|c| !seen.reviews.contains_key(c))
+                .copied()
+                .collect();
+            let mut found = self.reviews_of(repo, &new, seen).await?;
+            for from in new {
+                let reviews = found.remove(&from).unwrap_or_default();
+                seen.reviews.insert(from, reviews);
+            }
+        }
         for from in candidates {
             let reviews: Vec<Review> = match seen.reviews.get(&from) {
                 Some(r) => r.clone(),
@@ -667,6 +757,7 @@ impl ReviewService {
         origins: &[ChangesetId],
         review: &Review,
         via: &str,
+        posted: Posted,
     ) -> Result<Vec<ChangesetId>> {
         let mut theirs = repo
             .reviews_by(origins, std::slice::from_ref(&review.reviewer))
@@ -714,6 +805,7 @@ impl ReviewService {
                     ),
                     timestamp,
                 },
+                posted.clone(),
             )
             .await?;
             written.push(from);
@@ -1083,6 +1175,131 @@ mod tests {
         };
         let text = blocker_text(id, &rejected, &origins);
         assert!(!text.contains("does not count"), "{text}");
+    }
+
+    /// The index changes what a decision costs, never what it counts: listed
+    /// reviewers, strangers, and delegated ones that are live, expired,
+    /// revoked by name or by a token above theirs, or under a root that may
+    /// not spawn.
+    #[tokio::test]
+    async fn the_index_and_the_lookup_of_every_reviewer_agree() {
+        index_and_lookup_agree(Arc::new(leep_core::memory::MemoryMetaStore::new())).await;
+    }
+
+    #[tokio::test]
+    async fn the_index_and_the_lookup_of_every_reviewer_agree_on_sqlite() {
+        let d = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", d.path().join("m.db").display());
+        let meta = leep_meta::SqliteMetaStore::connect(&url).await.unwrap();
+        index_and_lookup_agree(Arc::new(meta)).await;
+    }
+
+    #[tokio::test]
+    async fn the_index_and_the_lookup_of_every_reviewer_agree_on_postgres() {
+        let Some(db) = leep_meta::pg_test::TestDb::create("leep_test_review_index_agree") else {
+            return;
+        };
+        let meta = leep_meta::PostgresMetaStore::connect(&db.url)
+            .await
+            .unwrap();
+        index_and_lookup_agree(Arc::new(meta)).await;
+    }
+
+    async fn index_and_lookup_agree(meta: Arc<dyn leep_core::MetaStore>) {
+        let repo = Repo::new(Arc::new(leep_core::memory::MemoryBlobStore::new()), meta);
+        if repo.review_index_complete().await.unwrap().is_none() {
+            repo.mark_review_index_complete(Vec::new()).await.unwrap();
+        }
+        let rules = ReviewPolicy::parse("{}").unwrap().rules;
+        let service = ReviewService::new(vec!["ann".into(), "bob".into()], rules)
+            .with_delegated_roots(vec![("root".into(), None)])
+            .with_revoked(vec!["root/gone".into(), "jti:above".into()]);
+        let now = leep_core::store::unix_now();
+        let who = [
+            ("ann", None, true),
+            ("bob", None, true),
+            ("stranger", None, false),
+            ("root/live", Some((now + 3600, "")), true),
+            ("root/late", Some((now - 1, "")), false),
+            ("root/gone", Some((now + 3600, "")), false),
+            ("root/gone/child", Some((now + 3600, "")), false),
+            ("root/under", Some((now + 3600, "above")), false),
+            ("root/unlisted", None, false),
+            ("other/live", Some((now + 3600, "")), false),
+        ];
+        for (name, token, _) in &who {
+            if let Some((expires, above)) = token {
+                let row = DelegatedReviewer {
+                    name: name.to_string(),
+                    expires: *expires,
+                    jti: format!("id-{name}"),
+                };
+                let above: Vec<String> = above.split_terminator(',').map(String::from).collect();
+                repo.note_delegated_reviewer(&row, &above).await.unwrap();
+            }
+        }
+        // Each changeset by another choice of the reviewers.
+        let mut ids = Vec::new();
+        let mut want: HashMap<ChangesetId, Vec<String>> = HashMap::new();
+        for mask in 0..1u32 << who.len() {
+            if mask % 7 != 0 {
+                continue;
+            }
+            let cs = leep_core::Changeset {
+                parents: vec![],
+                author: "t".into(),
+                timestamp: 0,
+                message: mask.to_string(),
+                changes: Default::default(),
+                extra: Default::default(),
+            };
+            let id = repo.create_changeset(cs).await.unwrap();
+            ids.push(id);
+            for (i, (name, _, counts)) in who.iter().enumerate() {
+                if mask & 1 << i == 0 {
+                    continue;
+                }
+                let review = Review {
+                    reviewer: name.to_string(),
+                    verdict: Verdict::Approve,
+                    comment: String::new(),
+                    timestamp: i as i64,
+                };
+                repo.put_review(id, &review, Posted::Unknown).await.unwrap();
+                if *counts {
+                    want.entry(id).or_default().push(name.to_string());
+                }
+            }
+        }
+        let names = |found: HashMap<ChangesetId, Vec<Review>>| -> HashMap<_, Vec<String>> {
+            let names = |r: Vec<Review>| r.into_iter().map(|r| r.reviewer).collect();
+            found.into_iter().map(|(id, r)| (id, names(r))).collect()
+        };
+        for indexed in [true, false] {
+            if !indexed {
+                repo.unmark_review_index().await.unwrap();
+            }
+            let mut seen = CarryCache::default();
+            let found = service.reviews_of(&repo, &ids, &mut seen).await.unwrap();
+            assert_eq!(names(found), want, "indexed: {indexed}");
+            if indexed {
+                // A row that does not decode: that changeset is looked up
+                // the old way, with the same answer.
+                use leep_core::review_index::{index_key, REVIEW_INDEX_KIND};
+                let id = *want.keys().next().unwrap();
+                let key = index_key(id, &leep_core::review::review_key(id, "zz"));
+                let meta = repo.meta();
+                meta.put_derived(REVIEW_INDEX_KIND, &key, bytes::Bytes::from_static(b"\xff"))
+                    .await
+                    .unwrap();
+                let mut seen = CarryCache::default();
+                let found = service.reviews_of(&repo, &ids, &mut seen).await.unwrap();
+                assert_eq!(names(found), want, "with a row that does not decode");
+                meta.delete_derived_keys(&[REVIEW_INDEX_KIND], &[key])
+                    .await
+                    .unwrap();
+            }
+        }
     }
 
     #[test]

@@ -251,7 +251,10 @@ impl Api {
             comment: String::new(),
             timestamp,
         };
-        self.repo.put_review(id, &review).await.unwrap();
+        self.repo
+            .put_review(id, &review, leep_core::review_index::Posted::Unknown)
+            .await
+            .unwrap();
     }
 
     async fn status(&self, id: ChangesetId) -> ReviewStatusResponse {
