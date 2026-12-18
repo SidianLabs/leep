@@ -1305,8 +1305,11 @@ pub struct NoteFilter {
 /// asks about at once.
 pub const MAX_NOTE_FILTER_PATHS: usize = 100;
 /// Most distinct anchors (the paths and the directories above them) one
-/// [`NoteFilter`] probes, so a store binds a bounded number of values.
-pub const MAX_NOTE_FILTER_ANCHORS: usize = 2048;
+/// [`NoteFilter`] probes, so a store binds a bounded number of values. On
+/// Postgres 16 with 200,000 notes, an `anchor IN` list of 400 still used
+/// `notes_anchor` (1.3 ms); from 512 the planner walked the primary key
+/// backwards over every row (47 to 96 ms).
+pub const MAX_NOTE_FILTER_ANCHORS: usize = 384;
 
 /// Most anchors one [`CoordStore::notes_at`] call probes.
 pub const MAX_NOTE_ANCHORS: usize = 512;

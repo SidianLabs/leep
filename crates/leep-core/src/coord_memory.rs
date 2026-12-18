@@ -1309,6 +1309,25 @@ pub async fn check_note_anchors_contract(store: &dyn CoordStore) {
         ..all.clone()
     };
     assert!(store.list_notes(&f).await.is_err(), "past the path cap");
+    // Under the path cap, but past the anchor cap: 4 trees of 99 levels.
+    let deep: Vec<String> = (0..4)
+        .map(|t| format!("t{t}/{}", vec!["d"; 98].join("/")))
+        .collect();
+    let f = NoteFilter {
+        paths: deep.clone(),
+        ..all.clone()
+    };
+    assert!(
+        f.path_anchors().len() > crate::coord::MAX_NOTE_FILTER_ANCHORS,
+        "{}",
+        f.path_anchors().len()
+    );
+    assert!(store.list_notes(&f).await.is_err(), "past the anchor cap");
+    let f = NoteFilter {
+        paths: deep[..3].to_vec(),
+        ..all.clone()
+    };
+    assert!(store.list_notes(&f).await.is_ok(), "at most the anchor cap");
     let by_ref = NoteFilter {
         anchor_ref: Some("review/anc".into()),
         ..all.clone()

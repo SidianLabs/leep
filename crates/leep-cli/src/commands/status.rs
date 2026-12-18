@@ -507,12 +507,12 @@ mod tests {
         assert_eq!(a.paths[0], "f000");
 
         // 40 files 60 directories deep, each in its own tree: 61 anchors
-        // apiece, so 33 fit under 2,048.
+        // apiece, so 6 fit under 384.
         let deep: Vec<String> = (0..40)
             .map(|i| format!("{}/f", vec![format!("d{i}"); 60].join("/")))
             .collect();
         let a = notes_paths(deep.iter().map(String::as_str));
-        assert_eq!((a.paths.len(), a.of), (33, 40));
+        assert_eq!((a.paths.len(), a.of), (6, 40));
         let filter = leep_core::coord::NoteFilter {
             paths: a.paths.clone(),
             ..Default::default()

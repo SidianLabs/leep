@@ -928,7 +928,7 @@ base.
 
 Paths are sent as the server reads them, with surrounding spaces and a
 leading `./` dropped, so a file named ` a.rs` shows the notes on `a.rs`.
-One request takes at most 100 paths and 2,048 anchors (the paths and the
+One request takes at most 100 paths and 384 anchors (the paths and the
 directories above them); past either, status asks about the first changed
 paths in sorted order that fit and says so:
 `3 notes on the first 100 of 140 changed files: ...`.
