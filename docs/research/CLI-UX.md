@@ -426,7 +426,7 @@ only dependency allowed is `leep-core`).
 | P2-3 | Typos beyond clap's similarity | Suggest `Did you mean` for refs and revs (`leep switch mian` -> `main`). | S | H | CLI only. |
 | P2-4 | Progress for slow paths | Spinner/bar on `checkout`, large `commit` uploads, first `search` on an unindexed rev, only on a TTY; print something within 100 ms. | M | H | CLI only. |
 | P2-5 | Config file and precedence | Documented flags > env > `.leep/config.json` > `~/.config/leep/config.toml` (XDG). | M | B | ADR if config format is persisted. |
-| P2-6 | `reset` semantics | Decide whether no-argument `reset --hard` should move to the parent; at least print "moved to parent". | S | H | Compatibility decision. |
+| P2-6 | `reset` semantics | Decide whether no-argument `reset --hard` should move to the parent; at least print "moved to parent". | S | H | Decided: `reset --hard` needs a REV; without one it refuses and names the base and its parent (`changelog.d/cli-reset-hard-needs-rev.md`). |
 | P2-7 | Machine-readable help | `leep help --json` (command tree, flags, exit codes) for agent frameworks. | M | A | CLI only. |
 | P2-8 | `absorb`, `split`, `fold`-style history editing | Evaluate from Sapling once agents ask. | L | H | Not recommended yet. |
 
