@@ -26,6 +26,11 @@ jobs:
     # the 6-hour default.
     timeout-minutes: 90
     services:
+      # The image's default max_connections (100) is enough for the tests on
+      # this 4-core runner. CONTRIBUTING.md asks 500 of a Postgres of your
+      # own, as 8 cores open more than 100: a larger runner needs that too,
+      # and a service container takes no server flags, so it would need a
+      # step that runs `ALTER SYSTEM SET max_connections` and a restart.
       postgres:
         image: postgres:16
         env:
@@ -55,10 +60,14 @@ jobs:
       # No two ADRs share a number (docs/adr/README.md).
       - run: ./scripts/check-adr-numbers.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # For the completion tests, which skip a shell they do not find (bash
+      # is on the image).
+      - name: Install zsh and fish
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends zsh fish
       - run: cargo test --workspace --exclude leep-e2e 2>&1 | tee "$RUNNER_TEMP/test.log"
         shell: bash
       # Tests that need a tool they do not find pass and print this.
-      - name: No test skipped for want of Postgres or git
+      - name: No test skipped for want of Postgres, git or a shell
         run: "! grep 'SKIPPED:' \"$RUNNER_TEMP/test.log\""
       # The e2e tests drive the built binaries. The crash target runs in the
       # `crash` job; every other leep-e2e test target runs here.

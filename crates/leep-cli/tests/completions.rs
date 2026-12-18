@@ -34,6 +34,13 @@ fn every_shell_gets_the_commands_and_no_secrets() {
     }
 }
 
+/// A test that cannot run says so on the real stderr: `eprintln!` is
+/// captured, and CI fails on any `SKIPPED:` line it sees.
+fn skipped(why: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "SKIPPED: {why}");
+}
+
 /// Parse each script with its shell, where that shell is installed.
 #[test]
 fn the_scripts_parse() {
@@ -44,7 +51,7 @@ fn the_scripts_parse() {
             .stderr(Stdio::piped())
             .spawn()
         else {
-            eprintln!("SKIPPED: {shell} is not installed");
+            skipped(&format!("{shell} (install {shell}) in the_scripts_parse"));
             continue;
         };
         let text = script(shell);
@@ -83,7 +90,7 @@ fn bash_completes_a_command_and_an_option() {
         Some(String::from_utf8(out.stdout).unwrap().trim().to_string())
     };
     let Some(s) = offered("leep mer", 1) else {
-        eprintln!("SKIPPED: bash is not installed");
+        skipped("bash (install bash) in bash_completes_a_command_and_an_option");
         return;
     };
     assert_eq!(s, "merge merge-base");

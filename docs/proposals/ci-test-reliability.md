@@ -1,7 +1,10 @@
 # Proposal: CI runs the whole suite with nothing skipped
 
-Status: changes 1 and 2 are applied in `.github/workflows/rust.yml`, the
-variable in the `crash` job as well. Change 3 is optional and not planned.
+Status: changes 1 and 2 are applied in `.github/workflows/rust.yml`. The
+`test` and `crash` jobs both set the variable, and `test` fails on a
+`SKIPPED:` line in the log of the workspace tests; the e2e steps are not
+piped to a log, so a skip there is not caught. Change 3 is optional and not
+planned.
 
 ## Why
 
