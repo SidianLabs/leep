@@ -84,6 +84,10 @@ const BUDGETS: &[Limit] = &[
     // it: the walk's scope and the predecessor come from that read.
     Limit::fixed("search", "meta calls", 33),
     Limit::fixed("search", "blob calls", 297),
+    // The same search on a new process once every row is stored: nothing
+    // is derived, and the searched changeset's own row is still read for
+    // its first parent (one call; 0 before the walk was scoped).
+    Limit::fixed("search warm", "meta calls", 22),
     // The warmer's search derivation of one land that changed one file
     // three directories deep, its parent indexed: per directory on the path
     // one batched row read on the way down and one write on the way up,
@@ -366,6 +370,34 @@ async fn search_budget() {
         ],
         &u,
     );
+}
+
+#[tokio::test]
+async fn search_warm_budget() {
+    let (r, blobs, meta) = plain();
+    build(&r, &[]).await;
+    let head = r.meta().get_ref("main").await.unwrap().unwrap();
+    let mut changes = BTreeMap::new();
+    for i in 0..256 {
+        let body = Bytes::from(format!("fn f{i}() {{ needle_{} }}\n", i % 7));
+        let h = r.put_blob(body.clone()).await.unwrap();
+        changes.extend(one_file(&format!("src/m{}/f{i}.rs", i % 16), h, body.len()));
+    }
+    let tip = r.create_changeset(changeset(head, changes)).await.unwrap();
+    r.derive_search(tip).await.unwrap();
+    let (fresh, b) = counted(blobs, meta);
+    b.start();
+    let found = fresh
+        .search(tip, &SearchQuery::new("needle_3"))
+        .await
+        .unwrap();
+    let u = b.stop();
+    assert!(!found.matches.is_empty());
+    assert_eq!(
+        found.stats.tree_rows_derived + found.stats.blob_rows_derived,
+        0
+    );
+    budget_check("search warm", &[("meta calls", 0, u.meta_calls())], &u);
 }
 
 /// One land's search derivation on a warm process, after a chain of lands

@@ -725,6 +725,7 @@ impl Repo {
             }
             Ok::<_, Error>((matches, truncated, resume))
         };
+        // Replaces any outer scope: no caller searches inside another walk.
         let (matches, truncated, resume) =
             Repo::reading_under_scope(scope.clone(), Box::pin(walk)).await?;
         stats.files_considered = walk_stats.considered.load(Ordering::Relaxed);

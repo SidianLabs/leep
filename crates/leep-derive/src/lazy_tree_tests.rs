@@ -914,6 +914,8 @@ async fn an_inherited_unstored_directory_outlives_its_origin() {
 struct Between {
     inner: Arc<MemoryBlobStore>,
     hook: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// Runs before each single read, when set.
+    single: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 #[async_trait::async_trait]
@@ -922,6 +924,9 @@ impl BlobStore for Between {
         self.inner.put_with_hash(hash, data).await
     }
     async fn get(&self, hash: &Hash) -> leep_core::Result<Option<Bytes>> {
+        if let Some(hook) = self.single.get() {
+            hook();
+        }
         self.inner.get(hash).await
     }
     async fn get_many(&self, hashes: &[Hash]) -> leep_core::Result<Vec<Option<Bytes>>> {
@@ -953,6 +958,7 @@ async fn a_walk_of_an_unstored_tree_outlives_the_caches() {
     let blobs = Arc::new(Between {
         inner: Arc::new(MemoryBlobStore::new()),
         hook: Default::default(),
+        single: Default::default(),
     });
     let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new())).with_lazy_create_trees(true);
     let base = cs(
@@ -1023,6 +1029,7 @@ async fn a_land_and_a_git_commit_walk_an_unstored_tree_past_the_caches() {
     let blobs = Arc::new(Between {
         inner: Arc::new(MemoryBlobStore::new()),
         hook: Default::default(),
+        single: Default::default(),
     });
     let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new()))
         .with_lazy_create_trees(true)
@@ -1153,6 +1160,7 @@ async fn between_repo() -> (Arc<Between>, Repo, ChangesetId) {
     let blobs = Arc::new(Between {
         inner: Arc::new(MemoryBlobStore::new()),
         hook: Default::default(),
+        single: Default::default(),
     });
     let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new())).with_lazy_create_trees(true);
     let files = [
@@ -1546,4 +1554,128 @@ async fn the_warmer_derives_a_heads_search_index_after_its_unstored_parent() {
         .await
         .unwrap();
     assert_eq!(have, vec![true]);
+}
+
+// The cases below read through a cold handle, `f`, on the stores of the
+// repository that made the commits. That handle knows the trees it
+// created, so a test on it does not show a lost node: on the old search
+// code these three answered NotFound, the tests above did not.
+
+/// A cold handle whose caches are emptied before every read of a stored
+/// node, single and batched, and `extra` after each single one.
+fn cold_forgetting(
+    blobs: &Between,
+    r: &Repo,
+    extra: impl Fn(&Repo) + Send + Sync + 'static,
+) -> Repo {
+    let f = cold(r);
+    let forget = f.clone();
+    let _ = blobs.hook.set(Box::new(move || forget.forget_lazy_trees()));
+    let single = f.clone();
+    let _ = blobs.single.set(Box::new(move || {
+        single.forget_lazy_trees();
+        extra(&single);
+    }));
+    f.forget_lazy_trees();
+    f
+}
+
+fn under(path: &str) -> crate::SearchQuery {
+    let mut q = crate::SearchQuery::new("line");
+    q.path = path.into();
+    q
+}
+
+/// A search whose parents the process learns only once the walk has begun,
+/// as a busy server learns them from other requests: the scope and the
+/// predecessor come from the one read of the parent the search makes first.
+#[tokio::test]
+async fn a_cold_search_scopes_parents_learned_mid_walk() {
+    for knows_parent_root in [false, true] {
+        let (blobs, r, base) = between_repo().await;
+        let (parent, copy) = copy_on_unstored_parent(&r, base).await;
+        let proot = r.root_tree(parent).await.unwrap();
+        let learn = move |f: &Repo| {
+            f.remember_read(vec![
+                crate::repo::RememberedRead {
+                    id: copy,
+                    parents: Some(Arc::from(vec![parent])),
+                    generation: None,
+                    root: None,
+                },
+                crate::repo::RememberedRead {
+                    id: parent,
+                    parents: None,
+                    generation: None,
+                    root: Some(proot),
+                },
+            ])
+        };
+        let f = cold_forgetting(&blobs, &r, learn);
+        if knows_parent_root {
+            f.remember_read(vec![crate::repo::RememberedRead {
+                id: parent,
+                parents: None,
+                generation: None,
+                root: Some(proot),
+            }]);
+        }
+        let found = f.search(copy, &under("a/b")).await.unwrap();
+        assert_eq!(
+            found.matches.len(),
+            3,
+            "knows the parent's root: {knows_parent_root}"
+        );
+    }
+}
+
+/// An indexed ancestor stands in for a parent without filters; its tree is
+/// not stored, so the derivation reads it under the ancestor.
+#[tokio::test]
+async fn a_cold_derivation_reads_the_stand_in_ancestors_unstored_tree() {
+    let (blobs, r, base) = between_repo().await;
+    let rebased = |id, onto| {
+        let r = r.clone();
+        async move {
+            match r.rebase(id, onto).await.unwrap() {
+                leep_core::api::RebaseResponse::Rebased { id } => id,
+                x => panic!("{x:?}"),
+            }
+        }
+    };
+    let anc = cs(
+        &[base],
+        changes(&r, &[("a/b/c/g", Some("line g\n"))]).await,
+        "anc",
+    );
+    let anc = r.create_changeset(anc).await.unwrap();
+    let mid = cs(
+        &[base],
+        changes(&r, &[("s/t/u/w", Some("w\n"))]).await,
+        "mid",
+    );
+    let mid = r.create_changeset(mid).await.unwrap();
+    let parent = rebased(mid, anc).await;
+    let other = cs(
+        &[base],
+        changes(&r, &[("a/b/c/h", Some("line h\n"))]).await,
+        "other",
+    );
+    let other = r.create_changeset(other).await.unwrap();
+    let copy = rebased(other, parent).await;
+    r.derive_search(anc).await.unwrap();
+    let f = cold_forgetting(&blobs, &r, |_| {});
+    let report = f.derive_search(copy).await.unwrap();
+    assert!(report.tree_rows > 0);
+}
+
+/// A search under a path finds the directory in an unstored tree on a
+/// cold handle.
+#[tokio::test]
+async fn a_cold_search_under_a_path_finds_the_directory_of_an_unstored_tree() {
+    let (blobs, r, base) = between_repo().await;
+    let (parent, _) = unstored_parent_and_other(&r, base).await;
+    let f = cold_forgetting(&blobs, &r, |_| {});
+    let found = f.search(parent, &under("a/b")).await.unwrap();
+    assert_eq!(found.matches.len(), 2);
 }
