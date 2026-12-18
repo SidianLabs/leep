@@ -171,7 +171,13 @@ mod tests {
         let store = SqliteMetaStore::connect(&url).await.unwrap();
         let before = storage_facts(&url).await.unwrap();
         assert_eq!(before.backend, Backend::Sqlite);
-        assert_eq!(before.data_dir.as_deref(), Some(dir.path()));
+        // SQLite reports the resolved path; a temp dir can be behind a symlink
+        // (on macOS /var is one).
+        let resolved = |p: &std::path::Path| p.canonicalize().unwrap();
+        assert_eq!(
+            before.data_dir.as_deref().map(resolved),
+            Some(resolved(dir.path()))
+        );
         for i in 0..200u8 {
             store
                 .put_derived("x", &Hash([i; 32]), vec![i; 4000].into())

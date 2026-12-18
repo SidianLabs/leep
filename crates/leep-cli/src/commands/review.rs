@@ -600,6 +600,13 @@ fn origin_line(id: ChangesetId, o: &OriginStatus) -> String {
     }
     if o.carried {
         line.push_str("; carried");
+        // When nothing carries, the reason already names them.
+        for n in &o.not_counted {
+            line.push_str(&format!(
+                "; approval by {} does not count here: {}",
+                n.reviewer, n.reason
+            ));
+        }
         return line;
     }
     // A reason beside `differs` says why the path does not carry (an
@@ -1079,6 +1086,46 @@ mod tests {
         );
     }
 
+    /// Set-aside approvals are named after a carried origin; without any the
+    /// line is what it was before servers sent them.
+    #[test]
+    fn an_origin_line_names_approvals_set_aside() {
+        use leep_core::api::{NotCounted, OriginReview};
+        let x = ChangesetId(Hash::of_blob(b"orig"));
+        let sx = short(x);
+        let mut o = OriginStatus {
+            from: x,
+            reviews: vec![OriginReview {
+                reviewer: "rhea".into(),
+                verdict: Verdict::Approve,
+            }],
+            carried: true,
+            differs: vec![],
+            reason: None,
+            not_counted: vec![],
+        };
+        assert_eq!(
+            origin_line(id(), &o),
+            format!("replaces {sx}, approved by rhea; carried")
+        );
+        o.not_counted = vec![NotCounted {
+            reviewer: "orch".into(),
+            reason: "orch made it".into(),
+        }];
+        assert_eq!(
+            origin_line(id(), &o),
+            format!(
+                "replaces {sx}, approved by rhea; carried; approval by orch does not count \
+                 here: orch made it"
+            )
+        );
+        // Not carried: the reason already names them, once.
+        o.carried = false;
+        o.reason = Some("approval by orch does not count here: orch made it".into());
+        let line = origin_line(id(), &o);
+        assert_eq!(line.matches("does not count").count(), 1, "{line}");
+    }
+
     #[test]
     fn status_says_how_a_verdict_carried_and_why_one_did_not() {
         use leep_core::api::OriginReview;
@@ -1102,6 +1149,7 @@ mod tests {
             carried,
             differs: differs.iter().map(|p| RepoPath::new(*p).unwrap()).collect(),
             reason: reason.map(String::from),
+            not_counted: Vec::new(),
         };
         let resp = ReviewStatusResponse {
             changeset: id(),

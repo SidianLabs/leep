@@ -41,18 +41,28 @@ fn skipped(why: &str) {
     let _ = writeln!(std::io::stderr().lock(), "SKIPPED: {why}");
 }
 
-/// Parse each script with its shell, where that shell is installed.
+/// Parse each script with its shell, where that shell is installed. On
+/// Windows `bash` is the WSL stub and zsh and fish are absent, so all three
+/// skip there and the test checks nothing.
 #[test]
 fn the_scripts_parse() {
     for shell in ["bash", "zsh", "fish"] {
+        // Windows has a `bash` that only says WSL is not installed.
+        let works = Command::new(shell)
+            .args(["-c", "exit 0"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !works {
+            skipped(&format!("{shell} (install {shell}) in the_scripts_parse"));
+            continue;
+        }
         let Ok(mut child) = Command::new(shell)
             .arg("-n")
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
         else {
-            skipped(&format!("{shell} (install {shell}) in the_scripts_parse"));
-            continue;
+            panic!("{shell} did not start");
         };
         let text = script(shell);
         child

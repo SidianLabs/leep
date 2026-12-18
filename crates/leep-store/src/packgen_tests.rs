@@ -38,13 +38,24 @@ fn packs_mtime(root: &Path) -> SystemTime {
         .unwrap()
 }
 
+/// Open a directory so its times can be set. Windows opens one only with
+/// `FILE_FLAG_BACKUP_SEMANTICS`, and sets times only with
+/// `FILE_WRITE_ATTRIBUTES` access.
+fn open_dir(path: &Path) -> std::fs::File {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(0x0100).custom_flags(0x0200_0000);
+    }
+    options.open(path).unwrap()
+}
+
 /// Set the modification time of `packs/`, as a change within one
 /// timestamp tick (or a filesystem that hides it) leaves it.
 fn set_packs_mtime(root: &Path, t: SystemTime) {
-    std::fs::File::open(root.join(PACKS_DIR))
-        .unwrap()
-        .set_modified(t)
-        .unwrap();
+    open_dir(&root.join(PACKS_DIR)).set_modified(t).unwrap();
 }
 
 fn absent() -> Hash {

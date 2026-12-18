@@ -137,9 +137,21 @@ struct Checked {
     blobs: Arc<Deferred>,
     violations: Mutex<Vec<String>>,
     writes: Mutex<usize>,
+    /// Let other lands queue behind each one, so that they form batches big
+    /// enough to pack. A memory store swaps in microseconds, so without
+    /// this the batch sizes depend on how the threads happen to interleave:
+    /// on the Windows runner they stayed under `pack_min`. Not a clock
+    /// matter; it holds the same on every platform, so it runs on all.
+    slow_swaps: bool,
 }
 
 impl Checked {
+    async fn before_swap(&self) {
+        if self.slow_swaps {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     fn check(&self, cs: &Changeset, rows: &[DerivedRow]) {
         *self.writes.lock().unwrap() += 1;
         let id = cs.id();
@@ -241,6 +253,7 @@ impl MetaStore for Checked {
         new: Option<ChangesetId>,
         ctx: &RefUpdateContext,
     ) -> Result<bool> {
+        self.before_swap().await;
         self.inner.cas_ref_logged(name, expected, new, ctx).await
     }
 
@@ -250,6 +263,7 @@ impl MetaStore for Checked {
         expected: Option<ChangesetId>,
         steps: &[RefStep],
     ) -> Result<usize> {
+        self.before_swap().await;
         self.inner.cas_ref_logged_chain(name, expected, steps).await
     }
 
@@ -310,6 +324,7 @@ fn repo_packing(pack_min: usize) -> (Repo, Arc<Deferred>, Arc<Checked>) {
         blobs: blobs.clone(),
         violations: Mutex::default(),
         writes: Mutex::default(),
+        slow_swaps: pack_min > 0,
     });
     (Repo::new(blobs.clone(), meta.clone()), blobs, meta)
 }

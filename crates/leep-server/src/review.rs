@@ -29,12 +29,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use leep_core::api::{
-    OriginReview, OriginStatus, PathReview, ReviewEntry, ReviewStatusResponse, ReviewsResponse,
+    NotCounted, OriginReview, OriginStatus, PathReview, ReviewEntry, ReviewStatusResponse,
+    ReviewsResponse,
 };
 use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::review::{DelegatedReviewer, Review, ReviewSource, Verdict, NEEDS_REVIEW_MARKER};
 use leep_core::review_index::{Complete, Posted};
-use leep_core::{ChangesetId, Error, Result};
+use leep_core::{ChangesetId, Error, RepoPath, Result};
 use leep_derive::owners::OwnersResolver;
 use leep_derive::review::{
     AutoRule, Carried, CarryRefusal, CarryScope, ChangesetReview, PathRule, ReviewRules,
@@ -72,6 +73,19 @@ pub const MAX_CARRY_CHECKS: usize = 16;
 /// past what a land reads, since an approval left on one stays live, but
 /// bounded: a client writes the origins, and each costs two reads.
 pub const MAX_TAKE_BACK_ORIGINS: usize = 1024;
+
+/// Most set-aside approvals a land refusal names; the rest are counted.
+/// Each is a clause of one error line, and a stack can name many origins.
+pub const MAX_NOT_COUNTED_NAMED: usize = 8;
+
+/// What a judgement found about each origin, for a status or a refusal.
+#[derive(Default)]
+struct Origins {
+    list: Vec<OriginStatus>,
+    /// For an origin with approvals set aside: the paths its check carries
+    /// on, so a refusal names it only beside a path it would have approved.
+    covers: HashMap<ChangesetId, HashSet<RepoPath>>,
+}
 
 /// More origins than one judgement reads. One left out could hold a
 /// rejection, so nothing carries and a land is refused (ADR 0085).
@@ -505,7 +519,7 @@ impl ReviewService {
         target_ref: &str,
         owners: &mut OwnersResolver<'_>,
         seen: &mut CarryCache,
-        origins: Option<&mut Vec<OriginStatus>>,
+        origins: Option<&mut Origins>,
     ) -> Result<(ChangesetReview, Option<String>)> {
         let reviews = self.reviews_for(repo, id, seen).await?;
         let mut scope = CarryScope::for_ref(repo.carry_merges(target_ref), Some(&mut *owners));
@@ -546,7 +560,7 @@ impl ReviewService {
         own: &[Review],
         scope: &mut CarryScope<'_, '_>,
         seen: &mut CarryCache,
-        mut origins: Option<&mut Vec<OriginStatus>>,
+        mut origins: Option<&mut Origins>,
     ) -> Result<std::result::Result<Vec<Carried>, TooManyOrigins>> {
         let (candidates, more) = repo.carry_walk(id).await?;
         if more {
@@ -591,7 +605,7 @@ impl ReviewService {
             checks += 1;
             if checks > MAX_CARRY_CHECKS {
                 if let Some(o) = origins {
-                    for s in o.iter_mut() {
+                    for s in o.list.iter_mut() {
                         s.carried = false;
                         s.differs.clear();
                         s.reason = Some(format!(
@@ -654,13 +668,16 @@ impl ReviewService {
                 let (carried, reason) = if carried && not_counted.len() == reviews.len() {
                     let why: Vec<String> = not_counted
                         .iter()
-                        .map(|(who, why)| format!("approval by {who:?} does not count here: {why}"))
+                        .map(|(who, why)| format!("approval by {who} does not count here: {why}"))
                         .collect();
                     (false, Some(why.join("; ")))
                 } else {
                     (carried, reason)
                 };
-                o.push(OriginStatus {
+                if let (Ok(paths), false) = (&check, not_counted.is_empty()) {
+                    o.covers.insert(from, paths.keys().cloned().collect());
+                }
+                o.list.push(OriginStatus {
                     from,
                     reviews: reviews
                         .iter()
@@ -673,6 +690,13 @@ impl ReviewService {
                     carried,
                     differs,
                     reason,
+                    not_counted: not_counted
+                        .iter()
+                        .map(|(who, why)| NotCounted {
+                            reviewer: who.clone(),
+                            reason: why.clone(),
+                        })
+                        .collect(),
                 });
             }
             // An empty set reproduces nothing a verdict could count on.
@@ -807,7 +831,7 @@ impl ReviewService {
         repo.get_changeset(id).await?;
         let head = repo.meta().get_ref(target_ref).await?;
         let mut owners = OwnersResolver::new(repo, head).await?;
-        let mut origins = Vec::new();
+        let mut origins = Origins::default();
         let (review, unread) = self
             .judge(
                 repo,
@@ -873,7 +897,7 @@ impl ReviewService {
                     carry_source: source.map(|s| s.to_string()),
                 })
                 .collect(),
-            origins,
+            origins: origins.list,
             refused,
         })
     }
@@ -906,16 +930,47 @@ impl RequireReview {
     }
 }
 
-fn blocker_text(id: ChangesetId, p: &leep_derive::review::PathStatus) -> String {
+/// Approvals set aside (ADR 0085 rule 4) are named when the path they would
+/// have approved still needs one: without them the refusal reads as if the
+/// approval were lost. Past [`MAX_NOT_COUNTED_NAMED`] they are counted.
+fn blocker_text(id: ChangesetId, p: &leep_derive::review::PathStatus, origins: &Origins) -> String {
     let why = match p.rule {
         PathRule::Rejected => format!("rejected by {}", p.rejected_by.join(", ")),
         _ if p.owners.is_empty() => "needs approval from any reviewer".to_string(),
         _ => format!("needs approval from one of [{}]", p.owners.join(", ")),
     };
-    format!(
+    let mut text = format!(
         "changeset {id} {NEEDS_REVIEW_MARKER}: path {} {why}",
         p.path
-    )
+    );
+    if p.rule == PathRule::Rejected {
+        return text;
+    }
+    let covering = origins.list.iter().filter(|o| {
+        origins
+            .covers
+            .get(&o.from)
+            .is_some_and(|paths| paths.contains(&p.path))
+    });
+    let set_aside: Vec<(ChangesetId, &NotCounted)> = covering
+        .flat_map(|o| o.not_counted.iter().map(move |n| (o.from, n)))
+        .collect();
+    for (from, n) in set_aside.iter().take(MAX_NOT_COUNTED_NAMED) {
+        text.push_str(&format!(
+            "; the approval by {} of {from} does not count here: {}",
+            n.reviewer, n.reason
+        ));
+    }
+    if set_aside.len() > MAX_NOT_COUNTED_NAMED {
+        let more = set_aside.len() - MAX_NOT_COUNTED_NAMED;
+        let rest = if more == 1 {
+            "approval that does not count here"
+        } else {
+            "approvals that do not count here"
+        };
+        text.push_str(&format!("; and {more} more {rest}"));
+    }
+    text
 }
 
 #[async_trait]
@@ -947,9 +1002,17 @@ impl LandPolicy for RequireReview {
                 tracing::info!(%id, target_ref, "land refused: bad OWNERS line");
                 return Err(Error::Policy(why));
             }
+            let mut origins = Origins::default();
             let (review, unread) = self
                 .service
-                .judge(repo, *id, target_ref, &mut owners, &mut seen, None)
+                .judge(
+                    repo,
+                    *id,
+                    target_ref,
+                    &mut owners,
+                    &mut seen,
+                    Some(&mut origins),
+                )
                 .await?;
             // Coded `invalid`, not `needs_review`: asking for a review, which
             // is what clients do with that code, cannot help here.
@@ -959,7 +1022,7 @@ impl LandPolicy for RequireReview {
             }
             if let Some(p) = review.first_blocker() {
                 tracing::info!(%id, target_ref, path = %p.path, "land refused: needs review");
-                return Err(Error::Policy(blocker_text(*id, p)));
+                return Err(Error::Policy(blocker_text(*id, p, &origins)));
             }
         }
         Ok(())
@@ -1036,6 +1099,82 @@ mod tests {
         );
         assert!(err(r#"{"auto_approve":"comment_only"}"#).contains("bad JSON"));
         assert!(err(r#"{"identical_only_globs":["["]}"#).contains("bad identical_only glob"));
+    }
+
+    /// Set-aside approvals are named only beside a path their origin would
+    /// have approved, and past the cap only counted.
+    #[test]
+    fn a_refusal_names_set_aside_approvals_up_to_the_cap() {
+        use leep_core::Hash;
+        let id = ChangesetId(Hash::of_blob(b"id"));
+        let path = |p: &str| RepoPath::new(p).unwrap();
+        let blocked = leep_derive::review::PathStatus {
+            path: path("a.rs"),
+            rule: PathRule::Pending,
+            owners: vec!["rhea".into()],
+            approved_by: vec![],
+            rejected_by: vec![],
+            carried_from: None,
+            carried_rule: None,
+        };
+        let origin = |seed: &[u8], names: usize| OriginStatus {
+            from: ChangesetId(Hash::of_blob(seed)),
+            reviews: vec![],
+            carried: true,
+            differs: vec![],
+            reason: None,
+            not_counted: (0..names)
+                .map(|i| NotCounted {
+                    reviewer: format!("o/w{i}"),
+                    reason: "same lineage".into(),
+                })
+                .collect(),
+        };
+        let mut origins = Origins::default();
+        // Covers a.rs, with the cap's worth of set-aside approvals.
+        let near = origin(b"near", MAX_NOT_COUNTED_NAMED);
+        origins.covers.insert(near.from, [path("a.rs")].into());
+        // Covers only b.rs: never named beside a.rs.
+        let far = origin(b"far", 3);
+        origins.covers.insert(far.from, [path("b.rs")].into());
+        origins.list = vec![near.clone(), far.clone()];
+
+        let text = blocker_text(id, &blocked, &origins);
+        assert_eq!(
+            text.matches("does not count here").count(),
+            MAX_NOT_COUNTED_NAMED,
+            "{text}"
+        );
+        assert!(!text.contains("more approvals"), "{text}");
+        assert!(!text.contains(&far.from.to_string()), "{text}");
+        assert!(
+            text.contains(&format!(
+                "; the approval by o/w0 of {} does not count here: same lineage",
+                near.from
+            )),
+            "{text}"
+        );
+
+        // One past the cap: the extra one is counted, not named.
+        let mut over = origin(b"over", 1);
+        over.not_counted[0].reviewer = "o/extra".into();
+        origins.covers.insert(over.from, [path("a.rs")].into());
+        origins.list.push(over);
+        let text = blocker_text(id, &blocked, &origins);
+        assert!(!text.contains("o/extra"), "{text}");
+        assert!(
+            text.ends_with("; and 1 more approval that does not count here"),
+            "{text}"
+        );
+
+        // A rejected path names none.
+        let rejected = leep_derive::review::PathStatus {
+            rule: PathRule::Rejected,
+            rejected_by: vec!["bo".into()],
+            ..blocked
+        };
+        let text = blocker_text(id, &rejected, &origins);
+        assert!(!text.contains("does not count"), "{text}");
     }
 
     /// The index changes what a decision costs, never what it counts: listed

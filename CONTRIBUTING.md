@@ -19,7 +19,11 @@
    dependencies, also run `cargo deny check` (see "Supply-chain checks").
    Running these checks for many refs on one small machine: see
    [docs/OPERATIONS.md](docs/OPERATIONS.md#checking-many-refs-on-one-small-box).
-   Windows runs the unit and integration tests; Linux and macOS also run the e2e, soak and crash tests.
+   The unit and integration tests run on Windows, macOS and Linux; the e2e,
+   soak and crash tests need Linux or macOS. CI tests Linux on pull requests
+   and on pushes to `main` and to review refs, and Windows and macOS nightly
+   and on review refs named `review/platforms-*`
+   (`.github/workflows/platforms.yml`).
 4. Keep PRs to one logical change. Follow the commit, branch and PR
    conventions in [`.claude/skills/commit-and-pr/SKILL.md`](.claude/skills/commit-and-pr/SKILL.md).
    A commit made with an AI agent credits it with a `Co-Authored-By:`

@@ -1,7 +1,7 @@
 //! `docs/HTTP-API.md` is made from the doc comments of `leep_core::api`.
 //!
 //! What is checked: the file is what the doc comments make; the endpoint
-//! table has a row for every `METHOD /v1/...` that a `.route(...)` call in
+//! tables, one per area, have a row for every `METHOD /v1/...` that a `.route(...)` call in
 //! the server's source names, and no row that none names (but three sub-paths
 //! served by another route's handler); the server routes nothing in a way
 //! these checks cannot read (`.nest(`, `.merge(`, `any(`, ...); and the error
@@ -228,9 +228,15 @@ fn document() -> String {
         }
     }
     let mut out = HEADER.to_string();
-    let table = doc.find("| Method").expect("the endpoint table");
-    out.push_str("## Endpoints\n\n");
-    let body = doc[table..].replace("\n# ", "\n## ");
+    let start = doc.find("\n# Endpoints\n").expect("the endpoint tables") + 1;
+    // A level down: the page's title is the only `#` heading.
+    let body: String = doc[start..]
+        .lines()
+        .map(|l| {
+            let deeper = if l.starts_with('#') { "#" } else { "" };
+            format!("{deeper}{l}\n")
+        })
+        .collect();
     out.push_str(&links(&body, &shown));
     out.push('\n');
     out.push_str(TYPES);
@@ -287,7 +293,7 @@ fn shape(path: &str) -> String {
     out
 }
 
-/// `METHOD /path` of every row of the endpoint table. A row that starts
+/// `METHOD /path` of every row of the endpoint tables. A row that starts
 /// with a method but whose path cell is not `` `/...` `` fails: skipped, it
 /// would escape the check that every row is routed.
 fn documented() -> BTreeSet<String> {
