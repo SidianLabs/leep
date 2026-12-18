@@ -964,18 +964,9 @@ impl Repo {
         self.add_heads(live, new).await
     }
 
-    /// The root trees of `ids`, those whose changeset is gone (collected,
-    /// holding nothing a search can reach) left out.
-    async fn roots_of(&self, ids: &[ChangesetId]) -> Result<Vec<Hash>> {
-        Ok(self
-            .heads_and_roots(ids)
-            .await?
-            .into_iter()
-            .map(|(_, t)| t)
-            .collect())
-    }
-
-    /// [`Repo::roots_of`], each root beside its changeset.
+    /// The root trees of `ids`, each beside its changeset, those whose
+    /// changeset is gone (collected, holding nothing a search can reach)
+    /// left out.
     async fn heads_and_roots(&self, ids: &[ChangesetId]) -> Result<Vec<(ChangesetId, Hash)>> {
         let mut out = Vec::new();
         for chunk in ids.chunks(TREE_BATCH) {

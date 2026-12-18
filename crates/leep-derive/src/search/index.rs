@@ -1625,11 +1625,18 @@ impl<'a> Writes<'a> {
 pub(crate) struct TreeRowMemo {
     trees: RowMemo,
     runs: RowMemo,
+    /// Tree nodes read to recompute rows the memo did not hold.
+    pub frames: u64,
 }
 
 impl TreeRowMemo {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Times either memo outgrew its budget and was emptied.
+    pub fn clears(&self) -> u64 {
+        self.trees.clears + self.runs.clears
     }
 }
 
@@ -1639,6 +1646,7 @@ impl TreeRowMemo {
 struct RowMemo {
     rows: std::collections::HashMap<Hash, Bytes>,
     bytes: usize,
+    clears: u64,
 }
 
 /// Bytes of filters each memo holds: a few hundred dense 64 KiB ones.
@@ -1649,6 +1657,7 @@ impl RowMemo {
         if self.bytes + row.len() > MEMO_BUDGET {
             self.rows.clear();
             self.bytes = 0;
+            self.clears += 1;
         }
         self.bytes += row.len();
         self.rows.insert(key, row);
@@ -1697,6 +1706,7 @@ impl Repo {
             return Ok(row.clone());
         }
         let c = Counters::default();
+        memo.frames += 1;
         let mut stack = vec![self.frame(root).await?];
         loop {
             let top = stack.last_mut().expect("stack is non-empty");
@@ -1719,6 +1729,7 @@ impl Repo {
                 }
             }
             if let Some(tree) = missing {
+                memo.frames += 1;
                 stack.push(self.frame(tree).await?);
                 continue;
             }

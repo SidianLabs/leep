@@ -118,6 +118,10 @@ pub struct Stats {
     /// long lazy history costs.
     pub lazy_derivations: u64,
     pub lazy_climb_scanned: u64,
+    /// Tree nodes read to recompute tree filter rows, and times the row
+    /// memo was emptied: what `--full` costs on a long history.
+    pub tree_row_frames: u64,
+    pub tree_row_memo_clears: u64,
     pub blobs_checked: u64,
     pub blobs_rehashed: u64,
     pub bytes_rehashed: u64,
@@ -1044,6 +1048,7 @@ impl Verifier<'_> {
         let meta = self.repo.meta().clone();
         let mut scan = RowScan::of(self.repo, kind, self.opts.full, self.opts.sample).await?;
         let mut memo = TreeRowMemo::new();
+        let mut rows_ticker = Ticker::new(Duration::from_secs(30));
         while let Some(page) = scan.next(&*meta).await? {
             for (key, value) in page {
                 // Keyed by a tree, not a changeset: a node the caches lost
@@ -1084,7 +1089,17 @@ impl Verifier<'_> {
                 }
             }
             self.tick();
+            if rows_ticker.due() {
+                self.progress.info(&format!(
+                    "verify: {kind}: {} rows checked, {} tree nodes read, {} memo clears",
+                    self.kstats(kind).checked,
+                    memo.frames,
+                    memo.clears(),
+                ));
+            }
         }
+        self.stats.tree_row_frames += memo.frames;
+        self.stats.tree_row_memo_clears += memo.clears();
         Ok(())
     }
 
