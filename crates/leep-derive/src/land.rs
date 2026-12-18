@@ -2011,6 +2011,8 @@ impl Repo {
         let mut seen = HashSet::from([head]);
         let mut next = VecDeque::from([head]);
         let mut scanned = 0;
+        // Each scanned copy's origin, and the copy it leads back to.
+        let mut lead: HashMap<ChangesetId, ChangesetId> = HashMap::new();
         while let Some(id) = next.pop_front() {
             let origin = match origins.get(&id) {
                 Some(o) => *o,
@@ -2023,6 +2025,9 @@ impl Repo {
             if origin == Some(cs) {
                 return Ok(Some(id));
             }
+            if let Some(o) = origin {
+                lead.entry(o).or_insert(id);
+            }
             scanned += 1;
             if scanned >= LANDED_COPY_SCAN {
                 break;
@@ -2032,6 +2037,74 @@ impl Repo {
                     next.push_back(p);
                 }
             }
+        }
+        self.copy_of_a_copy(cs, lead, origins).await
+    }
+
+    /// A copy of a copy of `cs`: the git mirror replays a ref's unpushed
+    /// lands each time git moves first (ADR 0062), so a land may sit on the
+    /// ref as a copy of its server copy, whose row names only that copy.
+    /// `lead` maps each origin the scan found to its copy on the ref; their
+    /// origins are followed, one batched read a level, for at most
+    /// `MAX_REBASE_CHAIN` levels; a chain longer than that is refused with a
+    /// conflict rather than guessed. Run only when the scan found no direct
+    /// copy: a land found directly costs nothing more, and one not found
+    /// costs a batched read a level, usually one (the originals' rows).
+    async fn copy_of_a_copy(
+        &self,
+        cs: ChangesetId,
+        mut lead: HashMap<ChangesetId, ChangesetId>,
+        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+    ) -> Result<Option<ChangesetId>> {
+        let mut done: HashSet<ChangesetId> = HashSet::new();
+        for _ in 0..crate::signatures::MAX_REBASE_CHAIN {
+            lead.retain(|id, _| done.insert(*id));
+            if lead.is_empty() {
+                break;
+            }
+            let want: Vec<ChangesetId> = lead
+                .keys()
+                .filter(|id| !origins.contains_key(id))
+                .copied()
+                .collect();
+            if !want.is_empty() {
+                let keys: Vec<_> = want.iter().map(|id| id.0).collect();
+                let rows = self
+                    .meta()
+                    .get_derived_many(crate::REBASED_ORIGIN_KIND, &keys)
+                    .await?;
+                for (id, row) in want.into_iter().zip(rows) {
+                    let origin = match row {
+                        None => None,
+                        Some(v) => Some(ChangesetId(leep_core::Hash(
+                            <[u8; 32]>::try_from(v.as_ref())
+                                .map_err(|_| Error::Encoding("bad rebased-origin value".into()))?,
+                        ))),
+                    };
+                    origins.insert(id, origin);
+                }
+            }
+            let mut deeper = HashMap::new();
+            for (id, copy) in lead {
+                match origins.get(&id).copied().flatten() {
+                    Some(o) if o == cs => return Ok(Some(copy)),
+                    Some(o) => {
+                        deeper.entry(o).or_insert(copy);
+                    }
+                    None => {}
+                }
+            }
+            lead = deeper;
+        }
+        lead.retain(|id, _| !done.contains(id));
+        if !lead.is_empty() {
+            // Landing it could add it a second time; not landing it could
+            // drop it. Neither is safe to guess.
+            return Err(Error::Conflict(format!(
+                "cannot tell whether {cs} is already on the ref: a change there was rebased \
+                 from it more than {} times; rebase {cs} onto the ref's head and land again",
+                crate::signatures::MAX_REBASE_CHAIN
+            )));
         }
         Ok(None)
     }
