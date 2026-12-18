@@ -134,6 +134,11 @@ struct Args {
         default_value_t = leep_derive::DEFAULT_CACHE_BYTES
     )]
     derive_cache_bytes: usize,
+    /// Give memory malloc keeps after it was freed back to the kernel once
+    /// more than this many bytes of it are resident, looked at every 10 s; 0
+    /// leaves it to malloc. Linux with glibc only.
+    #[arg(long, env = "LEEP_MALLOC_TRIM_BYTES", default_value_t = 64 << 20)]
+    malloc_trim_bytes: u64,
     /// Abort requests that run longer than this (0, 90s, 5m); 0 disables the
     /// bound. `gc --fence` must exceed it plus --meta-statement-timeout; `gc`
     /// warns when the values it is given do not.
@@ -2781,6 +2786,7 @@ async fn run() -> anyhow::Result<()> {
         config.clone(),
         std::time::Duration::from_secs(60),
     );
+    leep_server::observe::spawn_memory_upkeep(repo.clone(), args.malloc_trim_bytes);
     let index_leases = index_policy(&args, &mut repo)?;
     // The same gates as the lease candidates and the search retention's
     // filter backfill (`warms_indexes`, `warms_search`).

@@ -39,6 +39,10 @@ a manifest naming archives that are not there yet.
 Until the version is bumped, every release is `0.0.1` and `leep upgrade`
 tells releases apart by their `source` label: always pass `--source`.
 
+`.github/workflows/platforms.yml` builds the Windows and Apple silicon
+archives nightly and installs them with the real installers, so a broken
+release build shows before release day. It publishes nothing.
+
 ## Proposed CI jobs (not applied: CI changes need the owner's go-ahead)
 
 A `release.yml` workflow, run by hand (`workflow_dispatch`) or on a
@@ -48,8 +52,8 @@ A `release.yml` workflow, run by hand (`workflow_dispatch`) or on a
 |---|---|---|---|
 | linux-x64 | `ubuntu-22.04` | `x86_64-unknown-linux-gnu` | with cargo-zigbuild + zig: glibc 2.28 floor |
 | linux-arm64 | `ubuntu-22.04-arm` | `aarch64-unknown-linux-gnu` | native arm runner; cargo-zigbuild as above |
-| macos-arm64 | `macos-14` | `aarch64-apple-darwin` | |
-| macos-x64 | `macos-13` | `x86_64-apple-darwin` | or cross from macos-14 with `rustup target add x86_64-apple-darwin` |
+| macos-arm64 | `macos-15` | `aarch64-apple-darwin` | |
+| macos-x64 | `macos-15-intel` | `x86_64-apple-darwin` | or cross from macos-15 with `rustup target add x86_64-apple-darwin` |
 | windows-x64 | `windows-2022` | `x86_64-pc-windows-msvc` | run release.sh under Git Bash (`shell: bash`) |
 | publish | `ubuntu-latest` | – | needs all of the above |
 

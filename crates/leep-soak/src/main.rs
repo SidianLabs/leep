@@ -298,6 +298,8 @@ async fn run(args: Args) -> Result<bool> {
         extra.extend([
             "--cache-bytes".to_string(),
             (args.cache_mib * 1024 * 1024).to_string(),
+            "--derive-cache-bytes".to_string(),
+            (args.derive_cache_mib * 1024 * 1024).to_string(),
             "--auto-repack-max-age".to_string(),
             args.auto_repack_max_age.clone(),
             "--derived-segments".to_string(),
@@ -600,7 +602,21 @@ async fn drive(
                 }
                 let mut c = checker.lock().await;
                 if c.tick(false).await.is_err() && !sh.stopped() {
-                    break;
+                    // The error is a violation already. Without
+                    // --no-fail-fast it stops the run; with it, the checks
+                    // go on, or the rest of the run would go unchecked.
+                    eprintln!(
+                        "[{:>6.0}s] a check failed{}",
+                        sh.now_secs(),
+                        if sh.args.no_fail_fast {
+                            "; checking again next round"
+                        } else {
+                            "; no more checks"
+                        }
+                    );
+                    if !sh.args.no_fail_fast {
+                        break;
+                    }
                 }
                 eprintln!(
                     "[{:>6.0}s] {} lands acked, {} changesets walked, check took {} ms, {} violations",

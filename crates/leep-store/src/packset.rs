@@ -864,6 +864,14 @@ fn corrupt(pack_id: &str, hash: &Hash, why: String) -> Error {
     ))
 }
 
+impl Drop for DecodedCache {
+    fn drop(&mut self) {
+        if let Ok(lru) = self.lru.get_mut() {
+            metrics::gauge!("leep_pack_cache_bytes").decrement(lru.bytes() as f64);
+        }
+    }
+}
+
 impl DecodedCache {
     pub fn new(capacity: usize) -> Self {
         DecodedCache {
@@ -930,10 +938,12 @@ impl DecodedCache {
                 None => return Err(bad(format!("{} decodes to other bytes", e.hash))),
             }
             let data = Bytes::from(data);
-            self.lru
-                .lock()
-                .unwrap()
-                .insert(e.hash, data.clone(), self.capacity);
+            let mut lru = self.lru.lock().unwrap();
+            let before = lru.bytes();
+            lru.insert(e.hash, data.clone(), self.capacity);
+            // Moved by the difference: a process can have several of these.
+            metrics::gauge!("leep_pack_cache_bytes").increment(lru.bytes() as f64 - before as f64);
+            drop(lru);
             bytes = Some(data);
         }
         self.last_tree

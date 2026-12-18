@@ -14,14 +14,25 @@ use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
 use leep_derive::Repo;
 use leep_store::FsBlobStore;
 
+/// Open a directory so its times can be set. Windows opens one only with
+/// `FILE_FLAG_BACKUP_SEMANTICS`, and sets times only with
+/// `FILE_WRITE_ATTRIBUTES` access.
+fn open_dir(path: &Path) -> std::fs::File {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.access_mode(0x0100).custom_flags(0x0200_0000);
+    }
+    options.open(path).unwrap()
+}
+
 /// Set the time of `packs/` back, as a change in the same timestamp tick
 /// (or a filesystem that caches directory attributes) leaves it: the
 /// other server's stamp then vouches for a view without the new packs.
 fn hide_packs(root: &Path, t: SystemTime) {
-    std::fs::File::open(root.join("packs"))
-        .unwrap()
-        .set_modified(t)
-        .unwrap();
+    open_dir(&root.join("packs")).set_modified(t).unwrap();
 }
 
 async fn commit(
