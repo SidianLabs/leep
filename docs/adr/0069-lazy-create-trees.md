@@ -276,9 +276,12 @@ read fails at once. It stays off by default until every place above reads
 under its changesets; `LEEP_TEST_FORGET_LAZY_TREES` empties the caches
 before every tree read, which shows a read under the wrong list. Few tests
 create lazily, so `LEEP_TEST_LAZY_CREATE=1` makes every handle a test
-builds create lazily: with the check on, one run of a crate's tests names
-the unscoped reads it reaches. Tests of eager layouts and read counts fail
-under it for that reason alone.
+builds create lazily, including those built with
+`with_lazy_create_trees(false)`: with the check on, one run of a crate's
+tests names the unscoped reads it reaches. Tests of eager layouts and read
+counts fail under it for that reason alone. `scripts/lazy-read-sweep.sh`
+sets it too, logging read sites instead of failing them (docs/OPERATIONS.md,
+"Lazy-read sweep").
 
 ## Consequences
 - A create writes no tree node: on the filesystem store, a create three

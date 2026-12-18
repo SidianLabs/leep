@@ -79,9 +79,10 @@ impl Reads<'_> {
                         return Ok(n);
                     }
                 }
-                repo.read_tree_stored_opt(tree)
-                    .await?
-                    .ok_or_else(|| Repo::tree_missing(tree))
+                match repo.read_tree_stored_opt(tree).await? {
+                    Some(n) => Ok(n),
+                    None => repo.missing_tree(tree),
+                }
             }
         }
     }
