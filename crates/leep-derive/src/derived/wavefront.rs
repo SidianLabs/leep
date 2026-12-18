@@ -160,14 +160,22 @@ enum Event<T> {
 
 /// `fut` as a task of its own that still sees the derivation's task locals:
 /// the kinds whose lock it holds (a merge asking for its merge base must not
-/// wait on its own lock), its skiplist reads, and the warmer's index lane
-/// (ADR 0073).
+/// wait on its own lock), its skiplist reads, the warmer's index lane
+/// (ADR 0073), and the changesets a tree walk reads under
+/// ([`Repo::reading_under`]).
 pub(crate) fn scoped<F>(fut: F) -> impl Future<Output = F::Output> + Send + 'static
 where
     F: Future + Send + 'static,
     F::Output: Send,
 {
     let fut = leep_core::lane::inherit_index(fut);
+    let under = Repo::walk_scope();
+    let fut = async move {
+        match under {
+            Some(ids) => Repo::reading_under_scope(ids, fut).await,
+            None => fut.await,
+        }
+    };
     let held = HELD.try_with(|h| h.borrow().clone()).ok();
     let reads = SKIPLIST_READS.try_with(|c| c.clone()).ok();
     async move {
