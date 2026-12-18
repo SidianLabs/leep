@@ -769,3 +769,55 @@ fn where_case_counts_a_txt_and_upper_a_txt_both_apply() {
     ok(&b.apply(&text, &[]));
     assert!(b.path("x.txt").exists() && b.path("X.txt").exists());
 }
+
+/// Header lines that contradict each other change nothing, and neither does
+/// a mode line that does not match the file or turns a link into a file.
+#[test]
+fn a_patch_that_says_two_things_or_the_wrong_mode_changes_nothing() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    let before = b.tree();
+    for (text, want) in [
+        (
+            "diff --git a/b.txt b/b.txt\ndeleted file mode 100644\n--- a/b.txt\n+++ b/b.txt\n\
+@@ -1 +0,0 @@\n-to be deleted\n",
+            "says it has none",
+        ),
+        (
+            "diff --git a/b.txt b/b.txt\nnew file mode 100644\n--- a/b.txt\n+++ b/b.txt\n\
+@@ -0,0 +1 @@\n+x\n",
+            "says it has none",
+        ),
+        (
+            "new file mode 100755\n--- /dev/null\n+++ b/new.sh\n@@ -0,0 +1 @@\n+x\n",
+            "outside a file block",
+        ),
+        (
+            "diff --git i/a.txt w/a.txt\n--- i/a.txt\n+++ w/a.txt\n@@ -1 +1 @@\n-one\n+ONE\n",
+            "default prefixes",
+        ),
+        (
+            "diff --git a/run.sh b/run.sh\nold mode 100755\nnew mode 100644\n",
+            "its mode is 100644, not the 100755",
+        ),
+    ] {
+        let err = refused(&b.apply(text, &[]));
+        assert!(err.contains(want), "{text}: {err}");
+        assert_eq!(b.tree(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_mode_line_does_not_turn_a_symlink_into_a_file() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    std::os::unix::fs::symlink("a.txt", b.path("lnk")).unwrap();
+    let before = b.tree();
+    let err = refused(&b.apply(
+        "diff --git a/lnk b/lnk\nold mode 120000\nnew mode 100755\n",
+        &[],
+    ));
+    assert!(err.contains("symlink into a file"), "{err}");
+    assert_eq!(b.tree(), before);
+}

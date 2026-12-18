@@ -6,8 +6,15 @@
 //! and `b/` directories, ` b/` and ` -> ` inside names, spaces, a tab, a
 //! quote, a backslash, non-ASCII.
 //!
+//! Trees hold empty files, CRLF lines, symlinks, a bare `x` beside `a/x`,
+//! and a file that replaces a directory. Each case also changes or adds one
+//! header line of git's patch: `leep apply` must refuse it or do what `git
+//! apply` does with it.
+//!
 //! `LEEP_APPLY_DIFF_CASES` sets the number of cases (default 60), and
-//! `LEEP_APPLY_DIFF_SEED` runs one case. A failure names its seed.
+//! `LEEP_APPLY_DIFF_SEED` runs one case. A failure names its seed. Without
+//! git only leep's own patches are checked, which fails when `CI` or
+//! `LEEP_TEST_REQUIRE_GIT` is set.
 #![cfg(unix)]
 
 mod common;
@@ -24,6 +31,7 @@ use leep_core::FileKind;
 /// File paths a case draws from; none is a directory of another.
 const NAMES: &[&str] = &[
     "f",
+    "x",
     "a/x",
     "a/a/w",
     "b/y",
@@ -72,13 +80,43 @@ impl Rng {
 
 #[derive(Clone, PartialEq, Debug)]
 struct File {
+    /// A symlink's target when `link`.
     body: String,
     exec: bool,
+    link: bool,
+}
+
+impl File {
+    fn new(body: String, exec: bool) -> File {
+        File {
+            body,
+            exec,
+            link: false,
+        }
+    }
+}
+
+/// Symlink targets: none is in the tree, so nothing is read through one.
+const TARGETS: &[&str] = &["nowhere", "../out", "t -> u"];
+
+/// A file of `rng`'s choice: mostly text, some binary, empty or a link.
+fn file(rng: &mut Rng) -> File {
+    if rng.chance(8) {
+        return File {
+            body: TARGETS[rng.below(TARGETS.len())].to_string(),
+            exec: false,
+            link: true,
+        };
+    }
+    File::new(body(rng), rng.chance(15))
 }
 
 type Tree = BTreeMap<String, File>;
 
 fn body(rng: &mut Rng) -> String {
+    if rng.chance(5) {
+        return String::new();
+    }
     if rng.chance(15) {
         // Binary: a NUL byte makes it so for both leep and git.
         let n = 1 + rng.below(40);
@@ -88,9 +126,10 @@ fn body(rng: &mut Rng) -> String {
             + "\0";
     }
     let mut s = String::new();
+    let crlf = rng.chance(10);
     for _ in 0..1 + rng.below(8) {
         s.push_str(WORDS[rng.below(WORDS.len())]);
-        s.push('\n');
+        s.push_str(if crlf { "\r\n" } else { "\n" });
     }
     if rng.chance(15) {
         s.pop();
@@ -103,23 +142,11 @@ fn tree_a(rng: &mut Rng) -> Tree {
     let mut t = Tree::new();
     for name in NAMES {
         if rng.chance(45) {
-            t.insert(
-                name.to_string(),
-                File {
-                    body: body(rng),
-                    exec: rng.chance(15),
-                },
-            );
+            t.insert(name.to_string(), file(rng));
         }
     }
     if t.is_empty() {
-        t.insert(
-            "f".into(),
-            File {
-                body: "one\n".into(),
-                exec: false,
-            },
-        );
+        t.insert("f".into(), File::new("one\n".into(), false));
     }
     t
 }
@@ -138,20 +165,24 @@ fn tree_b(rng: &mut Rng, a: &Tree) -> Tree {
             0 => {
                 b.remove(name);
             }
-            1 => {
+            1 if !f.link => {
                 let g = b.get_mut(name).unwrap();
                 g.body.push_str("changed\n");
             }
             2 if !free.is_empty() => {
                 let to = free.remove(rng.below(free.len()));
                 let mut g = b.remove(name).unwrap();
-                if rng.chance(50) && !g.body.contains('\0') {
+                if !g.link && rng.chance(50) && !g.body.contains('\0') {
                     g.body.push_str("moved\n");
+                }
+                // A rename with a mode change.
+                if !g.link && rng.chance(25) {
+                    g.exec = !g.exec;
                 }
                 b.insert(to.to_string(), g);
             }
-            3 => b.get_mut(name).unwrap().exec = !f.exec,
-            4 => b.get_mut(name).unwrap().body = body(rng),
+            3 if !f.link => b.get_mut(name).unwrap().exec = !f.exec,
+            4 => *b.get_mut(name).unwrap() = file(rng),
             _ => {}
         }
     }
@@ -160,13 +191,12 @@ fn tree_b(rng: &mut Rng, a: &Tree) -> Tree {
             break;
         }
         let to = free.remove(rng.below(free.len()));
-        b.insert(
-            to.to_string(),
-            File {
-                body: body(rng),
-                exec: rng.chance(15),
-            },
-        );
+        b.insert(to.to_string(), file(rng));
+    }
+    // A file where a directory was.
+    if rng.chance(15) && b.keys().any(|k| k.starts_with("dir/")) {
+        b.retain(|k, _| !k.starts_with("dir/"));
+        b.insert("dir".into(), file(rng));
     }
     b
 }
@@ -230,12 +260,23 @@ fn read_tree(root: &Path) -> Tree {
             if rel == ".leep" || rel == ".git" {
                 continue;
             }
-            if p.is_dir() {
+            let meta = fs::symlink_metadata(&p).unwrap();
+            if meta.file_type().is_symlink() {
+                let body = fs::read_link(&p).unwrap().to_string_lossy().into_owned();
+                out.insert(
+                    rel,
+                    File {
+                        body,
+                        exec: false,
+                        link: true,
+                    },
+                );
+            } else if meta.is_dir() {
                 walk(root, &p, out);
             } else {
-                let exec = fs::metadata(&p).unwrap().permissions().mode() & 0o111 != 0;
+                let exec = meta.permissions().mode() & 0o111 != 0;
                 let body = String::from_utf8(fs::read(&p).unwrap()).unwrap();
-                out.insert(rel, File { body, exec });
+                out.insert(rel, File::new(body, exec));
             }
         }
     }
@@ -248,6 +289,15 @@ fn write_tree(root: &Path, t: &Tree) {
     for (name, f) in t {
         let p = root.join(name);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
+        if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+            fs::remove_dir_all(&p).unwrap();
+        } else if fs::symlink_metadata(&p).is_ok() {
+            fs::remove_file(&p).unwrap();
+        }
+        if f.link {
+            std::os::unix::fs::symlink(&f.body, &p).unwrap();
+            continue;
+        }
         fs::write(&p, &f.body).unwrap();
         let mode = if f.exec { 0o755 } else { 0o644 };
         fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
@@ -314,6 +364,10 @@ fn git_patches(a: &Tree, b: &Tree) -> Vec<(&'static str, Vec<u8>)> {
             &["diff", "--cached", "-M", "--binary", "--no-prefix"],
         ),
         ("git diff", &["diff", "--cached", "-M"]),
+        (
+            "git diff --binary, diff.mnemonicPrefix",
+            &["-c", "diff.mnemonicPrefix=true", "diff", "--cached", "-M", "--binary"],
+        ),
     ] {
         out.push((what, git(r, args).stdout));
     }
@@ -326,7 +380,9 @@ fn git_patches(a: &Tree, b: &Tree) -> Vec<(&'static str, Vec<u8>)> {
 fn kinds(t: &Tree) -> Vec<(&str, &str, FileKind)> {
     t.iter()
         .map(|(n, f)| {
-            let k = if f.exec {
+            let k = if f.link {
+                FileKind::Symlink
+            } else if f.exec {
                 FileKind::Executable
             } else {
                 FileKind::Regular
@@ -336,7 +392,10 @@ fn kinds(t: &Tree) -> Vec<(&str, &str, FileKind)> {
         .collect()
 }
 
-fn case(mock: &Mock, seed: u64, with_git: bool) {
+/// How often each kind of patch applied and was refused.
+type Tally = BTreeMap<&'static str, (u64, u64)>;
+
+fn case(mock: &Mock, seed: u64, with_git: bool, tally: &mut Tally) {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let a = tree_a(&mut rng);
     let b = tree_b(&mut rng, &a);
@@ -374,17 +433,121 @@ fn case(mock: &Mock, seed: u64, with_git: bool) {
     );
 
     if with_git {
-        for (what, patch) in git_patches(&a, &b) {
+        let patches = git_patches(&a, &b);
+        for (what, patch) in &patches {
             let wc = Wc::at(mock, &id);
-            let out = wc.apply(&patch);
+            let out = wc.apply(patch);
+            let t = tally.entry(what).or_default();
             if out.status.success() {
-                assert_eq!(wc.tree(), b, "{}", say(what, &patch, &out));
+                assert_eq!(wc.tree(), b, "{}", say(what, patch, &out));
+                t.0 += 1;
             } else {
-                assert_eq!(out.status.code(), Some(1), "{}", say(what, &patch, &out));
-                assert_eq!(wc.tree(), a, "{}", say(what, &patch, &out));
+                assert_eq!(out.status.code(), Some(1), "{}", say(what, patch, &out));
+                assert_eq!(wc.tree(), a, "{}", say(what, patch, &out));
+                t.1 += 1;
+            }
+        }
+        // One header line of git's patch changed or added: refused, or
+        // what git apply makes of it.
+        let (_, good) = &patches[0];
+        if let Some((how, bad)) = mutate(&mut rng, &String::from_utf8_lossy(good)) {
+            let what = "mutated";
+            let wc = Wc::at(mock, &id);
+            let out = wc.apply(bad.as_bytes());
+            let t = tally.entry(what).or_default();
+            if out.status.success() {
+                let theirs = git_apply(&a, bad.as_bytes());
+                let msg = say(&format!("{what} ({how})"), bad.as_bytes(), &out);
+                assert_eq!(Some(wc.tree()), theirs, "git apply differs: {msg}");
+                t.0 += 1;
+            } else {
+                let msg = say(&format!("{what} ({how})"), bad.as_bytes(), &out);
+                assert_eq!(out.status.code(), Some(1), "{msg}");
+                assert_eq!(wc.tree(), a, "{msg}");
+                t.1 += 1;
             }
         }
     }
+}
+
+/// `patch` with one header line of one block changed, or one added: how,
+/// and the text. `None` when it has no block.
+fn mutate(rng: &mut Rng, patch: &str) -> Option<(String, String)> {
+    let lines: Vec<&str> = patch.split_inclusive('\n').collect();
+    let starts: Vec<usize> = (0..lines.len())
+        .filter(|&i| lines[i].starts_with("diff --git "))
+        .collect();
+    let at = *starts.get(rng.below(starts.len().max(1)))?;
+    // The block's header: up to its first hunk or binary part.
+    let end = (at + 1..lines.len())
+        .find(|&i| {
+            lines[i].starts_with("@@ ")
+                || lines[i].starts_with("GIT binary patch")
+                || lines[i].starts_with("diff --git ")
+        })
+        .unwrap_or(lines.len());
+    let path = |l: &str| l.split_whitespace().nth(1).unwrap_or("x").to_string();
+    let added = [
+        "new file mode 100644\n",
+        "deleted file mode 100644\n",
+        "old mode 100755\n",
+        "new mode 100755\n",
+        "new mode 120000\n",
+        "rename from f\n",
+        "rename to f\n",
+        "similarity index 50%\n",
+    ];
+    let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    let how;
+    match rng.below(3) {
+        0 => {
+            let l = added[rng.below(added.len())];
+            out.insert(at + 1 + rng.below(end - at), l.to_string());
+            how = format!("added {}", l.trim_end());
+        }
+        1 if end > at + 1 => {
+            let i = at + 1 + rng.below(end - at - 1);
+            let l = out[i].clone();
+            let new = if let Some(r) = l.strip_prefix("--- ") {
+                if r.starts_with("/dev/null") {
+                    format!("--- a/{}\n", path(&out[at]).trim_start_matches("a/"))
+                } else {
+                    "--- /dev/null\n".to_string()
+                }
+            } else if let Some(r) = l.strip_prefix("+++ ") {
+                if r.starts_with("/dev/null") {
+                    format!("+++ b/{}\n", path(&out[at]).trim_start_matches("a/"))
+                } else {
+                    "+++ /dev/null\n".to_string()
+                }
+            } else if l.starts_with("rename ") || l.starts_with("new file") {
+                l.replacen("mode 100644", "mode 100755", 1).replacen(" to ", " to z", 1)
+            } else {
+                l.replacen("100644", "100755", 1)
+                    .replacen("100755\n", "100644\n", 1)
+            };
+            how = format!("changed {} to {}", l.trim_end(), new.trim_end());
+            out[i] = new;
+        }
+        _ => {
+            let l = out[at].replacen("diff --git a/", "diff --git i/", 1).replacen(" b/", " w/", 1);
+            how = format!("changed the prefixes: {}", l.trim_end());
+            out[at] = l;
+        }
+    }
+    Some((how, out.concat()))
+}
+
+/// What `git apply` makes of `patch` on tree `a`, or `None` if it refuses.
+fn git_apply(a: &Tree, patch: &[u8]) -> Option<Tree> {
+    let repo = tempfile::tempdir().unwrap();
+    let r = repo.path();
+    assert!(git(r, &["init", "-q"]).status.success());
+    write_tree(r, a);
+    let f = tempfile::NamedTempFile::new().unwrap();
+    fs::write(f.path(), patch).unwrap();
+    let out = git(r, &["apply", f.path().to_str().unwrap()]);
+    out.status.success().then(|| read_tree(r))
 }
 
 #[test]
@@ -394,13 +557,18 @@ fn patches_of_random_trees_apply_exactly_or_not_at_all() {
     mock.seed(None, &[("README", "seed\n", FileKind::Regular)], &[]);
     let with_git = have_git();
     if !with_git {
+        let required = ["CI", "LEEP_TEST_REQUIRE_GIT"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0"));
+        assert!(!required, "git is not on PATH, and CI or LEEP_TEST_REQUIRE_GIT is set");
         eprintln!("git not found: only leep's own patches are checked");
     }
+    let mut tally = Tally::new();
     if let Some(seed) = std::env::var("LEEP_APPLY_DIFF_SEED")
         .ok()
         .and_then(|s| s.parse().ok())
     {
-        case(&mock, seed, with_git);
+        case(&mock, seed, with_git, &mut tally);
         return;
     }
     let cases: u64 = std::env::var("LEEP_APPLY_DIFF_CASES")
@@ -408,6 +576,25 @@ fn patches_of_random_trees_apply_exactly_or_not_at_all() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(60);
     for seed in 0..cases {
-        case(&mock, seed, with_git);
+        case(&mock, seed, with_git, &mut tally);
+    }
+    eprintln!("applied, refused: {tally:?}");
+    // A test that passes because every patch of a kind is refused checks
+    // nothing: git's own patches must mostly apply. Those without
+    // `--binary` are refused for every binary file, and mnemonic prefixes
+    // always.
+    if with_git && cases >= 30 {
+        for (what, floor) in [
+            ("git diff --binary", 90),
+            ("git diff --binary --no-prefix", 90),
+            ("git format-patch --binary", 90),
+            ("git diff", 30),
+        ] {
+            let (ok, no) = tally.get(what).copied().unwrap_or_default();
+            assert!(
+                ok * 100 >= floor * (ok + no),
+                "{what}: {ok} applied, {no} refused, under {floor}%"
+            );
+        }
     }
 }

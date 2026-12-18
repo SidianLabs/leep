@@ -539,7 +539,15 @@ fn plan_file(
     let Some(new_path) = &p.new_path else {
         // A deletion: only of the content the patch says.
         out.change = "deleted";
-        let (data, _) = old.expect("a deletion has an old path");
+        let (data, now) = old.expect("a deletion has an old path");
+        if let Some(said) = p.old_kind.filter(|k| *k != now) {
+            out.kept = Some(format!(
+                "its mode is {}, not the {} the patch deletes",
+                patch::mode_of_kind(now),
+                patch::mode_of_kind(said)
+            ));
+            return Ok(out);
+        }
         let expected: Option<Vec<u8>> = match &p.binary {
             Some(b) => match &b.reverse {
                 Some(BinaryHunk::Literal(d)) => Some(d.clone()),
@@ -567,6 +575,26 @@ fn plan_file(
         .new_kind
         .or(old.as_ref().map(|(_, k)| *k))
         .unwrap_or(FileKind::Regular);
+    if let Some((_, now)) = &old {
+        // git writes a symlink that becomes a file (or back) as a deletion
+        // and an addition; a mode line saying it would keep the link's
+        // target as the file's content.
+        if (*now == FileKind::Symlink) != (kind == FileKind::Symlink) {
+            return Err(CliError::user(format!(
+                "{name}: the patch changes a symlink into a file or a file into a \
+                 symlink with a mode line; git writes that as a deletion and an addition"
+            )));
+        }
+        // The mode the patch says the file had must be the one it has.
+        if let Some(said) = p.old_kind.filter(|k| k != now) {
+            out.kept = Some(format!(
+                "its mode is {}, not the {} the patch changes",
+                patch::mode_of_kind(*now),
+                patch::mode_of_kind(said)
+            ));
+            return Ok(out);
+        }
+    }
     let base: &[u8] = old.as_ref().map_or(&[][..], |(d, _)| d);
 
     // The new content, or why the file is kept.

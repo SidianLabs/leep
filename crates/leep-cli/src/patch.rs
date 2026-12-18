@@ -59,6 +59,36 @@ pub struct FilePatch {
     /// A `diff --git X X` line without `a/` and `b/` (`--no-prefix`): the
     /// block's `---`/`+++` paths are taken as written.
     no_prefix: bool,
+    /// The block has a `diff --git` line.
+    git: bool,
+    /// What each line of the block says about its two sides, held until
+    /// the block is read and then checked against each other
+    /// ([`settle_paths`]).
+    claims: Vec<Claim>,
+}
+
+/// What one line of a block says about one side (old or new) of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Claim {
+    old: bool,
+    said: Said,
+    line: usize,
+    what: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Said {
+    /// There is no file on this side (`/dev/null`, `new file mode` for the
+    /// old side, `deleted file mode` for the new).
+    Absent,
+    /// There is a file on this side, at no path the line says (`old mode`).
+    Present,
+    /// There is a file on this side, at this path.
+    Path(String),
+    /// The `diff --git` line's name for this side: the path when there is
+    /// a file there, else the other side's path (git names a new or
+    /// deleted file on both sides).
+    Name(String),
 }
 
 impl FilePatch {
@@ -84,6 +114,144 @@ impl FilePatch {
     pub fn is_rename(&self) -> bool {
         matches!((&self.old_path, &self.new_path), (Some(a), Some(b)) if a != b)
     }
+
+    fn claim(&mut self, old: bool, said: Said, line: usize, what: &'static str) {
+        self.claims.push(Claim {
+            old,
+            said,
+            line,
+            what,
+        });
+    }
+
+    /// Claims for both sides from a pair of paths, `None` being absent.
+    fn claim_pair(&mut self, old: &Option<String>, new: &Option<String>, line: usize, what: &'static str) {
+        for (is_old, p) in [(true, old), (false, new)] {
+            let said = p.clone().map_or(Said::Absent, Said::Path);
+            self.claim(is_old, said, line, what);
+        }
+    }
+}
+
+/// The block's paths from every line that names them: refused unless they
+/// all agree. A side one line calls absent and another names is a
+/// contradiction, not a default, and two paths without a rename line are
+/// two files, not one.
+fn settle_paths(p: &mut FilePatch) -> Result<()> {
+    let side = |old: bool| p.claims.iter().filter(move |c| c.old == old);
+    let name = |old: bool| if old { "old" } else { "new" };
+    let mut resolved: [Option<String>; 2] = [None, None];
+    let mut absent = [false; 2];
+    for (k, old) in [(0, true), (1, false)] {
+        let mut path: Option<&Claim> = None;
+        let mut gone: Option<&Claim> = None;
+        let mut there: Option<&Claim> = None;
+        for c in side(old) {
+            match &c.said {
+                Said::Absent => gone = gone.or(Some(c)),
+                Said::Present => there = there.or(Some(c)),
+                Said::Path(x) => match path {
+                    Some(Claim {
+                        said: Said::Path(y),
+                        line,
+                        what,
+                        ..
+                    }) if y != x => {
+                        return Err(bad(
+                            c.line,
+                            format!(
+                                "`{}` names the {} file {x}, but `{what}` at line {line} \
+                                 names it {y}",
+                                c.what,
+                                name(old)
+                            ),
+                        ))
+                    }
+                    Some(_) => {}
+                    None => path = Some(c),
+                },
+                Said::Name(_) => {}
+            }
+        }
+        if let (Some(g), Some(t)) = (gone, path.or(there)) {
+            return Err(bad(
+                t.line,
+                format!(
+                    "`{}` says the {} side has a file, but `{}` at line {} says it has none",
+                    t.what,
+                    name(old),
+                    g.what,
+                    g.line
+                ),
+            ));
+        }
+        absent[k] = gone.is_some();
+        resolved[k] = match path {
+            Some(Claim {
+                said: Said::Path(x),
+                ..
+            }) => Some(x.clone()),
+            _ => None,
+        };
+    }
+    // `diff --git`'s names: a side's path, or, for a side with no file,
+    // the other side's.
+    for (k, old) in [(0, true), (1, false)] {
+        for c in side(old) {
+            let Said::Name(n) = &c.said else { continue };
+            let other = &resolved[1 - k];
+            let want = if absent[k] { other } else { &resolved[k] };
+            match want {
+                Some(w) if w != n => {
+                    return Err(bad(
+                        c.line,
+                        format!(
+                            "the `diff --git` line names the {} file {n}, but the block's \
+                             other lines name {w}",
+                            name(old)
+                        ),
+                    ))
+                }
+                Some(_) => {}
+                None if !absent[k] => resolved[k] = Some(n.clone()),
+                None => {}
+            }
+        }
+    }
+    if let [Some(a), Some(b)] = &resolved {
+        let renamed = p
+            .claims
+            .iter()
+            .any(|c| matches!(c.what, "rename from" | "rename to" | "renamed:"));
+        if a != b && !renamed {
+            return Err(bad(
+                p.line,
+                format!(
+                    "the block names two paths, {a} and {b}, and no rename: with prefixes \
+                     other than `a/` and `b/` (such as diff.mnemonicPrefix's) give the \
+                     patch with the default ones"
+                ),
+            ));
+        }
+    }
+    for (k, old) in [(0, true), (1, false)] {
+        if !p.claims.is_empty() && !absent[k] && resolved[k].is_none() {
+            return Err(bad(
+                p.line,
+                format!(
+                    "the block names no {} path (or names it ambiguously, as a path \
+                     holding ` b/` or ` and ` does, with no `---`/`+++` lines)",
+                    name(old)
+                ),
+            ));
+        }
+    }
+    let [o, n] = resolved;
+    if !p.claims.is_empty() {
+        p.old_path = if absent[0] { None } else { o };
+        p.new_path = if absent[1] { None } else { n };
+    }
+    Ok(())
 }
 
 /// A text hunk. Lines keep their line ending, so a last line without one
@@ -453,6 +621,7 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             // A path holding ` b/` is ambiguous here unless both sides are
             // the same; `---`/`+++` or `rename` lines, when present, name
             // the paths, and a block they do not settle names none.
+            out.last_mut().unwrap().git = true;
             if let Some((a, b)) = split_quoted(rest) {
                 // git quotes a path with a control character, `"` or `\\`;
                 // the same path twice is `--no-prefix`, as below.
@@ -481,6 +650,12 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
                 let p = out.last_mut().unwrap();
                 p.old_path = header_path(a, "a/").map_err(|e| bad(n, e))?;
                 p.new_path = Some(unquote(b).map_err(|e| bad(n, e))?);
+            }
+            let p = out.last_mut().unwrap();
+            for (old, name) in [(true, p.old_path.clone()), (false, p.new_path.clone())] {
+                if let Some(name) = name {
+                    p.claim(old, Said::Name(name), n, "diff --git");
+                }
             }
             i += 1;
             continue;
@@ -527,6 +702,8 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             p.old_path = Some(a.to_string());
             p.new_path = Some(b.to_string());
             p.named = true;
+            p.claim(true, Said::Path(a.to_string()), n, "renamed:");
+            p.claim(false, Said::Path(b.to_string()), n, "renamed:");
             i += 1;
             continue;
         }
@@ -553,6 +730,8 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             }
             open = true;
             let p = out.last_mut().unwrap();
+            p.claim(true, Said::Path(path.to_string()), n, "mode change");
+            p.claim(false, Said::Path(path.to_string()), n, "mode change");
             p.old_kind = kind_of_name(o);
             p.new_kind = kind_of_name(k);
             if p.new_kind.is_none() {
@@ -568,7 +747,7 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
         // git writes these only after a `diff --git` line: outside a block
         // they would be dropped, and the file made with another mode or
         // under another name.
-        if !open && !out.is_empty() && GIT_HEADERS.iter().any(|h| line.starts_with(h)) {
+        if !open && GIT_HEADERS.iter().any(|h| line.starts_with(h)) {
             return Err(bad(
                 n,
                 "a git header line outside a file block: a line before it ended \
@@ -585,6 +764,8 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             let p = out.last_mut().unwrap();
             p.old_path = None;
             p.new_kind = Some(kind_of_mode(m, n, p.path())?);
+            p.claim(true, Said::Absent, n, "new file mode");
+            p.claim(false, Said::Present, n, "new file mode");
             i += 1;
             continue;
         }
@@ -592,18 +773,22 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             let p = out.last_mut().unwrap();
             p.new_path = None;
             p.old_kind = Some(kind_of_mode(m, n, p.path())?);
+            p.claim(true, Said::Present, n, "deleted file mode");
+            p.claim(false, Said::Absent, n, "deleted file mode");
             i += 1;
             continue;
         }
         if let Some(m) = header("old mode ") {
             let p = out.last_mut().unwrap();
             p.old_kind = Some(kind_of_mode(m, n, p.path())?);
+            p.claim(true, Said::Present, n, "old mode");
             i += 1;
             continue;
         }
         if let Some(m) = header("new mode ") {
             let p = out.last_mut().unwrap();
             p.new_kind = Some(kind_of_mode(m, n, p.path())?);
+            p.claim(false, Said::Present, n, "new mode");
             i += 1;
             continue;
         }
@@ -611,6 +796,8 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             let p = out.last_mut().unwrap();
             p.old_path = Some(unquote(a).map_err(|e| bad(n, e))?);
             p.named = true;
+            let a = p.old_path.clone().unwrap();
+            p.claim(true, Said::Path(a), n, "rename from");
             i += 1;
             continue;
         }
@@ -618,6 +805,8 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             let p = out.last_mut().unwrap();
             p.new_path = Some(unquote(b).map_err(|e| bad(n, e))?);
             p.named = true;
+            let b = p.new_path.clone().unwrap();
+            p.claim(false, Said::Path(b), n, "rename to");
             i += 1;
             continue;
         }
@@ -688,6 +877,16 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
                          `b/` prefix: give `a/` on `---` and `b/` on `+++`, or a \
                          `diff --git` line",
                     ));
+                } else if reuse && out.last().is_some_and(|p| p.git) {
+                    // git writes `a/` and `b/` unless told otherwise; a
+                    // block that is not `--no-prefix` and has neither uses
+                    // other prefixes, which are not read as such.
+                    return Err(bad(
+                        n,
+                        "the `---`/`+++` paths have no `a/` or `b/` prefix and the \
+                         `diff --git` line is not `--no-prefix`: give the patch with \
+                         the default prefixes",
+                    ));
                 }
             }
             if !reuse {
@@ -706,6 +905,8 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
                     ),
                 ));
             }
+            p.claim(true, old.clone().map_or(Said::Absent, Said::Path), n, "---");
+            p.claim(false, new.clone().map_or(Said::Absent, Said::Path), n + 1, "+++");
             if !(reuse && p.named) {
                 p.old_path = old;
                 p.new_path = new;
@@ -833,6 +1034,8 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
                 if let Some((a, b)) = split_paths(body, " and ", "a/", "b/") {
                     p.old_path = header_path(a, "a/").map_err(|e| bad(n, e))?;
                     p.new_path = header_path(b, "b/").map_err(|e| bad(n, e))?;
+                    let (o, nw) = (p.old_path.clone(), p.new_path.clone());
+                    p.claim_pair(&o, &nw, n, "Binary files");
                 }
             }
             i += 1;
@@ -846,6 +1049,8 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             if let Some((a, b)) = split_paths(body, " and ", "a/", "b/") {
                 p.old_path = header_path(a, "a/").map_err(|e| bad(n, e))?;
                 p.new_path = header_path(b, "b/").map_err(|e| bad(n, e))?;
+                let (o, nw) = (p.old_path.clone(), p.new_path.clone());
+                p.claim_pair(&o, &nw, n, "Binary files");
             }
             p.has_body = true;
             p.binary_without_content = true;
@@ -918,6 +1123,9 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             from,
             "the mail's message never ends: no `---` line before the patch",
         ));
+    }
+    for p in &mut out {
+        settle_paths(p)?;
     }
     for p in &out {
         if p.old_path.is_none() && p.new_path.is_none() {
@@ -1363,9 +1571,10 @@ fn closest(
     best.map(|(_, _, at)| at)
 }
 
-/// The place nearest `want` at or after `from` where `old` (not empty)
-/// matches.
-/// The hunk's own line is always tried; elsewhere only while `work` lasts.
+/// Where `old` (not empty) matches at or after `from`: at `want`, its own
+/// line, or else at the one other place it matches. A hunk whose text is
+/// at more than one other place could be meant for any of them, so none
+/// is taken (a conflict), as when it is nowhere or `work` is spent.
 fn find(
     lines: &[&str],
     old: &[String],
@@ -1381,23 +1590,19 @@ fn find(
     if work.matches(lines, old, want, true) {
         return Some(want);
     }
-    for d in 1..=(last - from) {
+    let mut found = None;
+    for at in (from..=last).filter(|&a| a != want) {
         if work.spent() {
             return None;
         }
-        let up = want.checked_add(d).filter(|&a| a <= last);
-        let down = want.checked_sub(d).filter(|&a| a >= from);
-        if let Some(a) = down.filter(|&a| work.matches(lines, old, a, false)) {
-            return Some(a);
-        }
-        if let Some(a) = up.filter(|&a| work.matches(lines, old, a, false)) {
-            return Some(a);
-        }
-        if up.is_none() && down.is_none() {
-            break;
+        if work.matches(lines, old, at, false) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(at);
         }
     }
-    None
+    found
 }
 
 /// The whole old and new text a hunk list describes when it covers the
@@ -2027,9 +2232,103 @@ diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
     }
 
     #[test]
-    fn text_before_the_first_block_is_skipped_even_like_a_header() {
-        let p = one("rename to x\nnew mode 100644\n\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n");
+    fn a_header_line_that_says_something_before_the_first_block_is_refused() {
+        for h in ["rename to x", "new mode 100644", "new file mode 100755", "similarity index 9%"] {
+            let e = err(&format!("{h}\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+b\n"));
+            assert!(e.contains("outside a file block"), "{h}: {e}");
+        }
+        // An `index` line there says nothing and is skipped.
+        let p = one("index 1..2\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n");
         assert_eq!(p.new_path.as_deref(), Some("f"));
+    }
+
+    #[test]
+    fn header_lines_that_contradict_each_other_are_refused() {
+        let cases = [
+            // A deletion whose `+++` names the file.
+            (
+                "diff --git a/x b/x\ndeleted file mode 100644\n--- a/x\n+++ b/x\n@@ -1 +0,0 @@\n-a\n",
+                "says it has none",
+            ),
+            // A new file whose `---` names it.
+            (
+                "diff --git a/x b/x\nnew file mode 100644\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+a\n",
+                "says it has none",
+            ),
+            // A rename whose `---` or `+++` is /dev/null.
+            (
+                "diff --git a/a b/x\nrename from a\nrename to x\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+a\n",
+                "says it has none",
+            ),
+            (
+                "diff --git a/a b/x\nrename from a\nrename to x\n--- a/a\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n",
+                "says it has none",
+            ),
+            // `new file mode` after `rename from`.
+            (
+                "diff --git a/a b/x\nrename from a\nrename to x\nnew file mode 100644\n",
+                "says it has none",
+            ),
+            // `old mode` on a new file.
+            (
+                "diff --git a/x b/x\nnew file mode 100644\nold mode 100644\n",
+                "says it has none",
+            ),
+            // Two names for one side.
+            (
+                "diff --git a/x b/y\nrename from z\nrename to y\n",
+                "names the old file",
+            ),
+            (
+                "diff --git a/a b/x\nrename from a\nrename to x\n--- a/a\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n",
+                "other paths",
+            ),
+            // Two paths and no rename.
+            ("--- old/x\n+++ new/x\n@@ -1 +1 @@\n-a\n+b\n", "no rename"),
+            ("diff --git a/x b/y\nold mode 100644\nnew mode 100755\n", "no rename"),
+            // Other prefixes (diff.mnemonicPrefix).
+            (
+                "diff --git i/x w/x\n--- i/x\n+++ w/x\n@@ -1 +1 @@\n-a\n+b\n",
+                "default prefixes",
+            ),
+            (
+                "diff --git i/x w/x\nnew file mode 100644\n--- /dev/null\n+++ w/x\n@@ -0,0 +1 @@\n+a\n",
+                "default prefixes",
+            ),
+        ];
+        for (text, want) in cases {
+            let e = err(text);
+            assert!(e.contains(want), "{text}: {e}");
+        }
+        // What git writes for each still reads.
+        let both = |p: &FilePatch| (p.old_path.clone(), p.new_path.clone());
+        let p = one("diff --git a/x b/x\ndeleted file mode 100644\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n");
+        assert_eq!(both(&p), (Some("x".into()), None));
+        let p = one("diff --git a/x b/x\nnew file mode 100644\nindex 0000000..e69de29\n");
+        assert_eq!(both(&p), (None, Some("x".into())));
+        let p = one("diff --git a/a b/x\nsimilarity index 90%\nrename from a\nrename to x\n--- a/a\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(both(&p), (Some("a".into()), Some("x".into())));
+        let p = one("diff --git x x\nnew file mode 100644\n--- /dev/null\n+++ x\n@@ -0,0 +1 @@\n+a\n");
+        assert_eq!(both(&p), (None, Some("x".into())));
+    }
+
+    #[test]
+    fn a_hunk_whose_text_is_in_more_than_one_other_place_is_a_conflict() {
+        let h = |start: usize| Hunk {
+            old_start: start,
+            old: vec!["x\n".into()],
+            new: vec!["X\n".into()],
+        };
+        let mut work = Compares::default();
+        // At its own line: taken, though the text is elsewhere too.
+        let (t, fits) = apply_text("x\nq\nx\n", &[h(3)], &mut work);
+        assert_eq!((t.as_str(), fits), ("x\nq\nX\n", vec![Fit::Exact]));
+        // Not at its own line, and at two other places: either is a guess.
+        let (_, fits) = apply_text("x\nq\nx\n", &[h(2)], &mut work);
+        assert_eq!(fits, [Fit::Conflict]);
+        // At one other place: moved there.
+        let (t, fits) = apply_text("q\nq\nx\n", &[h(1)], &mut work);
+        assert_eq!((t.as_str(), fits), ("q\nq\nX\n", vec![Fit::Moved(2)]));
     }
 
     #[test]
