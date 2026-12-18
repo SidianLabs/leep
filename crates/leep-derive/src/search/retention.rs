@@ -1384,11 +1384,18 @@ impl Repo {
         head: Option<&ChangesetId>,
         c: &Counters,
     ) -> Result<()> {
-        let pred = match head {
-            Some(id) => self.search_pred(*id).await?,
-            None => None,
+        let Some(&id) = head else {
+            self.tree_row_after(tree, None, c).await?;
+            return Ok(());
         };
-        self.tree_row_after(tree, pred, c).await?;
+        // The parent is read once, for both the scope and the predecessor,
+        // and the predecessor's root is read inside the scope.
+        let parent = self.search_parent(id).await?;
+        let derive = async {
+            let pred = self.search_pred(parent).await?;
+            self.tree_row_after(tree, pred, c).await
+        };
+        Repo::reading_under(&super::index::pred_scope(id, parent), Box::pin(derive)).await?;
         Ok(())
     }
 

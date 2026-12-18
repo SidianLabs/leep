@@ -593,6 +593,156 @@ pub(crate) async fn pg_store(name: &str) -> Option<(PostgresMetaStore, TestSchem
     Some((s, schema))
 }
 
+/// The messages of a test failing on a lock wait, as they read: a store's
+/// storage error from Postgres, and Leep's refusals after one.
+#[test]
+fn lock_waits_are_told_apart() {
+    use crate::pg_test::is_lock_wait;
+    assert!(is_lock_wait(
+        "called `Result::unwrap()` on an `Err` value: Storage(\"error returned from \
+         database: canceling statement due to lock timeout at line 3387\")"
+    ));
+    assert!(is_lock_wait(
+        "Refused { refused: \"note-lock\", retry_after_ms: 1000, message: \"..\" }"
+    ));
+    assert!(is_lock_wait("Refused { refused: \"events-lock\" }"));
+    assert!(!is_lock_wait("assertion `left == right` failed"));
+}
+
+/// A held advisory lock is listed with its key and the holder's
+/// `application_name`, which for a test schema is the schema's name.
+#[tokio::test]
+async fn postgres_a_lock_holder_is_named_with_its_schema() {
+    use sqlx::Connection;
+    let Some(admin) = crate::pg_test::admin_url() else {
+        return;
+    };
+    let sc = TestSchema::create("leep_test_holder").unwrap();
+    let mut held = sqlx::PgConnection::connect(&sc.url).await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1, 7)")
+        .bind(crate::coord::EVENTS_LOCK)
+        .execute(&mut held)
+        .await
+        .unwrap();
+    let out = crate::pg_test::lock_holders(&admin);
+    let key = format!("advisory {}/7", crate::coord::EVENTS_LOCK);
+    assert!(
+        out.lines()
+            .any(|l| l.contains(&sc.name) && l.contains(&key)),
+        "{out}"
+    );
+    held.close().await.unwrap();
+}
+
+/// A test that fails on a lock timeout goes through the panic hook, which
+/// reads the holders without panicking itself (that would abort the test
+/// binary). Its output shows only when such a test fails.
+#[tokio::test]
+#[should_panic(expected = "lock timeout")]
+async fn postgres_a_lock_timeout_panic_goes_through_the_hook() {
+    use sqlx::Connection;
+    let Some(_) = crate::pg_test::admin_url() else {
+        panic!("lock timeout (skipped: no Postgres)");
+    };
+    let sc = TestSchema::create("leep_test_hook").unwrap();
+    let mut held = sqlx::PgConnection::connect(&sc.url).await.unwrap();
+    let mut waits = sqlx::PgConnection::connect(&sc.url).await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(1, 1)")
+        .execute(&mut held)
+        .await
+        .unwrap();
+    sqlx::query("SET lock_timeout = '100ms'")
+        .execute(&mut waits)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_lock(1, 1)")
+        .execute(&mut waits)
+        .await
+        .unwrap();
+}
+
+/// Only names as the guards make them carry a minute: a database of the
+/// operator's own, or one without the tag, is never taken for a leftover.
+#[test]
+fn test_database_names_carry_their_minute() {
+    use crate::pg_test::made_minute;
+    assert_eq!(
+        made_minute("leep_test_x_4242_7_29511234_0a9f"),
+        Some(29_511_234)
+    );
+    assert_eq!(
+        made_minute("leep_test_mig_v7_1_0_29511234_beef"),
+        Some(29_511_234)
+    );
+    for not in [
+        "postgres",
+        "leep",
+        "leep_prod",
+        "leep_test_x_4242_7",
+        "leep_test_x_4242_7_29511234_xyz1",
+        "leep_test_x_4242_7_123_0a9f",
+        "other_test_x_4242_7_29511234_0a9f",
+        // Not one of the test prefixes.
+        "leep_x_1_2_29511234_abcd",
+        "leep_prod_1_2_29511234_abcd",
+        // Not a plain identifier, though it ends like one of ours.
+        "leep_test_a\"; DROP TABLE x; --_1_2_29511234_abcd",
+        "leep_test_A_1_2_29511234_abcd",
+        // A date, not a minute: before the first minute.
+        "leep_test_x_1_2_20261218_abcd",
+        "leep_x_1_2_20261218_abcd",
+        // After now.
+        "leep_test_x_1_2_999999999_abcd",
+    ] {
+        assert_eq!(made_minute(not), None, "{not}");
+    }
+    assert_eq!(made_minute("leep_e2e_1_2_29511234_abcd"), Some(29_511_234));
+    assert_eq!(
+        made_minute("leep_measure_ds_backfill_1_2_29511234_abcd"),
+        Some(29_511_234)
+    );
+}
+
+/// A leftover older than the bound with nobody connected is dropped; a
+/// recent one, and an old one in use, stay.
+#[test]
+fn postgres_old_leftover_test_databases_are_dropped() {
+    use sqlx::Connection;
+    let Some(admin) = crate::pg_test::admin_url() else {
+        return;
+    };
+    let tag = std::process::id();
+    let old = format!("leep_test_left_{tag}_0_29500000_0abc");
+    let used = format!("leep_test_left_{tag}_1_29500000_0abc");
+    let fresh = TestDb::create("leep_test_left").unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let held = rt.block_on(async {
+        let mut c = sqlx::PgConnection::connect(&admin).await.unwrap();
+        for n in [&old, &used] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {n}")))
+                .execute(&mut c)
+                .await
+                .unwrap();
+        }
+        c.close().await.unwrap();
+        sqlx::PgConnection::connect(&replace_db(&admin, &used))
+            .await
+            .unwrap()
+    });
+    crate::pg_test::drop_leftovers(&admin).unwrap();
+    assert!(!crate::pg_test::database_exists(&admin, &old));
+    assert!(crate::pg_test::database_exists(&admin, &used));
+    assert!(crate::pg_test::database_exists(&admin, &fresh.name));
+    rt.block_on(async {
+        held.close().await.unwrap();
+        let mut c = sqlx::PgConnection::connect(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {used}")))
+            .execute(&mut c)
+            .await
+            .unwrap();
+    });
+}
+
 #[test]
 fn replace_db_tcp() {
     assert_eq!(
@@ -673,12 +823,12 @@ where
     .is_err()
 }
 
-/// A failing test leaves no schema behind, though its store is still open
-/// and one of its connections idles in a transaction holding a lock on a
-/// table of the schema, which would make a plain `DROP SCHEMA` wait.
+/// A failing test leaves no schema (nor its database) behind, though its
+/// store is still open and one of its connections idles in a transaction
+/// holding a lock on a table of the schema.
 #[test]
 fn postgres_test_schema_is_dropped_when_the_test_panics() {
-    use crate::pg_test::schema_exists;
+    use crate::pg_test::database_exists;
     let Some(admin) = crate::pg_test::admin_url() else {
         return;
     };
@@ -696,16 +846,45 @@ fn postgres_test_schema_is_dropped_when_the_test_panics() {
     });
     assert!(panicked);
     let name = rx.recv().unwrap();
-    assert!(!schema_exists(&admin, &name), "{name} was left behind");
+    assert!(!database_exists(&admin, &name), "{name} was left behind");
 
     // And a passing one, whose store outlives the guard.
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (s, schema) = rt.block_on(pg_store("guard_pass")).unwrap();
     let name = schema.name.clone();
-    assert!(schema_exists(&admin, &name));
+    assert!(database_exists(&admin, &name));
     drop(schema);
-    assert!(!schema_exists(&admin, &name), "{name} was left behind");
+    assert!(!database_exists(&admin, &name), "{name} was left behind");
     drop(s);
+}
+
+/// Two test schemas share no advisory lock: each lives in a database of
+/// its own, so tests that take the events or note locks never wait on one
+/// another's keys in a full parallel run.
+#[tokio::test]
+async fn postgres_test_schemas_do_not_share_advisory_locks() {
+    use sqlx::Connection;
+    let Some(a) = TestSchema::create("leep_test_adv_a") else {
+        return;
+    };
+    let b = TestSchema::create("leep_test_adv_b").unwrap();
+    let mut ca = sqlx::PgConnection::connect(&a.url).await.unwrap();
+    let mut cb = sqlx::PgConnection::connect(&b.url).await.unwrap();
+    let take = "SELECT pg_try_advisory_lock($1, 1)";
+    let key = crate::coord::EVENTS_LOCK;
+    let got_a: bool = sqlx::query_scalar(take)
+        .bind(key)
+        .fetch_one(&mut ca)
+        .await
+        .unwrap();
+    let got_b: bool = sqlx::query_scalar(take)
+        .bind(key)
+        .fetch_one(&mut cb)
+        .await
+        .unwrap();
+    assert!(got_a && got_b, "both schemas take the same key at once");
+    ca.close().await.unwrap();
+    cb.close().await.unwrap();
 }
 
 /// The same for a database: a failing test's is dropped with its store
@@ -867,7 +1046,12 @@ async fn postgres_write_guard_waits_only_for_its_own_store() {
     let Some((a, a_schema)) = pg_store("guard_own_a").await else {
         return;
     };
-    let (b, _b_schema) = pg_store("guard_own_b").await.unwrap();
+    // In the same database: what the guard must not wait for is another
+    // store beside it.
+    let b_name = a_schema.sibling("b");
+    let b = PostgresMetaStore::connect_with_schema(&a_schema.url, &b_name)
+        .await
+        .unwrap();
     let kind = leep_core::review::REVIEW_KIND;
     let mut writer = a.pool.begin().await.unwrap();
     sqlx::query("INSERT INTO derived (kind, key, value) VALUES ('guard-free', $1, '\\x00')")

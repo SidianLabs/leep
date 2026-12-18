@@ -653,7 +653,7 @@ impl<V, const BUDGET: usize> SizedCache<V, BUDGET> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn clear(&self) {
         let mut m = self.inner.lock().unwrap();
         m.new.clear();
@@ -1821,7 +1821,7 @@ impl Repo {
         }
         self.lazy_node(tree)
             .await?
-            .ok_or_else(|| Error::NotFound(format!("tree {tree}")))
+            .ok_or_else(|| Repo::tree_missing(tree))
     }
 
     /// [`Repo::read_tree`] of a stored node (or one a land batch attempt
@@ -1844,6 +1844,7 @@ impl Repo {
         if let Some(n) = self.nodes.get(&tree) {
             return Ok(Some(n));
         }
+        self.forget_before_tree_read();
         let stored = match self.blobs.get(&tree).await? {
             None if exact && tree != TreeNode::empty_hash() => self.blobs.get_exact(&tree).await?,
             b => b,
@@ -1928,7 +1929,7 @@ impl Repo {
                     Some(n) => {
                         nodes.insert(t, n);
                     }
-                    None => return Err(Error::NotFound(format!("tree {t}"))),
+                    None => return Err(Repo::tree_missing(t)),
                 }
             }
         }
@@ -1962,6 +1963,7 @@ impl Repo {
         let mut found = if distinct.is_empty() {
             Vec::new()
         } else {
+            self.forget_before_tree_read();
             self.blobs.get_many(&distinct).await?
         };
         if found.len() != distinct.len() {
@@ -2054,10 +2056,13 @@ impl Repo {
         let derived = self.lazy_first(&[tree]).await?.remove(&tree);
         let stored = match derived {
             Some(n) => Some(Bytes::from(n.encode())),
-            None => match self.blobs.get(&tree).await? {
-                None if tree != TreeNode::empty_hash() => self.blobs.get_exact(&tree).await?,
-                b => b,
-            },
+            None => {
+                self.forget_before_tree_read();
+                match self.blobs.get(&tree).await? {
+                    None if tree != TreeNode::empty_hash() => self.blobs.get_exact(&tree).await?,
+                    b => b,
+                }
+            }
         };
         let view = match stored {
             Some(b) if Hash::of_object(TreeNode::KIND, &b) != tree => {
@@ -2067,7 +2072,7 @@ impl Repo {
             None if tree == TreeNode::empty_hash() => TreeView::empty(),
             None => match self.lazy_node(tree).await? {
                 Some(n) => TreeView::parse(Bytes::from(n.encode()))?,
-                None => return Err(Error::NotFound(format!("tree {tree}"))),
+                None => return Err(Repo::tree_missing(tree)),
             },
         };
         let view = Arc::new(view);

@@ -72,8 +72,65 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// Ends the [`Error::missing_named_blob`] text.
+const NAMED_BY_A_STORED_TREE: &str = " named by a stored tree";
+
+impl Error {
+    /// A tree node missing below a changeset that exists. No route takes a
+    /// tree hash, so this is never about what a client named.
+    pub fn missing_tree(tree: impl std::fmt::Display) -> Error {
+        Error::NotFound(format!("tree {tree}"))
+    }
+
+    /// A content a stored tree names that the store lacks.
+    pub fn missing_named_blob(blob: impl std::fmt::Display) -> Error {
+        Error::NotFound(format!("blob {blob}{NAMED_BY_A_STORED_TREE}"))
+    }
+
+    /// Whether this is [`Error::missing_tree`] or
+    /// [`Error::missing_named_blob`]: damage or a lost read on the server,
+    /// not an answer about what the client asked for. A missing changeset,
+    /// ref, path or blob the client named reads otherwise.
+    pub fn is_internal_missing(&self) -> bool {
+        let Error::NotFound(m) = self else {
+            return false;
+        };
+        let hash = |h: &str| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit());
+        if let Some(h) = m.strip_prefix("tree ") {
+            return hash(h);
+        }
+        m.strip_prefix("blob ")
+            .and_then(|r| r.strip_suffix(NAMED_BY_A_STORED_TREE))
+            .is_some_and(hash)
+    }
+}
+
 impl From<postcard::Error> for Error {
     fn from(e: postcard::Error) -> Self {
         Error::Encoding(e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Hash;
+
+    #[test]
+    fn internal_missing_is_what_its_constructors_make() {
+        let h = Hash([0xab; 32]);
+        assert!(Error::missing_tree(h).is_internal_missing());
+        assert!(Error::missing_named_blob(h).is_internal_missing());
+        // What a client named is not.
+        for m in [
+            format!("blob {h}"),
+            format!("changeset {h}"),
+            format!("file a/b at {h}"),
+            "tree abc".to_string(),
+            "tree a/b".to_string(),
+        ] {
+            assert!(!Error::NotFound(m.clone()).is_internal_missing(), "{m}");
+        }
+        assert!(!Error::Invalid(format!("tree {h}")).is_internal_missing());
     }
 }

@@ -126,6 +126,17 @@ pub(crate) struct Pred {
     /// The first parent, whose ancestors stand in when its tree has no
     /// row; `None` to not look for them.
     pub parent: Option<ChangesetId>,
+    /// The changeset whose tree `tree` is (or is in): what a derivation
+    /// that reads `tree` reads under ([`Repo::reading_under`]).
+    pub of: Option<ChangesetId>,
+}
+
+/// What a derivation of `id`'s filters reads under
+/// ([`Repo::reading_under`]): `id`, whose tree it indexes, and its first
+/// parent, whose tree it reads for the predecessors. A stand-in ancestor's
+/// tree is read under that ancestor ([`Repo::tree_row_unstored`]).
+pub(crate) fn pred_scope(id: ChangesetId, parent: Option<ChangesetId>) -> Arc<[ChangesetId]> {
+    std::iter::once(id).chain(parent).collect()
 }
 
 /// Bytes a cached filter costs beyond its own: the map entry (key, `Arc`,
@@ -473,33 +484,47 @@ impl Repo {
         }
         let trees = self.root_trees(&ids).await?;
         let rows = self.meta().get_derived_many(TREE_KIND, &trees).await?;
-        Ok(trees
+        Ok(ids
             .into_iter()
+            .zip(trees)
             .zip(rows)
             .find(|(_, r)| r.is_some())
-            .filter(|(t, _)| *t != root)
-            .map(|(tree, _)| Pred { tree, parent: None }))
+            .filter(|((_, t), _)| *t != root)
+            .map(|((of, tree), _)| Pred {
+                tree,
+                parent: None,
+                of: Some(of),
+            }))
     }
 
-    /// The predecessor of the tree of `id` for deriving its filters: its
-    /// first parent's tree. `None` for a root changeset.
-    pub(crate) async fn search_pred(&self, id: ChangesetId) -> Result<Option<Pred>> {
-        let Some(&parent) = self.parents(id).await?.first() else {
+    /// The first parent of `id`, read if this process does not hold it:
+    /// the one read both a derivation's scope and its predecessor come
+    /// from, so they name the same changeset.
+    pub(crate) async fn search_parent(&self, id: ChangesetId) -> Result<Option<ChangesetId>> {
+        Ok(self.parents(id).await?.first().copied())
+    }
+
+    /// The predecessor for deriving the filters of a tree whose first
+    /// parent is `parent`: that parent's tree. `None` for a root changeset.
+    pub(crate) async fn search_pred(&self, parent: Option<ChangesetId>) -> Result<Option<Pred>> {
+        let Some(parent) = parent else {
             return Ok(None);
         };
         Ok(Some(Pred {
             tree: self.root_tree(parent).await?,
             parent: Some(parent),
+            of: Some(parent),
         }))
     }
 
-    /// [`Repo::search_pred`] if this process holds the first parent and its
-    /// tree, else `None`: for a search, which must not pay reads for it.
-    pub(crate) fn search_pred_cached(&self, id: ChangesetId) -> Option<Pred> {
-        let parent = *self.cached_parents(id)?.first()?;
+    /// [`Repo::search_pred`] if this process holds `parent`'s tree, else
+    /// `None`: for a search, which must not pay a read for it.
+    pub(crate) fn search_pred_cached(&self, parent: Option<ChangesetId>) -> Option<Pred> {
+        let parent = parent?;
         Some(Pred {
             tree: self.cached_root(parent)?,
             parent: None,
+            of: Some(parent),
         })
     }
 
@@ -655,6 +680,27 @@ impl Repo {
     /// derives instead; it never sees the other's error. A bounded scan
     /// stores nothing, so it neither waits nor makes anyone wait.
     async fn tree_row_unstored(
+        &self,
+        root: Hash,
+        pred: Option<Pred>,
+        c: &Counters,
+        pool: &mut PoolSlot<'_>,
+    ) -> Result<Bytes> {
+        // The predecessor's tree is read under the changeset it is of,
+        // which a stand-in ancestor's is not in the caller's scope.
+        match pred.and_then(|p| p.of) {
+            Some(of) => {
+                Repo::reading_under(
+                    &[of],
+                    Box::pin(self.tree_row_unstored_in(root, pred, c, pool)),
+                )
+                .await
+            }
+            None => self.tree_row_unstored_in(root, pred, c, pool).await,
+        }
+    }
+
+    async fn tree_row_unstored_in(
         &self,
         root: Hash,
         pred: Option<Pred>,
