@@ -54,6 +54,8 @@ fn run_two_servers(stores: &Stores, root: &std::path::Path) {
         std::thread::spawn(move || {
             let mut seen: BTreeMap<String, usize> = BTreeMap::new();
             let mut cursors = Vec::new();
+            // Which server answered each cursor: 0 for `a`, 1 for `b`.
+            let mut from = Vec::new();
             let mut after = tail;
             let mut turn = 0;
             let deadline = Instant::now() + Duration::from_secs(90);
@@ -62,13 +64,14 @@ fn run_two_servers(stores: &Stores, root: &std::path::Path) {
                     addrs[turn % 2],
                     &format!("?after={after}&kinds=session.started&wait=1"),
                 );
-                turn += 1;
                 for e in page["events"].as_array().unwrap() {
                     *seen
                         .entry(e["subject"].as_str().unwrap().to_string())
                         .or_default() += 1;
                     cursors.push(e["cursor"].as_str().unwrap().to_string());
+                    from.push(turn % 2);
                 }
+                turn += 1;
                 after = page["next"].as_str().unwrap().to_string();
                 if seen.len() >= WRITERS * PER_WRITER && done.load(Ordering::SeqCst) {
                     // One more read on each server: nothing may follow.
@@ -76,7 +79,7 @@ fn run_two_servers(stores: &Stores, root: &std::path::Path) {
                         let more = events(addr, &format!("?after={after}&kinds=session.started"));
                         assert!(more["events"].as_array().unwrap().is_empty(), "{more}");
                     }
-                    return (seen, cursors, turn);
+                    return (seen, cursors, from);
                 }
                 assert!(Instant::now() < deadline, "saw {} events", seen.len());
             }
@@ -86,7 +89,7 @@ fn run_two_servers(stores: &Stores, root: &std::path::Path) {
         w.join().unwrap();
     }
     done.store(true, Ordering::SeqCst);
-    let (seen, cursors, turns) = reader.join().unwrap();
+    let (seen, cursors, from) = reader.join().unwrap();
     assert_eq!(seen.len(), WRITERS * PER_WRITER, "no event lost");
     assert!(
         seen.values().all(|&n| n == 1),
@@ -105,7 +108,29 @@ fn run_two_servers(stores: &Stores, root: &std::path::Path) {
         })
         .collect();
     assert!(seqs.windows(2).all(|w| w[0] < w[1]), "in order");
-    assert!(turns >= 2, "both servers answered");
+    // The reader's pages may all come from one server: one that has caught
+    // up answers every event at once. So, whatever the timing, a cursor from
+    // the middle resumes on the server that did not answer it, which gives
+    // exactly the rest, in order.
+    let mid = cursors.len() / 2;
+    let other = [b.addr, a.addr][from[mid]];
+    // Paged as the reader pages: the other server may not have caught up
+    // with the newest events yet.
+    let mut rest: Vec<String> = Vec::new();
+    let mut after = cursors[mid].clone();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while rest.last() != cursors.last() {
+        assert!(Instant::now() < deadline, "resumed with {rest:?}");
+        let page = events(
+            other,
+            &format!("?after={after}&kinds=session.started&wait=1"),
+        );
+        for e in page["events"].as_array().unwrap() {
+            rest.push(e["cursor"].as_str().unwrap().to_string());
+        }
+        after = page["next"].as_str().unwrap().to_string();
+    }
+    assert_eq!(rest, &cursors[mid + 1..], "resumed on the other server");
 
     // The CLI reads the same events from either server.
     let client = Client::new(&b.url, &root.join("cache"));
