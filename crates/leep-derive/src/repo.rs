@@ -317,9 +317,10 @@ struct AncestryEntry {
 /// Entries per map; two maps at most, so about 2 * this many changesets.
 const ANCESTRY_CACHE_ENTRIES: usize = 1 << 18;
 
-/// About what one entry takes: key, entry and spare map slots, and the list
-/// of parents on the heap.
-const ANCESTRY_ENTRY_BYTES: usize = 200;
+/// About what one entry takes: key, entry and spare map slots (about 140 to
+/// 240 bytes as the map fills and grows), and the list of parents on the
+/// heap (64 bytes for one parent). A heap profile read 205 on average.
+const ANCESTRY_ENTRY_BYTES: usize = 224;
 
 impl AncestryCache {
     fn scaled(s: CacheScale) -> Self {

@@ -26,6 +26,11 @@ pub struct Sample {
     /// should not be. Unlike RSS it leaves out caches filling up to their
     /// limits and freed memory malloc keeps.
     pub server_held_mib: Option<f64>,
+    /// What the server's own gauges say its bounded parts may take: every
+    /// derive cache's limit (`leep_derive_cache_limit_bytes`) and the derived
+    /// segment indexes (`leep_derived_segment_index_bytes`). The report adds
+    /// the blob, pack and malloc bounds it knows from the flags.
+    pub server_bound_mib: Option<f64>,
     pub server_cpu_cores: Option<f64>,
     pub harness_rss_mib: f64,
     pub db_mib: Option<f64>,
@@ -153,6 +158,7 @@ pub async fn sampler(cfg: SamplerCfg) {
         let mut blob_store_ratio = None;
         let mut auto_repack_runs = None;
         let mut held = None;
+        let mut bound = None;
         if let Some(url) = &cfg.metrics_url {
             if let Ok(r) = client.get(url).send().await {
                 if let Ok(text) = r.text().await {
@@ -180,6 +186,7 @@ pub async fn sampler(cfg: SamplerCfg) {
                         .get("leep_repack_auto_runs_total{outcome=\"ran\"}")
                         .copied();
                     held = held_bytes(&m).map(|b| b / 1048576.0);
+                    bound = bound_bytes(&m).map(|b| b / 1048576.0);
                 }
             }
         }
@@ -213,6 +220,7 @@ pub async fn sampler(cfg: SamplerCfg) {
             incarnation,
             server_rss_mib: rss,
             server_held_mib: held,
+            server_bound_mib: bound,
             server_cpu_cores: cpu,
             harness_rss_mib: proc_status_kib(me, "VmRSS").unwrap_or(0.0) / 1024.0,
             db_mib,
@@ -249,6 +257,57 @@ pub fn held_bytes(m: &BTreeMap<String, f64>) -> Option<f64> {
         + m.get("leep_blob_cache_bytes").copied().unwrap_or(0.0)
         + m.get("leep_pack_cache_bytes").copied().unwrap_or(0.0);
     Some(used - caches)
+}
+
+/// The bounded parts' limits the server reports ([`Sample::server_bound_mib`]);
+/// `None` from a server without the cache limit gauges.
+pub fn bound_bytes(m: &BTreeMap<String, f64>) -> Option<f64> {
+    let limits = sum_prefix(m, "leep_derive_cache_limit_bytes{");
+    (limits > 0.0).then(|| limits + sum_prefix(m, "leep_derived_segment_index_bytes{"))
+}
+
+/// Server RSS at the end of the run (the last sample of the last
+/// incarnation within it) against what its bounded parts may take.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RssCeiling {
+    pub evaluated: bool,
+    pub why_not: Option<String>,
+    pub t: Option<f64>,
+    pub rss_mib: Option<f64>,
+    /// [`Sample::server_bound_mib`] plus `fixed_mib`.
+    pub bounds_mib: Option<f64>,
+    /// RSS less the bounds: what the allowance must cover.
+    pub over_mib: Option<f64>,
+}
+
+/// [`RssCeiling`]; `fixed_mib` is the bounds the gauges leave out (the blob
+/// and pack caches, the freed memory malloc may keep).
+pub fn rss_ceiling(samples: &[Sample], run_secs: f64, fixed_mib: f64) -> RssCeiling {
+    let mut c = RssCeiling::default();
+    let Some(last_inc) = samples.iter().rev().find(|s| s.server_rss_mib.is_some()) else {
+        c.why_not = Some("no RSS samples (server pid unknown)".into());
+        return c;
+    };
+    let last_inc = last_inc.incarnation;
+    let Some(s) = samples
+        .iter()
+        .rev()
+        .filter(|s| s.incarnation == last_inc && s.t <= run_secs)
+        .find(|s| s.server_rss_mib.is_some() && s.server_bound_mib.is_some())
+    else {
+        c.why_not = Some("no cache limit gauges in the server's metrics".into());
+        return c;
+    };
+    let (rss, bounds) = (
+        s.server_rss_mib.unwrap(),
+        s.server_bound_mib.unwrap() + fixed_mib,
+    );
+    c.t = Some(s.t);
+    c.rss_mib = Some(rss);
+    c.bounds_mib = Some(bounds);
+    c.over_mib = Some(rss - bounds);
+    c.evaluated = true;
+    c
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -355,8 +414,10 @@ fn second_half<P>(
 }
 
 fn fit_over_time(pts: Vec<(f64, f64)>, min_window: f64) -> RssFit {
-    let mut fit = RssFit::default();
-    fit.samples = pts.len();
+    let mut fit = RssFit {
+        samples: pts.len(),
+        ..Default::default()
+    };
     if pts.len() < 3 {
         fit.why_not = Some("fewer than three samples in the window".into());
         return fit;
@@ -566,5 +627,47 @@ mod tests {
         // 0.5 MiB per 10 s is 180 MiB per hour.
         assert!((slope - 180.0).abs() < 1.0, "{slope}");
         assert!(!rss_slope(&samples, 1000.0, 9000.0).evaluated);
+    }
+
+    #[test]
+    fn the_ceiling_reads_the_last_sample_of_the_last_incarnation_in_the_run() {
+        let sample = |t: f64, incarnation, rss: f64, bound| Sample {
+            t,
+            incarnation,
+            server_rss_mib: Some(rss),
+            server_bound_mib: bound,
+            ..Default::default()
+        };
+        let samples = vec![
+            sample(10.0, 1, 900.0, Some(100.0)),
+            sample(20.0, 2, 300.0, Some(100.0)),
+            sample(30.0, 2, 350.0, None),
+            sample(40.0, 2, 999.0, Some(100.0)),
+        ];
+        let c = rss_ceiling(&samples, 35.0, 50.0);
+        assert!(c.evaluated);
+        assert_eq!(
+            (c.t, c.rss_mib, c.bounds_mib),
+            (Some(20.0), Some(300.0), Some(150.0))
+        );
+        assert_eq!(c.over_mib, Some(150.0));
+        let m = BTreeMap::from([
+            (
+                "leep_derive_cache_limit_bytes{cache=\"a\"}".to_string(),
+                3.0,
+            ),
+            (
+                "leep_derive_cache_limit_bytes{cache=\"b\"}".to_string(),
+                4.0,
+            ),
+            (
+                "leep_derived_segment_index_bytes{family=\"c\"}".to_string(),
+                5.0,
+            ),
+        ]);
+        assert_eq!(bound_bytes(&m), Some(12.0));
+        assert_eq!(bound_bytes(&BTreeMap::new()), None);
+        let old = vec![sample(10.0, 1, 900.0, None)];
+        assert!(!rss_ceiling(&old, 35.0, 50.0).evaluated);
     }
 }

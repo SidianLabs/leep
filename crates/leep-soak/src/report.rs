@@ -8,7 +8,7 @@ use anyhow::Result;
 use serde_json::{json, Value};
 
 use crate::config::Args;
-use crate::metrics::{held_per_land, rss_slope, server_side, Trends};
+use crate::metrics::{held_per_land, rss_ceiling, rss_slope, server_side, Trends};
 use crate::ops::{DeriveRun, GcRun};
 use crate::repo::Layout;
 use crate::shared::{Shared, Violation};
@@ -122,6 +122,9 @@ pub fn write(i: Inputs) -> Result<bool> {
     // ---- trends ----
     let fit = rss_slope(&tr.samples, run_secs, args.rss_min_window_secs as f64);
     let held = held_per_land(&tr.samples, run_secs, args.rss_min_window_secs as f64);
+    // The bounds the gauges leave out: the blob cache, the pack cache and
+    // the freed memory the malloc trim leaves (64 MiB each by default).
+    let ceiling = rss_ceiling(&tr.samples, run_secs, args.cache_mib as f64 + 64.0 + 64.0);
     let server = server_side(&tr.scrapes);
     let first = |f: fn(&crate::metrics::Sample) -> Option<f64>| tr.samples.iter().find_map(f);
     let last = |f: fn(&crate::metrics::Sample) -> Option<f64>| tr.samples.iter().rev().find_map(f);
@@ -155,22 +158,40 @@ pub fn write(i: Inputs) -> Result<bool> {
             );
         }
     }
-    match (fit.evaluated, fit.slope_mib_per_hour) {
-        (true, Some(s)) => {
-            let pass = s <= args.max_rss_slope_mib_h;
-            thresholds.push(json!({ "name": "server RSS slope (MiB/h)", "limit": args.max_rss_slope_mib_h, "value": round2(s), "pass": pass }));
+    match (fit.evaluated, fit.slope_mib_per_hour, args.max_rss_slope_mib_h) {
+        (true, Some(s), Some(limit)) => {
+            let pass = s <= limit;
+            thresholds.push(json!({ "name": "server RSS slope (MiB/h)", "limit": limit, "value": round2(s), "pass": pass }));
             if !pass {
                 push_violation(
                     sh, run_secs,
                     "threshold_rss_slope",
                     format!(
-                        "server RSS grows {s:.1} MiB/h over the second half (limit {}); {:?} to {:?} MiB",
-                        args.max_rss_slope_mib_h, fit.start_mib, fit.end_mib
+                        "server RSS grows {s:.1} MiB/h over the second half (limit {limit}); {:?} to {:?} MiB",
+                        fit.start_mib, fit.end_mib
                     ),
                 );
             }
         }
-        _ => thresholds.push(json!({ "name": "server RSS slope (MiB/h)", "limit": args.max_rss_slope_mib_h, "value": fit.slope_mib_per_hour, "pass": true, "note": fit.why_not })),
+        (_, _, limit) => thresholds.push(json!({ "name": "server RSS slope (MiB/h)", "limit": limit, "value": fit.slope_mib_per_hour.map(round2), "pass": true, "note": fit.why_not.clone().or_else(|| limit.is_none().then(|| "reported, not judged".to_string())) })),
+    }
+    match (ceiling.evaluated, ceiling.over_mib) {
+        (true, Some(over)) => {
+            let pass = over <= args.max_rss_over_bounds_mib;
+            thresholds.push(json!({ "name": "server RSS over its bounds at the end (MiB)", "limit": args.max_rss_over_bounds_mib, "value": round2(over), "pass": pass }));
+            if !pass {
+                push_violation(
+                    sh, run_secs,
+                    "threshold_rss_ceiling",
+                    format!(
+                        "server RSS {:.0} MiB at {:.0}s is {over:.0} MiB over its bounds of {:.0} MiB (allowance {})",
+                        ceiling.rss_mib.unwrap_or(0.0), ceiling.t.unwrap_or(0.0),
+                        ceiling.bounds_mib.unwrap_or(0.0), args.max_rss_over_bounds_mib
+                    ),
+                );
+            }
+        }
+        _ => thresholds.push(json!({ "name": "server RSS over its bounds at the end (MiB)", "limit": args.max_rss_over_bounds_mib, "value": null, "pass": true, "note": ceiling.why_not })),
     }
     match (held.evaluated, held.kib_per_land) {
         (true, Some(k)) => {
@@ -433,6 +454,7 @@ pub fn write(i: Inputs) -> Result<bool> {
                 "max_land_p99_ms": limit_ms,
                 "max_rss_slope_mib_h": args.max_rss_slope_mib_h,
                 "max_held_kib_per_land": args.max_held_kib_per_land,
+                "max_rss_over_bounds_mib": args.max_rss_over_bounds_mib,
             },
         },
         "run_secs": round2(run_secs),
@@ -483,6 +505,7 @@ pub fn write(i: Inputs) -> Result<bool> {
         "resources": {
             "rss_fit": fit,
             "held_fit": held,
+            "rss_ceiling": ceiling,
             "server_rss_mib": { "first": first(|s| s.server_rss_mib), "last": last(|s| s.server_rss_mib), "max": rss_max },
             "server_cpu_cores_mean": cpu_mean,
             "harness_rss_mib": { "first": first(|s| Some(s.harness_rss_mib)), "last": last(|s| Some(s.harness_rss_mib)) },
@@ -562,7 +585,7 @@ pub fn write(i: Inputs) -> Result<bool> {
         f(&report["resources"]["server_rss_mib"]["max"]),
         fit.slope_mib_per_hour.map_or("n/a".into(), |x| format!("{x:.1}")),
         fit.window_secs,
-        if fit.evaluated { "judged" } else { "not judged" },
+        if fit.evaluated && args.max_rss_slope_mib_h.is_some() { "judged" } else { "not judged" },
         cpu_mean.map_or("n/a".into(), |x| format!("{x:.2}")),
         server.cache_hit_ratio.map_or("n/a".into(), |x| format!("{:.0}%", x * 100.0)),
     ));
@@ -570,9 +593,23 @@ pub fn write(i: Inputs) -> Result<bool> {
         "server  outside caches {} -> {} MiB, {} KiB per land over {:.0} lands ({})\n",
         held.start_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
         held.end_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
-        held.kib_per_land.map_or("n/a".into(), |x| format!("{x:.2}")),
+        held.kib_per_land
+            .map_or("n/a".into(), |x| format!("{x:.2}")),
         held.lands,
-        if held.evaluated { "judged" } else { "not judged" },
+        if held.evaluated {
+            "judged"
+        } else {
+            "not judged"
+        },
+    ));
+    s.push_str(&format!(
+        "server  RSS at the end {} MiB, bounds {} MiB, over by {} MiB (allowance {})\n",
+        ceiling.rss_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
+        ceiling
+            .bounds_mib
+            .map_or("n/a".into(), |x| format!("{x:.0}")),
+        ceiling.over_mib.map_or("n/a".into(), |x| format!("{x:.0}")),
+        args.max_rss_over_bounds_mib,
     ));
     s.push_str(&format!(
         "storage  database {} -> {} MiB, blobs {} -> {} MiB; harness RSS {} -> {} MiB\n",

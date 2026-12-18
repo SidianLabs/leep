@@ -2285,11 +2285,44 @@ apply to the server and to its tools (`verify`, `repair`, `upgrade-index`,
 | `--meta-land-pool-size` / `LEEP_META_LAND_POOL_SIZE` | an eighth of `--meta-pool-size`, at least 4 | Further Postgres connections reserved for land leaders (ADR 0067), opened on first use. `0` reserves none. SQLite ignores it. |
 | `--meta-index-pool-size` / `LEEP_META_INDEX_POOL_SIZE` | a sixteenth of `--meta-pool-size`, at least 4 | Further Postgres connections reserved for the index warmer (ADR 0073), opened on first use (only by a server that warms). `0` reserves none. SQLite ignores it. |
 | `--meta-pool-min` / `LEEP_META_POOL_MIN` | 4 | The server's warm floor (ADR 0084): connections opened at startup and kept open, this many of `--meta-pool-size` and of the land reserve and one each of the index and lease pools (10 at the default). `0` opens every connection on first use. Server only: commands (`gc`, `repack`, `migrate`, `backup`, ...) always open lazily. SQLite ignores it. |
-| `--derive-cache-bytes` / `LEEP_DERIVE_CACHE_BYTES` | 490733568 (468 MiB) | The in-memory caches of derived indexes: path-history nodes, parts and roots (148 MiB), tree nodes (32 MiB), nodes of unstored trees derived on read (16 MiB, ADR 0069), search's directory filters (64 MiB), skiplists read by blame and filtered logs (32 MiB), the filtered-log caches (128 MiB), and derived segments' decompressed blocks (16 MiB) and data blobs (32 MiB, ADR 0104). The ancestry and skiplist caches are bounded by entries, about 100 MB together by default, and scale by the same factor. |
+| `--derive-cache-bytes` / `LEEP_DERIVE_CACHE_BYTES` | 490733568 (468 MiB) | The in-memory caches of derived indexes: path-history nodes, parts and roots (148 MiB), tree nodes (32 MiB), nodes of unstored trees derived on read (16 MiB, ADR 0069), search's directory filters (64 MiB), skiplists read by blame and filtered logs (32 MiB), the filtered-log caches (128 MiB), and derived segments' decompressed blocks (16 MiB) and data blobs (32 MiB, ADR 0104). The ancestry and skiplist caches are bounded by entries, about 145 MB together by default, and scale by the same factor. |
+| `--malloc-trim-bytes` / `LEEP_MALLOC_TRIM_BYTES` | 67108864 (64 MiB) | Linux with glibc: give freed memory back to the kernel once more than this is resident and not in use, looked at every 10 s. `0` leaves it to malloc. See [Malloc arenas](#malloc-arenas). |
 
 `--cache-bytes` (256 MiB) is separate: it caches blobs.
 
-| `--malloc-trim-bytes` / `LEEP_MALLOC_TRIM_BYTES` | 67108864 (64 MiB) | Linux with glibc: give freed memory back to the kernel once more than this is resident and not in use, looked at every 10 s. `0` leaves it to malloc. See [Malloc arenas](#malloc-arenas). |
+
+### Memory per process
+
+What one `leep-server` process holds, at the defaults. The metrics name
+in brackets shows each part.
+
+| Part | Bound | Default |
+|---|---|---|
+| Derived-data caches (`leep_derive_cache_bytes`) | `--derive-cache-bytes` | 468 MiB |
+| Ancestry and skiplist caches (`ancestry`, `new-skiplists`) | entries, scaled with `--derive-cache-bytes` | about 117 MB and 26 MB |
+| Origins of unstored trees (ADR 0069) | entries, scaled the same way | a few MB |
+| Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes` | 256 MiB |
+| Decoded pack objects (`leep_pack_cache_bytes`) | fixed | 64 MiB |
+| Land fast path (ADR 0066), per ref this process leads | 4096 tips, 2^20 paths and directories | small unless a ref writes many distinct paths |
+| Repack's base objects | while a repack runs | up to 256 MiB |
+| Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
+| Pack and derived segment indexes, segment profiles | the repository's size | about 40 to 50 B per object or row |
+| Freed memory malloc keeps | `--malloc-trim-bytes` | 64 MiB |
+
+The caches fill over hours: the ancestry cache holds 2^19 changesets, and
+the byte-bounded caches fill as reads reach older history. A process that
+has run a day at the defaults with no large uploads in flight sits at 0.9
+to 1.2 GB resident. The indexes grow with the repository, not with time;
+a compaction or repack does not shrink them, because it keeps the same
+rows and objects. Only expiry and GC remove rows.
+
+On a host with many small repositories, one process each, size the caches
+to the repositories, not to the defaults: `--derive-cache-bytes 67108864`
+and `--cache-bytes 33554432` bring the bounded parts to about 160 MB, and
+the ancestry and skiplist caches shrink with the first. Lower
+`--max-inflight-bytes` to what the host can spare for uploads.
+`leep_derive_cache_bytes` against `leep_derive_cache_limit_bytes` shows
+whether a smaller cache is full; a full cache is not a leak.
 
 ### Readiness while a pack index loads
 
@@ -2330,6 +2363,14 @@ hold one live object, thread stacks), so after a trim the server waits until
 64 MiB more than that is free. `leep_malloc_trims_total` and
 `leep_malloc_trim_seconds` show how often it trims and how long that takes.
 Set `--malloc-trim-bytes 0` to turn it off.
+
+Measured in hour-long soaks (50 agents, 3.7 lands/s, default caches, two
+arenas in each): resident memory at the end was 884 MiB without the trim
+and 740 MiB with it (65 trims, 12 ms each on average, none over 100 ms);
+the mean land took 18.1 and 18.0 ms. jemalloc 5, loaded with `LD_PRELOAD`
+and no trim, ended at 772 MiB with a mean land of 15.4 ms (p90 under
+25 ms, against under 50 ms with glibc). It is not built in: it would be a
+new dependency, and one that does not build for Windows with MSVC.
 
 - **Pool.** A request or derivation job holds at most one connection at a
   time. Raise the pool with `--derive-jobs` or `rederive --jobs` past 16 on
@@ -4081,7 +4122,8 @@ history's depth.
 | `--check-interval`, `--sample-interval` | 20s, 10s | Invariant rounds; metric and resource samples |
 | `--stall-timeout` | 120s | An agent with no progress for this long is a deadlock |
 | `--max-land-p99` | 5s | Client-side p99 of land requests |
-| `--max-rss-slope-mib-h`, `--rss-min-window-secs` | 64, 300 | Leak bound and the shortest window it is judged over |
+| `--max-rss-slope-mib-h`, `--rss-min-window-secs` | not judged, 300 | The RSS slope over the second half is reported; it fails the run only when this is set. The window is also the shortest the held-memory bound is judged over |
+| `--max-rss-over-bounds-mib` | 384 | Most the server's RSS at the end may exceed its bounded parts: every derive cache's limit and the derived segment indexes from its gauges, plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB the malloc trim leaves. Not judged against a server without the cache limit gauges |
 | `--max-held-kib-per-land` | 24 | Leak bound on what the server holds outside its bounded caches (`leep_malloc_bytes{state="used"}` less the derive, blob and pack caches), per acknowledged land over the second half. Per land because indexes of history grow with it; not judged without the malloc gauge |
 | `--max-blob-store-ratio`, `--auto-repack-max-age` | 0.9, 2m | Most `leep_blob_store_size_ratio` (blob store bytes over the bytes they hold) in the second half, after the server's first automatic delta repack (not judged if none ran): the repack keeps up (ADR 0101). The second is passed to the server so the repack runs within a short soak |
 | `--baseline`, `--max-regression` | none, 1.5 | Compare p99 and throughput with an earlier `report.json` |
@@ -4101,6 +4143,18 @@ on purpose, to measure saturation. A land also costs more the further behind
 main its stack is (ADR 0022), so the workload keeps a branch for only a few
 iterations; an agent that sits on work for minutes will see slower lands than
 the report.
+
+**Why the RSS slope is not judged.** Within a run of hours the server's
+caches are still filling: the byte-bounded ones as reads reach older
+history, and those bounded by entries (ancestry, skiplists, the origins of
+unstored trees) over hours to a day. RSS grows while they fill, 225 MiB/h
+in an hour-long run with the default caches and the malloc trim on, and
+the old bound of 64 MiB/h failed every such run without a leak. Two checks
+replace it: memory outside the caches per land (`--max-held-kib-per-land`),
+which a leak moves and caches filling do not, and RSS at the end against the
+sum of the bounds (`--max-rss-over-bounds-mib`), which catches memory the
+caches' own accounting misses. Set `--max-rss-slope-mib-h` to judge the
+slope again, for a run long enough that the caches are full.
 
 ### Reading the report
 
@@ -4129,7 +4183,7 @@ What fails a run, and what to do:
 | `blob_lost`, `blob_corrupt`, `deep_read`, `changeset_integrity`, `generation` | Something stored no longer reads back as it was written (GC, a store, or derived data) |
 | `reflog`, `path_log`, `last_change`, `blame`, `search_token`, `search`, `read_integrity`, `rename_detection` | A derived answer disagrees with the history it is derived from |
 | `server_error`, `transport_error`, `stall`, `deadlock`, `postgres_deadlock`, `unexpected_status`, `cli_server_error` | A 5xx, a dropped connection or a hang outside a restart, a request that gave no answer in 90 s, an agent with no progress, an answer nobody expected |
-| `threshold_land_p99`, `threshold_rss_slope`, `threshold_held_growth`, `baseline_regression` | A bound on latency, memory growth or a baseline was exceeded |
+| `threshold_land_p99`, `threshold_rss_slope`, `threshold_held_growth`, `threshold_rss_ceiling`, `baseline_regression` | A bound on latency, memory growth, memory at the end or a baseline was exceeded |
 | `policy`, `land_rejected`, `release` | Signing and review did not behave: an unsigned or unreviewed land was accepted, or a good one refused |
 | `verify` | `leep-server verify --full --rehash` over the stores after the swarm stopped found a problem: the message names the first ones. Run it by hand on the kept data (see Verify and repair) |
 

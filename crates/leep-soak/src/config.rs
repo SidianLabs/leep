@@ -167,8 +167,22 @@ pub struct Args {
     pub max_land_p99: Duration,
     /// Fail when the server's RSS grows faster than this (MiB per hour,
     /// linear fit over the second half of the run, last server incarnation).
-    #[arg(long, default_value_t = 64.0)]
-    pub max_rss_slope_mib_h: f64,
+    /// Unset, the slope is reported but not judged: within hours it measures
+    /// caches filling to their limits, not leaks. `--max-held-kib-per-land`
+    /// and `--max-rss-over-bounds-mib` judge memory instead.
+    #[arg(long)]
+    pub max_rss_slope_mib_h: Option<f64>,
+    /// Fail when the server's RSS at the end of the run exceeds what its
+    /// bounded parts may take by more than this many MiB. The bounds are
+    /// every derive cache's limit and the derived segment indexes, from the
+    /// server's gauges, plus `--cache-mib`, the 64 MiB pack cache and the
+    /// 64 MiB of freed memory the server's malloc trim leaves. The allowance
+    /// covers the rest: request bodies, connections, the pack index, and
+    /// what grows with history until its entry bounds fill. Hour-long runs
+    /// with the trim on ended 20 MiB under (default caches) to 270 MiB over
+    /// (`--derive-cache-mib 64`).
+    #[arg(long, default_value_t = 384.0)]
+    pub max_rss_over_bounds_mib: f64,
     /// Shortest second half (seconds) over which the RSS slope is judged;
     /// shorter runs only report it.
     #[arg(long, default_value_t = 300)]
@@ -178,8 +192,8 @@ pub struct Args {
     /// the run (`leep_malloc_bytes{state="used"}` less the derive, blob and
     /// pack caches). Not judged without that gauge; the RSS slope is then
     /// the only bound.
-    /// A 30-minute run reads 14 to 18 here while history structures fill,
-    /// an hour-long one 3 to 4.
+    /// A 30-minute run reads 14 to 18 here while caches bounded by entries
+    /// fill, an hour-long one 8 to 10.
     #[arg(long, default_value_t = 24.0)]
     pub max_held_kib_per_land: f64,
     /// Fail when `leep_blob_store_size_ratio` (blob store bytes over the
