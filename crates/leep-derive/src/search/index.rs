@@ -128,6 +128,15 @@ pub(crate) struct Pred {
     pub parent: Option<ChangesetId>,
 }
 
+/// What a derivation of `id`'s filters after `pred` reads under
+/// ([`Repo::reading_under`]): `id`, whose tree it indexes, and the first
+/// parent, whose tree it reads for the predecessors.
+pub(crate) fn pred_scope(id: ChangesetId, pred: Option<Pred>) -> Vec<ChangesetId> {
+    std::iter::once(id)
+        .chain(pred.and_then(|p| p.parent))
+        .collect()
+}
+
 /// Bytes a cached filter costs beyond its own: the map entry (key, `Arc`,
 /// size; about 48) plus the `Arc`'s counts and the `Bytes` handle (about 48).
 pub(super) const CACHE_ENTRY_OVERHEAD: usize = 96;

@@ -1388,7 +1388,15 @@ impl Repo {
             Some(id) => self.search_pred(*id).await?,
             None => None,
         };
-        self.tree_row_after(tree, pred, c).await?;
+        let derive = self.tree_row_after(tree, pred, c);
+        match head {
+            Some(&id) => {
+                Repo::reading_under(&super::index::pred_scope(id, pred), Box::pin(derive)).await?;
+            }
+            None => {
+                derive.await?;
+            }
+        }
         Ok(())
     }
 

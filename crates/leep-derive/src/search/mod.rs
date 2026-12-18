@@ -252,7 +252,8 @@ const OPEN_AHEAD: usize = 4;
 /// open directories ahead of it.
 struct Opener {
     repo: Repo,
-    /// The revision searched, whose tree every directory opened is in: what
+    /// The revision searched, whose tree every directory opened is in, and
+    /// its first parent, whose tree a missing filter is derived after: what
     /// the walk reads under ([`Repo::reading_under`]), made once for every
     /// directory and file.
     scope: Arc<[ChangesetId]>,
@@ -621,10 +622,17 @@ impl Repo {
 
         let root = self.root_tree(id).await?;
         let start = q.path.trim_matches('/');
+        // A missing filter is derived after the first parent's tree
+        // ([`Repo::search_pred_cached`]), so the walk reads that tree too.
+        let scope: Arc<[ChangesetId]> =
+            match self.cached_parents(id).and_then(|p| p.first().copied()) {
+                Some(parent) => Arc::new([id, parent]),
+                None => Arc::new([id]),
+            };
         let mut walk = Walk {
             opener: Arc::new(Opener {
                 repo: self.clone(),
-                scope: Arc::new([id]),
+                scope,
                 filter: filter.clone(),
                 compiled: compiled.clone(),
                 indexed,
@@ -743,7 +751,8 @@ impl Repo {
         let root = self.root_tree(id).await?;
         let counters = Counters::default();
         let pred = self.search_pred(id).await?;
-        self.tree_row_after(root, pred, &counters).await?;
+        let derive = self.tree_row_after(root, pred, &counters);
+        Repo::reading_under(&index::pred_scope(id, pred), Box::pin(derive)).await?;
         Ok(SearchIndexReport {
             blob_rows: counters.blob_rows(),
             tree_rows: counters.tree_rows(),

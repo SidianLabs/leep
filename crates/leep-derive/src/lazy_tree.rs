@@ -470,7 +470,7 @@ impl Repo {
 
     /// Empty the tree node caches and what is known of unstored trees, as
     /// other work on a busy server does in time.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn forget_lazy_trees(&self) {
         self.lazy.nodes.clear();
         self.nodes.clear();
@@ -481,6 +481,26 @@ impl Repo {
             m.old.clear();
         }
     }
+
+    /// With `LEEP_TEST_FORGET_LAZY_TREES=1`, [`Repo::forget_lazy_trees`]
+    /// before every tree read from the store: a read of a tree its walk
+    /// cannot derive (one outside [`Repo::reading_under`]'s changesets)
+    /// then fails in any test that reaches it, not once the caches of a
+    /// busy server happen to drop the right entry.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn forget_before_tree_read(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = ON.get_or_init(|| {
+            std::env::var_os("LEEP_TEST_FORGET_LAZY_TREES").is_some_and(|v| v != "0")
+        });
+        if *on {
+            self.forget_lazy_trees();
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    #[inline(always)]
+    pub(crate) fn forget_before_tree_read(&self) {}
 
     /// The nodes among `trees` known not to be stored, so not worth asking
     /// the store for: derived earlier, or roots of trees this process

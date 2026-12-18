@@ -1764,6 +1764,7 @@ impl Repo {
         if let Some(n) = self.nodes.get(&tree) {
             return Ok(Some(n));
         }
+        self.forget_before_tree_read();
         let stored = match self.blobs.get(&tree).await? {
             None if exact && tree != TreeNode::empty_hash() => self.blobs.get_exact(&tree).await?,
             b => b,
@@ -1882,6 +1883,7 @@ impl Repo {
         let mut found = if distinct.is_empty() {
             Vec::new()
         } else {
+            self.forget_before_tree_read();
             self.blobs.get_many(&distinct).await?
         };
         if found.len() != distinct.len() {
@@ -1974,10 +1976,13 @@ impl Repo {
         let derived = self.lazy_first(&[tree]).await?.remove(&tree);
         let stored = match derived {
             Some(n) => Some(Bytes::from(n.encode())),
-            None => match self.blobs.get(&tree).await? {
-                None if tree != TreeNode::empty_hash() => self.blobs.get_exact(&tree).await?,
-                b => b,
-            },
+            None => {
+                self.forget_before_tree_read();
+                match self.blobs.get(&tree).await? {
+                    None if tree != TreeNode::empty_hash() => self.blobs.get_exact(&tree).await?,
+                    b => b,
+                }
+            }
         };
         let view = match stored {
             Some(b) if Hash::of_object(TreeNode::KIND, &b) != tree => {
