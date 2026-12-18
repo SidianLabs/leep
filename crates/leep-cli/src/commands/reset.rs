@@ -51,7 +51,8 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
                 .first()
                 .copied();
             if args.hard {
-                return Err(hard_needs_rev(old, parent));
+                let dirty = !status(&ctx.wc)?.is_clean();
+                return Err(hard_needs_rev(old, parent, dirty));
             }
             parent.ok_or_else(|| {
                 CliError::user(format!(
@@ -113,19 +114,25 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
 
 /// `reset --hard` with no REV: in git that keeps the commit, here the
 /// default would also undo it, so the caller says which.
-fn hard_needs_rev(base: ChangesetId, parent: Option<ChangesetId>) -> CliError {
+/// Names the commands to run, with `--force` only when the working copy
+/// needs it, so each line can be pasted as it is.
+fn hard_needs_rev(base: ChangesetId, parent: Option<ChangesetId>, dirty: bool) -> CliError {
+    let cmd = if dirty {
+        "leep reset --hard --force"
+    } else {
+        "leep reset --hard"
+    };
     let mut msg = format!(
         "reset --hard needs a REV, so that it never drops a commit unasked:\n  \
-         leep reset --hard {}    discard uncommitted changes, keep the last commit",
+         {cmd} {}    discard uncommitted changes, keep the last commit",
         short(base)
     );
     if let Some(p) = parent {
         msg.push_str(&format!(
-            "\n  leep reset --hard {}    undo the last commit too",
+            "\n  {cmd} {}    undo the last commit too",
             short(p)
         ));
     }
-    msg.push_str("\n(add --force if there are uncommitted changes)");
     CliError::user(msg)
 }
 

@@ -955,20 +955,49 @@ fn reset_hard_without_a_rev_refuses_and_names_both_targets() {
     let mut env = Env::new();
     let cs1 = seed_two(&env);
     let mut ctx = env.wc();
+    // On a root changeset there is no commit to undo: only the first line.
+    let msg = user_err(reset::run(&mut ctx, &reset_args(None, true, false)).unwrap_err());
+    assert!(
+        msg.contains(&format!("\n  leep reset --hard {}    discard", short(cs1))),
+        "{msg}"
+    );
+    assert!(!msg.contains("undo the last commit"), "{msg}");
+    assert!(!msg.contains("--force"), "{msg}");
+
     write(&ctx, "a.txt", "a c1\n");
     commit::run(&mut ctx, &commit_args("one")).unwrap();
     let c1 = ctx.wc.state.base.unwrap();
+    // A clean tree: the commands as they are, no --force.
+    let msg = user_err(reset::run(&mut ctx, &reset_args(None, true, false)).unwrap_err());
+    assert!(
+        msg.contains(&format!("\n  leep reset --hard {}    discard", short(c1))),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(&format!("\n  leep reset --hard {}    undo", short(cs1))),
+        "{msg}"
+    );
+    assert!(!msg.contains("--force"), "{msg}");
+
+    // Uncommitted changes: both commands carry --force, and the bare command
+    // is refused with --force too, changing nothing.
     write(&ctx, "b.txt", "b edited\n");
     let state = ctx.wc.state.clone();
     for force in [false, true] {
         let e = reset::run(&mut ctx, &reset_args(None, true, force)).unwrap_err();
         let msg = user_err(e);
         assert!(
-            msg.contains(&format!("leep reset --hard {}", short(c1))),
+            msg.contains(&format!(
+                "\n  leep reset --hard --force {}    discard",
+                short(c1)
+            )),
             "{msg}"
         );
         assert!(
-            msg.contains(&format!("leep reset --hard {}", short(cs1))),
+            msg.contains(&format!(
+                "\n  leep reset --hard --force {}    undo",
+                short(cs1)
+            )),
             "{msg}"
         );
         assert_eq!(ctx.wc.state, state);
