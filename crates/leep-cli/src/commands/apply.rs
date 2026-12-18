@@ -20,8 +20,8 @@ use serde::Serialize;
 use super::{print_json, Ctx};
 use crate::error::{exit, CliError, Result};
 use crate::overlay::{self, Plan, Want};
-use crate::patch::{self, apply_delta, apply_text, BinaryHunk, Budget, FilePatch, Fit};
-use crate::status::{read_content, status, Change};
+use crate::patch::{self, apply_delta, apply_text, BinaryHunk, Budget, Compares, FilePatch, Fit};
+use crate::status::{folds_case, read_content, status, Change};
 use leep_core::outln;
 
 #[derive(Args, Debug)]
@@ -36,7 +36,15 @@ pub struct ApplyArgs {
     /// together.
     #[arg(long, value_name = "MIB", default_value_t = patch::DEFAULT_MAX_BINARY_MIB)]
     pub max_binary_mib: usize,
+    /// The largest patch read, in MiB; a larger one is refused before the
+    /// rest of it is read.
+    #[arg(long, value_name = "MIB", default_value_t = DEFAULT_MAX_PATCH_MIB)]
+    pub max_patch_mib: usize,
 }
+
+/// The default of `--max-patch-mib`: room for the default binary budget's
+/// worth of content as base85 (5/4 of it) and the text around it.
+pub const DEFAULT_MAX_PATCH_MIB: usize = 512;
 
 /// What happens to one file.
 #[derive(Debug, Serialize)]
@@ -50,7 +58,7 @@ pub struct FileOutcome {
     pub change: &'static str,
     /// Hunks found away from their line, and by how many lines.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub moved: Vec<isize>,
+    pub moved: Vec<i64>,
     /// Hunks written as conflict markers.
     #[serde(skip_serializing_if = "is_zero")]
     pub conflicts: usize,
@@ -75,28 +83,28 @@ struct Report<'a> {
 
 pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
     ctx.refuse_in_progress()?;
-    let text = read_patch(&args.file)?;
+    let text = read_patch(&args.file, args.max_patch_mib)?;
     let mut budget = Budget::mib(args.max_binary_mib);
     let patches = patch::parse(&text, &mut budget)?;
+    drop(text);
     if patches.is_empty() {
         return Err(CliError::user(format!(
             "{} holds no file changes (a unified diff from `leep diff` or `git diff`)",
             args.file
         )));
     }
-    refuse_repeated_paths(&patches)?;
+    // On a file system that ignores case (macOS and Windows by default),
+    // `a.txt` and `A.txt` are one file: paths are compared as it does.
+    let fold = folds_case(&ctx.wc.root);
+    refuse_repeated_paths(&patches, fold)?;
     let Some(base) = ctx.wc.state.base else {
         return Err(CliError::user(
             "the working copy has no base yet; check out a revision first",
         ));
     };
+    // The rule `status` and `commit` use, which names the paths.
     let st = status(&ctx.wc)?;
     st.refuse_conflicts()?;
-    if !ctx.wc.state.conflicts.is_empty() || !ctx.wc.state.unresolved.is_empty() {
-        return Err(CliError::conflict(
-            "the working copy has unresolved conflicts; resolve them first",
-        ));
-    }
 
     // What is on disk now, as overlay::apply sees it.
     let mut want: BTreeMap<String, Want> = ctx
@@ -139,8 +147,12 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
     let mut unresolved = Vec::new();
     let mut blobs: Vec<(Hash, Vec<u8>)> = Vec::new();
     let mut problems = Vec::new();
+    if fold {
+        problems.extend(case_twins(&patches, &want));
+    }
+    let mut work = Compares::default();
     for p in &patches {
-        match plan_file(ctx, p, &mut want, &mut blobs, &mut budget) {
+        match plan_file(ctx, p, &mut want, &mut blobs, &mut budget, &mut work) {
             Ok(o) => {
                 if o.conflicts > 0 {
                     conflicts.push(o.path.clone());
@@ -163,13 +175,14 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
     // A file the patch makes may not sit inside another file it makes
     // (`link` a symbolic link, then `link/x`): the second would be
     // written through the first.
+    let files: BTreeMap<String, &str> = want.keys().map(|k| (key(k, fold), k.as_str())).collect();
     for p in &patches {
         if let Some(path) = &p.new_path {
             let mut at = 0;
             while let Some(i) = path[at..].find('/') {
                 let parent = &path[..at + i];
-                if want.contains_key(parent) {
-                    problems.push(format!("{path}: {parent} is a file, not a directory"));
+                if let Some(file) = files.get(&key(parent, fold)) {
+                    problems.push(format!("{path}: {file} is a file, not a directory"));
                     break;
                 }
                 at += i + 1;
@@ -181,6 +194,14 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
             "nothing applied: {}",
             problems.join("; ")
         )));
+    }
+
+    if work.spent() {
+        eprintln!(
+            "note: placing the hunks took more than {} line compares; hunks not at \
+             their own line were written as conflicts without looking further",
+            patch::MAX_COMPARES
+        );
     }
 
     if !args.check {
@@ -302,12 +323,22 @@ fn outcome_line(o: &FileOutcome) -> String {
     line
 }
 
-fn read_patch(file: &str) -> Result<String> {
+/// The patch, refused past `max_mib` before more of it is read.
+fn read_patch(file: &str, max_mib: usize) -> Result<String> {
+    let limit = (max_mib as u64).saturating_mul(1 << 20);
     let mut bytes = Vec::new();
-    if file == "-" {
-        std::io::stdin().read_to_end(&mut bytes)?;
+    let read = if file == "-" {
+        std::io::stdin().take(limit + 1).read_to_end(&mut bytes)
     } else {
-        bytes = fs::read(file).map_err(|e| CliError::user(format!("cannot read {file}: {e}")))?;
+        let f =
+            fs::File::open(file).map_err(|e| CliError::user(format!("cannot read {file}: {e}")))?;
+        f.take(limit + 1).read_to_end(&mut bytes)
+    };
+    read.map_err(|e| CliError::user(format!("cannot read {file}: {e}")))?;
+    if bytes.len() as u64 > limit {
+        return Err(CliError::user(format!(
+            "{file} is larger than {max_mib} MiB (raise it with --max-patch-mib)"
+        )));
     }
     String::from_utf8(bytes).map_err(|_| {
         CliError::user(format!(
@@ -316,12 +347,32 @@ fn read_patch(file: &str) -> Result<String> {
     })
 }
 
-/// Refuse a patch that names one path in two blocks. Each block is worked
-/// out against the file on disk, so a second change to it would silently
-/// replace the first.
-fn refuse_repeated_paths(patches: &[FilePatch]) -> Result<()> {
-    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+/// How a path is compared: as the file system does, so two paths with one
+/// key are one file on it.
+fn key(path: &str, fold: bool) -> String {
+    if fold {
+        path.to_lowercase()
+    } else {
+        path.to_string()
+    }
+}
+
+/// Refuse a patch that names one file in two blocks, or renames a file to
+/// a name that is the same file here (`a.txt` to `A.txt` where case is
+/// ignored). Each block is worked out against the file on disk, so a second
+/// change to it would silently replace the first.
+fn refuse_repeated_paths(patches: &[FilePatch], fold: bool) -> Result<()> {
+    let mut seen: BTreeMap<String, (&str, usize)> = BTreeMap::new();
     for p in patches {
+        if let (Some(a), Some(b)) = (&p.old_path, &p.new_path) {
+            if a != b && key(a, fold) == key(b, fold) {
+                return Err(CliError::user(format!(
+                    "the patch renames {a} to {b} (line {}), one file on this file system, \
+                     which ignores case; rename it by hand",
+                    p.line
+                )));
+            }
+        }
         let paths: BTreeSet<&str> = p
             .old_path
             .iter()
@@ -329,16 +380,43 @@ fn refuse_repeated_paths(patches: &[FilePatch]) -> Result<()> {
             .map(String::as_str)
             .collect();
         for path in paths {
-            if let Some(first) = seen.insert(path, p.line) {
+            if let Some((first, line)) = seen.insert(key(path, fold), (path, p.line)) {
+                let what = if first == path {
+                    format!("{path} is in two file blocks of the patch")
+                } else {
+                    format!(
+                        "{first} and {path} are one file on this file system, which \
+                         ignores case, and both are in the patch"
+                    )
+                };
                 return Err(CliError::user(format!(
-                    "{path} is in two file blocks of the patch (lines {first} and {}); \
-                     apply such patches one at a time",
+                    "{what} (lines {line} and {}); apply such patches one at a time",
                     p.line
                 )));
             }
         }
     }
     Ok(())
+}
+
+/// Where case is ignored: each path the patch names that is one file with
+/// a differently spelled path the working copy has (`A.txt` and `a.txt`),
+/// which it would read and write as that file under two names.
+fn case_twins(patches: &[FilePatch], have: &BTreeMap<String, Want>) -> Vec<String> {
+    let have: BTreeMap<String, &str> = have.keys().map(|k| (key(k, true), k.as_str())).collect();
+    let mut out = Vec::new();
+    for p in patches {
+        let paths: BTreeSet<&String> = p.old_path.iter().chain(&p.new_path).collect();
+        for path in paths {
+            if let Some(twin) = have.get(&key(path, true)).filter(|t| **t != path) {
+                out.push(format!(
+                    "{path}: the working copy has {twin}, one file with it on this file \
+                     system, which ignores case"
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Where `path` is, refused when a directory on the way is a symbolic link:
@@ -425,6 +503,7 @@ fn plan_file(
     want: &mut BTreeMap<String, Want>,
     blobs: &mut Vec<(Hash, Vec<u8>)>,
     budget: &mut Budget,
+    work: &mut Compares,
 ) -> Result<FileOutcome> {
     let name = p.path().to_string();
     if p.binary_without_content {
@@ -521,7 +600,7 @@ fn plan_file(
                     "{name}: not text in the working copy, and the patch has a text change for it"
                 ))
             })?;
-            let (t, fits) = apply_text(text, &p.hunks);
+            let (t, fits) = apply_text(text, &p.hunks, work);
             for f in &fits {
                 match f {
                     Fit::Exact => {}
@@ -583,5 +662,54 @@ fn binary_want(data: Vec<u8>, kind: FileKind, blobs: &mut Vec<(Hash, Vec<u8>)>) 
         content,
         kind,
         size,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(old: Option<&str>, new: Option<&str>, line: usize) -> FilePatch {
+        FilePatch::named(old, new, line)
+    }
+
+    #[test]
+    fn paths_that_are_one_file_where_case_is_ignored_are_refused() {
+        let two = [
+            block(Some("a.txt"), Some("a.txt"), 1),
+            block(Some("A.txt"), Some("A.txt"), 9),
+        ];
+        let e = refuse_repeated_paths(&two, true).unwrap_err().to_string();
+        assert!(
+            e.contains("a.txt and A.txt") && e.contains("lines 1 and 9"),
+            "{e}"
+        );
+        // Where case counts, both apply.
+        refuse_repeated_paths(&two, false).unwrap();
+        let rename = [block(Some("a.txt"), Some("A.txt"), 3)];
+        let e = refuse_repeated_paths(&rename, true)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("renames a.txt to A.txt"), "{e}");
+        refuse_repeated_paths(&rename, false).unwrap();
+
+        let have: BTreeMap<String, Want> = [(
+            "d/a.txt".to_string(),
+            Want::Text {
+                text: String::new(),
+                kind: FileKind::Regular,
+            },
+        )]
+        .into();
+        for p in [
+            block(None, Some("D/A.txt"), 1),
+            block(Some("x"), Some("d/A.TXT"), 1),
+            block(Some("D/a.txt"), Some("D/a.txt"), 1),
+        ] {
+            let found = case_twins(std::slice::from_ref(&p), &have);
+            assert_eq!(found.len(), 1, "{p:?}: {found:?}");
+            assert!(found[0].contains("d/a.txt"), "{found:?}");
+        }
+        assert!(case_twins(&[block(Some("d/a.txt"), Some("d/a.txt"), 1)], &have).is_empty());
     }
 }

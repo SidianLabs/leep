@@ -17,7 +17,9 @@ use crate::commands::Ctx;
 use crate::error::{CliError, Result};
 use crate::markers::{relabel, Labels};
 use crate::materialize::{check_not_in_the_way, list_files, remove_file, write_file, Stats};
-use crate::state::{ConflictSide, ConflictSides, FileState, MergeState, PickState, SideFile};
+use crate::state::{
+    ConflictSide, ConflictSides, FileState, MergeState, Overlaying, PickState, SideFile,
+};
 use crate::status::{self, mtime_ns, read_content, scan_file, Change};
 
 /// What a path should contain once the overlay is applied.
@@ -294,18 +296,16 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
 
     let before = ctx.wc.state.clone();
     // The journal lives in memory, so a process killed while writing
-    // cannot roll back. Record the conflicts before the first marker is
-    // written: then a kill leaves files that `leep status` shows as
-    // conflicted and `leep commit` refuses, never markers that pass for
-    // plain edits. (A conflict counts only while its file holds markers.)
-    let early = !plan.conflicts.is_empty() || !plan.unmerged.is_empty();
-    if early && !todo.is_empty() {
-        let state = &mut ctx.wc.state;
-        for (p, s) in &plan.sides {
-            state.sides.insert(p.clone(), s.clone());
-        }
-        state.conflicts = union(&state.conflicts, &plan.conflicts);
-        state.unresolved = union(&state.unresolved, &plan.unmerged);
+    // cannot roll back, and until the final save a merge or pick is not
+    // recorded as in progress (a commit would drop its other parent) and
+    // markers would pass for plain edits. So the files about to be written
+    // are recorded first; while they are, commands refuse
+    // (`Ctx::refuse_interrupted`) until a checkout puts them back.
+    if !todo.is_empty() {
+        ctx.wc.state.overlaying = Some(Overlaying {
+            base: before.base,
+            paths: todo.iter().map(|p| p.to_string()).collect(),
+        });
         if let Err(e) = ctx.wc.save_state() {
             ctx.wc.state = before;
             return Err(e);
@@ -386,6 +386,7 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
         ctx.wc.state.conflicts = plan.conflicts.clone();
         ctx.wc.state.unresolved = plan.unmerged.clone();
         ctx.wc.state.sides = plan.sides.clone();
+        ctx.wc.state.overlaying = None;
         match &plan.pending {
             Some(Pending::Merge(m)) => ctx.wc.state.merge_in_progress = Some(m.clone()),
             Some(Pending::Pick(p)) => ctx.wc.state.pick_in_progress = Some(p.clone()),
@@ -396,9 +397,15 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
     if let Err(e) = outcome {
         ctx.wc.state = before;
         let failed = rollback(ctx, journal);
-        if early {
-            // Best effort: the conflicts recorded early must not outlive
-            // the files put back.
+        if !todo.is_empty() {
+            // Clear the record of the write, unless a file could not be put
+            // back: then it stays a mix, and commands keep refusing.
+            if !failed.is_empty() {
+                ctx.wc.state.overlaying = Some(Overlaying {
+                    base: ctx.wc.state.base,
+                    paths: failed.clone(),
+                });
+            }
             let _ = ctx.wc.save_state();
         }
         return Err(if failed.is_empty() {
@@ -413,12 +420,6 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
     Ok(stats)
 }
 
-fn union(a: &[String], b: &[String]) -> Vec<String> {
-    let mut out = a.to_vec();
-    out.extend(b.iter().filter(|p| !a.contains(p)).cloned());
-    out
-}
-
 /// Undo the journal newest first; returns the paths that could not be put back.
 fn rollback(ctx: &Ctx, journal: Vec<Undo>) -> Vec<String> {
     let mut failed = Vec::new();
@@ -426,6 +427,9 @@ fn rollback(ctx: &Ctx, journal: Vec<Undo>) -> Vec<String> {
         let ok = match (ctx.wc.abs_for_write(&u.path), &u.prev) {
             (Err(_), _) => false,
             (Ok(abs), Some((data, kind))) => write_file(&abs, data, *kind).is_ok(),
+            // Never written (the write itself failed): leave its directories,
+            // which may be the user's, alone.
+            (Ok(abs), None) if fs::symlink_metadata(&abs).is_err() => true,
             (Ok(abs), None) => remove_file(&ctx.wc.root, &abs).is_ok(),
         };
         if !ok {

@@ -522,51 +522,238 @@ fn binary_content_past_the_limit_is_refused() {
     assert_eq!(fs::read(b.path("big.bin")).unwrap(), data);
 }
 
-/// Killed while writing, `leep apply` leaves its conflicts on record: the
-/// markers it wrote show as conflicts and `leep commit` refuses them.
+/// Runs `args` in `b` and kills it once `path` holds conflict markers.
+/// Whether the kill landed while it was still running (in the window
+/// between the first marker and the final save).
+#[cfg(unix)]
+fn kill_after_markers(b: &Wc, args: &[&str], path: &str) -> bool {
+    let mut child = b
+        .cmd(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        if fs::read_to_string(b.path(path)).is_ok_and(|t| t.contains("<<<<<<<")) {
+            let _ = child.kill();
+            return child.wait().unwrap().code().is_none();
+        }
+        if child.try_wait().unwrap().is_some() {
+            return false;
+        }
+        assert!(start.elapsed().as_secs() < 60, "{args:?} did not finish");
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+}
+
+/// The base a refusal after a kill tells to check out again.
+fn base_named(err: &str) -> String {
+    let (_, rest) = err
+        .split_once("checkout --force ")
+        .unwrap_or_else(|| panic!("no checkout named: {err}"));
+    rest.chars().take_while(char::is_ascii_hexdigit).collect()
+}
+
+/// Many files after `a.txt`, so a kill can land between writing it and the
+/// final save.
+fn many_files() -> Vec<(String, String)> {
+    (0..3000)
+        .map(|i| (format!("z/f{i:04}.txt"), format!("{i}\n").repeat(50)))
+        .collect()
+}
+
+/// Killed while writing, `leep apply` leaves the working copy refusing
+/// status and commit, naming the files, until a checkout puts them back.
 #[cfg(unix)]
 #[test]
-fn a_kill_while_writing_leaves_the_conflicts_on_record() {
+fn a_kill_while_writing_leaves_commands_refusing_until_a_checkout() {
     let mock = seeded();
     let a = Wc::new(&mock);
     let b = Wc::new(&mock);
     a.write("a.txt", b"one\ntwo\nTHREE\nfour\nfive\nsix\nseven\n");
-    for i in 0..3000 {
-        a.write(
-            &format!("z/f{i:04}.txt"),
-            format!("{i}\n").repeat(50).as_bytes(),
-        );
+    for (p, body) in many_files() {
+        a.write(&p, body.as_bytes());
     }
     let f = a.patch_file(&["diff"]);
     // a.txt does not fit, and is written first: the files after it are
     // the window.
-    b.write("a.txt", b"one\ntwo\n3\nfour\nfive\nsix\nseven\n");
-    let mut landed = 0;
-    for _ in 0..5 {
-        let _ = fs::remove_dir_all(b.path("z"));
-        let mut child = b
-            .cmd(&["apply", f.path().to_str().unwrap()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let killed = loop {
-            if fs::read_to_string(b.path("a.txt")).is_ok_and(|t| t.contains("<<<<<<<")) {
-                break child.kill().is_ok() && child.wait().unwrap().code().is_none();
-            }
-            if child.try_wait().unwrap().is_some() {
-                break false;
-            }
-        };
+    let edited = b"one\ntwo\n3\nfour\nfive\nsix\nseven\n";
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        assert!(tries <= 20, "the kill never landed inside the window");
+        b.write("a.txt", edited);
+        if kill_after_markers(&b, &["apply", f.path().to_str().unwrap()], "a.txt") {
+            break;
+        }
+        // It finished first: its conflicts are on record.
         let commit = b.run(&["commit", "-m", "with markers"]);
-        let err = String::from_utf8_lossy(&commit.stderr);
         assert!(
-            !commit.status.success() && err.contains("unresolved conflicts in a.txt"),
-            "killed: {killed}, {commit:?}"
+            text(&commit.stderr).contains("unresolved conflicts in a.txt"),
+            "{commit:?}"
         );
-        landed += killed as usize;
-        b.write("a.txt", b"one\ntwo\n3\nfour\nfive\nsix\nseven\n");
-        ok(&b.run(&["resolve", "a.txt"]));
+        ok(&b.run(&["checkout", "--force", "main"]));
+        fs::remove_dir_all(b.path("z")).unwrap();
     }
-    eprintln!("the kill landed inside the window {landed} of 5 times");
+    for args in [&["commit", "-m", "x"][..], &["status"]] {
+        let out = b.run(args);
+        let err = text(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(
+            err.contains("cut off while writing a.txt"),
+            "{args:?}: {err}"
+        );
+    }
+    let base = base_named(&text(&b.run(&["status"]).stderr));
+    ok(&b.run(&["checkout", "--force", &base]));
+    ok(&b.run(&["status"]));
+    assert_eq!(
+        fs::read(b.path("a.txt")).unwrap(),
+        b"one\ntwo\nthree\nfour\nfive\nsix\nseven\n"
+    );
+    // Any files it added are not the base's: checkout leaves them, and the
+    // hint says to delete them.
+    let st = ok(&b.run(&["--json", "status"]));
+    assert!(!st.contains("a.txt"), "{st}");
+}
+
+/// A merge killed while writing its files has not recorded the merge yet:
+/// commit refuses instead of making a one-parent commit of the markers, and
+/// the merge run again ends in a commit with both parents.
+#[cfg(unix)]
+#[test]
+fn a_merge_killed_while_writing_is_not_committed_with_one_parent() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    b.write("a.txt", b"one\ntwo\n3\nfour\nfive\nsix\nseven\n");
+    ok(&b.run(&["commit", "-m", "mine"]));
+    let mine = head_of(&b);
+    let main = mock.data.lock().unwrap().refs["main"];
+    let mut files: Vec<(String, String)> = many_files();
+    files.push((
+        "a.txt".into(),
+        "one\ntwo\nTHREE\nfour\nfive\nsix\nseven\n".into(),
+    ));
+    let triples: Vec<(&str, &str, FileKind)> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str(), FileKind::Regular))
+        .collect();
+    let theirs = mock.seed(Some(main), &triples, &[]);
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        assert!(tries <= 20, "the kill never landed inside the window");
+        if kill_after_markers(&b, &["merge", "main"], "a.txt") {
+            break;
+        }
+        ok(&b.run(&["merge", "--abort"]));
+        ok(&b.run(&["checkout", "--force", &mine.to_string()]));
+        let _ = fs::remove_dir_all(b.path("z"));
+    }
+    let out = b.run(&["commit", "-m", "merged"]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("cut off while writing"),
+        "{out:?}"
+    );
+    assert_eq!(head_of(&b), mine);
+    let base = base_named(&text(&out.stderr));
+    assert_eq!(base, mine.to_string());
+    ok(&b.run(&["checkout", "--force", &base]));
+    let _ = fs::remove_dir_all(b.path("z"));
+    let merge = b.run(&["merge", "main"]);
+    assert_eq!(merge.status.code(), Some(5), "{merge:?}");
+    b.write("a.txt", b"one\ntwo\nTHREE 3\nfour\nfive\nsix\nseven\n");
+    ok(&b.run(&["resolve", "a.txt"]));
+    ok(&b.run(&["commit", "-m", "merged"]));
+    let head = head_of(&b);
+    let cs = mock.data.lock().unwrap().changesets[&head].clone();
+    assert_eq!(cs.parents, [mine, theirs]);
+}
+
+fn head_of(b: &Wc) -> leep_core::ChangesetId {
+    let log = ok(&b.run(&["--json", "log", "-n", "1"]));
+    let v: serde_json::Value = serde_json::from_str(&log).unwrap();
+    v["entries"][0]["id"].as_str().unwrap().parse().unwrap()
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+/// A write that fails after others were made puts them back, and leaves
+/// nothing on record.
+#[cfg(unix)]
+#[test]
+fn a_failed_write_puts_back_what_was_written() {
+    let mock = seeded();
+    let a = Wc::new(&mock);
+    let b = Wc::new(&mock);
+    a.write("a.txt", b"one\ntwo\nTHREE\nfour\nfive\nsix\nseven\n");
+    a.write("q/new.txt", b"new\n");
+    let f = a.patch_file(&["diff"]);
+    // `q` cannot be made: a.txt is written, then q/new.txt fails.
+    fs::create_dir(b.path("q")).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(b.path("q"), fs::Permissions::from_mode(0o500)).unwrap();
+    let before = b.tree();
+    let out = b.run(&["apply", f.path().to_str().unwrap()]);
+    fs::set_permissions(b.path("q"), fs::Permissions::from_mode(0o700)).unwrap();
+    if out.status.success() {
+        eprintln!("skipped: the directory could be written (running as root?)");
+        return;
+    }
+    assert_eq!(b.tree(), before);
+    let st = ok(&b.run(&["--json", "status"]));
+    let v: serde_json::Value = serde_json::from_str(&st).unwrap();
+    assert_eq!(v["changes"], serde_json::json!([]), "{st}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_two_levels_up_is_not_read_or_written_through() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir(outside.path().join("b")).unwrap();
+    fs::write(outside.path().join("b/secret"), "s\n").unwrap();
+    fs::create_dir(b.path("a")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), b.path("a/link")).unwrap();
+    for text in [
+        "--- a/a/link/b/secret\n+++ b/a/link/b/secret\n@@ -1 +1 @@\n-s\n+t\n".to_string(),
+        adds("a/link/b/new"),
+    ] {
+        let err = refused(&apply_within(&b, &text, 20));
+        assert!(err.contains("a/link is a symbolic link"), "{text}: {err}");
+    }
+    assert_eq!(fs::read(outside.path().join("b/secret")).unwrap(), b"s\n");
+    assert_eq!(fs::read_dir(outside.path().join("b")).unwrap().count(), 1);
+}
+
+#[test]
+fn a_patch_past_the_size_limit_is_refused() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    let body: String = (0..40_000).map(|i| format!("+line {i:026}\n")).collect();
+    let text = format!("--- /dev/null\n+++ b/big.txt\n@@ -0,0 +1,40000 @@\n{body}");
+    assert!(text.len() > 1 << 20);
+    let err = refused(&b.apply(&text, &["--max-patch-mib", "1"]));
+    assert!(err.contains("--max-patch-mib"), "{err}");
+    assert!(!b.path("big.txt").exists());
+    ok(&b.apply(&text, &["--max-patch-mib", "2"]));
+    assert!(b.path("big.txt").exists());
+}
+
+#[test]
+fn where_case_counts_a_txt_and_upper_a_txt_both_apply() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    if leep_cli::status::folds_case(b.dir.path()) {
+        eprintln!("skipped: this file system ignores case");
+        return;
+    }
+    let text = format!("{}{}", adds("x.txt"), adds("X.txt"));
+    ok(&b.apply(&text, &[]));
+    assert!(b.path("x.txt").exists() && b.path("X.txt").exists());
 }

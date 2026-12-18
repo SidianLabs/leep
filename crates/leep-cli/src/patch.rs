@@ -11,7 +11,9 @@
 //!   `GIT binary patch` blocks, literal or delta.
 //!
 //! Text before the first file block (a diffstat, a note) is skipped; in a
-//! mail everything up to the `---` after the message is. Applying never
+//! mail everything up to the first `---` line is, so unlike `git am` a diff
+//! quoted in the message is never applied. After that the patch is read
+//! strictly: a stray line ends a block, and a hunk outside one is an error. Applying never
 //! guesses: a hunk applies where its old lines match exactly, at its line
 //! or the nearest other place, and otherwise becomes a conflict with both
 //! versions in markers. A hunk with no old lines applies only at its line.
@@ -58,6 +60,17 @@ impl FilePatch {
             .as_deref()
             .or(self.old_path.as_deref())
             .unwrap_or("?")
+    }
+
+    /// A block naming these paths, for tests elsewhere.
+    #[cfg(test)]
+    pub fn named(old: Option<&str>, new: Option<&str>, line: usize) -> Self {
+        FilePatch {
+            old_path: old.map(str::to_string),
+            new_path: new.map(str::to_string),
+            line,
+            ..FilePatch::default()
+        }
     }
 
     pub fn is_rename(&self) -> bool {
@@ -179,11 +192,37 @@ impl Default for Budget {
     }
 }
 
-/// A `From <sha> <date>` line: the start of a `git format-patch` mail.
+/// The first line of a `git format-patch` mail, whole: `From <40 hex>`
+/// and the fixed date git writes there, so an ordinary line that starts
+/// with `From ` and a hash cannot start a mail.
 fn is_mail_start(line: &str) -> bool {
     line.strip_prefix("From ")
-        .and_then(|r| r.split(' ').next())
-        .is_some_and(|sha| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and_then(|r| r.split_once(' '))
+        .is_some_and(|(sha, date)| {
+            sha.len() == 40
+                && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                && date == "Mon Sep 17 00:00:00 2001"
+        })
+}
+
+/// `rest` split into its two paths at `sep` (` b/` of `a/X b/Y`, ` and `
+/// of `A and B`): where `sep` occurs once, or, if more often, where the two
+/// halves name the same path (`a/X b/X`). `None` when that does not settle
+/// it.
+fn split_paths<'a>(rest: &'a str, sep: &str, a: &str, b: &str) -> Option<(&'a str, &'a str)> {
+    if rest.matches(sep).count() == 1 {
+        return rest.split_once(sep);
+    }
+    // `a/X<sep>b/X`: both halves the same length once their prefixes go.
+    let total = rest.len().checked_sub(sep.len() + a.len() + b.len())?;
+    if total % 2 != 0 {
+        return None;
+    }
+    let half = a.len() + total / 2;
+    let (left, right) = (rest.get(..half)?, rest.get(half..)?);
+    let right = right.strip_prefix(sep)?;
+    let same = left.strip_prefix(a)? == right.strip_prefix(b)?;
+    same.then_some((left, right))
 }
 
 /// The `A and B` of a `Binary files A and B differ` line.
@@ -198,19 +237,22 @@ fn bad(line: usize, what: impl std::fmt::Display) -> CliError {
 /// A `---`/`+++` path: `None` for `/dev/null`, else without its `a/` or
 /// `b/` and anything after a tab (a timestamp); a quoted git path is
 /// unquoted.
-fn header_path(raw: &str, prefix: &str) -> Option<String> {
+fn header_path(raw: &str, prefix: &str) -> std::result::Result<Option<String>, String> {
     let raw = raw.split('\t').next().unwrap_or(raw).trim_end_matches('\r');
     if raw == "/dev/null" {
-        return None;
+        return Ok(None);
     }
-    let raw = unquote(raw);
-    Some(raw.strip_prefix(prefix).map(str::to_string).unwrap_or(raw))
+    let raw = unquote(raw)?;
+    Ok(Some(
+        raw.strip_prefix(prefix).map(str::to_string).unwrap_or(raw),
+    ))
 }
 
-/// git quotes a path with unusual bytes in C style.
-fn unquote(s: &str) -> String {
+/// git quotes a path with unusual bytes in C style. An escape git does
+/// not write is refused, not passed through as a different path.
+fn unquote(s: &str) -> std::result::Result<String, String> {
     let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) else {
-        return s.to_string();
+        return Ok(s.to_string());
     };
     let mut out = Vec::new();
     let b = inner.as_bytes();
@@ -221,6 +263,11 @@ fn unquote(s: &str) -> String {
             match b[i] {
                 b'n' => out.push(b'\n'),
                 b't' => out.push(b'\t'),
+                b'a' => out.push(7),
+                b'b' => out.push(8),
+                b'f' => out.push(12),
+                b'r' => out.push(b'\r'),
+                b'v' => out.push(11),
                 b'"' => out.push(b'"'),
                 b'\\' => out.push(b'\\'),
                 b'0'..=b'3'
@@ -230,14 +277,21 @@ fn unquote(s: &str) -> String {
                     out.push((b[i] - b'0') * 64 + (b[i + 1] - b'0') * 8 + (b[i + 2] - b'0'));
                     i += 2;
                 }
-                c => out.push(c),
+                c => {
+                    return Err(format!(
+                        "a quoted path with an escape git does not write (`\\{}`)",
+                        char::from(c).escape_default()
+                    ))
+                }
             }
+        } else if b[i] == b'\\' {
+            return Err("a quoted path that ends in `\\`".to_string());
         } else {
             out.push(b[i]);
         }
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// `@@ -a,b +c,d @@`: (a, b, d). A missing count is 1.
@@ -269,8 +323,9 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
     let mut out: Vec<FilePatch> = Vec::new();
     // Whether the last block may still take header lines.
     let mut open = false;
-    // Inside a mail's headers and message, before its `---`.
-    let mut in_message = false;
+    // Inside a mail's headers and message, before its `---`: the line its
+    // `From` was on.
+    let mut in_message: Option<usize> = None;
     let mut i = 0;
     let start = |out: &mut Vec<FilePatch>, line: usize| {
         out.push(FilePatch {
@@ -283,25 +338,36 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
         let line = raw.trim_end_matches('\n').trim_end_matches('\r');
         let n = i + 1;
         if is_mail_start(line) {
-            in_message = true;
+            if let Some(from) = in_message {
+                return Err(bad(
+                    n,
+                    format!(
+                        "a mail starts before the mail at line {from} ended its message with `---`"
+                    ),
+                ));
+            }
+            in_message = Some(n);
             open = false;
             i += 1;
             continue;
         }
-        if in_message {
-            in_message = line != "---";
+        if in_message.is_some() {
+            if line == "---" {
+                in_message = None;
+            }
             i += 1;
             continue;
         }
         if let Some(rest) = line.strip_prefix("diff --git ") {
             start(&mut out, n);
             open = true;
-            // Paths with spaces are ambiguous here; `---`/`+++` or
-            // `rename` lines, when present, replace these.
-            if let Some((a, b)) = rest.split_once(" b/") {
+            // A path holding ` b/` is ambiguous here unless both sides are
+            // the same; `---`/`+++` or `rename` lines, when present, name
+            // the paths, and a block they do not settle names none.
+            if let Some((a, b)) = split_paths(rest, " b/", "a/", "") {
                 let p = out.last_mut().unwrap();
-                p.old_path = header_path(a, "a/");
-                p.new_path = Some(unquote(b));
+                p.old_path = header_path(a, "a/").map_err(|e| bad(n, e))?;
+                p.new_path = Some(unquote(b).map_err(|e| bad(n, e))?);
             }
             i += 1;
             continue;
@@ -361,8 +427,28 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             i += 1;
             continue;
         }
-        // Extended header lines belong to the open block.
+        // Extended header lines belong to the open block, before its first
+        // hunk or binary part: after one they would rename or retype what
+        // the hunks were read for.
         let header = |prefix: &str| line.strip_prefix(prefix).filter(|_| open);
+        let late = out
+            .last()
+            .is_some_and(|p| !p.hunks.is_empty() || p.binary.is_some());
+        if open
+            && late
+            && [
+                "new file mode ",
+                "deleted file mode ",
+                "old mode ",
+                "new mode ",
+                "rename from ",
+                "rename to ",
+            ]
+            .iter()
+            .any(|h| line.starts_with(h))
+        {
+            return Err(bad(n, "a file header line after the block's first hunk"));
+        }
         if let Some(m) = header("new file mode ") {
             let p = out.last_mut().unwrap();
             p.old_path = None;
@@ -391,14 +477,14 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
         }
         if let Some(a) = header("rename from ") {
             let p = out.last_mut().unwrap();
-            p.old_path = Some(unquote(a));
+            p.old_path = Some(unquote(a).map_err(|e| bad(n, e))?);
             p.named = true;
             i += 1;
             continue;
         }
         if let Some(b) = header("rename to ") {
             let p = out.last_mut().unwrap();
-            p.new_path = Some(unquote(b));
+            p.new_path = Some(unquote(b).map_err(|e| bad(n, e))?);
             p.named = true;
             i += 1;
             continue;
@@ -417,9 +503,9 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             continue;
         }
         if line.starts_with("--- ") && lines.get(i + 1).is_some_and(|l| l.starts_with("+++ ")) {
-            let old = header_path(&line[4..], "a/");
+            let old = header_path(&line[4..], "a/").map_err(|e| bad(n, e))?;
             let next = lines[i + 1].trim_end_matches('\n');
-            let new = header_path(&next[4..], "b/");
+            let new = header_path(&next[4..], "b/").map_err(|e| bad(n + 1, e))?;
             let reuse = open && out.last().is_some_and(|p| !p.has_body);
             if !reuse {
                 start(&mut out, n);
@@ -446,7 +532,14 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             i += 2;
             continue;
         }
-        if line.starts_with("@@ -") && open {
+        if line.starts_with("@@ -") && !open {
+            return Err(bad(
+                n,
+                "a hunk in no file block: a line before it that is not part of a hunk \
+                 ended its block, or it has no `---`/`+++` header",
+            ));
+        }
+        if line.starts_with("@@ -") {
             let (a, b, d) = hunk_header(line).ok_or_else(|| bad(n, "a bad hunk header"))?;
             // Diff tools end their own lines with LF; a CRLF here means
             // the whole patch was converted on the way (a mail client), and
@@ -541,10 +634,10 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             p.has_body = true;
             p.binary_without_content = true;
             // leep's form names the paths here; take them when none are set.
-            if let Some((a, b)) = body.split_once(" and ") {
-                if p.old_path.is_none() && p.new_path.is_none() {
-                    p.old_path = header_path(a, "a/");
-                    p.new_path = header_path(b, "b/");
+            if p.old_path.is_none() && p.new_path.is_none() {
+                if let Some((a, b)) = split_paths(body, " and ", "a/", "b/") {
+                    p.old_path = header_path(a, "a/").map_err(|e| bad(n, e))?;
+                    p.new_path = header_path(b, "b/").map_err(|e| bad(n, e))?;
                 }
             }
             i += 1;
@@ -555,9 +648,9 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             start(&mut out, n);
             open = true;
             let p = out.last_mut().unwrap();
-            if let Some((a, b)) = body.split_once(" and ") {
-                p.old_path = header_path(a, "a/");
-                p.new_path = header_path(b, "b/");
+            if let Some((a, b)) = split_paths(body, " and ", "a/", "b/") {
+                p.old_path = header_path(a, "a/").map_err(|e| bad(n, e))?;
+                p.new_path = header_path(b, "b/").map_err(|e| bad(n, e))?;
             }
             p.has_body = true;
             p.binary_without_content = true;
@@ -589,9 +682,39 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
         }
         i += 1;
     }
+    if let Some(from) = in_message {
+        return Err(bad(
+            from,
+            "the mail's message never ends: no `---` line before the patch",
+        ));
+    }
     for p in &out {
         if p.old_path.is_none() && p.new_path.is_none() {
-            return Err(bad(p.line, "a file block names no path"));
+            return Err(bad(
+                p.line,
+                "a file block names no path (or names it ambiguously, as a path \
+                 holding ` b/` or ` and ` does, with no `---`/`+++` lines)",
+            ));
+        }
+        // A block that would change nothing is a patch damaged or cut on the
+        // way: applying "nothing" would hide that.
+        let mode_change = p.new_kind.is_some() && p.new_kind != p.old_kind;
+        let changes = !p.hunks.is_empty()
+            || p.binary.is_some()
+            || p.binary_without_content
+            || p.is_rename()
+            || p.old_path.is_none()
+            || p.new_path.is_none()
+            || mode_change;
+        if !changes {
+            return Err(bad(
+                p.line,
+                format!(
+                    "the block for {} changes nothing: no hunk, binary part, mode \
+                     change or rename",
+                    p.path()
+                ),
+            ));
         }
     }
     Ok(out)
@@ -832,7 +955,7 @@ pub enum Fit {
     /// At its own line.
     Exact,
     /// Its old lines were found this many lines from where it said.
-    Moved(isize),
+    Moved(i64),
     /// Not found: written between conflict markers.
     Conflict,
 }
@@ -842,30 +965,83 @@ pub const WORKING: &str = "working copy";
 pub const PATCH_BEFORE: &str = "patch (before)";
 pub const PATCH_AFTER: &str = "patch (after)";
 
+/// The line compares placing hunks may make in all, per patch: about a
+/// second of work. Many hunks that match nothing in a long file would
+/// otherwise cost hunks x lines x context.
+pub const MAX_COMPARES: u64 = 200_000_000;
+
+/// What placing a patch's hunks may still spend, in line compares. Once
+/// spent, a hunk is still tried at its own line, and one that is not there
+/// is a conflict without looking further.
+#[derive(Clone, Debug)]
+pub struct Compares {
+    left: u64,
+    /// Compares made, for tests and the note that the budget ran out.
+    pub used: u64,
+}
+
+impl Compares {
+    pub fn new(limit: u64) -> Self {
+        Compares {
+            left: limit,
+            used: 0,
+        }
+    }
+
+    pub fn spent(&self) -> bool {
+        self.left == 0
+    }
+
+    /// Whether `old` matches at `at`, charging each line compared; `free`
+    /// matches without charging (or stopping), for the hunk's own line.
+    fn matches(&mut self, lines: &[&str], old: &[String], at: usize, free: bool) -> bool {
+        for (a, b) in old.iter().zip(&lines[at..]) {
+            if !free {
+                if self.left == 0 {
+                    return false;
+                }
+                self.left -= 1;
+            }
+            self.used += 1;
+            if a != b {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl Default for Compares {
+    fn default() -> Self {
+        Compares::new(MAX_COMPARES)
+    }
+}
+
 /// Apply `hunks` to `text` (lines with their endings). A hunk applies
 /// where its old lines match exactly, at its line or the nearest place
 /// after the previous hunk; one that matches nowhere is written as a
 /// conflict: what is there now, what the patch expected, what it wants.
-pub fn apply_text(text: &str, hunks: &[Hunk]) -> (String, Vec<Fit>) {
+/// The search is bounded by `work` ([`Compares`]).
+pub fn apply_text(text: &str, hunks: &[Hunk], work: &mut Compares) -> (String, Vec<Fit>) {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut out = String::with_capacity(text.len());
     let mut fits = Vec::with_capacity(hunks.len());
     let mut cursor = 0usize;
     // How far the previous hunks moved, so the next is looked for there.
-    let mut drift: isize = 0;
+    let mut drift: i64 = 0;
     for h in hunks {
         let (want, found) = if h.old.is_empty() {
             // An insertion with no context (`diff -U0`) has nothing to be
             // found by: it goes after line `old_start`, as unified diffs
             // number it, moved only as far as the hunks before it moved,
             // and is a conflict when that line is not there.
-            let at = h.old_start as isize + drift;
-            let fits = at >= cursor as isize && at <= lines.len() as isize;
-            let want = (at.max(cursor as isize) as usize).min(lines.len());
+            let at = h.old_start as i64 + drift;
+            let fits = at >= cursor as i64 && at <= lines.len() as i64;
+            let want = (at.max(cursor as i64) as usize).min(lines.len());
             (want, fits.then_some(want))
         } else {
-            let want = (h.old_start.max(1) as isize - 1 + drift).max(cursor as isize) as usize;
-            (want, find(&lines, &h.old, cursor, want))
+            let want = (h.old_start.max(1) as i64 - 1 + drift).max(cursor as i64) as usize;
+            (want, find(&lines, &h.old, cursor, want, work))
         };
         match found {
             Some(at) => {
@@ -875,7 +1051,7 @@ pub fn apply_text(text: &str, hunks: &[Hunk]) -> (String, Vec<Fit>) {
                 for l in &h.new {
                     out.push_str(l);
                 }
-                let moved = at as isize - want as isize;
+                let moved = at as i64 - want as i64;
                 drift += moved;
                 fits.push(if moved == 0 {
                     Fit::Exact
@@ -887,7 +1063,8 @@ pub fn apply_text(text: &str, hunks: &[Hunk]) -> (String, Vec<Fit>) {
             None => {
                 // Where most of its old lines are: what the file holds now
                 // in the place the patch meant.
-                let at = closest(&lines, &h.old, cursor, want).unwrap_or(want.min(lines.len()));
+                let at =
+                    closest(&lines, &h.old, cursor, want, work).unwrap_or(want.min(lines.len()));
                 for l in &lines[cursor..at] {
                     out.push_str(l);
                 }
@@ -927,11 +1104,25 @@ pub fn apply_text(text: &str, hunks: &[Hunk]) -> (String, Vec<Fit>) {
 }
 
 /// The place at or after `from` where the most of `old`'s lines match in
-/// line (at least one), the nearest to `want` among equals.
-fn closest(lines: &[&str], old: &[String], from: usize, want: usize) -> Option<usize> {
+/// line (at least one), the nearest to `want` among equals; `None` once
+/// `work` is spent.
+fn closest(
+    lines: &[&str],
+    old: &[String],
+    from: usize,
+    want: usize,
+    work: &mut Compares,
+) -> Option<usize> {
     let last = lines.len().checked_sub(old.len().max(1))?;
     let mut best: Option<(usize, usize, usize)> = None; // (score, distance, at)
     for at in from..=last {
+        let cost = old.len().min(lines.len() - at) as u64;
+        if work.left < cost {
+            work.left = 0;
+            return None;
+        }
+        work.left -= cost;
+        work.used += cost;
         let score = old.iter().zip(&lines[at..]).filter(|(a, b)| a == b).count();
         let dist = at.abs_diff(want);
         if score > 0 && best.is_none_or(|(s, d, _)| score > s || (score == s && dist < d)) {
@@ -943,20 +1134,32 @@ fn closest(lines: &[&str], old: &[String], from: usize, want: usize) -> Option<u
 
 /// The place nearest `want` at or after `from` where `old` (not empty)
 /// matches.
-fn find(lines: &[&str], old: &[String], from: usize, want: usize) -> Option<usize> {
+/// The hunk's own line is always tried; elsewhere only while `work` lasts.
+fn find(
+    lines: &[&str],
+    old: &[String],
+    from: usize,
+    want: usize,
+    work: &mut Compares,
+) -> Option<usize> {
     let last = lines.len().checked_sub(old.len())?;
     if from > last {
         return None;
     }
-    let matches = |at: usize| old.iter().zip(&lines[at..]).all(|(a, b)| a == b);
     let want = want.clamp(from, last);
-    for d in 0..=(last - from) {
+    if work.matches(lines, old, want, true) {
+        return Some(want);
+    }
+    for d in 1..=(last - from) {
+        if work.spent() {
+            return None;
+        }
         let up = want.checked_add(d).filter(|&a| a <= last);
         let down = want.checked_sub(d).filter(|&a| a >= from);
-        if let Some(a) = down.filter(|&a| matches(a)) {
+        if let Some(a) = down.filter(|&a| work.matches(lines, old, a, false)) {
             return Some(a);
         }
-        if let Some(a) = up.filter(|&a| matches(a)) {
+        if let Some(a) = up.filter(|&a| work.matches(lines, old, a, false)) {
             return Some(a);
         }
         if up.is_none() && down.is_none() {
@@ -1046,7 +1249,7 @@ diff --git a/x y b/z\nsimilarity index 100%\nrename from x y\nrename to z\n-- \n
         let p = one("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\n");
         assert_eq!(p.hunks[0].old, ["a"]);
         assert_eq!(p.hunks[0].new, ["a\n"]);
-        let (t, fits) = apply_text("a", &p.hunks);
+        let (t, fits) = apply_text("a", &p.hunks, &mut Compares::default());
         assert_eq!((t.as_str(), fits), ("a\n", vec![Fit::Exact]));
     }
 
@@ -1054,7 +1257,11 @@ diff --git a/x y b/z\nsimilarity index 100%\nrename from x y\nrename to z\n-- \n
     fn hunks_apply_where_they_fit_and_conflict_where_they_do_not() {
         let p = one("--- a/f\n+++ b/f\n@@ -2,2 +2,2 @@\n b\n-c\n+C\n@@ -6,1 +6,1 @@\n-f\n+F\n");
         // Two lines added on top: the first hunk moves by 2.
-        let (t, fits) = apply_text("0\n0\na\nb\nc\nd\ne\nx\n", &p.hunks);
+        let (t, fits) = apply_text(
+            "0\n0\na\nb\nc\nd\ne\nx\n",
+            &p.hunks,
+            &mut Compares::default(),
+        );
         assert_eq!(fits[0], Fit::Moved(2));
         assert_eq!(fits[1], Fit::Conflict);
         assert!(t.starts_with("0\n0\na\nb\nC\nd\ne\n"), "{t}");
@@ -1067,7 +1274,7 @@ diff --git a/x y b/z\nsimilarity index 100%\nrename from x y\nrename to z\n-- \n
     #[test]
     fn an_insertion_goes_after_its_line() {
         let p = one("--- a/f\n+++ b/f\n@@ -1,0 +2 @@\n+new\n");
-        let (t, fits) = apply_text("a\nb\n", &p.hunks);
+        let (t, fits) = apply_text("a\nb\n", &p.hunks, &mut Compares::default());
         assert_eq!((t.as_str(), fits), ("a\nnew\nb\n", vec![Fit::Exact]));
     }
 
@@ -1205,15 +1412,15 @@ diff --git a/x y b/z\nsimilarity index 100%\nrename from x y\nrename to z\n-- \n
     #[test]
     fn an_insertion_without_context_applies_only_at_its_line() {
         let p = one("--- a/f\n+++ b/f\n@@ -100,0 +101 @@\n+x\n");
-        let (t, fits) = apply_text("a\nb\nc\n", &p.hunks);
+        let (t, fits) = apply_text("a\nb\nc\n", &p.hunks, &mut Compares::default());
         assert_eq!(fits, [Fit::Conflict]);
         assert!(t.starts_with("a\nb\nc\n<<<<<<< working copy\n"), "{t}");
         let p = one("--- a/f\n+++ b/f\n@@ -3,0 +4 @@\n+x\n");
-        let (t, fits) = apply_text("a\nb\nc\n", &p.hunks);
+        let (t, fits) = apply_text("a\nb\nc\n", &p.hunks, &mut Compares::default());
         assert_eq!((t.as_str(), fits), ("a\nb\nc\nx\n", vec![Fit::Exact]));
         // -U0: a change moved by one line carries the insertion after it.
         let p = one("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+A\n@@ -2,0 +3 @@\n+x\n");
-        let (t, fits) = apply_text("0\na\nb\nc\n", &p.hunks);
+        let (t, fits) = apply_text("0\na\nb\nc\n", &p.hunks, &mut Compares::default());
         assert_eq!(fits, [Fit::Moved(1), Fit::Exact]);
         assert_eq!(t, "0\nA\nb\nx\nc\n");
     }
@@ -1275,6 +1482,142 @@ diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
         assert!(parse_t("--- a/f\n+++ b/f\n@@ -9223372036854775808 +1 @@\n-a\n+b\n").is_err());
     }
 
+    #[test]
+    fn a_hunk_after_a_stray_line_is_an_error_not_dropped() {
+        let e = parse_t("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\njunk\n@@ -5 +5 @@\n-e\n+E\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("line 7") && e.contains("no file block"), "{e}");
+        // Before the first hunk: the block would change nothing.
+        let e = parse_t("--- a/f\n+++ b/f\njunk\n@@ -1 +1 @@\n-a\n+b\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("line 1") || e.contains("line 4"), "{e}");
+        // A hunk before any block.
+        let e = parse_t("note\n@@ -1 +1 @@\n-a\n+b\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("line 2"), "{e}");
+    }
+
+    #[test]
+    fn a_block_that_changes_nothing_is_an_error() {
+        let e = parse_t("--- a/f\n+++ b/f\n").unwrap_err().to_string();
+        assert!(e.contains("line 1") && e.contains("changes nothing"), "{e}");
+        let e = parse_t("diff --git a/f b/f\nindex 1..2 100644\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("changes nothing"), "{e}");
+        // New and deleted empty files, renames and mode changes do change
+        // something.
+        for ok in [
+            "diff --git a/n b/n\nnew file mode 100644\nindex 0..e69\n",
+            "diff --git a/n b/n\ndeleted file mode 100644\nindex e69..0\n",
+            "--- /dev/null\n+++ b/n\n",
+            "diff --git a/x b/y\nsimilarity index 100%\nrename from x\nrename to y\n",
+            "diff --git a/s b/s\nold mode 100644\nnew mode 100755\n",
+            "mode change s: regular -> executable\n",
+        ] {
+            assert!(parse_t(ok).is_ok(), "{ok}");
+        }
+    }
+
+    const MAIL: &str = "From 0123456789abcdef0123456789abcdef01234567 Mon Sep 17 00:00:00 2001\n";
+
+    #[test]
+    fn a_mail_that_never_ends_its_message_is_an_error() {
+        let e = parse_t(&format!(
+            "{MAIL}Subject: x\n\nwhy\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("line 1") && e.contains("---"), "{e}");
+        // The next mail starts while the first is still in its message.
+        let e = parse_t(&format!(
+            "{MAIL}Subject: x\n\nwhy\n{MAIL}Subject: y\n\nz\n---\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("line 1") && e.contains("line 5"), "{e}");
+    }
+
+    #[test]
+    fn only_a_whole_mail_from_line_starts_a_mail() {
+        let text = "From 0123456789abcdef0123456789abcdef01234567 is what broke\n\
+--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(one(text).path(), "f");
+    }
+
+    #[test]
+    fn small_header_mistakes_are_errors() {
+        // A malformed escape in a quoted path.
+        let e = parse_t("--- \"a/\\1x\"\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("escape"), "{e}");
+        // A header line after the block's first hunk.
+        let e = parse_t("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\nrename to g\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("line 7") && e.contains("after the block's first hunk"),
+            "{e}"
+        );
+        // ` b/` in a path: settled when both sides are the same, refused
+        // when nothing settles it, read from `---`/`+++` when present.
+        let p = one("diff --git a/x b/y b/x b/y\nnew file mode 100644\n");
+        assert_eq!(p.new_path.as_deref(), Some("x b/y"));
+        let e = parse_t("diff --git a/x b/y b/z\nnew file mode 100644\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("ambiguously"), "{e}");
+        let p = one("diff --git a/x b/y b/z\n--- a/x b/y\n+++ b/z\n@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(
+            (p.old_path.as_deref(), p.new_path.as_deref()),
+            (Some("x b/y"), Some("z"))
+        );
+    }
+
+    #[test]
+    fn placing_hunks_is_bounded_by_the_compare_budget() {
+        // 2000 hunks that match nothing in a 20000-line file: about 4e7
+        // compares to find and score each, unbounded.
+        let text: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        let hunks: Vec<Hunk> = (0..2_000)
+            .map(|i| Hunk {
+                old_start: 1 + i * 10,
+                old: vec![format!("nowhere {i}\n"), "nor here\n".into()],
+                new: vec!["x\n".into()],
+            })
+            .collect();
+        let limit = 1_000_000;
+        let mut work = Compares::new(limit);
+        let (_, fits) = apply_text(&text, &hunks, &mut work);
+        assert!(fits.iter().all(|f| *f == Fit::Conflict));
+        assert!(work.spent());
+        // Past the budget only each hunk's own line is tried, free.
+        let own: u64 = hunks.len() as u64 * 2;
+        assert!(work.used <= limit + own, "{} compares", work.used);
+        // Hunks at their own line still apply once it is spent.
+        let mut spent = Compares::new(0);
+        let at_line = [Hunk {
+            old_start: 3,
+            old: vec!["line 2\n".into()],
+            new: vec!["two\n".into()],
+        }];
+        let (t, fits) = apply_text(&text, &at_line, &mut spent);
+        assert_eq!(fits, [Fit::Exact]);
+        assert!(t.starts_with("line 0\nline 1\ntwo\nline 3\n"));
+        // Moved hunks are found while it lasts.
+        let moved = [Hunk {
+            old_start: 1,
+            old: vec!["line 5\n".into()],
+            new: vec!["five\n".into()],
+        }];
+        let (_, fits) = apply_text(&text, &moved, &mut Compares::default());
+        assert_eq!(fits, [Fit::Moved(5)]);
+    }
+
     /// Truncations and byte changes of valid patches: the parser and the
     /// appliers may refuse them, never panic.
     #[test]
@@ -1294,8 +1637,8 @@ diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
             let text = String::from_utf8_lossy(bytes);
             if let Ok(v) = parse_t(&text) {
                 for p in v {
-                    let _ = apply_text(base, &p.hunks);
-                    let _ = apply_text("", &p.hunks);
+                    let _ = apply_text(base, &p.hunks, &mut Compares::default());
+                    let _ = apply_text("", &p.hunks, &mut Compares::default());
                     if let Some(b) = &p.binary {
                         for h in std::iter::once(&b.forward).chain(&b.reverse) {
                             if let BinaryHunk::Delta(d) = h {

@@ -111,6 +111,20 @@ impl Ctx {
     /// Refuse while a checkout was cut off part-way: the files are a mix of
     /// two changesets, so status and commit would misreport them.
     pub fn refuse_interrupted(&self) -> Result<()> {
+        if let Some(o) = &self.wc.state.overlaying {
+            let back = o.base.map_or_else(|| "BASE".to_string(), |b| b.to_string());
+            return Err(CliError::user(format!(
+                "a command that writes files (merge, rebase, cherry-pick, revert, stash \
+                 apply, sync, land or apply) was cut off while writing {}; they may be a \
+                 mix of before and after, and a merge or pick it made is not recorded",
+                o.paths.join(", ")
+            ))
+            .with_hint(format!(
+                "look at those files and keep any edit of yours elsewhere, then \
+                 `leep checkout --force {back}` puts the base's files back (delete those \
+                 of them the base does not have), and run the command again"
+            )));
+        }
         match self.wc.state.materializing {
             Some(id) => Err(CliError::user(format!(
                 "a checkout of {} was interrupted and the working copy is part-way \

@@ -289,9 +289,14 @@ file holds, what the patch expected and what it wants. A binary file or a
 deletion that does not match what the patch expects is kept as it is. Either
 way the exit code is 5 and `leep commit` waits for `leep resolve`. Any other
 problem (a file missing, a path taken, a path outside the working copy or
-behind a symbolic link, a path in two blocks) applies nothing. Binary content
-is unpacked up to --max-binary-mib (256) in all. Nothing is sent to the
-server.";
+behind a symbolic link, a path in two blocks, a malformed line) applies
+nothing. In a format-patch mail everything up to the first `---` line is
+skipped, so a diff quoted in the message is not applied (git am would). The
+patch is read up to --max-patch-mib (512) and binary content unpacked up to
+--max-binary-mib (256) in all. Where the file system ignores case, paths that
+differ only in case are one file, and a patch naming both is refused. If it
+is killed while writing, commands refuse until `leep checkout --force BASE`.
+Nothing is sent to the server.";
 
 pub const PRIVATE: &str = "\
 Examples:

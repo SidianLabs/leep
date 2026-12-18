@@ -1029,28 +1029,53 @@ A hunk with no old lines (an insertion from `diff -U0`) has nothing to be
 found by: it applies at the line it names, moved only as far as the hunks
 before it moved, and is a conflict if the file is shorter.
 
-In a `git format-patch` mail the patch starts at the `---` line after the
-commit message, as `git am` reads it; a message that quotes a diff is not
-applied. Several mails may follow each other in one file (`cat 1.patch
-2.patch`), but a path may be in only one file block: apply patches that
-change the same file one at a time. A patch whose lines all end in CRLF
-(converted by a mail client on the way) is refused; convert it back first.
-Only the modes Leep keeps are taken: `100644`, `100755` and `120000` (a
-symbolic link). A submodule (`160000`) or any other mode is refused.
+In a `git format-patch` mail (a line `From <40 hex> Mon Sep 17 00:00:00
+2001` starts one) everything up to the first `---` line is the message and
+is skipped, so a diff the message quotes is not applied. This differs from
+`git am`, which applies a diff quoted at the start of a line in the message
+as part of the patch; and a `---` line inside the message ends the skip
+there. A mail whose message never reaches a `---` line, or a mail that
+starts inside another's message, is an error. Several mails may follow each
+other in one file (`cat 1.patch 2.patch`), but a path may be in only one
+file block: apply patches that change the same file one at a time. A patch
+whose hunk header lines end in CRLF (the whole patch converted by a mail
+client on the way) is refused; convert it back first. Only the modes Leep
+keeps are taken: `100644`, `100755` and `120000` (a symbolic link). A
+submodule (`160000`) or any other mode is refused.
+
+The patch is read strictly: a line that is not part of a hunk ends its file
+block, so a hunk after one is an error rather than dropped; so is a header
+line after a block's first hunk, a block that changes nothing, a quoted path
+with an unknown escape, and a `diff --git` line whose two paths cannot be
+told apart.
 
 A patch is untrusted input. Its paths stay inside the working copy: an
-absolute path, `..`, `.leep` or `.git` is refused, and so is a path whose
-directory on disk is a symbolic link, before anything behind it is read,
-as is a FIFO or device the patch would read. A file the patch makes may
-not be the directory of another it makes. Binary content is unpacked up
-to `--max-binary-mib` (default 256) in all, counted at the sizes the patch
-states, before any of it is inflated.
+absolute path, `..`, `.leep` or `.git` is refused, and so is a path with a
+symbolic link for any of its directories on disk, at any depth, before
+anything behind it is read, as is a FIFO or device the patch would read. A
+symbolic link the patch makes may point anywhere; nothing is later read or
+written through it. A file the patch makes may not be the directory of
+another it makes. The patch is read up to `--max-patch-mib` (default 512).
+Binary content is unpacked up to `--max-binary-mib` (default 256) in all,
+counted at the sizes the patch states, before any of it is inflated.
+Looking for where hunks fit stops after 200 million line compares; a hunk
+not at its own line after that is written as a conflict, and a note says
+so.
 
-The writes are undone if one fails. A `leep apply` that is killed while
-writing cannot undo them: the files written so far stay, and the
-conflicts were recorded before the first marker was written, so `leep
-status` shows them and `leep commit` refuses them. `leep restore PATH`
-puts a file back to its base version.
+Where the file system ignores case (as macOS and Windows do by default),
+two paths that differ only in case are one file: a patch that names both,
+renames one to the other, or names a path the working copy has under a
+differently cased name is refused, and the message says which. Where case
+counts, `a.txt` and `A.txt` are two files.
+
+The writes are undone if one fails. A `leep apply` (or merge, rebase,
+cherry-pick, revert, stash apply, sync or land) that is killed while
+writing cannot undo them: the files it was about to write were recorded
+first, so until `leep checkout --force BASE` puts the base's files back,
+`leep status`, `leep commit`, `leep squash` and the commands that write
+files refuse and name them; files among them the base does not have stay,
+and are yours to delete. A merge or pick cut off this way is not recorded,
+so run it again. `leep restore PATH` puts a file back to its base version.
 
 ## Resolving a conflicted file
 
