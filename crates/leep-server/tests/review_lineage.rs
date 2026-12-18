@@ -11,13 +11,14 @@ use axum::Router;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use leep_core::api::*;
+use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::lineage::REVIEW_LINEAGE_MARKER;
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
-use leep_core::review::Verdict;
+use leep_core::review::{Review, Verdict, NEEDS_REVIEW_MARKER};
 use leep_core::{Changeset, ChangesetId, FileChange, FileKind, RepoPath};
 use leep_derive::Repo;
 use leep_server::auth::{hash_token, Auth};
-use leep_server::review::{ReviewPolicy, ReviewService};
+use leep_server::review::{RequireReview, ReviewPolicy, ReviewService};
 use tower::ServiceExt;
 
 /// File tokens: an orchestrator that may spawn, a stranger, and a name that
@@ -75,16 +76,18 @@ impl Reply {
 
 impl Api {
     async fn new(policy: &str) -> Api {
-        let repo = Repo::new(
-            Arc::new(MemoryBlobStore::new()),
-            Arc::new(MemoryMetaStore::new()),
-        );
         let policy = ReviewPolicy::parse(policy).unwrap();
         let svc = Arc::new(
             ReviewService::new(auth().reviewers(), policy.rules)
                 .with_lineage_siblings(policy.lineage_siblings)
                 .with_delegated_roots(auth().review_roots()),
         );
+        // Lands on the policy's refs need the reviews it asks for.
+        let repo = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        )
+        .with_land_policy(Arc::new(RequireReview::new(svc.clone(), policy.refs)));
         let app =
             leep_server::router_with_review(repo.clone(), 1 << 20, Some(auth()), None, Some(svc));
         let tokens = FILE_NAMES
@@ -182,6 +185,109 @@ impl Api {
             .await
     }
 
+    /// A changeset changing `path`, created through `POST /v1/changesets`
+    /// by `who`, naming `from` as its origin as a client's rebase does.
+    async fn create(
+        &self,
+        parents: &[ChangesetId],
+        who: &str,
+        path: &str,
+        text: &str,
+        from: Option<ChangesetId>,
+    ) -> ChangesetId {
+        let from: Vec<ChangesetId> = from.into_iter().collect();
+        self.create_as(parents, who, path, text, &from, "m").await
+    }
+
+    /// [`Api::create`] naming every one of `from`, with `message`, so two
+    /// changesets may make the same change.
+    async fn create_as(
+        &self,
+        parents: &[ChangesetId],
+        who: &str,
+        path: &str,
+        text: &str,
+        from: &[ChangesetId],
+        message: &str,
+    ) -> ChangesetId {
+        let content = self
+            .repo
+            .blobs()
+            .put(Bytes::copy_from_slice(text.as_bytes()))
+            .await
+            .unwrap();
+        let cs = Changeset {
+            parents: parents.to_vec(),
+            author: "anyone <a@b>".into(),
+            timestamp: 1,
+            message: message.into(),
+            changes: BTreeMap::from([(
+                RepoPath::new(path).unwrap(),
+                FileChange::Modify {
+                    content,
+                    kind: FileKind::Regular,
+                    size: text.len() as u64,
+                },
+            )]),
+            extra: if from.is_empty() {
+                BTreeMap::new()
+            } else {
+                let ids: Vec<String> = from.iter().map(|f| f.to_string()).collect();
+                BTreeMap::from([(EXTRA_REBASED_FROM.to_string(), ids.join(","))])
+            },
+        };
+        let r = self.post("/v1/changesets", who, &cs).await;
+        ok(&r);
+        serde_json::from_slice::<CreateChangesetResponse>(&r.body)
+            .unwrap()
+            .id
+    }
+
+    /// A review stored as given, at `timestamp`, as if posted then.
+    async fn review_at(&self, id: ChangesetId, who: &str, verdict: Verdict, timestamp: i64) {
+        let review = Review {
+            reviewer: who.into(),
+            verdict,
+            comment: String::new(),
+            timestamp,
+        };
+        self.repo.put_review(id, &review).await.unwrap();
+    }
+
+    async fn status(&self, id: ChangesetId) -> ReviewStatusResponse {
+        self.read(&format!("/v1/changesets/{id}/review-status?ref=main"))
+            .await
+    }
+
+    async fn reviews(&self, id: ChangesetId) -> ReviewsResponse {
+        self.read(&format!("/v1/changesets/{id}/reviews")).await
+    }
+
+    async fn read<T: serde::de::DeserializeOwned>(&self, uri: &str) -> T {
+        let req = Request::builder()
+            .uri(uri)
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", self.tokens["other"]),
+            )
+            .body(Body::empty())
+            .unwrap();
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    async fn land(&self, id: ChangesetId, who: &str) -> Reply {
+        let body = LandRequest {
+            changeset: id,
+            target_ref: "main".into(),
+            create: None,
+            land_id: None,
+        };
+        self.post("/v1/land", who, &body).await
+    }
+
     async fn ask(&self, id: ChangesetId, who: &str, reviewers: &[&str]) -> Reply {
         let body = CreateReviewRequest {
             changeset: id,
@@ -208,6 +314,25 @@ fn refused(r: &Reply, rule: &str) {
         "{}",
         e.error
     );
+}
+
+/// A land refused for want of review, with `why` in the refusal.
+fn needs_review(r: &Reply, why: &str) {
+    assert_eq!(
+        r.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    let e = r.error();
+    assert_eq!(
+        e.code.as_deref(),
+        Some(error_code::NEEDS_REVIEW),
+        "{}",
+        e.error
+    );
+    assert!(e.error.contains(NEEDS_REVIEW_MARKER), "{}", e.error);
+    assert!(e.error.contains(why), "{}", e.error);
 }
 
 fn ok(r: &Reply) {
@@ -288,6 +413,165 @@ async fn review_requests_refuse_the_authors_lineage_up_front() {
     // Someone else asking the author's lineage is refused just the same.
     refused(&api.ask(c, "other", &["orch"]).await, "ancestor");
     ok(&api.ask(c, "orch/w1", &["other", "orch/w2"]).await);
+}
+
+/// A carried approval is judged as if it were posted on the changeset it
+/// carries to: one from that changeset's creator's lineage does not count.
+#[tokio::test]
+async fn a_carried_approval_is_judged_against_the_changeset_it_carries_to() {
+    for siblings in [false, true] {
+        let policy = format!(r#"{{ "refs": ["main"], "lineage": {{ "siblings": {siblings} }} }}"#);
+        let api = Api::new(&policy).await;
+        let main = api.repo.meta().get_ref("main").await.unwrap().unwrap();
+        // `other`'s change may be approved by `orch`; `orch/w1` makes the
+        // same change, naming it.
+        let x = api.create(&[main], "other", "a", "1\n", None).await;
+        ok(&api.review(x, "orch", Verdict::Approve).await);
+        let y = api.create(&[main], "orch/w1", "a", "1\n", Some(x)).await;
+        needs_review(&api.land(y, "orch/w1").await, "needs approval");
+        assert_eq!(api.repo.meta().get_ref("main").await.unwrap(), Some(main));
+        let status = api.status(y).await;
+        assert!(!status.approved);
+        let origin = &status.origins[0];
+        assert!(!origin.carried && origin.reviews.is_empty(), "{origin:?}");
+        let why = origin.reason.as_deref().unwrap_or_default();
+        assert!(
+            why.contains(r#"approval by "orch" does not count here"#),
+            "{why}"
+        );
+        assert!(why.contains(REVIEW_LINEAGE_MARKER), "{why}");
+        // Nor is it listed among the reviews that carry.
+        let listed = api.reviews(y).await;
+        assert!(listed.reviews.is_empty(), "{:?}", listed.reviews);
+        // From outside the lineage it counts, and the same land goes in.
+        ok(&api.review(x, "orchid", Verdict::Approve).await);
+        ok(&api.land(y, "orch/w1").await);
+    }
+}
+
+/// A sibling's carried approval counts only where the policy leaves
+/// siblings out of the lineage, as it would if posted.
+#[tokio::test]
+async fn a_carried_approval_by_a_sibling_follows_the_policy() {
+    for siblings in [false, true] {
+        let policy = format!(r#"{{ "refs": ["main"], "lineage": {{ "siblings": {siblings} }} }}"#);
+        let api = Api::new(&policy).await;
+        let main = api.repo.meta().get_ref("main").await.unwrap().unwrap();
+        let x = api.create(&[main], "other", "a", "1\n", None).await;
+        ok(&api.review(x, "orch/w2", Verdict::Approve).await);
+        let y = api.create(&[main], "orch/w1", "a", "1\n", Some(x)).await;
+        let r = api.land(y, "orch/w1").await;
+        if siblings {
+            needs_review(&r, "needs approval");
+        } else {
+            ok(&r);
+        }
+    }
+}
+
+/// A carried rejection counts whoever gave it, until its reviewer
+/// replaces it.
+#[tokio::test]
+async fn a_carried_rejection_stands_until_its_reviewer_replaces_it() {
+    let api = Api::new(r#"{ "refs": ["main"] }"#).await;
+    let main = api.repo.meta().get_ref("main").await.unwrap().unwrap();
+    let x = api.create(&[main], "other", "b", "1\n", None).await;
+    ok(&api.review(x, "orchid", Verdict::Approve).await);
+    ok(&api.review(x, "orch", Verdict::Reject).await);
+    let z = api.create(&[main], "orch/w1", "b", "1\n", Some(x)).await;
+    needs_review(&api.land(z, "orch/w1").await, "rejected by orch");
+    // Its reviewer's own word on the copy replaces it, and `orchid`'s
+    // approval carries.
+    ok(&api.review(z, "orch", Verdict::Withdrawn).await);
+    ok(&api.land(z, "orch/w1").await);
+}
+
+/// An approval two origins back is judged against the creator of the
+/// changeset it carries to, like one on its nearest origin.
+#[tokio::test]
+async fn a_lineage_approval_on_an_origin_of_an_origin_is_set_aside() {
+    let api = Api::new(r#"{ "refs": ["main"] }"#).await;
+    let main = api.repo.meta().get_ref("main").await.unwrap().unwrap();
+    let x2 = api.create(&[main], "other", "a", "1\n", None).await;
+    ok(&api.review(x2, "orch", Verdict::Approve).await);
+    let x1 = api
+        .create_as(&[main], "other", "a", "1\n", &[x2], "copy")
+        .await;
+    let y = api.create(&[main], "orch/w1", "a", "1\n", Some(x1)).await;
+    needs_review(&api.land(y, "orch/w1").await, "needs approval");
+}
+
+/// The creator's own approval of the change it copies does not count on
+/// the copy.
+#[tokio::test]
+async fn the_creators_own_approval_of_an_origin_is_set_aside() {
+    let api = Api::new(r#"{ "refs": ["main"] }"#).await;
+    let main = api.repo.meta().get_ref("main").await.unwrap().unwrap();
+    let x = api.create(&[main], "other", "a", "1\n", None).await;
+    ok(&api.review(x, "orch/w1", Verdict::Approve).await);
+    let y = api.create(&[main], "orch/w1", "a", "1\n", Some(x)).await;
+    needs_review(&api.land(y, "orch/w1").await, "needs approval");
+}
+
+/// A server-made copy has its original's creator, so an approval of the
+/// original by someone outside that creator's lineage still carries, whoever
+/// asks for the land.
+#[tokio::test]
+async fn a_server_rebase_keeps_the_originals_approval() {
+    let api = Api::new(r#"{ "refs": ["main"] }"#).await;
+    let main = api.repo.meta().get_ref("main").await.unwrap().unwrap();
+    let x = api.create(&[main], "other", "a", "1\n", None).await;
+    ok(&api.review(x, "orch", Verdict::Approve).await);
+    // `main` moves, so landing `x` makes a copy of it on the new head.
+    let z = api.create(&[main], "other", "b", "1\n", None).await;
+    ok(&api.review(z, "orchid", Verdict::Approve).await);
+    ok(&api.land(z, "other").await);
+    ok(&api.land(x, "orch/w1").await);
+    let head = api.repo.meta().get_ref("main").await.unwrap().unwrap();
+    assert_ne!(head, x, "the land should have made a copy");
+}
+
+/// Where an origin does not carry for another reason, its status lists
+/// its reviews as they are and gives that reason, the lineage rule aside.
+#[tokio::test]
+async fn an_origin_that_differs_lists_its_reviews_with_that_reason() {
+    let api = Api::new(r#"{ "refs": ["main"] }"#).await;
+    let main = api.repo.meta().get_ref("main").await.unwrap().unwrap();
+    let x = api.create(&[main], "other", "a", "1\n", None).await;
+    ok(&api.review(x, "orch", Verdict::Approve).await);
+    let y = api.create(&[main], "orch/w1", "a", "2\n", Some(x)).await;
+    let status = api.status(y).await;
+    let origin = &status.origins[0];
+    assert!(!origin.carried, "{origin:?}");
+    assert_eq!(origin.differs, [RepoPath::new("a").unwrap()], "{origin:?}");
+    assert_eq!(origin.reviews.len(), 1, "{origin:?}");
+    assert_eq!(origin.reviews[0].verdict, Verdict::Approve);
+    assert_eq!(origin.reason, None, "{origin:?}");
+}
+
+/// Each reviewer's newest carried review is chosen before the lineage rule
+/// sets an approval aside, so a rejection that reviewer replaced with it
+/// does not come back.
+#[tokio::test]
+async fn a_lineage_approval_set_aside_does_not_bring_back_an_older_rejection() {
+    let api = Api::new(r#"{ "refs": ["main"] }"#).await;
+    let main = api.repo.meta().get_ref("main").await.unwrap().unwrap();
+    // The same change twice; `orch` rejected one, then approved the other.
+    let x1 = api
+        .create_as(&[main], "other", "a", "1\n", &[], "one")
+        .await;
+    let x2 = api
+        .create_as(&[main], "other", "a", "1\n", &[], "two")
+        .await;
+    api.review_at(x2, "orch", Verdict::Reject, 100).await;
+    api.review_at(x1, "orch", Verdict::Approve, 200).await;
+    let y = api
+        .create_as(&[main], "orch/w1", "a", "1\n", &[x1, x2], "m")
+        .await;
+    // `orch` has no verdict on `y`: it neither approves nor rejects it.
+    needs_review(&api.land(y, "orch/w1").await, "needs approval");
+    ok(&api.review(x1, "orchid", Verdict::Approve).await);
+    ok(&api.land(y, "orch/w1").await);
 }
 
 #[test]

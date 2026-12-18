@@ -17,6 +17,8 @@ and the CLI. `/v1` only grows (FORMATS.md, rule 4).
    - Tagged result enums use `#[serde(tag = "status", rename_all = "snake_case")]`.
      This is allowed because API types are JSON-only and never persisted.
    - Add a JSON shape test.
+   - Write `docs/HTTP-API.md` again, which is made from these comments:
+     `LEEP_WRITE_DOCS=1 cargo test -p leep-server --test http_api_doc`.
 2. **Logic in `leep-derive::Repo`.** The handler must stay a thin wrapper,
    with no repository logic in `leep-server`.
 3. **Handler in `leep-server`.** Map errors with the shared conversion

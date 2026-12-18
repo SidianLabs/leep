@@ -445,6 +445,16 @@ impl ReviewService {
             .await?;
         for c in carried.unwrap_or_default() {
             for review in c.reviews {
+                // An approval the lineage rule does not count here comes back
+                // as a withdrawal (`carried`); it was not one, so leave it out.
+                let given = seen.reviews.get(&c.from).and_then(|rs| {
+                    rs.iter()
+                        .find(|r| r.reviewer == review.reviewer)
+                        .map(|r| r.verdict)
+                });
+                if review.verdict == Verdict::Withdrawn && given == Some(Verdict::Approve) {
+                    continue;
+                }
                 let row = repo.get_review_source(c.from, &review.reviewer).await?;
                 own.push(ReviewEntry {
                     source: row
@@ -463,6 +473,9 @@ impl ReviewService {
                 via: None,
             });
         }
+        // Reviews of the originals of a server-made copy, listed as not
+        // counting. No set-aside approval shows here: a copy's creator is
+        // its original's, and the lineage could not post one on that.
         for origin in repo.rebase_chain(id).await? {
             let found = self.entries_for(repo, origin, &mut seen).await?;
             if !found.is_empty() {
@@ -511,11 +524,12 @@ impl ReviewService {
 
     /// The verdicts `id` takes from candidate origins. A reviewer with any
     /// review of `id` itself, a withdrawal included, has said what they
-    /// think of `id`, so only reviewers without one carry. Withdrawals on a
-    /// candidate are kept: each reviewer's newest review among the
-    /// candidates that reproduce a path decides it. Each candidate counts on
-    /// its own, so a resolved stack carries every entry whose reviewed
-    /// changes it kept exactly.
+    /// think of `id`, so only reviewers without one carry, and an approval
+    /// from the lineage of `id`'s creator is set aside (ADR 0085 rule 4).
+    /// Withdrawals on a candidate are kept: each reviewer's newest review
+    /// among the candidates that reproduce a path decides it. Each candidate
+    /// counts on its own, so a resolved stack carries every entry whose
+    /// reviewed changes it kept exactly.
     ///
     /// At most [`MAX_CARRY_CANDIDATES`] candidates are read, and at most
     /// [`MAX_CARRY_CHECKS`] with reviews compared. With one more the answer is
@@ -540,6 +554,8 @@ impl ReviewService {
         }
         let mut out = Vec::new();
         let mine: HashSet<&str> = own.iter().map(|r| r.reviewer.as_str()).collect();
+        // `id`'s creator, read for the first carried approval (see below).
+        let mut creator: Option<Option<String>> = None;
         let mut checks = 0;
         // With the index the candidates' reviews are read together. Looking
         // each reviewer up costs more than the loop often needs, so that
@@ -586,6 +602,39 @@ impl ReviewService {
                 return Ok(Err(TooManyOrigins::Reviewed));
             }
             let check = repo.carry_check(from, id, &self.rules, scope).await?;
+            // An approval is judged as if it were posted on `id` (ADR 0085,
+            // 0113): one from the lineage of `id`'s creator becomes a
+            // withdrawal, so that reviewer has no verdict on `id`. It stays
+            // in place with its time, so each reviewer's newest review is
+            // chosen first and an older rejection they replaced with it does
+            // not come back. Rejections carry whoever gave them: a rebase must
+            // not be a way to remove one.
+            let mut reviews = reviews;
+            let mut not_counted = Vec::new();
+            // Only where the check carries: elsewhere nothing of this origin
+            // counts, and its status gives that reason with its reviews.
+            let judged = matches!(&check, Ok(p) if !p.is_empty());
+            for r in reviews
+                .iter_mut()
+                .filter(|r| judged && r.verdict == Verdict::Approve)
+            {
+                if creator.is_none() {
+                    creator = Some(
+                        repo.created_by_through_rebases(id)
+                            .await?
+                            .map(|c| c.principal),
+                    );
+                }
+                let Some(author) = creator.as_ref().and_then(|c| c.as_deref()) else {
+                    break;
+                };
+                if let Some(why) =
+                    crate::review_lineage::refusal_text(&r.reviewer, author, self.lineage_siblings)
+                {
+                    r.verdict = Verdict::Withdrawn;
+                    not_counted.push((r.reviewer.clone(), why));
+                }
+            }
             if let Some(o) = origins.as_deref_mut() {
                 let (carried, differs, reason) = match &check {
                     Ok(paths) if !paths.is_empty() => (true, Vec::new(), None),
@@ -600,10 +649,22 @@ impl ReviewService {
                     }
                     Err(why) => (false, Vec::new(), Some(why.to_string())),
                 };
+                // Approvals that do not count here are not listed; when
+                // nothing else is, the rule is the reason.
+                let (carried, reason) = if carried && not_counted.len() == reviews.len() {
+                    let why: Vec<String> = not_counted
+                        .iter()
+                        .map(|(who, why)| format!("approval by {who:?} does not count here: {why}"))
+                        .collect();
+                    (false, Some(why.join("; ")))
+                } else {
+                    (carried, reason)
+                };
                 o.push(OriginStatus {
                     from,
                     reviews: reviews
                         .iter()
+                        .filter(|r| !not_counted.iter().any(|(who, _)| *who == r.reviewer))
                         .map(|r| OriginReview {
                             reviewer: r.reviewer.clone(),
                             verdict: r.verdict,

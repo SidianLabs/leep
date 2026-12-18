@@ -1383,16 +1383,20 @@ impl Sink for PgSink {
             .execute(&mut *self.0)
             .await
             .map_err(storage)?;
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        // The pair `set_write_guard` takes: `guard_sql` writes into the
+        // current schema, so that schema names the lock too.
+        sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_schema()::text))")
             .bind(GUARD_LOCK)
             .execute(&mut *self.0)
             .await
-            .map_err(guard_lock_error)?;
+            .map_err(guard_lock_error(
+                "the guard lock, held by a server setting or removing a guard on this store",
+            ))?;
         for sql in crate::postgres::guard_sql(kind, name, on) {
             sqlx::query(AssertSqlSafe(sql))
                 .execute(&mut *self.0)
                 .await
-                .map_err(guard_lock_error)?;
+                .map_err(guard_lock_error("its lock on `derived`, behind a long write"))?;
         }
         sqlx::query("SELECT set_config('lock_timeout', $1, true)")
             .bind(before)

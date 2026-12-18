@@ -860,6 +860,51 @@ async fn postgres_write_guard_set_twice_at_once() {
     }
 }
 
+/// Stores in different schemas of one database set their guards apart: one
+/// waiting behind a long write of its own holds back no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_write_guard_waits_only_for_its_own_store() {
+    let Some((a, a_schema)) = pg_store("guard_own_a").await else {
+        return;
+    };
+    let (b, _b_schema) = pg_store("guard_own_b").await.unwrap();
+    let kind = leep_core::review::REVIEW_KIND;
+    let mut writer = a.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO derived (kind, key, value) VALUES ('guard-free', $1, '\\x00')")
+        .bind(vec![7u8; 32])
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let derived = format!("{}.derived", a_schema.name);
+    let a = std::sync::Arc::new(a);
+    let waiting = tokio::spawn({
+        let a = a.clone();
+        async move { a.set_write_guard(kind, true).await }
+    });
+    // Until `a` holds the guard lock and waits for `derived`.
+    loop {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks \
+             WHERE NOT granted AND relation = $1::regclass)",
+        )
+        .bind(&derived)
+        .fetch_one(&b.pool)
+        .await
+        .unwrap();
+        if blocked {
+            break;
+        }
+        assert!(!waiting.is_finished(), "{:?}", waiting.await);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        b.set_write_guard(kind, true).await.unwrap(),
+        leep_core::WriteGuard::Set
+    );
+    writer.rollback().await.unwrap();
+    assert_eq!(waiting.await.unwrap().unwrap(), leep_core::WriteGuard::Set);
+}
+
 /// A process that knows the guards passes them on every way into a store; one
 /// from before them, which is a connection without the collation, cannot
 /// insert at all, and still reads and deletes.

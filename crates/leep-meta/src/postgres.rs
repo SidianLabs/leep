@@ -1170,27 +1170,34 @@ pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> [String; 2] {
     }
 }
 
-/// How long setting or removing a write guard waits for its lock on
-/// `derived`, behind long writes, before it gives up.
+/// How long setting or removing a write guard waits for each of its locks
+/// (the guard lock, then `derived` behind long writes) before it gives up.
 pub(crate) const GUARD_LOCK_TIMEOUT: &str = "5s";
 
-pub(crate) fn guard_lock_error(e: sqlx::Error) -> leep_core::Error {
-    // 55P03 lock_not_available: `lock_timeout` expired.
-    if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("55P03") {
-        return leep_core::Error::Conflict(format!(
-            "the write guard could not lock `derived` within {GUARD_LOCK_TIMEOUT}, behind a \
-             long write; nothing was changed, retry ({e})"
-        ));
+/// `waited_for` names the lock, as the two waits have different causes.
+pub(crate) fn guard_lock_error(waited_for: &str) -> impl FnOnce(sqlx::Error) -> leep_core::Error + '_ {
+    move |e| {
+        // 55P03 lock_not_available: `lock_timeout` expired.
+        if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("55P03") {
+            return leep_core::Error::Conflict(format!(
+                "the write guard could not take {waited_for} within {GUARD_LOCK_TIMEOUT}; \
+                 nothing was changed, retry ({e})"
+            ));
+        }
+        storage(e)
     }
-    storage(e)
 }
 
 /// Whether the trigger named `$1` guards `derived`. A disabled one does not.
 const GUARD_SET: &str = "SELECT EXISTS (SELECT 1 FROM pg_trigger \
      WHERE tgrelid = 'derived'::regclass AND tgname = $1 AND tgenabled IN ('O', 'A'))";
 
-/// Taken by whoever sets or removes a write guard.
-pub(crate) const GUARD_LOCK: i64 = 7164739;
+/// Taken by whoever sets or removes a write guard, as the pair
+/// (`GUARD_LOCK`, hashtext(current_schema())): the guard's function and
+/// trigger belong to one schema, so stores in different schemas of one
+/// database lock apart, and one waiting behind a long write holds back no
+/// other.
+pub(crate) const GUARD_LOCK: i32 = 7164739;
 
 #[async_trait]
 impl MetaStore for PostgresMetaStore {
@@ -2048,11 +2055,14 @@ impl MetaStore for PostgresMetaStore {
             .map_err(storage)?;
             // Two servers at once would collide making the function. The wait
             // is bounded by the timeout too.
-            sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            sqlx::query("SELECT pg_advisory_xact_lock($1, hashtext(current_schema()::text))")
                 .bind(GUARD_LOCK)
                 .execute(&mut *tx)
                 .await
-                .map_err(guard_lock_error)?;
+                .map_err(guard_lock_error(
+                    "the guard lock, held by another server setting or removing a guard on \
+                     this store",
+                ))?;
             // Removal always drops both, whatever is left: a disabled
             // trigger would arm again on an operator's ENABLE, and a
             // function would stay behind.
@@ -2072,7 +2082,9 @@ impl MetaStore for PostgresMetaStore {
                 sqlx::query(AssertSqlSafe(s))
                     .execute(&mut *tx)
                     .await
-                    .map_err(guard_lock_error)?;
+                    .map_err(guard_lock_error(
+                        "its lock on `derived`, behind a long write",
+                    ))?;
             }
             tx.commit().await.map_err(storage)?;
         }
