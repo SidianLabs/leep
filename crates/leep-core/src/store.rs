@@ -655,7 +655,8 @@ pub trait MetaStore: Send + Sync + 'static {
     ///
     /// Returns how many steps applied, always a prefix: `0` when `name` is not
     /// `expected`. Every step must change the ref, and the last must not
-    /// return it to `expected`; anything else is `Invalid`.
+    /// return it to `expected`; anything else is `Invalid`. A `Conflict`
+    /// means that no step applied; a land answers on the strength of that.
     ///
     /// Backends override this to apply every step in one atomic step, so the
     /// answer is `0` or `steps.len()`. The default applies the steps as
@@ -671,10 +672,13 @@ pub trait MetaStore: Send + Sync + 'static {
         check_ref_chain(expected, steps)?;
         let mut old = expected;
         for (done, step) in steps.iter().enumerate() {
-            if !self.cas_ref_logged(name, old, step.new, &step.ctx).await? {
-                return Ok(done);
+            match self.cas_ref_logged(name, old, step.new, &step.ctx).await {
+                Ok(true) => old = step.new,
+                Ok(false) => return Ok(done),
+                // A step did apply, so not a conflict: stopped part way.
+                Err(Error::Conflict(_)) if done > 0 => return Ok(done),
+                Err(e) => return Err(e),
             }
-            old = step.new;
         }
         Ok(steps.len())
     }

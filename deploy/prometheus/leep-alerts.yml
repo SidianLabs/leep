@@ -70,7 +70,7 @@ groups:
       sum(leep_land_batch_deadline_total unless leep_land_batch_deadline_total offset 10m) > 0
     labels: {severity: ticket}
     annotations:
-      summary: "A land batch was still retrying 60 s after it started and answered its lands 409: the metadata store is very slow, or the ref is badly contended."
+      summary: "A land batch was still retrying 60 s after it started and answered its lands 409 (500 if its ref move may have applied): the metadata store is very slow, or the ref is badly contended."
       runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leeplandbatchdeadline
   - alert: LeepLandCasLossesHigh
     expr: sum(rate(leep_land_cas_losses_total[15m])) / sum(rate(leep_land_total[15m])) > 1
