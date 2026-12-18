@@ -966,12 +966,19 @@ fn log_sweep_site(tree: Hash, recovered: bool) {
     let frames: Vec<String> = trace
         .lines()
         .filter_map(|l| l.trim().split_once(": ").map(|(_, f)| f))
-        .filter(|f| {
-            f.contains("leep_") && !f.contains("missing_tree") && !f.contains("log_sweep_site")
-        })
+        .filter(|f| !f.contains("missing_tree") && !f.contains("log_sweep_site"))
         .map(|f| f.replace("::{{closure}}", "").replace("::{closure#0}", ""))
-        .filter(|f| !f.contains("futures_util") && !f.starts_with("<core::"))
-        .filter(|f| !f.starts_with("core::") && !f.starts_with("tokio::"))
+        // The frames of leep and of the test itself (an integration test's
+        // helpers are not in a `leep_` crate); not the runtime's.
+        .filter(|f| {
+            const RUNTIME: [&str; 13] = [
+                "core::", "<core::", "std::", "<std::", "alloc::", "<alloc::", "tokio::",
+                "<tokio::", "futures", "<futures", "test::", "<F as", "__",
+            ];
+            !RUNTIME.iter().any(|r| f.starts_with(r))
+                && !f.contains("futures_util")
+                && !matches!(f.as_str(), "start_thread" | "clone3" | "main")
+        })
         .take(14)
         .collect();
     let scope = Repo::walk_scope().map_or(0, |s| s.len());

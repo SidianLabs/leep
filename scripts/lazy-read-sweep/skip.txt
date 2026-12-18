@@ -7,3 +7,25 @@
 # same derivation again. review/derive-scope-entry-points scopes that read
 # to the parent; remove this line once it is on main.
 live_segments_are_copied_before_gc_can_collect_them
+
+# Did not finish in 50 minutes with lazy creation forced and the caches
+# emptied before every store read: each read derives a long chain again.
+fault_tests::admission::leader_killed_with_full_queue
+integrity::tests::dropping_a_kind_changes_no_answer
+land_stack_tests::a_stack_longer_than_the_cap_is_refused
+tests::deep_linear_chain_via_create
+tests::path_history::indexed_log_matches_the_scan_on_random_histories
+tests::path_history::indexed_log_matches_the_scan_with_wide_directories
+tests::path_history::parallel_history_rows_are_byte_identical
+tests::rename_follow::follow_across_merges
+
+# Count reads or cache hits, or expect a read to miss: emptying the caches
+# before every read changes their answer whether trees are lazy or not.
+budget_tests::search_budget
+land_fast_tests::tree_nodes_are_read_once_and_in_batches
+lazy_tree_tests::a_lost_stored_directory_stays_missing_under_an_unstored_tree
+lazy_tree_tests::a_slow_path_land_stays_off_the_store_and_stores_only_its_paths
+lazy_tree_tests::a_walk_under_a_changeset_that_cannot_hold_a_node_still_misses_it
+lazy_tree_tests::gc_sweeps_and_reports_keep_and_count_what_eager_mode_does
+lazy_tree_tests::the_retention_pass_looks_for_a_lost_node_under_its_own_head
+path_page_tests::reads_share_cached_tree_nodes

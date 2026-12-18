@@ -76,9 +76,12 @@ grep -vF -f "$patterns" "$out/sites" > "$out/unlisted" || true
 echo "sites: $(wc -l < "$out/sites") distinct, $(wc -l < "$out/unlisted") not in allow.txt"
 if [ -s "$out/unlisted" ]; then
   echo "sites not in allow.txt (a read outside its walk's scope, or a site to add with why):"
-  while read -r s; do
-    grep -m1 -F -- "$s" "$LEEP_TEST_SWEEP_LOG" | sed -E 's/^LAZY-SWEEP-SITE //; s/^/  /'
-  done < "$out/unlisted"
+  # One logged line per site: the one whose site is exactly it.
+  awk 'NR == FNR { want[$0] = 1; next }
+       /^LAZY-SWEEP-SITE / {
+         i = index($0, " scope="); site = substr($0, i + 1)
+         if (site in want) { print "  " substr($0, 17); delete want[site] }
+       }' "$out/unlisted" "$LEEP_TEST_SWEEP_LOG"
   failed=1
 fi
 exit $failed

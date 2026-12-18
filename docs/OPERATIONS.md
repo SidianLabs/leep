@@ -4108,6 +4108,29 @@ shard directories; leave them, the next sweep deletes the first, and a
 server's first sweep after it starts (or the next repack) puts the second
 (whole objects) back.
 
+
+**Lazy-read sweep** (ADR 0069). A tree created without its nodes is read
+by deriving them from the changesets of the walk's scope; a read outside
+the right scope works only while the caches still hold what built the
+tree, so ordinary tests never see it miss. `scripts/lazy-read-sweep.sh`
+runs the leep-derive and leep-server tests with every create lazy
+(`LEEP_TEST_LAZY_CREATE=1`) and the caches emptied before every read from
+the blob store (`LEEP_TEST_FORGET_LAZY_TREES=log`), records each read site
+that then finds nothing (its walk's scope size and stack frames) and goes
+on with the node, so one run finds every site. It fails on a site no line
+of `scripts/lazy-read-sweep/allow.txt` names, and on a failed test. The
+tests in `eager.txt` assume stored trees and run in a second pass without
+forced lazy creation; `skip.txt` lists the tests it does not run, each with
+why. Memory stores only, about an hour on 8 cores; it reports and is not a
+required check yet.
+
+```sh
+scripts/lazy-read-sweep.sh --keep /tmp/sweep   # sites.log, lazy.log, eager.log kept
+```
+
+`LEEP_TEST_FORGET_LAZY_TREES=1` instead fails the first such read with its
+backtrace, for one test at a time.
+
 ## Soak tests
 
 `leep-soak` (ADR 0022) runs a swarm of simulated agents against a real

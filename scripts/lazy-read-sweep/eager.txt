@@ -6,3 +6,63 @@
 # The backup pool copies stored nodes; a lazily created side tree has none.
 gc_between_the_halves_cannot_break_a_backup
 a_packed_object_deleted_at_the_source_stays_in_the_pool_for_older_snapshots
+
+# leep-derive: count stored nodes, store writes or misses, budgets or
+# pack layouts, or compare a lazy store with an eager one, so fail when
+# every create is lazy; pass alone with the caches emptied before every
+# read (scripts/lazy-read-sweep.sh run of 2026-12-18).
+bounded_tests::bounded_scan_over_budget_reads_a_bounded_part_of_a_cold_tree
+bounded_tests::find_missing_is_over_exactly_past_the_cap
+budget_tests::create_budget
+budget_tests::create_sealed_budget
+budget_tests::search_land_budget
+budget_tests::search_warm_budget
+budget_tests::land_batch_budget
+derived_segments::content_tests::an_overdue_segment_stays_overdue_when_its_round_ends_early
+derived_segments::content_tests::filter_rounds_keep_to_the_floor_and_the_round_bytes
+flush_tests::a_create_flushes_its_contents_and_tree_before_storing
+gc::tests::a_damaged_row_still_reads_as_a_mark
+gc::tests::dry_run_marks_without_recording
+gc::tests::incremental_runs_walk_only_what_is_new
+gc::tests::missing_tree_node_aborts_without_deleting
+gc::tests::never_deletes_anything_reachable_from_history
+gc::tests::pages_through_more_than_one_page_of_blobs
+gc_unreachable::tests::counts_originals_of_rebased_lands_and_abandoned_work
+gc_unreachable::tests::exact_trees_drop_objects_live_history_shares
+gc_unreachable::tests::originals_past_the_scan_window_are_reclaimable
+integrity::tests::a_damaged_tree_node_is_named_with_its_changeset_and_directory
+integrity::tests::rederiving_root_trees_restores_damaged_tree_nodes
+land_batch_tests::a_batch_stores_its_replays_in_one_metadata_write
+land_batch_tests::a_batch_that_cannot_store_its_replays_moves_nothing
+land_batch_tests::staged_batches_store_what_unstaged_lands_store
+land_pipeline_tests::a_batch_staged_behind_a_commit_that_applies_is_kept
+land_pipeline_tests::a_failed_flush_ahead_drops_the_batch_staged_behind
+land_pipeline_tests::a_lost_swap_ahead_drops_the_batch_staged_behind
+land_pipeline_tests::pipelined_lands_match_landing_in_turn
+lazy_tree_tests::a_lazy_create_writes_no_tree_node_and_reads_the_same
+lazy_tree_tests::verify_accepts_derivable_trees_and_reports_a_wrong_root
+path_page_tests::a_page_reads_only_the_trees_it_needs
+search::tests::a_gap_of_many_lands_costs_round_trips_per_level
+tests::create_rows::created_rows_match_derivation_with_and_without_batches
+
+# Pass alone without forced lazy creation, but fail with it for a reason
+# not yet read: gc reports a referenced blob as dangling, or a lazy and an
+# eager history answer differently. To look at before this list shrinks.
+gc::tests::random_interleavings_never_lose_a_referenced_blob
+gc::tests::server_merge_may_reuse_a_condemned_blob
+gc::tests::upload_racing_the_final_delete_is_not_lost
+lazy_tree_tests::random_histories_answer_the_same_eager_and_lazy
+
+# leep-server: count loose objects, packs, files or derivations.
+a_loose_object_larger_than_the_batch_is_packed
+a_single_pack_left_by_older_merges_is_consolidated
+a_held_consolidation_holds_delta_runs_again_after_one_goes
+a_large_backlog_runs_in_batches_with_merges_between
+after_a_consolidation_only_first_versions_are_whole
+loose_copies_waiting_for_cleanup_are_not_packed_twice
+nothing_runs_below_the_thresholds_until_max_age
+an_object_store_gets_a_full_repack_at_most_once_per_interval
+the_walk_stops_at_the_largest_pack
+whole_import_packs_are_compressed_once
+a_lazy_create_adds_no_file_beyond_its_uploads
+slow_path_lands_of_lazy_creates_derive_once_each

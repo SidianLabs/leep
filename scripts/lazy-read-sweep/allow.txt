@@ -2,8 +2,10 @@
 # changesets that can derive it again. Each line: the site's number in the
 # plan for review/derive-scope-entry-points and the maintenance and
 # derivation refs, then a frame (a substring of the logged stack, no
-# spaces) that names it, then why. Remove a line when its site is closed;
-# scripts/lazy-read-sweep.sh fails on any site no line matches.
+# spaces) that names it, then why. `0` marks a miss that is caught and
+# retried, `T` a test helper that reads on its own, `D` a test of damage.
+# Remove a line when its site is closed; scripts/lazy-read-sweep.sh fails
+# on any site no line matches.
 
 # API reads.
 1  Repo>::read_file                 # GET file: lookup_file > file_at > entry_at
@@ -52,3 +54,10 @@ T  reads_share_cached_tree_nodes
 T  tree_nodes_are_read_once_and_in_batches
 T  FastForwardBetween
 T  GcBetween
+T  an_inherited_unstored_directory_outlives_its_origin
+T  land_fast_tests::check_strict
+T  a_restricted_merge_matches_the_full_merge
+T  assert_main_readable
+
+# A test of damage: the changeset whose tree is read is missing.
+D  a_missing_changeset_is_reported_with_the_child_that_needs_it
