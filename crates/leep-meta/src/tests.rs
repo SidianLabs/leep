@@ -708,6 +708,35 @@ fn postgres_test_schema_is_dropped_when_the_test_panics() {
     drop(s);
 }
 
+/// Two test schemas share no advisory lock: each lives in a database of
+/// its own, so tests that take the events or note locks never wait on one
+/// another's keys in a full parallel run.
+#[tokio::test]
+async fn postgres_test_schemas_do_not_share_advisory_locks() {
+    use sqlx::Connection;
+    let Some(a) = TestSchema::create("leep_test_adv_a") else {
+        return;
+    };
+    let b = TestSchema::create("leep_test_adv_b").unwrap();
+    let mut ca = sqlx::PgConnection::connect(&a.url).await.unwrap();
+    let mut cb = sqlx::PgConnection::connect(&b.url).await.unwrap();
+    let take = "SELECT pg_try_advisory_lock($1, 1)";
+    let key = crate::coord::EVENTS_LOCK;
+    let got_a: bool = sqlx::query_scalar(take)
+        .bind(key)
+        .fetch_one(&mut ca)
+        .await
+        .unwrap();
+    let got_b: bool = sqlx::query_scalar(take)
+        .bind(key)
+        .fetch_one(&mut cb)
+        .await
+        .unwrap();
+    assert!(got_a && got_b, "both schemas take the same key at once");
+    ca.close().await.unwrap();
+    cb.close().await.unwrap();
+}
+
 /// The same for a database: a failing test's is dropped with its store
 /// open, and one kept on purpose stays until it is dropped by hand.
 #[test]
