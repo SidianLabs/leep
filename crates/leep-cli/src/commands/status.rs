@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use leep_core::api::{NoteEntry, RenameEntry};
+use leep_core::coord::{ancestors, normalize_path, MAX_NOTE_FILTER_ANCHORS, MAX_NOTE_FILTER_PATHS};
 use leep_core::outln;
 use leep_core::rename::RenameOptions;
 use leep_core::ChangesetId;
@@ -91,57 +92,119 @@ impl From<&NoteEntry> for StatusNote {
 /// How long status waits for the notes on the changed files.
 const NOTES_WITHIN: Duration = Duration::from_secs(2);
 
-/// The open notes on the changed files (the first 100), in one request.
-/// Best effort, like [`relation`]: offline, slow, failing or older servers
-/// give none. A server from before repeated `path` parameters refuses two
-/// or more (400), so it never answers for the first path alone.
-fn changed_notes(ctx: &Ctx, st: &Status) -> Vec<NoteEntry> {
-    let mut paths: Vec<String> = st.entries.iter().map(|e| e.path.clone()).collect();
-    paths.sort_unstable();
-    paths.dedup();
-    paths.truncate(leep_core::coord::MAX_NOTE_FILTER_PATHS);
-    if paths.is_empty() {
-        return Vec::new();
-    }
-    let judged = ctx.wc.state.base.map(|b| b.to_string());
-    ctx.client
-        .notes_on(&paths, judged.as_deref(), NOTES_WITHIN)
-        .map(|r| r.notes)
-        .unwrap_or_default()
+/// The open notes on the changed files, in one request. Best effort, like
+/// [`relation`]: offline, slow, failing or older servers give none. A
+/// server from before repeated `path` parameters refuses two or more (400),
+/// so it never answers for the first path alone.
+fn changed_notes(ctx: &Ctx, st: &Status) -> AskedNotes {
+    let asked = notes_paths(st.entries.iter().map(|e| e.path.as_str()));
+    let notes = if asked.paths.is_empty() {
+        Vec::new()
+    } else {
+        let judged = ctx.wc.state.base.map(|b| b.to_string());
+        ctx.client
+            .notes_on(&asked.paths, judged.as_deref(), NOTES_WITHIN)
+            .map(|r| r.notes)
+            .unwrap_or_default()
+    };
+    AskedNotes { notes, ..asked }
 }
 
-/// The status line for `notes`, naming the changed files they are on (ours,
-/// not the notes' own text): `None` when there are none.
-fn notes_line(st: &Status, notes: &[NoteEntry]) -> Option<String> {
-    if notes.is_empty() {
+/// The notes status asked for, and over how many of the changed files.
+struct AskedNotes {
+    /// The changed paths asked about, as the server normalizes them.
+    paths: Vec<String>,
+    /// How many distinct changed paths there were.
+    of: usize,
+    notes: Vec<NoteEntry>,
+}
+
+/// The changed paths to ask about, sorted, as the server normalizes them
+/// (so ` a.rs` asks about `a.rs`), and only the first ones that fit both
+/// caps of one request: [`MAX_NOTE_FILTER_PATHS`] paths and
+/// [`MAX_NOTE_FILTER_ANCHORS`] anchors (the paths and the directories
+/// above them). Past either the request would be refused whole.
+fn notes_paths<'a>(changed: impl Iterator<Item = &'a str>) -> AskedNotes {
+    let mut all: Vec<String> = changed
+        .map(normalize_path)
+        .filter(|p| !p.is_empty())
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    let mut anchors: HashSet<String> = HashSet::new();
+    let mut paths = Vec::new();
+    for p in &all {
+        if paths.len() == MAX_NOTE_FILTER_PATHS {
+            break;
+        }
+        let new: Vec<&str> = std::iter::once(p.as_str())
+            .chain(ancestors(p))
+            .filter(|a| !anchors.contains(*a))
+            .collect();
+        if anchors.len() + new.len() > MAX_NOTE_FILTER_ANCHORS {
+            break;
+        }
+        anchors.extend(new.into_iter().map(str::to_string));
+        paths.push(p.clone());
+    }
+    AskedNotes {
+        paths,
+        of: all.len(),
+        notes: Vec::new(),
+    }
+}
+
+/// `p` as a shell word: bare when it is only safe characters, otherwise in
+/// single quotes, so the hint can be pasted whatever the file is called.
+fn shell_word(p: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._-+,:@%=".contains(c);
+    if !p.is_empty() && p.chars().all(safe) && !p.starts_with('-') {
+        p.to_string()
+    } else {
+        format!("'{}'", p.replace('\'', "'\\''"))
+    }
+}
+
+/// The status line for the notes, naming the changed files they are on
+/// (ours, not the notes' own text): `None` when there are none.
+fn notes_line(asked: &AskedNotes) -> Option<String> {
+    if asked.notes.is_empty() {
         return None;
     }
-    let mut changed: Vec<&str> = st.entries.iter().map(|e| e.path.as_str()).collect();
-    changed.sort_unstable();
     let mut on: Vec<&str> = Vec::new();
-    for n in notes {
+    for n in &asked.notes {
         let anchor = n.untrusted.anchor.as_str();
-        let hit = changed
+        let hit = asked
+            .paths
             .iter()
-            .find(|p| **p == anchor || leep_core::coord::ancestors(p).contains(&anchor));
+            .find(|p| p.as_str() == anchor || ancestors(p).contains(&anchor));
         if let Some(p) = hit {
-            if !on.contains(p) {
+            if !on.contains(&p.as_str()) {
                 on.push(p);
             }
         }
     }
     on.sort_unstable();
-    let count = plural(notes.len(), "note");
+    let count = plural(asked.notes.len(), "note");
+    let files = if asked.paths.len() < asked.of {
+        format!(
+            "on the first {} of {} changed files",
+            asked.paths.len(),
+            asked.of
+        )
+    } else {
+        "on changed files".to_string()
+    };
     Some(match on.as_slice() {
-        [one] => format!("{count} on changed files: leep note list {one}"),
-        [] => format!("{count} on changed files: leep note list PATH"),
+        [one] => format!("{count} {files}: leep note list {}", shell_word(one)),
+        [] => format!("{count} {files}: leep note list PATH"),
         some => {
             let shown = some.iter().take(3).copied().collect::<Vec<_>>().join(", ");
             let more = match some.len().saturating_sub(3) {
                 0 => String::new(),
                 n => format!(" and {n} more"),
             };
-            format!("{count} on changed files ({shown}{more}): leep note list PATH")
+            format!("{count} {files} ({shown}{more}): leep note list PATH")
         }
     })
 }
@@ -295,7 +358,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                 _ => None,
             },
             renames,
-            notes: notes.iter().map(StatusNote::from).collect(),
+            notes: notes.notes.iter().map(StatusNote::from).collect(),
         })?;
         return Ok(0);
     }
@@ -390,7 +453,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         };
         outln!("{}{note}", paint_letter(&line));
     }
-    if let Some(line) = notes_line(&st, &notes) {
+    if let Some(line) = notes_line(&notes) {
         outln!("{line}");
     }
     if st.has_conflicts() {
@@ -429,5 +492,48 @@ fn paint_letter(line: &str) -> String {
             format!("{}{}", crate::term::letter(c), &line[1..])
         }
         _ => line.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notes_paths_stay_under_both_caps() {
+        let many: Vec<String> = (0..150).map(|i| format!("f{i:03}")).collect();
+        let a = notes_paths(many.iter().map(String::as_str));
+        assert_eq!((a.paths.len(), a.of), (MAX_NOTE_FILTER_PATHS, 150));
+        assert_eq!(a.paths[0], "f000");
+
+        // 40 files 60 directories deep, each in its own tree: 61 anchors
+        // apiece, so 33 fit under 2,048.
+        let deep: Vec<String> = (0..40)
+            .map(|i| format!("{}/f", vec![format!("d{i}"); 60].join("/")))
+            .collect();
+        let a = notes_paths(deep.iter().map(String::as_str));
+        assert_eq!((a.paths.len(), a.of), (33, 40));
+        let filter = leep_core::coord::NoteFilter {
+            paths: a.paths.clone(),
+            ..Default::default()
+        };
+        assert!(filter.path_anchors().len() <= MAX_NOTE_FILTER_ANCHORS);
+        filter.check().unwrap();
+    }
+
+    #[test]
+    fn notes_paths_are_normalized_like_the_server() {
+        let a = notes_paths([" a.rs", "a.rs", "./b/c/", ""].into_iter());
+        assert_eq!(a.paths, ["a.rs", "b/c"]);
+        assert_eq!(a.of, 2);
+    }
+
+    #[test]
+    fn shell_words_paste_safely() {
+        assert_eq!(shell_word("src/a_b-1.rs"), "src/a_b-1.rs");
+        assert_eq!(shell_word("my file.rs"), "'my file.rs'");
+        assert_eq!(shell_word("$(rm -rf x)"), "'$(rm -rf x)'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+        assert_eq!(shell_word("-x"), "'-x'");
     }
 }

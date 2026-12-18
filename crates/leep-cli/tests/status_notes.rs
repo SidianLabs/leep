@@ -164,7 +164,8 @@ fn status_shows_no_notes_from_an_older_server_asked_about_two_paths() {
     assert!(!out.contains("notes on changed files"), "{out}");
 }
 
-/// A server slower than 2 s costs status those 2 s and nothing else.
+/// A server slower than 2 s costs status those 2 s and nothing else: one
+/// request, given up on at the bound, and no line.
 #[test]
 fn status_does_not_wait_long_for_notes() {
     let leep = Leep::new();
@@ -174,11 +175,86 @@ fn status_does_not_wait_long_for_notes() {
     std::fs::write(wc.path().join("src/a.rs"), "a2\n").unwrap();
     let start = Instant::now();
     let out = leep.ok(wc.path(), &["status"]);
+    let took = start.elapsed();
     assert!(
-        start.elapsed() < Duration::from_secs(15),
+        took >= Duration::from_secs(2) && took < Duration::from_secs(8),
+        "{took:?}"
+    );
+    assert_eq!(note_calls(&mock).len(), 1);
+    assert!(out.contains("M src/a.rs"), "{out}");
+    assert!(!out.contains("notes on changed files"), "{out}");
+}
+
+/// With the server unreachable status still answers, quickly, with no line.
+#[test]
+fn status_shows_no_notes_when_the_server_is_unreachable() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = setup(&leep, &mock);
+    std::fs::write(wc.path().join("src/a.rs"), "a2\n").unwrap();
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let cfg = wc.path().join(".leep/config.json");
+    let mut c: serde_json::Value = serde_json::from_slice(&std::fs::read(&cfg).unwrap()).unwrap();
+    c["server"] = format!("http://127.0.0.1:{closed}").into();
+    std::fs::write(&cfg, serde_json::to_vec(&c).unwrap()).unwrap();
+    let start = Instant::now();
+    let out = leep.ok(wc.path(), &["status"]);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
         "{:?}",
         start.elapsed()
     );
     assert!(out.contains("M src/a.rs"), "{out}");
-    assert!(!out.contains("notes on changed files"), "{out}");
+    assert!(!out.contains("notes on"), "{out}");
+    assert!(note_calls(&mock).is_empty());
+}
+
+/// Past three files the line counts the rest; a name a shell would split
+/// or expand is quoted in the hint.
+#[test]
+fn status_names_three_files_and_quotes_odd_names() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let names = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"];
+    let mut files: Vec<(&str, &str, FileKind)> = names
+        .iter()
+        .map(|n| (*n, "x\n", FileKind::Regular))
+        .collect();
+    files.push(("my file.rs", "x\n", FileKind::Regular));
+    files.push(("$(touch pwned).rs", "x\n", FileKind::Regular));
+    mock.seed(None, &files, &[]);
+    let wc = tempfile::tempdir().unwrap();
+    leep.ok(wc.path(), &["--server", &mock.url, "init", "."]);
+    {
+        let mut d = mock.data.lock().unwrap();
+        for n in names {
+            d.notes.push(note(n, "t"));
+        }
+    }
+    for n in names {
+        std::fs::write(wc.path().join(n), "y\n").unwrap();
+    }
+    let out = leep.ok(wc.path(), &["status"]);
+    assert!(
+        out.contains("5 notes on changed files (a.rs, b.rs, c.rs and 2 more): leep note list PATH"),
+        "{out}"
+    );
+
+    for odd in ["my file.rs", "$(touch pwned).rs"] {
+        let mock = Mock::start();
+        mock.seed(None, &files, &[]);
+        let wc = tempfile::tempdir().unwrap();
+        leep.ok(wc.path(), &["--server", &mock.url, "init", "."]);
+        mock.data.lock().unwrap().notes.push(note(odd, "t"));
+        std::fs::write(wc.path().join(odd), "y\n").unwrap();
+        let out = leep.ok(wc.path(), &["status"]);
+        assert!(
+            out.contains(&format!("1 note on changed files: leep note list '{odd}'")),
+            "{out}"
+        );
+        assert!(!wc.path().join("pwned").exists());
+    }
 }

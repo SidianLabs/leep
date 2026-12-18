@@ -1821,12 +1821,16 @@ async fn list_notes(
     State(s): State<Shared>,
     Query(pairs): Query<Vec<(String, String)>>,
 ) -> Resp<NotesResponse> {
-    let delay = s.lock().unwrap().notes_delay;
+    // Counted on arrival, so a request the client gave up on still shows.
+    let delay = {
+        let mut d = s.lock().unwrap();
+        d.note_query_pairs.push(pairs.clone());
+        d.notes_delay
+    };
     if let Some(d) = delay {
         tokio::time::sleep(d).await;
     }
     let mut d = s.lock().unwrap();
-    d.note_query_pairs.push(pairs.clone());
     let paths: Vec<String> = pairs
         .iter()
         .filter(|(k, _)| k == "path")

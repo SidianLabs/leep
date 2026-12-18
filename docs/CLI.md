@@ -914,19 +914,32 @@ private review refs (ADR 0130) replace.
 ## Notes on changed files
 
 When the working copy has changes, `leep status` asks the server once,
-with every changed path (the first 100), for the open notes on those files
-and the directories above them (ADR 0098), and prints one line:
+with the changed paths, for the open notes on those files and the
+directories above them (ADR 0098), and prints one line:
 `2 notes on changed files: leep note list src/a.rs`, or with notes on
-several changed files `5 notes on changed files (docs/c.md, src/a.rs and 1
-more): leep note list PATH`. It names only your changed paths, never a
-note's text. `leep --json status` carries
+several changed files `5 notes on changed files (a.rs, b.rs, c.rs and 2
+more): leep note list PATH`. It names at most three files and only your
+changed paths, never a note's text. A name with anything but letters,
+digits and `/._-+,:@%=` is single-quoted, so the hint can be pasted:
+`leep note list 'my file.rs'`. `leep --json status` carries
 `notes: [{id, path, kind, trust, stale, endorsed}]`, `path` being the
 note's own anchor, with no title or body. Staleness is judged at the
-base. Status waits at most 2 s for this, and shows nothing about notes
-when the server is offline, slow, refuses, or is older than repeated
-`path` parameters (it refuses two or more with a 400, so status never
-counts the notes on one path as all of them). Status still lists the
-changes and exits as before.
+base.
+
+Paths are sent as the server reads them, with surrounding spaces and a
+leading `./` dropped, so a file named ` a.rs` shows the notes on `a.rs`.
+One request takes at most 100 paths and 2,048 anchors (the paths and the
+directories above them); past either, status asks about the first changed
+paths in sorted order that fit and says so:
+`3 notes on the first 100 of 140 changed files: ...`.
+
+The notes add at most 2 s to status: it gives up on them then and prints
+no line. It also shows nothing about notes when the server is unreachable,
+refuses, or is older than repeated `path` parameters (it refuses two or
+more with a 400, so status never counts the notes on one path as all of
+them). Status still lists the changes and exits as before. Its other
+server lookups (the base against the target ref, below) use the client's
+usual request timeout.
 
 ## The base against the target ref
 
