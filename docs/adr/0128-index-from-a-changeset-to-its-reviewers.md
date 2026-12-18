@@ -141,8 +141,9 @@ extra read, and at the most 64 names for 256 changesets is 16,384 hashes, about
 2.4 ms; with none it is nothing. Running the command again gives a row to those
 whose changeset is back and takes them off the list.
 
-With more than 64 the command writes no marker and lists them. The store stays
-correct on the old lookup, at today's cost. The operator either restores the
+With more than 64 the command writes no marker, lists the first 64 by key
+and counts the rest. The index rows it wrote stay, unused without the marker.
+The store stays correct on the old lookup, at today's cost. The operator either restores the
 missing changesets and runs it again, or runs `--undo`, so that older servers
 are not locked out for nothing. There is no tool that deletes a review, and this
 ADR does not add one.

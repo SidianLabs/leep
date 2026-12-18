@@ -1037,11 +1037,15 @@ and on SQLite cannot store a commit either. Keep this version installed until
 `leep-server index-reviews --undo` has run: that is the only way back to an
 older version.
 
-It exits 1 and leaves the store as it was when it cannot finish:
+It exits 1 when it cannot finish. Then the completeness marker, the store
+feature and the guard against older servers are as they were before the run
+(one left by an earlier interrupted run stays), and the index rows it wrote
+stay; nothing reads them without the marker. Fix the cause and run it again,
+or run `--undo`. The causes:
 
 - The database is neither Postgres nor SQLite, so it cannot refuse an older
   server's review: stop every older server, then run it with
-  `--old-servers-stopped`.
+  `--old-servers-stopped`. Nothing was written.
 - More than 64 reviews are of changesets that are no longer stored: restore
   those changesets from a backup and run it again, or leave it; lands then go
   on looking every reviewer up.

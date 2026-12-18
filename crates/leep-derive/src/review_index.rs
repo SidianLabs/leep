@@ -9,7 +9,7 @@ use futures_util::stream::{self, StreamExt, TryStreamExt};
 use leep_core::review::{review_key, Review, REVIEW_KIND};
 use leep_core::review_index::{
     before_range, complete_key, in_range, index_key, review_hash, Complete, Orphan, Posted,
-    ReviewRef, REVIEW_INDEX_COMPLETE_KIND, REVIEW_INDEX_KIND,
+    ReviewRef, MAX_ORPHANS, REVIEW_INDEX_COMPLETE_KIND, REVIEW_INDEX_KIND,
 };
 use leep_core::{ChangesetId, Hash, Result};
 
@@ -140,7 +140,10 @@ impl Repo {
                     Ok(r) => {
                         left.entry(r.reviewer).or_default().insert(key);
                     }
-                    Err(_) => report.undecodable.push(key),
+                    Err(_) if report.undecodable.len() < MAX_ORPHANS => {
+                        report.undecodable.push(key)
+                    }
+                    Err(_) => report.undecodable_unlisted += 1,
                 }
             }
             if !full {
@@ -158,16 +161,24 @@ impl Repo {
             after = Some(*last);
             self.fill_from(&ids, &mut left, &mut report).await?;
         }
-        report.orphans = left
+        // The first by key, so that a run again lists the same ones.
+        let mut orphans: Vec<(Hash, String)> = left
             .into_iter()
-            .flat_map(|(reviewer, keys)| {
-                keys.into_iter().map(move |review_key| Orphan {
-                    review_key,
-                    reviewer: reviewer.clone(),
-                })
+            .flat_map(|(reviewer, keys)| keys.into_iter().map(move |k| (k, reviewer.clone())))
+            .collect();
+        if orphans.len() > MAX_ORPHANS {
+            orphans.select_nth_unstable_by_key(MAX_ORPHANS, |o| o.0);
+            report.orphans_unlisted = (orphans.len() - MAX_ORPHANS) as u64;
+            orphans.truncate(MAX_ORPHANS);
+        }
+        orphans.sort_unstable_by_key(|o| o.0);
+        report.orphans = orphans
+            .into_iter()
+            .map(|(review_key, reviewer)| Orphan {
+                review_key,
+                reviewer,
             })
             .collect();
-        report.orphans.sort_by_key(|o| o.review_key);
         Ok(report)
     }
 
@@ -290,11 +301,18 @@ pub struct FillReport {
     pub written: u64,
     /// Index rows replaced: about an earlier verdict, or not decoding.
     pub replaced: u64,
-    /// Keys of reviews that do not decode. They name nobody, and no lookup
-    /// counts them.
+    /// Keys of reviews that do not decode, [`MAX_ORPHANS`] at most. They
+    /// name nobody, and no lookup counts them.
     pub undecodable: Vec<Hash>,
-    /// Reviews of changesets that are not stored, in key order.
+    /// Undecodable reviews beyond those in `undecodable`.
+    pub undecodable_unlisted: u64,
+    /// Reviews of changesets that are not stored, the first
+    /// [`MAX_ORPHANS`] in key order: no more can be marked, and the list is
+    /// printed.
     pub orphans: Vec<Orphan>,
+    /// Reviews of changesets that are not stored, beyond those in `orphans`.
+    /// Not zero means the index cannot be marked complete.
+    pub orphans_unlisted: u64,
 }
 
 /// The reviews in `left` that are of one of `ids`, hashed on every core.
@@ -463,6 +481,7 @@ mod tests {
             replaced: 1,
             undecodable: vec![bad],
             orphans: vec![orphan.clone()],
+            ..FillReport::default()
         };
         assert_eq!(report, want);
         let again = r.fill_review_index(&|_| ()).await.unwrap();
@@ -482,6 +501,33 @@ mod tests {
         // The orphan's changeset is answered for by the marker alone.
         r.mark_review_index_complete(vec![orphan]).await.unwrap();
         assert_eq!(names(&r, gone).await.unwrap(), ["old"]);
+    }
+
+    /// Past the limit the report lists the first by key and counts the rest,
+    /// the same ones on each run.
+    #[tokio::test]
+    async fn past_the_limit_the_report_lists_the_first_and_counts_the_rest() {
+        let r = repo();
+        let extra = 3;
+        let mut gone = Vec::new();
+        for n in 0..MAX_ORPHANS + extra {
+            let id = ChangesetId(Hash::of_blob(format!("gone {n}").as_bytes()));
+            old_review(&r, id, &review("old", Verdict::Approve)).await;
+            let bad = Hash::of_blob(format!("bad {n}").as_bytes());
+            r.meta()
+                .put_derived(REVIEW_KIND, &bad, Bytes::from_static(b"?"))
+                .await
+                .unwrap();
+            gone.push(review_key(id, "old"));
+        }
+        gone.sort();
+        let report = r.fill_review_index(&|_| ()).await.unwrap();
+        let listed: Vec<_> = report.orphans.iter().map(|o| o.review_key).collect();
+        assert_eq!(listed, gone[..MAX_ORPHANS]);
+        assert_eq!(report.orphans_unlisted, extra as u64);
+        assert_eq!(report.undecodable.len(), MAX_ORPHANS);
+        assert_eq!(report.undecodable_unlisted, extra as u64);
+        assert_eq!(r.fill_review_index(&|_| ()).await.unwrap(), report);
     }
 
     /// The hashing on several threads finds what one finds.

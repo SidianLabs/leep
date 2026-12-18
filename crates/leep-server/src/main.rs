@@ -1033,8 +1033,9 @@ enum Cmd {
     /// --blobs). Once, after every server is upgraded: from then on an older
     /// server cannot post a review here, and on SQLite cannot write at all.
     /// Safe beside servers of this version, and safe to repeat. Exit status
-    /// 0 done, 1 not complete and the store left as it was, 2 could not run
-    /// (run it again, or --undo).
+    /// 0 done; 1 not complete (index rows written stay, unused; marker,
+    /// feature and guard as before this run); 2 could not run. After 1 or 2:
+    /// run it again, or --undo.
     IndexReviews(index_reviews_cli::IndexReviewsArgs),
 }
 

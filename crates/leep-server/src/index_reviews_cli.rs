@@ -2,9 +2,10 @@
 //! index row, then let decisions trust the index. `--undo` goes back to what
 //! older servers can share.
 //!
-//! Exit codes: 0 done, 1 the index cannot be trusted yet and the store was
-//! left as it was, 2 could not run (the feature may be recorded and the guard
-//! set: run it again, or `--undo`).
+//! Exit codes: 0 done; 1 the index cannot be trusted yet (any index rows
+//! written stay, unused without the marker; marker, feature and guard are as
+//! before this run); 2 could not run (the feature may be recorded and the
+//! guard set). After 1 or 2: run it again, or `--undo`.
 
 use std::sync::atomic::Ordering;
 
@@ -117,9 +118,10 @@ async fn run(
     let had_feature = feature.has().await?;
     feature.add().await?;
     let report = index(repo).await?;
-    if report.orphans.len() > MAX_ORPHANS {
-        // Back to how the store was, unless an earlier run made the index
-        // complete: its marker, guard and feature stay.
+    if report.orphans_unlisted > 0 {
+        // Marker, guard and feature back to how this run found them: an
+        // earlier run's stay. The rows written stay too; without the marker
+        // nothing reads them.
         if repo.review_index_complete().await?.is_none() {
             if guard == WriteGuard::Unset {
                 repo.meta().set_write_guard(REVIEW_KIND, false).await?;
@@ -130,9 +132,12 @@ async fn run(
         }
         eprintln!(
             "index-reviews: {} reviews are of changesets that are not stored, and at most \
-             {MAX_ORPHANS} can be kept apart, so decisions go on looking every reviewer up and \
-             the store is left as it was. Restore those changesets and run this again",
-            report.orphans.len()
+             {MAX_ORPHANS} can be kept apart, so the index is not marked complete and decisions \
+             go on looking every reviewer up. The index rows written stay, unused; the store \
+             feature and the guard against older servers are as they were before this run. \
+             Restore those changesets and run this again, or run it with --undo to go back to \
+             what older servers can share",
+            report.orphans.len() as u64 + report.orphans_unlisted
         );
         return Ok(EXIT_NOT_TRUSTED);
     }
@@ -166,11 +171,23 @@ fn print_fill(r: &FillReport) {
     for key in &r.undecodable {
         outln!("  skipped {REVIEW_KIND} {key}: it does not decode, and counts for nobody");
     }
+    if r.undecodable_unlisted > 0 {
+        outln!(
+            "  and {} more {REVIEW_KIND} row(s) that do not decode",
+            r.undecodable_unlisted
+        );
+    }
     for o in &r.orphans {
         outln!(
             "  {REVIEW_KIND} {} by {} is of a changeset that is not stored",
             o.review_key,
             o.reviewer
+        );
+    }
+    if r.orphans_unlisted > 0 {
+        outln!(
+            "  and {} more review(s) of changesets that are not stored",
+            r.orphans_unlisted
         );
     }
 }
@@ -258,15 +275,42 @@ mod tests {
         assert!(repo.review_index_complete().await.unwrap().is_some());
     }
 
-    /// Too many reviews of changesets that are not stored: the store is left
-    /// as it was, the rows it wrote aside, which nothing trusts.
-    #[tokio::test]
-    async fn past_the_orphan_limit_the_store_is_left_as_it_was() {
-        let repo = unindexed().await;
-        for n in 0..=MAX_ORPHANS {
+    /// One stored changeset with a review, and `n` reviews of changesets that
+    /// are not.
+    async fn with_orphans(repo: &Repo, n: usize) -> ChangesetId {
+        let cs = leep_core::Changeset {
+            parents: vec![],
+            author: "t".into(),
+            timestamp: 0,
+            message: "kept".into(),
+            changes: Default::default(),
+            extra: Default::default(),
+        };
+        let kept = repo.create_changeset(cs).await.unwrap();
+        old_review(&**repo.meta(), kept).await;
+        for n in 0..n {
             let gone = ChangesetId(Hash::of_blob(format!("gone {n}").as_bytes()));
             old_review(&**repo.meta(), gone).await;
         }
+        kept
+    }
+
+    async fn index_rows(repo: &Repo) -> usize {
+        let kind = leep_core::review_index::REVIEW_INDEX_KIND;
+        repo.meta()
+            .list_derived(kind, None, 1000)
+            .await
+            .unwrap()
+            .len()
+    }
+
+    /// Too many reviews of changesets that are not stored: the rows written
+    /// stay, unused without the marker; the guard and feature go back to how
+    /// the run found them.
+    #[tokio::test]
+    async fn past_the_orphan_limit_only_index_rows_are_left() {
+        let repo = unindexed().await;
+        with_orphans(&repo, MAX_ORPHANS + 1).await;
         let feature = Recorded::default();
         assert_eq!(
             run(&repo, &feature, false, false).await.unwrap(),
@@ -278,6 +322,7 @@ mod tests {
             repo.meta().write_guard(REVIEW_KIND).await.unwrap(),
             WriteGuard::Unset
         );
+        assert_eq!(index_rows(&repo).await, 1);
         // One fewer is within the limit.
         let one = review_key(
             ChangesetId(Hash::of_blob(format!("gone {MAX_ORPHANS}").as_bytes())),
@@ -291,5 +336,36 @@ mod tests {
         assert!(feature.has().await.unwrap());
         let complete = repo.review_index_complete().await.unwrap().unwrap();
         assert_eq!(complete.orphans.len(), MAX_ORPHANS);
+    }
+
+    /// The feature and guard an interrupted run left stay when this run
+    /// cannot finish, as its message says; `--undo` clears them.
+    #[tokio::test]
+    async fn past_the_orphan_limit_an_earlier_runs_feature_and_guard_stay() {
+        let repo = unindexed().await;
+        with_orphans(&repo, MAX_ORPHANS + 1).await;
+        let feature = Recorded::default();
+        feature.add().await.unwrap();
+        repo.meta()
+            .set_write_guard(REVIEW_KIND, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            run(&repo, &feature, false, false).await.unwrap(),
+            EXIT_NOT_TRUSTED
+        );
+        assert!(feature.has().await.unwrap());
+        assert_eq!(
+            repo.meta().write_guard(REVIEW_KIND).await.unwrap(),
+            WriteGuard::Set
+        );
+        assert!(repo.review_index_complete().await.unwrap().is_none());
+
+        assert_eq!(run(&repo, &feature, true, false).await.unwrap(), EXIT_DONE);
+        assert!(!feature.has().await.unwrap());
+        assert_eq!(
+            repo.meta().write_guard(REVIEW_KIND).await.unwrap(),
+            WriteGuard::Unset
+        );
     }
 }
