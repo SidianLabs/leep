@@ -1146,7 +1146,10 @@ impl PostgresMetaStore {
 /// What sets or removes the write guard `name` of `kind`: each statement
 /// with the lock it may wait for, for [`guard_lock_error`].
 pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> [(&'static str, String); 2] {
-    let on_derived = "its lock on `derived`, behind a long write";
+    // CREATE TRIGGER waits for writers of `derived`, DROP TRIGGER for any
+    // transaction that uses it, a read included.
+    let on_create = "its lock on `derived`, behind a long write";
+    let on_drop = "its lock on `derived`, behind a long transaction that uses it";
     let on_function = "the lock on its trigger function, held by another change to it";
     if on {
         // The kind and the name are constants of this binary.
@@ -1159,7 +1162,7 @@ pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> [(&'static str, Str
                      USING HINT = 'upgrade this server (ADR 0128)'; \
                  END IF; RETURN NEW; END $$"
             )),
-            (on_derived, format!(
+            (on_create, format!(
                 "CREATE OR REPLACE TRIGGER leep_guard_{name} \
                  BEFORE INSERT OR UPDATE ON derived FOR EACH ROW \
                  WHEN (NEW.kind = '{kind}') EXECUTE FUNCTION leep_guard_{name}()"
@@ -1168,7 +1171,7 @@ pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> [(&'static str, Str
     } else {
         [
             (
-                on_derived,
+                on_drop,
                 format!("DROP TRIGGER IF EXISTS leep_guard_{name} ON derived"),
             ),
             (
@@ -1180,7 +1183,8 @@ pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> [(&'static str, Str
 }
 
 /// How long setting or removing a write guard waits for each of its locks
-/// (the guard lock, then `derived` behind long writes) before it gives up.
+/// (the guard lock, then `derived`: behind long writes to set it, behind any
+/// long transaction on it to remove it) before it gives up.
 pub(crate) const GUARD_LOCK_TIMEOUT: &str = "5s";
 
 /// `waited_for` names the lock, as the two waits have different causes.
