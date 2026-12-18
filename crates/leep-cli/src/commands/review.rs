@@ -600,6 +600,13 @@ fn origin_line(id: ChangesetId, o: &OriginStatus) -> String {
     }
     if o.carried {
         line.push_str("; carried");
+        // When nothing carries, the reason already names them.
+        for n in &o.not_counted {
+            line.push_str(&format!(
+                "; approval by {} does not count here: {}",
+                n.reviewer, n.reason
+            ));
+        }
         return line;
     }
     // A reason beside `differs` says why the path does not carry (an
@@ -1102,6 +1109,7 @@ mod tests {
             carried,
             differs: differs.iter().map(|p| RepoPath::new(*p).unwrap()).collect(),
             reason: reason.map(String::from),
+            not_counted: Vec::new(),
         };
         let resp = ReviewStatusResponse {
             changeset: id(),

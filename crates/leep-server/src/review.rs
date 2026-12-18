@@ -29,7 +29,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use leep_core::api::{
-    OriginReview, OriginStatus, PathReview, ReviewEntry, ReviewStatusResponse, ReviewsResponse,
+    NotCounted, OriginReview, OriginStatus, PathReview, ReviewEntry, ReviewStatusResponse,
+    ReviewsResponse,
 };
 use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::review::{Review, ReviewSource, Verdict, NEEDS_REVIEW_MARKER};
@@ -583,6 +584,13 @@ impl ReviewService {
                     carried,
                     differs,
                     reason,
+                    not_counted: not_counted
+                        .iter()
+                        .map(|(who, why)| NotCounted {
+                            reviewer: who.clone(),
+                            reason: why.clone(),
+                        })
+                        .collect(),
                 });
             }
             // An empty set reproduces nothing a verdict could count on.
@@ -814,16 +822,33 @@ impl RequireReview {
     }
 }
 
-fn blocker_text(id: ChangesetId, p: &leep_derive::review::PathStatus) -> String {
+/// Approvals set aside (ADR 0085 rule 4) are named when a path still needs
+/// one: without them the refusal reads as if the approval were lost.
+fn blocker_text(
+    id: ChangesetId,
+    p: &leep_derive::review::PathStatus,
+    origins: &[OriginStatus],
+) -> String {
     let why = match p.rule {
         PathRule::Rejected => format!("rejected by {}", p.rejected_by.join(", ")),
         _ if p.owners.is_empty() => "needs approval from any reviewer".to_string(),
         _ => format!("needs approval from one of [{}]", p.owners.join(", ")),
     };
-    format!(
+    let mut text = format!(
         "changeset {id} {NEEDS_REVIEW_MARKER}: path {} {why}",
         p.path
-    )
+    );
+    if p.rule != PathRule::Rejected {
+        for o in origins {
+            for n in &o.not_counted {
+                text.push_str(&format!(
+                    "; the approval by {:?} of {} does not count here: {}",
+                    n.reviewer, o.from, n.reason
+                ));
+            }
+        }
+    }
+    text
 }
 
 #[async_trait]
@@ -855,9 +880,17 @@ impl LandPolicy for RequireReview {
                 tracing::info!(%id, target_ref, "land refused: bad OWNERS line");
                 return Err(Error::Policy(why));
             }
+            let mut origins = Vec::new();
             let (review, unread) = self
                 .service
-                .judge(repo, *id, target_ref, &mut owners, &mut seen, None)
+                .judge(
+                    repo,
+                    *id,
+                    target_ref,
+                    &mut owners,
+                    &mut seen,
+                    Some(&mut origins),
+                )
                 .await?;
             // Coded `invalid`, not `needs_review`: asking for a review, which
             // is what clients do with that code, cannot help here.
@@ -867,7 +900,7 @@ impl LandPolicy for RequireReview {
             }
             if let Some(p) = review.first_blocker() {
                 tracing::info!(%id, target_ref, path = %p.path, "land refused: needs review");
-                return Err(Error::Policy(blocker_text(*id, p)));
+                return Err(Error::Policy(blocker_text(*id, p, &origins)));
             }
         }
         Ok(())

@@ -428,12 +428,24 @@ async fn a_carried_approval_is_judged_against_the_changeset_it_carries_to() {
         let x = api.create(&[main], "other", "a", "1\n", None).await;
         ok(&api.review(x, "orch", Verdict::Approve).await);
         let y = api.create(&[main], "orch/w1", "a", "1\n", Some(x)).await;
-        needs_review(&api.land(y, "orch/w1").await, "needs approval");
+        let r = api.land(y, "orch/w1").await;
+        needs_review(&r, "needs approval");
+        // The refusal names the approval that did not count, and why.
+        needs_review(
+            &r,
+            &format!(r#"the approval by "orch" of {x} does not count here"#),
+        );
         assert_eq!(api.repo.meta().get_ref("main").await.unwrap(), Some(main));
         let status = api.status(y).await;
         assert!(!status.approved);
         let origin = &status.origins[0];
         assert!(!origin.carried && origin.reviews.is_empty(), "{origin:?}");
+        assert_eq!(origin.not_counted.len(), 1, "{origin:?}");
+        assert_eq!(origin.not_counted[0].reviewer, "orch");
+        assert!(
+            origin.not_counted[0].reason.contains(REVIEW_LINEAGE_MARKER),
+            "{origin:?}"
+        );
         let why = origin.reason.as_deref().unwrap_or_default();
         assert!(
             why.contains(r#"approval by "orch" does not count here"#),
@@ -447,6 +459,37 @@ async fn a_carried_approval_is_judged_against_the_changeset_it_carries_to() {
         ok(&api.review(x, "orchid", Verdict::Approve).await);
         ok(&api.land(y, "orch/w1").await);
     }
+}
+
+/// Beside an approval that carries, one set aside is still listed with
+/// its reason, and a rejection names no set-aside approval.
+#[tokio::test]
+async fn an_origin_that_carries_lists_the_approvals_set_aside() {
+    let api = Api::new(r#"{ "refs": ["main"] }"#).await;
+    let main = api.repo.meta().get_ref("main").await.unwrap().unwrap();
+    let x = api.create(&[main], "other", "a", "1\n", None).await;
+    ok(&api.review(x, "orch", Verdict::Approve).await);
+    ok(&api.review(x, "orchid", Verdict::Approve).await);
+    let y = api.create(&[main], "orch/w1", "a", "1\n", Some(x)).await;
+    let status = api.status(y).await;
+    let origin = &status.origins[0];
+    assert!(origin.carried, "{origin:?}");
+    let listed: Vec<&str> = origin.reviews.iter().map(|r| r.reviewer.as_str()).collect();
+    assert_eq!(listed, ["orchid"]);
+    let set_aside: Vec<&str> = origin
+        .not_counted
+        .iter()
+        .map(|n| n.reviewer.as_str())
+        .collect();
+    assert_eq!(set_aside, ["orch"]);
+    ok(&api.review(x, "orchid", Verdict::Reject).await);
+    let r = api.land(y, "orch/w1").await;
+    needs_review(&r, "rejected by orchid");
+    assert!(
+        !r.error().error.contains("does not count"),
+        "{}",
+        r.error().error
+    );
 }
 
 /// A sibling's carried approval counts only where the policy leaves
