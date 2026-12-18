@@ -79,8 +79,10 @@ The pieces, for running part of it:
   then stops and deletes it: `scripts/test-postgres.sh cargo test -p
   leep-meta`. With no command it starts one, prints the `export` line and
   how to stop it. Any Postgres 14+ you can create databases on works too:
-  `LEEP_TEST_POSTGRES_URL=postgres://user:pass@host:5432/postgres`. The tests
-  make and drop their own schemas and databases. Set
+  `LEEP_TEST_POSTGRES_URL=postgres://user:pass@host:5432/postgres`. Give it
+  `max_connections` of 500: with the default of 100, 8 cores open more than
+  that, and tests fail with "pool timed out while waiting for an open
+  connection". The tests make and drop their own schemas and databases. Set
   `LEEP_TEST_REQUIRE_POSTGRES=1` to make a missing URL fail the Postgres
   tests instead of skipping them (`scripts/test-all.sh` does).
 - **End-to-end tests:** `cargo test -p leep-e2e` works on its own: before
