@@ -1689,6 +1689,15 @@ A failed migration rolls back completely and leaves the database as it was;
 fix the cause and run `migrate` again. Fresh SQLite and Postgres databases
 need no setup: the first server creates them at the current version.
 
+**Squash claims (ADR 0129).** Upgrade every server of a store before agents
+use a `leep` that sends claims (`leep land --squash` from the release with
+ADR 0129). A claim that reaches an older server is ignored: it stores the
+squash without a `squash-of-v1` row, and the row can never be added later.
+The CLI still lands the squash and says so on stderr (`note: the server does
+not record what a squash holds, ...`). Merges do not read the rows yet; once
+they do, a branch made on such a squash merges against the squash's parent,
+as every branch does today.
+
 **Migration 5 (land ids, ADR 0057) on a large Postgres.** The migration adds
 two nullable columns to `ref_log` (instant) and builds a unique index on it,
 which holds a `SHARE` lock on `ref_log` for the whole build: no ref moves,

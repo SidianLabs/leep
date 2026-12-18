@@ -993,6 +993,21 @@ async fn attestations_and_bookkeeping_rows_are_checked_for_structure() {
     put_row(&w, DELEGATED_REVIEWER_KIND, &key, good.encode()).await;
     put_row(&w, DELEGATED_REVIEWER_KIND, &review_key, good.encode()).await;
     put_row(&w, DELEGATED_ANCESTORS_KIND, &key, vec![0xFF]).await;
+    // What a squash holds (ADR 0129): a good row, one that does not decode,
+    // one whose list does not start with its tip, and one that lists an id
+    // twice.
+    use leep_core::squash_of::{SquashOf, SQUASH_OF_KIND};
+    let squash = |holds: Vec<ChangesetId>| SquashOf { tip: w.copy, holds }.encode();
+    put_row(&w, SQUASH_OF_KIND, &w.copy.0, squash(vec![w.copy])).await;
+    put_row(&w, SQUASH_OF_KIND, &sig_key, vec![0xFF]).await;
+    put_row(&w, SQUASH_OF_KIND, &claim_key, squash(vec![])).await;
+    put_row(
+        &w,
+        SQUASH_OF_KIND,
+        &review_key,
+        squash(vec![w.copy, w.copy]),
+    )
+    .await;
     let r = run_verify(&w, &VerifyOptions::default()).await;
     let mut got: Vec<_> = r
         .problems
@@ -1010,6 +1025,9 @@ async fn attestations_and_bookkeeping_rows_are_checked_for_structure() {
             ("bad_attestation", "delegated-reviewer-v1".to_string()),
             ("bad_attestation", "review-v1".to_string()),
             ("bad_attestation", "signature-v1".to_string()),
+            ("bad_attestation", "squash-of-v1".to_string()),
+            ("bad_attestation", "squash-of-v1".to_string()),
+            ("bad_attestation", "squash-of-v1".to_string()),
             ("bad_gc_row", "blob-claim-v1".to_string()),
             ("bad_rebased_origin", "rebased-origin-v1".to_string()),
         ]

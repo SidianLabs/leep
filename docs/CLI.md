@@ -811,6 +811,14 @@ if no file differs.
 - **Reviews do not carry over.** The changeset is new, and it does not name
   the ones it replaces. On a ref that requires reviews, have the squash
   itself approved; the refusal prints its id.
+- **What the squash holds is recorded.** The changeset is sent with the
+  claim that it is a squash of the branch's head (ADR 0129). The server
+  checks it (the same tree, its parent in the head's history, at most 1,000
+  changesets held) and keeps it beside the changeset, and beside the copy a
+  rebase makes of it. A server that refuses the claim, or does not know
+  claims, still gets the squash, with a note on stderr (also under
+  `--json`): a branch made on the squashed one may then conflict with the
+  squash when it merges the target.
 
 `--json` adds `squashed: {ref, head, changeset}` to the land's answer.
 

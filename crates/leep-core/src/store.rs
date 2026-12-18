@@ -1034,7 +1034,10 @@ pub trait MetaStore: Send + Sync + 'static {
     /// in the same atomic step: never for a changeset that was already
     /// stored, and for exactly one of several concurrent calls. Returns
     /// whether it inserted. Rows that record who first stored a changeset
-    /// (ADR 0086) depend on that.
+    /// (ADR 0086) depend on that. A row the inserting write finds under an
+    /// `if_new` row's kind and key was left by a deleted changeset, and is
+    /// replaced; the row of a stored changeset never changes, since no write
+    /// inserts it again.
     ///
     /// Every backend must implement this. The default cannot tell whether it
     /// inserted, so it refuses `if_new` rows instead of dropping them; with
@@ -1072,6 +1075,32 @@ pub trait MetaStore: Send + Sync + 'static {
             self.put_changeset(cs).await?;
         }
         self.put_derived_many(rows).await
+    }
+
+    /// [`put_changesets_with_derived`](Self::put_changesets_with_derived),
+    /// also writing each `if_new` row when this call is the one that inserted
+    /// the changeset it is paired with, in the same atomic step, as
+    /// [`put_changeset_with_derived_if_new`](Self::put_changeset_with_derived_if_new)
+    /// does for one, under the same rule. Returns the ids it inserted. An `if_new` row paired with an id that is not in
+    /// `changesets` is dropped. A rebased copy that a land batch stores gets
+    /// rows that hold only for a first store (ADR 0129).
+    ///
+    /// Every backend must implement this. The default refuses `if_new` rows
+    /// rather than drop them; with none it writes as the plain call does and
+    /// returns no ids.
+    async fn put_changesets_with_derived_if_new(
+        &self,
+        changesets: &[Changeset],
+        rows: &[DerivedRow],
+        if_new: &[(ChangesetId, DerivedRow)],
+    ) -> Result<Vec<ChangesetId>> {
+        if !if_new.is_empty() {
+            return Err(Error::Other(
+                "this metadata store cannot write rows only for changesets it inserts".into(),
+            ));
+        }
+        self.put_changesets_with_derived(changesets, rows).await?;
+        Ok(Vec::new())
     }
 
     /// Whether the lease methods below work. Without them every land is
