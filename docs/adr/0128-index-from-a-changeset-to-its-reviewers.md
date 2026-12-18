@@ -43,9 +43,10 @@ was posted with, so a decision can use it:
 
 - `Unknown`: the row does not say;
 - `Listed`: a tokens-file entry, for itself or for another reviewer;
-- `Signed { jti: String, expires: i64, ancestors: Vec<String> }`: a delegated
-  identity (ADR 0119), with the token's id and expiry and the ids of the tokens
-  above it, root first.
+- `Signed { jti: String, expires: i64, ancestors: Vec<String> }`: a signed
+  token (ADR 0117), a login's or a delegated identity's (ADR 0119), with the
+  token's id and expiry and the ids of the tokens above it, root first (none
+  for a login).
 
 This ADR only records it. Decisions judge a verdict as ADR 0119 says.
 
@@ -145,7 +146,10 @@ new reviews.
 already: each is recorded just before the first row that needs it, none when the
 store is created (ADR 0055, 0103, 0104). So a fresh store can still be opened by
 an older server. The install steps in `docs/DEPLOY.md` include `index-reviews`,
-which is instant on an empty store.
+which is instant on an empty store and records the feature. Until it runs, a
+server of this version already writes each new review's index row, without the
+feature: the rows are not trusted without the marker, which only
+`index-reviews` writes after the feature.
 
 **The in-memory store** (`leep_core::memory`) starts with the marker and answers
 that its guard is set: no older process can write to it, so it needs none. Tests
@@ -268,15 +272,27 @@ backends that can be restored into have a guard.
   too. Only `--full` can find a missing row: a review row alone does not say
   its changeset. A review of a changeset that is not stored must be in the
   marker's list. Rows that do not decode, or whose key is not the one their
-  value makes, are errors in either mode. One whose `review` is not the hash of
-  the stored review is counted, not an error.
+  value makes, are errors in either mode, and so is a row whose review is not
+  stored (`stale_review_index`): both backends write a row and its review in
+  one transaction, and nothing removes a review. Such a row only costs a read.
+  One whose `review` is not the hash of the stored review is counted, not an
+  error.
 - `index-reviews` can be run again at any time and adds what is missing.
-- `repair drop --kind review-by-changeset-v1` removes the marker first. It is
-  refused for the marker alone, since `--undo` does that.
+  `repair` writes no index row: `repair drop --kind review-by-changeset-v1`
+  removes the marker first, then the rows, and `index-reviews` writes them
+  again. Each verify message names the one to run. `drop` is refused for the
+  marker alone, since `--undo` does that.
 - `gc` keeps every changeset that has a review, and no clean-up removes a
   `review-v1` row: the one for expired reviewers (ADR 0119) removes their
   roster rows only. So an index row always has its review, and nothing has to
   find index rows to remove.
+- The kind is not one of the sweep's per-changeset kinds
+  (`PER_CHANGESET_KINDS`), on purpose. `delete_changesets` and the tombstone
+  pass delete those rows under the changeset's id, and an index row's key is a
+  part of the id followed by a part of the review's key, so the list could not
+  reach it. Nor does it need to: the sweep never deletes a changeset that has a
+  review (ADR 0059 root 4), and an index row whose review is gone is reported by
+  `verify` (above).
 
 ## Consequences
 - A decision's cost follows the reviews that exist, not the reviewers who

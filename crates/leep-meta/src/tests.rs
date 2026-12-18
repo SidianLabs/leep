@@ -801,7 +801,8 @@ async fn postgres_write_guard() {
     );
     s.set_write_guard(kind, false).await.unwrap();
 
-    // A disabled trigger is removed too, so an ENABLE cannot arm it again.
+    // A disabled trigger is removed too, so an ENABLE cannot arm it again,
+    // and so is a function whose trigger is gone.
     s.set_write_guard(kind, true).await.unwrap();
     sqlx::query("ALTER TABLE derived DISABLE TRIGGER leep_guard_review_index")
         .execute(&s.pool)
@@ -817,6 +818,20 @@ async fn postgres_write_guard() {
            AND tgname = 'leep_guard_review_index') \
          + (SELECT COUNT(*) FROM pg_proc WHERE proname = 'leep_guard_review_index' \
            AND pronamespace = current_schema()::regnamespace)",
+    )
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0);
+    s.set_write_guard(kind, true).await.unwrap();
+    sqlx::query("DROP TRIGGER leep_guard_review_index ON derived")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    s.set_write_guard(kind, false).await.unwrap();
+    let left: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pg_proc WHERE proname = 'leep_guard_review_index' \
+         AND pronamespace = current_schema()::regnamespace",
     )
     .fetch_one(&s.pool)
     .await

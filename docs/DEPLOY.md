@@ -198,7 +198,11 @@ exec "$@"
 EOF
 sudo chmod 0755 /usr/local/bin/leep-env
 sudo -u leep leep-env leep-server migrate --status
+sudo -u leep leep-env leep-server index-reviews       # once; lands read only the reviews that exist
 ```
+
+`index-reviews` is instant on a new store; what it does to older servers is
+under [Upgrades](#upgrades).
 
 From a client:
 
@@ -1027,9 +1031,23 @@ sudo -u leep leep-env leep-server index-reviews                       # lands re
 It indexes the reviews by changeset (ADR 0128), so a land's cost no longer grows
 with the number of reviewers. Not running it costs speed only. It is safe
 beside servers of this version and safe to repeat. **From then on older servers
-are locked out**: on Postgres one that is still running cannot post a review,
-on SQLite it cannot store a commit either, and none can start. To go back to an
-older version, first run `leep-server index-reviews --undo`.
+are locked out**: one that checks store features (ADR 0055 and later) refuses to
+start; one still running, or older than that, cannot post a review on Postgres,
+and on SQLite cannot store a commit either. Keep this version installed until
+`leep-server index-reviews --undo` has run: that is the only way back to an
+older version.
+
+It exits 1 and leaves the store as it was when it cannot finish:
+
+- The database is neither Postgres nor SQLite, so it cannot refuse an older
+  server's review: stop every older server, then run it with
+  `--old-servers-stopped`.
+- More than 64 reviews are of changesets that are no longer stored: restore
+  those changesets from a backup and run it again, or leave it; lands then go
+  on looking every reviewer up.
+
+Exit 2 means it could not run; the feature may be recorded and the guard set.
+Run it again, or run `--undo`.
 
 `upgrade-index` without `--yes` changes nothing and exits 1 when it has work to
 suggest. Read the release notes before `migrate`: they say when the old servers

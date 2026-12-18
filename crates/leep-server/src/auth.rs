@@ -162,15 +162,16 @@ impl Principal {
     }
 
     /// What the index row of a review it posts says about its token
-    /// (ADR 0128).
+    /// (ADR 0128): every signed token, a login's as much as a delegated
+    /// identity's, by its id.
     pub fn posted(&self) -> Posted {
         match (&self.jti, self.expires) {
-            (Some(jti), Some(expires)) if self.delegated() => Posted::Signed {
+            (Some(jti), Some(expires)) => Posted::Signed {
                 jti: jti.clone(),
                 expires,
                 ancestors: self.ancestors.clone(),
             },
-            _ if self.delegated() => Posted::Unknown,
+            _ if self.delegated() || self.jti.is_some() => Posted::Unknown,
             _ => Posted::Listed,
         }
     }

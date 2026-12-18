@@ -522,22 +522,34 @@ mod tests {
         };
         let v = review("new", Verdict::Approve);
         r.put_review(a, &v, Posted::Listed).await.unwrap();
-        assert_eq!(problems().await, [""; 0]);
+        assert!(problems().await.is_empty());
 
         old_review(&r, a, &review("old", Verdict::Reject)).await;
         let found = problems().await;
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].contains("by old has no review-by-changeset-v1 row"));
         r.unmark_review_index().await.unwrap();
-        assert_eq!(problems().await, [""; 0]);
+        assert!(problems().await.is_empty());
 
         let orphans = r.fill_review_index(&|_| ()).await.unwrap().orphans;
         r.mark_review_index_complete(orphans).await.unwrap();
-        assert_eq!(problems().await, [""; 0]);
+        assert!(problems().await.is_empty());
         r.meta().set_write_guard(REVIEW_KIND, false).await.unwrap();
         let found = problems().await;
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(found[0].contains("nothing keeps an older server"));
+        r.meta().set_write_guard(REVIEW_KIND, true).await.unwrap();
+
+        // An index row whose review is gone, and what to run for it.
+        let gone = review_key(a, "new");
+        r.meta()
+            .delete_derived_keys(&[REVIEW_KIND], &[gone])
+            .await
+            .unwrap();
+        let found = problems().await;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].contains("by new that is not stored"), "{found:?}");
+        assert!(found[0].contains("repair drop --kind review-by-changeset-v1"));
     }
 
     /// Dropping the rows takes the marker too, so nothing trusts what is

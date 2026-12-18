@@ -1189,10 +1189,6 @@ fn guard_lock_error(e: sqlx::Error) -> leep_core::Error {
 const GUARD_SET: &str = "SELECT EXISTS (SELECT 1 FROM pg_trigger \
      WHERE tgrelid = 'derived'::regclass AND tgname = $1 AND tgenabled IN ('O', 'A'))";
 
-/// Whether the trigger named `$1` exists, and whether it is enabled.
-const GUARD_STATE: &str = "SELECT COUNT(*) > 0, COALESCE(BOOL_OR(tgenabled IN ('O', 'A')), false) \
-     FROM pg_trigger WHERE tgrelid = 'derived'::regclass AND tgname = $1";
-
 /// Taken by whoever sets or removes a write guard.
 const GUARD_LOCK: i64 = 7164739;
 
@@ -2053,14 +2049,15 @@ impl MetaStore for PostgresMetaStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(guard_lock_error)?;
-            // Removal looks for the trigger itself: a disabled one left
-            // behind would arm again on an operator's ENABLE.
-            let (exists, enabled): (bool, bool) = sqlx::query_as(GUARD_STATE)
-                .bind(format!("leep_guard_{name}"))
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage)?;
-            let done = if on { enabled } else { !exists };
+            // Removal always drops both, whatever is left: a disabled
+            // trigger would arm again on an operator's ENABLE, and a
+            // function would stay behind.
+            let done = on
+                && sqlx::query_scalar::<_, bool>(GUARD_SET)
+                    .bind(format!("leep_guard_{name}"))
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(storage)?;
             let sql = if done {
                 // Done by the other meanwhile.
                 Vec::new()

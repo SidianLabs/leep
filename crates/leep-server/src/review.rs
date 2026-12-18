@@ -983,11 +983,33 @@ mod tests {
     /// not spawn.
     #[tokio::test]
     async fn the_index_and_the_lookup_of_every_reviewer_agree() {
-        use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
-        let repo = Repo::new(
-            Arc::new(MemoryBlobStore::new()),
-            Arc::new(MemoryMetaStore::new()),
-        );
+        index_and_lookup_agree(Arc::new(leep_core::memory::MemoryMetaStore::new())).await;
+    }
+
+    #[tokio::test]
+    async fn the_index_and_the_lookup_of_every_reviewer_agree_on_sqlite() {
+        let d = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", d.path().join("m.db").display());
+        let meta = leep_meta::SqliteMetaStore::connect(&url).await.unwrap();
+        index_and_lookup_agree(Arc::new(meta)).await;
+    }
+
+    #[tokio::test]
+    async fn the_index_and_the_lookup_of_every_reviewer_agree_on_postgres() {
+        let Some(db) = leep_meta::pg_test::TestDb::create("leep_test_review_index_agree") else {
+            return;
+        };
+        let meta = leep_meta::PostgresMetaStore::connect(&db.url)
+            .await
+            .unwrap();
+        index_and_lookup_agree(Arc::new(meta)).await;
+    }
+
+    async fn index_and_lookup_agree(meta: Arc<dyn leep_core::MetaStore>) {
+        let repo = Repo::new(Arc::new(leep_core::memory::MemoryBlobStore::new()), meta);
+        if repo.review_index_complete().await.unwrap().is_none() {
+            repo.mark_review_index_complete(Vec::new()).await.unwrap();
+        }
         let rules = ReviewPolicy::parse("{}").unwrap().rules;
         let service = ReviewService::new(vec!["ann".into(), "bob".into()], rules)
             .with_delegated_roots(vec![("root".into(), None)])
@@ -1060,6 +1082,23 @@ mod tests {
             let mut seen = CarryCache::default();
             let found = service.reviews_of(&repo, &ids, &mut seen).await.unwrap();
             assert_eq!(names(found), want, "indexed: {indexed}");
+            if indexed {
+                // A row that does not decode: that changeset is looked up
+                // the old way, with the same answer.
+                use leep_core::review_index::{index_key, REVIEW_INDEX_KIND};
+                let id = *want.keys().next().unwrap();
+                let key = index_key(id, &leep_core::review::review_key(id, "zz"));
+                let meta = repo.meta();
+                meta.put_derived(REVIEW_INDEX_KIND, &key, bytes::Bytes::from_static(b"\xff"))
+                    .await
+                    .unwrap();
+                let mut seen = CarryCache::default();
+                let found = service.reviews_of(&repo, &ids, &mut seen).await.unwrap();
+                assert_eq!(names(found), want, "with a row that does not decode");
+                meta.delete_derived_keys(&[REVIEW_INDEX_KIND], &[key])
+                    .await
+                    .unwrap();
+            }
         }
     }
 

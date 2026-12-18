@@ -18,7 +18,7 @@ use futures_util::{stream, StreamExt};
 use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::check::{Check, CHECK_KIND};
 use leep_core::review::{
-    check_comment, check_source, delegated_ancestors_key, delegated_reviewer_key,
+    check_comment, check_source, delegated_ancestors_key, delegated_reviewer_key, review_key,
     DelegatedAncestors, DelegatedReviewer, Review, ReviewSource, DELEGATED_ANCESTORS_KIND,
     DELEGATED_REVIEWER_KIND, REVIEW_KIND, REVIEW_SOURCE_KIND,
 };
@@ -1457,14 +1457,51 @@ impl Verifier<'_> {
             let kind = REVIEW_INDEX_KIND;
             let mut scan = RowScan::new(kind, self.opts.full, self.opts.sample);
             while let Some(page) = scan.next(&*meta).await? {
+                let mut named = Vec::new();
                 for (key, value) in page {
                     self.kstats(kind).checked += 1;
                     let why = match ReviewRef::decode(&value) {
                         Err(e) => format!("does not decode: {e}"),
                         Ok(r) if r.key() != key => "is not under the key of what it names".into(),
-                        Ok(_) => continue,
+                        Ok(r) => {
+                            named.push((key, r));
+                            continue;
+                        }
                     };
-                    self.attestation_problem(kind, &key, format!("{kind} row {key} {why}"));
+                    let fix = format!(
+                        "run `leep-server repair drop --kind {kind}` and then \
+                         `leep-server index-reviews`"
+                    );
+                    self.attestation_problem(kind, &key, format!("{kind} row {key} {why}; {fix}"));
+                }
+                // Each row is written with its review, in one transaction,
+                // and nothing removes a review.
+                let keys: Vec<Hash> = named
+                    .iter()
+                    .map(|(_, r)| review_key(r.changeset, &r.reviewer))
+                    .collect();
+                let reviews = meta.get_derived_many(REVIEW_KIND, &keys).await?;
+                for ((key, r), review) in named.iter().zip(reviews) {
+                    if review.is_some() {
+                        continue;
+                    }
+                    self.kstats(kind).mismatched += 1;
+                    self.log.push(
+                        Problem::new(
+                            "attestation",
+                            "stale_review_index",
+                            format!(
+                                "{kind} row {key} names a review of {} by {} that is not \
+                                 stored; decisions read the review and find none, so it only \
+                                 costs a read. To remove it, run `leep-server repair drop \
+                                 --kind {kind}` and then `leep-server index-reviews`",
+                                r.changeset, r.reviewer
+                            ),
+                        )
+                        .kind(kind)
+                        .key(key)
+                        .changeset(r.changeset),
+                    );
                 }
                 self.tick();
             }

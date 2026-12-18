@@ -1033,7 +1033,8 @@ enum Cmd {
     /// --blobs). Once, after every server is upgraded: from then on an older
     /// server cannot post a review here, and on SQLite cannot write at all.
     /// Safe beside servers of this version, and safe to repeat. Exit status
-    /// 0 done, 1 not complete (the store works as before), 2 could not run.
+    /// 0 done, 1 not complete and the store left as it was, 2 could not run
+    /// (run it again, or --undo).
     IndexReviews(index_reviews_cli::IndexReviewsArgs),
 }
 
@@ -1162,7 +1163,10 @@ async fn run_migrate(meta: &str, dry_run: bool, status: bool) -> anyhow::Result<
     // Made at run time, not by migrations, so not in the history above
     // (ADR 0128).
     if status && r.is_current() {
-        let store = open_meta(meta).await.context("opening meta store")?;
+        // Only read: a status never migrates.
+        let store = leep_meta::open_meta_store_with(meta, leep_meta::SchemaMode::RequireCurrent)
+            .await
+            .context("opening meta store")?;
         for (kind, name) in leep_core::store::GUARDED_KINDS {
             let state = match store.write_guard(kind).await? {
                 leep_core::WriteGuard::Set => "set",

@@ -32,7 +32,8 @@ pub enum Posted {
     Unknown,
     /// A tokens-file entry, for itself or on another reviewer's behalf.
     Listed,
-    /// A delegated identity's signed token (ADR 0119).
+    /// A signed token (ADR 0117): a login's, with no ancestors, or a
+    /// delegated identity's (ADR 0119).
     Signed {
         jti: String,
         /// Unix seconds.
@@ -284,5 +285,22 @@ mod tests {
         assert_eq!(row.review, review_hash(&review.encode()));
         review.verdict = Verdict::Reject;
         assert_ne!(row.review, review_hash(&review.encode()));
+    }
+
+    /// postcard reads a value from the front and leaves what follows, so a
+    /// row with bytes after it reads as the row. Nothing turns on that: the
+    /// key and `review` tie it to its review all the same.
+    #[test]
+    fn bytes_after_a_row_are_left_unread() {
+        let review = Review {
+            reviewer: "a".into(),
+            verdict: Verdict::Approve,
+            comment: String::new(),
+            timestamp: 7,
+        };
+        let row = ReviewRef::new(id(1), &review, Posted::Listed);
+        let mut bytes = row.encode();
+        bytes.extend_from_slice(b"\x00\x01");
+        assert_eq!(ReviewRef::decode(&bytes).unwrap(), row);
     }
 }
