@@ -2615,7 +2615,10 @@ async fn other_writers_naming_a_condemned_changeset_rescue_it() {
                         comment: String::new(),
                         timestamp: 1,
                     };
-                    retry(seed, &what, || server.put_review(b, &review)).await;
+                    retry(seed, &what, || {
+                        server.put_review(b, &review, leep_core::review_index::Posted::Listed)
+                    })
+                    .await;
                 }
             }
             w.plan.pause();

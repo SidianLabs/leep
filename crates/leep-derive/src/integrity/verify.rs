@@ -18,12 +18,16 @@ use futures_util::{stream, StreamExt};
 use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::check::{Check, CHECK_KIND};
 use leep_core::review::{
-    check_comment, check_source, delegated_ancestors_key, delegated_reviewer_key,
+    check_comment, check_source, delegated_ancestors_key, delegated_reviewer_key, review_key,
     DelegatedAncestors, DelegatedReviewer, Review, ReviewSource, DELEGATED_ANCESTORS_KIND,
     DELEGATED_REVIEWER_KIND, REVIEW_KIND, REVIEW_SOURCE_KIND,
 };
+use leep_core::review_index::{
+    complete_key, review_hash, Complete, ReviewRef, REVIEW_INDEX_COMPLETE_KIND, REVIEW_INDEX_KIND,
+};
 use leep_core::review_request::{CreatedBy, CREATED_BY_KIND};
 use leep_core::signature::{key_id as signature_key_id, Signature, SIGNATURE_KIND};
+use leep_core::store::WriteGuard;
 use leep_core::{
     BlobStore, Changeset, ChangesetId, Error, FileChange, Hash, MetaStore, RepoPath, Result,
     TreeEntry, TreeNode,
@@ -49,7 +53,7 @@ use crate::search::{
     KEYFRAME_KIND as TREE_KEYFRAMES, RETIRED_BLOB_KIND, TREE_KIND as TREE_TRIGRAMS,
 };
 use crate::signatures::{storage_key as signature_storage_key, REBASED_ORIGIN_KIND};
-use crate::{reviews, Repo};
+use crate::Repo;
 
 /// Blobs read at once while checking them.
 const BLOB_CONCURRENCY: usize = 8;
@@ -128,7 +132,8 @@ pub struct KindStats {
     /// Rows that could not be recomputed because an input is damaged.
     pub unverifiable: u64,
     /// Rows whose subject is gone or could not be checked (a collected blob,
-    /// a changeset with an unreadable parent).
+    /// a changeset with an unreadable parent), or that say nothing about it
+    /// any more (a review index row about an earlier verdict).
     pub skipped: u64,
     /// Directory filter rows that are patches on a keyframe no longer
     /// stored (ADR 0109): counted in `mismatched` too when the tree is in
@@ -289,6 +294,13 @@ async fn readable_changesets(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Empty the shadow's tree caches before each node of an unstored tree
+    /// is read, as other work on a busy server does in time.
+    pub(crate) static FORGET_BEFORE_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Check a store. `Err` means the run could not be completed (a store was
@@ -656,6 +668,10 @@ impl Verifier<'_> {
             // A node of a tree created without its nodes (ADR 0069) is
             // fine if the tree derives from its first parent's and matches
             // its `root_tree` row, which the derivation checks.
+            #[cfg(test)]
+            if matches!(read, Err(("missing_tree", _))) && FORGET_BEFORE_LAZY.with(|f| f.get()) {
+                self.shadow.forget_lazy_trees();
+            }
             let read = match read {
                 Err(("missing_tree", why)) => match self.shadow.lazy_node(tree).await {
                     Ok(Some(n)) => {
@@ -1220,6 +1236,7 @@ impl Verifier<'_> {
         let mut key_ids: HashSet<String> = HashSet::new();
         let mut review_rows: HashSet<Hash> = HashSet::new();
         let mut reviewers: HashSet<String> = HashSet::new();
+        let index = self.scan_review_index().await?;
 
         if want_sigs {
             let mut scan = RowScan::new(SIGNATURE_KIND, full, self.opts.sample);
@@ -1384,6 +1401,7 @@ impl Verifier<'_> {
                 break;
             };
             after = Some(last);
+            let mut reviewed = Vec::new();
             for id in page {
                 for kid in &key_ids {
                     let key = signature_storage_key(id, kid);
@@ -1392,12 +1410,16 @@ impl Verifier<'_> {
                     }
                 }
                 for who in &reviewers {
-                    review_rows.remove(&reviews::storage_key(id, who));
+                    let key = leep_core::review::review_key(id, who);
+                    if review_rows.remove(&key) {
+                        reviewed.push((id, who.clone(), key));
+                    }
                 }
                 for name in &check_names {
                     check_rows.remove(&crate::checks::storage_key(id, name));
                 }
             }
+            self.check_review_rows(&reviewed, index.as_ref()).await?;
             self.tick();
         }
         for key in sig_rows {
@@ -1413,6 +1435,20 @@ impl Verifier<'_> {
                 &key,
                 format!("review row {key} belongs to no stored changeset"),
             );
+            // Were the changeset stored again, a land would not see it.
+            if index
+                .as_ref()
+                .is_some_and(|c| c.orphans.iter().all(|o| o.review_key != key))
+            {
+                self.attestation_problem(
+                    REVIEW_INDEX_COMPLETE_KIND,
+                    &complete_key(),
+                    format!(
+                        "review row {key} belongs to no stored changeset, and the review \
+                         index does not list it; run `leep-server index-reviews`"
+                    ),
+                );
+            }
         }
         for key in check_rows {
             self.attestation_problem(
@@ -1420,6 +1456,154 @@ impl Verifier<'_> {
                 &key,
                 format!("check row {key} belongs to no stored changeset"),
             );
+        }
+        Ok(())
+    }
+
+    /// The review index by itself (ADR 0128): its rows, its marker, and the
+    /// guard the marker needs. The marker, if decisions trust the index.
+    async fn scan_review_index(&mut self) -> Result<Option<Complete>> {
+        let meta = self.repo.meta().clone();
+        if self.has(REVIEW_INDEX_KIND) {
+            let kind = REVIEW_INDEX_KIND;
+            let mut scan = RowScan::new(kind, self.opts.full, self.opts.sample);
+            while let Some(page) = scan.next(&*meta).await? {
+                let mut named = Vec::new();
+                for (key, value) in page {
+                    self.kstats(kind).checked += 1;
+                    let why = match ReviewRef::decode(&value) {
+                        Err(e) => format!("does not decode: {e}"),
+                        Ok(r) if r.key() != key => "is not under the key of what it names".into(),
+                        Ok(r) => {
+                            named.push((key, r));
+                            continue;
+                        }
+                    };
+                    let fix = format!(
+                        "run `leep-server repair drop --kind {kind}` and then \
+                         `leep-server index-reviews`"
+                    );
+                    self.attestation_problem(kind, &key, format!("{kind} row {key} {why}; {fix}"));
+                }
+                // Each row is written with its review, in one transaction,
+                // and nothing removes a review.
+                let keys: Vec<Hash> = named
+                    .iter()
+                    .map(|(_, r)| review_key(r.changeset, &r.reviewer))
+                    .collect();
+                let reviews = meta.get_derived_many(REVIEW_KIND, &keys).await?;
+                for ((key, r), review) in named.iter().zip(reviews) {
+                    if review.is_some() {
+                        continue;
+                    }
+                    self.kstats(kind).mismatched += 1;
+                    self.log.push(
+                        Problem::new(
+                            "attestation",
+                            "stale_review_index",
+                            format!(
+                                "{kind} row {key} names a review of {} by {} that is not \
+                                 stored; decisions read the review and find none, so it only \
+                                 costs a read. To remove it, run `leep-server repair drop \
+                                 --kind {kind}` and then `leep-server index-reviews`",
+                                r.changeset, r.reviewer
+                            ),
+                        )
+                        .kind(kind)
+                        .key(key)
+                        .changeset(r.changeset),
+                    );
+                }
+                self.tick();
+            }
+        }
+        if !self.has(REVIEW_INDEX_COMPLETE_KIND) {
+            return Ok(None);
+        }
+        let kind = REVIEW_INDEX_COMPLETE_KIND;
+        let key = complete_key();
+        let guard = meta.write_guard(REVIEW_KIND).await?;
+        let Some(value) = meta.get_derived(kind, &key).await? else {
+            if guard == WriteGuard::Set {
+                self.progress.info(
+                    "verify: older servers cannot post reviews here, but the review index is not \
+                     in use; run `leep-server index-reviews`, or with --undo to let them in",
+                );
+            }
+            return Ok(None);
+        };
+        self.kstats(kind).checked += 1;
+        match Complete::decode(&value) {
+            Err(e) => {
+                let why = format!("{kind} row {key} does not decode: {e}");
+                self.attestation_problem(kind, &key, why);
+                Ok(None)
+            }
+            Ok(complete) => {
+                if guard == WriteGuard::Unset {
+                    let why = "the review index is in use, but nothing keeps an older server from \
+                               storing a review without its row; run `leep-server index-reviews`";
+                    self.attestation_problem(kind, &key, why.into());
+                }
+                Ok(Some(complete))
+            }
+        }
+    }
+
+    /// The index rows of `reviewed`: (changeset, reviewer, review row key).
+    async fn check_review_rows(
+        &mut self,
+        reviewed: &[(ChangesetId, String, Hash)],
+        index: Option<&Complete>,
+    ) -> Result<()> {
+        let kind = REVIEW_INDEX_KIND;
+        if !self.has(kind) {
+            return Ok(());
+        }
+        let meta = self.repo.meta().clone();
+        for chunk in reviewed.chunks(PAGE) {
+            // The reviews first: each one's index row is written before it.
+            let keys: Vec<Hash> = chunk.iter().map(|(_, _, k)| *k).collect();
+            let reviews = meta.get_derived_many(REVIEW_KIND, &keys).await?;
+            let keys: Vec<Hash> = chunk
+                .iter()
+                .map(|(id, _, k)| leep_core::review_index::index_key(*id, k))
+                .collect();
+            let rows = meta.get_derived_many(kind, &keys).await?;
+            for ((((id, who, review_key), key), review), row) in
+                chunk.iter().zip(&keys).zip(reviews).zip(rows)
+            {
+                let Some(review) = review else { continue };
+                match row.map(|b| ReviewRef::decode(&b)) {
+                    Some(Ok(r)) if r.review != review_hash(&review) => {
+                        self.kstats(kind).skipped += 1;
+                    }
+                    // One that does not decode is reported by the scan.
+                    Some(_) => {}
+                    None => {
+                        self.kstats(kind).missing += 1;
+                        let listed =
+                            |c: &Complete| c.orphans.iter().any(|o| o.review_key == *review_key);
+                        if index.is_none_or(listed) {
+                            continue;
+                        }
+                        self.kstats(kind).mismatched += 1;
+                        self.log.push(
+                            Problem::new(
+                                "attestation",
+                                "missing_review_index",
+                                format!(
+                                    "review of {id} by {who} has no {kind} row, so a land would \
+                                     not see it; run `leep-server index-reviews`"
+                                ),
+                            )
+                            .kind(kind)
+                            .key(key)
+                            .changeset(*id),
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -2065,7 +2249,10 @@ impl Visitor for Verifier<'_> {
                 self.blob_ref(*content, *size, id, path.as_str());
             }
         }
-        self.check_tree(id).await?;
+        // A full walk of `id`'s tree: a node of an unstored tree it misses
+        // is looked for in `id`'s, never reported missing for the caches'
+        // sake.
+        Repo::reading_under(&[id], Box::pin(self.check_tree(id))).await?;
         let per_changeset = self.per_changeset_kinds();
         if !per_changeset.is_empty() && self.sampled(&id, cs) {
             for kind in per_changeset {
