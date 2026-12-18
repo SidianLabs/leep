@@ -252,6 +252,10 @@ const OPEN_AHEAD: usize = 4;
 /// open directories ahead of it.
 struct Opener {
     repo: Repo,
+    /// The revision searched, whose tree every directory opened is in: what
+    /// the walk reads under ([`Repo::reading_under`]), made once for every
+    /// directory and file.
+    scope: Arc<[ChangesetId]>,
     filter: Arc<Filter>,
     compiled: Arc<Compiled>,
     indexed: bool,
@@ -271,6 +275,10 @@ impl Opener {
     /// the rows of the files, then one `read_trees` for the subdirectories
     /// that survive.
     async fn open(&self, dir: &str, node: TreeNode) -> Result<Opened> {
+        Repo::reading_under_scope(self.scope.clone(), Box::pin(self.open_in(dir, node))).await
+    }
+
+    async fn open_in(&self, dir: &str, node: TreeNode) -> Result<Opened> {
         let mut entries: Vec<(String, TreeEntry)> = node.entries.into_iter().collect();
         entries.sort_by_cached_key(|(name, e)| match e {
             TreeEntry::Dir { .. } => format!("{name}/"),
@@ -431,6 +439,11 @@ impl Walk {
     }
 
     async fn next(&mut self) -> Result<Option<FileRef>> {
+        let scope = self.opener.scope.clone();
+        Repo::reading_under_scope(scope, Box::pin(self.next_in())).await
+    }
+
+    async fn next_in(&mut self) -> Result<Option<FileRef>> {
         if let Some(f) = self.first_file.take() {
             return Ok(Some(f));
         }
@@ -611,6 +624,7 @@ impl Repo {
         let mut walk = Walk {
             opener: Arc::new(Opener {
                 repo: self.clone(),
+                scope: Arc::new([id]),
                 filter: filter.clone(),
                 compiled: compiled.clone(),
                 indexed,

@@ -296,6 +296,13 @@ async fn readable_changesets(
     Ok(out)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Empty the shadow's tree caches before each node of an unstored tree
+    /// is read, as other work on a busy server does in time.
+    pub(crate) static FORGET_BEFORE_LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Check a store. `Err` means the run could not be completed (a store was
 /// unreachable, a named ref does not exist); damage is in the report.
 pub async fn verify(
@@ -661,6 +668,10 @@ impl Verifier<'_> {
             // A node of a tree created without its nodes (ADR 0069) is
             // fine if the tree derives from its first parent's and matches
             // its `root_tree` row, which the derivation checks.
+            #[cfg(test)]
+            if matches!(read, Err(("missing_tree", _))) && FORGET_BEFORE_LAZY.with(|f| f.get()) {
+                self.shadow.forget_lazy_trees();
+            }
             let read = match read {
                 Err(("missing_tree", why)) => match self.shadow.lazy_node(tree).await {
                     Ok(Some(n)) => {
@@ -2238,7 +2249,10 @@ impl Visitor for Verifier<'_> {
                 self.blob_ref(*content, *size, id, path.as_str());
             }
         }
-        self.check_tree(id).await?;
+        // A full walk of `id`'s tree: a node of an unstored tree it misses
+        // is looked for in `id`'s, never reported missing for the caches'
+        // sake.
+        Repo::reading_under(&[id], Box::pin(self.check_tree(id))).await?;
         let per_changeset = self.per_changeset_kinds();
         if !per_changeset.is_empty() && self.sampled(&id, cs) {
             for kind in per_changeset {
