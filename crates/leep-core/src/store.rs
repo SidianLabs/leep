@@ -606,8 +606,10 @@ pub trait MetaStore: Send + Sync + 'static {
     ///
     /// Every backend must implement this (see
     /// [`list_derived`](Self::list_derived)): a wrapper that does not forward
-    /// it fails loudly instead of making every changeset look new or old.
-    /// [`supports_stored_at`](Self::supports_stored_at) says whether it works.
+    /// it fails loudly instead of making every changeset look new or old. A
+    /// wrapper forwards [`supports_stored_at`](Self::supports_stored_at) with
+    /// it: one that forgets says the store records no times, and its callers
+    /// take their slower way without a word.
     async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
         let _ = ids;
         Err(Error::Other(
@@ -1152,8 +1154,9 @@ pub trait MetaStore: Send + Sync + 'static {
     }
 
     /// Whether the review request methods below work (ADR 0086). Without
-    /// them the server answers the review request endpoints with 400 and
-    /// lands close nothing.
+    /// them the server answers the review request endpoints with 400 (it asks
+    /// this first; the methods themselves refuse as a server error) and lands
+    /// close nothing.
     fn supports_review_requests(&self) -> bool {
         false
     }

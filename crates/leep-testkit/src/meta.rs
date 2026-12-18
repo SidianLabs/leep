@@ -242,11 +242,11 @@ impl MetaStore for FaultyMetaStore {
             .await
     }
 
-    /// Faults as for `get_changeset`: a read of the changesets table.
     fn supports_stored_at(&self) -> bool {
         !self.no_stored_at && self.inner.supports_stored_at()
     }
 
+    /// Faults as for `get_changeset`: a read of the changesets table.
     async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
         if self.no_stored_at {
             return Err(leep_core::Error::Other("no store times here".into()));
