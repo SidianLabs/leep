@@ -1,0 +1,229 @@
+# 0129. Merges know what a squash holds
+Status: Proposed
+Date: 2026-12-17
+
+Would amend [0071](0071-criss-cross-merges-check-every-base.md); the sentences
+that change are under "What changes in ADR 0071".
+
+## Context
+`leep land --squash` lands a review ref's tip T as one new changeset S. S has
+T's tree, but its only parent is P, where the branch left the trunk. The CLI
+prints which ref and tip S came from; the server does not record it.
+
+A branch stacked on T, or on an earlier tip T0, then merges the trunk. The
+merge base is P, so every file the first branch changed was changed on both
+sides. Where the second branch edited such a file too, or the first got fixes
+after T0, the merge can conflict although nobody disagrees.
+
+Leep's own agents work in stacks, and on 2026-12-17 they hit this six times.
+In one case the merge reported no conflict and kept two copies of an added
+test: both sides held the same block, and a text merge against P took both.
+
+## Decision
+**A row `squash-of-v1` records what a squash holds.** Key: the changeset id of
+S. Value: postcard `SquashOf { tip, holds }`. `tip` is T. `holds` lists T and
+its ancestors that P lacks, newest first, and the ids in the rows of any
+squashes among them.
+
+**A changeset gets its row in the write that first stores it, or never.** The
+row is in the same store write as the changeset, as `created-by-v1` is
+([0086](0086-review-requests-and-creators.md)), and only if that write inserts it. A
+changeset already stored never gets one, and a row is never replaced. There is
+no backfill and no operator command that adds rows.
+
+**The client claims, the server checks.** `POST /v1/changesets` gains the query
+parameter `squash_of=T`, which `leep land --squash` sends when it makes S. The
+body stays the bare changeset. The server first rescues T, as a merge rescues
+its parents, so a sweep cannot remove T between the check and the write. Then
+it checks that S and T have the same root tree and that S's only parent is an
+ancestor of T. A claim that fails is a 400 and stores nothing. So is one whose
+`holds` would pass 1,000 ids: a shortened list would bring P back as the base
+without a word. The CLI then makes S without the claim and says so.
+
+**A rebased copy gets its own row.** When a land rebases S, the copy is stored
+with a row of the same value, in the land batch's store write and under the
+same rule. That write (`put_changesets_with_derived`) cannot yet make a row
+depend on whether it inserted the changeset; it has to learn to.
+
+**Merge bases use the rows.** For `merge_bases(a, b)`, take the changesets that
+only one side holds, and read their rows. An id in such a row counts as a
+common ancestor if the other side's history really holds it. The bases are the
+best of these and of the real common ancestors. One is dropped if it is behind
+another: in its history, or in the row of a squash in its history. For the
+stacked branch and the trunk the base is T or T0.
+
+The base is never the landed copy of S when the stack does not hold S. The
+copy's tree also holds what others landed in between, and against it the
+stacked branch would seem to delete their work. A stack that merged the trunk
+after S landed does hold S, and S is then the right base.
+
+**Past its limit the merge is refused.** If the walk over the changesets that
+only one side holds stops at its limit, the merge fails with an error that
+names the way out: merge an older changeset of the trunk first. It does not go
+back to P. The limit comes from the measurement below and is at least 10,000.
+
+**Nothing else changes.** `is_ancestor`, `merge_base` (which `--squash` uses to
+find P), land, the log, blame and gc keep the history as it is. The server's
+merge, the review rules that judge a merge and the path-scope check
+([0126](0126-path-scopes-hold-for-a-root.md)) all call `merge_bases`, so they
+agree on what a clean merge is.
+
+## Why the bases of a merge never change
+Reviews and path scopes judge a merge long after it was made, so its bases must
+stay what they were.
+
+- **No merge of S can exist before its row.** A merge names S as a parent, so S
+  was stored first, and its row with it.
+- **No row comes later.** There is no backfill.
+- **T may be gone.** The bases are worked out from the row alone, never from
+  whether T still exists. An id in the row counts only if the other side's
+  history holds it, and then it exists, because a history is kept whole. A
+  branch stacked on T keeps T itself alive. A branch on T0 gets T0, with or
+  without T. If the other side holds none of the ids, the row adds nothing,
+  again with or without T.
+- **Two servers of this version cannot disagree.** The answer depends on
+  immutable changesets and on rows that are stored with them.
+- **The cache of clean merges stays right.** `clean_merges` keeps only the
+  answer "clean" for a merge and a set of scopes, in memory. A fresh check
+  reads the same parents and the same rows, so it gives the same answer.
+
+A row that is lost breaks this. Dropping the kind is therefore refused, backup
+and restore carry it, and verify reports a row that does not decode. A missing
+row cannot be told from a squash that never had one.
+
+## What changes in ADR 0071
+- "`Repo::merge_bases(a, b)` returns every best common ancestor, `merge_base`'s
+  answer first." becomes: "`Repo::merge_bases(a, b)` returns every best common
+  ancestor, counting what squashes hold (ADR 0129), newest first. Where no
+  squash row applies, `merge_base`'s answer is first."
+- "It costs nothing extra in the common case: if one side has no ancestor below
+  `merge_base` that `merge_base` lacks (`side_is_clear`, up to 10,000
+  changesets per side), that base is the only one." gets in front: "The rows of
+  the changesets that only one side holds are read first. Only if none applies
+  is the shortcut tried:"
+- "The merge is made against the first base exactly as before." becomes: "The
+  merge is made against the first base."
+- "The API shape is unchanged; `GET /v1/merge-base` still answers one base."
+  gets the addition: "It answers the newest common ancestor in the recorded
+  history. For a branch stacked on a squashed tip that is P, and not the base
+  `POST /v1/merge` uses."
+
+The amendment of 2026-12-13 (a virtual base) applies to the new bases
+unchanged.
+
+## How `merge_bases` gets there
+- The shortcut answers P in exactly the stacked case. It tests the shorter
+  side, and the squash is on the other one. So the rows are read before it.
+- T does not become an extra start of the paint-down walk. The ids in the rows
+  are compared with the set that only the other side holds, so the walk's
+  order, which needs parents to rank below their children, is not touched. The
+  prototype (`review/derive-squash-link-prototype`) works this way.
+- The prototype drops a base only if it is behind another in the recorded
+  history. Squashes inside T's history need the second half of the rule, which
+  has not been tried.
+- **Open:** every merge now lists both one-sided sets, where the shortcut
+  walked only the shorter one. The prototype asks `is_ancestor` for each
+  changeset. What this costs on a long trunk is not known, and the real code
+  needs batched reads.
+
+## Alternatives
+- **The row written at land.** The first version of this ADR. A merge of S
+  made before S lands would then change its bases when the row arrives.
+- **Rows for older squashes,** found by comparing trees. The same fault: merges
+  of them exist already.
+- **A key in `extra` on S.** It would travel through the git mirror and an
+  export. But it is a claim by a client inside hashed content, and every reader
+  would have to check it. A row is checked once, by the server.
+- **T as a second parent of S.** Git's answer. The trunk would no longer be a
+  line of single changes, which is the reason to squash.
+- **A client command, `leep restack`.** The server would still judge the result
+  against P, so a correct merge would look edited by hand.
+- **Merging the landed review ref first, then the trunk.** It works today in
+  some cases and helped once. It needs the ref to exist, and the second merge
+  still has P as its base.
+
+## Consequences
+- **What a claim costs.** Two root trees, one ancestry test, and up to 1,000
+  changesets read for the list. A create without a claim costs nothing more.
+- **Limits.** These merge as today:
+  - squashes that landed before this, or that a client or server without it
+    made;
+  - a plain land that the server rebased, for a branch stacked on the original.
+    `rebased-origin-v1` links the two, but the copy does not have its
+    original's tree;
+  - two sides that each hold a squash of T while neither holds T.
+- Deleting a landed review ref lets T be collected. The row keeps no changeset
+  alive and does not need to.
+- The row does not travel through the git mirror or an export. A store rebuilt
+  from git merges as today.
+- If S was reverted on the trunk, a stacked branch that merges the trunk takes
+  the revert without a conflict, as in git after a real merge. The merge
+  report should name it.
+- Where the stacked branch merged the trunk before S landed, there can still be
+  two bases. ADR 0071's rules apply then, and a file that both branches edited
+  can still conflict.
+- A branch that is further behind the trunk than the limit has to merge in
+  steps, even if it holds no squash: the server cannot know that without the
+  walk.
+- The git mirror's `landed_elsewhere` could read the same row to see that a
+  squashed review ref has landed. Today the mirror closes the pull request of
+  such a ref as "deleted without landing".
+- **Registrations.** `PER_CHANGESET_KINDS` in `gc_unreachable.rs`, so that a
+  sweep takes the row with its changeset; a `KindInfo` in `integrity/kinds.rs`,
+  an attestation like `created-by-v1`, neither rederived nor dropped
+  (`Rederive::No`, `DropPolicy::Refused`); a row in `docs/FORMATS.md` beside
+  `rebased-origin-v1`.
+
+## Compatibility
+- An old client sends no claim. An old server ignores the parameter and stores
+  S without a row, for good. The answer to a create therefore names the claim
+  it kept, in a new optional field, and the CLI says when the field is missing.
+- **An old server on the same store** ignores rows and works with P, for its
+  own merges and for those it judges. That is the fault of today, not a new
+  one. It can refuse a merge that a new server made, in the path-scope check or
+  in review. It can also miss a dropped change that a new server sees: the
+  trunk put a file back as it was before the squash, and the merge kept the
+  branch's version. It misses that today too.
+- In the other direction, a new server can judge a merge that an old one made
+  as written by hand. Making the merge again settles it.
+- **Rule for operators:** upgrade every server of a store before the first
+  claim is sent. This ADR proposes no store feature
+  ([0055](0055-store-format-features.md)) for it, because an old
+  server accepts nothing that it does not accept today.
+- An old server's sweep leaves the row of a changeset it deletes. The orphan is
+  harmless: it is a function of the changeset's content and T's. An old
+  `verify` checks the kinds it knows and does not look at this one.
+
+## What a replay showed
+The prototype redid 15 recorded merges of 2026-12-17 whose base the rule
+changes, with Leep's own merge code.
+
+| | without rows | with rows |
+|---|---|---|
+| merges that conflict | 10 of 15, in 26 files | 0 |
+| the silent second copy of a test | made again | gone |
+
+With the rows, 13 of the 15 trees equal the ones committed by hand. The other
+two differ from the committed tree only in what that one should not have held:
+the second copy of the test, and two `.orig` files.
+
+It does not show: the check of a claim at create, since the rows were written
+directly; merges whose rule gives two bases; squashes inside squashes; the cost
+on a long trunk.
+
+## Before this is accepted
+- Test a squash the server rebased and check that the others' work survives;
+  also a false claim, a reverted squash, a collected T, a branch on an earlier
+  tip, a squash inside a squash, and three stacked branches landed in order.
+- Test that a changeset stored without a claim never gets a row, in a create
+  and in a land batch.
+- Measure merges on a trunk of 10,000 squashes and set the limit of the walk.
+- Find out whether the refusal at the limit can be kept to merges where a
+  squash row could apply, so that a branch far behind with no squash in play
+  still merges as today.
+
+## Related
+A private review ref, readable by named identities only, has been suggested. A
+squash of one could use the same row. But the row would then name changesets
+others may not see, and a conflict report would show text from a merge base
+they may not read. That design has to settle both; this one does not.

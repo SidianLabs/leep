@@ -8,6 +8,7 @@ use gix::bstr::ByteSlice;
 use gix::objs::tree::EntryKind;
 use gix::ObjectId;
 use leep_core::{ChangesetId, DerivedRow, Error, Hash, RefUpdateContext, Result};
+use leep_derive::changeset_gc::RescueBy;
 use leep_derive::Repo;
 use tokio::sync::mpsc;
 
@@ -51,6 +52,8 @@ pub struct ImportOptions {
 pub struct ImportReport {
     pub commits_imported: usize,
     pub commits_skipped: usize,
+    /// Of those skipped, the ones that had lost the map back to git.
+    pub maps_completed: usize,
     pub blobs_uploaded: usize,
     /// Gitlinks added or changed, counted once per commit that did.
     pub submodules_skipped: usize,
@@ -358,27 +361,75 @@ async fn prepare_and_upload(
     Ok((oid, p, wanted.len()))
 }
 
-/// Commits reachable from `head` that are not yet mapped, parents first, plus
-/// the number of mapped commits met on the way.
-async fn plan(
-    repo: &Repo,
-    ts: &gix::ThreadSafeRepository,
-    head: ObjectId,
-) -> Result<(Vec<ObjectId>, usize)> {
-    let mut order = Vec::new();
+/// What [`check_map`] found for a commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mapped {
+    /// Not imported, or its changeset is gone: import it.
+    No,
+    /// Mapped both ways to a stored changeset.
+    Whole,
+    /// Its changeset is stored and the missing row was written now.
+    Completed,
+}
+
+/// Whether `oid` is mapped to a stored changeset, completing its map if
+/// half of it is missing.
+///
+/// Imports once wrote the two rows of a map apart, git-to-leep first. One
+/// killed between them left a changeset that no root names (ADR 0059 root 5
+/// is the other row), so a sweep may condemn or delete it. Stored, it keeps
+/// its id and gets the missing row: importing it again could make another
+/// changeset, if an older version encoded the commit differently, beside the
+/// one refs name. Deleted, it is as good as never imported.
+async fn check_map(repo: &Repo, oid: &ObjectId) -> Result<Mapped> {
+    let meta = repo.meta();
+    let Some(id) = lookup_leep(&**meta, oid).await? else {
+        return Ok(Mapped::No);
+    };
+    let whole = meta.get_derived(LEEP_TO_GIT, &id.0).await?.is_some();
+    if !whole {
+        repo.rescue_changesets(&[id], RescueBy::Mirror).await?;
+    }
+    if meta.get_changeset(&id).await?.is_none() {
+        return Ok(Mapped::No);
+    }
+    if whole {
+        return Ok(Mapped::Whole);
+    }
+    meta.put_derived(LEEP_TO_GIT, &id.0, Bytes::copy_from_slice(oid.as_bytes()))
+        .await?;
+    Ok(Mapped::Completed)
+}
+
+/// What an import has to do.
+#[derive(Default)]
+struct Plan {
+    /// Commits to import, parents first.
+    order: Vec<ObjectId>,
+    /// Mapped commits met on the way.
+    skipped: usize,
+    /// Those whose map was completed.
+    completed: usize,
+}
+
+/// Walk from `head` to the commits already mapped. What lies behind one of
+/// those needs no look: its changeset is a root, which keeps its ancestors.
+async fn plan(repo: &Repo, ts: &gix::ThreadSafeRepository, head: ObjectId) -> Result<Plan> {
+    let mut plan = Plan::default();
     let mut seen = HashSet::new();
-    let mut skipped = 0;
     let mut stack = vec![(head, false)];
     while let Some((oid, expanded)) = stack.pop() {
         if expanded {
-            order.push(oid);
+            plan.order.push(oid);
             continue;
         }
         if !seen.insert(oid) {
             continue;
         }
-        if lookup_leep(&**repo.meta(), &oid).await?.is_some() {
-            skipped += 1;
+        let mapped = check_map(repo, &oid).await?;
+        if mapped != Mapped::No {
+            plan.skipped += 1;
+            plan.completed += usize::from(mapped == Mapped::Completed);
             continue;
         }
         stack.push((oid, true));
@@ -397,7 +448,7 @@ async fn plan(
             stack.push((p, false));
         }
     }
-    Ok((order, skipped))
+    Ok(plan)
 }
 
 /// Import the commit DAG reachable from `rev`. Already-mapped commits are
@@ -421,9 +472,14 @@ pub async fn import(
         let id = obj.peel_to_commit().map_err(gerr)?.id;
         id
     };
-    let (order, skipped) = plan(repo, &ts, head).await?;
+    let Plan {
+        order,
+        skipped,
+        completed,
+    } = plan(repo, &ts, head).await?;
     let mut report = ImportReport {
         commits_skipped: skipped,
+        maps_completed: completed,
         ..Default::default()
     };
     let meta = repo.meta();
@@ -560,6 +616,13 @@ pub async fn import(
                         "ref {name} at {c} is not an ancestor of {head_id}; refusing non-fast-forward"
                     )));
                 }
+            }
+            // As every ref move does (ADR 0059), though its map is whole now.
+            repo.rescue_changesets(&[head_id], RescueBy::Ref).await?;
+            if meta.get_changeset(&head_id).await?.is_none() {
+                return Err(Error::Conflict(format!(
+                    "changeset {head_id} was deleted while importing; run the import again"
+                )));
             }
             let ctx = RefUpdateContext::new("import").message(format!("git {head}"));
             if !meta.cas_ref_logged(name, cur, Some(head_id), &ctx).await? {

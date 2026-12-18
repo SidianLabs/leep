@@ -1164,3 +1164,229 @@ async fn export_follows_the_recorded_style() {
         "{err}"
     );
 }
+
+/// The git-to-leep row of an imported commit, without its leep-to-git one:
+/// what an import killed between the two left, before both went in the
+/// changeset's own write. Only the second row makes the changeset a GC root.
+async fn halve_map(repo: &Repo, id: ChangesetId) {
+    let n = repo
+        .meta()
+        .delete_derived_keys(&[leep_git::LEEP_TO_GIT], &[id.0])
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+async fn has_map_to_git(repo: &Repo, id: ChangesetId) -> bool {
+    let row = repo.meta().get_derived(leep_git::LEEP_TO_GIT, &id.0);
+    row.await.unwrap().is_some()
+}
+
+/// A clock a day ahead, so nothing is young, whose first sleep waits for
+/// the test: collect sleeps between batches.
+struct SteppedClock {
+    now: std::sync::atomic::AtomicI64,
+    slept: std::sync::atomic::AtomicBool,
+    asleep: tokio::sync::Notify,
+    wake: tokio::sync::Notify,
+}
+
+impl SteppedClock {
+    fn new() -> Self {
+        use leep_derive::gc::Clock;
+        SteppedClock {
+            now: (leep_derive::gc::SystemClock.now() + 86_400).into(),
+            slept: false.into(),
+            asleep: tokio::sync::Notify::new(),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn advance(&self, secs: i64) {
+        self.now
+            .fetch_add(secs, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl leep_derive::gc::Clock for SteppedClock {
+    fn now(&self) -> i64 {
+        self.now.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn sleep(&self, _: std::time::Duration) {
+        if !self.slept.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.asleep.notify_one();
+            self.wake.notified().await;
+        }
+    }
+}
+
+fn sweep_options() -> leep_derive::changeset_sweep::SweepOptions {
+    leep_derive::changeset_sweep::SweepOptions {
+        grace: std::time::Duration::ZERO,
+        batch: 1,
+        rate: 1,
+        ..Default::default()
+    }
+}
+
+/// `main` either does not exist or names a stored changeset.
+async fn assert_main_is_stored(repo: &Repo) {
+    if let Some(id) = repo.meta().get_ref("main").await.unwrap() {
+        assert!(
+            repo.meta().get_changeset(&id).await.unwrap().is_some(),
+            "main names {id}, which is not stored"
+        );
+    }
+}
+
+/// A control for the half-map tests: with both rows written, a sweep keeps
+/// the imported changeset. It passes without the fix too.
+#[tokio::test]
+async fn a_whole_map_keeps_an_imported_changeset_from_a_sweep() {
+    use leep_derive::changeset_sweep::condemn;
+    let d = init();
+    write(d.path(), "a.txt", "1");
+    commit(d.path(), "one");
+    let repo = new_repo();
+    import(&repo, d.path(), "main", &ImportOptions::default())
+        .await
+        .unwrap();
+    let r = condemn(&repo, &sweep_options(), &SteppedClock::new())
+        .await
+        .unwrap();
+    assert_eq!((r.stored, r.unreachable, r.condemned), (1, 0, 0), "{r:?}");
+}
+
+#[tokio::test]
+async fn an_import_sets_no_ref_to_a_changeset_already_swept() {
+    use leep_derive::changeset_sweep::{collect, condemn};
+    let d = init();
+    write(d.path(), "a.txt", "1");
+    commit(d.path(), "one");
+    let repo = new_repo();
+    let head = import(&repo, d.path(), "main", &ImportOptions::default())
+        .await
+        .unwrap()
+        .head
+        .unwrap();
+    halve_map(&repo, head).await;
+
+    let clock = SteppedClock::new();
+    // Nothing to wait for here.
+    clock.slept.store(true, std::sync::atomic::Ordering::SeqCst);
+    let opts = sweep_options();
+    condemn(&repo, &opts, &clock).await.unwrap();
+    clock.advance(3600);
+    let swept = collect(&repo, &opts, &clock).await.unwrap();
+    assert_eq!(swept.deleted, 1, "{swept:?}");
+
+    let opts = ImportOptions {
+        set_ref: Some("main".into()),
+        ..Default::default()
+    };
+    let again = import(&repo, d.path(), "main", &opts).await.unwrap();
+    assert_eq!((again.commits_imported, again.commits_skipped), (1, 0));
+    assert_eq!(repo.meta().get_ref("main").await.unwrap(), again.head);
+    assert_main_is_stored(&repo).await;
+    assert!(has_map_to_git(&repo, again.head.unwrap()).await);
+}
+
+/// Half a map is completed in place, for the head and for the parent of a
+/// new commit, and the changeset keeps its id.
+#[tokio::test]
+async fn an_import_completes_half_a_map() {
+    use leep_derive::changeset_sweep::condemn;
+    let d = init();
+    write(d.path(), "a.txt", "1");
+    commit(d.path(), "one");
+    let repo = new_repo();
+    let opts = ImportOptions::default();
+    let one = import(&repo, d.path(), "main", &opts).await.unwrap();
+    let id = one.head.unwrap();
+
+    halve_map(&repo, id).await;
+    let r = import(&repo, d.path(), "main", &opts).await.unwrap();
+    assert_eq!(
+        (r.commits_imported, r.commits_skipped, r.maps_completed),
+        (0, 1, 1)
+    );
+    assert_eq!(r.head, Some(id));
+    assert!(has_map_to_git(&repo, id).await);
+    let c = condemn(&repo, &sweep_options(), &SteppedClock::new())
+        .await
+        .unwrap();
+    assert_eq!(c.condemned, 0, "{c:?}");
+
+    halve_map(&repo, id).await;
+    write(d.path(), "a.txt", "2");
+    commit(d.path(), "two");
+    let r = import(&repo, d.path(), "main", &opts).await.unwrap();
+    assert_eq!(
+        (r.commits_imported, r.commits_skipped, r.maps_completed),
+        (1, 1, 1)
+    );
+    let two = repo.meta().get_changeset(&r.head.unwrap()).await.unwrap();
+    assert_eq!(two.unwrap().parents, [id]);
+    assert!(has_map_to_git(&repo, id).await);
+
+    let r = import(&repo, d.path(), "main", &opts).await.unwrap();
+    assert_eq!((r.commits_skipped, r.maps_completed), (1, 0));
+}
+
+#[tokio::test]
+async fn an_import_during_a_collect_keeps_the_head_it_sets() {
+    use leep_derive::changeset_sweep::{collect, condemn};
+    let d = init();
+    write(d.path(), "a.txt", "1");
+    commit(d.path(), "one");
+    let (blobs, meta) = (
+        Arc::new(MemoryBlobStore::new()),
+        Arc::new(MemoryMetaStore::new()),
+    );
+    let repo = Repo::new(blobs.clone(), meta.clone());
+    let head = import(&repo, d.path(), "main", &ImportOptions::default())
+        .await
+        .unwrap()
+        .head
+        .unwrap();
+    halve_map(&repo, head).await;
+    // A child, which collect deletes in a batch of its own before its parent.
+    let mut child = repo.meta().get_changeset(&head).await.unwrap().unwrap();
+    child.parents = vec![head];
+    child.message = "child".into();
+    child.changes.clear();
+    child.extra.clear();
+    repo.create_changeset(child).await.unwrap();
+
+    let clock = SteppedClock::new();
+    let opts = sweep_options();
+    let c = condemn(&repo, &opts, &clock).await.unwrap();
+    assert_eq!(c.condemned, 2, "{c:?}");
+    clock.advance(3600);
+
+    // `leep-git import` is a process of its own, with its own handle.
+    let other = Repo::new(blobs, meta);
+    let importing = async {
+        clock.asleep.notified().await;
+        let opts = ImportOptions {
+            set_ref: Some("main".into()),
+            ..Default::default()
+        };
+        let r = import(&other, d.path(), "main", &opts).await;
+        clock.wake.notify_one();
+        r
+    };
+    let (swept, imported) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(collect(&repo, &opts, &clock), importing)
+    })
+    .await
+    .expect("collect never slept between its batches");
+    let swept = swept.unwrap();
+    assert_eq!((swept.deleted, swept.abandoned), (1, 1), "{swept:?}");
+    let imported = imported.unwrap();
+    assert_eq!((imported.head, imported.maps_completed), (Some(head), 1));
+    assert_eq!(repo.meta().get_ref("main").await.unwrap(), Some(head));
+    assert_main_is_stored(&repo).await;
+}

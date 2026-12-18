@@ -55,6 +55,15 @@ pub const MIN_QUEUE_BATCHES: usize = 2;
 /// record, so none lands twice.
 pub const MAX_BATCH_LIFETIME: Duration = Duration::from_secs(60);
 
+/// How long one move of a ref may take from here, waiting for a connection
+/// and for other moves included: several statements, so the database's
+/// statement timeout does not bound it. A move given up on rolls back unless
+/// its commit was already sent. The last a batch can move a ref is therefore
+/// [`MAX_BATCH_LIFETIME`] and this after its fence read, plus that commit.
+/// `gc --unreachable` checks its fence against the three, with the statement
+/// timeout as an allowance for the commit: no setting bounds a `COMMIT`.
+pub const MAX_MOVE_TIME: Duration = Duration::from_secs(60);
+
 /// Most unlanded changesets one land replays (#158). A replay runs on the
 /// ref's leader, ahead of every land queued behind it, and costs a rebase
 /// per member; a longer stack is refused up front, to be landed in pieces.
@@ -503,10 +512,26 @@ struct InFlight {
     /// A changeset that passed the policy need not be checked again when a
     /// lost CAS redoes the batch, unless the policy reads the head.
     checked: Checked,
+    /// The error of a move of this batch that may have applied, or still
+    /// may. Kept for the rest of the batch.
+    unsettled: Option<Error>,
 }
 
 impl InFlight {
+    /// Every answer of a batch to a land goes through here. After a move
+    /// whose outcome is unknown that is "landed" or the move's error: a
+    /// conflict, a refusal or a 409 would all say that nothing moved.
+    ///
+    /// Two ways around it, neither of which says so. [`reroute`](Self::reroute)
+    /// hands the land to another server; its one caller answers a land with
+    /// such a move here instead. And a batch that dies drops `q.reply`, which
+    /// its caller reads as "abandoned, retry" (a 500).
     fn answer(self, result: Result<LandResponse>, attempts: u32, exhausted: bool) {
+        let result = match (result, self.unsettled) {
+            (Ok(landed @ LandResponse::Landed { .. }), _) => Ok(landed),
+            (_, Some(unknown)) => Err(unknown),
+            (result, None) => result,
+        };
         // A caller that went away no longer wants the answer.
         let _ = self.q.reply.send(Answer {
             result,
@@ -1132,9 +1157,9 @@ impl Repo {
     /// Two rescues, each of which may wait up to `DOOM_WAIT` (30 s) for a
     /// delete in progress, so one attempt can wait 60 s, past
     /// [`MAX_BATCH_LIFETIME`]. That is safe: the deadline is checked again
-    /// just before the swap, so a late attempt moves nothing and answers a
-    /// retryable error, and a keyed land is then answered from its record
-    /// when resent (ADR 0059 section 11).
+    /// after the flush, just before the swap, so a late attempt moves nothing
+    /// and answers a retryable error, and a keyed land is then answered from
+    /// its record when resent (ADR 0059 section 11).
     async fn rescue_land(&self, cs: ChangesetId, head: Option<ChangesetId>) -> Result<()> {
         self.rescue_condemned(&[cs], RescueBy::Land).await?;
         let stack = self.new_history(cs, head).await?;
@@ -1168,6 +1193,7 @@ impl Repo {
                 InFlight {
                     q,
                     checked: Checked::default(),
+                    unsettled: None,
                 }
             })
             .collect();
@@ -1201,8 +1227,13 @@ impl Repo {
                     let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut lands)
                         .into_iter()
                         .partition(|l| l.q.led);
-                    for l in gone {
-                        l.reroute();
+                    for mut l in gone {
+                        // The new holder would not know of a move that may
+                        // have applied, so its error is the answer.
+                        match l.unsettled.take() {
+                            Some(unknown) => l.answer(Err(unknown), attempt, false),
+                            None => l.reroute(),
+                        }
                     }
                     lands = keep;
                     if lands.is_empty() {
@@ -1544,8 +1575,15 @@ impl Repo {
                 let _ = tx.send(ahead);
             }
             // Whether an error came from the swap itself.
-            let applied = match staging.flush(self).await {
+            let applied = match staging.flush_rescued(self, fenced).await {
                 Err(e) => Err((e, false)),
+                // A flush takes as long as the store does.
+                Ok(()) if started.elapsed() >= MAX_BATCH_LIFETIME => {
+                    for l in waiting.into_iter().map(|(l, _)| l).chain(lands) {
+                        l.answer(Err(past_deadline(target_ref)), attempt, false);
+                    }
+                    return;
+                }
                 Ok(()) => self
                     .commit_steps(target_ref, start, &steps)
                     .await
@@ -1594,7 +1632,13 @@ impl Repo {
                 }
                 // The commit may or may not have applied. Another pass reads
                 // the head again and either finds each stack in it or replays.
-                Err((e, _)) => {
+                Err((e, swapping)) => {
+                    if swapping {
+                        let waiting = waiting.iter_mut().map(|(l, _)| l);
+                        for l in waiting.chain(&mut lands) {
+                            l.unsettled = Some(duplicate(&e));
+                        }
+                    }
                     commit_errors += 1;
                     if commit_errors >= MAX_COMMIT_ERRORS {
                         for l in waiting.into_iter().map(|(l, _)| l).chain(lands) {
@@ -1785,16 +1829,27 @@ impl Repo {
         start: Option<ChangesetId>,
         steps: &[RefStep],
     ) -> Result<usize> {
-        if let [step] = steps {
-            self.meta()
-                .cas_ref_logged(target_ref, start, step.new, &step.ctx)
-                .await
-                .map(usize::from)
-        } else {
-            self.meta()
-                .cas_ref_logged_chain(target_ref, start, steps)
-                .await
-        }
+        let moved = async {
+            if let [step] = steps {
+                self.meta()
+                    .cas_ref_logged(target_ref, start, step.new, &step.ctx)
+                    .await
+                    .map(usize::from)
+            } else {
+                self.meta()
+                    .cas_ref_logged_chain(target_ref, start, steps)
+                    .await
+            }
+        };
+        // Not a `Conflict`, which would say that nothing moved.
+        tokio::time::timeout(MAX_MOVE_TIME, moved)
+            .await
+            .unwrap_or_else(|_| {
+                Err(Error::Storage(format!(
+                    "moving {target_ref:?} did not finish within {}s",
+                    MAX_MOVE_TIME.as_secs()
+                )))
+            })
     }
 
     /// What landing `cs` does on top of `head`: what one attempt of a lone
@@ -1891,8 +1946,9 @@ impl Repo {
         let mut want = Vec::new();
         let mut walked = 0;
         let mut seen = HashSet::from([head]);
-        let mut stack = vec![head];
-        while let Some(id) = stack.pop() {
+        let mut next = VecDeque::from([head]);
+        // In the order the scan walks.
+        while let Some(id) = next.pop_front() {
             if !self.cached_generation(id).is_some_and(|g| g > floor) {
                 continue;
             }
@@ -1904,7 +1960,7 @@ impl Repo {
                 break;
             }
             if let Some(parents) = self.cached_parents(id) {
-                stack.extend(parents.iter().filter(|p| seen.insert(**p)));
+                next.extend(parents.iter().copied().filter(|p| seen.insert(*p)));
             }
         }
         if want.is_empty() {
@@ -1940,6 +1996,9 @@ impl Repo {
     /// A copy sits on a head that was not below `cs`, so its generation is
     /// above `cs`'s; the walk stops at that bound, and after
     /// [`LANDED_COPY_SCAN`] changesets, past which a retry may land twice.
+    /// It goes by hops from the head, not down one parent first: a long merged
+    /// branch then does not use the scan up before the ref's recent lands,
+    /// whichever parent of the merge leads to them.
     ///
     /// `origins` remembers the rows read, for the other lands of a batch.
     async fn landed_copy(
@@ -1950,9 +2009,9 @@ impl Repo {
     ) -> Result<Option<ChangesetId>> {
         let floor = self.generation(cs).await?;
         let mut seen = HashSet::from([head]);
-        let mut stack = vec![head];
+        let mut next = VecDeque::from([head]);
         let mut scanned = 0;
-        while let Some(id) = stack.pop() {
+        while let Some(id) = next.pop_front() {
             let origin = match origins.get(&id) {
                 Some(o) => *o,
                 None => {
@@ -1970,7 +2029,7 @@ impl Repo {
             }
             for &p in self.parents(id).await?.iter() {
                 if seen.insert(p) && self.generation(p).await? > floor {
-                    stack.push(p);
+                    next.push_back(p);
                 }
             }
         }
@@ -2434,6 +2493,30 @@ impl Repo {
         ctx: &RefUpdateContext,
         led: bool,
     ) -> Option<Result<RebaseOntoResponse>> {
+        // As `InFlight::answer`: after a move whose outcome is unknown,
+        // nothing may say that the ref did not move.
+        let mut unsettled = None;
+        let result = self
+            .rebase_onto_tries(target_ref, onto, expected_base, ctx, led, &mut unsettled)
+            .await;
+        match (result, unsettled) {
+            (Some(Ok(moved @ RebaseOntoResponse::Moved { .. })), _) => Some(Ok(moved)),
+            (_, Some(unknown)) => Some(Err(unknown)),
+            (result, None) => result,
+        }
+    }
+
+    /// The attempts; `unsettled` is set to the error of a move that may have
+    /// applied, or still may.
+    async fn rebase_onto_tries(
+        &self,
+        target_ref: &str,
+        onto: ChangesetId,
+        expected_base: ChangesetId,
+        ctx: &RefUpdateContext,
+        led: bool,
+        unsettled: &mut Option<Error>,
+    ) -> Option<Result<RebaseOntoResponse>> {
         let started = tokio::time::Instant::now();
         let mut checked = Checked::default();
         let mut commit_errors = 0;
@@ -2476,19 +2559,32 @@ impl Repo {
                 new: Some(head),
                 ctx: ctx.clone(),
             };
-            let applied = match staging.flush(self).await {
+            let flushed = match self.changeset_fence_active(true).await {
+                Ok(fenced) => staging.flush_rescued(self, fenced).await,
                 Err(e) => Err(e),
-                Ok(()) => self.commit_steps(target_ref, start, &[step]).await,
+            };
+            let applied = match flushed {
+                Err(e) => Err((e, false)),
+                Ok(()) if started.elapsed() >= MAX_BATCH_LIFETIME => {
+                    return Some(Err(past_deadline(target_ref)));
+                }
+                Ok(()) => self
+                    .commit_steps(target_ref, start, &[step])
+                    .await
+                    .map_err(|e| (e, true)),
             };
             match applied {
                 Ok(1) => return Some(Ok(RebaseOntoResponse::Moved { head, rebased })),
                 // Lost to another server's move, or its record of this land
                 // id: the next attempt reads both again.
-                Ok(_) | Err(Error::Conflict(_)) => {
+                Ok(_) | Err((Error::Conflict(_), _)) => {
                     commit_errors = 0;
                     metrics::counter!("leep_land_cas_losses_total").increment(1);
                 }
-                Err(e) => {
+                Err((e, swapping)) => {
+                    if swapping {
+                        *unsettled = Some(duplicate(&e));
+                    }
                     commit_errors += 1;
                     if commit_errors >= MAX_COMMIT_ERRORS {
                         return Some(Err(e));
