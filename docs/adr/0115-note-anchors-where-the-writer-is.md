@@ -77,8 +77,9 @@ No column changes. Migration 0013 (SQLite and Postgres) adds a partial index
 on planned notes and raises the schema version, so a server from before it,
 which cannot parse the new anchor types, refuses to start on a database that
 may hold them (ADR 0023). A server after it refuses to write the new types
-on a database that has not been migrated, with a message naming the
-migration.
+on a database that has not been migrated: the operator, not the client, can
+fix that, so the client gets a 500 and the server log, under the request id,
+names the migration to run.
 
 ## Consequences
 - An agent can write a note on the file it just landed on its own ref,
