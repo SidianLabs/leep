@@ -7,10 +7,18 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result};
+use crate::{ChangesetId, Error, Hash, Result};
 
 /// Derived-data kind holding one stored [`Review`] per (changeset, reviewer).
 pub const REVIEW_KIND: &str = "review-v1";
+
+/// The key of `reviewer`'s review of `id` in [`REVIEW_KIND`].
+pub fn review_key(id: ChangesetId, reviewer: &str) -> Hash {
+    let mut bytes = Vec::with_capacity(32 + reviewer.len());
+    bytes.extend_from_slice(id.0.as_bytes());
+    bytes.extend_from_slice(reviewer.as_bytes());
+    Hash::of_object("review", &bytes)
+}
 
 /// Name of the owners file in any directory of the tree.
 pub const OWNERS_FILE: &str = "OWNERS";

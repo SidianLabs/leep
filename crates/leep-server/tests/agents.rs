@@ -1528,10 +1528,17 @@ async fn live_reviewers_count_after_many_have_expired() {
     assert!(r.msg().contains("rejected by orch/rev"), "{}", r.body);
 }
 
-/// The live delegated reviewers have no limit on their number, so one
-/// decision reads their list once, however many origins it compares.
+/// The live delegated reviewers have no limit on their number, so a decision
+/// never reads their list where the review index names who reviewed, only one
+/// range for each changeset (ADR 0128). Without the index it reads the list
+/// once, however many origins it compares.
 #[tokio::test]
-async fn a_decision_reads_the_delegated_reviewers_once() {
+async fn a_decision_reads_the_delegated_reviewers_at_most_once() {
+    list_reads_of_a_decision(true, 11).await;
+    list_reads_of_a_decision(false, 1).await;
+}
+
+async fn list_reads_of_a_decision(indexed: bool, reads: u64) {
     use leep_core::review::Verdict;
     use leep_server::review::{RequireReview, ReviewPolicy, ReviewService};
     use leep_testkit::budget::Budget;
@@ -1546,6 +1553,9 @@ async fn a_decision_reads_the_delegated_reviewers_once() {
     );
     let repo = Repo::new(budget.clone(), budget.clone())
         .with_land_policy(Arc::new(RequireReview::new(svc.clone(), policy.refs)));
+    if !indexed {
+        repo.unmark_review_index().await.unwrap();
+    }
     let app = leep_server::router_with_review(repo.clone(), 1 << 20, Some(auth()), None, Some(svc));
     let grant = serde_json::json!({ "name": "rev", "review": true });
     let rev = child(&app, ORCH, grant).await;
@@ -1581,13 +1591,13 @@ async fn a_decision_reads_the_delegated_reviewers_once() {
         let r = call(&app, Method::GET, &uri, PLAIN, vec![]).await;
         let used = budget.stop();
         assert!(r.body.to_string().contains("orch/rev"), "{}", r.body);
-        assert_eq!(used.calls("meta.list_derived"), 1, "{uri}");
+        assert_eq!(used.calls("meta.list_derived"), reads, "{uri}");
     }
     budget.start();
     let r = land(&app, PLAIN, id, "main").await;
     let used = budget.stop();
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(used.calls("meta.list_derived"), 1, "land");
+    assert_eq!(used.calls("meta.list_derived"), reads, "land");
 }
 
 fn claims_of(token: &str) -> serde_json::Value {

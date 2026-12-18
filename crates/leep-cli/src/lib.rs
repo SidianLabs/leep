@@ -24,6 +24,7 @@ pub mod materialize;
 pub mod notices;
 pub mod overlay;
 pub mod paths;
+pub mod private;
 pub mod redirect;
 pub mod release;
 pub mod sign;

@@ -948,6 +948,18 @@ impl PostgresMetaStore {
         Ok(())
     }
 
+    /// Undo [`Self::add_feature`]; idempotent.
+    pub(crate) async fn remove_feature(&self, name: &str) -> Result<()> {
+        if self.has_features {
+            sqlx::query("DELETE FROM store_features WHERE name = $1")
+                .bind(name)
+                .execute(self.db_for("remove_feature"))
+                .await
+                .map_err(storage)?;
+        }
+        Ok(())
+    }
+
     /// Learn the changeset dictionaries added since this store last looked.
     pub(crate) async fn load_dicts(&self) -> Result<()> {
         if !self.has_dicts {
@@ -1131,12 +1143,50 @@ impl PostgresMetaStore {
     }
 }
 
+/// What sets or removes the write guard `name` of `kind`: each statement
+/// with the lock it may wait for, for [`guard_lock_error`].
+pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> [(&'static str, String); 2] {
+    let on_derived = "its lock on `derived`, behind a long write";
+    let on_function = "the lock on its trigger function, held by another change to it";
+    if on {
+        // The kind and the name are constants of this binary.
+        [
+            (on_function, format!(
+                "CREATE OR REPLACE FUNCTION leep_guard_{name}() RETURNS trigger \
+                 LANGUAGE plpgsql AS $$ BEGIN \
+                 IF current_setting('leep.{name}', true) IS DISTINCT FROM 'on' THEN \
+                   RAISE EXCEPTION 'this store needs a newer leep-server to write % rows', NEW.kind \
+                     USING HINT = 'upgrade this server (ADR 0128)'; \
+                 END IF; RETURN NEW; END $$"
+            )),
+            (on_derived, format!(
+                "CREATE OR REPLACE TRIGGER leep_guard_{name} \
+                 BEFORE INSERT OR UPDATE ON derived FOR EACH ROW \
+                 WHEN (NEW.kind = '{kind}') EXECUTE FUNCTION leep_guard_{name}()"
+            )),
+        ]
+    } else {
+        [
+            (
+                on_derived,
+                format!("DROP TRIGGER IF EXISTS leep_guard_{name} ON derived"),
+            ),
+            (
+                on_function,
+                format!("DROP FUNCTION IF EXISTS leep_guard_{name}()"),
+            ),
+        ]
+    }
+}
+
 /// How long setting or removing a write guard waits for each of its locks
 /// (the guard lock, then `derived` behind long writes) before it gives up.
-const GUARD_LOCK_TIMEOUT: &str = "5s";
+pub(crate) const GUARD_LOCK_TIMEOUT: &str = "5s";
 
 /// `waited_for` names the lock, as the two waits have different causes.
-fn guard_lock_error(waited_for: &str) -> impl FnOnce(sqlx::Error) -> leep_core::Error + '_ {
+pub(crate) fn guard_lock_error(
+    waited_for: &str,
+) -> impl FnOnce(sqlx::Error) -> leep_core::Error + '_ {
     move |e| {
         // 55P03 lock_not_available: `lock_timeout` expired.
         if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("55P03") {
@@ -1158,7 +1208,7 @@ const GUARD_SET: &str = "SELECT EXISTS (SELECT 1 FROM pg_trigger \
 /// trigger belong to one schema, so stores in different schemas of one
 /// database lock apart, and one waiting behind a long write holds back no
 /// other.
-const GUARD_LOCK: i32 = 7164739;
+pub(crate) const GUARD_LOCK: i32 = 7164739;
 
 #[async_trait]
 impl MetaStore for PostgresMetaStore {
@@ -2000,7 +2050,9 @@ impl MetaStore for PostgresMetaStore {
     /// gives up having changed nothing.
     async fn set_write_guard(&self, kind: &str, on: bool) -> Result<WriteGuard> {
         let name = guard_name(kind)?;
-        if (self.write_guard(kind).await? == WriteGuard::Set) != on {
+        // Removal always takes the lock: write_guard does not see a
+        // disabled trigger.
+        if !on || self.write_guard(kind).await? != WriteGuard::Set {
             let mut tx = self
                 .db_for("set_write_guard")
                 .begin()
@@ -2022,45 +2074,20 @@ impl MetaStore for PostgresMetaStore {
                     "the guard lock, held by another server setting or removing a guard on \
                      this store",
                 ))?;
-            let set: bool = sqlx::query_scalar(GUARD_SET)
-                .bind(format!("leep_guard_{name}"))
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(storage)?;
-            // Each statement with the lock it may wait for.
-            let on_derived = "its lock on `derived`, behind a long write";
-            let on_function = "the lock on its trigger function, held by another change to it";
-            let sql = if set == on {
+            // Removal always drops both, whatever is left: a disabled
+            // trigger would arm again on an operator's ENABLE, and a
+            // function would stay behind.
+            let done = on
+                && sqlx::query_scalar::<_, bool>(GUARD_SET)
+                    .bind(format!("leep_guard_{name}"))
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(storage)?;
+            let sql = if done {
                 // Done by the other meanwhile.
                 Vec::new()
-            } else if on {
-                // The kind and the name are constants of this binary.
-                vec![
-                    (on_function, format!(
-                        "CREATE OR REPLACE FUNCTION leep_guard_{name}() RETURNS trigger \
-                         LANGUAGE plpgsql AS $$ BEGIN \
-                         IF current_setting('leep.{name}', true) IS DISTINCT FROM 'on' THEN \
-                           RAISE EXCEPTION 'this store needs a newer leep-server to write % rows', NEW.kind \
-                             USING HINT = 'upgrade this server (ADR 0128)'; \
-                         END IF; RETURN NEW; END $$"
-                    )),
-                    (on_derived, format!(
-                        "CREATE OR REPLACE TRIGGER leep_guard_{name} \
-                         BEFORE INSERT OR UPDATE ON derived FOR EACH ROW \
-                         WHEN (NEW.kind = '{kind}') EXECUTE FUNCTION leep_guard_{name}()"
-                    )),
-                ]
             } else {
-                vec![
-                    (
-                        on_derived,
-                        format!("DROP TRIGGER IF EXISTS leep_guard_{name} ON derived"),
-                    ),
-                    (
-                        on_function,
-                        format!("DROP FUNCTION IF EXISTS leep_guard_{name}()"),
-                    ),
-                ]
+                guard_sql(kind, name, on).to_vec()
             };
             for (waits_for, s) in sql {
                 sqlx::query(AssertSqlSafe(s))
