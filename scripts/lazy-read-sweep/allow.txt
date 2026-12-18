@@ -1,0 +1,103 @@
+# Read sites of an unstored tree known to read outside the scope of the
+# changesets that can derive it again (ADR 0069), one per line:
+#
+#   <class> <frame>   # why
+#
+# The frame is a whole frame as the sweep logs it, closures and a trailing
+# generic argument list left out (`::{closure#N}`, `::<...>`), and matched
+# exactly. A logged site is the stack of the read, innermost first. Its
+# read frame is the innermost one that no `P` line names, and a line other
+# than `P` allows the site when that frame is its frame. The grain is the
+# function: a second read added in an allowed function's own body (in
+# effective_changes, gc::walk_tree or derive_tree_with, say) is allowed
+# with it. Tests of damage, where a tree really is gone, are in skip.txt.
+#
+# Classes:
+#   7-16  a read site still to be scoped; the number groups the sites one
+#         fix closes, under the headings below (1 to 6 and 15 are closed)
+#   0     not a hole: the miss is caught and derived again
+#   P     read machinery that only passes a read on; never a site itself
+#   T     a test helper that reads on its own (its own read only)
+#
+# Remove a line when its site is closed; scripts/lazy-read-sweep.sh fails
+# on any site no line allows.
+
+# Read machinery.
+P  <leep_derive::repo::Repo>::read_tree
+P  <leep_derive::repo::Repo>::read_trees
+P  <leep_derive::repo::Repo>::read_tree_shared
+P  <leep_derive::repo::Repo>::read_trees_shared
+P  <leep_derive::repo::Repo>::read_tree_view
+P  <leep_derive::repo::Repo>::read_owned
+P  <leep_derive::repo::Repo>::frame
+P  <leep_derive::repo::Repo>::lazy_first
+P  <leep_derive::repo::Repo>::lazy_nodes
+P  <leep_derive::repo::Repo>::derive_tree
+P  <leep_derive::repo::Repo>::unstored_closure
+P  <leep_derive::repo::Repo>::unstored_below
+P  <leep_derive::repo::Repo>::unstored_tree
+P  <leep_derive::repo::Repo>::entry_at
+P  <leep_derive::repo::Repo>::entries_at
+P  <leep_derive::repo::Repo>::file_at
+P  <leep_derive::repo::Repo>::lookup_file
+P  <leep_derive::repo::Repo>::lookup_files
+P  <leep_derive::repo::Repo>::files_at
+P  <leep_derive::repo::Repo>::diff_trees
+P  <leep_derive::repo::Repo>::diff_trees_after
+P  <leep_derive::repo::Repo>::materialize_tree
+P  <leep_derive::repo::Repo>::reading_under
+P  <leep_derive::repo::Repo>::under
+P  <leep_derive::tree_ops::Reads>::read
+P  leep_derive::tree_ops::ensure_dir
+P  leep_derive::tree_ops::build_tree
+P  leep_derive::tree_ops::apply_changes_inner
+P  <leep_derive::derived::history_tree::Cursor>::load
+P  <leep_derive::derived::history_tree::Cursor>::preload
+
+# 7: land staging.
+7  <leep_derive::land_stage::Staging>::stage_tree
+
+# 8: land replay.
+8  <leep_derive::repo::Repo>::effective_changes
+
+# 9: the restricted merge.
+9  <leep_derive::repo::Repo>::resolve_merge
+9  <leep_derive::repo::Repo>::merge_trees_as
+9  <leep_derive::repo::Repo>::merge_trees_full
+9  <leep_derive::repo::Repo>::collides
+9  <leep_derive::repo::Repo>::walk_entries
+
+# 10: gc mark.
+10 leep_derive::gc::walk_tree
+
+# 11: the changeset sweep.
+11 leep_derive::changeset_sweep::store_unstored_trees
+
+# 12: background repack's pack-order walk.
+12 <leep_derive::pack_order::Walk>::view
+
+# 13: content and search retention.
+13 <leep_derive::repo::Repo>::content_live_of
+13 <leep_derive::repo::Repo>::add_heads
+13 <leep_derive::repo::Repo>::backfill
+
+# 14: verify.
+14 <leep_derive::repo::Repo>::expected_git_tree_id
+
+# 16: tree rows: the bounded search scan.
+16 <leep_derive::repo::Repo>::recompute_tree_row
+
+# Not holes.
+0  <leep_derive::repo::Repo>::derive_tree_with   # derive_tree catches the miss and derives from stored trees
+
+# Test helpers that read with no scope.
+T  leep_derive::gc::check_mark_closure
+T  leep_derive::gc::tests::assert_no_dangling
+T  leep_derive::search::tests::tree_shape
+T  leep_derive::derived_segments::content_tests::dirs_of
+T  leep_derive::derived::history_tree::tests::every_entry_is_the_maximal_set_of_changes
+T  leep_derive::lazy_tree_tests::an_inherited_unstored_directory_outlives_its_origin
+T  leep_derive::land_fast_tests::check_strict
+T  auto_repack::assert_main_readable
+T  land_packs::assert_main_readable
+T  <backup::FastForwardBetween as leep_server::backup::Hooks>::after_meta_snapshot

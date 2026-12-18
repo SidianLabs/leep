@@ -4109,6 +4109,40 @@ shard directories; leave them, the next sweep deletes the first, and a
 server's first sweep after it starts (or the next repack) puts the second
 (whole objects) back.
 
+**Lazy-read sweep** (ADR 0069). A tree created without its nodes is read
+by deriving them from the changesets of the walk's scope; a read outside
+the right scope works only while the caches still hold what built the
+tree, so ordinary tests never see it miss. `scripts/lazy-read-sweep.sh`
+runs the leep-derive and leep-server tests with every create lazy
+(`LEEP_TEST_LAZY_CREATE=1`) and the caches emptied before every read from
+the blob store (`LEEP_TEST_FORGET_LAZY_TREES=log`), records each read site
+that then finds nothing (its walk's scope size and stack frames) and goes
+on with the node, so one run finds every site. It fails on a site no line
+of `scripts/lazy-read-sweep/allow.txt` allows, and on a failed test. A
+line allows a site by the exact name of the function that does the read
+(the innermost frame that is not read machinery, which the file lists
+too), so a new read in a function its callers reach still shows. The
+grain is the function: a second read added in an allowed function's own
+body (in `derive_tree_with`, say) is allowed with it.
+`LEEP_TEST_REQUIRE_SCOPE` fails an unscoped read before it can be logged,
+so the script refuses to start with it set. Which sites a run logs
+can move a little between runs (a miss that cannot go on returns an
+error, and what follows depends on test order), so run it again before
+adding a line for a new site. The tests in `eager.txt`
+assume stored trees and run in a second pass without forced lazy
+creation; `skip.txt` lists the tests it does not run, each with why. A
+name in either that is not a test fails the run, as does a second pass
+that ran fewer tests than `eager.txt` lists. Memory stores only, about an
+hour on 8 cores; `LEEP_SWEEP_TIMEOUT` bounds each pass (default `2h`). It
+reports and is not a required check yet.
+
+```sh
+scripts/lazy-read-sweep.sh --keep /tmp/sweep   # sites.log, lazy.log, eager.log kept
+```
+
+`LEEP_TEST_FORGET_LAZY_TREES=1` instead fails the first such read with its
+backtrace, for one test at a time.
+
 ## Soak tests
 
 `leep-soak` (ADR 0022) runs a swarm of simulated agents against a real
