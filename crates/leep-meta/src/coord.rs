@@ -1103,7 +1103,7 @@ impl CoordStore for PgCoordStore {
                 return Err(Error::Conflict(format!("note {old} is no longer open")));
             }
         }
-        tx.commit().await.map_err(storage)?;
+        tx.commit().await.map_err(note_err)?;
         Ok(stored(n, to_u64(id)?))
     }
 
@@ -1191,7 +1191,7 @@ impl CoordStore for PgCoordStore {
             .await
             .map_err(note_err)?
             .rows_affected();
-        tx.commit().await.map_err(storage)?;
+        tx.commit().await.map_err(note_err)?;
         Ok(n == 1)
     }
 

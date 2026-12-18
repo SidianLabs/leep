@@ -387,24 +387,28 @@ async fn postgres_a_note_row_held_past_the_lock_timeout_refuses_the_write() {
         max_per_hour: 1000,
         max_per_day: 1000,
     };
-    let target = c.add_note(&new("eve", "v0")).await.unwrap();
+    // Principals no other test uses: the note lock's keys are database-wide.
+    let target = c.add_note(&new("row-lock-eve", "v0")).await.unwrap();
     let mut hold = s.pool.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM notes WHERE id = $1 FOR UPDATE")
         .bind(target.id as i64)
         .execute(&mut *hold)
         .await
         .unwrap();
-    let mut next = new("eve", "v1");
+    let mut next = new("row-lock-eve", "v1");
     next.supersedes = Some(target.id);
+    // Refused for the held row, not for another test's hold on the
+    // principal's note lock.
     let refused = |what: &str, e: leep_core::Error| {
         assert!(
-            matches!(e, leep_core::Error::Refused { .. }),
+            matches!(&e, leep_core::Error::Refused { message, .. }
+                if message.contains("holds this note")),
             "{what}: {e:?}"
         );
     };
     refused("supersede", c.add_note(&next).await.unwrap_err());
     let report = NoteChange::Report {
-        by: "bob".into(),
+        by: "row-lock-bob".into(),
         max_per_hour: 10,
         owner: false,
     };

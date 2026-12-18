@@ -1499,7 +1499,7 @@ pub async fn check_notes_contract(store: &dyn CoordStore) {
     // refused and stored nothing. A loser is told the note is no longer
     // open (409) or, on a loaded database where it waited out the note
     // lock, to try again (503); if every writer waited it out, nothing was
-    // stored and the next try wins.
+    // stored, and supersede again (a few times, while refused) to get one.
     let target = store
         .add_note(&note("eve", "race/a.rs", "v0"))
         .await
@@ -1529,14 +1529,25 @@ pub async fn check_notes_contract(store: &dyn CoordStore) {
             );
         }
     }
-    if won.is_empty() {
-        won.push(store.add_note(&superseding("v17")).await.unwrap());
+    let mut tries = 0;
+    while won.is_empty() {
+        tries += 1;
+        match store.add_note(&superseding("v17")).await {
+            Ok(n) => won.push(n),
+            Err(Error::Refused { .. }) if tries < 10 => {}
+            Err(e) => panic!("superseding after every writer was refused: {e}"),
+        }
     }
     let eve = NoteFilter {
         principal: Some("eve".into()),
         ..all.clone()
     };
     assert_eq!(list(eve.clone()).await, [won[0].id, target.id]);
+    let old = store.get_note(target.id).await.unwrap().unwrap();
+    assert_eq!(
+        (old.state, old.superseded_by),
+        (NoteState::Superseded, Some(won[0].id))
+    );
 
     // Caps: open notes per principal, and notes per hour.
     let mut capped = note("cap", "cap/a", "one");

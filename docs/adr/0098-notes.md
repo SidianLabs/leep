@@ -244,11 +244,13 @@ restores with no notes.
 - A write: one transaction with an advisory lock, a bounded count on
   `notes_open` (at most 201 rows) and two on `notes_principal` (at most 30
   and 100), an insert, and with `supersedes` one locked read and one
-  update. The lock is waited for at most 2 s (`SET LOCAL lock_timeout`):
-  past it the write is refused before anything is written (503,
-  `Leep-Refused: note-lock`), so a stuck writer never holds pool
-  connections of others behind it. Reports take the same lock for their
-  reporter. A path anchor costs one
+  update. The lock is waited for at most 2 s (`SET LOCAL lock_timeout`),
+  and so is every other lock the write waits for, the note's row among
+  them (another principal's report, an endorsement, a retraction or the
+  expiry sweep may hold it): past it the write is refused before anything
+  is written (503, `Leep-Refused: note-lock`), so a stuck writer never
+  holds pool connections of others behind it. Reports take the same lock
+  for their reporter. A path anchor costs one
   tree lookup at `at` (O(depth), node cache).
 - A listing by path: one statement probing the anchor index for the path
   and each ancestor.
