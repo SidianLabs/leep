@@ -1660,7 +1660,8 @@ misses and occupancy as Prometheus metrics (see [OPERATIONS.md](OPERATIONS.md)).
   stays (ADR 0012, "Pruning claims").
   [ADR 0059](adr/0059-unreachable-changeset-gc.md) deletes changesets no
   root reaches (refs, every ref log entry, landed-copy scan windows with
-  each copy's chain of originals, attestations, mirror maps, a grace period) by the same condemn, fence and
+  each copy's chain of originals, attestations, mirror maps, a grace
+  period) by the same condemn, fence and
   collect protocol (`gc --unreachable`, off by default, behind the gate of
   its section 11). **Changesets are deleted only by that sweep**, children
   first, a batch per transaction, keeping every condemned ancestor of

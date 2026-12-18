@@ -437,20 +437,12 @@ pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<Unreachabl
     // The landed-copy scan window of every head (root 3): the scan's stack
     // walk visits at most LANDED_COPY_SCAN changesets, each within
     // LANDED_COPY_SCAN - 1 parent hops of the head, which this covers.
-    let mut window: HashSet<u32> = HashSet::new();
+    let mut first: Vec<u32> = Vec::new();
     for &h in &heads {
         let mut depth: HashMap<u32, usize> = HashMap::from([(h, 0)]);
         let mut queue = VecDeque::from([h]);
         while let Some(i) = queue.pop_front() {
-            // The chain as far as `land` follows it (`window_originals`).
-            let mut at = i;
-            for _ in 0..crate::signatures::MAX_REBASE_CHAIN {
-                let Some(&o) = origin_of.get(&at) else { break };
-                if !window.insert(o) {
-                    break;
-                }
-                at = o;
-            }
+            first.extend(origin_of.get(&i).copied());
             let d = depth[&i];
             if d + 1 >= crate::land::LANDED_COPY_SCAN {
                 continue;
@@ -464,6 +456,17 @@ pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<Unreachabl
         }
     }
 
+    // Their chains, by the sweep's own walk.
+    let window: HashSet<u32> = crate::changeset_reach::chain_closure(first, |level| {
+        let next: Vec<u32> = level
+            .iter()
+            .filter_map(|i| origin_of.get(i).copied())
+            .collect();
+        std::future::ready(Ok(next))
+    })
+    .await?
+    .into_iter()
+    .collect();
     let base: Vec<u32> = heads.iter().chain(&window).copied().collect();
 
     // Attestations and mirror maps, asked only about changesets the fewest

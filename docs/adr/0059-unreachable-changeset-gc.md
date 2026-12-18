@@ -91,6 +91,14 @@ reachable changesets are kept. The roots are exactly:
      at the first missing one. With only the first original kept, a middle
      copy could be swept once grace had passed, and work built on the
      original could then land it again.
+     - A row that does not decode ends what its chain keeps: the members
+       behind it are not kept, as the land's walk fails on the same row.
+       The mark counts such rows and logs one line; `verify` reports them.
+     - Cost: each member kept also keeps its unmarked ancestry, and through
+       it trees and contents. The worst case per head is 1,024 windowed
+       copies times 64 links, though members a head's copies share are
+       counted once. A member is released when the copy that named it
+       leaves every window.
 4. **Attestations.** Every changeset with a `signature-v1` or `review-v1`
    row. These rows are keyed by `hash(changeset, key id or reviewer)`.
    Policies check them on the original, not on the copy (ARCHITECTURE §10),

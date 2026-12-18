@@ -95,6 +95,9 @@ pub struct Reach {
     pub missing: u64,
     /// Stored changesets listed.
     pub stored: u64,
+    /// `rebased-origin-v1` rows met on the scan windows' chains that do not
+    /// decode. Each ends what its chain keeps; `verify` reports the row.
+    pub bad_origin_rows: u64,
 }
 
 /// Whether a row is there, whatever its value: only [`REACHED`] is ever
@@ -332,7 +335,15 @@ pub async fn mark(repo: &Repo, opts: &ReachOptions) -> Result<Reach> {
         ids.sort_unstable();
         transient.extend(attested(repo, &ids).await?);
         transient.extend(mirrored(repo, &ids).await?);
-        transient.extend(window_originals(repo).await?);
+        let (originals, bad) = window_originals(repo).await?;
+        if bad > 0 {
+            tracing::warn!(
+                rows = bad,
+                "{REBASED_ORIGIN_KIND} rows that do not decode end their chains in the scan window"
+            );
+        }
+        reach.bad_origin_rows = bad;
+        transient.extend(originals);
     }
 
     // Through unmarked changesets only: every other stored changeset has a
@@ -450,12 +461,14 @@ async fn having(
 /// merge it may, as a parent can be many generations below its child.
 ///
 /// Each original's own original is kept too, along the chain as far as
-/// `land` follows it (`MAX_REBASE_CHAIN` links): a copy of a copy is told
-/// from new work only through every middle copy's row.
-async fn window_originals(repo: &Repo) -> Result<Vec<ChangesetId>> {
+/// `land` follows it ([`chain_closure`]): a copy of a copy is told from new
+/// work only through every middle copy's row. A row that does not decode
+/// ends its chain; they are counted, the second value.
+async fn window_originals(repo: &Repo) -> Result<(Vec<ChangesetId>, u64)> {
     let heads: HashSet<ChangesetId> = repo.meta().list_refs().await?.into_values().collect();
     let band = crate::land::LANDED_COPY_SCAN as u64 - 1;
-    let mut out = Vec::new();
+    let bad = std::sync::atomic::AtomicU64::new(0);
+    let mut first = Vec::new();
     for head in heads {
         let Some(top) = generations(repo, &[head]).await?[0] else {
             continue;
@@ -464,16 +477,7 @@ async fn window_originals(repo: &Repo) -> Result<Vec<ChangesetId>> {
         let mut seen = HashSet::from([head]);
         let mut level = vec![head];
         while !level.is_empty() {
-            let keys: Vec<Hash> = level.iter().map(|id| id.0).collect();
-            let origins = repo
-                .meta()
-                .get_derived_many(REBASED_ORIGIN_KIND, &keys)
-                .await?;
-            out.extend(origins.into_iter().flatten().filter_map(|v| {
-                <[u8; 32]>::try_from(v.as_ref())
-                    .ok()
-                    .map(|a| ChangesetId(Hash(a)))
-            }));
+            first.extend(origins_of(repo, &level, &bad).await?);
             let mut next: Vec<ChangesetId> = Vec::new();
             for ps in parents_of(repo, &level).await?.into_iter().flatten() {
                 next.extend(ps.into_iter().filter(|p| seen.insert(*p)));
@@ -487,31 +491,66 @@ async fn window_originals(repo: &Repo) -> Result<Vec<ChangesetId>> {
                 .collect();
         }
     }
-    let mut seen: HashSet<ChangesetId> = HashSet::new();
-    let mut level: Vec<ChangesetId> = out.into_iter().filter(|o| seen.insert(*o)).collect();
-    let mut out = level.clone();
-    for _ in 1..crate::signatures::MAX_REBASE_CHAIN {
-        let mut next = Vec::new();
-        for chunk in level.chunks(BATCH) {
-            let keys: Vec<Hash> = chunk.iter().map(|id| id.0).collect();
-            for v in repo
-                .meta()
-                .get_derived_many(REBASED_ORIGIN_KIND, &keys)
-                .await?
-                .into_iter()
-                .flatten()
-            {
-                if let Ok(a) = <[u8; 32]>::try_from(v.as_ref()) {
-                    let o = ChangesetId(Hash(a));
-                    if seen.insert(o) {
-                        next.push(o);
-                    }
+    let bad_ref = &bad;
+    let out = chain_closure(first, move |level| async move {
+        origins_of(repo, &level, bad_ref).await
+    })
+    .await?;
+    Ok((out, bad.into_inner()))
+}
+
+/// The originals named by the `rebased-origin-v1` rows of `ids`, in
+/// batches; a row that does not decode adds one to `bad`.
+async fn origins_of(
+    repo: &Repo,
+    ids: &[ChangesetId],
+    bad: &std::sync::atomic::AtomicU64,
+) -> Result<Vec<ChangesetId>> {
+    let mut out = Vec::new();
+    for chunk in ids.chunks(BATCH) {
+        let keys: Vec<Hash> = chunk.iter().map(|id| id.0).collect();
+        for v in repo
+            .meta()
+            .get_derived_many(REBASED_ORIGIN_KIND, &keys)
+            .await?
+            .into_iter()
+            .flatten()
+        {
+            match <[u8; 32]>::try_from(v.as_ref()) {
+                Ok(a) => out.push(ChangesetId(Hash(a))),
+                Err(_) => {
+                    bad.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
-        if next.is_empty() {
+    }
+    Ok(out)
+}
+
+/// `first` (the originals of the copies in the scan windows) and their own
+/// originals, level by level, up to `MAX_REBASE_CHAIN` links from a
+/// windowed copy, as `land`'s walk goes. Level by level so each id is met
+/// at its shortest distance, and a shared seen set so each is read once.
+/// The sweep and the `gc --unreachable` report both call it, so they keep
+/// the same set.
+pub(crate) async fn chain_closure<T, F, Fut>(first: Vec<T>, mut origins: F) -> Result<Vec<T>>
+where
+    T: Copy + Eq + std::hash::Hash,
+    F: FnMut(Vec<T>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<T>>>,
+{
+    let mut seen: HashSet<T> = HashSet::new();
+    let mut level: Vec<T> = first.into_iter().filter(|o| seen.insert(*o)).collect();
+    let mut out = level.clone();
+    for _ in 1..crate::signatures::MAX_REBASE_CHAIN {
+        if level.is_empty() {
             break;
         }
+        let next: Vec<T> = origins(std::mem::take(&mut level))
+            .await?
+            .into_iter()
+            .filter(|o| seen.insert(*o))
+            .collect();
         out.extend(&next);
         level = next;
     }
@@ -586,6 +625,9 @@ pub(crate) async fn unreachable_oracle(repo: &Repo, opts: &ReachOptions) -> Vec<
         roots.extend(e.new);
     }
     // Scan windows, by walking every head's ancestry and testing the band.
+    // The chains follow the same rule as `window_originals`, 64 links from
+    // each windowed copy, read one row at a time: this checks the batching,
+    // the level walk and the bound, not the rule itself.
     for head in repo.meta().list_refs().await.unwrap().into_values() {
         let top = repo.generation(head).await.unwrap();
         let mut seen = HashSet::from([head]);
@@ -731,11 +773,17 @@ mod tests {
             at = id;
         }
         r.meta().cas_ref("main", None, Some(at)).await.unwrap();
+        // The control: unreferenced and past grace, so the run must list it.
+        let lone = commit(&r, &[base], &[("lone", Some("1"))], "lone").await;
         let o_ = later();
         let run = mark(&r, &o_).await.unwrap();
         // Each middle copy and `o` are reachable only through the rows.
         for id in &chain {
-            assert!(!run.unreachable.contains(id), "{id} swept: {:?}", run.unreachable);
+            assert!(
+                !run.unreachable.contains(id),
+                "{id} swept: {:?}",
+                run.unreachable
+            );
         }
         assert_eq!(run.unreachable, unreachable_oracle(&r, &o_).await);
         let report = crate::gc_unreachable::report(
@@ -750,8 +798,43 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(report.window_originals, 3);
-        assert_eq!(report.log_kept.unreachable, 0);
-        assert!(run.unreachable.is_empty(), "{:?}", run.unreachable);
+        assert_eq!(report.log_kept.unreachable, 1);
+        assert_eq!(run.unreachable, vec![lone]);
+        assert_eq!(run.bad_origin_rows, 0);
+    }
+
+    /// A link that does not decode ends what its chain keeps, and the mark
+    /// counts it.
+    #[tokio::test]
+    async fn a_damaged_link_ends_the_chain_and_is_counted() {
+        use leep_core::api::RebaseResponse;
+        let meta = Arc::new(MemoryMetaStore::new());
+        let r = Repo::new(Arc::new(MemoryBlobStore::new()), meta.clone());
+        let base = commit(&r, &[], &[("f", Some("0"))], "base").await;
+        let o = commit(&r, &[base], &[("o", Some("1"))], "o").await;
+        let mut chain = vec![o];
+        for i in 0..3 {
+            let onto = commit(&r, &[base], &[(&format!("x{i}"), Some("1"))], "x").await;
+            let RebaseResponse::Rebased { id } = r.rebase(chain[i], onto).await.unwrap() else {
+                panic!("rebase conflicted");
+            };
+            chain.push(id);
+        }
+        r.meta()
+            .cas_ref("main", None, Some(chain[3]))
+            .await
+            .unwrap();
+        r.meta()
+            .put_derived(REBASED_ORIGIN_KIND, &chain[2].0, Bytes::from_static(b"bad"))
+            .await
+            .unwrap();
+        let run = mark(&r, &later()).await.unwrap();
+        assert_eq!(run.bad_origin_rows, 1);
+        // `o` and the first copy go, with that copy's own parent; the copy
+        // whose link is damaged is still the window's original.
+        assert!(run.unreachable.contains(&chain[0]) && run.unreachable.contains(&chain[1]));
+        assert!(!run.unreachable.contains(&chain[2]) && !run.unreachable.contains(&chain[3]));
+        assert_eq!(run.unreachable.len(), 3, "{:?}", run.unreachable);
     }
 
     #[tokio::test]
