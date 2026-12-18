@@ -18,6 +18,7 @@ use crate::derived::{DerivedKind, Generation, RootTree, SkipPlan};
 use crate::gc::BLOB_CONDEMNED;
 use crate::signatures::REBASED_ORIGIN_KIND;
 use crate::Repo;
+use leep_core::squash_of::SQUASH_OF_KIND;
 
 /// What the replays of one batch attempt wrote, plus the immutable rows they
 /// read, so a land does not read again what the land before it read.
@@ -139,6 +140,10 @@ struct Staged {
     read_changesets: HashMap<ChangesetId, Changeset>,
     /// Stored rows of kinds whose value never changes once written.
     read_rows: HashMap<(String, Hash), Bytes>,
+    /// `squash-of-v1` rows found absent for stored changesets. Such a row
+    /// is written only with its changeset (ADR 0129), so absent stays
+    /// absent, and the lands of a batch do not each ask again.
+    no_squash: HashSet<Hash>,
     /// Blobs found in durable storage by this attempt: the contents of the
     /// batch's changesets, asked once by [`Staging::prefetch`], and any
     /// other blob a `contains` found. Each is named by a stored changeset
@@ -178,7 +183,10 @@ impl Staged {
 /// changeset and never changed, so a copy read earlier in the batch is still
 /// the stored value. Rows that move (GC marks, claims) are always read.
 fn immutable_kind(kind: &str) -> bool {
-    kind == RootTree::NAME_STR || kind == Generation::NAME || kind == REBASED_ORIGIN_KIND
+    kind == RootTree::NAME_STR
+        || kind == Generation::NAME
+        || kind == REBASED_ORIGIN_KIND
+        || kind == SQUASH_OF_KIND
 }
 
 fn no_refs() -> Error {
@@ -253,6 +261,13 @@ impl Staging {
         own.or_else(|| self.parent()?.row(kind, key))
     }
 
+    /// Whether `key`'s `squash-of-v1` row was found absent here or below.
+    fn no_squash(&self, kind: &str, key: &Hash) -> bool {
+        kind == SQUASH_OF_KIND
+            && (self.lock().no_squash.contains(key)
+                || self.parent().is_some_and(|p| p.no_squash(kind, key)))
+    }
+
     /// Whether `id`'s changeset or its rebase link was staged (not read)
     /// here or below.
     fn staged_origin(&self, id: &ChangesetId) -> bool {
@@ -319,10 +334,22 @@ impl Staging {
             .filter(|k| seen.insert(*k))
             .collect();
         let meta = repo.meta();
-        let (found, trees) = tokio::join!(
-            meta.get_changesets(ids),
-            meta.get_derived_many(RootTree::NAME_STR, &keys)
-        );
+        // The squash rows too, which each copy reads (ADR 0129), in the
+        // same round trip as the trees.
+        let id_keys: Vec<Hash> = ids.iter().map(|id| id.0).collect();
+        let reads = [
+            (RootTree::NAME_STR, &keys[..]),
+            (SQUASH_OF_KIND, &id_keys[..]),
+        ];
+        let (found, rows) = tokio::join!(meta.get_changesets(ids), meta.get_derived_kinds(&reads));
+        let (trees, squashes) = match rows {
+            Ok(mut rows) if rows.len() == 2 => {
+                let squashes = rows.pop();
+                (Ok(rows.pop().unwrap_or_default()), squashes)
+            }
+            Ok(_) => (Err(()), None),
+            Err(_) => (Err(()), None),
+        };
         // The contents the copies of these changesets will name, asked of
         // the store in one batch instead of once per copy (ADR 0068).
         let mut seen_contents = HashSet::new();
@@ -352,6 +379,10 @@ impl Staging {
                     .map(|(h, _)| *h),
             );
         }
+        let stored: Vec<bool> = match &found {
+            Ok(found) => found.iter().map(Option::is_some).collect(),
+            Err(_) => Vec::new(),
+        };
         if let Ok(found) = found {
             for (id, cs) in ids.iter().zip(found) {
                 if let Some(cs) = cs {
@@ -363,6 +394,21 @@ impl Staging {
             for (k, v) in keys.into_iter().zip(trees) {
                 if let Some(v) = v {
                     s.read_rows.insert((RootTree::NAME_STR.to_string(), k), v);
+                }
+            }
+        }
+        // Only for the changesets found stored: a row may still come with
+        // one that is not.
+        if let Some(squashes) = squashes {
+            for ((k, v), stored) in id_keys.into_iter().zip(squashes).zip(stored) {
+                match v {
+                    Some(v) => {
+                        s.read_rows.insert((SQUASH_OF_KIND.to_string(), k), v);
+                    }
+                    None if stored => {
+                        s.no_squash.insert(k);
+                    }
+                    None => {}
                 }
             }
         }
@@ -766,8 +812,9 @@ impl MetaStore for StagedMeta {
         let (mut out, skip): (Vec<Option<Bytes>>, Vec<bool>) = keys
             .iter()
             .map(|k| {
-                let staged_blob = kind == BLOB_CONDEMNED && self.staging.blob_staged(k);
-                (self.staging.row(kind, k), staged_blob)
+                let known = (kind == BLOB_CONDEMNED && self.staging.blob_staged(k))
+                    || self.staging.no_squash(kind, k);
+                (self.staging.row(kind, k), known)
             })
             .unzip();
         let missing: Vec<Hash> = keys
