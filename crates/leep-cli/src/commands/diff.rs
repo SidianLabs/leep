@@ -289,7 +289,11 @@ impl Item {
             return self.text();
         }
         let from = self.from.as_ref().map_or(self.path.as_str(), |(f, _)| f);
-        let mut out = format!("diff --git a/{from} b/{}\n", self.path);
+        let mut out = format!(
+            "diff --git {} {}\n",
+            crate::fmt::quote_path("a/", from),
+            crate::fmt::quote_path("b/", &self.path)
+        );
         if let Some((from, similarity)) = &self.from {
             out.push_str(&rename_line(from, &self.path, *similarity));
             out.push('\n');

@@ -412,7 +412,8 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
             e
         } else {
             CliError::user(format!(
-                "{e}; could not put back: {} (their content is in the snapshot)",
+                "{e}; could not put back: {} (commands refuse until a checkout \
+                 puts them back)",
                 failed.join(", ")
             ))
         });

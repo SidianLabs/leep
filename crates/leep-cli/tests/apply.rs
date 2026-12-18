@@ -605,7 +605,19 @@ fn a_kill_while_writing_leaves_commands_refusing_until_a_checkout() {
             "{args:?}: {err}"
         );
     }
-    let base = base_named(&text(&b.run(&["status"]).stderr));
+    let err = text(&b.run(&["status"]).stderr);
+    assert!(
+        err.contains("discards every uncommitted edit in the working copy, not only these"),
+        "{err}"
+    );
+    let base = base_named(&err);
+    // Only a forced checkout clears the record.
+    let out = b.run(&["checkout", &base]);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        text(&out.stderr).contains("cut off while writing"),
+        "{out:?}"
+    );
     ok(&b.run(&["checkout", "--force", &base]));
     ok(&b.run(&["status"]));
     assert_eq!(

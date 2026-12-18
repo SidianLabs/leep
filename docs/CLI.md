@@ -1044,10 +1044,16 @@ keeps are taken: `100644`, `100755` and `120000` (a symbolic link). A
 submodule (`160000`) or any other mode is refused.
 
 The patch is read strictly: a line that is not part of a hunk ends its file
-block, so a hunk after one is an error rather than dropped; so is a header
-line after a block's first hunk, a block that changes nothing, a quoted path
-with an unknown escape, and a `diff --git` line whose two paths cannot be
-told apart.
+block, so a hunk, a `GIT binary patch` or a git header line after one is an
+error rather than dropped; so is a header line after a block's first hunk,
+a block with both hunks and a binary part (or two binary parts), a block
+that changes nothing, a quoted path with an unknown escape or that is not
+UTF-8, and a `diff --git` line whose two paths cannot be told apart. A
+patch of more than 8,000,000 lines is refused before it is read further.
+Paths with a tab, newline, quote, backslash or other control character are
+quoted the way git quotes them, by `leep diff` too. A patch made with `git
+diff --no-prefix` applies with its paths as they are; without a `diff
+--git` line, `a/` and `b/` are taken off only as a pair.
 
 A patch is untrusted input. Its paths stay inside the working copy: an
 absolute path, `..`, `.leep` or `.git` is refused, and so is a path with a
@@ -1072,9 +1078,13 @@ The writes are undone if one fails. A `leep apply` (or merge, rebase,
 cherry-pick, revert, stash apply, sync or land) that is killed while
 writing cannot undo them: the files it was about to write were recorded
 first, so until `leep checkout --force BASE` puts the base's files back,
-`leep status`, `leep commit`, `leep squash` and the commands that write
-files refuse and name them; files among them the base does not have stay,
-and are yours to delete. A merge or pick cut off this way is not recorded,
+`leep status`, `leep commit`, `leep squash`, `leep checkout` without
+`--force` and the commands that write files refuse and name them. That
+checkout discards every uncommitted edit in the working copy, not only
+these files: copy any edit you want to keep elsewhere first. Files among
+them the base does not have stay, and are yours to delete. If the command
+was a `leep sync` that had taken a snapshot of your edits, the refusal does
+not name the snapshot. A merge or pick cut off this way is not recorded,
 so run it again. `leep restore PATH` puts a file back to its base version.
 
 ## Resolving a conflicted file

@@ -95,8 +95,8 @@ pub fn renamed_diff(from: &str, to: &str, old: Side, new: Side) -> String {
 /// take it.
 pub fn renamed_patch(from: &str, to: &str, old: Side, new: Side, binary: bool) -> String {
     let mut out = String::new();
-    let a = old.map_or("/dev/null".to_string(), |_| format!("a/{from}"));
-    let b = new.map_or("/dev/null".to_string(), |_| format!("b/{to}"));
+    let a = old.map_or("/dev/null".to_string(), |_| quote_path("a/", from));
+    let b = new.map_or("/dev/null".to_string(), |_| quote_path("b/", to));
     if let (Some((_, ok)), Some((_, nk))) = (old, new) {
         if ok != nk {
             out.push_str(&format!(
@@ -131,6 +131,35 @@ pub fn renamed_patch(from: &str, to: &str, old: Side, new: Side, binary: bool) -
             }
         }
     }
+    out
+}
+
+/// `prefix` and `path` as git writes them in a patch header: quoted in C
+/// style when the path holds a control character, `"` or `\`. A tab would
+/// otherwise end the path where a reader expects a timestamp.
+pub fn quote_path(prefix: &str, path: &str) -> String {
+    if !path
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b == b'"' || b == b'\\')
+    {
+        return format!("{prefix}{path}");
+    }
+    let mut out = String::from("\"");
+    out.push_str(prefix);
+    for c in path.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\{:03o}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
     out
 }
 

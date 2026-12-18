@@ -111,20 +111,7 @@ impl Ctx {
     /// Refuse while a checkout was cut off part-way: the files are a mix of
     /// two changesets, so status and commit would misreport them.
     pub fn refuse_interrupted(&self) -> Result<()> {
-        if let Some(o) = &self.wc.state.overlaying {
-            let back = o.base.map_or_else(|| "BASE".to_string(), |b| b.to_string());
-            return Err(CliError::user(format!(
-                "a command that writes files (merge, rebase, cherry-pick, revert, stash \
-                 apply, sync, land or apply) was cut off while writing {}; they may be a \
-                 mix of before and after, and a merge or pick it made is not recorded",
-                o.paths.join(", ")
-            ))
-            .with_hint(format!(
-                "look at those files and keep any edit of yours elsewhere, then \
-                 `leep checkout --force {back}` puts the base's files back (delete those \
-                 of them the base does not have), and run the command again"
-            )));
-        }
+        self.refuse_overlaying()?;
         match self.wc.state.materializing {
             Some(id) => Err(CliError::user(format!(
                 "a checkout of {} was interrupted and the working copy is part-way \
@@ -134,6 +121,30 @@ impl Ctx {
             ))),
             None => Ok(()),
         }
+    }
+
+    /// Refuse while a command that writes files over the working copy was
+    /// cut off part-way (`overlaying`).
+    pub fn refuse_overlaying(&self) -> Result<()> {
+        if let Some(o) = &self.wc.state.overlaying {
+            let back = o
+                .base
+                .map_or_else(|| self.wc.config.target_ref.clone(), |b| b.to_string());
+            return Err(CliError::user(format!(
+                "a command that writes files (merge, rebase, cherry-pick, revert, stash \
+                 apply, sync, land or apply) was cut off while writing {}; they may be a \
+                 mix of before and after, and a merge or pick it made is not recorded",
+                o.paths.join(", ")
+            ))
+            .with_hint(format!(
+                "`leep checkout --force {back}` puts every file back as the base has it, \
+                 and discards every uncommitted edit in the working copy, not only \
+                 these files: copy any edit you want to keep elsewhere first. Files \
+                 among these that the base does not have stay; delete them. Then run \
+                 the command again"
+            )));
+        }
+        Ok(())
     }
 
     pub fn require_clean(&self) -> Result<()> {

@@ -13,14 +13,15 @@
 //! Text before the first file block (a diffstat, a note) is skipped; in a
 //! mail everything up to the first `---` line is, so unlike `git am` a diff
 //! quoted in the message is never applied. After that the patch is read
-//! strictly: a stray line ends a block, and a hunk outside one is an error. Applying never
-//! guesses: a hunk applies where its old lines match exactly, at its line
+//! strictly: a stray line ends a block, and a hunk, a binary part or a git
+//! header line outside one is an error. Applying never guesses: a hunk applies where its old lines match exactly, at its line
 //! or the nearest other place, and otherwise becomes a conflict with both
 //! versions in markers. A hunk with no old lines applies only at its line.
 //!
 //! The patch is untrusted input: sizes it states are charged to a
-//! [`Budget`] before anything is unpacked, and it never decides how much
-//! memory is reserved.
+//! [`Budget`] before anything is unpacked, it never decides how much memory
+//! is reserved up front, and its lines are counted against
+//! [`MAX_PATCH_LINES`] before any is kept.
 
 use std::io::Read;
 
@@ -51,6 +52,9 @@ pub struct FilePatch {
     /// `mode change` line, which name them exactly: a `---`/`+++` pair
     /// in the block must agree.
     named: bool,
+    /// A `diff --git X X` line without `a/` and `b/` (`--no-prefix`): the
+    /// block's `---`/`+++` paths are taken as written.
+    no_prefix: bool,
 }
 
 impl FilePatch {
@@ -225,10 +229,47 @@ fn split_paths<'a>(rest: &'a str, sep: &str, a: &str, b: &str) -> Option<(&'a st
     same.then_some((left, right))
 }
 
+/// The two paths of a `diff --git` line when the first is quoted: the
+/// quoted one up to its closing `"`, and the rest after one space.
+fn split_quoted(rest: &str) -> Option<(&str, &str)> {
+    let b = rest.as_bytes();
+    if b.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'"' => break,
+            _ => i += 1,
+        }
+    }
+    let (a, after) = (rest.get(..=i)?, rest.get(i + 1..)?);
+    Some((a, after.strip_prefix(' ')?))
+}
+
 /// The `A and B` of a `Binary files A and B differ` line.
 fn binary_files(line: &str) -> Option<&str> {
     line.strip_prefix("Binary files ")?.strip_suffix(" differ")
 }
+
+/// Most lines a patch may have: about a gigabyte of memory at most for
+/// the slices and hunk lines kept, whatever `--max-patch-mib` allows.
+pub const MAX_PATCH_LINES: usize = 8_000_000;
+
+/// git's extended header lines; the first six change what a block names.
+const GIT_HEADERS: [&str; 10] = [
+    "new file mode ",
+    "deleted file mode ",
+    "old mode ",
+    "new mode ",
+    "rename from ",
+    "rename to ",
+    "copy from ",
+    "copy to ",
+    "similarity index ",
+    "dissimilarity index ",
+];
 
 fn bad(line: usize, what: impl std::fmt::Display) -> CliError {
     CliError::user(format!("patch line {line}: {what}"))
@@ -291,7 +332,7 @@ fn unquote(s: &str) -> std::result::Result<String, String> {
         }
         i += 1;
     }
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    String::from_utf8(out).map_err(|_| "a quoted path that is not UTF-8".to_string())
 }
 
 /// `@@ -a,b +c,d @@`: (a, b, d). A missing count is 1.
@@ -319,6 +360,15 @@ fn hunk_header(line: &str) -> Option<(usize, usize, usize)> {
 /// that ends the commit message, as `git am` reads it, so a message that
 /// quotes a diff is not taken for one.
 pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
+    // Each line costs memory beyond its bytes (its slice here, its string
+    // in a hunk), so their number is bounded before any is kept.
+    let count = text.bytes().filter(|&b| b == b'\n').count();
+    if count > MAX_PATCH_LINES {
+        return Err(CliError::user(format!(
+            "the patch has {count} lines, more than the {MAX_PATCH_LINES} leep apply reads; \
+             split it"
+        )));
+    }
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     let mut out: Vec<FilePatch> = Vec::new();
     // Whether the last block may still take header lines.
@@ -364,10 +414,21 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             // A path holding ` b/` is ambiguous here unless both sides are
             // the same; `---`/`+++` or `rename` lines, when present, name
             // the paths, and a block they do not settle names none.
-            if let Some((a, b)) = split_paths(rest, " b/", "a/", "") {
+            if let Some((a, b)) = split_quoted(rest) {
+                // git quotes a path with a control character, `"` or `\\`.
+                let p = out.last_mut().unwrap();
+                p.old_path = header_path(a, "a/").map_err(|e| bad(n, e))?;
+                p.new_path = header_path(b, "b/").map_err(|e| bad(n, e))?;
+            } else if let Some((a, b)) = split_paths(rest, " b/", "a/", "") {
                 let p = out.last_mut().unwrap();
                 p.old_path = header_path(a, "a/").map_err(|e| bad(n, e))?;
                 p.new_path = Some(unquote(b).map_err(|e| bad(n, e))?);
+            } else if let Some((a, _)) = split_paths(rest, " ", "", "").filter(|(a, b)| a == b) {
+                // `--no-prefix`: the same path twice, as written.
+                let p = out.last_mut().unwrap();
+                p.old_path = Some(unquote(a).map_err(|e| bad(n, e))?);
+                p.new_path = p.old_path.clone();
+                p.no_prefix = true;
             }
             i += 1;
             continue;
@@ -431,22 +492,20 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
         // hunk or binary part: after one they would rename or retype what
         // the hunks were read for.
         let header = |prefix: &str| line.strip_prefix(prefix).filter(|_| open);
+        // git writes these only after a `diff --git` line: outside a block
+        // they would be dropped, and the file made with another mode or
+        // under another name.
+        if !open && GIT_HEADERS.iter().any(|h| line.starts_with(h)) {
+            return Err(bad(
+                n,
+                "a git header line outside a file block: a line before it ended \
+                 its block, or it has no `diff --git` line",
+            ));
+        }
         let late = out
             .last()
             .is_some_and(|p| !p.hunks.is_empty() || p.binary.is_some());
-        if open
-            && late
-            && [
-                "new file mode ",
-                "deleted file mode ",
-                "old mode ",
-                "new mode ",
-                "rename from ",
-                "rename to ",
-            ]
-            .iter()
-            .any(|h| line.starts_with(h))
-        {
+        if open && late && GIT_HEADERS[..6].iter().any(|h| line.starts_with(h)) {
             return Err(bad(n, "a file header line after the block's first hunk"));
         }
         if let Some(m) = header("new file mode ") {
@@ -503,10 +562,23 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             continue;
         }
         if line.starts_with("--- ") && lines.get(i + 1).is_some_and(|l| l.starts_with("+++ ")) {
-            let old = header_path(&line[4..], "a/").map_err(|e| bad(n, e))?;
             let next = lines[i + 1].trim_end_matches('\n');
-            let new = header_path(&next[4..], "b/").map_err(|e| bad(n + 1, e))?;
             let reuse = open && out.last().is_some_and(|p| !p.has_body);
+            let mut old = header_path(&line[4..], "").map_err(|e| bad(n, e))?;
+            let mut new = header_path(&next[4..], "").map_err(|e| bad(n + 1, e))?;
+            // `a/` and `b/` are dropped only as a pair (or beside
+            // `/dev/null`): a `--no-prefix` patch of a directory named `a`
+            // keeps its paths.
+            let prefixed = match (&old, &new) {
+                (Some(o), Some(nw)) => o.starts_with("a/") && nw.starts_with("b/"),
+                (None, Some(nw)) => nw.starts_with("b/"),
+                (Some(o), None) => o.starts_with("a/"),
+                (None, None) => false,
+            };
+            if prefixed && !(reuse && out.last().is_some_and(|p| p.no_prefix)) {
+                old = old.map(|o| o[2..].to_string());
+                new = new.map(|nw| nw[2..].to_string());
+            }
             if !reuse {
                 start(&mut out, n);
             }
@@ -552,6 +624,9 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
                 ));
             }
             let p = out.last_mut().unwrap();
+            if p.binary.is_some() {
+                return Err(bad(n, "a hunk in a block that has a `GIT binary patch`"));
+            }
             p.has_body = true;
             let mut hunk = Hunk {
                 old_start: a,
@@ -657,7 +732,22 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             i += 1;
             continue;
         }
-        if line == "GIT binary patch" && open {
+        if line == "GIT binary patch" && !open {
+            return Err(bad(
+                n,
+                "a `GIT binary patch` in no file block: a line before it ended its block",
+            ));
+        }
+        if line == "GIT binary patch" {
+            if out
+                .last()
+                .is_some_and(|p| !p.hunks.is_empty() || p.binary.is_some())
+            {
+                return Err(bad(
+                    n,
+                    "a `GIT binary patch` in a block that has hunks or another binary part",
+                ));
+            }
             i += 1;
             let (forward, next) = binary_hunk(&lines, i, budget)?;
             i = next;
@@ -1576,6 +1666,112 @@ diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
             (p.old_path.as_deref(), p.new_path.as_deref()),
             (Some("x b/y"), Some("z"))
         );
+    }
+
+    #[test]
+    fn a_block_holds_hunks_or_one_binary_part_never_both() {
+        let bin = literal_block(b"new");
+        // Hunks, then a binary part in the same block.
+        let e = parse_t(&format!(
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\nGIT binary patch\n{bin}"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("has hunks or another binary part"), "{e}");
+        // A binary part, then a hunk.
+        let e = parse_t(&format!(
+            "diff --git a/f b/f\nGIT binary patch\n{bin}@@ -1 +1 @@\n-a\n+b\n"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("has a `GIT binary patch`"), "{e}");
+        // Two binary parts.
+        let e = parse_t(&format!(
+            "diff --git a/f b/f\nGIT binary patch\n{bin}GIT binary patch\n{bin}"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("another binary part"), "{e}");
+        // A binary part after a stray line ended its block (a block ends
+        // at a stray line once it has a body).
+        let e = parse_t(&format!(
+            "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\nstray\nGIT binary patch\n{bin}"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("in no file block"), "{e}");
+    }
+
+    #[test]
+    fn git_header_lines_outside_a_block_are_errors() {
+        for h in [
+            "rename to g",
+            "new file mode 100644",
+            "similarity index 90%",
+            "old mode 100644",
+        ] {
+            let e = parse_t(&format!(
+                "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\nstray\n{h}\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("outside a file block"), "{h}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_patch_past_the_line_cap_is_refused_before_it_is_split() {
+        let text = "\n".repeat(MAX_PATCH_LINES + 1);
+        let e = parse_t(&text).unwrap_err().to_string();
+        assert!(e.contains("more than the"), "{e}");
+    }
+
+    #[test]
+    fn a_quoted_path_must_be_utf8() {
+        let e = parse_t("--- \"a/\\377\"\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not UTF-8"), "{e}");
+    }
+
+    #[test]
+    fn paths_leep_diff_quotes_read_back() {
+        for path in ["tab\there", "nl\nx", "q\"uote", "back\\slash", "plain/é"] {
+            let text = crate::fmt::file_diff(
+                path,
+                Some((b"a\n", FileKind::Regular)),
+                Some((b"b\n", FileKind::Regular)),
+            );
+            assert_eq!(one(&text).new_path.as_deref(), Some(path), "{text}");
+            let a = crate::fmt::quote_path("a/", path);
+            let b = crate::fmt::quote_path("b/", path);
+            let p = one(&format!(
+                "diff --git {a} {b}\n--- {a}\n+++ {b}\n@@ -1 +1 @@\n-a\n+b\n"
+            ));
+            assert_eq!(
+                (p.old_path.as_deref(), p.new_path.as_deref()),
+                (Some(path), Some(path)),
+                "{a}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_no_prefix_patch_keeps_its_paths() {
+        let both = |p: &FilePatch| (p.old_path.clone(), p.new_path.clone());
+        let p = one("diff --git a/x a/x\n--- a/x\n+++ a/x\n@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(both(&p), (Some("a/x".into()), Some("a/x".into())));
+        let p = one("diff --git b/y b/y\n--- b/y\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(both(&p), (Some("b/y".into()), Some("b/y".into())));
+        let p = one("--- a/x\n+++ a/x\n@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(both(&p), (Some("a/x".into()), Some("a/x".into())));
+        let p = one("diff --git f f\n--- f\n+++ f\n@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(p.new_path.as_deref(), Some("f"));
+        // Without a `diff --git` line, a/ and b/ come off only as a pair.
+        let p = one("--- a/x\n+++ a/x\n@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(p.new_path.as_deref(), Some("a/x"));
+        let p = one("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(p.new_path.as_deref(), Some("x"));
     }
 
     #[test]
