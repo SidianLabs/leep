@@ -45,6 +45,16 @@ another changeset X counts for Y when all of these hold:
    others it was approved with. Verdicts count on the reproduced paths.
 3. **The reviewer has no review of Y itself.** A review of Y, a withdrawal
    included, is that reviewer's word on Y and replaces anything carried.
+4. **An approval could have been posted on Y.** A carried approval is
+   judged as if it were posted on Y: one from Y's creator or its lineage
+   ([0113](0113-review-lineage-and-stale-sessions.md)) does not count on Y,
+   and leaves that reviewer with no verdict on Y. It is set aside after
+   each reviewer's newest review is chosen (below), so it never brings back
+   an older rejection the reviewer had replaced with it. A carried
+   rejection counts whoever gave it, although 0113 would refuse it if it
+   were posted on Y: a rebase must not be a way to remove a rejection. It
+   stands until its reviewer replaces it, by a withdrawal or a newer
+   review, on an origin or on Y.
 
 Each candidate is checked on its own. Where several candidates reproduce a
 path, each reviewer's **newest** review among them decides (by timestamp; in

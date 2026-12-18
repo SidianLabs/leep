@@ -617,6 +617,10 @@ impl MetaStore for Budget {
         .await
     }
 
+    fn supports_stored_at(&self) -> bool {
+        self.meta.supports_stored_at()
+    }
+
     async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
         self.meta(
             "meta.changesets_stored_at",

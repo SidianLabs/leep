@@ -77,8 +77,10 @@ git user does in a normal day can be built from those pieces and the existing
   materializes REV and discards local changes to tracked files; with
   uncommitted changes it needs `--force`, and new files that REV does not
   have are left. The default REV is the base's first parent, which uncommits
-  the last commit and keeps its changes. REV's file listing is fetched before
-  anything changes, so an unknown or unreadable REV fails cleanly.
+  the last commit and keeps its changes; `--hard` has no default and, without
+  a REV, refuses and names the base and its parent to choose from. REV's
+  file listing is fetched before anything changes, so an unknown or
+  unreadable REV fails cleanly.
 - **`status`** reports the number of stashes and, from the merge base and
   generation numbers, `base is N commits ahead of <target>` (`base is not on
   <target>` when they share no history). The lookup is best effort: offline,

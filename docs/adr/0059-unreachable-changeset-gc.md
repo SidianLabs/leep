@@ -222,7 +222,9 @@ existence check, in the order ADR 0012 uses. That covers:
 - any ref move to *X*, through `land`, `cas_ref_checked`, raw
   `POST /v1/refs` or `leep undo`;
 - a signature or review on *X*;
-- a mirror map write.
+- a mirror map write, and `leep-git import`'s own ref move. An import also
+  completes a map that has only its `git-to-leep-v1` row, which is no root
+  (added 2026-12-17).
 
 If *X* is condemned, the writer writes `cs-rescue-v1` for *X* and for every
 condemned ancestor reached from it. That walk is iterative. It follows

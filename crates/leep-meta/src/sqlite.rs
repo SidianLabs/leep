@@ -454,7 +454,7 @@ impl SqliteMetaStore {
     /// Record that the store's rows may use `name`; idempotent.
     pub(crate) async fn add_feature(&self, name: &str) -> Result<()> {
         if !self.has_features {
-            return Err(leep_core::Error::Invalid(format!(
+            return Err(leep_core::Error::Other(format!(
                 "the schema predates store features (v{}); run `leep-server migrate` first",
                 crate::features::FEATURES_SCHEMA_VERSION
             )));
@@ -661,9 +661,13 @@ impl MetaStore for SqliteMetaStore {
 
     /// One `IN (...)` query per [`BATCH_PARAMS`] distinct ids; rows from
     /// before migration 0007 read as stored when it was applied.
+    fn supports_stored_at(&self) -> bool {
+        self.has_stored_at
+    }
+
     async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
         if !self.has_stored_at {
-            return Err(leep_core::Error::Invalid(
+            return Err(leep_core::Error::Other(
                 "the schema predates changesets.stored_at (v7); run `leep-server migrate` first"
                     .into(),
             ));
