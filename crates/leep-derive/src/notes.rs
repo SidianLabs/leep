@@ -41,8 +41,8 @@ pub const NOTE_SWEEP_STEP: usize = 1000;
 /// What `GET /v1/notes` asks for.
 #[derive(Clone, Debug, Default)]
 pub struct NoteQuery {
-    /// Notes on this path and on the directories above it.
-    pub path: Option<String>,
+    /// Notes on any of these paths and on the directories above them.
+    pub paths: Vec<String>,
     /// Notes on this changeset (a full id or a ref).
     pub changeset: Option<String>,
     pub principal: Option<String>,
@@ -318,8 +318,7 @@ impl Repo {
         }
         if let Some(a) = at.map(str::trim).filter(|a| !a.is_empty()) {
             let id = self.resolve(a).await?;
-            let root = self.root_tree(id).await?;
-            return match self.entry_at(root, path).await? {
+            return match self.entry_of(id, path).await? {
                 Some(e) => Ok((id, Some(e))),
                 None if planned => Ok((id, None)),
                 None => Err(Error::Invalid(format!(
@@ -347,8 +346,7 @@ impl Repo {
             if tried.iter().any(|(t, _)| *t == id) {
                 continue;
             }
-            let root = self.root_tree(id).await?;
-            if let Some(e) = self.entry_at(root, path).await? {
+            if let Some(e) = self.entry_of(id, path).await? {
                 return Ok((id, Some(e)));
             }
             tried.push((id, why));
@@ -383,18 +381,20 @@ impl Repo {
             .limit
             .unwrap_or(DEFAULT_NOTE_LIMIT)
             .clamp(1, MAX_NOTE_LIMIT);
-        let path = match q.path.as_deref().map(normalize_path) {
-            Some(p) if p.len() > MAX_PATH_BYTES => {
+        let mut paths = Vec::with_capacity(q.paths.len());
+        for p in q.paths.iter().map(|p| normalize_path(p)) {
+            if p.len() > MAX_PATH_BYTES {
                 return Err(Error::Invalid(format!(
                     "a note path is at most {MAX_PATH_BYTES} bytes"
-                )))
+                )));
             }
-            Some(p) if !p.is_empty() => {
+            if !p.is_empty() {
                 leep_core::RepoPath::new(p.clone())?;
-                Some(p)
+                paths.push(p);
             }
-            _ => None,
-        };
+        }
+        paths.sort_unstable();
+        paths.dedup();
         let changeset = match q.changeset.as_deref().map(str::trim) {
             Some(c) if !c.is_empty() => Some(self.resolve(c).await?.to_string()),
             _ => None,
@@ -411,7 +411,7 @@ impl Repo {
             _ => None,
         };
         let filter = NoteFilter {
-            path,
+            paths,
             changeset,
             anchor_ref,
             review: q.review,
@@ -612,7 +612,7 @@ impl Repo {
         let until = tokio::time::Instant::now() + SECTION_BOUND;
         let checked = tokio::time::timeout_at(until, async {
             let root = self.root_tree(head).await.ok()?;
-            self.stale_of(Some(root), &n).await
+            self.stale_of(Some((head, root)), &n).await
         })
         .await
         .ok()
@@ -957,7 +957,7 @@ mod tests {
 
         // Listing: the path and the directories above it, open by default.
         let at = |p: &str| NoteQuery {
-            path: Some(p.into()),
+            paths: vec![p.into()],
             ..Default::default()
         };
         let ids = |v: NotesResponse| v.notes.iter().map(|n| n.id).collect::<Vec<_>>();
@@ -1202,19 +1202,19 @@ mod tests {
         let r = repo();
         let long = "a/".repeat(32 * 1024) + "b";
         let q = NoteQuery {
-            path: Some(long),
+            paths: vec![long],
             ..Default::default()
         };
         assert!(matches!(r.notes(&q).await, Err(Error::Invalid(_))));
         let at_limit = format!("a/{}", "b".repeat(leep_core::coord::MAX_PATH_BYTES - 2));
         let q = NoteQuery {
-            path: Some(at_limit),
+            paths: vec![at_limit],
             ..Default::default()
         };
         assert!(r.notes(&q).await.is_ok());
         // The store refuses too, whoever calls it.
         let f = leep_core::coord::NoteFilter {
-            path: Some("a/".repeat(200)),
+            paths: vec!["a/".repeat(200)],
             limit: 1,
             ..Default::default()
         };

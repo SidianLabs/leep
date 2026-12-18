@@ -528,6 +528,39 @@ impl Repo {
         })
     }
 
+    /// A predecessor's tree that did not read, for a derivation that only
+    /// patches on it: a server derives the rows whole, which is always
+    /// valid, rather than fail on a healthy changeset (ADR 0069 section 5).
+    /// With the scope check on, a test build fails instead, so that a
+    /// predecessor read under the wrong changesets is not hidden.
+    /// Logged once per searched tree (`root`), naming the predecessor's
+    /// changeset (`of`), so that a burst of searches of one tree logs once;
+    /// the remembered trees are forgotten all at once at 4096, after which
+    /// one may log again.
+    fn pred_unreadable(&self, e: Error, root: Hash, of: Option<ChangesetId>) -> Result<()> {
+        if self.scope_required() {
+            return Err(e);
+        }
+        metrics::counter!("leep_search_pred_unreadable_total").increment(1);
+        static LOGGED: std::sync::Mutex<Option<HashSet<Hash>>> = std::sync::Mutex::new(None);
+        let first = {
+            let mut l = LOGGED.lock().unwrap();
+            let l = l.get_or_insert_with(HashSet::new);
+            if l.len() >= 4096 {
+                l.clear();
+            }
+            l.insert(root)
+        };
+        if first {
+            let of = of.map(|id| id.to_string()).unwrap_or_default();
+            tracing::warn!(
+                error = %e, %root, predecessor = %of,
+                "search: the predecessor's tree does not derive; deriving whole rows"
+            );
+        }
+        Ok(())
+    }
+
     /// The filter of `tree` for a search that found it missing from the
     /// cache and the store ([`Repo::search_tree_rows`]): computed by
     /// [`Repo::tree_row`]'s rules after `pred`, whole. It is not cached:
@@ -797,7 +830,24 @@ impl Repo {
                         }
                     }
                 }
-                let mut nodes = self.read_trees_shared(&keys).await?;
+                let mut nodes = match self.read_trees_shared(&keys).await {
+                    Ok(nodes) => nodes,
+                    // A predecessor is only a base to patch on. A tree that
+                    // does not derive is answered with whole rows if the
+                    // level reads without the predecessors (else the error
+                    // is the level's own); any other error, such as a
+                    // corrupt node or a failing store, is not absorbed.
+                    Err(e) if keys.len() > chunk.len() && underivable(&e) => {
+                        keys.truncate(chunk.len());
+                        let nodes = self.read_trees_shared(&keys).await?;
+                        self.pred_unreadable(e, root, pred.and_then(|p| p.of))?;
+                        for h in chunk {
+                            preds.of.remove(h);
+                        }
+                        nodes
+                    }
+                    Err(e) => return Err(e),
+                };
                 let pred_nodes: HashMap<Hash, Arc<TreeNode>> = keys[chunk.len()..]
                     .iter()
                     .copied()
@@ -1850,6 +1900,13 @@ pub(crate) fn same_keyframe(row: &[u8], expected: &[u8]) -> bool {
             (Bloom::of_row(row, None), Bloom::of_row(expected, None)),
             (Ok(Some(a)), Ok(Some(b))) if a == b
         )
+}
+
+/// Whether `e` says a tree does not derive (a node gone, no stored tree
+/// within the chain limit, or a parent's row this process does not see
+/// yet, which may clear on a later try), rather than that a read failed.
+fn underivable(e: &Error) -> bool {
+    e.is_internal_missing() || e.is_underivable()
 }
 
 #[cfg(test)]

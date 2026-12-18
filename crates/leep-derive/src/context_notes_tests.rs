@@ -205,7 +205,7 @@ async fn the_pack_and_the_listing_agree() {
     for path in ["src/auth/token.rs", "docs/auth.md"] {
         for n in r
             .notes(&NoteQuery {
-                path: Some(path.into()),
+                paths: vec![path.into()],
                 ..Default::default()
             })
             .await

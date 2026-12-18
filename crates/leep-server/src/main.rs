@@ -564,6 +564,12 @@ struct Args {
     /// How often the search row retention runs (ADR 0102).
     #[arg(long, env = "LEEP_SEARCH_RETENTION_INTERVAL", default_value = "1h", value_parser = parse_interval)]
     search_retention_interval: std::time::Duration,
+    /// Testing only: how long a changeset create waits for its session
+    /// update before it answers without it (default 250ms). The end-to-end
+    /// tests raise it, so a loaded machine cannot drop the update a test
+    /// reads next.
+    #[arg(long, hide = true, value_parser = parse_nonzero_interval)]
+    debug_session_create_bound: Option<std::time::Duration>,
     /// Testing only: when the first search row retention pass runs after
     /// start (default 10 minutes, plus up to 5 of jitter).
     #[arg(long, hide = true, value_parser = parse_interval)]
@@ -1283,6 +1289,18 @@ fn parse_interval(s: &str) -> Result<std::time::Duration, String> {
         )),
         None => parse_grace(s),
     }
+}
+
+/// [`parse_interval`], refusing zero: for a bound that zero would turn into
+/// "give up at once".
+fn parse_nonzero_interval(s: &str) -> Result<std::time::Duration, String> {
+    let d = parse_interval(s)?;
+    if d.is_zero() {
+        return Err(format!(
+            "{s:?} is zero, which would drop every update; use e.g. 10s"
+        ));
+    }
+    Ok(d)
 }
 
 /// `--blob-fsync-window`: every upload with company may wait this long.
@@ -2773,6 +2791,13 @@ async fn run() -> anyhow::Result<()> {
         Some(_) => tracing::info!("keeping sessions (ADR 0095)"),
         None => tracing::info!("keeping no sessions: /v1/sessions answers 404"),
     }
+    if let Some(bound) = args.debug_session_create_bound {
+        tracing::warn!(
+            ?bound,
+            "testing only: session update bound of a create changed"
+        );
+        leep_server::sessions::set_create_hook_bound(bound);
+    }
     leep_server::sessions::spawn_session_tasks(repo.clone());
     let read_limits = leep_server::read_limits::ReadLimits::new(&read_concurrency);
     leep_server::reload::warn_missing_refs(repo.meta().as_ref(), &config.current()).await;
@@ -3607,6 +3632,25 @@ mod tests {
             .map(|e| e.to_string_lossy().into_owned())
             .collect();
         assert_eq!(listed, read, "{path} and the flags' variables differ");
+    }
+
+    /// The session create bound takes any positive duration and refuses
+    /// zero, which would drop every session update.
+    #[test]
+    fn debug_session_create_bound_refuses_zero() {
+        let a = parse_args(["leep-server"]).unwrap();
+        assert_eq!(a.debug_session_create_bound, None);
+        let a = parse_args(["leep-server", "--debug-session-create-bound", "10s"]).unwrap();
+        assert_eq!(
+            a.debug_session_create_bound,
+            Some(std::time::Duration::from_secs(10))
+        );
+        for zero in ["0", "0ms", "0s"] {
+            let e = parse_args(["leep-server", "--debug-session-create-bound", zero])
+                .err()
+                .unwrap_or_else(|| panic!("{zero} accepted"));
+            assert_eq!(e.kind(), clap::error::ErrorKind::ValueValidation, "{zero}");
+        }
     }
 
     /// Unset, `small` and `quick` keep retiring at once; set, it wins, and

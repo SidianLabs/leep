@@ -541,6 +541,9 @@ impl IntoResponse for ApiError {
             // Well-formed but refused by the ref's rules (ADR 0085). Old
             // clients treat any other 4xx as 400, by `code` and marker.
             Error::Policy(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            e @ Error::NotFound(_) if errors::internal_missing(e) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) => StatusCode::CONFLICT,
             Error::Indexing { .. } | Error::Refused { .. } => StatusCode::SERVICE_UNAVAILABLE,
@@ -602,7 +605,15 @@ impl IntoResponse for ApiError {
             // The detail (a database or object store message, a path) stays
             // in the log, where the request span names the request id; the
             // client gets that id with a generic message.
-            tracing::error!(error = %self.0, "request failed");
+            if errors::internal_missing(&self.0) {
+                // An object a stored changeset names is missing: a lost
+                // read (a scope that names too little) or damage. Not a
+                // 404, which reads as "no such changeset" and is not
+                // retried or reported.
+                tracing::warn!(error = %self.0, "request failed: an object below a stored changeset is missing");
+            } else {
+                tracing::error!(error = %self.0, "request failed");
+            }
             let body = ErrorResponse::new(INTERNAL_ERROR_MESSAGE.to_string())
                 .with_code(errors::code_of(&self.0));
             return (status, Json(body)).into_response();
