@@ -10,7 +10,6 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
@@ -172,6 +171,17 @@ impl TestSchema {
         let sep = if db.url.contains('?') { '&' } else { '?' };
         let url = format!("{}{sep}application_name={name}", db.url);
         Some(TestSchema { db, name, url })
+    }
+
+    /// Another schema in this one's database, dropped with it, for a test
+    /// of two stores sharing a database.
+    pub fn sibling(&self, suffix: &str) -> String {
+        let name = format!("{}_{suffix}", self.name);
+        let sql = vec![format!("CREATE SCHEMA {name}")];
+        let u = self.db.url.clone();
+        blocking(async move { exec(&u, &sql).await })
+            .unwrap_or_else(|e| panic!("creating a sibling schema: {e}"));
+        name
     }
 }
 

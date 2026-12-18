@@ -867,7 +867,12 @@ async fn postgres_write_guard_waits_only_for_its_own_store() {
     let Some((a, a_schema)) = pg_store("guard_own_a").await else {
         return;
     };
-    let (b, _b_schema) = pg_store("guard_own_b").await.unwrap();
+    // In the same database: what the guard must not wait for is another
+    // store beside it.
+    let b_name = a_schema.sibling("b");
+    let b = PostgresMetaStore::connect_with_schema(&a_schema.url, &b_name)
+        .await
+        .unwrap();
     let kind = leep_core::review::REVIEW_KIND;
     let mut writer = a.pool.begin().await.unwrap();
     sqlx::query("INSERT INTO derived (kind, key, value) VALUES ('guard-free', $1, '\\x00')")
