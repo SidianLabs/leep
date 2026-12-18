@@ -2331,3 +2331,186 @@ async fn a_long_pass_does_not_end_a_failing_streak() {
     }
     assert_eq!(dropped, 1);
 }
+
+/// A blob store whose read of one chosen blob waits until released.
+struct GatedBlobs {
+    inner: Arc<dyn leep_core::BlobStore>,
+    gate: Mutex<Option<Hash>>,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Semaphore,
+}
+
+#[async_trait]
+impl leep_core::BlobStore for GatedBlobs {
+    async fn put_with_hash(&self, hash: Hash, data: Bytes) -> leep_core::Result<()> {
+        self.inner.put_with_hash(hash, data).await
+    }
+    async fn contains(&self, hash: &Hash) -> leep_core::Result<bool> {
+        self.inner.contains(hash).await
+    }
+    async fn get(&self, hash: &Hash) -> leep_core::Result<Option<Bytes>> {
+        let gated = *self.gate.lock().unwrap() == Some(*hash);
+        if gated {
+            self.entered.notify_one();
+            self.release.acquire().await.unwrap().forget();
+        }
+        self.inner.get(hash).await
+    }
+    async fn list_page(
+        &self,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> leep_core::Result<Vec<leep_core::BlobMeta>> {
+        self.inner.list_page(after, limit).await
+    }
+    async fn delete(&self, hash: &Hash) -> leep_core::Result<()> {
+        self.inner.delete(hash).await
+    }
+}
+
+/// Wait for the gated read, failing rather than hanging if it never comes.
+async fn entered(blobs: &GatedBlobs) {
+    tokio::time::timeout(Duration::from_secs(30), blobs.entered.notified())
+        .await
+        .expect("the apply reads the gated blob");
+}
+
+fn gated_blobs() -> Arc<GatedBlobs> {
+    Arc::new(GatedBlobs {
+        inner: Arc::new(MemoryBlobStore::new()),
+        gate: Mutex::new(None),
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Semaphore::new(0),
+    })
+}
+
+fn v2_manifest(seq: u64, live: Vec<SegmentRef>) -> Bytes {
+    let mut m = Manifest::new(codec::FAMILY_CHANGESET_V2);
+    m.seq = seq;
+    m.live = live;
+    m.encode()
+}
+
+/// Store a `changeset-v2` segment of the keys `h(b)`, each with a
+/// generation, and give its manifest entry.
+async fn put_segment(blobs: &dyn leep_core::BlobStore, keys: &[u8], nonce: u64) -> SegmentRef {
+    use codec::{COL_GENERATION, FAMILY_CHANGESET_V2};
+    let rows: Vec<SealRow> = keys
+        .iter()
+        .map(|&b| SealRow {
+            key: h(b),
+            order: b as u64,
+            values: vec![(
+                COL_GENERATION,
+                Bytes::copy_from_slice(&(b as u64).to_be_bytes()),
+            )],
+        })
+        .collect();
+    let (enc, bad) = codec::encode(FAMILY_CHANGESET_V2, &rows, nonce).unwrap();
+    assert!(bad.is_empty());
+    blobs.put_with_hash(enc.index.0, enc.index.1).await.unwrap();
+    blobs.put_with_hash(enc.data.0, enc.data.1).await.unwrap();
+    enc.seg
+}
+
+/// A segment marked broken while a manifest is being applied (the apply
+/// waiting on another segment's index) stays out after the apply: the
+/// apply started from a snapshot that did not know it was broken.
+#[tokio::test]
+async fn a_segment_marked_broken_during_an_apply_stays_out() {
+    use codec::{COL_GENERATION, FAMILY_CHANGESET_V2};
+    let blobs = gated_blobs();
+    let segments = Segments::new(blobs.clone());
+    let view = segments.family(FAMILY_CHANGESET_V2).clone();
+    let a = put_segment(&*blobs, &[1, 2], 1).await;
+    let b = put_segment(&*blobs, &[3], 2).await;
+    let c = put_segment(&*blobs, &[4], 3).await;
+    view.apply(Some(v2_manifest(1, vec![a, b]))).await.unwrap();
+    assert!(view.find(&h(1), COL_GENERATION).is_some());
+    *blobs.gate.lock().unwrap() = Some(c.index);
+    let applying = {
+        let view = view.clone();
+        let m = v2_manifest(2, vec![a, b, c]);
+        tokio::spawn(async move { view.apply(Some(m)).await })
+    };
+    entered(&blobs).await;
+    view.mark_broken(a.index);
+    assert!(view.find(&h(1), COL_GENERATION).is_none());
+    blobs.release.add_permits(1);
+    applying.await.unwrap().unwrap();
+    assert!(
+        view.find(&h(4), COL_GENERATION).is_some(),
+        "the new segment is in"
+    );
+    assert!(view.find(&h(3), COL_GENERATION).is_some());
+    assert!(
+        view.find(&h(1), COL_GENERATION).is_none(),
+        "the broken segment stays out"
+    );
+    assert!(!view.segments().iter().any(|l| l.r.index == a.index));
+}
+
+/// A segment whose mark had expired when an apply started is tried again
+/// by that apply and answers afterwards: the apply's own retry is not a
+/// mark made while it ran.
+#[tokio::test(start_paused = true)]
+async fn a_segment_whose_mark_expired_is_tried_again_by_the_next_apply() {
+    use codec::{COL_GENERATION, FAMILY_CHANGESET_V2};
+    let blobs = gated_blobs();
+    let segments = Segments::new(blobs.clone());
+    let view = segments.family(FAMILY_CHANGESET_V2).clone();
+    let a = put_segment(&*blobs, &[1, 2], 1).await;
+    let b = put_segment(&*blobs, &[3], 2).await;
+    let c = put_segment(&*blobs, &[4], 3).await;
+    view.apply(Some(v2_manifest(1, vec![a, b]))).await.unwrap();
+    view.mark_broken(a.index);
+    assert!(view.find(&h(1), COL_GENERATION).is_none());
+    tokio::time::advance(view::REFRESH).await;
+    // The apply waits on another segment's index too, so its final write
+    // comes after the time it started at.
+    *blobs.gate.lock().unwrap() = Some(c.index);
+    let applying = {
+        let view = view.clone();
+        let m = v2_manifest(2, vec![a, b, c]);
+        tokio::spawn(async move { view.apply(Some(m)).await })
+    };
+    entered(&blobs).await;
+    blobs.release.add_permits(1);
+    applying.await.unwrap().unwrap();
+    assert!(
+        view.find(&h(1), COL_GENERATION).is_some(),
+        "the segment answers again"
+    );
+    assert!(view.find(&h(4), COL_GENERATION).is_some());
+}
+
+/// A mark made while an apply runs keeps the segment out even when the
+/// apply outlasts the refresh interval: it is late because the snapshot
+/// did not have it, not because it is young.
+#[tokio::test(start_paused = true)]
+async fn a_mark_during_an_apply_longer_than_the_refresh_stays_out() {
+    use codec::{COL_GENERATION, FAMILY_CHANGESET_V2};
+    let blobs = gated_blobs();
+    let segments = Segments::new(blobs.clone());
+    let view = segments.family(FAMILY_CHANGESET_V2).clone();
+    let a = put_segment(&*blobs, &[1, 2], 1).await;
+    let b = put_segment(&*blobs, &[3], 2).await;
+    let c = put_segment(&*blobs, &[4], 3).await;
+    view.apply(Some(v2_manifest(1, vec![a, b]))).await.unwrap();
+    *blobs.gate.lock().unwrap() = Some(c.index);
+    let applying = {
+        let view = view.clone();
+        let m = v2_manifest(2, vec![a, b, c]);
+        tokio::spawn(async move { view.apply(Some(m)).await })
+    };
+    entered(&blobs).await;
+    view.mark_broken(a.index);
+    tokio::time::advance(view::REFRESH + Duration::from_secs(1)).await;
+    blobs.release.add_permits(1);
+    applying.await.unwrap().unwrap();
+    assert!(view.find(&h(4), COL_GENERATION).is_some());
+    assert!(
+        view.find(&h(1), COL_GENERATION).is_none(),
+        "the segment marked during the apply stays out"
+    );
+}

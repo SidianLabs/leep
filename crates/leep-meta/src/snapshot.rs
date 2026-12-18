@@ -1392,13 +1392,11 @@ impl Sink for PgSink {
             .map_err(guard_lock_error(
                 "the guard lock, held by a server setting or removing a guard on this store",
             ))?;
-        for sql in crate::postgres::guard_sql(kind, name, on) {
+        for (waits_for, sql) in crate::postgres::guard_sql(kind, name, on) {
             sqlx::query(AssertSqlSafe(sql))
                 .execute(&mut *self.0)
                 .await
-                .map_err(guard_lock_error(
-                    "its lock on `derived`, behind a long write",
-                ))?;
+                .map_err(guard_lock_error(waits_for))?;
         }
         sqlx::query("SELECT set_config('lock_timeout', $1, true)")
             .bind(before)

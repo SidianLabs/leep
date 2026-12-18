@@ -78,6 +78,10 @@ pub(crate) struct LazyTrees {
     depths: Mutex<TwoGen<ChangesetId, u32>>,
     /// Derivations made, for tests and the metric.
     pub(crate) derivations: std::sync::atomic::AtomicU64,
+    /// [`Repo::forget_before_tree_read`] for this handle and its clones
+    /// alone, from the moment a test sets it (after its setup).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) forget_always: std::sync::atomic::AtomicBool,
 }
 
 impl Default for LazyTrees {
@@ -95,6 +99,8 @@ impl LazyTrees {
             node_origins: Mutex::new(TwoGen::new(entries)),
             depths: Mutex::new(TwoGen::new(entries)),
             derivations: Default::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            forget_always: Default::default(),
         }
     }
 
@@ -490,7 +496,12 @@ impl Repo {
     /// busy server happen to drop the right entry ([`Repo::missing_tree`]).
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn forget_before_tree_read(&self) {
-        if sweep_mode() != Sweep::Off {
+        if sweep_mode() != Sweep::Off
+            || self
+                .lazy
+                .forget_always
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             self.forget_lazy_trees();
         }
     }

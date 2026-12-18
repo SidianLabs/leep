@@ -35,6 +35,8 @@ struct DefaultStores {
 
 #[derive(Parser)]
 #[command(version = leep_core::build_version!(), about = "Leep HTTP server")]
+// `small` and `quick` may be given together; `retire_after` needs either.
+#[command(group(clap::ArgGroup::new("debug_segments_limits").multiple(true)))]
 struct Args {
     /// Address to listen on.
     #[arg(long, env = "LEEP_LISTEN", default_value = "127.0.0.1:7070")]
@@ -634,13 +636,20 @@ struct Args {
     /// Testing only: small limits (seal at 4 changesets, segments of at
     /// most 64, rows retired at once) so small histories seal, merge and
     /// retire.
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, group = "debug_segments_limits")]
     debug_derived_segments_small: bool,
     /// Testing only: the default limits, without the waits (seal whatever
     /// is unsealed, retire rows at once), so a measurement settles in
-    /// seconds.
-    #[arg(long, hide = true)]
+    /// seconds. With `small`, the small limits without the waits.
+    #[arg(long, hide = true, group = "debug_segments_limits")]
     debug_derived_segments_quick: bool,
+    /// Testing only: how long a segment is live before the rows it holds
+    /// are deleted, over what `small` or `quick` set (at once). A reader in
+    /// another process decides a miss against a manifest up to a minute old,
+    /// so one that runs beside the server (the soak's gc) needs more. Only
+    /// with one of those: alone it would replace the production delay.
+    #[arg(long, hide = true, value_parser = parse_grace, requires = "debug_segments_limits")]
+    debug_derived_segments_retire_after: Option<std::time::Duration>,
     /// Testing only: stop the derived segments task for good at a point of
     /// a pass (`seal-stored`, `seal-swapped`, `merge-stored`,
     /// `retire-deleted`; `changeset-v2:` or `content-v1:` before one of those families), printing
@@ -1554,6 +1563,9 @@ fn start_derived_segments(args: &Args, repo: &Repo) {
         pass.idle = std::time::Duration::ZERO;
         pass.lone_wait = std::time::Duration::ZERO;
         pass.retire_after = std::time::Duration::ZERO;
+    }
+    if let Some(d) = args.debug_derived_segments_retire_after {
+        pass.retire_after = d;
     }
     if !args.debug_derived_segments_small {
         pass.drop_failing_after = match args.derived_segments_drop_failing_after {
@@ -3594,6 +3606,46 @@ mod tests {
             .map(|e| e.to_string_lossy().into_owned())
             .collect();
         assert_eq!(listed, read, "{path} and the flags' variables differ");
+    }
+
+    /// Unset, `small` and `quick` keep retiring at once; set, it wins, and
+    /// it is refused without one of them.
+    #[test]
+    fn debug_retire_after_parses() {
+        let a = parse_args(["leep-server"]).unwrap();
+        assert_eq!(a.debug_derived_segments_retire_after, None);
+        let a = parse_args([
+            "leep-server",
+            "--debug-derived-segments-small",
+            "--debug-derived-segments-retire-after",
+            "120s",
+        ])
+        .unwrap();
+        assert_eq!(
+            a.debug_derived_segments_retire_after,
+            Some(std::time::Duration::from_secs(120))
+        );
+        // Without `small` or `quick` it would replace the production delay.
+        let e = parse_args([
+            "leep-server",
+            "--derived-segments",
+            "retire",
+            "--debug-derived-segments-retire-after",
+            "120s",
+        ])
+        .err()
+        .expect("refused without a debug mode");
+        assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        // `small` and `quick` combine.
+        let a = parse_args([
+            "leep-server",
+            "--debug-derived-segments-small",
+            "--debug-derived-segments-quick",
+            "--debug-derived-segments-retire-after",
+            "120s",
+        ])
+        .unwrap();
+        assert!(a.debug_derived_segments_small && a.debug_derived_segments_quick);
     }
 
     /// The search retention's skew defaults to the constant the passes
