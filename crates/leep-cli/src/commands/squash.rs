@@ -320,15 +320,14 @@ fn create_claiming(
     branch: &str,
     target: &str,
 ) -> Result<ChangesetId> {
+    // On stderr under --json too: nothing in the answer says it otherwise.
     let unrecorded = |why: &str| {
-        if !ctx.json {
-            eprintln!(
-                "note: {why}, so a branch made on {branch} ({}) may conflict with this \
-                 squash when it merges {}",
-                short(tip),
-                target
-            );
-        }
+        eprintln!(
+            "note: {why}, so a branch made on {branch} ({}) may conflict with this \
+             squash when it merges {}",
+            short(tip),
+            target
+        );
     };
     match ctx.client.create_squash(cs, tip) {
         Ok((id, Some(_))) => Ok(id),

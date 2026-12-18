@@ -434,24 +434,34 @@ fn a_squash_can_be_signed() {
 
 /// What a squash holds (ADR 0129): the squash claims the branch's tip, and
 /// whatever the server does with the claim, the branch lands; the user is
-/// told when the claim was not kept.
+/// told when the claim was not kept, on stderr under `--json` too.
 #[test]
 fn a_squash_claims_its_tip_and_lands_whatever_the_server_does_with_it() {
-    for (server, note) in [
+    let cases = [
         (Some(true), None),
         (None, Some("the server does not record what a squash holds")),
         (
             Some(false),
             Some("the server did not record what the squash holds"),
         ),
-    ] {
+    ];
+    for ((server, note), json) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
         let env = Env::new();
         env.mock.data.lock().unwrap().squash_claims = server;
         env.write("new.txt", "n\n");
         let tip = env.commit("one");
-        let out = env.run(&SQUASH);
+        let args = if json {
+            [&["--json"][..], &SQUASH[..]].concat()
+        } else {
+            SQUASH.to_vec()
+        };
+        let out = env.run(&args);
         let err = text(&out.stderr);
-        assert!(out.status.success(), "{server:?}: {err}");
+        assert!(out.status.success(), "{server:?} json {json}: {err}");
+        if json {
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["squashed"]["head"], serde_json::json!(tip));
+        }
         let landed = env.head("main");
         assert_eq!(env.files(landed), env.files(tip), "{server:?}");
         let d = env.mock.data.lock().unwrap();

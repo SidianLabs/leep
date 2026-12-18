@@ -1400,7 +1400,13 @@ impl Verifier<'_> {
                             "lists {} ids, more than {MAX_SQUASH_HOLDS}",
                             row.holds.len()
                         )),
-                        Ok(_) => None,
+                        Ok(row) => {
+                            let mut seen = HashSet::new();
+                            row.holds
+                                .iter()
+                                .find(|id| !seen.insert(**id))
+                                .map(|id| format!("lists {id} twice"))
+                        }
                     };
                     if let Some(why) = bad {
                         self.attestation_problem(

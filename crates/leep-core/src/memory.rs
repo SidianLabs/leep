@@ -818,8 +818,14 @@ impl MetaStore for MemoryMetaStore {
         let mut changesets = self.changesets.lock().unwrap();
         let mut all = self.derived.lock().unwrap();
         let inserted = self.insert_changeset(&mut changesets, cs);
-        for r in rows.iter().chain(if inserted { if_new } else { &[] }) {
+        for r in rows {
             all.insert((r.kind.clone(), r.key), r.value.clone());
+        }
+        if inserted {
+            for r in if_new {
+                all.entry((r.kind.clone(), r.key))
+                    .or_insert_with(|| r.value.clone());
+            }
         }
         Ok(inserted)
     }
@@ -859,7 +865,8 @@ impl MetaStore for MemoryMetaStore {
         }
         for (id, r) in if_new {
             if inserted.contains(id) {
-                all.insert((r.kind.clone(), r.key), r.value.clone());
+                all.entry((r.kind.clone(), r.key))
+                    .or_insert_with(|| r.value.clone());
             }
         }
         Ok(inserted)
@@ -1013,6 +1020,53 @@ async fn check_batch_insert_once(store: &dyn MetaStore) {
             .unwrap()
             .as_deref(),
         Some(&[42u8][..])
+    );
+    // A row already there before its changeset is inserted keeps its value,
+    // in the single and the batch call; a row repeated in one batch is fine.
+    let (c, d) = (cs(3), cs(4));
+    let (idc, idd) = (c.id(), d.id());
+    for id in [idc, idd] {
+        store
+            .put_derived("batch-once", &id.0, Bytes::from_static(&[7]))
+            .await
+            .unwrap();
+    }
+    assert!(store
+        .put_changeset_with_derived_if_new(&c, &[], &[once(idc, 9).1])
+        .await
+        .unwrap());
+    let dup = [once(idd, 9), once(idd, 9)];
+    assert_eq!(
+        store
+            .put_changesets_with_derived_if_new(std::slice::from_ref(&d), &[], &dup)
+            .await
+            .unwrap(),
+        vec![idd]
+    );
+    for id in [idc, idd] {
+        assert_eq!(
+            store
+                .get_derived("batch-once", &id.0)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(&[7u8][..]),
+            "a row present before its changeset keeps its value"
+        );
+    }
+    let (e, ide) = (cs(5), cs(5).id());
+    let dup = [once(ide, 9), once(ide, 9)];
+    store
+        .put_changesets_with_derived_if_new(std::slice::from_ref(&e), &[], &dup)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_derived("batch-once", &ide.0)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(&[9u8][..])
     );
 }
 

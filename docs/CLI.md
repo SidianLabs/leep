@@ -816,8 +816,9 @@ if no file differs.
   checks it (the same tree, its parent in the head's history, at most 1,000
   changesets held) and keeps it beside the changeset, and beside the copy a
   rebase makes of it. A server that refuses the claim, or does not know
-  claims, still gets the squash, with a note on stderr: a branch made on the
-  squashed one may then conflict with the squash when it merges the target.
+  claims, still gets the squash, with a note on stderr (also under
+  `--json`): a branch made on the squashed one may then conflict with the
+  squash when it merges the target.
 
 `--json` adds `squashed: {ref, head, changeset}` to the land's answer.
 

@@ -263,7 +263,7 @@ async fn a_rebased_squash_gets_the_same_row_and_nothing_else_does() {
 /// squash's parent as before, whatever the rows say, and a row of a kind
 /// it does not know changes nothing, as for a server from before.
 #[tokio::test]
-async fn rows_change_no_merge_yet() {
+async fn merges_do_not_read_the_rows_yet() {
     let with = world().await;
     let without = world().await;
     for (w, claim) in [(&with, true), (&without, false)] {

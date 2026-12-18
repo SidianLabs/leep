@@ -3,7 +3,8 @@ Status: Proposed
 Date: 2026-12-17
 
 Would amend [0071](0071-criss-cross-merges-check-every-base.md); the sentences
-that change are under "What changes in ADR 0071".
+that change are under "What changes in ADR 0071". The first part, the row and
+the claim, is built; merges do not read the rows yet ("What is built", below).
 
 ## Context
 `leep land --squash` lands a review ref's tip T as one new changeset S. S has
@@ -36,14 +37,16 @@ parameter `squash_of=T`, which `leep land --squash` sends when it makes S. The
 body stays the bare changeset. The server first rescues T, as a merge rescues
 its parents, so a sweep cannot remove T between the check and the write. Then
 it checks that S and T have the same root tree and that S's only parent is an
-ancestor of T. A claim that fails is a 400 and stores nothing. So is one whose
+ancestor of T. A claim that fails is a 400 and stores nothing but that rescue:
+T stays rescued as after any create that names it. So is one whose
 `holds` would pass 1,000 ids: a shortened list would bring P back as the base
 without a word. The CLI then makes S without the claim and says so.
 
 **A rebased copy gets its own row.** When a land rebases S, the copy is stored
 with a row of the same value, in the land batch's store write and under the
-same rule. That write (`put_changesets_with_derived`) cannot yet make a row
-depend on whether it inserted the changeset; it has to learn to.
+same rule (`put_changesets_with_derived_if_new`). Such a row never replaces one
+already stored under its key, in either write: a row that is there before its
+changeset keeps its value.
 
 **Merge bases use the rows.** For `merge_bases(a, b)`, take the changesets that
 only one side holds, and read their rows. An id in such a row counts as a
@@ -90,6 +93,21 @@ stay what they were.
 A row that is lost breaks this. Dropping the kind is therefore refused, backup
 and restore carry it, and verify reports a row that does not decode. A missing
 row cannot be told from a squash that never had one.
+
+## What is built
+The first part, on its own, changes no merge:
+- the `squash-of-v1` row, its encoding and the `squash_of=T` claim on
+  `POST /v1/changesets`, checked as above; the answer's `squash_of` field;
+- `leep land --squash` sending the claim, and saying on stderr when the
+  server did not keep it;
+- the copy's row in a land, in the single and the batch store write, on
+  SQLite, Postgres and the memory store;
+- the registrations under "Consequences", and `verify`'s checks of a row.
+
+Not built: `merge_bases` reading the rows, the limit of its walk and the
+refusal past it, the amendment of ADR 0071, the measurement, the row keyed by
+the held changeset, and the mirror's use of the row. Until the second part,
+the rows are written and kept and nothing reads them but `verify`.
 
 ## What changes in ADR 0071
 - "`Repo::merge_bases(a, b)` returns every best common ancestor, `merge_base`'s
@@ -143,8 +161,12 @@ unchanged.
   still has P as its base.
 
 ## Consequences
-- **What a claim costs.** Two root trees, one ancestry test, and up to 1,000
-  changesets read for the list. A create without a claim costs nothing more.
+- **What a claim costs.** Two root trees and one ancestry test, then a walk
+  over the changesets T holds that P lacks, at most 1,000: for each, its
+  generation, its parents and one ancestry test against P, each one or more
+  store reads; then one batched read of their rows. A create without a claim
+  costs nothing more. The walk is not batched; a claim near the limit makes
+  some thousands of reads, once, when the squash is made.
 - **Limits.** These merge as today:
   - squashes that landed before this, or that a client or server without it
     made;
@@ -168,6 +190,10 @@ unchanged.
   the `squash-of-v1` rows, so it can be built for every existing row when it
   is added and need not be written in S's store write: no merge base depends
   on it, and building it later gives the same rows.
+- **Who may read a claim's ids.** The claim is checked, and its row read,
+  without a principal: every reader of the store may read every changeset.
+  [0130](0130-private-review-refs.md) (private review refs) must revisit
+  both before a squash of a private ref may carry a row.
 - Deleting a landed review ref lets T be collected. The row keeps no changeset
   alive and does not need to.
 - The row does not travel through the git mirror or an export. A store rebuilt
