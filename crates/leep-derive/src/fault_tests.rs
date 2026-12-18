@@ -40,6 +40,19 @@ pub(crate) async fn wait_until(what: &str, step: Duration, mut done: impl FnMut(
 /// The wall time a fault test waits for a step before it fails.
 pub(crate) const WALL_LIMIT: Duration = Duration::from_secs(60);
 
+/// A check that panics, naming what was awaited, once [`WALL_LIMIT`] of
+/// wall time has passed since it was made: for waits that poll in their own
+/// way (with `yield_now` under a paused clock, or asserting as they go).
+pub(crate) fn wall_clock() -> impl Fn(&str) {
+    let deadline = std::time::Instant::now() + WALL_LIMIT;
+    move |what| {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waited {WALL_LIMIT:?} for {what}"
+        )
+    }
+}
+
 /// Land admission per ref (ADR 0060), in the same sweep.
 #[path = "admission_fault_tests.rs"]
 mod admission;
@@ -2227,7 +2240,9 @@ async fn a_fence_holds_a_drop_back_until_a_paused_holder_write_lands() {
         // The holder reaches its delayed write, then pauses (no renewals);
         // once its lease is stale the tool takes it, waits the fence, and
         // drops the kind.
+        let waited = wall_clock();
         while plan.calls(Op::PutDerived) == 0 {
+            waited("the holder's delayed write");
             tokio::task::yield_now().await;
         }
         tokio::time::advance(Duration::from_secs(7)).await;
@@ -2670,12 +2685,9 @@ async fn cancelled_land_whose_batch_commits_later_is_fenced() {
             tokio::time::timeout(Duration::from_secs(1), server.land(b, "main")).await
         })
     };
-    let deadline = std::time::Instant::now() + WALL_LIMIT;
+    let waited = wall_clock();
     while w.plan.calls(Op::CasRef) == calls {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the batch never swapped"
-        );
+        waited("the batch's swap");
         tokio::task::yield_now().await;
     }
     assert!(land.await.unwrap().is_err(), "the client gave up");
@@ -2686,12 +2698,9 @@ async fn cancelled_land_whose_batch_commits_later_is_fenced() {
         .unwrap();
     crate::changeset_gc::condemn_for_test(clean, &[a, b], 3_000).await;
     // The batch goes on: its next attempt rescues, then lands.
-    let deadline = std::time::Instant::now() + WALL_LIMIT;
+    let waited = wall_clock();
     let landed = loop {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the batch never landed"
-        );
+        waited("the batch to land");
         tokio::time::sleep(Duration::from_secs(1)).await;
         let head = w.meta.get_ref("main").await.unwrap().unwrap();
         if head != other {
@@ -2739,7 +2748,9 @@ async fn late_land(flush: Duration, swap: Fault, rival: bool) -> Error {
         })
     };
     if rival {
+        let waited = wall_clock();
         while w.plan.calls(Op::CasRef) == calls {
+            waited("the land's swap");
             assert!(!land.is_finished(), "{:?} before its swap", land.await);
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -2877,7 +2888,9 @@ async fn after_an_unknown_move(after: AfterUnknown, rebase_onto: bool) {
             }
         }
     });
+    let waited = wall_clock();
     while w.plan.calls(Op::PutChangeset) < flushes + swaps {
+        waited("the flushes and swaps");
         assert!(!task.is_finished(), "{what}: {:?}", task.await);
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
@@ -2947,13 +2960,17 @@ async fn every_land_of_a_batch_shares_its_unknown_move() {
                 )
             })
             .collect();
+        let waited = wall_clock();
         while w.plan.calls(Op::CasRef) == moves {
+            waited("the batch's swap");
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         let stored = w.meta.list_changesets(None, 100).await.unwrap().len();
         assert_eq!(stored, before + 2, "{swap:?}: one batch holds both lands");
         if swap == Fault::Fail {
+            let waited = wall_clock();
             while w.plan.calls(Op::PutChangeset) < second_flush {
+                waited("the second flush");
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
             let moved = w.meta.cas_ref("main", Some(head), Some(rival)).await;
@@ -3017,7 +3034,9 @@ async fn a_copy_stored_after_its_blobs_were_deleted_is_whole_when_resent() {
                     .await
             })
         };
+        let waited = wall_clock();
         while w.plan.calls(Op::PutChangeset) == calls {
+            waited("the land's flush");
             assert!(!land.is_finished(), "seed {seed}: {:?}", land.await);
             tokio::time::sleep(Duration::from_millis(1)).await;
         }

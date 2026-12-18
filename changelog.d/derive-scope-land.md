@@ -11,6 +11,6 @@
   and a batch, through a handle that did not make the commits, with its
   caches emptied before every read and unscoped reads refused. In a test
   build, `LEEP_TEST_LAZY_CREATE=1` makes every handle create trees lazily,
-  so `LEEP_TEST_REQUIRE_SCOPE=1` with it sweeps a whole suite. Land fault
-  tests that waited for a swap without end now fail after a minute,
-  naming the step.
+  so `LEEP_TEST_REQUIRE_SCOPE=1` with it sweeps a whole suite. The fault
+  tests that waited without end for a step (a swap, a flush, a write) now
+  fail after a minute of wall time, naming the step.

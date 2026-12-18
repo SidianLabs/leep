@@ -211,7 +211,12 @@ inside the task.
   the attempt started from, its own first, since `walked_holder` tries
   the list in order and stops at the first that holds the node. The heads
   the batch moves through after that are copies or lands whose trees the
-  staging holds, which are not read through the lazy caches. Storing a
+  staging holds, which are not read through the lazy caches. A read that
+  misses derives each unstored tree on the list again (the chains last
+  one read), so on cold caches a batch of `MAX_BATCH` (64) lazy lands
+  can derive up to 64 chains for one lost node; only the lost-origin path
+  pays it, and a land's own changeset, first on its list, usually holds
+  the node. Storing a
   changeset's unstored tree (the staging, `materialize_tree`, the sweep's
   `store_unstored_trees`) reads under that changeset.
 - A derivation reads under the changeset and its parents (the history
