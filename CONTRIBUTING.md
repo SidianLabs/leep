@@ -82,7 +82,9 @@ The pieces, for running part of it:
   `LEEP_TEST_POSTGRES_URL=postgres://user:pass@host:5432/postgres`. Give it
   `max_connections` of 500: with the default of 100, 8 cores open more than
   that, and tests fail with "pool timed out while waiting for an open
-  connection". The tests make and drop their own schemas and databases;
+  connection". The tests make and drop their own schemas and databases
+  (a killed run's are dropped by a later run two days after they were
+  made, when nobody is connected to them);
   each test schema lives in a database of its own, so tests never wait on
   one another's advisory locks. A Postgres test that fails on a lock wait (a
   lock timeout, a deadlock, or a `note-lock` or `events-lock` refusal)

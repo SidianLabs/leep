@@ -100,9 +100,16 @@ fn refusal(e: &Error) -> Option<&'static str> {
         Error::Invalid(m) if m.contains(leep_core::coord::NOTES_PER_DAY_MARKER) => Some("daily"),
         Error::Invalid(_) | Error::InvalidPath(..) | Error::InvalidHash(_) => Some("invalid"),
         Error::Policy(_) | Error::Conflict(_) => Some("supersede"),
-        Error::Refused { .. } => Some("lock"),
+        e if lock_refused(e) => Some("lock"),
         _ => None,
     }
+}
+
+/// Whether `e` is a note write, report or endorsement refused after
+/// waiting on the note lock or a held note row: `lock` in
+/// `leep_notes_refused_total`, wherever it comes from.
+fn lock_refused(e: &Error) -> bool {
+    matches!(e, Error::Refused { refused, .. } if *refused == leep_core::api::REFUSED_NOTE_LOCK)
 }
 
 impl Repo {
@@ -544,6 +551,7 @@ impl Repo {
                 let reason = match e {
                     Error::Policy(_) => "endorse_forbidden",
                     Error::Conflict(_) => "endorse_conflict",
+                    e if lock_refused(e) => "lock",
                     _ => "endorse_other",
                 };
                 metrics::counter!("leep_notes_refused_total", "reason" => reason).increment(1);
@@ -711,6 +719,8 @@ impl Repo {
                     metrics::counter!("leep_notes_refused_total", "reason" => "report_rate")
                         .increment(1);
                     tracing::warn!(note = id, reporter, "note report refused: hourly cap");
+                } else if lock_refused(&e) {
+                    metrics::counter!("leep_notes_refused_total", "reason" => "lock").increment(1);
                 }
                 return Err(e);
             }
@@ -788,6 +798,12 @@ mod tests {
             message: "another write holds this note".into(),
         };
         assert_eq!(refusal(&e), Some("lock"));
+        let other = Error::Refused {
+            refused: leep_core::api::REFUSED_EVENTS_LOCK,
+            retry_after_ms: 1000,
+            message: "not a note lock".into(),
+        };
+        assert_eq!(refusal(&other), None, "another refusal is not a note lock");
     }
 
     fn repo() -> Repo {

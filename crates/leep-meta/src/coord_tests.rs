@@ -201,6 +201,44 @@ async fn a_stuck_event_appender_does_not_hold_others_for_long() {
     assert_eq!(c.events_bounds().await.unwrap().newest, top);
 }
 
+/// A statement behind the events lock that waits out the lock timeout on
+/// the events table (held here by a lock on the table itself) is refused
+/// the same way: nothing was written or read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_events_table_refuses_the_append_and_the_bounds_read() {
+    use leep_core::coord::NewEvent;
+    let Some((s, _schema)) = crate::tests::pg_store("coordeventtable").await else {
+        return;
+    };
+    let c = s.coord_store().unwrap();
+    let e = NewEvent {
+        kind: "note.added".into(),
+        session_id: None,
+        principal: "ada".into(),
+        subject: "note:1".into(),
+        paths: Vec::new(),
+        payload: "{}".into(),
+        created: T0,
+    };
+    let mut held = s.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let bound = std::time::Duration::from_secs(10);
+    let r = tokio::time::timeout(bound, c.append_events(std::slice::from_ref(&e)))
+        .await
+        .expect("an append fails within its lock timeout, not hung");
+    assert_events_lock_refused(r);
+    let r = tokio::time::timeout(bound, c.events_bounds())
+        .await
+        .expect("a bounds read fails within its lock timeout, not hung");
+    assert_events_lock_refused(r);
+    held.rollback().await.unwrap();
+    let top = c.append_events(&[e]).await.unwrap();
+    assert_eq!(c.events_bounds().await.unwrap().newest, top);
+}
+
 fn assert_events_lock_refused<T: std::fmt::Debug>(r: leep_core::Result<T>) {
     match r {
         Err(leep_core::Error::Refused {

@@ -661,6 +661,72 @@ async fn postgres_a_lock_timeout_panic_goes_through_the_hook() {
         .unwrap();
 }
 
+/// Only names as the guards make them carry a minute: a database of the
+/// operator's own, or one without the tag, is never taken for a leftover.
+#[test]
+fn test_database_names_carry_their_minute() {
+    use crate::pg_test::made_minute;
+    assert_eq!(
+        made_minute("leep_test_x_4242_7_29511234_0a9f"),
+        Some(29_511_234)
+    );
+    assert_eq!(
+        made_minute("leep_test_mig_v7_1_0_29511234_beef"),
+        Some(29_511_234)
+    );
+    for not in [
+        "postgres",
+        "leep",
+        "leep_prod",
+        "leep_test_x_4242_7",
+        "leep_test_x_4242_7_29511234_xyz1",
+        "leep_test_x_4242_7_123_0a9f",
+        "other_test_x_4242_7_29511234_0a9f",
+    ] {
+        assert_eq!(made_minute(not), None, "{not}");
+    }
+}
+
+/// A leftover older than the bound with nobody connected is dropped; a
+/// recent one, and an old one in use, stay.
+#[test]
+fn postgres_old_leftover_test_databases_are_dropped() {
+    use sqlx::Connection;
+    let Some(admin) = crate::pg_test::admin_url() else {
+        return;
+    };
+    let tag = std::process::id();
+    let old = format!("leep_test_left_{tag}_0_10000000_0abc");
+    let used = format!("leep_test_left_{tag}_1_10000000_0abc");
+    let fresh = TestDb::create("leep_test_left").unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let held = rt.block_on(async {
+        let mut c = sqlx::PgConnection::connect(&admin).await.unwrap();
+        for n in [&old, &used] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {n}")))
+                .execute(&mut c)
+                .await
+                .unwrap();
+        }
+        c.close().await.unwrap();
+        sqlx::PgConnection::connect(&replace_db(&admin, &used))
+            .await
+            .unwrap()
+    });
+    crate::pg_test::drop_leftovers(&admin).unwrap();
+    assert!(!crate::pg_test::database_exists(&admin, &old));
+    assert!(crate::pg_test::database_exists(&admin, &used));
+    assert!(crate::pg_test::database_exists(&admin, &fresh.name));
+    rt.block_on(async {
+        held.close().await.unwrap();
+        let mut c = sqlx::PgConnection::connect(&admin).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {used}")))
+            .execute(&mut c)
+            .await
+            .unwrap();
+    });
+}
+
 #[test]
 fn replace_db_tcp() {
     assert_eq!(

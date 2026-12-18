@@ -123,7 +123,8 @@ Gaps (a failed append) are allowed.
 `events_bounds` answers the oldest kept `seq` and the newest handed out.
 On Postgres it takes the same lock shared (also within 2 s, else it is
 refused the same way: a `GET /v1/events` answers 503 `Leep-Refused:
-events-lock`, safe to send again), so the sequence's value it reads is
+events-lock`, safe to send again, and a stream already open ends, its
+reader resuming from `Last-Event-ID`), so the sequence's value it reads is
 committed. The ring (section
 6) answers only cursors it holds everything after; a cursor past what it
 has read goes to the store, so a cursor from elsewhere is still 410. A cursor `c` has expired when the events just above

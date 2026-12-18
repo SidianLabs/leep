@@ -177,14 +177,33 @@ pub fn note_skipped() {
     });
 }
 
-/// `{prefix}_{pid}_{n}`: unique among the guards of this process, so two
-/// tests never share one, and among live processes by the pid.
+/// Minutes since the epoch, as a name carries them.
+fn now_minute() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 60)
+}
+
+/// `{prefix}_{pid}_{n}_{minute}_{tag}`: unique among the guards of this
+/// process by `n`, and among processes, on this host or another sharing the
+/// server, by the pid and `tag` (four hex digits drawn once per process).
+/// `minute` is when it was made, so [`sweep_leftovers`] can tell its age
+/// without reading the server's files.
 fn unique(prefix: &str) -> String {
+    use std::hash::{BuildHasher, Hasher};
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    static TAG: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    // A `RandomState` is seeded from the system's randomness.
+    let tag = *TAG.get_or_init(|| {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish() as u16
+    });
     let name = format!(
-        "{prefix}_{}_{}",
+        "{prefix}_{}_{}_{}_{tag:04x}",
         std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
+        NEXT.fetch_add(1, Ordering::Relaxed),
+        now_minute()
     );
     assert!(
         name.len() <= 63
@@ -194,6 +213,74 @@ fn unique(prefix: &str) -> String {
         "not a plain Postgres identifier: {name}"
     );
     name
+}
+
+/// Leftover test databases older than this are dropped by the first guard
+/// of a later run: no test run lasts two days, and a database kept on
+/// purpose ([`TestDb::keep`]) has been looked at by then.
+pub const LEFTOVER_MINUTES: u64 = 2 * 24 * 60;
+
+/// The minute a test database's name says it was made, if it is one: a
+/// `leep_` name ending in `_{pid}_{n}_{minute}_{tag}`.
+pub fn made_minute(name: &str) -> Option<u64> {
+    if !name.starts_with("leep_") {
+        return None;
+    }
+    let mut parts = name.rsplit('_');
+    let tag = parts.next()?;
+    let minute = parts.next()?;
+    let n = parts.next()?;
+    let pid = parts.next()?;
+    let hex = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (hex(tag) && digits(n) && digits(pid) && digits(minute) && minute.len() >= 8)
+        .then(|| minute.parse().ok())
+        .flatten()
+}
+
+/// Drop, once per process, the test databases killed runs left (see
+/// [`drop_leftovers`]).
+fn sweep_leftovers(admin: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Ok(n) = drop_leftovers(admin) {
+            if n > 0 {
+                eprintln!("dropped {n} test databases left by earlier runs");
+            }
+        }
+    });
+}
+
+/// Drop the test databases on the server of `admin` that are named as
+/// [`unique`] names them, older than [`LEFTOVER_MINUTES`] by their name,
+/// with nobody connected; answers how many. A database in use is never
+/// touched (no `FORCE`), and one that cannot be dropped is skipped.
+pub fn drop_leftovers(admin: &str) -> Result<u64, sqlx::Error> {
+    let a = admin.to_string();
+    blocking(async move {
+        let mut c = PgConnection::connect(&a).await?;
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT datname::text FROM pg_database d WHERE datname LIKE 'leep\\_%' \
+             AND NOT EXISTS (SELECT 1 FROM pg_stat_activity s WHERE s.datname = d.datname)",
+        )
+        .fetch_all(&mut c)
+        .await?;
+        let now = now_minute();
+        let mut dropped = 0;
+        for name in names {
+            let old = made_minute(&name).is_some_and(|m| now.saturating_sub(m) > LEFTOVER_MINUTES);
+            if old
+                && sqlx::query(AssertSqlSafe(format!("DROP DATABASE IF EXISTS {name}")))
+                    .execute(&mut c)
+                    .await
+                    .is_ok()
+            {
+                dropped += 1;
+            }
+        }
+        c.close().await.ok();
+        Ok(dropped)
+    })
 }
 
 /// Runs `f` to completion on a thread and runtime of its own.
@@ -320,12 +407,11 @@ impl TestDb {
 
     /// A fresh `{prefix}_{pid}_{n}` database on the server of `admin`.
     pub fn create_in(admin: &str, prefix: &str) -> Result<TestDb, sqlx::Error> {
+        sweep_leftovers(admin);
+        // No drop first: the name is new, and an existing one is another
+        // run's, live or kept.
         let name = unique(prefix);
-        // The name of a killed earlier process with this pid may be left.
-        let sql = vec![
-            format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
-            format!("CREATE DATABASE {name}"),
-        ];
+        let sql = vec![format!("CREATE DATABASE {name}")];
         let a = admin.to_string();
         blocking(async move { exec(&a, &sql).await })?;
         Ok(TestDb {

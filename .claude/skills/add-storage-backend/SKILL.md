@@ -86,7 +86,11 @@ Backends implement `leep_core::BlobStore` (in `leep-store`) or
    - give each test a namespace of its own (a schema, a database, a key
      prefix) behind a guard that removes it on `Drop`, a panicking test's
      included, as `leep_meta::pg_test::{TestSchema, TestDb}` do for
-     Postgres: test databases are shared, and leftovers pile up per run.
+     Postgres: a test server is shared between runs, and whatever a run
+     leaves piles up. `pg_test` names each database with its pid, a random
+     tag and the minute it was made, and the first guard of a run drops
+     those older than two days that nobody is connected to: a killed run's
+     leftovers.
      A namespace must also hold every lock the store takes: Postgres
      advisory locks are per database, so a `TestSchema` gets a database of
      its own, or parallel tests wait on each other's keys and time out.
