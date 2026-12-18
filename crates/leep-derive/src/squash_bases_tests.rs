@@ -1,0 +1,265 @@
+//! Merge bases that count what squashes hold (ADR 0129): the cases the
+//! ADR lists under "Before this is accepted".
+
+use std::collections::BTreeMap;
+
+use leep_core::api::{LandResponse, MergeResponse};
+use leep_core::{Changeset, ChangesetId, Error, FileChange};
+
+use crate::tests::{commit, merge_req, repo, text};
+use crate::Repo;
+
+/// What `leep land --squash` makes: `tip`'s tree on `parent`, with the
+/// claim that it squashes `tip`.
+async fn squash(r: &Repo, parent: ChangesetId, tip: ChangesetId) -> ChangesetId {
+    let cs = squash_cs(r, parent, tip).await;
+    let (id, row) = r.create_squash(cs, tip, None).await.unwrap();
+    assert!(row.is_some(), "the claim is kept");
+    id
+}
+
+/// The same changeset, stored without a claim, as an old client makes it.
+async fn unclaimed(r: &Repo, parent: ChangesetId, tip: ChangesetId) -> ChangesetId {
+    let cs = squash_cs(r, parent, tip).await;
+    r.create_changeset(cs).await.unwrap()
+}
+
+async fn squash_cs(r: &Repo, parent: ChangesetId, tip: ChangesetId) -> Changeset {
+    let (from, to) = (
+        r.root_tree(parent).await.unwrap(),
+        r.root_tree(tip).await.unwrap(),
+    );
+    let mut changes = BTreeMap::new();
+    for e in r.diff_trees(from, to, "").await.unwrap() {
+        let ch = match e.new {
+            Some(f) => FileChange::Modify {
+                content: f.content,
+                kind: f.kind,
+                size: f.size,
+            },
+            None => FileChange::Delete,
+        };
+        changes.insert(e.path, ch);
+    }
+    Changeset {
+        parents: vec![parent],
+        author: "squasher".into(),
+        timestamp: 1,
+        message: "squash".into(),
+        changes,
+        extra: BTreeMap::new(),
+    }
+}
+
+/// The merge Leep makes, or the paths it conflicts in.
+async fn merged(r: &Repo, ours: ChangesetId, theirs: ChangesetId) -> Result<ChangesetId, String> {
+    match r.merge(merge_req(ours, theirs)).await.unwrap() {
+        MergeResponse::Merged { id } => Ok(id),
+        MergeResponse::Conflicts { conflicts, .. } => Err(conflicts
+            .iter()
+            .map(|c| c.path.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")),
+    }
+}
+
+async fn landed(r: &Repo, id: ChangesetId) -> ChangesetId {
+    match r.land(id, "main").await.unwrap() {
+        LandResponse::Landed { landed, .. } => landed,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A trunk `base`, and a review ref `t1` -> `t2` on it that both edit `f`.
+struct World {
+    r: Repo,
+    base: ChangesetId,
+    t1: ChangesetId,
+    t2: ChangesetId,
+}
+
+async fn world() -> World {
+    let r = repo();
+    let base = commit(&r, &[], &[("f", Some("0\n")), ("a", Some("a\n"))], "base").await;
+    r.meta().cas_ref("main", None, Some(base)).await.unwrap();
+    let t1 = commit(&r, &[base], &[("f", Some("1\n"))], "t1").await;
+    let t2 = commit(&r, &[t1], &[("f", Some("2\n")), ("g", Some("g\n"))], "t2").await;
+    World { r, base, t1, t2 }
+}
+
+#[tokio::test]
+async fn a_branch_stacked_on_a_squashed_tip_merges_against_the_tip() {
+    let w = world().await;
+    let s = squash(&w.r, w.base, w.t2).await;
+    let stacked = commit(&w.r, &[w.t2], &[("f", Some("3\n"))], "stacked").await;
+    assert_eq!(w.r.merge_bases(stacked, s).await.unwrap(), vec![w.t2]);
+    assert_eq!(w.r.merge_bases(s, stacked).await.unwrap(), vec![w.t2]);
+    let m = merged(&w.r, stacked, s).await.unwrap();
+    assert_eq!(text(&w.r, m, "f").await.as_deref(), Some("3\n"));
+
+    // The same squash without its row is the fault the row fixes.
+    let old = world().await;
+    let s = unclaimed(&old.r, old.base, old.t2).await;
+    let stacked = commit(&old.r, &[old.t2], &[("f", Some("3\n"))], "stacked").await;
+    assert_eq!(old.r.merge_bases(stacked, s).await.unwrap(), vec![old.base]);
+    assert_eq!(merged(&old.r, stacked, s).await, Err("f".to_string()));
+}
+
+#[tokio::test]
+async fn a_branch_on_an_earlier_tip_merges_against_that_tip() {
+    let w = world().await;
+    let s = squash(&w.r, w.base, w.t2).await;
+    let early = commit(&w.r, &[w.t1], &[("h", Some("h\n"))], "early").await;
+    assert_eq!(w.r.merge_bases(early, s).await.unwrap(), vec![w.t1]);
+    let m = merged(&w.r, early, s).await.unwrap();
+    assert_eq!(text(&w.r, m, "f").await.as_deref(), Some("2\n"));
+    assert_eq!(text(&w.r, m, "h").await.as_deref(), Some("h\n"));
+}
+
+/// The land rebases the squash over someone else's change. The stacked
+/// branch merges against the tip, never the landed copy, whose tree holds
+/// the other change too and would make the branch seem to delete it.
+#[tokio::test]
+async fn a_squash_the_server_rebased_keeps_what_others_landed() {
+    let w = world().await;
+    let other = commit(&w.r, &[w.base], &[("o", Some("o\n"))], "other").await;
+    assert_eq!(landed(&w.r, other).await, other);
+    let s = squash(&w.r, w.base, w.t2).await;
+    let copy = landed(&w.r, s).await;
+    assert_ne!(copy, s, "main moved, so the land rebased");
+    let stacked = commit(&w.r, &[w.t2], &[("f", Some("3\n"))], "stacked").await;
+    let bases = w.r.merge_bases(stacked, copy).await.unwrap();
+    assert_eq!(bases, vec![w.t2]);
+    let m = merged(&w.r, stacked, copy).await.unwrap();
+    assert_eq!(text(&w.r, m, "f").await.as_deref(), Some("3\n"));
+    assert_eq!(text(&w.r, m, "o").await.as_deref(), Some("o\n"));
+    assert_eq!(text(&w.r, m, "g").await.as_deref(), Some("g\n"));
+}
+
+/// As in git after a real merge: the trunk undid the squash, so the
+/// stacked branch takes the undoing where it did not touch the files.
+#[tokio::test]
+async fn a_reverted_squash_is_taken_without_a_conflict() {
+    let w = world().await;
+    let s = squash(&w.r, w.base, w.t2).await;
+    let revert = commit(&w.r, &[s], &[("f", Some("0\n")), ("g", None)], "revert").await;
+    let stacked = commit(&w.r, &[w.t2], &[("h", Some("h\n"))], "stacked").await;
+    let m = merged(&w.r, stacked, revert).await.unwrap();
+    assert_eq!(text(&w.r, m, "f").await.as_deref(), Some("0\n"));
+    assert_eq!(text(&w.r, m, "g").await, None);
+    assert_eq!(text(&w.r, m, "h").await.as_deref(), Some("h\n"));
+}
+
+/// The bases come from the row alone: with the tip collected, a branch on
+/// an earlier tip still merges against that one.
+#[tokio::test]
+async fn a_collected_tip_changes_nothing() {
+    let w = world().await;
+    let s = squash(&w.r, w.base, w.t2).await;
+    let early = commit(&w.r, &[w.t1], &[("h", Some("h\n"))], "early").await;
+    let before = w.r.merge_bases(early, s).await.unwrap();
+    w.r.meta().delete_changesets(&[w.t2], &[]).await.unwrap();
+    assert!(w.r.meta().get_changeset(&w.t2).await.unwrap().is_none());
+    assert_eq!(w.r.merge_bases(early, s).await.unwrap(), before);
+    assert_eq!(before, vec![w.t1]);
+    merged(&w.r, early, s).await.unwrap();
+}
+
+/// A review ref that took a squash of its own (`s_in`, of `x2`) is
+/// squashed onto the trunk. A branch on `x2` merges against `x2`; one
+/// that also took the ref's tip merges against the tip alone, because
+/// `x2` is in the row of a squash in the tip's history.
+#[tokio::test]
+async fn a_squash_inside_a_squash() {
+    let w = world().await;
+    let r = &w.r;
+    let x1 = commit(r, &[w.base], &[("x", Some("1\n"))], "x1").await;
+    let x2 = commit(r, &[x1], &[("x", Some("2\n"))], "x2").await;
+    let s_in = squash(r, w.base, x2).await;
+    let u = commit(r, &[s_in], &[("d", Some("d\n"))], "u").await;
+    let s_out = squash(r, w.base, u).await;
+    let row = r.squash_of(s_out).await.unwrap().unwrap();
+    assert_eq!(row.holds, vec![u, s_in, x2, x1]);
+
+    let on_x2 = commit(r, &[x2], &[("x", Some("3\n"))], "on x2").await;
+    assert_eq!(r.merge_bases(on_x2, s_out).await.unwrap(), vec![x2]);
+    let m = merged(r, on_x2, s_out).await.unwrap();
+    assert_eq!(text(r, m, "x").await.as_deref(), Some("3\n"));
+    assert_eq!(text(r, m, "d").await.as_deref(), Some("d\n"));
+
+    let took_u = commit(r, &[on_x2, u], &[("d", Some("d\n"))], "took u").await;
+    assert_eq!(r.merge_bases(took_u, s_out).await.unwrap(), vec![u]);
+    assert_eq!(r.merge_bases(s_out, took_u).await.unwrap(), vec![u]);
+    let m = merged(r, took_u, s_out).await.unwrap();
+    assert_eq!(text(r, m, "x").await.as_deref(), Some("3\n"));
+}
+
+/// Three branches, each stacked on the one before, land in order as
+/// squashes; each merges the trunk without a conflict before it lands,
+/// though each edits a file the one before it edited.
+#[tokio::test]
+async fn three_stacked_branches_land_in_order() {
+    let r = repo();
+    let base = commit(&r, &[], &[("f", Some("0\n"))], "base").await;
+    r.meta().cas_ref("main", None, Some(base)).await.unwrap();
+    let t1 = commit(&r, &[base], &[("f", Some("1\n"))], "t1").await;
+    let t2 = commit(&r, &[t1], &[("f", Some("2\n"))], "t2").await;
+    let t3 = commit(&r, &[t2], &[("f", Some("3\n"))], "t3").await;
+
+    let s1 = landed(&r, squash(&r, base, t1).await).await;
+    // The second branch merges the trunk, then squashes onto it.
+    assert_eq!(r.merge_bases(t2, s1).await.unwrap(), vec![t1]);
+    let m2 = merged(&r, t2, s1).await.unwrap();
+    assert_eq!(text(&r, m2, "f").await.as_deref(), Some("2\n"));
+    let s2 = landed(&r, squash(&r, s1, m2).await).await;
+
+    assert_eq!(r.merge_bases(t3, s2).await.unwrap(), vec![t2]);
+    let m3 = merged(&r, t3, s2).await.unwrap();
+    assert_eq!(text(&r, m3, "f").await.as_deref(), Some("3\n"));
+    let s3 = landed(&r, squash(&r, s2, m3).await).await;
+    assert_eq!(text(&r, s3, "f").await.as_deref(), Some("3\n"));
+    assert_eq!(r.parents(s3).await.unwrap().to_vec(), vec![s2]);
+}
+
+/// Only a claimed squash changes a merge: an unclaimed one, one with a
+/// row of another kind, or with a row that does not decode, merges
+/// against the squash's parent as before.
+#[tokio::test]
+async fn only_a_claimed_squash_changes_the_bases() {
+    let w = world().await;
+    let s = unclaimed(&w.r, w.base, w.t2).await;
+    let stacked = commit(&w.r, &[w.t2], &[("e", Some("e\n"))], "stacked").await;
+    for kind in ["squash-of-v9", leep_core::squash_of::SQUASH_OF_KIND] {
+        w.r.meta()
+            .put_derived(kind, &s.0, bytes::Bytes::from_static(b"\xff\xff"))
+            .await
+            .unwrap();
+        assert_eq!(w.r.merge_bases(stacked, s).await.unwrap(), vec![w.base], "{kind}");
+    }
+}
+
+/// Past the walk's limit the merge is refused with the way out, rather
+/// than made against a base the rows it did not read might change.
+#[tokio::test]
+async fn past_the_walk_limit_the_merge_is_refused() {
+    let r = repo();
+    let base = commit(&r, &[], &[("f", Some("0\n"))], "base").await;
+    let mut trunk = base;
+    for i in 0..12 {
+        trunk = commit(&r, &[trunk], &[("t", Some(&format!("{i}\n")))], "trunk").await;
+    }
+    let branch = commit(&r, &[base], &[("b", Some("b\n"))], "branch").await;
+    match r.merge_bases_within(branch, trunk, 10).await {
+        Err(Error::Invalid(m)) => assert!(m.contains("merge an older changeset"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        r.merge_bases_within(branch, trunk, 13).await.unwrap(),
+        vec![base]
+    );
+    // A fast-forward walks nothing.
+    assert_eq!(
+        r.merge_bases_within(base, trunk, 0).await.unwrap(),
+        vec![base]
+    );
+}

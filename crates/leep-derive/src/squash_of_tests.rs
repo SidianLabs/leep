@@ -8,7 +8,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use leep_core::api::LandResponse;
 use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
-use leep_core::squash_of::{SquashOf, MAX_SQUASH_HOLDS, SQUASH_OF_KIND};
+use leep_core::squash_of::{SquashOf, MAX_SQUASH_HOLDS};
 use leep_core::{Changeset, ChangesetId, Error, FileChange, FileKind, RepoPath};
 
 use crate::Repo;
@@ -256,36 +256,4 @@ async fn a_rebased_squash_gets_the_same_row_and_nothing_else_does() {
         assert!(w.r.squash_of(plain_copy).await.unwrap().is_none());
         assert!(w.r.squash_of(plain).await.unwrap().is_none());
     }
-}
-
-/// This server does not read the rows yet (ADR 0129, first part): a
-/// merge of a branch stacked on the squashed tip works against the
-/// squash's parent as before, whatever the rows say, and a row of a kind
-/// it does not know changes nothing, as for a server from before.
-#[tokio::test]
-async fn rows_change_no_merge_yet() {
-    let with = world().await;
-    let without = world().await;
-    for (w, claim) in [(&with, true), (&without, false)] {
-        let cs = squash_cs(w).await;
-        let s = if claim {
-            w.r.create_squash(cs, w.t2, None).await.unwrap().0
-        } else {
-            w.r.create_changeset(cs).await.unwrap()
-        };
-        w.r.meta()
-            .put_derived("squash-of-v9", &s.0, Bytes::from_static(b"\xff\xff"))
-            .await
-            .unwrap();
-        let stacked = commit(&w.r, &[w.t2], &[("e", "e\n")]).await;
-        let a = w.r.merge_bases(stacked, s).await.unwrap();
-        assert_eq!(a, vec![w.base], "claim {claim}");
-    }
-    assert!(with
-        .r
-        .meta()
-        .get_derived(SQUASH_OF_KIND, &with.t2.0)
-        .await
-        .unwrap()
-        .is_none());
 }

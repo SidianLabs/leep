@@ -1,9 +1,10 @@
-//! Ancestry queries: `is_ancestor` and `merge_base`.
+//! Ancestry queries: `is_ancestor`, `merge_base` and `merge_bases`.
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
-use leep_core::{Changeset, ChangesetId, Result};
+use leep_core::squash_of::{SquashOf, SQUASH_OF_KIND};
+use leep_core::{Changeset, ChangesetId, Error, Result};
 
 use crate::derived::{self, DerivedKind, LastMerge, SkipEntry};
 use crate::prefetch::{ReadAhead, MAX_BATCH};
@@ -39,9 +40,12 @@ const P2: u8 = 2;
 const BOTH: u8 = P1 | P2;
 const STALE: u8 = 4;
 
-/// Changesets [`Repo::side_is_clear`] may walk per side in
-/// [`Repo::merge_bases`] before the full walk decides.
-const MERGE_BASES_SIDE_BUDGET: usize = 10_000;
+/// Changesets that only one side of a merge holds which
+/// [`Repo::merge_bases`] walks before it refuses (ADR 0129). Past it, the
+/// rows of squashes it did not reach could change the bases, and falling
+/// back to the recorded history would bring the squash's parent back as
+/// the base without a word.
+pub(crate) const MERGE_BASES_WALK_LIMIT: usize = 100_000;
 
 /// Skiplist reads `first_parent_lca` may make. Reaching a first-parent
 /// ancestor takes at most two per bit of the distance, so 64 covers any
@@ -110,49 +114,147 @@ impl Repo {
         ))
     }
 
-    /// Every best common ancestor of `a` and `b`: the common ancestors of
-    /// which none is an ancestor of another, [`Repo::merge_base`]'s answer
-    /// first, the rest newest first. Empty for unrelated histories. More than
-    /// one means a criss-cross, where a three-way merge against any single
-    /// one of them can take a side's change without the conflict another
-    /// would raise (ADR 0071).
+    /// Every best common ancestor of `a` and `b`, counting what squashes
+    /// hold (ADR 0129): the common ancestors of which none is behind
+    /// another, newest first, and [`Repo::merge_base`]'s answer first where
+    /// no squash row applies. Empty for unrelated histories. More than one
+    /// means a criss-cross, where a three-way merge against any single one
+    /// of them can take a side's change without the conflict another would
+    /// raise (ADR 0071).
+    ///
+    /// A changeset in a `squash-of-v1` row of a squash that only one side
+    /// holds counts as common if only the other side holds it. A base is
+    /// dropped if it is in another's history, or in the row of a squash in
+    /// another's history. Refused past [`MERGE_BASES_WALK_LIMIT`]
+    /// changesets that only one side holds.
     pub async fn merge_bases(&self, a: ChangesetId, b: ChangesetId) -> Result<Vec<ChangesetId>> {
+        self.merge_bases_within(a, b, MERGE_BASES_WALK_LIMIT).await
+    }
+
+    /// [`Repo::merge_bases`] with the walk limited to `limit`.
+    pub(crate) async fn merge_bases_within(
+        &self,
+        a: ChangesetId,
+        b: ChangesetId,
+        limit: usize,
+    ) -> Result<Vec<ChangesetId>> {
         #[cfg(test)]
         let _ = MERGE_BASES_CALLS.try_with(|c| c.set(c.get() + 1));
         let Some(best) = self.merge_base(a, b).await? else {
             return Ok(Vec::new());
         };
+        // One side holds the other: no squash can make anything newer
+        // common.
         if best == a || best == b {
             return Ok(vec![best]);
         }
-        // Usually one side is a short branch with nothing behind it that
-        // `best` lacks; then `best` is the only one.
-        let key = (self.generation(best).await?, best);
-        let (ga, gb) = (self.generation(a).await?, self.generation(b).await?);
-        let sides = if gb <= ga { [b, a] } else { [a, b] };
-        for tip in sides {
-            if self
-                .side_is_clear(tip, key, MERGE_BASES_SIDE_BUDGET)
-                .await?
-            {
-                return Ok(vec![best]);
-            }
-        }
-        let mut heads = self.common_ancestor_heads(a, b).await?;
+        // The rows are read before anything else decides: the squash is
+        // usually on the longer side, which a shortcut over the shorter one
+        // would never look at.
+        let walk = self.paint_down(a, b, Some(limit)).await?;
+        let mut heads = walk.heads;
         heads.retain(|&h| h != best);
         heads.insert(0, best);
-        Ok(heads)
+        let (extra, rows) = self.squash_bases(&walk.only).await?;
+        if extra.is_empty() {
+            return Ok(heads);
+        }
+        let mut cands = heads;
+        cands.extend(extra.into_iter().filter(|c| !cands.contains(c)));
+        let mut behind = vec![vec![false; cands.len()]; cands.len()];
+        for (i, &c) in cands.iter().enumerate() {
+            for (j, &d) in cands.iter().enumerate() {
+                if i != j {
+                    behind[i][j] = self.behind(c, d, &rows).await?;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (i, &c) in cands.iter().enumerate() {
+            // Behind each other only through rows that contradict each
+            // other; keep both rather than lose a base.
+            if !(0..cands.len()).any(|j| behind[i][j] && !behind[j][i]) {
+                out.push((self.generation(c).await?, c));
+            }
+        }
+        out.sort_unstable_by(|x, y| y.cmp(x));
+        Ok(out.into_iter().map(|(_, c)| c).collect())
     }
 
-    /// The maximal common ancestors of `a` and `b`, newest first: git's
-    /// paint-down walk (each changeset marked with the sides reaching it; one
-    /// both reach marks everything behind it stale), then the candidates
-    /// behind another candidate dropped. Iterative, with batched reads.
+    /// The changesets the `squash-of-v1` rows of each side's `only` name
+    /// that only the other side holds, and the rows read (squash, what it
+    /// holds). A row that does not decode counts as absent, as when read
+    /// singly.
+    async fn squash_bases(
+        &self,
+        only: &[Vec<ChangesetId>; 2],
+    ) -> Result<(Vec<ChangesetId>, Vec<(ChangesetId, HashSet<ChangesetId, ByKey>)>)> {
+        let held: [HashSet<ChangesetId, ByKey>; 2] = [
+            only[0].iter().copied().collect(),
+            only[1].iter().copied().collect(),
+        ];
+        let mut extra = Vec::new();
+        let mut rows = Vec::new();
+        for side in 0..2 {
+            for ids in only[side].chunks(MAX_BATCH) {
+                let keys: Vec<_> = ids.iter().map(|c| c.0).collect();
+                let got = self.meta().get_derived_many(SQUASH_OF_KIND, &keys).await?;
+                for (&s, row) in ids.iter().zip(got) {
+                    let Some(row) = row.and_then(|b| SquashOf::decode(&b).ok()) else {
+                        continue;
+                    };
+                    for &id in &row.holds {
+                        if held[1 - side].contains(&id) && !extra.contains(&id) {
+                            extra.push(id);
+                        }
+                    }
+                    rows.push((s, row.holds.into_iter().collect()));
+                }
+            }
+        }
+        Ok((extra, rows))
+    }
+
+    /// Whether base candidate `c` is behind `d`: in its history, or in the
+    /// row of a squash in its history.
+    async fn behind(
+        &self,
+        c: ChangesetId,
+        d: ChangesetId,
+        rows: &[(ChangesetId, HashSet<ChangesetId, ByKey>)],
+    ) -> Result<bool> {
+        if self.is_ancestor(c, d).await? {
+            return Ok(true);
+        }
+        for (s, holds) in rows {
+            if holds.contains(&c) && self.is_ancestor(*s, d).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The maximal common ancestors of `a` and `b`, newest first.
+    #[cfg(test)]
     pub(crate) async fn common_ancestor_heads(
         &self,
         a: ChangesetId,
         b: ChangesetId,
     ) -> Result<Vec<ChangesetId>> {
+        Ok(self.paint_down(a, b, None).await?.heads)
+    }
+
+    /// git's paint-down walk (each changeset marked with the sides reaching
+    /// it; one both reach marks everything behind it stale): the maximal
+    /// common ancestors of `a` and `b`, newest first, and the changesets
+    /// only one side holds. Refused when those pass `limit`. Iterative, with
+    /// batched reads.
+    async fn paint_down(
+        &self,
+        a: ChangesetId,
+        b: ChangesetId,
+        limit: Option<usize>,
+    ) -> Result<Walked> {
         let mut reader = Reader::default();
         let tips = reader.generations(self, &[a, b], u64::MAX).await?;
         let mut marks: HashMap<ChangesetId, u8, ByKey> = HashMap::default();
@@ -167,11 +269,19 @@ impl Repo {
         // Queued changesets not (yet) marked stale; the walk ends at none.
         let mut live = heap.len();
         let mut candidates: Vec<(u64, ChangesetId)> = Vec::new();
+        let mut only: [Vec<ChangesetId>; 2] = [Vec::new(), Vec::new()];
         while live > 0 {
             let Some((g, id)) = heap.pop() else { break };
             let mut m = marks[&id];
             if m & STALE == 0 {
                 live -= 1;
+            }
+            // Every child that can mark it has popped: its marks are final.
+            if m & BOTH != BOTH {
+                only[usize::from(m & BOTH == P2)].push(id);
+                if limit.is_some_and(|l| only[0].len() + only[1].len() > l) {
+                    return Err(too_far_apart(a, b, limit.unwrap_or_default()));
+                }
             }
             if m & BOTH == BOTH && m & STALE == 0 {
                 candidates.push((g, id));
@@ -220,7 +330,7 @@ impl Repo {
                 heads.push(c);
             }
         }
-        Ok(heads)
+        Ok(Walked { heads, only })
     }
 
     /// Whether `ancestor`, of generation `target`, is on the first-parent
@@ -795,6 +905,23 @@ impl Repo {
     }
 }
 
+/// What [`Repo::paint_down`] found.
+struct Walked {
+    /// The maximal common ancestors, newest first.
+    heads: Vec<ChangesetId>,
+    /// The changesets only the first side holds, then only the second.
+    only: [Vec<ChangesetId>; 2],
+}
+
+/// A merge whose sides are too far apart for [`Repo::merge_bases`] to see
+/// every squash that could change its bases.
+fn too_far_apart(a: ChangesetId, b: ChangesetId, limit: usize) -> Error {
+    Error::Invalid(format!(
+        "{a} and {b} are more than {limit} changesets apart, too far to find what squashes \
+         between them hold; merge an older changeset of the other side first, then this"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1334,6 +1461,66 @@ mod tests {
                     "| {name} | {label} | {:.1?}, {} + {} reads ({} changesets batched) \
                      | {:.1?}, {} + {} reads |",
                     times[0], reads[0].0, reads[0].1, reads[0].2, times[1], reads[1].0, reads[1].1
+                );
+            }
+        }
+    }
+
+    /// ADR 0129's measurement: a branch stacked on the first of N squashed
+    /// review tips merges the trunk that took all N squashes, so the walk
+    /// lists the N squashes and reads their rows. Both directions, cold and
+    /// warm. `LEEP_MEASURE_SQUASHES` (default 10,000) and
+    /// `LEEP_MEASURE_LATENCY_US` (default 1000, per metadata call).
+    /// `cargo test -p leep-derive --release merge_bases_over_squashes -- \
+    /// --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "measurement; prints a table"]
+    async fn merge_bases_over_squashes() {
+        let env = |k: &str, d: u64| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(d)
+        };
+        let n = env("LEEP_MEASURE_SQUASHES", 10_000) as usize;
+        let mut f = Fixture::new(Counter::default());
+        let r = f.cold();
+        let mut head = f.add(&r, vec![]).await;
+        let mut first = None;
+        for _ in 0..n {
+            let tip = f.add(&r, vec![head]).await;
+            first.get_or_insert(tip);
+            let s = f.add(&r, vec![head]).await;
+            let row = SquashOf {
+                tip,
+                holds: vec![tip],
+            };
+            f.meta
+                .put_derived(SQUASH_OF_KIND, &s.0, Bytes::from(row.encode()))
+                .await
+                .unwrap();
+            head = s;
+        }
+        let first = first.unwrap();
+        let stacked = f.add(&r, vec![first]).await;
+        f.meta
+            .latency_us
+            .store(env("LEEP_MEASURE_LATENCY_US", 1000), Ordering::Relaxed);
+        eprintln!("{n} squashes on the trunk, branch stacked on the first tip");
+        for (label, a, b) in [
+            ("branch, trunk", stacked, head),
+            ("trunk, branch", head, stacked),
+        ] {
+            let r = f.cold();
+            f.meta.take();
+            for run in ["cold", "warm"] {
+                let t = Instant::now();
+                let got = r.merge_bases(a, b).await.unwrap();
+                let el = t.elapsed();
+                let (singles, batches) = f.meta.take();
+                assert_eq!(got, vec![first], "{label}");
+                eprintln!(
+                    "| {label} | {run} | {el:.1?} | {singles} single + {batches} batched reads |"
                 );
             }
         }

@@ -61,6 +61,8 @@ pub mod sessions;
 mod signatures;
 mod squash_of;
 #[cfg(test)]
+mod squash_bases_tests;
+#[cfg(test)]
 mod squash_of_tests;
 mod text_merge;
 mod tree_ops;

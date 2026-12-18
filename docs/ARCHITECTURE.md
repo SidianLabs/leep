@@ -1207,7 +1207,13 @@ might). `@` and short ids are expanded by the client, which then sends
 `<id><suffix>`; the MCP server shares that helper (`Client::resolve_rev`).
 Malformed suffixes and reflog syntax (`@{...}`) are 400, a walk past a root 404.
 
-**Merge**: three-way, per path, with base = `merge_base(ours, theirs)`.
+**Merge**: three-way, per path, against the first of `merge_bases(ours,
+theirs)`. That is `merge_base(ours, theirs)` unless a squash row applies: a
+changeset that a `squash-of-v1` row of a squash only one side holds names,
+and that only the other side holds, counts as common, so a branch stacked on
+a squashed review tip merges against that tip, not against the squash's
+parent ([ADR 0129](adr/0129-merges-know-what-a-squash-holds.md)). The walk
+that finds what each side alone holds is refused past 100,000 changesets.
 Identical changes on both sides merge trivially. Text files merge by line
 (`diffy`). Binary files and delete-vs-modify cases are returned as conflicts.
 A text merge that would cost too much CPU is refused with an error, by a price
