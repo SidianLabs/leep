@@ -1,0 +1,498 @@
+//! `leep apply`: take a patch into the working files.
+//!
+//! Reads `leep diff` and git patches (see [`crate::patch`]); nothing is sent
+//! to the server. Every file is worked out before any is written, and the
+//! writes go through [`overlay::apply`], so a failure puts back what was
+//! written. A hunk that does not fit becomes conflict markers; a binary
+//! file or a deletion that does not match is kept as it is and left
+//! unresolved. Either way `leep commit` waits for `leep resolve`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+
+use clap::Args;
+use leep_core::api::FileInfo;
+use leep_core::{FileKind, Hash, RepoPath};
+use serde::Serialize;
+
+use super::{print_json, Ctx};
+use crate::error::{exit, CliError, Result};
+use crate::overlay::{self, Plan, Want};
+use crate::patch::{self, apply_delta, apply_text, BinaryHunk, FilePatch, Fit};
+use crate::status::{read_content, status, Change};
+use leep_core::outln;
+
+#[derive(Args, Debug)]
+pub struct ApplyArgs {
+    /// The patch file; `-` reads standard input.
+    #[arg(value_name = "FILE")]
+    pub file: String,
+    /// Say what would happen, and write nothing.
+    #[arg(long)]
+    pub check: bool,
+}
+
+/// What happens to one file.
+#[derive(Debug, Serialize)]
+pub struct FileOutcome {
+    pub path: String,
+    /// The old path of a rename.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// `added`, `modified`, `deleted`, `renamed`, or `unchanged` (the
+    /// patch's result is already there).
+    pub change: &'static str,
+    /// Hunks found away from their line, and by how many lines.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<isize>,
+    /// Hunks written as conflict markers.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub conflicts: usize,
+    pub hunks: usize,
+    /// Why the file was kept as it is, unresolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kept: Option<String>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+#[derive(Debug, Serialize)]
+struct Report<'a> {
+    patch: &'a str,
+    checked_only: bool,
+    files: &'a [FileOutcome],
+    conflicts: &'a [String],
+    unresolved: &'a [String],
+}
+
+pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
+    ctx.refuse_in_progress()?;
+    let text = read_patch(&args.file)?;
+    let patches = patch::parse(&text)?;
+    if patches.is_empty() {
+        return Err(CliError::user(format!(
+            "{} holds no file changes (a unified diff from `leep diff` or `git diff`)",
+            args.file
+        )));
+    }
+    let Some(base) = ctx.wc.state.base else {
+        return Err(CliError::user(
+            "the working copy has no base yet; check out a revision first",
+        ));
+    };
+    let st = status(&ctx.wc)?;
+    st.refuse_conflicts()?;
+    if !ctx.wc.state.conflicts.is_empty() || !ctx.wc.state.unresolved.is_empty() {
+        return Err(CliError::conflict(
+            "the working copy has unresolved conflicts; resolve them first",
+        ));
+    }
+
+    // What is on disk now, as overlay::apply sees it.
+    let mut want: BTreeMap<String, Want> = ctx
+        .wc
+        .state
+        .files
+        .iter()
+        .map(|(p, f)| {
+            (
+                p.clone(),
+                Want::File {
+                    content: f.content,
+                    kind: f.kind,
+                    size: f.size,
+                },
+            )
+        })
+        .collect();
+    for e in &st.entries {
+        match (e.change, &e.now) {
+            (Change::Deleted, _) => {
+                want.remove(&e.path);
+            }
+            (_, Some(n)) => {
+                want.insert(
+                    e.path.clone(),
+                    Want::File {
+                        content: n.content,
+                        kind: n.kind,
+                        size: n.size,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut outcomes = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut unresolved = Vec::new();
+    let mut blobs: Vec<(Hash, Vec<u8>)> = Vec::new();
+    let mut problems = Vec::new();
+    for p in &patches {
+        match plan_file(ctx, p, &mut want, &mut blobs) {
+            Ok(o) => {
+                if o.conflicts > 0 {
+                    conflicts.push(o.path.clone());
+                }
+                if o.kept.is_some() {
+                    unresolved.push(o.path.clone());
+                }
+                outcomes.push(o);
+            }
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
+    if !problems.is_empty() {
+        return Err(CliError::user(format!(
+            "nothing applied: {}",
+            problems.join("; ")
+        )));
+    }
+
+    if !args.check {
+        for (h, data) in &blobs {
+            ctx.cache.put(h, data)?;
+        }
+        let base_files = ctx
+            .wc
+            .state
+            .files
+            .iter()
+            .map(|(p, f)| {
+                Ok((
+                    p.clone(),
+                    FileInfo {
+                        path: RepoPath::new(p).map_err(|e| CliError::user(e.to_string()))?,
+                        content: f.content,
+                        kind: f.kind,
+                        size: f.size,
+                    },
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let plan = Plan {
+            new_base: base,
+            base_files,
+            want,
+            conflicts: conflicts.clone(),
+            unmerged: unresolved.clone(),
+            pending: None,
+            sides: BTreeMap::new(),
+        };
+        overlay::apply(ctx, &plan)?;
+    }
+
+    let code = if conflicts.is_empty() && unresolved.is_empty() {
+        exit::OK
+    } else {
+        exit::CONFLICT
+    };
+    if ctx.json {
+        print_json(&Report {
+            patch: &args.file,
+            checked_only: args.check,
+            files: &outcomes,
+            conflicts: &conflicts,
+            unresolved: &unresolved,
+        })?;
+        return Ok(code);
+    }
+    let verb = if args.check { "Would apply" } else { "Applied" };
+    outln!(
+        "{verb} {} to {} file{}",
+        args.file,
+        outcomes.len(),
+        if outcomes.len() == 1 { "" } else { "s" }
+    );
+    for o in &outcomes {
+        outln!("{}", outcome_line(o));
+    }
+    if !conflicts.is_empty() {
+        outln!(
+            "Each conflict holds what is in the file now (`<<<<<<< {}`), what the patch \
+             expected there (`||||||| {}`) and what it wants (`=======` to `>>>>>>> {}`). \
+             Keep what you want and delete the marker lines.",
+            patch::WORKING,
+            patch::PATCH_BEFORE,
+            patch::PATCH_AFTER
+        );
+    }
+    if code == exit::CONFLICT {
+        if args.check {
+            outln!("Nothing was written.");
+        } else {
+            outln!("Resolve the conflicts (`leep resolve`), then `leep commit`.");
+        }
+    }
+    Ok(code)
+}
+
+fn outcome_line(o: &FileOutcome) -> String {
+    let letter = match (o.kept.is_some() || o.conflicts > 0, o.change) {
+        (true, _) => 'C',
+        (_, "added") => 'A',
+        (_, "deleted") => 'D',
+        (_, "renamed") => 'R',
+        (_, "unchanged") => '=',
+        _ => 'M',
+    };
+    let mut line = match &o.from {
+        Some(f) => format!("  {letter} {f} -> {}", o.path),
+        None => format!("  {letter} {}", o.path),
+    };
+    if let Some(k) = &o.kept {
+        line.push_str(&format!(" (kept as it is: {k})"));
+    } else if o.conflicts > 0 {
+        line.push_str(&format!(
+            " ({} of {} hunk{} did not fit: markers written)",
+            o.conflicts,
+            o.hunks,
+            if o.hunks == 1 { "" } else { "s" }
+        ));
+    } else if o.change == "unchanged" {
+        line.push_str(" (already as the patch leaves it)");
+    }
+    if !o.moved.is_empty() {
+        let moved: Vec<String> = o.moved.iter().map(|m| format!("{m:+}")).collect();
+        line.push_str(&format!(
+            " (found {} away from {} line: {})",
+            if o.moved.len() == 1 {
+                "one hunk"
+            } else {
+                "hunks"
+            },
+            if o.moved.len() == 1 { "its" } else { "their" },
+            moved.join(", ")
+        ));
+    }
+    line
+}
+
+fn read_patch(file: &str) -> Result<String> {
+    let mut bytes = Vec::new();
+    if file == "-" {
+        std::io::stdin().read_to_end(&mut bytes)?;
+    } else {
+        bytes = fs::read(file).map_err(|e| CliError::user(format!("cannot read {file}: {e}")))?;
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        CliError::user(format!(
+            "{file} is not UTF-8 text; binary files travel inside a patch as `GIT binary patch` blocks"
+        ))
+    })
+}
+
+/// The file at `path` as it is on disk, if there is one.
+fn on_disk(ctx: &Ctx, path: &str) -> Result<Option<(Vec<u8>, FileKind)>> {
+    let abs = ctx.wc.abs(path);
+    let md = match fs::symlink_metadata(&abs) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if md.is_dir() {
+        return Err(CliError::user(format!("{path} is a directory")));
+    }
+    let kind = if md.file_type().is_symlink() {
+        FileKind::Symlink
+    } else if is_executable(&md) {
+        FileKind::Executable
+    } else {
+        FileKind::Regular
+    };
+    Ok(Some((read_content(&abs, &md)?, kind)))
+}
+
+#[cfg(unix)]
+fn is_executable(md: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    md.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &fs::Metadata) -> bool {
+    false
+}
+
+fn check_path(ctx: &Ctx, p: &FilePatch, path: &str) -> Result<()> {
+    RepoPath::new(path)
+        .map_err(|e| CliError::user(format!("{path} (patch line {}): {e}", p.line)))?;
+    crate::state::check_repo_path(path, cfg!(windows))?;
+    if !ctx.wc.in_scope(path) {
+        return Err(CliError::user(format!(
+            "{path} is outside this checkout's prefixes"
+        )));
+    }
+    Ok(())
+}
+
+/// Work out one file's result into `want`; new binary contents go to
+/// `blobs` for the cache. Errors are problems that stop the whole apply.
+fn plan_file(
+    ctx: &Ctx,
+    p: &FilePatch,
+    want: &mut BTreeMap<String, Want>,
+    blobs: &mut Vec<(Hash, Vec<u8>)>,
+) -> Result<FileOutcome> {
+    let name = p.path().to_string();
+    if p.binary_without_content {
+        return Err(CliError::user(format!(
+            "{name}: a binary change without its content; make the patch with \
+             `leep diff --binary` or `git diff --binary`"
+        )));
+    }
+    for path in p.old_path.iter().chain(&p.new_path) {
+        check_path(ctx, p, path)?;
+    }
+    let mut out = FileOutcome {
+        path: name.clone(),
+        from: None,
+        change: "modified",
+        moved: Vec::new(),
+        conflicts: 0,
+        hunks: p.hunks.len(),
+        kept: None,
+    };
+    let old = match &p.old_path {
+        Some(o) => match on_disk(ctx, o)? {
+            Some(f) => Some(f),
+            None => {
+                return Err(CliError::user(format!(
+                    "{o} is not in the working copy, and the patch changes it"
+                )))
+            }
+        },
+        None => None,
+    };
+    let Some(new_path) = &p.new_path else {
+        // A deletion: only of the content the patch says.
+        out.change = "deleted";
+        let (data, _) = old.expect("a deletion has an old path");
+        let expected: Option<Vec<u8>> = match &p.binary {
+            Some(b) => match &b.reverse {
+                Some(BinaryHunk::Literal(d)) => Some(d.clone()),
+                Some(BinaryHunk::Delta(d)) => apply_delta(&[], d).ok(),
+                None => None,
+            },
+            None => Some(patch::whole(&p.hunks).0.into_bytes()),
+        };
+        match expected {
+            Some(e) if e == data => {
+                want.remove(&name);
+            }
+            Some(_) => out.kept = Some("it differs from what the patch deletes".into()),
+            None => out.kept = Some("the patch does not say what it deletes".into()),
+        }
+        return Ok(out);
+    };
+    if p.old_path.is_none() {
+        out.change = "added";
+    } else if p.is_rename() {
+        out.change = "renamed";
+        out.from = p.old_path.clone();
+    }
+    let kind = p
+        .new_kind
+        .or(old.as_ref().map(|(_, k)| *k))
+        .unwrap_or(FileKind::Regular);
+    let base: &[u8] = old.as_ref().map_or(&[][..], |(d, _)| d);
+
+    // The new content, or why the file is kept.
+    let result: std::result::Result<Vec<u8>, String> = match &p.binary {
+        Some(b) => {
+            let matches_old = match &b.reverse {
+                Some(BinaryHunk::Literal(d)) => Some(d.as_slice() == base),
+                _ => None,
+            };
+            match (&b.forward, matches_old) {
+                (_, Some(false)) => Err("it differs from what the patch changes".into()),
+                (BinaryHunk::Literal(d), _) => {
+                    // A reverse delta, when given, must give back the file.
+                    match &b.reverse {
+                        Some(BinaryHunk::Delta(r))
+                            if apply_delta(d, r).ok().as_deref() != Some(base) =>
+                        {
+                            Err("it differs from what the patch changes".into())
+                        }
+                        _ => Ok(d.clone()),
+                    }
+                }
+                (BinaryHunk::Delta(d), _) => apply_delta(base, d)
+                    .map_err(|e| format!("the patch's delta does not fit it ({e})")),
+            }
+        }
+        None if p.hunks.is_empty() => Ok(base.to_vec()),
+        None => {
+            let text = std::str::from_utf8(base).map_err(|_| {
+                CliError::user(format!(
+                    "{name}: not text in the working copy, and the patch has a text change for it"
+                ))
+            })?;
+            let (t, fits) = apply_text(text, &p.hunks);
+            for f in &fits {
+                match f {
+                    Fit::Exact => {}
+                    Fit::Moved(n) => out.moved.push(*n),
+                    Fit::Conflict => out.conflicts += 1,
+                }
+            }
+            Ok(t.into_bytes())
+        }
+    };
+    let data = match result {
+        Ok(d) => d,
+        Err(why) => {
+            out.kept = Some(why);
+            return Ok(out);
+        }
+    };
+
+    // Where it goes must be free, unless it already holds the result.
+    if let Some(from) = p.old_path.as_ref().filter(|o| *o != new_path) {
+        if let Some((now, _)) = on_disk(ctx, new_path)? {
+            if now != data {
+                return Err(CliError::user(format!(
+                    "{new_path} already exists; the patch renames {from} to it"
+                )));
+            }
+        }
+        want.remove(from);
+    } else if p.old_path.is_none() {
+        if let Some((now, k)) = on_disk(ctx, new_path)? {
+            if now == data && k == kind {
+                out.change = "unchanged";
+                return Ok(out);
+            }
+            return Err(CliError::user(format!(
+                "{new_path} already exists; the patch adds it"
+            )));
+        }
+    } else if old.as_ref().is_some_and(|(d, k)| *d == data && *k == kind) {
+        out.change = "unchanged";
+    }
+    let w = match String::from_utf8(data) {
+        Ok(text) if p.binary.is_none() => Want::Text { text, kind },
+        Ok(text) => {
+            let data = text.into_bytes();
+            binary_want(data, kind, blobs)
+        }
+        Err(e) => binary_want(e.into_bytes(), kind, blobs),
+    };
+    want.insert(new_path.clone(), w);
+    Ok(out)
+}
+
+fn binary_want(data: Vec<u8>, kind: FileKind, blobs: &mut Vec<(Hash, Vec<u8>)>) -> Want {
+    let content = Hash::of_blob(&data);
+    let size = data.len() as u64;
+    blobs.push((content, data));
+    Want::File {
+        content,
+        kind,
+        size,
+    }
+}

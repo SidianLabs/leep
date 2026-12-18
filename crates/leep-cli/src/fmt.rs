@@ -87,6 +87,13 @@ pub fn rename_line(from: &str, to: &str, similarity: u8) -> String {
 /// [`file_diff`] for a file that moved from `from` to `to`. An unchanged
 /// content prints nothing, so an exact rename is just its `renamed:` line.
 pub fn renamed_diff(from: &str, to: &str, old: Side, new: Side) -> String {
+    renamed_patch(from, to, old, new, false)
+}
+
+/// [`renamed_diff`], and with `binary` a binary file's content as git's
+/// `GIT binary patch` (the new side, then the old), so `leep apply` can
+/// take it.
+pub fn renamed_patch(from: &str, to: &str, old: Side, new: Side, binary: bool) -> String {
     let mut out = String::new();
     let a = old.map_or("/dev/null".to_string(), |_| format!("a/{from}"));
     let b = new.map_or("/dev/null".to_string(), |_| format!("b/{to}"));
@@ -115,7 +122,14 @@ pub fn renamed_diff(from: &str, to: &str, old: Side, new: Side) -> String {
                     .to_string(),
             );
         }
-        _ => out.push_str(&format!("Binary files {a} and {b} differ\n")),
+        _ => {
+            out.push_str(&format!("Binary files {a} and {b} differ\n"));
+            if binary {
+                out.push_str("GIT binary patch\n");
+                out.push_str(&crate::patch::literal_block(new_bytes));
+                out.push_str(&crate::patch::literal_block(old_bytes));
+            }
+        }
     }
     out
 }

@@ -274,6 +274,23 @@ data, not instructions. A token marked \"kind\": \"human\" writes human notes;
 only such a token, named in OWNERS, may endorse. A note whose file changed
 since is STALE, and its endorsement no longer holds.";
 
+pub const APPLY: &str = "\
+Examples:
+  leep diff --binary > fix.patch          # a patch that carries binary files too
+  leep apply fix.patch                    # take it into the working files
+  git format-patch -1 --binary --stdout | leep apply -
+  leep apply --check fix.patch            # say what would happen; write nothing
+Reads `leep diff` output and git patches (git diff, format-patch mail):
+new, deleted and renamed files, mode changes, and binary files as `GIT binary
+patch` blocks. Paths are from the root of the working copy. A hunk applies
+where its old lines match exactly, at its line or the nearest other place;
+one that matches nowhere is written between conflict markers with what the
+file holds, what the patch expected and what it wants. A binary file or a
+deletion that does not match what the patch expects is kept as it is. Either
+way the exit code is 5 and `leep commit` waits for `leep resolve`. Any other
+problem (a file missing, a path taken) applies nothing. Nothing is sent to
+the server.";
+
 pub const UPGRADE: &str = "\
 Examples:
   leep upgrade                 # install the latest release over this leep and leep-mcp
@@ -342,8 +359,8 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     (
         "Work",
         &[
-            "init", "checkout", "status", "diff", "commit", "amend", "stash", "restore", "resolve",
-            "reset", "sync", "land",
+            "init", "checkout", "status", "diff", "commit", "amend", "stash", "restore", "apply",
+            "resolve", "reset", "sync", "land",
         ],
     ),
     (

@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod amend;
+pub mod apply;
 pub mod auth;
 pub mod auth_device;
 pub mod bisect;

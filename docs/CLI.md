@@ -12,7 +12,7 @@ command's options with examples for the common ones.
 
 | Group | Commands |
 |---|---|
-| Work | `init`, `checkout`, `status`, `diff`, `commit`, `amend`, `stash`, `restore`, `resolve`, `reset`, `sync`, `land` |
+| Work | `init`, `checkout`, `status`, `diff`, `commit`, `amend`, `stash`, `restore`, `apply`, `resolve`, `reset`, `sync`, `land` |
 | Branches | `branch`, `switch`, `tag`, `merge`, `rebase`, `cherry-pick`, `revert` |
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
@@ -904,6 +904,7 @@ text file, `leep` writes conflict markers into it, labelled by role:
 | `merge REV` | `yours` | `ID (merging)` |
 | `cherry-pick REV`, `revert REV` | `yours` | `ID (cherry-pick)`, `ID (revert)` |
 | `stash apply`, `stash pop` | `working copy` | `stash ID` |
+| `apply FILE` | `working copy` | `patch (after)`, after the patch's own `patch (before)` section ("Applying a patch") |
 
 Between the `<<<<<<<` line and `=======` is the first side's text, between
 `=======` and `>>>>>>>` the second's. The server writes diff3 style, with the
@@ -927,6 +928,46 @@ A conflicted file counts as resolved once no line starts with `<<<<<<< `,
 `amend` and `land`, as do files written by older clients with
 `<<<<<<< ours`. A `=======` line alone does not count: Markdown and
 reStructuredText underline headings with it.
+
+## Applying a patch
+
+`leep apply FILE` takes a patch into the working files; `-` reads standard
+input. It reads what `leep diff` prints and what git makes (`git diff`,
+`git format-patch` mail, with or without `--binary`): changed, new, deleted
+and renamed files, mode changes, and binary files carried as `GIT binary
+patch` blocks, literal or delta. Paths are from the root of the working
+copy. Nothing is sent to the server, so a diff that came by mail never
+reaches it before you commit.
+
+```sh
+leep diff --binary > fix.patch      # in one working copy (or: leep diff --binary REV)
+leep apply --check fix.patch        # in another: what would happen, nothing written
+leep apply fix.patch
+git format-patch -1 --binary --stdout | leep apply -
+```
+
+`leep diff` prints `Binary files ... differ` for a binary file, which says
+nothing to apply; `--binary` carries the file whole instead (new side, then
+old, zlib and base85 as git writes them), and starts each file with a
+`diff --git` line and the mode of a new or deleted file. Without it, a
+patch with a binary change is refused.
+
+A hunk applies where its old lines match exactly: at the line it names, or
+the nearest other place after the hunk before it, as when lines were added
+above it; the report says how far it moved. One that matches nowhere is
+written between markers, at the place most of its old lines are: what the
+file holds there (`<<<<<<< working copy`), what the patch expected
+(`||||||| patch (before)`) and what it wants (`=======` to
+`>>>>>>> patch (after)`). A binary file, or a deletion, whose content is not
+what the patch expects is kept as it is and listed as unresolved. Either
+way `leep apply` exits 5, and `leep commit` waits for the files to be
+resolved ("Resolving a conflicted file"). Anything else (a file the patch
+changes that is missing, a path it adds that is taken, a path outside the
+checkout's prefixes, a malformed patch) applies nothing and exits 1. The
+working copy may have other uncommitted changes; a merge, cherry-pick or
+conflict in progress must be finished first. `--json` gives each file's
+`change` (`added`, `modified`, `deleted`, `renamed`, `unchanged`), the
+hunks that `moved` and by how much, `conflicts`, and why a file was `kept`.
 
 ## Resolving a conflicted file
 

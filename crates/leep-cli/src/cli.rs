@@ -11,10 +11,10 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::cache::Cache;
 use crate::client::Client;
 use crate::commands::{
-    agent, amend, auth, bisect, branch, cache as cache_cmd, checkout, checks, commit, completions,
-    config, context, diff, env, history, init, keygen, land, merge, note, pick, rebase, reflog,
-    reset, resolve, restore, review, search, session, squash, stash, status, upgrade, watch, Ctx,
-    Remote,
+    agent, amend, apply, auth, bisect, branch, cache as cache_cmd, checkout, checks, commit,
+    completions, config, context, diff, env, history, init, keygen, land, merge, note, pick,
+    rebase, reflog, reset, resolve, restore, review, search, session, squash, stash, status,
+    upgrade, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -97,6 +97,9 @@ pub enum Command {
     Stash(stash::StashArgs),
     /// Discard uncommitted changes to files, or restore them from a revision.
     Restore(restore::RestoreArgs),
+    /// Take a patch (from `leep diff` or `git diff`) into the working files.
+    #[command(after_help = help::APPLY)]
+    Apply(apply::ApplyArgs),
     /// Mark conflicted files as resolved so they can be committed.
     #[command(after_help = help::RESOLVE)]
     Resolve(resolve::ResolveArgs),
@@ -774,6 +777,7 @@ fn run_with(
         Command::Amend(a) => amend::run(&mut ctx, a),
         Command::Stash(a) => stash::run(&mut ctx, a),
         Command::Restore(a) => restore::run(&mut ctx, a),
+        Command::Apply(a) => apply::run(&mut ctx, a),
         Command::Resolve(a) => resolve::run(&mut ctx, a),
         Command::Reset(a) => reset::run(&mut ctx, a),
         Command::Merge(a) => merge::run(&mut ctx, a),
