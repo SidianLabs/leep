@@ -1603,11 +1603,15 @@ impl Repo {
         if !matches!(cs.changes.get(&rp), Some(FileChange::Modify { .. })) {
             return Ok(None);
         }
-        let parent_tree = self.root_tree(parent).await?;
-        if matches!(
-            self.entry_at(parent_tree, path).await?,
-            Some(TreeEntry::File { .. })
-        ) {
+        let at_parent = Repo::under(
+            &[parent],
+            Box::pin(async {
+                let parent_tree = self.root_tree(parent).await?;
+                self.entry_at(parent_tree, path).await
+            }),
+        )
+        .await?;
+        if matches!(at_parent, Some(TreeEntry::File { .. })) {
             return Ok(None);
         }
         if renames.is_none() {
@@ -1658,11 +1662,15 @@ impl Repo {
     ) -> Result<LogPageRaw> {
         let path = path.trim_matches('/');
         RepoPath::new(path)?;
-        let tip_tree = self.root_tree(id).await?;
-        if matches!(
-            self.entry_at(tip_tree, path).await?,
-            Some(TreeEntry::Dir { .. })
-        ) {
+        let at_tip = Repo::under(
+            &[id],
+            Box::pin(async {
+                let tip_tree = self.root_tree(id).await?;
+                self.entry_at(tip_tree, path).await
+            }),
+        )
+        .await?;
+        if matches!(at_tip, Some(TreeEntry::Dir { .. })) {
             return Err(Error::Invalid(format!(
                 "cannot follow {path:?}: it is a directory, and renames are tracked per file"
             )));

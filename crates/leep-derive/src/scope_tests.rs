@@ -1,0 +1,342 @@
+//! Every read of an unstored tree names its changeset (ADR 0069): each
+//! entry point that turns a changeset into its tree reads under it. Each
+//! test reads from a cold handle whose caches are emptied before every read
+//! of a stored node, single and batched, and that refuses a derived node
+//! read under no changeset ([`Repo::check_read_scope`]), so it fails on the
+//! first unscoped read rather than when a busy server's caches drop the
+//! right entry.
+
+use std::sync::Arc;
+
+use leep_core::{BlobStore, ChangesetId};
+
+use crate::lazy_tree_tests::{
+    between_repo, changes, cold, cold_forgetting, copy_on_unstored_parent, cs, rp,
+    unstored_parent_and_other, Between,
+};
+use crate::Repo;
+
+/// [`cold_forgetting`] that also refuses unscoped reads of derived nodes.
+fn strict(blobs: &Between, r: &Repo) -> Repo {
+    let f = cold_forgetting(blobs, r, |_| {});
+    f.lazy
+        .require_scope
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    f
+}
+
+/// A client commit on the landed base, its tree not stored, with
+/// `a/b/c/g` added.
+async fn unstored(blobs: &Arc<Between>, r: &Repo, base: ChangesetId) -> ChangesetId {
+    let _ = blobs;
+    let (parent, _) = unstored_parent_and_other(r, base).await;
+    let root = r.root_tree(parent).await.unwrap();
+    assert!(r.read_tree_stored_opt(root).await.unwrap().is_none());
+    parent
+}
+
+/// Site 1: GET file reads one path of an unstored tree.
+#[tokio::test]
+async fn reading_a_file_of_an_unstored_tree_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let id = unstored(&blobs, &r, base).await;
+    let f = strict(&blobs, &r);
+    let (info, data) = f.read_file(id, &rp("a/b/c/g")).await.unwrap().unwrap();
+    assert_eq!(&data[..], b"line g\n");
+    assert_eq!(info.size, 7);
+    f.forget_lazy_trees();
+    let dir = f.list_dir(id, "a/b/c").await.unwrap();
+    assert_eq!(dir.entries.keys().collect::<Vec<_>>(), ["f", "g"]);
+}
+
+/// A client commit on `parent` writing `files`, its tree not stored.
+async fn commit(r: &Repo, parent: ChangesetId, files: &[(&str, Option<&str>)]) -> ChangesetId {
+    let id = r
+        .create_changeset(cs(&[parent], changes(r, files).await, "c"))
+        .await
+        .unwrap();
+    let root = r.root_tree(id).await.unwrap();
+    assert!(r.read_tree_stored_opt(root).await.unwrap().is_none());
+    id
+}
+
+/// Site 3: blame walks a chain of unstored trees, one batch of steps at a
+/// time.
+#[tokio::test]
+async fn blaming_a_file_down_unstored_trees_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let c1 = commit(&r, base, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    let c2 = commit(&r, c1, &[("a/b/c/f", Some("line f\nline 2\nline 3\n"))]).await;
+    let f = strict(&blobs, &r);
+    let b = f.blame(c2, &rp("a/b/c/f")).await.unwrap();
+    let by: Vec<ChangesetId> = b.lines.iter().map(|l| l.changeset).collect();
+    assert_eq!(by, [base, c1, c2]);
+}
+
+/// Site 15: the warmer derives the history tree of a head whose parent's
+/// tree is not stored; the wave reads both trees with no walk around it.
+#[tokio::test]
+async fn the_warmer_derives_a_heads_history_after_its_unstored_parent() {
+    let (blobs, r, base) = between_repo().await;
+    let c1 = commit(&r, base, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    let c2 = commit(&r, c1, &[("a/k/m/n", Some("line n\nline 2\n"))]).await;
+    r.meta().cas_ref("work", None, Some(c2)).await.unwrap();
+    let f = strict(&blobs, &r);
+    let mut w = crate::warm::Warmer::new(f.clone(), true);
+    w.pass().await.unwrap();
+    use crate::derived::DerivedKind;
+    let kind = crate::derived::HistoryTree::NAME;
+    for id in [c1, c2] {
+        assert!(r.meta().get_derived(kind, &id.0).await.unwrap().is_some());
+    }
+}
+
+/// Site 4: the path log, its reference scan, and the follow walk across a
+/// rename compare each changeset's entry with its first parent's, down
+/// unstored trees.
+#[tokio::test]
+async fn a_path_log_down_unstored_trees_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let c1 = commit(&r, base, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    let c2 = commit(&r, c1, &[("a/k/m/n", Some("line n\nline 2\n"))]).await;
+    let c3 = commit(
+        &r,
+        c2,
+        &[("a/b/c/f", None), ("a/b/c/moved", Some("line f\nline 2\n"))],
+    )
+    .await;
+    let ids =
+        |v: Vec<leep_core::api::ChangesetInfo>| v.into_iter().map(|i| i.id).collect::<Vec<_>>();
+    let f = strict(&blobs, &r);
+    let filter = crate::LogFilter::default();
+    assert_eq!(
+        ids(f.log_scan(c3, Some("a/b/c/f"), 10, &filter).await.unwrap()),
+        [c3, c1, base]
+    );
+    f.forget_lazy_trees();
+    assert_eq!(
+        ids(f.log(c3, Some("a/b/c/f"), 10).await.unwrap()),
+        [c3, c1, base]
+    );
+    f.forget_lazy_trees();
+    let followed = f.log_follow(c3, "a/b/c/moved", 10, &filter).await.unwrap();
+    assert_eq!(ids(followed), [c3, c1, base]);
+}
+
+/// Site 5: the owners a review status names, read from a head whose tree
+/// is not stored.
+#[tokio::test]
+async fn owners_of_an_unstored_head_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let c1 = commit(&r, base, &[("a/b/OWNERS", Some("alice\n"))]).await;
+    let c2 = commit(&r, c1, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    let f = strict(&blobs, &r);
+    let mut o = crate::owners::OwnersResolver::new(&f, Some(c2))
+        .await
+        .unwrap();
+    let owners = o.owners_of(&rp("a/b/c/f")).await.unwrap();
+    assert_eq!(owners.into_iter().collect::<Vec<_>>(), ["alice"]);
+}
+
+/// Deriving a changeset's root tree row reads its parent's tree, and only
+/// under the parent: under a scope that names the changeset itself, a lost
+/// node of the parent's tree sent the read to derive the very row being
+/// derived, again in each new wave, without end. A GET of a file whose
+/// root row a process has not seen (retired into a segment it has not
+/// loaded, or dropped) reads under the changeset.
+#[tokio::test]
+async fn deriving_a_root_row_reads_only_under_the_parent() {
+    let (blobs, r, base) = between_repo().await;
+    let c1 = commit(&r, base, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    let c2 = commit(&r, c1, &[("a/k/m/n", Some("line n\nline 2\n"))]).await;
+    use crate::derived::DerivedKind;
+    r.meta()
+        .delete_derived_keys(&[crate::derived::RootTree::NAME], &[c2.0])
+        .await
+        .unwrap();
+    let f = strict(&blobs, &r);
+    let path = rp("a/k/m/n");
+    let read = f.read_file(c2, &path);
+    let (_, data) = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .expect("the read ends")
+        .unwrap()
+        .unwrap();
+    assert_eq!(&data[..], b"line n\nline 2\n");
+}
+
+/// Site 6: a create on a parent whose tree is not stored builds on that
+/// tree, stored (an eager create, and the changesets a rebase makes) or
+/// not (a lazy one).
+#[tokio::test]
+async fn creating_on_an_unstored_parent_past_the_caches() {
+    for lazy in [false, true] {
+        let (blobs, r, base) = between_repo().await;
+        let (parent, other) = unstored_parent_and_other(&r, base).await;
+        let f = strict(&blobs, &r).with_lazy_create_trees(lazy);
+        let files = changes(&f, &[("a/b/c/h", Some("line h\n"))]).await;
+        let id = f
+            .create_changeset(cs(&[parent], files, "on"))
+            .await
+            .unwrap();
+        f.forget_lazy_trees();
+        let names: Vec<String> = f
+            .list_dir(id, "a/b/c")
+            .await
+            .unwrap()
+            .entries
+            .into_keys()
+            .collect();
+        assert_eq!(names, ["f", "g", "h"], "lazy {lazy}");
+        f.forget_lazy_trees();
+        match f.rebase(other, parent).await.unwrap() {
+            leep_core::api::RebaseResponse::Rebased { .. } => {}
+            x => panic!("{x:?}"),
+        }
+    }
+}
+
+/// A create on a run of unstored trees as long as one may be: the next
+/// stores its tree, built on the whole run's.
+#[tokio::test]
+async fn creating_at_the_end_of_the_longest_unstored_run_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let mut tip = base;
+    for i in 0..crate::lazy_tree::MAX_LAZY_DEPTH {
+        let line = format!("line {i}\n");
+        tip = commit(&r, tip, &[("a/b/c/f", Some(line.as_str()))]).await;
+    }
+    let f = strict(&blobs, &r).with_lazy_create_trees(true);
+    let files = changes(&f, &[("s/t/u/w", Some("line w\n"))]).await;
+    let id = f.create_changeset(cs(&[tip], files, "on")).await.unwrap();
+    let root = f.root_tree(id).await.unwrap();
+    assert!(f.read_tree_stored_opt(root).await.unwrap().is_some());
+    f.forget_lazy_trees();
+    let (_, data) = f.read_file(id, &rp("a/b/c/f")).await.unwrap().unwrap();
+    let last = format!("line {}\n", crate::lazy_tree::MAX_LAZY_DEPTH - 1);
+    assert_eq!(&data[..], last.as_bytes());
+}
+
+/// Site 16: a search the index does not cover yet, bounded while another
+/// process holds the index lease, scans the filters of an unstored tree,
+/// and a later page resumes at a changeset whose root row this process
+/// has not seen.
+#[tokio::test]
+async fn a_bounded_search_of_an_unstored_tree_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let c1 = commit(&r, base, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    let c2 = commit(&r, c1, &[("a/k/m/n", Some("line n\nline 2\n"))]).await;
+    crate::bounded_tests::hold_leases(r.meta().as_ref()).await;
+    let f = strict(&blobs, &r);
+    let budgets = crate::indexing::Budgets {
+        search_files: 10_000,
+        ..Default::default()
+    };
+    let q = crate::bounded_tests::bounded(&f, budgets);
+    let mut query = crate::SearchQuery::new("line");
+    query.limit = 2;
+    let rev = c2.to_string();
+    let first = q
+        .search_page_indexed(&rev, &query, None, crate::indexing::Freshness::Retry)
+        .await
+        .unwrap();
+    assert!(first.scanned > 0, "the search scanned unindexed files");
+    let first = first.value;
+    assert_eq!(first.matches.len(), 2);
+    use crate::derived::DerivedKind;
+    r.meta()
+        .delete_derived_keys(&[crate::derived::RootTree::NAME], &[c2.0])
+        .await
+        .unwrap();
+    f.forget_lazy_trees();
+    let next = first.next.expect("a next page");
+    let rest = q
+        .search_page_indexed(&rev, &query, Some(&next), crate::indexing::Freshness::Retry)
+        .await
+        .unwrap()
+        .value;
+    assert!(!rest.matches.is_empty());
+}
+
+/// A search filter derivation patches on its first parent's tree, which it
+/// does not need: when that tree does not derive (here a stored directory
+/// it is built on was lost), a server derives the rows whole. With
+/// the scope check on, as in the scope tests, it fails instead, so a
+/// predecessor read under the wrong changesets does not hide behind it.
+#[tokio::test]
+async fn an_unreadable_predecessor_gives_whole_rows_in_a_server_only() {
+    for check in [false, true] {
+        let (blobs, r, base) = between_repo().await;
+        let (parent, copy) = copy_on_unstored_parent(&r, base).await;
+        r.derive_search(parent).await.unwrap();
+        let root = r.root_tree(copy).await.unwrap();
+        assert!(r.read_tree_stored_opt(root).await.unwrap().is_some());
+        // The stored directory the parent's tree is built on: its tree no
+        // longer derives, the copy's (stored) still reads.
+        let base_root = r.root_tree(base).await.unwrap();
+        let Some(leep_core::TreeEntry::Dir { tree: lost }) =
+            r.entry_at(base_root, "a/b/c").await.unwrap()
+        else {
+            panic!("a/b/c is a directory");
+        };
+        blobs.inner.delete(&lost).await.unwrap();
+        let f = cold(&r);
+        let proot = f.root_tree(parent).await.unwrap();
+        let err = crate::Repo::under(&[parent], f.read_tree(proot)).await;
+        assert!(err.is_err(), "the parent's tree does not read: {err:?}");
+        f.lazy
+            .require_scope
+            .store(check, std::sync::atomic::Ordering::Relaxed);
+        let got = f.derive_search(copy).await;
+        if check {
+            assert!(got.is_err(), "the check refuses");
+        } else {
+            got.unwrap();
+            let found = f.search(copy, &crate::SearchQuery::new("line")).await;
+            assert_eq!(found.unwrap().matches.len(), 5);
+            let row = r
+                .meta()
+                .get_derived(crate::search::TREE_KIND, &root)
+                .await
+                .unwrap();
+            assert!(row.is_some());
+        }
+    }
+}
+
+/// Site 4 in a bounded query: while another process holds the index lease,
+/// the path log and the follow walk examine the changesets without rows
+/// directly, each against its first parent's tree.
+#[tokio::test]
+async fn a_bounded_path_log_examines_unstored_trees_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let c1 = commit(&r, base, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    let c2 = commit(&r, c1, &[("a/k/m/n", Some("line n\nline 2\n"))]).await;
+    let c3 = commit(
+        &r,
+        c2,
+        &[("a/b/c/f", None), ("a/b/c/moved", Some("line f\nline 2\n"))],
+    )
+    .await;
+    crate::bounded_tests::hold_leases(r.meta().as_ref()).await;
+    let f = strict(&blobs, &r);
+    let q = crate::bounded_tests::bounded(&f, crate::indexing::Budgets::default());
+    let ids = |p: crate::LogPage| p.entries.into_iter().map(|i| i.id).collect::<Vec<_>>();
+    for (path, follow) in [("a/b/c/f", false), ("a/b/c/moved", true)] {
+        let params = crate::LogParams {
+            path: Some(path.into()),
+            follow,
+            ..Default::default()
+        };
+        f.forget_lazy_trees();
+        let got = q
+            .log_page_indexed(c3, &params, 10, None, crate::indexing::Freshness::Retry)
+            .await
+            .unwrap();
+        assert!(
+            got.scanned > 0,
+            "{path}: the log examined changesets without rows"
+        );
+        assert_eq!(ids(got.value), [c3, c1, base], "{path}");
+    }
+}

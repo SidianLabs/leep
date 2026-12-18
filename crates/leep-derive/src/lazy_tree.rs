@@ -82,6 +82,9 @@ pub(crate) struct LazyTrees {
     /// alone, from the moment a test sets it (after its setup).
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) forget_always: std::sync::atomic::AtomicBool,
+    /// [`Repo::check_read_scope`] for this handle and its clones alone.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) require_scope: std::sync::atomic::AtomicBool,
 }
 
 impl Default for LazyTrees {
@@ -101,6 +104,8 @@ impl LazyTrees {
             derivations: Default::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             forget_always: Default::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            require_scope: Default::default(),
         }
     }
 
@@ -262,6 +267,7 @@ impl Repo {
             if out.contains_key(&tree) {
                 continue;
             }
+            self.check_read_scope(tree)?;
             if let Some(n) = self.derived_node(&tree) {
                 out.insert(tree, n);
                 continue;
@@ -392,6 +398,16 @@ impl Repo {
         UNDER.scope(ids, walk).await
     }
 
+    /// Run `read`, a read of the trees of `ids`, under them: the rule of
+    /// ADR 0069 that every read of an unstored tree names its changeset. Set
+    /// where a changeset id is first turned into its root, and per step of
+    /// a walk over history. The origin maps and node caches are caches, not
+    /// a record of who holds a node: once they drop it, the scope is what
+    /// lets the read derive it. [`Repo::reading_under`] by its rule's name.
+    pub(crate) async fn under<F: std::future::Future>(ids: &[ChangesetId], read: F) -> F::Output {
+        Self::reading_under(ids, read).await
+    }
+
     /// [`Repo::reading_under`] with `scope` as the whole list, not added to
     /// an outer one: what [`Repo::walk_scope`] gave, or a list a walk that
     /// reads in many steps keeps rather than build it again for each.
@@ -513,6 +529,56 @@ impl Repo {
     #[inline(always)]
     pub(crate) fn forget_before_tree_read(&self) {}
 
+    /// In a test build, with `LEEP_TEST_REQUIRE_SCOPE=1` or
+    /// [`LazyTrees::require_scope`] set, an error for a node not read from
+    /// the store while the task reads under no changeset
+    /// ([`Repo::under`]). Such a read works only while the caches still
+    /// know the node or who built it, so a test that reaches it fails here
+    /// at once, not when a busy server's caches have dropped the entry.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn check_read_scope(&self, tree: Hash) -> Result<()> {
+        if self.scope_required() && Self::walk_scope().is_none() {
+            let trace = std::backtrace::Backtrace::force_capture().to_string();
+            let frames: Vec<&str> = trace
+                .lines()
+                .filter(|l| l.contains("leep_") && !l.trim_start().starts_with("at "))
+                .collect();
+            return Err(Error::Other(format!(
+                "unstored tree node {tree} read under no changeset: wrap the read in \
+                 Repo::under (ADR 0069)\n{}",
+                frames.join("\n")
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    #[inline(always)]
+    pub(crate) fn check_read_scope(&self, _tree: Hash) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether [`Repo::check_read_scope`] is on: a test build with
+    /// `LEEP_TEST_REQUIRE_SCOPE=1` or [`LazyTrees::require_scope`] set.
+    /// Then a read that a server would let pass on a fallback fails, so
+    /// the fallback does not hide a read under the wrong changesets.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn scope_required(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON
+            .get_or_init(|| std::env::var_os("LEEP_TEST_REQUIRE_SCOPE").is_some_and(|v| v != "0"));
+        on || self
+            .lazy
+            .require_scope
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    #[inline(always)]
+    pub(crate) fn scope_required(&self) -> bool {
+        false
+    }
+
     /// The error for a tree node nothing could read or derive. Under
     /// `LEEP_TEST_FORGET_LAZY_TREES`, also prints the walk's changesets and
     /// where it was read, which names the read that needs a wider scope.
@@ -543,6 +609,7 @@ impl Repo {
                 continue;
             }
             if let Some(n) = self.derived_node(t) {
+                self.check_read_scope(*t)?;
                 out.insert(*t, n);
             } else if self
                 .lazy

@@ -528,6 +528,20 @@ impl Repo {
         })
     }
 
+    /// A predecessor's tree that did not read, for a derivation that only
+    /// patches on it: a server derives the rows whole, which is always
+    /// valid, rather than fail on a healthy changeset (ADR 0069 section 5).
+    /// With the scope check on, a test build fails instead, so that a
+    /// predecessor read under the wrong changesets is not hidden.
+    fn pred_unreadable(&self, e: Error) -> Result<()> {
+        if self.scope_required() {
+            return Err(e);
+        }
+        metrics::counter!("leep_search_pred_unreadable_total").increment(1);
+        tracing::warn!(error = %e, "search: a predecessor's tree did not read; deriving whole rows");
+        Ok(())
+    }
+
     /// The filter of `tree` for a search that found it missing from the
     /// cache and the store ([`Repo::search_tree_rows`]): computed by
     /// [`Repo::tree_row`]'s rules after `pred`, whole. It is not cached:
@@ -797,7 +811,22 @@ impl Repo {
                         }
                     }
                 }
-                let mut nodes = self.read_trees_shared(&keys).await?;
+                let mut nodes = match self.read_trees_shared(&keys).await {
+                    Ok(nodes) => nodes,
+                    // A predecessor is only a base to patch on: if the
+                    // read fails without the predecessors, the error is
+                    // the level's own; if not, the rows are derived whole.
+                    Err(e) if keys.len() > chunk.len() => {
+                        keys.truncate(chunk.len());
+                        let nodes = self.read_trees_shared(&keys).await?;
+                        self.pred_unreadable(e)?;
+                        for h in chunk {
+                            preds.of.remove(h);
+                        }
+                        nodes
+                    }
+                    Err(e) => return Err(e),
+                };
                 let pred_nodes: HashMap<Hash, Arc<TreeNode>> = keys[chunk.len()..]
                     .iter()
                     .copied()

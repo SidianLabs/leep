@@ -175,6 +175,58 @@ paths. The fast path reads only the head and the land's base, both stored.
   tree node answers 404: tree nodes were never part of that endpoint's
   contract for clients, and the clients here fetch only file contents.
 
+### 5. Every read of an unstored tree names its changeset (amendment)
+The origin maps and the climb through cached directories (section 3) are
+caches. Once both have dropped what a read needs, nothing says which
+changeset holds a node, and the read answers "not found: tree" for a
+changeset that exists. A sweep that emptied the caches before every tree
+read found sixteen places that read with nothing else to go on: GET file,
+blame, the path log, review owners, creates on an unstored parent, the
+history-tree derivations, the bounded search scan, land staging and
+replay, the restricted merge, GC mark and sweeps, repack, retention and
+verify.
+
+The rule: a read of a tree runs under the changesets whose trees it reads
+(`Repo::under(ids, read)`, a task-local list that spawned derivation tasks
+inherit). It is set where a changeset id is first turned into its root
+(GET file and tree, a head's owners, a search's start), and per step of a
+walk over history (blame's batch of steps, the path log and follow per
+changeset and first parent). A read under a list that misses a node
+derives, last, each changeset on the list whose tree is unstored, each at
+most once per read (`Repo::walked_holder`); a list set inside another
+adds to it. Correctness then rests on the list, which the caller always
+has, and not on what the caches still hold.
+
+- A create builds under its first parent, whose tree it is built on.
+- A derivation reads under the changeset and its parents (the history
+  tree compares the two trees).
+- `RootTree` is the exception: it reads under its first parent alone,
+  replacing whatever the caller reads under. The only tree it reads is the
+  parent's, and the changeset itself on the list is harmful: for a node the
+  caches lost, `walked_holder` asks for the root of each changeset listed,
+  and for the changeset being derived that starts the same derivation again
+  in a new wave, which loses the node the same way, without end. Under
+  forced lazy creation a backup check hung there. For the caller this means
+  only that its own changesets are not searched for a node of the parent's
+  tree, which the parent's chain holds anyway; its list is back in force
+  when the derivation returns.
+- A predecessor read only as a patch base (the search filters of a tree
+  are patched on its first parent's, ADR 0094) is not needed for the
+  answer: a whole row is always valid. When its tree does not read (its
+  chain is damaged, or longer than `MAX_LAZY_CHAIN`), a server derives the
+  rows whole and counts it in `leep_search_pred_unreadable_total`, rather
+  than failing the search of a healthy changeset. A test build with the
+  check below on fails instead, so that a predecessor read under the wrong
+  list is not hidden behind the fallback.
+
+In a test build, `LEEP_TEST_REQUIRE_SCOPE=1` (or a handle's
+`require_scope`) makes a node answered from the lazy caches or derived
+while the task reads under no changeset an error, which names the read.
+It needs no cache to be emptied at the right moment, so a test that reaches
+such a read fails at once. It stays off by default until every place above
+reads under its changesets; `LEEP_TEST_FORGET_LAZY_TREES` empties the
+caches before every tree read, which shows a read under the wrong list.
+
 ## Consequences
 - A create writes no tree node: on the filesystem store, a create three
   levels down added five tree files before and none now

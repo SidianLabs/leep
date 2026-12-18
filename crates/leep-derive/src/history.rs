@@ -513,14 +513,25 @@ impl Repo {
             };
             if let Some(path) = path {
                 self.note_root(cid, root_tree);
-                let parent_tree = match cs.parents.first() {
-                    Some(p) => self.root_tree(*p).await?,
-                    None => TreeNode::empty_hash(),
-                };
-                if root_tree == parent_tree
-                    || self.entry_at(root_tree, path).await?
-                        == self.entry_at(parent_tree, path).await?
-                {
+                let scope: Vec<ChangesetId> = std::iter::once(cid)
+                    .chain(cs.parents.first().copied())
+                    .collect();
+                let same = Repo::under(
+                    &scope,
+                    Box::pin(async {
+                        let parent_tree = match cs.parents.first() {
+                            Some(p) => self.root_tree(*p).await?,
+                            None => TreeNode::empty_hash(),
+                        };
+                        Ok::<_, Error>(
+                            root_tree == parent_tree
+                                || self.entry_at(root_tree, path).await?
+                                    == self.entry_at(parent_tree, path).await?,
+                        )
+                    }),
+                )
+                .await?;
+                if same {
                     continue;
                 }
             }

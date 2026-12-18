@@ -401,6 +401,10 @@ impl Repo {
 
     /// One directory level; `NotFound` if `dir` is not a directory.
     pub async fn list_dir(&self, id: ChangesetId, dir: &str) -> Result<TreeResponse> {
+        Repo::under(&[id], Box::pin(self.list_dir_in(id, dir))).await
+    }
+
+    async fn list_dir_in(&self, id: ChangesetId, dir: &str) -> Result<TreeResponse> {
         let dir = dir.trim_matches('/');
         let root = self.root_tree(id).await?;
         match self.entry_at(root, dir).await? {
@@ -515,8 +519,14 @@ impl Repo {
     }
 
     pub async fn lookup_file(&self, id: ChangesetId, path: &RepoPath) -> Result<Option<FileInfo>> {
-        let root = self.root_tree(id).await?;
-        self.file_at(root, path).await
+        Repo::under(
+            &[id],
+            Box::pin(async {
+                let root = self.root_tree(id).await?;
+                self.file_at(root, path).await
+            }),
+        )
+        .await
     }
 
     pub async fn read_file(
