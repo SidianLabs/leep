@@ -64,12 +64,14 @@ runner slower or faster than the machine the test was written on:
   by locking per schema.
 - `leep-e2e` `events` `a_cursor_from_one_server_resumes_on_another`: a
   server that had caught up answered every event in one page, so the reader
-  never reached the second server. The test now always resumes a middle
-  cursor on the other server.
-- `leep-server` `land_packs` `the_background_repack_merges_land_packs_while_lands_continue`
-  (Windows): it gave the background repack 200 ticks to merge while lands
-  went on, and a slow runner had not landed enough by then. It now waits in
-  lands, with a wall-clock backstop.
+  finished after one turn, and the old assertion needed pages from both
+  servers. The test now always resumes a middle cursor on the other
+  server.
+- `leep-server` `land_packs`
+  `the_background_repack_merges_land_packs_while_lands_continue` (Windows):
+  it gave the background repack 200 ticks to merge while lands went on,
+  and a slow runner had not landed enough by then. It now waits in lands,
+  with a wall-clock backstop.
 - `leep-e2e` `storage_size` `storage_stays_within_its_budgets`: the
   wide-land byte budget assumed every delta run would be consolidated, but
   how lands split into runs depends on the runner, and a run whose gain is
