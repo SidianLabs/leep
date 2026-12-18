@@ -1549,3 +1549,113 @@ async fn postgres_warm_floor_opens_with_the_store() {
     assert_eq!(s.open_connections()[1..], [0, 0, 0], "a floor of 0 is lazy");
     assert_eq!(s.data_pool_floor(), 0);
 }
+
+/// A ref move given up on while it runs (ADR 0059, "A land's last step is
+/// bounded"): one still waiting for a lock is rolled back, and one whose
+/// commit was sent applies all the same, after the caller was told that it
+/// failed. A land therefore may not say that nothing moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_move_given_up_on_applies_only_once_its_commit_is_sent() {
+    let Some((s, schema)) = pg_store("given_up_move").await else {
+        return;
+    };
+    let s = Arc::new(s);
+    let cs = |n: i64| Changeset {
+        parents: vec![],
+        author: "t".into(),
+        timestamp: n,
+        message: String::new(),
+        changes: BTreeMap::new(),
+        extra: BTreeMap::new(),
+    };
+    let ids = [cs(1).id(), cs(2).id(), cs(3).id()];
+    let ctx = RefUpdateContext::new("land");
+    assert!(s
+        .cas_ref_logged("main", None, Some(ids[0]), &ctx)
+        .await
+        .unwrap());
+    // Starts a move to `to` and gives it up once `seen` finds it running.
+    let give_up = |to, seen: &'static str| {
+        let (s, ctx, name) = (s.clone(), ctx.clone(), schema.name.clone());
+        async move {
+            let moving = tokio::spawn({
+                let s = s.clone();
+                async move { s.cas_ref_logged("main", Some(ids[0]), Some(to), &ctx).await }
+            });
+            loop {
+                let n: i64 = sqlx::query_scalar(seen)
+                    .bind(&name)
+                    .fetch_one(&s.pool)
+                    .await
+                    .unwrap();
+                if n > 0 {
+                    break;
+                }
+                assert!(!moving.is_finished(), "{:?}", moving.await);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            moving.abort();
+            assert!(moving.await.unwrap_err().is_cancelled());
+        }
+    };
+
+    let mut held = s.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM refs WHERE name = 'main' FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    give_up(
+        ids[1],
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE application_name = $1 AND wait_event_type = 'Lock'",
+    )
+    .await;
+    held.rollback().await.unwrap();
+    // Waits for the abandoned transaction, if it still holds the row.
+    sqlx::query("SELECT 1 FROM refs WHERE name = 'main' FOR UPDATE")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(s.get_ref("main").await.unwrap(), Some(ids[0]));
+
+    // A commit that waits until the test lets it go: its deferred trigger
+    // takes an advisory lock the test holds.
+    const GATE: i64 = 5_901_396;
+    let mut gate = s.pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1)")
+        .bind(GATE)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE FUNCTION gated_commit() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN PERFORM pg_advisory_xact_lock(5901396); RETURN NULL; END $$",
+        "CREATE CONSTRAINT TRIGGER gated_commit AFTER INSERT ON ref_log \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION gated_commit()",
+    ] {
+        sqlx::query(sql).execute(&s.pool).await.unwrap();
+    }
+    give_up(
+        ids[2],
+        "SELECT count(*) FROM pg_stat_activity \
+         WHERE application_name = $1 AND state = 'active' AND query = 'COMMIT'",
+    )
+    .await;
+    assert_eq!(
+        s.get_ref("main").await.unwrap(),
+        Some(ids[0]),
+        "given up on before it applied"
+    );
+    sqlx::query("SELECT pg_advisory_unlock($1)")
+        .bind(GATE)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    // Waits for the abandoned commit, which still holds the row.
+    sqlx::query("SELECT 1 FROM refs WHERE name = 'main' FOR UPDATE")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(s.get_ref("main").await.unwrap(), Some(ids[2]));
+    assert_eq!(s.ref_log(Some("main"), None, 10).await.unwrap().len(), 2);
+}

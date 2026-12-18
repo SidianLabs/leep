@@ -445,8 +445,9 @@ async fn having(
 
 /// The originals of every rebased copy in some head's landed-copy scan
 /// window (ADR 0059 root 3): the copies among the head's ancestors whose
-/// generation is at most `LANDED_COPY_SCAN - 1` below the head's. The scan
-/// in `land` visits nothing outside that band.
+/// generation is at most `LANDED_COPY_SCAN - 1` below the head's. On a line
+/// without merges the scan in `land` visits nothing outside that band; past a
+/// merge it may, as a parent can be many generations below its child.
 async fn window_originals(repo: &Repo) -> Result<Vec<ChangesetId>> {
     let heads: HashSet<ChangesetId> = repo.meta().list_refs().await?.into_values().collect();
     let band = crate::land::LANDED_COPY_SCAN as u64 - 1;
