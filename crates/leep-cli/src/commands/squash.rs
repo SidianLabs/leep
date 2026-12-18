@@ -20,7 +20,7 @@ use super::land::{land_creating, land_json, review_guidance, session_line};
 use super::review_range::{landing_range, RANGE_CAP};
 use super::{print_json, Ctx};
 use crate::client::LogQuery;
-use crate::error::{CliError, Result};
+use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{plural, short};
 use crate::materialize::materialize;
 use crate::overlay::contained_in;
@@ -413,14 +413,15 @@ fn prepare(
         })
         .collect();
     let n = changes.len();
-    let id = ctx.client.create_changeset(&Changeset {
+    let cs = Changeset {
         parents: vec![base],
         author: commit::author(ctx, cargs)?,
         timestamp: snapshot::now_secs(),
         message,
         changes,
         extra: commit::extra(ctx, cargs),
-    })?;
+    };
+    let id = create_claiming(ctx, &cs, tip, branch, target)?;
     // The whole promise of the command, so it is checked and not assumed.
     let left = ctx.client.diff(Some(&tip), &id, None)?.entries;
     if !left.is_empty() {
@@ -446,6 +447,44 @@ fn prepare(
         );
     }
     Ok(Prepared::Squash(id))
+}
+
+/// Store the squash with the claim that it holds `tip` (ADR 0129), so a
+/// branch stacked on `tip` merges the target cleanly after it lands. A
+/// server that refuses the claim (a squash that would hold too much) or
+/// does not know claims still gets the squash, and the user is told what
+/// it means: such a branch merges against the squash's parent.
+fn create_claiming(
+    ctx: &Ctx,
+    cs: &Changeset,
+    tip: ChangesetId,
+    branch: &str,
+    target: &str,
+) -> Result<ChangesetId> {
+    // On stderr under --json too: nothing in the answer says it otherwise.
+    let unrecorded = |why: &str| {
+        eprintln!(
+            "note: {why}, so a branch made on {branch} ({}) may conflict with this \
+             squash when it merges {}",
+            short(tip),
+            target
+        );
+    };
+    match ctx.client.create_squash(cs, tip) {
+        Ok((id, Some(_))) => Ok(id),
+        Ok((id, None)) => {
+            unrecorded("the server does not record what a squash holds");
+            Ok(id)
+        }
+        Err(e) if e.kind() == ErrorKind::User && e.message().contains("squash_of=") => {
+            unrecorded(&format!(
+                "the server did not record what the squash holds ({})",
+                e.message()
+            ));
+            ctx.client.create_changeset(cs)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The branch's head on the server is what was checked and reviewed. Local

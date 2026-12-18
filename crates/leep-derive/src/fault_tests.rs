@@ -709,6 +709,55 @@ async fn land_reports_a_commit_that_keeps_failing() {
     assert_ref_log_replays(3, &*w.meta).await;
 }
 
+/// A land that rebases a squash (ADR 0129) writes the copy's squash-of row
+/// in the batch's one store of the copy; faults there, before or after the
+/// write applied, and retries of the land, never leave the copy that lands
+/// without the squash's row.
+#[tokio::test(start_paused = true)]
+async fn a_rebased_squash_keeps_its_row_under_faults() {
+    let mut faulted = 0;
+    for seed in seeds() {
+        let w = World::new(seed);
+        let c = &w.clean;
+        let base = commit_file(seed, c, None, "a.txt", "a\n", "base").await;
+        let other = commit_file(seed, c, Some(base), "o.txt", "o\n", "other").await;
+        w.meta.cas_ref("main", None, Some(other)).await.unwrap();
+        let t1 = commit_file(seed, c, Some(base), "b.txt", "b\n", "t1").await;
+        let t2 = commit_file(seed, c, Some(t1), "b.txt", "b2\n", "t2").await;
+        let mut squash = c.get_changeset(t2).await.unwrap();
+        squash.parents = vec![base];
+        squash.message = "squash".into();
+        let (s, row) = c.create_squash(squash, t2, None).await.unwrap();
+        assert!(row.is_some(), "seed {seed}");
+
+        let fault = if seed % 2 == 0 {
+            Fault::FailAfter
+        } else {
+            Fault::Fail
+        };
+        w.plan.rate(&[Op::PutChangeset], 400, fault);
+        w.plan.rate(Op::META, 30, Fault::Fail);
+        let server = w.server();
+        let copy = match retry(seed, "land", || server.land(s, "main")).await {
+            LandResponse::Landed { landed, .. } => landed,
+            other => panic!("seed {seed}: {other:?}"),
+        };
+        let seen = w.plan.injected();
+        faulted += seen.fail + seen.fail_after;
+        w.plan.clear();
+        assert_ne!(copy, s, "seed {seed}: main moved, so the land rebased");
+        assert_eq!(w.meta.get_ref("main").await.unwrap(), Some(copy));
+        assert_eq!(
+            c.squash_of(copy).await.unwrap(),
+            row,
+            "seed {seed}: the landed copy holds what the squash holds"
+        );
+        assert_ref_sound(seed, c, "main").await;
+        assert_ref_log_replays(seed, &*w.meta).await;
+    }
+    assert!(faulted > 0, "no fault was injected");
+}
+
 // ---------------------------------------------------------------------------
 // Derived data
 

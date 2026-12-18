@@ -186,3 +186,10 @@ listing applies the content rule too. So "a request whose change was
 squashed or rebased by its author before landing stays open" now holds only
 when the reviewed change itself was altered and someone else landed it.
 Entries gain `approved_by` and `rejected_by`.
+
+*Amended by [ADR 0129](0129-merges-know-what-a-squash-holds.md):* the batch
+store write of a land, `put_changesets_with_derived_if_new`, follows the same
+rule as the single one: rows only for the changesets it inserts. In both, a
+row the inserting write finds under the same key was left by a deleted
+changeset (a sweep from before the kind existed), and is replaced; a stored
+changeset's row never changes.

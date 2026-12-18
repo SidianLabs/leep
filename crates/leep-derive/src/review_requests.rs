@@ -1470,6 +1470,53 @@ mod tests {
         assert_eq!(r.info(id).await.unwrap().created_by, None);
     }
 
+    /// A changeset deleted with its rows but for `created-by-v1` (as a sweep
+    /// from before ADR 0086 deletes it), then stored again: the write that
+    /// inserts it records its own creator, replacing the row left behind.
+    #[tokio::test]
+    async fn a_row_left_by_a_deleted_changeset_is_replaced_by_the_next_creator() {
+        let r = repo();
+        let base = commit(&r, None, 1).await;
+        let cs = r.get_changeset(base).await.unwrap();
+        let x = Changeset {
+            parents: vec![base],
+            message: "x".into(),
+            ..cs
+        };
+        let id = r.create_changeset_by(x.clone(), Some("ada")).await.unwrap();
+        let old_kinds: Vec<&str> = crate::gc_unreachable::PER_CHANGESET_KINDS
+            .iter()
+            .copied()
+            .filter(|k| *k != CREATED_BY_KIND)
+            .collect();
+        assert_eq!(
+            r.meta().delete_changesets(&[id], &old_kinds).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            r.created_by(id).await.unwrap().unwrap().principal,
+            "ada",
+            "the row was left behind"
+        );
+        // Another server stores it again.
+        let other = Repo::new(r.blobs().clone(), r.meta().clone());
+        assert_eq!(
+            other
+                .create_changeset_by(x.clone(), Some("bo"))
+                .await
+                .unwrap(),
+            id
+        );
+        assert_eq!(other.created_by(id).await.unwrap().unwrap().principal, "bo");
+        assert_eq!(
+            other.info(id).await.unwrap().created_by.unwrap().principal,
+            "bo"
+        );
+        // Stored, it is not written again by anyone.
+        other.create_changeset_by(x, Some("cy")).await.unwrap();
+        assert_eq!(other.created_by(id).await.unwrap().unwrap().principal, "bo");
+    }
+
     #[tokio::test]
     async fn requests_are_listed_deduplicated_and_withdrawn() {
         let r = repo();
