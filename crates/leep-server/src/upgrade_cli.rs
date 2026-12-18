@@ -583,6 +583,13 @@ async fn inner(meta: &str, blobs: &str, args: UpgradeIndexArgs) -> anyhow::Resul
         } else {
             print_plan(&plan, &est, &args, jobs, backend, facts.as_ref());
         }
+        // Never run from here: it locks older servers out (ADR 0128).
+        if !args.json && repo.review_index_complete().await?.is_none() {
+            outln!(
+                "note: once every server runs this version, `leep-server index-reviews` makes \
+                 lands read only the reviews that exist"
+            );
+        }
         return Ok(code);
     }
 

@@ -106,9 +106,9 @@ sudo install -m 0755 target/release/leep-server target/release/leep \
   target/release/leep-git target/release/leep-mcp /usr/local/bin/
 ```
 
-Create a database and a role (Postgres 14 or newer, tested on 16; the server creates its tables on
-first start), and issue tokens before the first start so the server never runs
-open:
+Create a database and a role (Postgres 14 or newer, tested on 16; the server
+creates its tables on first start), and issue tokens before the first start so
+the server never runs open:
 
 ```sh
 sudo -u postgres psql -c "CREATE USER leep PASSWORD 'change-me'" -c "CREATE DATABASE leep OWNER leep"
@@ -198,7 +198,11 @@ exec "$@"
 EOF
 sudo chmod 0755 /usr/local/bin/leep-env
 sudo -u leep leep-env leep-server migrate --status
+sudo -u leep leep-env leep-server index-reviews       # once; lands read only the reviews that exist
 ```
+
+`index-reviews` is instant on a new store; what it does to older servers is
+under [Upgrades](#upgrades).
 
 From a client:
 
@@ -1016,6 +1020,38 @@ sudo systemctl restart leep-server
 curl -s localhost:7070/v1/ready                                       # {"status":"ready",...}
 sudo -u leep leep-env leep-server upgrade-index                       # indexes the new version still has to build
 ```
+
+Once every server runs the new version, also run this once, on a new install
+too (there it is instant):
+
+```sh
+sudo -u leep leep-env leep-server index-reviews                       # lands read only the reviews that exist
+```
+
+It indexes the reviews by changeset (ADR 0128), so a land's cost no longer grows
+with the number of reviewers. Not running it costs speed only. It is safe
+beside servers of this version and safe to repeat. **From then on older servers
+are locked out**: one that checks store features (ADR 0055 and later) refuses to
+start; one still running, or older than that, cannot post a review on Postgres,
+and on SQLite cannot store a commit either. Keep this version installed until
+`leep-server index-reviews --undo` has run: that is the only way back to an
+older version.
+
+It exits 1 when it cannot finish. Then the completeness marker, the store
+feature and the guard against older servers are as they were before the run
+(one left by an earlier interrupted run stays), and the index rows it wrote
+stay; nothing reads them without the marker. Fix the cause and run it again,
+or run `--undo`. The causes:
+
+- The database is neither Postgres nor SQLite, so it cannot refuse an older
+  server's review: stop every older server, then run it with
+  `--old-servers-stopped`. Nothing was written.
+- More than 64 reviews are of changesets that are no longer stored: restore
+  those changesets from a backup and run it again, or leave it; lands then go
+  on looking every reviewer up.
+
+Exit 2 means it could not run; the feature may be recorded and the guard set.
+Run it again, or run `--undo`.
 
 `upgrade-index` without `--yes` changes nothing and exits 1 when it has work to
 suggest. Read the release notes before `migrate`: they say when the old servers

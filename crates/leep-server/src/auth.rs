@@ -38,6 +38,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use leep_core::api::{error_code, ErrorResponse};
+use leep_core::review_index::Posted;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tracing::Instrument;
@@ -158,6 +159,21 @@ impl Principal {
     /// Whether the principal is a delegated identity (ADR 0112, 0119).
     pub fn delegated(&self) -> bool {
         self.lineage.len() > 1
+    }
+
+    /// What the index row of a review it posts says about its token
+    /// (ADR 0128): every signed token, a login's as much as a delegated
+    /// identity's, by its id.
+    pub fn posted(&self) -> Posted {
+        match (&self.jti, self.expires) {
+            (Some(jti), Some(expires)) => Posted::Signed {
+                jti: jti.clone(),
+                expires,
+                ancestors: self.ancestors.clone(),
+            },
+            _ if self.delegated() || self.jti.is_some() => Posted::Unknown,
+            _ => Posted::Listed,
+        }
     }
 }
 

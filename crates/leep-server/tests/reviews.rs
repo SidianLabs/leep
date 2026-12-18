@@ -1549,6 +1549,9 @@ async fn rows_written_by_the_old_encoder_still_decode_and_count() {
         .put_derived("review-v1", &key, Bytes::copy_from_slice(&old))
         .await
         .unwrap();
+    // An older server's row is indexed by `index-reviews` (ADR 0128).
+    let filled = api.repo.fill_review_index(&|_| ()).await.unwrap();
+    assert_eq!(filled.written, 1);
     let row = api.repo.get_review(c, "bob").await.unwrap().unwrap();
     assert_eq!((row.verdict, row.timestamp), (Verdict::Approve, 7));
     let list = api.reviews(c).await;
@@ -1925,6 +1928,7 @@ async fn put_at(api: &Api, id: ChangesetId, who: &str, v: Verdict, at: i64) {
                 comment: String::new(),
                 timestamp: at,
             },
+            leep_core::review_index::Posted::Listed,
         )
         .await
         .unwrap();
