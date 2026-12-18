@@ -1276,3 +1276,39 @@ async fn notes_on_refs_and_review_requests() {
     let l = api.list("?anchor_ref=review/r").await;
     assert_eq!(l.notes[0].stale, Some(true));
 }
+
+/// `path` may repeat (up to 100): the listing holds the notes on any of
+/// them and on the directories above them, each once, newest first. Any
+/// other parameter given twice is still refused.
+#[tokio::test]
+async fn notes_on_several_paths_at_once() {
+    let api = Api::new(true).await;
+    let token: NoteEntry = api
+        .add("alice", note("src/auth/token.rs", "token"))
+        .await
+        .ok();
+    let dir: NoteEntry = api.add("alice", note("src", "the src tree")).await.ok();
+    let doc: NoteEntry = api.add("bob", note("docs/a.md", "doc")).await.ok();
+    let both = api
+        .list("?path=src/auth/token.rs&path=docs/a.md&path=./docs/a.md")
+        .await;
+    let ids: Vec<u64> = both.notes.iter().map(|e| e.id).collect();
+    assert_eq!(ids, [doc.id, dir.id, token.id]);
+    let one = api.list("?path=docs/a.md").await;
+    assert_eq!(one.notes.iter().map(|e| e.id).collect::<Vec<_>>(), [doc.id]);
+    let api = &api;
+    let get = |q: String| {
+        let uri = format!("/v1/notes{q}");
+        async move {
+            api.call(Method::GET, &uri, Some(VIEWER), None, vec![])
+                .await
+        }
+    };
+    let many: String = (0..=leep_core::coord::MAX_NOTE_FILTER_PATHS)
+        .map(|i| format!("&path=d{i}"))
+        .collect();
+    let r = get(format!("?{}", &many[1..])).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = get("?path=docs/a.md&state=open&state=open".into()).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}

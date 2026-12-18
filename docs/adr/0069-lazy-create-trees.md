@@ -229,7 +229,7 @@ inside the task.
   stack, so it is bounded: `HELD` lists the kind once more per level, wave
   tasks inherit it, and at `MAX_ROOT_NESTING` (8) levels the read fails
   with an error naming the row and `repair rederive --kind root_tree
-  --missing`, a 500 rather than a 404 for a changeset that exists. A run
+  --missing`: a 500, like a missing tree, but one that says what to run. A run
   of missing rows with no present row between them is one level: the
   range takes the whole run. A lazy create stores a tree at least every
   `MAX_LAZY_DEPTH` (8) first parents and a stored tree ends the chain, so

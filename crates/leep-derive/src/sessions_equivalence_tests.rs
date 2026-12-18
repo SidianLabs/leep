@@ -288,7 +288,7 @@ async fn notes_chatter(r: &Repo, rng: &mut Rng, agent: usize) {
     }
     let _ = r
         .notes(&crate::notes::NoteQuery {
-            path: Some(format!("{dir}/a")),
+            paths: vec![format!("{dir}/a")],
             ..Default::default()
         })
         .await;

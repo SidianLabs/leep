@@ -519,26 +519,26 @@ struct Derived {
     rows: Vec<DerivedRow>,
 }
 
-/// Part of [`outside_parent_missing`]'s error.
-pub(crate) const OUTSIDE_PARENT_MISSING: &str =
-    "the walk took it as derived, but its row is in neither";
-
 /// The error for a parent the range walk left outside as derived whose
 /// row is not there when its child is derived. It may not be damage: the
 /// row may sit in a segment this process's view has not loaded, and the
 /// finding may clear on a later try. It keeps the word "missing", which
 /// verify reads as a missing row; verify's recompute reaches this too.
 fn outside_parent_missing(kind: &str, parent: ChangesetId, child: ChangesetId) -> Error {
-    Error::Storage(format!(
-        "{kind} missing for {parent}, a parent of {child}: {OUTSIDE_PARENT_MISSING} the store nor \
-         the derived segments this process has loaded. Another \
-         process may have moved it into a segment this one has not loaded yet (the view re-reads \
-         its segments on a miss, at most once every {secs}s), or a read of its segment may have \
-         failed and left that segment out of the view for {secs}s; a later try may then find it. \
-         If it stays missing, `leep-server verify` names the row and `leep-server repair \
-         rederive --kind {kind}` derives it again",
-        secs = crate::derived_segments::view::REFRESH.as_secs()
-    ))
+    Error::row_not_loaded(
+        kind,
+        parent,
+        child,
+        format!(
+            "the store nor the derived segments this process has loaded. Another process may \
+             have moved it into a segment this one has not loaded yet (the view re-reads its \
+             segments on a miss, at most once every {secs}s), or a read of its segment may have \
+             failed and left that segment out of the view for {secs}s; a later try may then find \
+             it. If it stays missing, `leep-server verify` names the row and `leep-server repair \
+             rederive --kind {kind}` derives it again",
+            secs = crate::derived_segments::view::REFRESH.as_secs()
+        ),
+    )
 }
 
 #[async_trait]

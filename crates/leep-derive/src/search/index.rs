@@ -1906,14 +1906,7 @@ pub(crate) fn same_keyframe(row: &[u8], expected: &[u8]) -> bool {
 /// within the chain limit, or a parent's row this process does not see
 /// yet, which may clear on a later try), rather than that a read failed.
 fn underivable(e: &Error) -> bool {
-    match e {
-        Error::NotFound(_) => true,
-        Error::Storage(m) => {
-            m.contains(crate::lazy_tree::NO_STORED_TREE)
-                || m.contains(crate::derived::OUTSIDE_PARENT_MISSING)
-        }
-        _ => false,
-    }
+    e.is_internal_missing() || e.is_underivable()
 }
 
 #[cfg(test)]

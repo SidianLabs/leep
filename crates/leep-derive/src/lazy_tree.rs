@@ -49,10 +49,6 @@ pub const MAX_LAZY_CHAIN: usize = 64;
 /// a present one ([`Repo::root_for_lazy`]).
 pub(crate) const MAX_ROOT_NESTING: usize = 8;
 
-/// Part of the error for a changeset whose tree is not stored and has no
-/// stored ancestor tree within [`MAX_LAZY_CHAIN`] first parents.
-pub(crate) const NO_STORED_TREE: &str = "is missing: not stored, and no stored tree is";
-
 /// Bytes of derived nodes kept, counted like the decoded node cache (three
 /// times their encoding).
 pub(crate) const LAZY_NODE_CACHE_BYTES: usize = 16 << 20;
@@ -430,9 +426,9 @@ impl Repo {
         }
         if depth >= MAX_ROOT_NESTING {
             return Err(Error::Other(format!(
-                "the root tree row of {id} is missing below {depth} nested root tree \
-                 derivations, each for a row missing above a present one; run \
-                 `leep-server repair rederive --kind root_tree --missing` (ADR 0069)"
+                "the root tree row of {id} is missing at depth {depth} of root tree \
+                 derivations (each one below the first for a row missing above a present \
+                 one); run `leep-server repair rederive --kind root_tree --missing` (ADR 0069)"
             )));
         }
         crate::derived::nested(RootTree::NAME, Box::pin(self.root_tree(id))).await
@@ -494,8 +490,8 @@ impl Repo {
                     tracing::debug!(%id, %tree, error = %m, "walk scope: changeset cannot hold the node");
                     continue;
                 }
-                Err(Error::Storage(m)) if m.contains(NO_STORED_TREE) => {
-                    tracing::debug!(%id, %tree, error = %m, "walk scope: changeset cannot hold the node");
+                Err(e) if e.is_no_stored_tree() => {
+                    tracing::debug!(%id, %tree, error = %e, "walk scope: changeset cannot hold the node");
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -622,7 +618,8 @@ impl Repo {
         false
     }
 
-    /// The error for a tree node nothing could read or derive. Under
+    /// The error for a tree node nothing could read or derive (a 500,
+    /// [`Error::missing_tree`]). Under
     /// `LEEP_TEST_FORGET_LAZY_TREES`, also prints the walk's changesets and
     /// where it was read, which names the read that needs a wider scope.
     pub(crate) fn tree_missing(tree: Hash) -> Error {
@@ -634,7 +631,7 @@ impl Repo {
                 std::backtrace::Backtrace::force_capture()
             );
         }
-        Error::NotFound(format!("tree {tree}"))
+        Error::missing_tree(tree)
     }
 
     /// The nodes among `trees` known not to be stored, so not worth asking
@@ -705,9 +702,7 @@ impl Repo {
         let mut root = self.root_for_lazy(id).await?;
         let (mut base, mut depth) = loop {
             if chain.len() >= MAX_LAZY_CHAIN {
-                return Err(Error::Storage(format!(
-                    "tree of changeset {id} {NO_STORED_TREE} within {MAX_LAZY_CHAIN} first parents"
-                )));
+                return Err(Error::no_stored_tree(id, MAX_LAZY_CHAIN));
             }
             let cs = self.get_changeset(cur).await?;
             let parent = cs.parents.first().copied();

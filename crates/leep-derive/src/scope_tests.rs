@@ -354,10 +354,7 @@ async fn a_predecessor_past_the_chain_limit_gives_whole_rows() {
     let err = crate::Repo::under(&[tip], f.read_tree(proot))
         .await
         .unwrap_err();
-    assert!(
-        matches!(&err, leep_core::Error::Storage(m) if m.contains(crate::lazy_tree::NO_STORED_TREE)),
-        "{err:?}"
-    );
+    assert!(err.is_no_stored_tree(), "{err:?}");
     f.derive_search(copy).await.unwrap();
     let found = f
         .search(copy, &crate::SearchQuery::new("line"))

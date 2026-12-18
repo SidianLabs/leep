@@ -2,10 +2,10 @@
 - **Fixed.** A GET of a file or a directory, a blame, a path log (also
   with `--follow`, and bounded while another process indexes), the owners
   a review status names, and a search the index does not cover yet could
-  answer 404 ("not found: tree") for a changeset that exists. This
-  happened when its tree, or its parent's, was created without its nodes
-  (`--lazy-create-trees`) and the server's caches had dropped what built
-  it. The same could fail a create on such a parent, the index warmer's
+  fail with "not found: tree" for a changeset that exists (a 404 until a
+  missing tree answered 500). This happened when its tree, or its
+  parent's, was created without its nodes (`--lazy-create-trees`) and the
+  server's caches had dropped what built it. The same could fail a create on such a parent, the index warmer's
   history derivation of a head on one, and posting or endorsing a note on
   such a changeset or showing whether a note is stale. Each of these reads
   now runs under the changesets whose trees it reads, which can derive the
@@ -25,8 +25,8 @@
   instead of failing, counts it in `leep_search_pred_unreadable_total` and
   logs the parent. Other read errors, such as a corrupt node, still fail
   it.
-- **Not fixed yet.** The same 404 can still come from a land's staging and
-  its fast replay, and from gc's mark, the changeset sweep, repacking,
+- **Not fixed yet.** The same error can still come from a land's staging
+  and its fast replay, and from gc's mark, the changeset sweep, repacking,
   retention's content and search backfill, verify's git tree ids and
   trigram rows, and gc of unreachable data.
 - **Docs.** ADR 0069 states the rule, its exception for root tree rows,
