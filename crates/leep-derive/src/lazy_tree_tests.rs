@@ -1404,3 +1404,146 @@ async fn deriving_a_rebased_copys_index_reads_its_parents_unstored_tree() {
     let report = r.derive_search(copy).await.unwrap();
     assert!(report.tree_rows > 0);
 }
+
+/// A rebased copy of an unstored client commit, `parent`.
+async fn copy_on_unstored_parent(r: &Repo, base: ChangesetId) -> (ChangesetId, ChangesetId) {
+    let (parent, other) = unstored_parent_and_other(r, base).await;
+    let copy = match r.rebase(other, parent).await.unwrap() {
+        leep_core::api::RebaseResponse::Rebased { id } => id,
+        x => panic!("{x:?}"),
+    };
+    (parent, copy)
+}
+
+/// Empty `r`'s lazy caches now and before every tree read from now on.
+fn forget_always(blobs: &Between, r: &Repo) {
+    let forget = r.clone();
+    let _ = blobs.hook.set(Box::new(move || forget.forget_lazy_trees()));
+    r.lazy
+        .forget_always
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    r.forget_lazy_trees();
+}
+
+/// A fresh process that knows the parent's root but not yet the copy's
+/// parents: the search reads the parent to scope the walk, and derives the
+/// missing filters after the parent's tree under it.
+#[tokio::test]
+async fn a_search_in_a_fresh_process_scopes_the_parent_it_derives_after() {
+    let (blobs, r, base) = between_repo().await;
+    let (parent, copy) = copy_on_unstored_parent(&r, base).await;
+    let fresh = Repo::new(blobs.clone(), r.meta().clone()).with_lazy_create_trees(true);
+    fresh.root_tree(parent).await.unwrap();
+    forget_always(&blobs, &fresh);
+    let found = fresh
+        .search(copy, &crate::SearchQuery::new("line"))
+        .await
+        .unwrap();
+    assert_eq!(found.matches.len(), 5);
+    // Each filter it derived was patched after the parent's tree.
+    assert!(found.stats.tree_rows_derived > 0);
+}
+
+/// A search under a path of a changeset whose tree is not stored: the
+/// directory is found under that changeset too.
+#[tokio::test]
+async fn a_search_under_a_path_of_an_unstored_tree_finds_the_directory() {
+    let (blobs, r, base) = between_repo().await;
+    let (parent, _) = unstored_parent_and_other(&r, base).await;
+    forget_always(&blobs, &r);
+    let mut q = crate::SearchQuery::new("line");
+    q.path = "a/b".into();
+    let found = r.search(parent, &q).await.unwrap();
+    assert_eq!(found.matches.len(), 2);
+}
+
+/// When the parent's tree has no filters, an older ancestor's stands in.
+/// Here the parent's tree is stored (a land's copy) and the ancestor's is
+/// not, so only the ancestor itself can derive its nodes: the derivation
+/// reads them under it.
+#[tokio::test]
+async fn deriving_after_an_indexed_ancestor_reads_its_unstored_tree() {
+    let (blobs, r, base) = between_repo().await;
+    let (p1, other) = unstored_parent_and_other(&r, base).await;
+    let rebased = |id, onto| {
+        let r = r.clone();
+        async move {
+            match r.rebase(id, onto).await.unwrap() {
+                leep_core::api::RebaseResponse::Rebased { id } => id,
+                x => panic!("{x:?}"),
+            }
+        }
+    };
+    let x = cs(&[base], changes(&r, &[("s/t/u/x", Some("x\n"))]).await, "x");
+    let x = r.create_changeset(x).await.unwrap();
+    let p2 = rebased(x, p1).await;
+    let copy = rebased(other, p2).await;
+    let p2_root = r.root_tree(p2).await.unwrap();
+    assert!(r.read_tree_stored_opt(p2_root).await.unwrap().is_some());
+    let p1_root = r.root_tree(p1).await.unwrap();
+    assert!(r.read_tree_stored_opt(p1_root).await.unwrap().is_none());
+    r.derive_search(p1).await.unwrap();
+    let rows = r
+        .meta()
+        .derived_present(crate::search::TREE_KIND, &[p1_root, p2_root])
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![true, false], "the ancestor stands in");
+    forget_always(&blobs, &r);
+    let report = r.derive_search(copy).await.unwrap();
+    assert!(report.tree_rows > 0);
+}
+
+/// The retention pass's backfill derives a head's missing filters after
+/// its first parent's unstored tree.
+#[tokio::test]
+async fn the_filter_backfill_reads_a_heads_unstored_parent() {
+    let (blobs, r, base) = between_repo().await;
+    let (parent, copy) = copy_on_unstored_parent(&r, base).await;
+    r.derive_search(parent).await.unwrap();
+    r.meta().cas_ref("work", None, Some(copy)).await.unwrap();
+    forget_always(&blobs, &r);
+    let opts = crate::search::retention::RetentionOptions {
+        keep: Duration::ZERO,
+        rest_factor: 0,
+        skew: Duration::ZERO,
+        filters: true,
+        ..Default::default()
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    r.retire_search_rows(&opts, now, &mut Default::default(), || Ok(()))
+        .await
+        .unwrap();
+    let root = r.root_tree(copy).await.unwrap();
+    let have = r
+        .meta()
+        .derived_present(crate::search::TREE_KIND, &[root])
+        .await
+        .unwrap();
+    assert_eq!(have, vec![true]);
+}
+
+/// The warmer derives a ref's head's search index after its first
+/// parent's unstored tree. (Its history index of the same head is not
+/// checked here: that derivation reads outside any scope too, one of the
+/// derivations the read sweep lists.)
+#[tokio::test]
+async fn the_warmer_derives_a_heads_search_index_after_its_unstored_parent() {
+    let (blobs, r, base) = between_repo().await;
+    let (parent, copy) = copy_on_unstored_parent(&r, base).await;
+    r.derive_search(parent).await.unwrap();
+    r.meta().cas_ref("work", None, Some(copy)).await.unwrap();
+    forget_always(&blobs, &r);
+    let mut w = crate::warm::Warmer::new(r.clone(), true);
+    w.pass().await.unwrap();
+    let root = r.root_tree(copy).await.unwrap();
+    let have = r
+        .meta()
+        .derived_present(crate::search::TREE_KIND, &[root])
+        .await
+        .unwrap();
+    assert_eq!(have, vec![true]);
+}
