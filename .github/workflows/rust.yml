@@ -20,9 +20,21 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# `pipefail`, so a test step piped to `tee` fails with cargo.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    # A pull request from a review ref of this repository is tested by the
+    # push run of the same commit; one from another branch (Dependabot) or a
+    # fork is tested here.
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || !startsWith(github.event.pull_request.head.ref, 'review/')
     # A hung test fails the job with its log instead of holding a runner for
     # the 6-hour default.
     timeout-minutes: 90
@@ -54,7 +66,7 @@ jobs:
       # No two ADRs share a number (docs/adr/README.md).
       - run: ./scripts/check-adr-numbers.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace --exclude leep-e2e
+      - run: cargo test --workspace --exclude leep-e2e 2>&1 | tee test.log
       # The e2e tests drive the built binaries. The crash target runs in the
       # `crash` job; every other leep-e2e test target runs here.
       - run: cargo build --workspace
@@ -64,7 +76,15 @@ jobs:
             .packages[] | select(.name == "leep-e2e") | .targets[]
             | select(.kind[0] == "test" and .name != "crash") | "--test=\(.name)"')
           test -n "$targets"
-          cargo test -p leep-e2e $targets
+          cargo test -p leep-e2e $targets 2>&1 | tee -a test.log
+      # A log needs a GitHub sign-in to read; an annotation does not.
+      - name: Name the failed tests
+        if: failure()
+        run: |
+          touch test.log
+          grep -E '^test .* FAILED' test.log | head -n 5 | sed 's/^/::error::/' || true
+          grep -A 2 -E "panicked at" test.log | grep -v '^--' | head -n 12 |
+            awk '{ printf "%s%s", (NR > 1 ? "%0A" : "::error::"), $0 } END { print "" }' || true
       - name: Disk usage after the tests
         if: always()
         run: df -h . && du -sh target
@@ -77,6 +97,13 @@ jobs:
   # exactly one.
   crash:
     runs-on: ubuntu-latest
+    # A pull request from a review ref of this repository is tested by the
+    # push run of the same commit; one from another branch (Dependabot) or a
+    # fork is tested here.
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || !startsWith(github.event.pull_request.head.ref, 'review/')
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -108,7 +135,15 @@ jobs:
           key: crash
           save-if: ${{ matrix.name == 'segment' }}
       - run: cargo build --workspace
-      - run: cargo test -p leep-e2e --test crash -- ${{ matrix.args }}
+      - run: cargo test -p leep-e2e --test crash -- ${{ matrix.args }} 2>&1 | tee test.log
+      # A log needs a GitHub sign-in to read; an annotation does not.
+      - name: Name the failed tests
+        if: failure()
+        run: |
+          touch test.log
+          grep -E '^test .* FAILED' test.log | head -n 5 | sed 's/^/::error::/' || true
+          grep -A 2 -E "panicked at" test.log | grep -v '^--' | head -n 12 |
+            awk '{ printf "%s%s", (NR > 1 ? "%0A" : "::error::"), $0 } END { print "" }' || true
 
   # The ratio bench (ADR 0081; docs/PERFORMANCE.md, "Ratio bench in CI"):
   # the merge base's server and this change's, built on one runner and run

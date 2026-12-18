@@ -1,7 +1,8 @@
 name: Platforms
 
 # Windows and macOS, for which leep and leep-mcp are released. rust.yml
-# covers Linux on every push; these runners cost more and share nearly all
+# covers Linux on pull requests and on pushes to main and review refs; these
+# runners cost more and share nearly all
 # the code, so they run nightly on main, by hand, and on review refs named
 # review/platforms-* (use that name for a change that needs them before it
 # lands). A workflow of its own, not skipped jobs in rust.yml: GitHub counts

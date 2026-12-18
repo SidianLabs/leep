@@ -34,7 +34,9 @@ fn every_shell_gets_the_commands_and_no_secrets() {
     }
 }
 
-/// Parse each script with its shell, where that shell is installed.
+/// Parse each script with its shell, where that shell is installed. On
+/// Windows `bash` is the WSL stub and zsh and fish are absent, so all three
+/// skip there and the test checks nothing.
 #[test]
 fn the_scripts_parse() {
     for shell in ["bash", "zsh", "fish"] {

@@ -138,7 +138,10 @@ struct Checked {
     violations: Mutex<Vec<String>>,
     writes: Mutex<usize>,
     /// Let other lands queue behind each one, so that they form batches big
-    /// enough to pack however few threads run them.
+    /// enough to pack. A memory store swaps in microseconds, so without
+    /// this the batch sizes depend on how the threads happen to interleave:
+    /// on the Windows runner they stayed under `pack_min`. Not a clock
+    /// matter; it holds the same on every platform, so it runs on all.
     slow_swaps: bool,
 }
 
