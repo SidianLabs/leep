@@ -54,7 +54,9 @@ it when it is true of your deployment, and redo the list after an upgrade.
 - [ ] **Upgrade steps written down.** Back up, `migrate --status` and
   `--dry-run` with the new binary, read the CHANGELOG, then roll out as
   [Upgrading](#upgrading) and [DEPLOY.md](DEPLOY.md#upgrades) describe.
-  There is no downgrade except restoring the backup.
+  There is no downgrade except restoring the backup, and once
+  `index-reviews` has run, `index-reviews --undo` first ([Format
+  features](#format-features)).
 - [ ] **Limits tuned for your fleet.** Per-token rate, burst and concurrency
   ([Request limits](#request-limits)); the body budget against container
   memory ([Body limits](#body-limits-and-the-in-flight-budget)); the search
@@ -1612,7 +1614,9 @@ are made by `index-reviews`, not by a migration.
 1. **Back up** metadata and blobs (`leep-server backup`, [Backup and
    restore](#backup-and-restore)) and check it (`backup-verify`). There is no
    downgrade: going back means restoring the backup, which needs a binary at
-   least as new as the schema in the backup.
+   least as new as the schema in the backup. The one exception is the review
+   index (ADR 0128): `leep-server index-reviews --undo`, run with the newer
+   binary, lets an older one back in without a restore.
 2. Look at what the new version would do. With the new binary (for example
    `docker compose run --rm leep-server migrate --status`, or `docker run --rm leep:new migrate --status` with the same `LEEP_META`):
    ```sh
@@ -1635,6 +1639,10 @@ are made by `index-reviews`, not by a migration.
    [DEPLOY.md](DEPLOY.md#upgrades). With `--no-migrate` (`LEEP_NO_MIGRATE=1`) a server
    refuses to start while a migration is pending, which is how to make steps
    2 and 3 mandatory in a deployment.
+5. Once every server runs a version with the review index (ADR 0128), run
+   `leep-server index-reviews` once. From then on older servers are locked out
+   until `index-reviews --undo` has run with this version, so keep it
+   installed until then (DEPLOY.md lists what the command exits 1 for).
 
 **Default: servers migrate on start.** Without `--no-migrate`, a starting
 server applies pending migrations itself, as it always created its tables.
@@ -2243,6 +2251,14 @@ Upgrade that binary. Do not delete the row: the rows it describes are
 already written, and an older binary would fail on them anyway.
 `leep-server verify` and backups behave the same way, and backups carry the
 table.
+
+One feature can be taken back: `review-by-changeset`, which
+`leep-server index-reviews` records (ADR 0128). To go back to a binary from
+before it, run `leep-server index-reviews --undo` with the newer binary. A
+backup taken after `index-reviews` carries the feature, so an older binary
+refuses to restore it, as it refuses `verify` and `backup` on the store. To go
+back through a backup, run `--undo` before taking it, or restore it with the
+newer binary and then run `--undo`.
 
 `gc --retire-mark-rows` records `gc-mark-segments` (ADR 0103) before it
 deletes the `gc-mark-v1` rows, because a `gc` from before ADR 0103 would

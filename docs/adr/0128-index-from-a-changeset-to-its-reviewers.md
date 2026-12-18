@@ -50,6 +50,16 @@ was posted with, so a decision can use it:
 
 This ADR only records it. Decisions judge a verdict as ADR 0119 says.
 
+`posted` is kept as long as its review, which is for good: nothing removes a
+review (below). The roster rows of delegated identities go a day after their
+token expires (ADR 0119), but which token posted which verdict stays. That is
+a choice: a later decision can judge a verdict by the token that gave it,
+however old. A reader of the database or of a backup learns from it a
+token's id, its expiry and the ids of the tokens above it, the same as the
+roster rows already said while they lasted. Nothing in it lets anyone use or
+forge a token: a token's id is not the token, and no hash or part of a token is
+stored.
+
 The rows of one changeset are neighbours, so one range read lists its
 reviewers. The verdict is not in the row. It stays in `review-v1`, so there is
 one copy of it and nothing can disagree with it.

@@ -1367,14 +1367,38 @@ impl Sink for PgSink {
         Ok(())
     }
 
+    /// As `set_write_guard` does it: after the lock every guard change
+    /// takes, which the load then holds to its end, and waiting at most
+    /// the same while for the table, behind writes of servers that should
+    /// have been stopped.
     async fn set_review_guard(&mut self, on: bool) -> Result<()> {
+        use crate::postgres::{guard_lock_error, GUARD_LOCK, GUARD_LOCK_TIMEOUT};
         let (kind, name) = review_guard()?;
+        let before: String = sqlx::query_scalar("SELECT current_setting('lock_timeout')")
+            .fetch_one(&mut *self.0)
+            .await
+            .map_err(storage)?;
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(GUARD_LOCK_TIMEOUT)
+            .execute(&mut *self.0)
+            .await
+            .map_err(storage)?;
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(GUARD_LOCK)
+            .execute(&mut *self.0)
+            .await
+            .map_err(guard_lock_error)?;
         for sql in crate::postgres::guard_sql(kind, name, on) {
             sqlx::query(AssertSqlSafe(sql))
                 .execute(&mut *self.0)
                 .await
-                .map_err(storage)?;
+                .map_err(guard_lock_error)?;
         }
+        sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+            .bind(before)
+            .execute(&mut *self.0)
+            .await
+            .map_err(storage)?;
         Ok(())
     }
 

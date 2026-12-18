@@ -1172,9 +1172,9 @@ pub(crate) fn guard_sql(kind: &str, name: &str, on: bool) -> [String; 2] {
 
 /// How long setting or removing a write guard waits for its lock on
 /// `derived`, behind long writes, before it gives up.
-const GUARD_LOCK_TIMEOUT: &str = "5s";
+pub(crate) const GUARD_LOCK_TIMEOUT: &str = "5s";
 
-fn guard_lock_error(e: sqlx::Error) -> leep_core::Error {
+pub(crate) fn guard_lock_error(e: sqlx::Error) -> leep_core::Error {
     // 55P03 lock_not_available: `lock_timeout` expired.
     if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("55P03") {
         return leep_core::Error::Conflict(format!(
@@ -1190,7 +1190,7 @@ const GUARD_SET: &str = "SELECT EXISTS (SELECT 1 FROM pg_trigger \
      WHERE tgrelid = 'derived'::regclass AND tgname = $1 AND tgenabled IN ('O', 'A'))";
 
 /// Taken by whoever sets or removes a write guard.
-const GUARD_LOCK: i64 = 7164739;
+pub(crate) const GUARD_LOCK: i64 = 7164739;
 
 #[async_trait]
 impl MetaStore for PostgresMetaStore {
