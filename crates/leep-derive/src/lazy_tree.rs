@@ -502,6 +502,21 @@ impl Repo {
     #[inline(always)]
     pub(crate) fn forget_before_tree_read(&self) {}
 
+    /// The error for a tree node nothing could read or derive. Under
+    /// `LEEP_TEST_FORGET_LAZY_TREES`, also prints the walk's changesets and
+    /// where it was read, which names the read that needs a wider scope.
+    pub(crate) fn tree_missing(tree: Hash) -> Error {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if std::env::var_os("LEEP_TEST_FORGET_LAZY_TREES").is_some_and(|v| v != "0") {
+            eprintln!(
+                "LAZY-SWEEP missing tree {tree} under {:?}\n{}",
+                Self::walk_scope(),
+                std::backtrace::Backtrace::force_capture()
+            );
+        }
+        Error::NotFound(format!("tree {tree}"))
+    }
+
     /// The nodes among `trees` known not to be stored, so not worth asking
     /// the store for: derived earlier, or roots of trees this process
     /// created without their nodes, derived now. On the filesystem store a
