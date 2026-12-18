@@ -33,7 +33,123 @@ pub fn admin_url() -> Option<String> {
         );
         note_skipped();
     }
+    if let Some(u) = &url {
+        watch_lock_waits(u);
+    }
     url
+}
+
+/// Whether a panic message is a test failing on a lock wait: Postgres's
+/// lock timeout or deadlock, or a Leep refusal after one.
+pub fn is_lock_wait(message: &str) -> bool {
+    [
+        "lock timeout",
+        "55P03",
+        "deadlock detected",
+        "note-lock",
+        "events-lock",
+    ]
+    .iter()
+    .any(|m| message.contains(m))
+}
+
+/// Install, once per test binary, a panic hook that answers a test failing
+/// on a lock wait with the locks other backends hold, each with its
+/// database and `application_name` (a [`TestSchema`]'s is its name). The
+/// first such failure then names the other side; finding it used to take
+/// hundreds of runs.
+fn watch_lock_waits(admin: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let admin = admin.to_string();
+        let earlier = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            earlier(info);
+            let message = info
+                .payload()
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| info.payload().downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            if is_lock_wait(message) {
+                eprintln!("{}", lock_holders(&admin));
+            }
+        }));
+    });
+}
+
+/// The locks other backends hold or wait for on the server of `admin`, as
+/// lines for a failing test's output: every advisory lock, every lock not
+/// granted, and every lock of a backend that blocks one. Never panics (it
+/// runs inside a panic hook) and gives up after 5 s.
+pub fn lock_holders(admin: &str) -> String {
+    let admin = admin.to_string();
+    let read = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), read_locks(&admin))
+                .await
+                .map_err(|_| "no answer in 5 s".to_string())?
+                .map_err(|e| e.to_string())
+        })
+    })
+    .join();
+    match read {
+        Ok(Ok(rows)) if rows.is_empty() => {
+            "lock holders at this failure: none left (the holder has let go)".into()
+        }
+        Ok(Ok(rows)) => {
+            let mut out = String::from(
+                "lock holders at this failure (pid database application state lock mode \
+                 granted seconds-in-transaction):",
+            );
+            for r in rows {
+                out.push_str("\n  ");
+                out.push_str(&r);
+            }
+            out
+        }
+        Ok(Err(e)) => format!("lock holders at this failure: could not read them: {e}"),
+        Err(_) => "lock holders at this failure: could not read them".into(),
+    }
+}
+
+/// pid, database, application, state, lock, mode, granted, seconds in
+/// its transaction.
+type LockRow = (i32, String, String, String, String, String, bool, f64);
+
+async fn read_locks(admin: &str) -> Result<Vec<String>, sqlx::Error> {
+    let mut c = PgConnection::connect(admin).await?;
+    let rows: Vec<LockRow> = sqlx::query_as(
+        "WITH blockers AS ( \
+             SELECT DISTINCT unnest(pg_blocking_pids(pid)) AS pid \
+             FROM pg_locks WHERE NOT granted) \
+         SELECT l.pid, coalesce(a.datname::text, ''), coalesce(a.application_name, ''), \
+                coalesce(a.state, ''), \
+                CASE WHEN l.locktype = 'advisory' \
+                     THEN 'advisory ' || l.classid || '/' || l.objid \
+                     WHEN l.relation IS NOT NULL THEN l.locktype || ' ' || l.relation \
+                     ELSE l.locktype END, \
+                l.mode, l.granted, \
+                coalesce(extract(epoch FROM now() - a.xact_start)::float8, 0) \
+         FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid \
+         WHERE l.pid <> pg_backend_pid() \
+           AND (l.locktype = 'advisory' OR NOT l.granted \
+                OR l.pid IN (SELECT pid FROM blockers)) \
+         ORDER BY l.granted, l.pid LIMIT 40",
+    )
+    .fetch_all(&mut c)
+    .await?;
+    c.close().await.ok();
+    Ok(rows
+        .into_iter()
+        .map(|(pid, db, app, state, lock, mode, granted, secs)| {
+            format!("{pid} {db} {app} {state} {lock} {mode} {granted} {secs:.1}")
+        })
+        .collect())
 }
 
 /// Say once per test binary, on the real stderr, that its Postgres tests

@@ -593,6 +593,74 @@ pub(crate) async fn pg_store(name: &str) -> Option<(PostgresMetaStore, TestSchem
     Some((s, schema))
 }
 
+/// The messages of a test failing on a lock wait, as they read: a store's
+/// storage error from Postgres, and Leep's refusals after one.
+#[test]
+fn lock_waits_are_told_apart() {
+    use crate::pg_test::is_lock_wait;
+    assert!(is_lock_wait(
+        "called `Result::unwrap()` on an `Err` value: Storage(\"error returned from \
+         database: canceling statement due to lock timeout at line 3387\")"
+    ));
+    assert!(is_lock_wait(
+        "Refused { refused: \"note-lock\", retry_after_ms: 1000, message: \"..\" }"
+    ));
+    assert!(is_lock_wait("Refused { refused: \"events-lock\" }"));
+    assert!(!is_lock_wait("assertion `left == right` failed"));
+}
+
+/// A held advisory lock is listed with its key and the holder's
+/// `application_name`, which for a test schema is the schema's name.
+#[tokio::test]
+async fn postgres_a_lock_holder_is_named_with_its_schema() {
+    use sqlx::Connection;
+    let Some(admin) = crate::pg_test::admin_url() else {
+        return;
+    };
+    let sc = TestSchema::create("leep_test_holder").unwrap();
+    let mut held = sqlx::PgConnection::connect(&sc.url).await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock($1, 7)")
+        .bind(crate::coord::EVENTS_LOCK)
+        .execute(&mut held)
+        .await
+        .unwrap();
+    let out = crate::pg_test::lock_holders(&admin);
+    let key = format!("advisory {}/7", crate::coord::EVENTS_LOCK);
+    assert!(
+        out.lines()
+            .any(|l| l.contains(&sc.name) && l.contains(&key)),
+        "{out}"
+    );
+    held.close().await.unwrap();
+}
+
+/// A test that fails on a lock timeout goes through the panic hook, which
+/// reads the holders without panicking itself (that would abort the test
+/// binary). Its output shows only when such a test fails.
+#[tokio::test]
+#[should_panic(expected = "lock timeout")]
+async fn postgres_a_lock_timeout_panic_goes_through_the_hook() {
+    use sqlx::Connection;
+    let Some(_) = crate::pg_test::admin_url() else {
+        panic!("lock timeout (skipped: no Postgres)");
+    };
+    let sc = TestSchema::create("leep_test_hook").unwrap();
+    let mut held = sqlx::PgConnection::connect(&sc.url).await.unwrap();
+    let mut waits = sqlx::PgConnection::connect(&sc.url).await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(1, 1)")
+        .execute(&mut held)
+        .await
+        .unwrap();
+    sqlx::query("SET lock_timeout = '100ms'")
+        .execute(&mut waits)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_lock(1, 1)")
+        .execute(&mut waits)
+        .await
+        .unwrap();
+}
+
 #[test]
 fn replace_db_tcp() {
     assert_eq!(

@@ -82,7 +82,13 @@ The pieces, for running part of it:
   `LEEP_TEST_POSTGRES_URL=postgres://user:pass@host:5432/postgres`. Give it
   `max_connections` of 500: with the default of 100, 8 cores open more than
   that, and tests fail with "pool timed out while waiting for an open
-  connection". The tests make and drop their own schemas and databases. Set
+  connection". The tests make and drop their own schemas and databases;
+  each test schema lives in a database of its own, so tests never wait on
+  one another's advisory locks. A Postgres test that fails on a lock wait (a
+  lock timeout, a deadlock, or a `note-lock` or `events-lock` refusal)
+  prints, under its panic, the locks other backends held at that moment,
+  each with its database and `application_name` (a test schema's name), so
+  the first failure names the other side. Set
   `LEEP_TEST_REQUIRE_POSTGRES=1` to make a missing URL fail the Postgres
   tests instead of skipping them (`scripts/test-all.sh` does).
 - **End-to-end tests:** `cargo test -p leep-e2e` works on its own: before
