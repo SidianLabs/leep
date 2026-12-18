@@ -163,9 +163,13 @@ impl Repo {
         // that changeset is behind it. Squashes further back in the common
         // history are not read; such a pair stays two bases, with ADR
         // 0071's rules.
-        rows.extend(self.rows_of(&heads).await?);
+        rows.extend(self.squash_rows_of(&heads).await?);
         let mut cands = heads;
-        cands.extend(extra.into_iter().filter(|c| !cands.contains(c)));
+        for c in extra {
+            if !cands.contains(&c) {
+                cands.push(c);
+            }
+        }
         let mut behind = vec![vec![false; cands.len()]; cands.len()];
         for (i, &c) in cands.iter().enumerate() {
             for (j, &d) in cands.iter().enumerate() {
@@ -196,7 +200,7 @@ impl Repo {
         let mut extra = Vec::new();
         let mut rows = Vec::new();
         for side in 0..2 {
-            let read = self.rows_of(&only[side]).await?;
+            let read = self.squash_rows_of(&only[side]).await?;
             if read.is_empty() {
                 continue;
             }
@@ -214,7 +218,7 @@ impl Repo {
     }
 
     /// The `squash-of-v1` rows of `ids` that decode, as (squash, holds).
-    async fn rows_of(
+    async fn squash_rows_of(
         &self,
         ids: &[ChangesetId],
     ) -> Result<Vec<(ChangesetId, HashSet<ChangesetId, ByKey>)>> {
