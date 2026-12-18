@@ -152,6 +152,22 @@ unchanged.
     `rebased-origin-v1` links the two, but the copy does not have its
     original's tree;
   - two sides that each hold a squash of T while neither holds T.
+- **What a backfill could reach.** For squashes landed before the upgrade,
+  and squashes made without a claim, on this store, T can usually be found
+  again: the ref log holds the review ref's tip when S landed, and the
+  claim's own checks (the same root tree, S's parent an ancestor of T) tell
+  a right guess from a wrong one. A row added later changes the bases of
+  merges already made and judged, which "No row comes later" rules out, so
+  such a backfill needs its own ADR that says which past merges it changes.
+  History that came through the git mirror or an export cannot be reached:
+  T never left the server, unless the review branch was imported with it,
+  and then the same checks apply.
+- **Finding the squash that holds a changeset** (a land that replays work
+  built on a squashed ref's commits) needs a row keyed by the held
+  changeset, not anything more on this one. That kind is a pure function of
+  the `squash-of-v1` rows, so it can be built for every existing row when it
+  is added and need not be written in S's store write: no merge base depends
+  on it, and building it later gives the same rows.
 - Deleting a landed review ref lets T be collected. The row keeps no changeset
   alive and does not need to.
 - The row does not travel through the git mirror or an export. A store rebuilt
