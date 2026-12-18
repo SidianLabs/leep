@@ -2326,6 +2326,7 @@ in brackets shows each part.
 | Repack's base objects | while a repack runs | up to 256 MiB |
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
 | Pack and derived segment indexes, segment profiles | the repository's size | about 40 to 50 B per object or row |
+| Merged derived segment indexes (`leep_derived_segment_merged_bytes`) | the repository's size | about 18 B per segmented row, on top of the segment indexes |
 | Freed memory malloc keeps | `--malloc-trim-bytes` paces the trim; not a bound | 64 MiB above what the last trim could not give back |
 
 The caches fill over hours: the ancestry cache holds 2^19 changesets, and
