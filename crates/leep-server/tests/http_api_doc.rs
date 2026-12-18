@@ -287,19 +287,39 @@ fn shape(path: &str) -> String {
     out
 }
 
-/// `METHOD /path` of every row of the endpoint table.
+/// `METHOD /path` of every row of the endpoint table. A row that starts
+/// with a method but whose path cell is not `` `/...` `` fails: skipped, it
+/// would escape the check that every row is routed.
 fn documented() -> BTreeSet<String> {
-    module_doc()
-        .lines()
-        .filter_map(|l| {
-            let mut cells = l.strip_prefix("| ")?.split('|').map(str::trim);
-            let method = cells.next()?;
-            let path = cells.next()?.strip_prefix('`')?;
-            let path = path.split(['`', '?']).next()?;
-            path.starts_with('/')
-                .then(|| format!("{method} {}", shape(path)))
-        })
-        .collect()
+    module_doc().lines().filter_map(endpoint_row).collect()
+}
+
+fn endpoint_row(line: &str) -> Option<String> {
+    let mut cells = line.strip_prefix("| ")?.split('|').map(str::trim);
+    let method = cells.next()?;
+    if !["GET", "PUT", "POST", "DELETE", "PATCH"].contains(&method) {
+        return None;
+    }
+    let path = cells
+        .next()
+        .and_then(|c| c.strip_prefix("`/"))
+        .and_then(|p| p.split(['`', '?']).next())
+        .unwrap_or_else(|| panic!("an endpoint row without a `/path` cell: {line}"));
+    Some(format!("{method} /{}", shape(path)))
+}
+
+#[test]
+fn an_endpoint_row_needs_a_path_in_backticks() {
+    assert_eq!(
+        endpoint_row("| GET  | `/v1/refs/{name}?x=1` | – | r |").as_deref(),
+        Some("GET /v1/refs/{}")
+    );
+    assert_eq!(endpoint_row("| 404 | `not_found` | x |"), None);
+    assert_eq!(endpoint_row("| Method | Path | Request | Response |"), None);
+    for bad in ["| GET | /v1/refs | – | r |", "| POST | `v1/land` | – | r |"] {
+        let row = std::panic::catch_unwind(|| endpoint_row(bad));
+        assert!(row.is_err(), "{bad}");
+    }
 }
 
 /// Routes outside `/v1`, which the reference does not cover.
