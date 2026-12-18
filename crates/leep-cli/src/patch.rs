@@ -252,6 +252,37 @@ fn split_quoted(rest: &str) -> Option<(&str, &str)> {
     Some((a, after.strip_prefix(' ')?))
 }
 
+/// Whether `s` is one quoted path and nothing more: its closing `"` is its
+/// last byte, and it unquotes.
+fn whole_quoted(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'"') {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'"' => break,
+            _ => i += 1,
+        }
+    }
+    i + 1 == b.len() && unquote(s).is_ok()
+}
+
+/// The two paths of a `diff --git` line when only the second is quoted
+/// (git quotes each path on its own): split before the ` "` whose rest is
+/// one whole quoted path. Only one can be: a later ` "` would be an
+/// unescaped quote inside the earlier rest.
+fn split_second_quoted(rest: &str) -> Option<(&str, &str)> {
+    if rest.starts_with('"') || !rest.ends_with('"') {
+        return None;
+    }
+    rest.match_indices(" \"")
+        .map(|(i, _)| (&rest[..i], &rest[i + 1..]))
+        .find(|(_, b)| whole_quoted(b))
+}
+
 /// The `A and B` of a `Binary files A and B differ` line.
 fn binary_files(line: &str) -> Option<&str> {
     line.strip_prefix("Binary files ")?.strip_suffix(" differ")
@@ -434,6 +465,10 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
                     p.old_path = header_path(a, "a/").map_err(|e| bad(n, e))?;
                     p.new_path = header_path(b, "b/").map_err(|e| bad(n, e))?;
                 }
+            } else if let Some((a, b)) = split_second_quoted(rest) {
+                let p = out.last_mut().unwrap();
+                p.old_path = header_path(a, "a/").map_err(|e| bad(n, e))?;
+                p.new_path = header_path(b, "b/").map_err(|e| bad(n, e))?;
             } else if let Some((a, _)) = split_paths(rest, " ", "", "").filter(|(a, b)| a == b) {
                 // `--no-prefix`: the same path twice, as written. git with
                 // prefixes never writes one path twice (`a/X b/X`), so this
@@ -1860,6 +1895,23 @@ diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
                 "{a}"
             );
         }
+    }
+
+    #[test]
+    fn a_diff_git_line_with_only_its_second_path_quoted_splits() {
+        let both = |p: &FilePatch| (p.old_path.clone(), p.new_path.clone());
+        let p = one(
+            "diff --git a/b/a/x \"b/back\\\\slash\"\nsimilarity index 100%\n\
+             rename from b/a/x\nrename to \"back\\\\slash\"\n",
+        );
+        assert_eq!(both(&p), (Some("b/a/x".into()), Some("back\\slash".into())));
+        let p = one("diff --git a/p q \"b/r\\ts\"\nold mode 100644\nnew mode 100755\n");
+        assert_eq!(both(&p), (Some("p q".into()), Some("r\ts".into())));
+        // A ` "` inside the first path is not where it splits.
+        let p = one("diff --git a/u \"v \"b/w\"\nold mode 100644\nnew mode 100755\n");
+        assert_eq!(both(&p), (Some("u \"v".into()), Some("w".into())));
+        assert!(!whole_quoted("\"x\" \"y\""));
+        assert!(!whole_quoted("\"x\\q\""));
     }
 
     #[test]
