@@ -719,7 +719,7 @@ impl Client {
             .map(|u| u.path().trim_end_matches('/').to_string())
             .unwrap_or_default();
         let path = path.strip_prefix(base.as_str()).unwrap_or(path);
-        crate::private::check_request(req.method(), path)
+        crate::private::check_request(req.method(), req.url(), path)
     }
 
     /// One attempt, as built: what callers that read the status themselves
@@ -736,7 +736,6 @@ impl Client {
         self.usable()?;
         let (http, built) = self.named(req).build_split();
         let built = built.map_err(|e| CliError::user(format!("bad request: {e}")))?;
-        self.guard(&built)?;
         // `POST /v1/context` is a query (ADR 0097): sent again on a shed
         // or a rate limit like a search.
         let idempotent = built.method() == reqwest::Method::GET
@@ -748,6 +747,8 @@ impl Client {
         let mut attempt = 1;
         let mut waited = Duration::ZERO;
         loop {
+            // Each pass: a mark set during a back-off stops the resend.
+            self.guard(&current)?;
             let spare = if idempotent || blob_upload {
                 current.try_clone()
             } else {

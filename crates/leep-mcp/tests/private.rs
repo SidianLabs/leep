@@ -10,6 +10,8 @@ use serde_json::json;
 
 #[test]
 fn a_write_tool_in_a_marked_directory_is_refused() {
+    // Not a test server under cargo's rule: the guard applies in full.
+    std::env::remove_var("CARGO_MANIFEST_DIR");
     let url = start_server();
     let s = Server::new(config(&url));
     let dir = tempfile::tempdir().unwrap();

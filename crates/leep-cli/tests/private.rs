@@ -186,6 +186,8 @@ fn the_json_shapes() {
     assert_eq!(set["note"], "n");
     assert!(set["since"].as_i64().unwrap() > 0);
     assert_eq!(wc.json(&["private"]), set);
+    let at = set["path"].as_str().unwrap();
+    assert!(at.ends_with("private.json"), "{at}");
     let status = wc.json(&["status"]);
     assert_eq!(status["private"]["note"], "n");
     assert_eq!(status["private"]["since"], set["since"]);
@@ -270,6 +272,33 @@ fn a_nested_leep_directory_is_still_guarded() {
     assert_eq!(connections.load(Ordering::SeqCst), 0);
 }
 
+/// Each answer names the directory; `off` in a nested checkout says when a
+/// mark further up still guards.
+#[test]
+fn off_says_when_an_outer_mark_still_guards() {
+    let wc = Wc::new();
+    ok(&wc.run(&["private", "on"]));
+    let sub = wc.dir.path().join("sub");
+    std::fs::create_dir_all(sub.join(".leep")).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_leep"))
+            .current_dir(&sub)
+            .env("LEEP_CACHE_DIR", wc.cache.path())
+            .args(args)
+            .output()
+            .unwrap();
+        ok(&out)
+    };
+    let on = run(&["private", "on"]);
+    assert!(on.contains("sub") && on.contains("private"), "{on}");
+    let off = run(&["private", "off"]);
+    assert!(off.contains("removed the mark at"), "{off}");
+    assert!(off.contains("still private"), "{off}");
+    let off = run(&["private", "off"]);
+    assert!(off.contains("removed the mark at"), "{off}");
+    assert!(off.contains("no longer private"), "{off}");
+}
+
 /// Every request leaves through the guarded sends in `Client`: a request
 /// sent another way would skip the check for a private checkout. A new one
 /// must be routed through `Client::send` or `Client::send_once`, or, for a
@@ -322,7 +351,7 @@ fn no_request_skips_the_private_check() {
     for endpoint in ["/v1/auth/github", "/v1/auth/agent"] {
         assert!(
             auth.contains(&format!(
-                "check_request(&reqwest::Method::POST, \"{endpoint}\")"
+                "check_request(&reqwest::Method::POST, &url, \"{endpoint}\")"
             )),
             "{endpoint}"
         );

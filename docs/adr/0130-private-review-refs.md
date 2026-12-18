@@ -268,11 +268,13 @@ which is the part to design.
 `leep private on` marks a checkout so that every command that would write
 to the server refuses there before it sends anything, and the client
 refuses any request that writes from a process started inside it, so it
-stops `leep-mcp` and `leep-git` there too. It guards against a slip in that
+stops `leep-mcp` and `leep-git` there too (not `leep-soak`, which has a
+client of its own; and under cargo a write to a server on loopback passes,
+so tests run in a marked checkout). It guards against a slip in that
 checkout, not against a program started elsewhere or another client, and
 it was built so that today's way (no commit, diffs by mail) is safer until
-private refs exist. Once they do, the mark can become "this checkout lands only on a
-private ref".
+private refs exist. Once they do, the mark can become "this checkout lands
+only on a private ref".
 
 ## Alternatives considered
 

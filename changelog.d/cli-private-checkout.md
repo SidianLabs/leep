@@ -5,6 +5,7 @@
   sends anything; `leep private off` clears it, and `leep status` shows it.
   The client also refuses any request that writes from a process started
   inside the checkout, so `leep-mcp` and `leep-git` started there are
-  stopped too. Reads still work. It does not stop a program started
-  elsewhere or another client, and is the stopgap private review refs
-  (ADR 0130) replace.
+  stopped too (`leep-soak` is not); under cargo, a write to a server on
+  loopback is let through so tests run. Reads still work. It does not stop
+  a program started elsewhere or another client, and is the stopgap
+  private review refs (ADR 0130) replace.

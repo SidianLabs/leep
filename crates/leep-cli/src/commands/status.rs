@@ -163,8 +163,8 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     let stashes = ctx.wc.state.stashes.len();
     let renames = renames(ctx, &st);
     let bisect = crate::bisect::BisectState::load(&ctx.wc.root)?;
-    let private =
-        crate::private::marked_root(&ctx.wc.root).and_then(|r| crate::private::Private::load(&r));
+    let marked = crate::private::marked_root(&ctx.wc.root);
+    let private = marked.as_deref().and_then(crate::private::Private::load);
     if ctx.json {
         print_json(&Report {
             base: ctx.wc.state.base.map(|b| b.to_string()),
@@ -209,8 +209,8 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         return Ok(0);
     }
     let target = &ctx.wc.config.target_ref;
-    if let Some(p) = &private {
-        outln!("{}", crate::private::status_line(p));
+    if let (Some(p), Some(r)) = (&private, &marked) {
+        outln!("{}", crate::private::status_line(p, r));
     }
     match ctx.wc.state.base {
         Some(b) => outln!("base {} (target {target})", short(b)),

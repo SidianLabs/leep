@@ -881,9 +881,20 @@ for a mark this version cannot read, which still guards.
 Behind that list, the client itself refuses any request that writes (any
 method but GET and HEAD, except the POSTs that only read, exactly as the
 server judges a write) while the process's current directory is in a marked
-checkout. It looks for the mark on each such request, so this also stops
-`leep-mcp`, `leep-git` and any other Leep program started inside the
-checkout, including one started before the mark was set.
+checkout. It looks for the mark on each such request and on each retry; a
+redirect is followed only to the same address and is not checked again.
+This guards the programs built on Leep's client: `leep`, `leep-mcp`,
+`leep-git` and anything else that uses `leep_cli`'s `Client`,
+including one started before the mark was set. `leep-soak` has a client of
+its own and is not guarded; it writes only to the local server it starts.
+
+One exception keeps `cargo test` usable in a marked checkout: a write is let
+through when `CARGO_MANIFEST_DIR` is set (cargo sets it for tests and
+`cargo run`) and the server is on loopback (127.0.0.0/8, `::1` or
+`localhost`), which is where tests start their servers. The commands listed
+above still refuse. So a client program run by cargo inside a marked
+checkout can write to a server on this machine, including a tunnel or proxy
+listening on loopback that forwards elsewhere.
 
 Reads still work, and still send what they ask (a search term, a path, the
 context text) to the server. The mark is `.leep/private.json` (FORMATS.md);
@@ -891,9 +902,13 @@ anything at that path counts, a file that cannot be read or a dangling link
 included, and a mark in any directory above guards too, so a `.leep` made
 inside a marked checkout does not lift it. `leep private off` removes the
 nearest mark and needs only the `.leep` directory, not a readable checkout.
-**It stops any Leep program started inside the marked checkout; not one
-started elsewhere, and not another client**: a fresh `leep init` elsewhere,
-an older `leep` or any other tool is not stopped. It is the stopgap that
+**It stops the programs above when they run inside the marked checkout;
+not one started elsewhere, and not another client**: a fresh `leep init`
+elsewhere, an older `leep`, `leep-soak` or any other tool is not stopped.
+`leep private on`, `off` and plain `leep private` each name the directory
+they marked, cleared or found marked, and `off` says when a mark further up
+still guards. A mark that cannot be checked (a `.leep` that cannot be
+searched) counts as set. It is the stopgap that
 private review refs (ADR 0130) replace.
 
 ## The base against the target ref

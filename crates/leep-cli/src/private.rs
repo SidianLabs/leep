@@ -49,10 +49,18 @@ fn path(root: &Path) -> PathBuf {
     root.join(DIR).join(FILE)
 }
 
-/// Whether anything is at `path`, a dangling link or a directory included:
-/// whatever is there counts as a mark.
+/// Whether anything may be at `path`, a dangling link or a directory
+/// included: whatever is there counts as a mark. Only "not found" (or a
+/// non-directory on the way) means absent; any other error, such as a
+/// `.leep` that cannot be searched, counts as present.
 fn present(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok()
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
+    }
 }
 
 impl Private {
@@ -118,7 +126,7 @@ pub fn marked_root(start: &Path) -> Option<PathBuf> {
 /// The nearest directory at or above `start` holding a `.leep` directory,
 /// for `leep private on`; nothing in it is read.
 fn checkout_root(start: &Path) -> Option<PathBuf> {
-    ancestors(start).into_iter().find(|d| d.join(DIR).is_dir())
+    ancestors(start).into_iter().find(|d| present(&d.join(DIR)))
 }
 
 /// [`marked_root`] of the process's current directory. A current directory
@@ -148,12 +156,12 @@ pub fn refusal(what: &str, root: &Path) -> CliError {
     ))
 }
 
-/// The refusal for a request that writes (`method` to `path`, the part of
-/// the URL after the server's own base), if the process runs inside a
+/// The refusal for a request that writes (`method` to `url`; `path` is the
+/// part of it after the server's own base), if the process runs inside a
 /// marked checkout. Looked up on every such request, not cached, so a mark
 /// set after a long-running program (an MCP server) started still counts.
-pub fn check_request(method: &reqwest::Method, path: &str) -> Result<()> {
-    if !request_writes(method, path) {
+pub fn check_request(method: &reqwest::Method, url: &reqwest::Url, path: &str) -> Result<()> {
+    if !request_writes(method, path) || test_server(url) {
         return Ok(());
     }
     let why = match marked_here() {
@@ -165,6 +173,21 @@ pub fn check_request(method: &reqwest::Method, path: &str) -> Result<()> {
         "{why}: refused to send {method} {path}, which writes to the server"
     ))
     .with_hint("`leep private off` where the mark is clears it once the work may be published"))
+}
+
+/// A write a test sends to its own server: the process was started by
+/// cargo (a test binary or `cargo run`, which set `CARGO_MANIFEST_DIR`) and
+/// the server is on this machine's loopback. Without it, tests could not
+/// run in a marked Leep checkout. The hole: under cargo, a tunnel to a real
+/// server on a loopback port gets through.
+fn test_server(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    };
+    loopback && std::env::var_os("CARGO_MANIFEST_DIR").is_some()
 }
 
 /// Whether a request writes, exactly as the server judges it
@@ -314,17 +337,23 @@ pub enum PrivateCmd {
 #[derive(Serialize)]
 struct Report<'a> {
     private: bool,
+    /// The mark that guards here, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
     #[serde(flatten)]
     mark: Option<&'a Mark>,
 }
 
 /// `leep private`. Needs only a `.leep` directory, not a readable checkout,
-/// so a broken one can still be marked and cleared.
+/// so a broken one can still be marked and cleared. Each answer names the
+/// directory it marked, cleared or found marked: the nearest `.leep` may be
+/// a stray one inside the checkout meant.
 pub fn run(here: &Path, args: &PrivateArgs, json: bool) -> Result<i32> {
     let not_a_checkout = || {
         CliError::user("not a leep working copy (no .leep found here or in any parent directory)")
     };
-    let mark = match &args.cmd {
+    let mut said = None;
+    match &args.cmd {
         Some(PrivateCmd::On { note }) => {
             let root = checkout_root(here).ok_or_else(not_a_checkout)?;
             let mark = Private {
@@ -332,36 +361,48 @@ pub fn run(here: &Path, args: &PrivateArgs, json: bool) -> Result<i32> {
                 note: note.clone().filter(|n| !n.trim().is_empty()),
             };
             mark.save(&root)?;
-            Some(Mark::Set(mark))
+            said = Some(format!("marked {} private", root.display()));
         }
         Some(PrivateCmd::Off) => {
             // The nearest mark; one further up still guards, and says so.
             if let Some(root) = marked_root(here) {
                 Private::remove(&root)?;
+                said = Some(format!("removed the mark at {}", shown(&root)));
             }
-            marked_root(here).and_then(|r| Private::load(&r))
         }
-        None => marked_root(here).and_then(|r| Private::load(&r)),
-    };
+        None => {}
+    }
+    let root = marked_root(here);
+    let mark = root.as_deref().and_then(Private::load);
     if json {
         print_json(&Report {
             private: mark.is_some(),
+            path: root.as_deref().map(shown),
             mark: mark.as_ref(),
         })?;
         return Ok(0);
     }
-    match (&mark, &args.cmd) {
-        (Some(m), _) => outln!("{}", status_line(m)),
-        (None, Some(PrivateCmd::Off)) => {
+    if let Some(s) = said {
+        outln!("{s}");
+    }
+    match (&mark, &root) {
+        (Some(m), Some(r)) => {
+            if matches!(args.cmd, Some(PrivateCmd::Off)) {
+                outln!("still private: a mark further up guards here");
+            }
+            outln!("{}", status_line(m, r))
+        }
+        _ if matches!(args.cmd, Some(PrivateCmd::Off)) => {
             outln!("this checkout is no longer private: commands may write to the server")
         }
-        (None, _) => outln!("this checkout is not private"),
+        _ => outln!("this checkout is not private"),
     }
     Ok(0)
 }
 
-/// The line `leep private` and `leep status` print for a private checkout.
-pub fn status_line(m: &Mark) -> String {
+/// The line `leep private` and `leep status` print for a private checkout
+/// whose mark is in `root`'s `.leep`.
+pub fn status_line(m: &Mark, root: &Path) -> String {
     let note = match m {
         Mark::Set(p) => p
             .note
@@ -371,8 +412,9 @@ pub fn status_line(m: &Mark) -> String {
         Mark::Unreadable { unreadable } => format!(" (the mark cannot be read: {unreadable})"),
     };
     format!(
-        "private{note}: commands that write to the server refuse here \
-         (`leep private off` clears it)"
+        "private{note}: commands that write to the server refuse here (mark at {}; \
+         `leep private off` there clears it)",
+        shown(root)
     )
 }
 
