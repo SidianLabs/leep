@@ -114,7 +114,10 @@ async fn a_schema_before_note_anchors_refuses_them() {
         (AnchorType::Review, "3"),
     ] {
         let e = c.add_note(&n(t, a)).await.unwrap_err();
-        assert!(e.to_string().contains("migration 0013"), "{e}");
+        assert!(
+            matches!(&e, Error::Storage(m) if m.contains("migration 0013")),
+            "{e}"
+        );
     }
     let new = SqliteMetaStore::connect("sqlite::memory:").await.unwrap();
     let c = new.coord_store().unwrap();

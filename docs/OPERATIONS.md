@@ -175,6 +175,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_derived_segments_live` / `leep_derived_segment_bytes` | gauge | `family` = `changeset-v1`, `changeset-v2`, `content-v1` | Live derived segments of each family after the last pass, and the bytes of their data blobs (ADR 0105). |
 | `leep_derived_segment_unsealed_rows` | gauge | `family` | Rows of the family's kinds no live segment held when the last pass looked; seals start at 1,024 changesets (or 64 after 10 quiet minutes). |
 | `leep_derived_segment_index_bytes` | gauge | `family` | Bytes the family's live segment indexes hold in memory. |
+| `leep_derived_segment_merged_bytes` | gauge | `family` | Bytes the family's merged segment index holds in memory on top of the segment indexes, about 18 a key. |
 | `leep_derived_segment_reads_total` | counter | `outcome` = `hit`; `family` | Values a read found in a segment because the row was missing. |
 | `leep_derived_segment_errors_total` | counter | `what` = `manifest`, `index`, `segment`, `missing`; `family` | A manifest row that does not decode; a segment index not stored or damaged; segment data that does not decode; a data blob not stored. Each reads as missing rows, which derive again. Anything but rare: run `leep-server verify --derived`. |
 | `leep_derived_segment_mismatch_total` | counter | `kind`, `family` | Rows a `retire` pass kept because they differ from their segment's value (rows win). Should stay 0: run `verify --full --derived <kind>`. |
@@ -2325,6 +2326,7 @@ in brackets shows each part.
 | Repack's base objects | while a repack runs | up to 256 MiB |
 | Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
 | Pack and derived segment indexes, segment profiles | the repository's size | about 40 to 50 B per object or row |
+| Merged derived segment indexes (`leep_derived_segment_merged_bytes`) | the repository's size | about 18 B per segmented row, on top of the segment indexes |
 | Freed memory malloc keeps | `--malloc-trim-bytes` paces the trim; not a bound | 64 MiB above what the last trim could not give back |
 
 The caches fill over hours: the ancestry cache holds 2^19 changesets, and

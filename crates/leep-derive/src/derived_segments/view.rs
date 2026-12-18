@@ -32,10 +32,13 @@ use leep_core::{
 };
 
 use super::codec::{self, Block, Loc, Manifest, SegmentData, SegmentIndex, SegmentRef, FAMILIES};
+use super::merged::MergedIndex;
 use super::MANIFEST_KIND;
 use crate::repo::{CacheScale, CacheUsage, SizedCache};
 
-/// How old a manifest may be when a miss is decided against it.
+/// How old a manifest may be when a miss is decided against it. The soak
+/// keeps rows twice this long; `leep-soak`, which cannot import it, copies
+/// it as `MANIFEST_REFRESH_SECS`: change that with this.
 pub const REFRESH: Duration = Duration::from_secs(60);
 
 /// Bytes of decompressed blocks kept per handle (a block is about 64 KiB).
@@ -93,6 +96,8 @@ struct State {
     seq: Option<u64>,
     /// Live segments whose index could be read, newest first.
     segs: Vec<Arc<Live>>,
+    /// The merged index of `segs`, swapped with them: lookups go here.
+    merged: Arc<MergedIndex>,
     /// Live segments named by `raw` whose index or data could not be read,
     /// and when: left out for [`REFRESH`], then tried again (a blob a repack
     /// was moving reads again), or until the manifest changes.
@@ -388,11 +393,11 @@ impl SegmentView {
                 return Ok(());
             }
         };
-        let (have, mut broken) = {
+        let (have, mut broken, base) = {
             let s = self.state.read().unwrap();
             let have: BTreeMap<Hash, Arc<Live>> =
                 s.segs.iter().map(|l| (l.r.index, l.clone())).collect();
-            (have, s.broken.clone())
+            (have, s.broken.clone(), s.merged.clone())
         };
         broken.retain(|h, t| live.iter().any(|s| s.index == *h) && t.elapsed() < self.refresh);
         // Indexes not in memory yet, fetched a few at a time.
@@ -447,6 +452,19 @@ impl SegmentView {
         }
         let memory: usize = segs.iter().map(|l| l.idx.memory()).sum();
         metrics::gauge!("leep_derived_segment_index_bytes", "family" => family).set(memory as f64);
+        // A new or retired segment may merge runs, and dead entries (a
+        // broken segment) may rewrite one, up to every key of the family at
+        // worst: off the async workers unless it only renumbers ranks.
+        let merged = if base.cheap_update(&segs) {
+            Arc::new(base.update(&segs))
+        } else {
+            let segs = segs.clone();
+            tokio::task::spawn_blocking(move || Arc::new(base.update(&segs)))
+                .await
+                .map_err(|e| Error::Other(format!("merging the segment indexes: {e}")))?
+        };
+        metrics::gauge!("leep_derived_segment_merged_bytes", "family" => family)
+            .set(merged.memory() as f64);
         let mut s = self.state.write().unwrap();
         s.seq = match &read {
             ManifestRead::Read(m) => Some(m.seq),
@@ -456,6 +474,7 @@ impl SegmentView {
         s.loaded = Some(tokio::time::Instant::now());
         s.damaged = false;
         s.segs = segs;
+        s.merged = merged;
         s.broken = broken;
         Ok(())
     }
@@ -470,16 +489,15 @@ impl SegmentView {
     fn mark_broken(&self, index: Hash) {
         let mut s = self.state.write().unwrap();
         s.segs.retain(|l| l.r.index != index);
+        s.merged = Arc::new(s.merged.without(&index));
+        metrics::gauge!("leep_derived_segment_merged_bytes", "family" => self.family_name())
+            .set(s.merged.memory() as f64);
         s.broken.insert(index, tokio::time::Instant::now());
     }
 
     /// The newest live segment holding `key`'s value of `col`.
     pub fn find(&self, key: &Hash, col: u8) -> Option<(Arc<Live>, Loc)> {
-        let s = self.state.read().unwrap();
-        s.segs
-            .iter()
-            .filter(|l| l.r.has(col))
-            .find_map(|l| l.idx.locate(key, col).map(|loc| (l.clone(), loc)))
+        self.state.read().unwrap().merged.find(key, col)
     }
 
     /// Whether a live segment holds `key`'s value of `col`, from the

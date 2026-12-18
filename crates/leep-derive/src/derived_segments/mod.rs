@@ -20,6 +20,7 @@
 
 pub mod codec;
 pub mod compactor;
+pub mod merged;
 pub mod view;
 
 #[cfg(test)]

@@ -293,19 +293,54 @@ fn shape(path: &str) -> String {
     out
 }
 
-/// `METHOD /path` of every row of the endpoint tables.
+/// `METHOD /path` of every row of the endpoint tables. A row that is not
+/// a header or an error code fails unless it is `METHOD` and `` `/...` ``:
+/// skipped, it would escape the check that every row is routed.
 fn documented() -> BTreeSet<String> {
-    module_doc()
-        .lines()
-        .filter_map(|l| {
-            let mut cells = l.strip_prefix("| ")?.split('|').map(str::trim);
-            let method = cells.next()?;
-            let path = cells.next()?.strip_prefix('`')?;
-            let path = path.split(['`', '?']).next()?;
-            path.starts_with('/')
-                .then(|| format!("{method} {}", shape(path)))
-        })
-        .collect()
+    module_doc().lines().filter_map(endpoint_row).collect()
+}
+
+fn endpoint_row(line: &str) -> Option<String> {
+    let mut cells = line.strip_prefix("| ")?.split('|').map(str::trim);
+    let method = cells.next()?;
+    let status = method.len() == 3 && method.bytes().all(|b| b.is_ascii_digit());
+    if method == "Method" || method == "Status" || status {
+        return None;
+    }
+    assert!(
+        ["GET", "PUT", "POST", "DELETE", "PATCH"].contains(&method),
+        "a table row that is neither an endpoint nor an error code: {line}"
+    );
+    let path = cells
+        .next()
+        .and_then(|c| c.strip_prefix("`/"))
+        .and_then(|p| p.split(['`', '?']).next())
+        .unwrap_or_else(|| panic!("an endpoint row without a `/path` cell: {line}"));
+    Some(format!("{method} /{}", shape(path)))
+}
+
+#[test]
+fn an_endpoint_row_needs_a_path_in_backticks() {
+    assert_eq!(
+        endpoint_row("| GET  | `/v1/refs/{name}?x=1` | – | r |").as_deref(),
+        Some("GET /v1/refs/{}")
+    );
+    assert_eq!(endpoint_row("| 404 | `not_found` | x |"), None);
+    assert_eq!(endpoint_row("| Method | Path | Request | Response |"), None);
+    assert_eq!(endpoint_row("| Status | Code | Meaning |"), None);
+    let refused = |row: &str| {
+        let e = std::panic::catch_unwind(|| endpoint_row(row)).unwrap_err();
+        e.downcast_ref::<String>().cloned().unwrap_or_default()
+    };
+    for bad in ["| GET | /v1/refs | – | r |", "| POST | `v1/land` | – | r |"] {
+        assert!(refused(bad).contains("without a `/path` cell"), "{bad}");
+    }
+    for bad in [
+        "| HEAD | `/v1/refs` | – | r |",
+        "| GET, HEAD | `/v1/refs` | – | r |",
+    ] {
+        assert!(refused(bad).contains("neither an endpoint"), "{bad}");
+    }
 }
 
 /// Routes outside `/v1`, which the reference does not cover.
