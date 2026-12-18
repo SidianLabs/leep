@@ -818,6 +818,31 @@ impl MetaStore for MemoryMetaStore {
         }
         Ok(())
     }
+
+    async fn put_changesets_with_derived_if_new(
+        &self,
+        changesets: &[Changeset],
+        rows: &[DerivedRow],
+        if_new: &[(ChangesetId, DerivedRow)],
+    ) -> Result<Vec<ChangesetId>> {
+        let mut stored = self.changesets.lock().unwrap();
+        let mut all = self.derived.lock().unwrap();
+        let mut inserted = Vec::new();
+        for cs in changesets {
+            if self.insert_changeset(&mut stored, cs) {
+                inserted.push(cs.id());
+            }
+        }
+        for r in rows {
+            all.insert((r.kind.clone(), r.key), r.value.clone());
+        }
+        for (id, r) in if_new {
+            if inserted.contains(id) {
+                all.insert((r.kind.clone(), r.key), r.value.clone());
+            }
+        }
+        Ok(inserted)
+    }
 }
 
 /// Checks that [`MetaStore::put_changeset_with_derived_if_new`] writes its
@@ -890,6 +915,79 @@ pub async fn check_insert_once_contract(store: &dyn MetaStore) {
     assert_eq!(
         store
             .get_derived("insert-once-always", &id.0)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(&[42u8][..])
+    );
+    check_batch_insert_once(store).await;
+}
+
+/// [`MetaStore::put_changesets_with_derived_if_new`]: each `if_new` row is
+/// written by exactly one of several concurrent batches that store its
+/// changeset, never for one already stored, and only with its own
+/// changeset (ADR 0129).
+async fn check_batch_insert_once(store: &dyn MetaStore) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static RUN: AtomicU64 = AtomicU64::new(0);
+    let run = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        RUN.fetch_add(1, Ordering::Relaxed),
+        unix_now()
+    );
+    let cs = |n: u8| Changeset {
+        parents: vec![],
+        author: "batch-insert-once".into(),
+        timestamp: n as i64,
+        message: run.clone(),
+        changes: BTreeMap::new(),
+        extra: BTreeMap::new(),
+    };
+    let (a, b) = (cs(1), cs(2));
+    let (ida, idb) = (a.id(), b.id());
+    // `b` is stored first: no batch inserts it, so its row is never written.
+    store.put_changeset(&b).await.unwrap();
+    let once = |id: ChangesetId, i: u8| {
+        (
+            id,
+            DerivedRow::new("batch-once", id.0, Bytes::from(vec![i])),
+        )
+    };
+    let always = |i: u8| vec![DerivedRow::new("batch-always", ida.0, Bytes::from(vec![i]))];
+    let batch = vec![a.clone(), b.clone()];
+    let calls: Vec<_> = (0..8u8)
+        .map(|i| (always(i), vec![once(ida, i), once(idb, i)]))
+        .collect();
+    let got = futures_util::future::join_all(
+        calls
+            .iter()
+            .map(|(r, o)| store.put_changesets_with_derived_if_new(&batch, r, o)),
+    )
+    .await;
+    let got: Vec<Vec<ChangesetId>> = got.into_iter().map(|r| r.unwrap()).collect();
+    let winners: Vec<usize> = (0..got.len()).filter(|&i| got[i].contains(&ida)).collect();
+    assert_eq!(winners.len(), 1, "exactly one batch inserts a: {got:?}");
+    assert!(got.iter().all(|g| !g.contains(&idb)), "b was stored before");
+    let row = store.get_derived("batch-once", &ida.0).await.unwrap();
+    assert_eq!(row.as_deref(), Some(&[winners[0] as u8][..]));
+    assert_eq!(store.get_derived("batch-once", &idb.0).await.unwrap(), None);
+    assert!(store
+        .get_derived("batch-always", &ida.0)
+        .await
+        .unwrap()
+        .is_some());
+    // Again: both stored now, nothing `if_new` is written.
+    let again = store
+        .put_changesets_with_derived_if_new(&batch, &always(42), &[once(ida, 42), once(idb, 42)])
+        .await
+        .unwrap();
+    assert!(again.is_empty(), "{again:?}");
+    assert_eq!(store.get_derived("batch-once", &ida.0).await.unwrap(), row);
+    assert_eq!(store.get_derived("batch-once", &idb.0).await.unwrap(), None);
+    assert_eq!(
+        store
+            .get_derived("batch-always", &ida.0)
             .await
             .unwrap()
             .as_deref(),

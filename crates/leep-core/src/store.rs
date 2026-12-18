@@ -1074,6 +1074,31 @@ pub trait MetaStore: Send + Sync + 'static {
         self.put_derived_many(rows).await
     }
 
+    /// [`put_changesets_with_derived`](Self::put_changesets_with_derived),
+    /// also writing each `if_new` row when this call is the one that inserted
+    /// the changeset it is paired with, in the same atomic step, as
+    /// [`put_changeset_with_derived_if_new`](Self::put_changeset_with_derived_if_new)
+    /// does for one. Returns the ids it inserted. A rebased copy that a land
+    /// batch stores gets rows that hold only for a first store (ADR 0129).
+    ///
+    /// Every backend must implement this. The default refuses `if_new` rows
+    /// rather than drop them; with none it writes as the plain call does and
+    /// returns no ids.
+    async fn put_changesets_with_derived_if_new(
+        &self,
+        changesets: &[Changeset],
+        rows: &[DerivedRow],
+        if_new: &[(ChangesetId, DerivedRow)],
+    ) -> Result<Vec<ChangesetId>> {
+        if !if_new.is_empty() {
+            return Err(Error::Other(
+                "this metadata store cannot write rows only for changesets it inserts".into(),
+            ));
+        }
+        self.put_changesets_with_derived(changesets, rows).await?;
+        Ok(Vec::new())
+    }
+
     /// Whether the lease methods below work. Without them every land is
     /// batched by the server that received it, as before ADR 0056.
     fn supports_leases(&self) -> bool {

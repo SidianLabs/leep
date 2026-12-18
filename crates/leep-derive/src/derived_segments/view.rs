@@ -1172,6 +1172,17 @@ impl MetaStore for SegmentedMeta {
             .await
     }
 
+    async fn put_changesets_with_derived_if_new(
+        &self,
+        changesets: &[Changeset],
+        rows: &[DerivedRow],
+        if_new: &[(ChangesetId, DerivedRow)],
+    ) -> Result<Vec<ChangesetId>> {
+        self.inner
+            .put_changesets_with_derived_if_new(changesets, rows, if_new)
+            .await
+    }
+
     fn supports_leases(&self) -> bool {
         self.inner.supports_leases()
     }

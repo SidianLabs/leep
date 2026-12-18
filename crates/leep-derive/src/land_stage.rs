@@ -131,6 +131,10 @@ struct Staged {
     changeset_order: Vec<ChangesetId>,
     rows: HashMap<(String, Hash), Bytes>,
     row_order: Vec<(String, Hash)>,
+    /// Rows written only if the flush inserts the changeset they go with
+    /// (ADR 0129). Not read back through the staging: nothing in a land
+    /// reads them.
+    if_new: Vec<(ChangesetId, DerivedRow)>,
     /// Stored changesets read through this staging.
     read_changesets: HashMap<ChangesetId, Changeset>,
     /// Stored rows of kinds whose value never changes once written.
@@ -435,7 +439,7 @@ impl Staging {
     /// part way leaves only unreferenced objects, as an interrupted lone land
     /// does.
     pub(crate) async fn flush(&self, repo: &Repo) -> Result<()> {
-        let (blobs, late, changesets, rows) = {
+        let (blobs, late, changesets, rows, if_new) = {
             let s = self.lock();
             let blobs: Vec<(Hash, Bytes)> = s
                 .blob_order
@@ -457,7 +461,7 @@ impl Staging {
                 .iter()
                 .map(|k| DerivedRow::new(k.0.clone(), k.1, s.rows[k].clone()))
                 .collect();
-            (blobs, late, changesets, rows)
+            (blobs, late, changesets, rows, s.if_new.clone())
         };
         if !blobs.is_empty() {
             // Flushed there, before any changeset names them (ADR 0044). The
@@ -468,7 +472,11 @@ impl Staging {
         if !late.is_empty() {
             repo.put_rescuing_many(late, &[]).await?;
         }
-        if !changesets.is_empty() || !rows.is_empty() {
+        if !if_new.is_empty() {
+            repo.meta()
+                .put_changesets_with_derived_if_new(&changesets, &rows, &if_new)
+                .await?;
+        } else if !changesets.is_empty() || !rows.is_empty() {
             repo.meta()
                 .put_changesets_with_derived(&changesets, &rows)
                 .await?;
@@ -922,6 +930,36 @@ impl MetaStore for StagedMeta {
             self.put_changeset(cs).await?;
         }
         self.put_derived_many(rows).await
+    }
+
+    /// Staged: the flush writes `if_new` only for a changeset it inserts, in
+    /// its one store write. Whether that happens is not known yet, so this
+    /// answers false.
+    async fn put_changeset_with_derived_if_new(
+        &self,
+        cs: &Changeset,
+        rows: &[DerivedRow],
+        if_new: &[DerivedRow],
+    ) -> Result<bool> {
+        let id = self.put_changeset(cs).await?;
+        self.put_derived_many(rows).await?;
+        self.staging
+            .lock()
+            .if_new
+            .extend(if_new.iter().map(|r| (id, r.clone())));
+        Ok(false)
+    }
+
+    /// Staged, as the single write.
+    async fn put_changesets_with_derived_if_new(
+        &self,
+        changesets: &[Changeset],
+        rows: &[DerivedRow],
+        if_new: &[(ChangesetId, DerivedRow)],
+    ) -> Result<Vec<ChangesetId>> {
+        self.put_changesets_with_derived(changesets, rows).await?;
+        self.staging.lock().if_new.extend(if_new.iter().cloned());
+        Ok(Vec::new())
     }
 
     async fn schema_version(&self) -> Result<Option<u64>> {

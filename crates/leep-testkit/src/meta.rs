@@ -68,6 +68,23 @@ impl MetaStore for FaultyMetaStore {
             .await
     }
 
+    /// One faultable call, for the same reason.
+    async fn put_changesets_with_derived_if_new(
+        &self,
+        changesets: &[Changeset],
+        rows: &[DerivedRow],
+        if_new: &[(ChangesetId, DerivedRow)],
+    ) -> Result<Vec<ChangesetId>> {
+        self.plan
+            .run(
+                Op::PutChangeset,
+                self.inner
+                    .put_changesets_with_derived_if_new(changesets, rows, if_new),
+                |_, v| v,
+            )
+            .await
+    }
+
     async fn get_changeset(&self, id: &ChangesetId) -> Result<Option<Changeset>> {
         self.plan
             .run(Op::GetChangeset, self.inner.get_changeset(id), |_, v| v)
