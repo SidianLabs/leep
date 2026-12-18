@@ -2232,8 +2232,11 @@ new response header `Leep-Refused: <reason>`.
   [Land admission](#land-admission-additive-header-value-adr-0060)) and
   `body-budget` (the in-flight body budget's `503`, `--max-inflight-bytes`)
   and `note-lock` (a note write or report that waited 2 s for another of
-  the same principal, ADR 0098) and `events` (a waiting `GET /v1/events`
-  past its waiter caps, ADR 0099).
+  the same principal, or for the note's row held by another write, ADR
+  0098) and `events` (a waiting `GET /v1/events`
+  past its waiter caps, ADR 0099) and `events-lock` (a `GET /v1/events`
+  whose read of the events' bounds waited 2 s for the store's events lock,
+  ADR 0099).
   Clients should treat any value as "refused before any work" and must
   not depend on the list being closed.
 - A follower that relays a forwarded land's answer (ADR 0056) copies

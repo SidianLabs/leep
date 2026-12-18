@@ -78,6 +78,10 @@ pub(crate) struct LazyTrees {
     depths: Mutex<TwoGen<ChangesetId, u32>>,
     /// Derivations made, for tests and the metric.
     pub(crate) derivations: std::sync::atomic::AtomicU64,
+    /// [`Repo::forget_before_tree_read`] for this handle and its clones
+    /// alone, from the moment a test sets it (after its setup).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) forget_always: std::sync::atomic::AtomicBool,
 }
 
 impl Default for LazyTrees {
@@ -95,6 +99,8 @@ impl LazyTrees {
             node_origins: Mutex::new(TwoGen::new(entries)),
             depths: Mutex::new(TwoGen::new(entries)),
             derivations: Default::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            forget_always: Default::default(),
         }
     }
 
@@ -470,7 +476,7 @@ impl Repo {
 
     /// Empty the tree node caches and what is known of unstored trees, as
     /// other work on a busy server does in time.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn forget_lazy_trees(&self) {
         self.lazy.nodes.clear();
         self.nodes.clear();
@@ -480,6 +486,47 @@ impl Repo {
             m.new.clear();
             m.old.clear();
         }
+    }
+
+    /// With `LEEP_TEST_FORGET_LAZY_TREES=1`, [`Repo::forget_lazy_trees`]
+    /// before every tree read from the store: a read of a tree its walk
+    /// cannot derive (one outside [`Repo::reading_under`]'s changesets)
+    /// then fails in any test that reaches it, not once the caches of a
+    /// busy server happen to drop the right entry.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) fn forget_before_tree_read(&self) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = ON.get_or_init(|| {
+            std::env::var_os("LEEP_TEST_FORGET_LAZY_TREES").is_some_and(|v| v != "0")
+        });
+        if *on
+            || self
+                .lazy
+                .forget_always
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.forget_lazy_trees();
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    #[inline(always)]
+    pub(crate) fn forget_before_tree_read(&self) {}
+
+    /// The error for a tree node nothing could read or derive (a 500,
+    /// [`Error::missing_tree`]). Under
+    /// `LEEP_TEST_FORGET_LAZY_TREES`, also prints the walk's changesets and
+    /// where it was read, which names the read that needs a wider scope.
+    pub(crate) fn tree_missing(tree: Hash) -> Error {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if std::env::var_os("LEEP_TEST_FORGET_LAZY_TREES").is_some_and(|v| v != "0") {
+            eprintln!(
+                "LAZY-SWEEP missing tree {tree} under {:?}\n{}",
+                Self::walk_scope(),
+                std::backtrace::Backtrace::force_capture()
+            );
+        }
+        Error::missing_tree(tree)
     }
 
     /// The nodes among `trees` known not to be stored, so not worth asking

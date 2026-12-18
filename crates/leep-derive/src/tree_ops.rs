@@ -81,7 +81,7 @@ impl Reads<'_> {
                 }
                 repo.read_tree_stored_opt(tree)
                     .await?
-                    .ok_or_else(|| Error::missing_tree(tree))
+                    .ok_or_else(|| Repo::tree_missing(tree))
             }
         }
     }
