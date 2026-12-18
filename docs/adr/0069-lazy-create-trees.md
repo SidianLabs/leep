@@ -260,21 +260,36 @@ inside the task.
   optional anyway. A test build with the check below on fails instead, so
   that a predecessor read under the wrong list is not hidden behind the
   fallback.
-
-Not yet under the rule, each on its own change: GC mark, the repack's
-pack-order walk, retention's content liveness and search backfill, and
-verify's git tree ids and trigram rows (sites 10 and 12 to 14); and
-`gc-unreachable`'s report. The changeset sweep (site 11) reads only to
-store a changeset's tree, under that changeset.
+- Maintenance reads under what it walks. GC mark walks each stored
+  changeset's tree under that changeset; the roots of deleted changesets
+  it still keeps live read under no changeset, as before, and a node gone
+  there is tolerated. The repack's pack-order walk reads each changeset
+  under it and its first parent. Retention's content liveness first reads
+  from the caches alone (under no changeset) and retries what they miss
+  under the head that owns it, as it already did; its new heads and its
+  search backfill read under the heads they walk. `gc-unreachable`'s
+  report reads each page's nodes under the page's changesets, their first
+  parents and copies, so a lost node can cost a derivation per page
+  rather than per node. Rows keyed by a tree, not a changeset (verify's
+  trigram rows and git tree ids, and `repair rederive`'s trigram rows),
+  read under no changeset: a node they cannot reach is reported as
+  recoverable, never derived from a guess at its holder.
+- A backup of lazy trees restores whole. A test takes one of lazy history
+  (a stack past `MAX_LAZY_DEPTH`, a merge, an unreachable changeset) while
+  gc runs between its halves, restores it, and has a cold handle list
+  every file of every changeset and read each content blob, with the
+  caches emptied before every read and unscoped reads refused, with lazy
+  creation by the handle's setting and forced.
 
 In a test build, `LEEP_TEST_REQUIRE_SCOPE=1` (or a handle's
 `require_scope`) makes a node answered from the lazy caches or derived
 while the task reads under no changeset an error, which names the read
 (and is printed, since through a server it is a bare 500). It needs no
 cache to be emptied at the right moment, so a test that reaches such a
-read fails at once. It stays off by default until every place above reads
-under its changesets; `LEEP_TEST_FORGET_LAZY_TREES` empties the caches
-before every tree read, which shows a read under the wrong list. Few tests
+read fails at once. Every place above now reads under its changesets;
+the check stays off by default because test helpers still read under
+none. `LEEP_TEST_FORGET_LAZY_TREES` empties the caches before every tree
+read, which shows a read under the wrong list. Few tests
 create lazily, so `LEEP_TEST_LAZY_CREATE=1` makes every handle a test
 builds create lazily: with the check on, one run of a crate's tests names
 the unscoped reads it reaches. Tests of eager layouts and read counts fail

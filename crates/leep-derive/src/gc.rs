@@ -985,7 +985,8 @@ async fn mark(
                 }
             }
             if !known.contains(&root) {
-                walk_tree(repo, root, trust, check, &mut walked, &mut out).await?;
+                let walk = walk_tree(repo, root, trust, check, &mut walked, &mut out);
+                Repo::under(&[*id], Box::pin(walk)).await?;
             }
             out.push(id.0).await?;
         }
@@ -1000,7 +1001,10 @@ async fn mark(
             continue;
         }
         // Stopping at marked nodes is safe: a marked node is kept anyway.
-        match walk_tree(repo, *root, trust, trust, &mut walked, &mut out).await {
+        // The changeset is deleted: a node of its tree the caches lost is
+        // not derived again, and counts as gone.
+        let walk = walk_tree(repo, *root, trust, trust, &mut walked, &mut out);
+        match Repo::under_no_changeset(Box::pin(walk)).await {
             Ok(()) => {}
             // Already gone (an earlier full collect, before this tombstone's
             // fence was set): nothing of it is left to keep.

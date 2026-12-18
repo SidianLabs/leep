@@ -451,6 +451,16 @@ impl Repo {
         crate::derived::nested(RootTree::NAME, Box::pin(self.root_tree(id))).await
     }
 
+    /// Run `read`, a read of tree nodes for which no changeset is known (a
+    /// row keyed by a tree hash, say), as such: under an empty list, which
+    /// replaces any outer one. A node the lazy caches lost is then not
+    /// derived again and answers NotFound, which the caller must take as
+    /// gone (ADR 0069 section 5). Also the first, cache-only attempt of a
+    /// read that retries a miss under its changesets.
+    pub(crate) async fn under_no_changeset<F: std::future::Future>(read: F) -> F::Output {
+        Self::reading_under_scope(Arc::from([]), read).await
+    }
+
     /// Run `read`, a read of the trees of `ids`, under them: the rule of
     /// ADR 0069 that every read of an unstored tree names its changeset. Set
     /// where a changeset id is first turned into its root, and per step of

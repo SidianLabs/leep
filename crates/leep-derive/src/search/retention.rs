@@ -624,7 +624,7 @@ impl Repo {
         owner: &HashMap<Hash, u32>,
         owners: &[ChangesetId],
     ) -> Result<Vec<Arc<TreeNode>>> {
-        match self.read_trees_shared(chunk).await {
+        match Repo::under_no_changeset(self.read_trees_shared(chunk)).await {
             Err(Error::NotFound(_)) => {}
             read => return read,
         }
@@ -1012,7 +1012,9 @@ impl Repo {
         while !level.is_empty() {
             let mut next = Vec::new();
             for chunk in level.chunks(TREE_BATCH) {
-                for node in self.read_trees_shared(chunk).await? {
+                // Under the heads walked: each node is in one of their trees.
+                let read = Repo::under(&todo, self.read_trees_shared(chunk));
+                for node in read.await? {
                     for entry in node.entries.values() {
                         match *entry {
                             TreeEntry::Dir { tree } => {
@@ -1129,7 +1131,9 @@ impl Repo {
             let mut this_level = Vec::new();
             let mut next = Vec::new();
             for chunk in level.chunks(TREE_BATCH) {
-                let nodes = self.read_trees_shared(chunk).await?;
+                // Every node walked is in a current head's tree: read, and
+                // derive filters, under the heads (ADR 0069).
+                let nodes = Repo::under(&heads, self.read_trees_shared(chunk)).await?;
                 let mut lacking: Vec<Hash> = chunk
                     .iter()
                     .filter(|t| missing_roots.contains(t))
@@ -1176,7 +1180,8 @@ impl Repo {
                         complete = false;
                         continue;
                     }
-                    if let Err(e) = deriver.derive_filter(tree, head_of.get(&tree), c).await {
+                    let derive = deriver.derive_filter(tree, head_of.get(&tree), c);
+                    if let Err(e) = Repo::under(&heads, derive).await {
                         // A lost lease stops the pass rather than failing
                         // every directory below.
                         check()?;

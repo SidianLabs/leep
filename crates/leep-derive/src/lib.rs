@@ -117,6 +117,8 @@ mod path_page_tests;
 #[cfg(test)]
 mod rebase_onto_tests;
 #[cfg(test)]
+mod scope_maint_tests;
+#[cfg(test)]
 mod scope_tests;
 #[cfg(test)]
 mod sessions_equivalence_tests;

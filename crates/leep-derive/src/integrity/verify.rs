@@ -1026,7 +1026,10 @@ impl Verifier<'_> {
         let mut memo = TreeRowMemo::new();
         while let Some(page) = scan.next(&*meta).await? {
             for (key, value) in page {
-                let expected = match self.shadow.recompute_tree_row(key, &mut memo).await {
+                // Keyed by a tree, not a changeset: a node the caches lost
+                // is not derived again, and the row is skipped as gone.
+                let recompute = self.shadow.recompute_tree_row(key, &mut memo);
+                let expected = match Repo::under_no_changeset(recompute).await {
                     Ok(v) => v,
                     Err(e) if recoverable(&e) => {
                         // The node may have been collected, or is damaged and
@@ -1102,7 +1105,8 @@ impl Verifier<'_> {
         let mut scan = RowScan::new(kind, self.opts.full, self.opts.sample);
         while let Some(page) = scan.next(&*meta).await? {
             for (key, value) in page {
-                let expected = match self.shadow.expected_git_tree_id(key).await {
+                let id = self.shadow.expected_git_tree_id(key);
+                let expected = match Repo::under_no_changeset(id).await {
                     Ok(Some(oid)) => Bytes::copy_from_slice(oid.as_bytes()),
                     Ok(None) => {
                         self.kstats(kind).skipped += 1;
