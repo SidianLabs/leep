@@ -772,31 +772,44 @@ async fn a_changeset_stored_again_during_the_tombstone_pass_keeps_its_rows() {
                 let content = repo.put_blob(body).await.unwrap();
                 let onto = cs(vec![base], "onto", content);
                 let onto = repo.create_changeset_by(onto, Some("w")).await.unwrap();
+                // `made` is a squash of `tip` (ADR 0129): its row and its
+                // copy's are written with them too.
+                let tip = Changeset {
+                    author: "tip".into(),
+                    ..cs(vec![base], "made", content)
+                };
+                let tip = repo.create_changeset(tip).await.unwrap();
                 let made = cs(vec![base], "made", content);
-                let made = repo.create_changeset_by(made, Some("w")).await.unwrap();
+                let (made, _) = repo.create_squash(made, tip, Some("w")).await.unwrap();
                 match repo.rebase(made, onto).await.unwrap() {
-                    leep_core::api::RebaseResponse::Rebased { id } => (made, id),
+                    leep_core::api::RebaseResponse::Rebased { id } => (made, id, tip),
                     r => panic!("{r:?}"),
                 }
             }
         }
     };
-    let (made, copy) = post().await;
+    let (made, copy, tip) = post().await;
     let rows = || async {
         let by = w.clean.created_by(made).await.unwrap().map(|c| c.principal);
-        (by, w.clean.rebased_origin(copy).await.unwrap())
+        let squash = |row: Option<leep_core::squash_of::SquashOf>| row.map(|r| r.tip);
+        (
+            by,
+            w.clean.rebased_origin(copy).await.unwrap(),
+            squash(w.clean.squash_of(made).await.unwrap()),
+            squash(w.clean.squash_of(copy).await.unwrap()),
+        )
     };
-    let written = (Some("w".to_string()), Some(made));
+    let written = (Some("w".to_string()), Some(made), Some(tip), Some(tip));
     assert_eq!(rows().await, written);
     let t = later();
     sweep(&w.clean, &opts(), t).await;
     assert!(!stored(&w, made).await && !stored(&w, copy).await);
-    assert_eq!(rows().await, (None, None));
+    assert_eq!(rows().await, (None, None, None, None));
 
     let meta = Arc::new(BeforeRowDelete {
         inner: w.meta.clone(),
         meanwhile: std::sync::Mutex::new(Some(Box::pin(async move {
-            assert_eq!(post().await, (made, copy));
+            assert_eq!(post().await, (made, copy, tip));
         }))),
     });
     let repo = w.clean.with_stores(w.blobs.clone(), meta.clone());

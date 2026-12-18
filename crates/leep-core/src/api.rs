@@ -13,7 +13,7 @@
 //! | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
 //! | POST | `/v1/blobs/missing` | [`MissingBlobsRequest`] | [`MissingBlobsResponse`]; 400 if over [`MAX_MISSING_BLOBS`] hashes |
 //! | POST | `/v1/blobs/batch` | [`BlobBatchRequest`] | many blobs in one `application/octet-stream` answer, framed as docs/FORMATS.md, "Batched blob download", says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap [`MAX_BLOB_BATCH_BYTES`]) unless it is the first; 400 if over [`MAX_BLOB_BATCH`] hashes; advertised as [`FEATURE_BLOB_BATCH`]; a query, so a read token may call it (ADR 0111) |
-//! | POST | `/v1/changesets` | [`Changeset`] | [`CreateChangesetResponse`] (with `notices` for the creator's session, ADR 0096) |
+//! | POST | `/v1/changesets?squash_of=T` | [`Changeset`] | [`CreateChangesetResponse`] (with `notices` for the creator's session, ADR 0096). `squash_of` (optional, [`CreateChangesetQuery`]) claims the changeset is a squash of `T`: one parent P, `T`'s tree, P in `T`'s history. A claim that fails, or whose list of held changesets would pass [`crate::squash_of::MAX_SQUASH_HOLDS`], is 400 and stores nothing; one that holds is kept in a `squash-of-v1` row written only if this write inserts the changeset, and named in `squash_of` (ADR 0129) |
 //! | GET  | `/v1/changesets/{id}` | – | [`ChangesetInfo`] (`id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`; the answer then carries [`RESOLVED_HEADER`]; ADR 0082) |
 //! | GET  | `/v1/resolve/{rev}` | – | [`ResolveResponse`] (`rev` = ref name, full 64-hex id or short tag name, optionally followed by `~N` / `^N` steps; 404 if a step walks past a root, 400 if the suffix is malformed or uses `@{...}`; ADR 0064) |
 //! | GET  | `/v1/resolve-prefix/{prefix}` | – | [`ResolvePrefixResponse`] (the one changeset whose id starts with `prefix`, 4 to 64 hex digits in any case; 404 if none; 400 [`AmbiguousPrefixResponse`] listing up to 10 `candidates` if several; 400 if the prefix is shorter than 4 digits, longer than 64 or not hex; ADR 0035) |
@@ -917,6 +917,20 @@ pub struct CreateChangesetResponse {
     /// there are none, from older servers and with `--notices off`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<Notice>,
+    /// The tip the stored changeset is recorded as a squash of, when the
+    /// request claimed one (ADR 0129): the claim's own, or the one recorded
+    /// when the same changeset was stored before. Absent without a claim,
+    /// and from servers that do not know claims, which ignore them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squash_of: Option<ChangesetId>,
+}
+
+/// Query of `POST /v1/changesets`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateChangesetQuery {
+    /// Claims the changeset is a squash of this tip (ADR 0129).
+    #[serde(default)]
+    pub squash_of: Option<ChangesetId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

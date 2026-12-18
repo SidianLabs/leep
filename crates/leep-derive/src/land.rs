@@ -21,6 +21,7 @@ use tokio::sync::oneshot;
 use crate::changeset_gc::RescueBy;
 use crate::land_fast::{ConflictPolicy, Lookup, WriteMap};
 use crate::land_stage::Staging;
+use crate::squash_of::StackSquashes;
 use crate::text_merge::MergeWork;
 use crate::Repo;
 
@@ -2277,6 +2278,7 @@ impl Repo {
         self.note_lookup(stack[0], Lookup::Hit);
         let mut onto = head;
         let mut pairs = Vec::with_capacity(stack.len());
+        let mut squashes = StackSquashes::new(stack);
         for (&id, c) in stack.iter().zip(members).rev() {
             deadline.check()?;
             let parent = c.parents[0];
@@ -2289,7 +2291,8 @@ impl Repo {
             self.rescue_changesets(&[id, onto], RescueBy::Create)
                 .await?;
             let changes = self.effective_changes(parent, &c.changes).await?;
-            let copy = self.rebased_copy(id, onto, changes).await?;
+            let squash = squashes.get(self, id).await?;
+            let copy = self.rebased_copy(id, onto, changes, squash).await?;
             pairs.push((id, copy));
             onto = copy;
         }
@@ -2350,9 +2353,13 @@ impl Repo {
         }
         let mut onto = head;
         let mut pairs = Vec::with_capacity(stack.len());
+        let mut squashes = StackSquashes::new(stack);
         for &id in stack.iter().rev() {
             deadline.check()?;
-            match self.rebase_as(id, onto, policy, &work).await? {
+            match self
+                .rebase_in(id, onto, policy, &work, &mut squashes)
+                .await?
+            {
                 RebaseResponse::Rebased { id: copy } => {
                     pairs.push((id, copy));
                     onto = copy;
@@ -2364,7 +2371,8 @@ impl Repo {
                         // as a whole merges cleanly (`head` already has what
                         // the stack ends with). Land the stack as one copy of
                         // `cs`; an empty change is a legitimate copy.
-                        let copy = self.rebased_copy(cs, head, m.changes).await?;
+                        let squash = squashes.get(self, cs).await?;
+                        let copy = self.rebased_copy(cs, head, m.changes, squash).await?;
                         return Ok(Ok(vec![(cs, copy)]));
                     }
                     debug_assert!(!m.conflicts.is_empty());
