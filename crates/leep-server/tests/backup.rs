@@ -492,11 +492,14 @@ async fn a_recorded_pass_does_not_hide_a_blob_lost_since() {
 
 #[test]
 fn the_pool_has_one_name_wherever_the_backup_is() {
-    let snap = Path::new("/b/leep/snapshots/x");
-    for url in ["file:///b/leep/blobs", "file:///b/leep/blobs/"] {
-        assert_eq!(backup::blobs_location(snap, url), backup::POOL_LOCATION);
+    // Built with the platform's separator, as the backup builds its own.
+    let out = Path::new("/b/leep");
+    let snap = out.join("snapshots").join("x");
+    let pool = format!("file://{}", out.join("blobs").display());
+    for url in [pool.clone(), format!("{pool}/")] {
+        assert_eq!(backup::blobs_location(&snap, &url), backup::POOL_LOCATION);
     }
-    assert_eq!(backup::blobs_location(snap, "s3://b/p/"), "s3://b/p");
+    assert_eq!(backup::blobs_location(&snap, "s3://b/p/"), "s3://b/p");
 }
 
 fn metric(file: &Path, name: &str) -> Option<String> {

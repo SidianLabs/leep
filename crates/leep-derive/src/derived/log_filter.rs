@@ -28,7 +28,7 @@ use leep_core::{Changeset, ChangesetId, DerivedRow, Error, Hash, Result};
 
 use super::{derive, DerivedKind};
 use crate::ancestry::Reader;
-use crate::repo::{ByKey, CacheScale, SizedCache};
+use crate::repo::{ByKey, CacheScale, CacheUsage, SizedCache};
 use crate::Repo;
 
 /// Per-changeset kind; see the module docs.
@@ -386,6 +386,14 @@ impl LogFilterCaches {
             fps: SizedCache::scaled(s),
             ..Default::default()
         }
+    }
+
+    pub(crate) fn usage(&self) -> [CacheUsage; 3] {
+        [
+            self.rows.usage("log-filter-rows"),
+            self.names.usage("log-filter-names"),
+            self.fps.usage("log-filter-fingerprints"),
+        ]
     }
 
     fn side_budget(&self) -> usize {

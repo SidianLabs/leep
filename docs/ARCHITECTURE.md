@@ -224,7 +224,8 @@ way.
 | `generation` | `1 + max(parents)`; roots = 1; a row, or a value in a derived segment (ADR 0105) | log ordering, ancestry |
 | `skiplist` | power-of-two first-parent ancestors; a row, or a value in a derived segment (ADR 0104) | `is_ancestor`, `merge_base` |
 | `signature-v1` / `rebased-origin-v1` | attestations and server rebase links, keyed per (changeset, key) and per copy; not pure functions of the changeset, so written by `put_signature` and `rebase` rather than derived | signed-changeset listing and the land policy |
-| `review-v1` | review verdicts, keyed per (changeset, reviewer name) (`Hash::of_object("review", id‖name)`); attestations written by `put_review`, last write wins, listed with one lookup per reviewer (write tokens without `"review": false`) | review listing and the review land policy |
+| `review-v1` | review verdicts, keyed per (changeset, reviewer name) (`Hash::of_object("review", id‖name)`); attestations written by `put_review`, last write wins, each with its `review-by-changeset-v1` row in the same write | review listing and the review land policy |
+| `review-by-changeset-v1` / `review-by-changeset-complete-v1` | which reviewers reviewed a changeset, the rows of one changeset being neighbours (`ReviewRef`), and the marker that no review lacks its row; written by `put_review` and `leep-server index-reviews` (ADR 0128) | the review service: with the marker one range read per changeset names its reviewers, without it every possible reviewer is looked up |
 | `review-source-v1` | which token posted a review for a named principal and the `source` it gave (`ReviewSource { via, source, timestamp }`), keyed as `review-v1` is; written by `put_review_source` beside the review (ADR 0063) | `source` and `via` in review listing, the audit trail |
 | `delegated-reviewer-v1` | a delegated identity that posted a review here (`DelegatedReviewer { name, expires, jti }`), keyed by a hash of its name; written by `note_delegated_reviewer` when its verdict is stored, keeping the later expiry, and removed after the token expired (ADR 0119) | the review service's list of delegated reviewers whose verdicts it reads |
 | `delegated-reviewer-ancestors-v1` | the ids of the tokens above a delegated reviewer's token (`DelegatedAncestors { jti, expires, ancestors }`), keyed by a hash of that token's id; written just before its `delegated-reviewer-v1` row, and removed after the token expired (ADR 0119) | the review service, so that revoking a token by id reaches verdicts held under a token below it |
@@ -267,6 +268,12 @@ database first, exactly as before (a row wins), then for a miss the
 in-memory indexes of the live segments, newest first, reading a manifest
 older than 60 s again before a miss is declared (with the miss, or in the
 same `get_derived_kinds` call, so statements per operation do not change).
+Those indexes are searched through one merged index per family
+(`derived_segments::merged`, in memory only): the few segments published
+since the last fold, then levelled runs of 16-byte entries, the newest
+copy chosen by each segment's place in the manifest, so a lookup costs
+about the same at 10,000 segments as at 10 and a publish about the new
+segment's size, amortized (PERFORMANCE.md, "Merged segment index").
 A background compactor in the server (`--derived-segments off|build|retire`,
 default `build`) seals rows no live segment holds once 1,024 changesets are
 unsealed (or 64 after 10 quiet minutes), merges segments by tiers of four
@@ -1730,8 +1737,9 @@ Performance is guarded by counts rather than wall time
 store calls, and of calls in flight at once overall, per lane and per
 concurrent flow, checked in `cargo test` over memory stores
 (`leep-derive/src/budget_tests.rs`); a gain of more than 20% must be
-written into the budget. On pull requests a `perf` job runs the merge
-base's server and the change's in turn on one runner and fails on counts
+written into the budget. On pull requests and on each push to `main` a
+`perf` job runs the base's server (the merge base, or on `main` the head the push moved from) and
+the change's in turn on one runner and fails on counts
 (lands not admitted, 409s, CAS losses, shed reads, pool connections,
 statements per land) and on collapses of throughput or p99.
 

@@ -2285,6 +2285,7 @@ mod review {
 
     use async_trait::async_trait;
     use leep_core::review::{Review, Verdict};
+    use leep_core::review_index::Posted;
 
     use super::*;
     use crate::carry::CarryRule;
@@ -2799,13 +2800,13 @@ mod review {
         let c = commit(&r, &[], &[("a", Some("1\n"))], "c").await;
         let d = commit(&r, &[c], &[("a", Some("2\n"))], "d").await;
         assert_eq!(r.get_review(c, "alice").await.unwrap(), None);
-        r.put_review(c, &rev("alice", Verdict::Reject))
+        r.put_review(c, &rev("alice", Verdict::Reject), Posted::Listed)
             .await
             .unwrap();
-        r.put_review(c, &rev("bob", Verdict::Approve))
+        r.put_review(c, &rev("bob", Verdict::Approve), Posted::Listed)
             .await
             .unwrap();
-        r.put_review(c, &rev("alice", Verdict::Approve))
+        r.put_review(c, &rev("alice", Verdict::Approve), Posted::Listed)
             .await
             .unwrap();
         assert_eq!(
@@ -2820,7 +2821,9 @@ mod review {
         assert_eq!(r.get_review(d, "alice").await.unwrap(), None);
         assert_eq!(r.get_review(c, "carol").await.unwrap(), None);
         // Names that are prefixes of each other do not collide.
-        r.put_review(c, &rev("al", Verdict::Reject)).await.unwrap();
+        r.put_review(c, &rev("al", Verdict::Reject), Posted::Listed)
+            .await
+            .unwrap();
         assert_eq!(
             r.get_review(c, "alice").await.unwrap().unwrap().verdict,
             Verdict::Approve
@@ -2828,12 +2831,13 @@ mod review {
 
         let missing = ChangesetId(Hash::of_blob(b"nope"));
         assert!(matches!(
-            r.put_review(missing, &rev("alice", Verdict::Approve)).await,
+            r.put_review(missing, &rev("alice", Verdict::Approve), Posted::Listed)
+                .await,
             Err(Error::NotFound(_))
         ));
         let mut big = rev("alice", Verdict::Approve);
         big.comment = "x".repeat(leep_core::review::MAX_COMMENT_BYTES + 1);
-        assert!(is_invalid(r.put_review(c, &big).await));
+        assert!(is_invalid(r.put_review(c, &big, Posted::Listed).await));
     }
 
     /// Records what it was asked and refuses ids in `deny`.

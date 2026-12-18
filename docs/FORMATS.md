@@ -36,6 +36,8 @@ skill.
 | derived `generation` | — | `MetaStore.derived`, value = u64 (owned by leep-derive) |
 | derived `signature-v1` | — | `MetaStore.derived`, key = `Hash::of_object("signature", changeset_id ‖ key_id)`, value = postcard `Signature { key_id: String, public_key: [u8; 32], sig: [u8; 64] }` (`leep_core::signature`) |
 | derived `review-v1` | — | `MetaStore.derived`, key = `Hash::of_object("review", changeset_id ‖ reviewer name utf-8)`, value = postcard `Review { reviewer: String, verdict: Verdict, comment: String, timestamp: i64 }` (`leep_core::review`); `Verdict` is `Approve` (variant 0), `Reject` (variant 1) or `Withdrawn` (variant 2, ADR 0063; a policy reads it as no review) |
+| derived `review-by-changeset-v1` | — | `MetaStore.derived`, key = first 16 bytes of the changeset id ‖ first 16 bytes of the review's `review-v1` key, value = postcard `ReviewRef { changeset: ChangesetId, reviewer: String, review: Hash, posted: Posted }` (`leep_core::review_index`, ADR 0128): that the reviewer's `review-v1` row of the changeset exists. `review` is `Hash::of_object("review-row", value)` of that row's value when this one was written; with another hash `posted` says nothing about the stored review. `Posted` is `Unknown` (variant 0), `Listed` (variant 1, a tokens-file entry) or `Signed { jti: String, expires: i64, ancestors: Vec<String> }` (variant 2, a signed token: a login's, with no ancestors, or a delegated identity's; at most 8 ancestors, root first, more do not decode). Written in the same declared write as the review, before it, and by `index-reviews` for older reviews. Not judged by: a decision reads only who reviewed |
+| derived `review-by-changeset-complete-v1` | — | `MetaStore.derived`, one row, key = `Hash::of_object("review-index", "complete")`, value = postcard `Complete { orphans: Vec<Orphan { review_key: Hash, reviewer: String }> }`, at most 64 (more do not decode): every stored review has its `review-by-changeset-v1` row, but for the listed ones, whose changeset is not stored. Without it decisions look every reviewer up (ADR 0128). Written and removed by `index-reviews`; removed by `repair drop --kind review-by-changeset-v1` |
 | derived `review-source-v1` | — | `MetaStore.derived`, key as `review-v1` is, value = postcard `ReviewSource { via: String, source: String, timestamp: i64 }` (`leep_core::review`): the token that posted a review and its `source` string (ADR 0063); written before the review it describes, replaced by a later direct post |
 | derived `delegated-reviewer-v1` | — | `MetaStore.derived`, key = `Hash::of_object("delegated-reviewer", name)`, value = postcard `DelegatedReviewer { name: String, expires: i64, jti: String }` (`leep_core::review`): a delegated identity that posted a review with a token holding the `review` grant, that token's expiry and id (ADR 0119); a later post replaces it only with a later expiry, and it is removed once the token has been expired for a day |
 | derived `delegated-reviewer-ancestors-v1` | — | `MetaStore.derived`, key = `Hash::of_object("delegated-reviewer-ancestors", jti)`, value = postcard `DelegatedAncestors { jti: String, expires: i64, ancestors: Vec<String> }` (`leep_core::review`): the ids of the signed tokens above the token `jti`, root first, at most 8 (more do not decode), which posted a review (ADR 0119); written before the `delegated-reviewer-v1` row naming that `jti`, never changed, removed once the token has been expired for a day, and absent when there are none or when an older server stored the review. Older servers ignore the kind |
@@ -778,8 +780,10 @@ their ids compare.
 A `store_features` row names something the store's rows use that a reader
 must understand. Every binary that has the table reads it when it opens the
 store and refuses to start if a name is unknown to it. A tool records a
-feature before it writes the first row that needs it, and nothing removes
-one. Names so far:
+feature before it writes the first row that needs it. Nothing removes one,
+but for `review-by-changeset`: what that adds is derived from rows older
+versions still write in full, so `index-reviews --undo` can take it back.
+Names so far:
 
 | Name | Meaning | Recorded by |
 |---|---|---|
@@ -788,6 +792,7 @@ one. Names so far:
 | `derived-segments` | `skiplist` and `history-tree-v4` rows are being or have been deleted where a live derived segment holds their values, so a binary that reads only rows (and would derive whole histories again, and whose `gc` would delete live segments) must not run (ADR 0104) | a server in `--derived-segments retire`, before the first row it deletes |
 | `derived-segments-2` | rows of family `changeset-v2` (`generation`, `last_merge-v1`, `root_tree`, `log-filter-v1`) are being or have been deleted where a live derived segment holds their values, so an ADR 0104 binary (which reads only `changeset-v1` and whose `gc` would collect `changeset-v2` segments as orphans) must not run (ADR 0105) | a server in `--derived-segments retire`, before the first `changeset-v2` row it deletes |
 | `derived-segments-3` | rows of family `content-v1` (the code search rows `blob-trigrams-v2`, `tree-trigrams-v2` and their keyframes) are being or have been deleted where a live derived segment holds their values, so a binary of ADR 0105 or before (which reads no `content-v1` segment, and whose `gc` refuses the family's manifest row) must not run (ADR 0106) | a server in `--derived-segments retire`, before the first `content-v1` row it deletes |
+| `review-by-changeset` | decisions trust the `review-by-changeset-v1` rows to name every reviewer, so a binary that stores a review without one must not run (ADR 0128) | `index-reviews`, before it sets the write guard (below) |
 
 Binaries from before migration 0004 do not read the table.
 
@@ -796,7 +801,8 @@ Binaries from before migration 0004 do not read the table.
 A store can refuse rows of a derived kind from a server that does not know the
 kind's rules, also from one that is already running. The kinds that can have a
 guard are `leep_core::store::GUARDED_KINDS`; today that is `review-v1`, under
-the name `review_index`. Nothing sets a guard yet. No migration ever does.
+the name `review_index`. `index-reviews` sets it and its `--undo` removes it. No
+migration ever does.
 
 | Backend | Objects | Who passes |
 |---|---|---|
@@ -806,7 +812,9 @@ the name `review_index`. Nothing sets a guard yet. No migration ever does.
 Reads and deletes pass on both. The triggers are made and removed at run time,
 not by a migration, so they are not part of the schema version (ADR 0023): a
 migration would raise the version and shut out the older servers the guard is
-meant to work beside until they stop. A snapshot does not hold a guard.
+meant to work beside until they stop. A snapshot and a restored store have the
+guard if the feature `review-by-changeset` is among their rows, and not
+otherwise.
 
 ### Schema versioning (ADR 0023)
 
@@ -2229,7 +2237,8 @@ new response header `Leep-Refused: <reason>`.
   [Land admission](#land-admission-additive-header-value-adr-0060)) and
   `body-budget` (the in-flight body budget's `503`, `--max-inflight-bytes`)
   and `note-lock` (a note write or report that waited 2 s for another of
-  the same principal, ADR 0098) and `events` (a waiting `GET /v1/events`
+  the same principal, or for the note's row held by another write, ADR
+  0098) and `events` (a waiting `GET /v1/events`
   past its waiter caps, ADR 0099).
   Clients should treat any value as "refused before any work" and must
   not depend on the list being closed.
@@ -2390,6 +2399,22 @@ It is a JSON object:
 
 Every key but `original_base` and `original_ref` may be absent and defaults
 to empty, so later CLIs can add keys the same way.
+
+## Private checkout mark (new client file, no server change)
+
+`leep private on` writes `.leep/private.json`; `leep private off` removes
+it. While anything is at that path (in this checkout's `.leep` or in any
+directory above it), `leep` and the programs on its client refuse to send a
+request that writes (CLI.md, "A private checkout"). It is not an API and
+is never sent to the server; an older CLI ignores it. It is a JSON object:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `since` | integer | Unix seconds when it was set. |
+| `note` | string, optional | Why, in the setter's words; shown by `leep status`. |
+
+A file that does not parse, a link to nothing, or a `.leep` that cannot be
+searched still counts as set.
 
 ## Author settings (optional client config field, no server change)
 

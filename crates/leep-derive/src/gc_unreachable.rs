@@ -491,7 +491,7 @@ pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<Unreachabl
     for k in &reviewers {
         attested.extend(
             having_rows(repo, REVIEW_KIND, &cands, &g, |id| {
-                crate::reviews::storage_key(id, k)
+                leep_core::review::review_key(id, k)
             })
             .await?,
         );

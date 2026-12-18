@@ -17,7 +17,7 @@ command's options with examples for the common ones.
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
 | Coordinate | `work` (`start`), `session` (`start`, `update`, `end`, `show`), `who`, `note` (`add`, `list`, `show`, `retract`, `report`, `endorse`), `watch`, `context`, `whoami`, `env` (`show`, `set`, `unset`, `export`), `agent` |
-| Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config`, `cache` (`status`, `prune`), `completions`, `upgrade` |
+| Admin | `undo`, `auth` (`login`, `agent`, `status`, `logout`, `token`), `keygen`, `config`, `cache` (`status`, `prune`), `completions`, `upgrade`, `private` (`on`, `off`) |
 
 Global options, accepted by every command and listed only in `leep --help`:
 
@@ -861,6 +861,62 @@ land.require-ref` prints `{"require_ref": ..., "source": ...}`.
 Where a message or this page says to run `leep land` again, add the `--ref`
 you used. The setting is the `leep` command's own: the server and the MCP
 tools do not read it.
+
+## A private checkout
+
+Work that must not reach the server yet (a fix for a problem that is not
+public) is kept in a checkout marked private:
+
+```sh
+leep private on --note "until the release"   # mark this checkout
+leep private                                  # is it? `leep --json private`: {"private": true, "since": ..., "note": ...}
+leep private off                              # clear it once the work may be published
+```
+
+While the mark is set, every command that would write to the server refuses
+(exit 1) before it connects, and names where the mark is and `leep private
+off`: `commit`, `amend`, `stash` (push, `apply`, `pop`), `merge`, `rebase`,
+`cherry-pick` and `revert` (not their `--abort`), `land`, `sync` (not with
+`--no-rebase`), creating or deleting a branch or tag, `switch -c`, `undo`,
+review verdicts, `review request` and `cancel`, `checks post`, `session
+start`, `update` and `end`, `work start`, note writes, `agent spawn` and
+`revoke`, and an `auth login` or `auth agent` that has the server issue a
+token. `leep status` prints the mark first, and `leep --json status` has it
+as `private`: `{"since": ..., "note": ...}`, or `{"unreadable": "..."}`
+for a mark this version cannot read, which still guards.
+
+Behind that list, the client itself refuses any request that writes (any
+method but GET and HEAD, except the POSTs that only read, exactly as the
+server judges a write) while the process's current directory is in a marked
+checkout. It looks for the mark on each such request and on each retry; a
+redirect is followed only to the same address and is not checked again.
+This guards the programs built on Leep's client: `leep`, `leep-mcp`,
+`leep-git` and anything else that uses `leep_cli`'s `Client`,
+including one started before the mark was set. `leep-soak` has a client of
+its own and is not guarded; it writes only to the local server it starts.
+
+One exception keeps `cargo test` usable in a marked checkout: a write is let
+through when `CARGO_MANIFEST_DIR` is set (cargo sets it for tests and
+`cargo run`) and the server is on loopback (127.0.0.0/8, `::1` or
+`localhost`), which is where tests start their servers. The commands listed
+above still refuse. So a client program run by cargo inside a marked
+checkout can write to a server on this machine, including a tunnel or proxy
+listening on loopback that forwards elsewhere.
+
+Reads still work, and still send what they ask (a search term, a path, the
+context text) to the server. The mark is `.leep/private.json` (FORMATS.md);
+anything at that path counts, a file that cannot be read or a dangling link
+included, and a mark in any directory above guards too, so a `.leep` made
+inside a marked checkout does not lift it. `leep private off` removes the
+nearest mark and needs only the `.leep` directory, not a readable checkout.
+**It stops the programs above when they run inside the marked checkout;
+not one started elsewhere, and not another client**: a fresh `leep init`
+elsewhere, an older `leep`, `leep-soak` or any other tool is not stopped.
+`leep private on`, `off` and plain `leep private` each name the directory
+they marked, cleared or found marked, and `off` says when a mark further up
+still guards. A mark that cannot be checked (a `.leep` that cannot be
+searched) counts as set. It is the stopgap that
+private review refs (ADR 0130) replace.
 
 ## The base against the target ref
 
