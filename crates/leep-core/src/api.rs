@@ -137,7 +137,10 @@
 //! name the server allows (`--allow-host`); the probes are exempt.
 //!
 //! Errors are `{"error": "...", "code": "..."}` ([`ErrorResponse`]):
-//! `Error::Invalid` → 400, `Error::Policy` → 422, `Error::NotFound` → 404, CAS loss and
+//! `Error::Invalid` → 400, `Error::Policy` → 422, `Error::NotFound` → 404 (but a
+//! tree node missing below a changeset that exists → 500 `internal`, logged as a
+//! WARN under the `request_id`: damage or a lost read, not a missing changeset
+//! or path), CAS loss and
 //! `Error::Conflict` (e.g. a land that kept losing to concurrent lands) →
 //! 409, `Error::Indexing` → 503 with `Retry-After` and [`IndexingInfo`]
 //! (ADR 0058), anything else → 500, whose `error` is a generic message:
