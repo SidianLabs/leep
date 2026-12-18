@@ -135,7 +135,16 @@ mod tests {
             .ok()
             .filter(|u| !u.is_empty())
         else {
-            eprintln!("SKIPPED: postgres (set LEEP_TEST_POSTGRES_URL)");
+            // As `leep_meta::pg_test`, which this crate does not depend on.
+            assert!(
+                std::env::var_os("LEEP_TEST_REQUIRE_POSTGRES").is_none(),
+                "LEEP_TEST_REQUIRE_POSTGRES is set but LEEP_TEST_POSTGRES_URL is not"
+            );
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "SKIPPED: postgres (set LEEP_TEST_POSTGRES_URL) in leep_soak"
+            );
             return;
         };
         let reachable = |url: &str| exec(url, "SELECT 1".into()).is_ok();
