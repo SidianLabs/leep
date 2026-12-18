@@ -424,9 +424,10 @@ impl Repo {
             let chain = match self.unstored_chain(id).await {
                 Ok(chain) => chain,
                 // Not one that can hold it: the reader gets the NotFound for
-                // `tree` it got before there was this fallback. Logged, so a
-                // damaged store can be told from an ordinary miss. A failing
-                // store, or a tree that derives wrong, is reported.
+                // `tree` it got before there was this fallback. Logged, to
+                // show which changesets in scope were tried for the node and
+                // why each could not hold it. A failing store, or a tree that
+                // derives wrong, is reported.
                 Err(Error::NotFound(m)) => {
                     tracing::debug!(%id, %tree, error = %m, "walk scope: changeset cannot hold the node");
                     continue;

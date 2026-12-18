@@ -1227,7 +1227,7 @@ async fn a_merge_and_a_rebase_walk_unstored_trees_past_the_caches() {
 #[tokio::test]
 async fn verify_of_unstored_trees_past_the_caches_reports_no_damage() {
     use crate::integrity::{verify, Quiet, VerifyOptions};
-    let (blobs, r, base) = between_repo().await;
+    let (_blobs, r, base) = between_repo().await;
     let mut parent = base;
     for (i, path) in ["a/b/c/g", "a/k/m/o", "s/t/u/w"].iter().enumerate() {
         let body = format!("{i}\n");
@@ -1235,7 +1235,6 @@ async fn verify_of_unstored_trees_past_the_caches_reports_no_damage() {
         parent = r.create_changeset(c).await.unwrap();
     }
     r.meta().cas_ref("side", None, Some(parent)).await.unwrap();
-    let _ = blobs;
     let opts = VerifyOptions {
         full: true,
         ..VerifyOptions::default()
@@ -1278,6 +1277,8 @@ async fn the_retention_pass_looks_for_a_lost_node_under_its_own_head() {
     let got = r.content_live(None, Duration::ZERO, 0).await.unwrap();
     let derived = r.lazy_tree_derivations() - before;
     assert_eq!(got.live_count(), want);
-    eprintln!("{HEADS} heads: {derived} derivations");
+    // It did lose nodes and derive them, each under its own head (all
+    // heads at once made 135,451 derivations here).
+    assert!(derived >= HEADS as u64, "{derived} derivations");
     assert!(derived <= 4 * HEADS as u64, "{derived} derivations");
 }
