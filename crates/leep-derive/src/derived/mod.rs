@@ -490,18 +490,20 @@ struct Derived {
 }
 
 /// The error for a parent the range walk left outside as derived whose
-/// row is not there when its child is derived. Usually not damage: another
-/// process retired the row into a derived segment this process's view has
-/// not loaded yet, and a later try finds it. It keeps the word "missing",
-/// which verify reads as a missing row.
+/// row is not there when its child is derived. It may not be damage: the
+/// row may sit in a segment this process's view has not loaded, and the
+/// finding may clear on a later try. It keeps the word "missing", which
+/// verify reads as a missing row; verify's recompute reaches this too.
 fn outside_parent_missing(kind: &str, parent: ChangesetId, child: ChangesetId) -> Error {
     Error::Storage(format!(
         "{kind} missing for {parent}, a parent of {child}: the walk took it as derived, but its \
          row is in neither the store nor the derived segments this process has loaded. Another \
-         process may have moved it into a segment this one has not seen yet (its view refreshes \
-         every {}s), and a later try then finds it; if it stays missing, `leep-server verify` \
-         names the row and `leep-server repair` derives it again",
-        crate::derived_segments::view::REFRESH.as_secs()
+         process may have moved it into a segment this one has not loaded yet (the view re-reads \
+         its segments on a miss, at most once every {secs}s), or a read of its segment may have \
+         failed and left that segment out of the view for {secs}s; a later try may then find it. \
+         If it stays missing, `leep-server verify` names the row and `leep-server repair \
+         rederive --kind {kind}` derives it again",
+        secs = crate::derived_segments::view::REFRESH.as_secs()
     ))
 }
 
