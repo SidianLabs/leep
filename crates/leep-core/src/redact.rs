@@ -3,34 +3,62 @@
 //! or its query (`?password=...`), and an error reaches a terminal, a CI log
 //! or a bug report.
 
-/// `s` with its userinfo replaced by `***@`, each query value by `***`
-/// (keys kept, so `?sslmode=***` still says which option was wrong) and
+/// `s` with its userinfo replaced by `***@`, each query value by `***` and
 /// its fragment by `#***`.
 ///
-/// The URLs this is for are often malformed, with a raw `/`, `?`, `#` or
-/// `@` in the password, so the userinfo is taken to end at the *last* `@`
-/// after the scheme, wherever it is; only a `/` straight after the scheme
-/// (`file:///...`, an empty authority) means there is none. When a `?` or
-/// `#` comes before that `@`, everything after the scheme is replaced. That
-/// redacts too much when a path or query holds an `@` (`https://h/a@b`
-/// becomes `https://***@b`): a nuisance, where too little would print a
-/// password.
-/// The scheme is looked for only at the front, so a `://` inside a query
-/// does not count. Text without a scheme is read the same way.
+/// The URLs this is for are often malformed, with a raw `/`, `?`, `#`, `@`
+/// or space in the password, so the rules lean to redacting too much:
+///
+/// - The scheme counts only at the front. A scheme-less `//` starts an
+///   authority too.
+/// - The userinfo runs to the *last* `@` after the scheme, wherever it is.
+///   Only a `/` straight after the scheme (`file:///...`, an empty
+///   authority) means there is none. So `https://h/a@b` becomes
+///   `https://***@b`.
+/// - When a `?` or `#` comes before that `@`, everything after the scheme
+///   becomes `***`: either the password holds one, or the `@` is in a query
+///   value, and what follows may be part of a secret.
+/// - With no `@`, an authority `name:rest` whose `rest` is not a port is
+///   userinfo that lost its `@`; everything after the colon becomes `***`.
+/// - Query keys are kept (`?sslmode=***`) so a message still says which
+///   option was wrong. A secret put in key position (`?hunter2=1`) stays,
+///   unless it holds a character no option name has.
 pub fn url(s: &str) -> String {
-    let start = scheme_len(s);
+    scrub(s, "***@")
+}
+
+/// `s` with its userinfo removed (not masked) and query values and
+/// fragment masked as in [`url`]: for output a caller may pass back as a
+/// server address, which still works wherever the credential is not in the
+/// URL.
+pub fn without_credentials(s: &str) -> String {
+    scrub(s, "")
+}
+
+fn scrub(s: &str, mark: &str) -> String {
+    let start = match scheme_len(s) {
+        0 if s.starts_with("//") => 2,
+        n => n,
+    };
     let (head, rest) = s.split_at(start);
     let mut out = head.to_string();
     let rest = match rest.rfind('@').filter(|_| !rest.starts_with('/')) {
-        // A `?` or `#` before it: a password holding one, or an `@` in a
-        // query value. Either way what follows may be part of a secret.
         Some(at) if rest[..at].contains(['?', '#']) => {
             out.push_str("***");
             return out;
         }
         Some(at) => {
-            out.push_str("***@");
+            out.push_str(mark);
             &rest[at + 1..]
+        }
+        None if start > 0 => {
+            let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+            if let Some(colon) = lost_userinfo(authority) {
+                out.push_str(&rest[..=colon]);
+                out.push_str("***");
+                return out;
+            }
+            rest
         }
         None => rest,
     };
@@ -62,33 +90,71 @@ pub fn url(s: &str) -> String {
     out
 }
 
-/// `text` (an error message, say) with [`url`] applied to every URL in it:
-/// each `scheme://` and what follows up to whitespace, a quote or a
-/// bracket.
+/// The colon of an authority with no `@` that reads `name:secret`: a colon
+/// not followed by a port alone. `host`, `host:5432`, `[::1]` and
+/// `[::1]:5432` are hosts.
+fn lost_userinfo(authority: &str) -> Option<usize> {
+    let host_end = match authority.strip_prefix('[') {
+        Some(v6) => v6.find(']')? + 2,
+        None => 0,
+    };
+    let colon = host_end + authority[host_end..].find(':')?;
+    let port = &authority[colon + 1..];
+    (!port.bytes().all(|b| b.is_ascii_digit())).then_some(colon)
+}
+
+/// Closing punctuation that may follow a URL in a sentence.
+const AFTER_URL: &[char] = &['"', '\'', '`', ')', ']', '}', '>', ',', '.', ';', ':', '!'];
+
+/// `text` (an error message, say) with [`url`] applied to every URL in it.
+///
+/// A URL runs from its scheme to the next whitespace, less closing
+/// punctuation after its last `@` (a quote or bracket before it stays
+/// inside, as part of a password). A space in a password cannot be told
+/// from the end of the URL, so when the rest of the line holds an `@`
+/// before another `://`, the URL runs on to the whitespace after it. A
+/// space in a query value, or in a password whose `@` was lost, still ends
+/// the URL, and what follows it is printed.
 pub fn text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("://") {
         let start = rest[..i]
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .map_or(0, |j| j + 1);
-        let end = rest[i..]
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '`')
-            })
-            .map_or(rest.len(), |j| i + j);
-        out.push_str(&rest[..start]);
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !is_scheme_char(c))
+            .map_or(0, |(j, c)| j + c.len_utf8());
         if start == i {
             // No scheme before it: not a URL.
-            out.push_str(&rest[i..i + 3]);
+            out.push_str(&rest[..i + 3]);
             rest = &rest[i + 3..];
             continue;
         }
-        out.push_str(&url(&rest[start..end]));
+        let whitespace_after = |from: usize| {
+            rest[from..]
+                .find(char::is_whitespace)
+                .map_or(rest.len(), |j| from + j)
+        };
+        let mut end = whitespace_after(i);
+        let line = &rest[end..rest[end..].find('\n').map_or(rest.len(), |j| end + j)];
+        let line = &line[..line.find("://").unwrap_or(line.len())];
+        if let Some(at) = line.rfind('@') {
+            end = whitespace_after(end + at);
+        }
+        let token = &rest[start..end];
+        let after_at = token.rfind('@').map_or(0, |a| a + 1);
+        let core = after_at + token[after_at..].trim_end_matches(AFTER_URL).len();
+        out.push_str(&rest[..start]);
+        out.push_str(&url(&token[..core]));
+        out.push_str(&token[core..]);
         rest = &rest[end..];
     }
     out.push_str(rest);
     out
+}
+
+fn is_scheme_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
 }
 
 /// The length of `scheme://` at the front of `s` (RFC 3986: a letter, then
@@ -98,11 +164,7 @@ fn scheme_len(s: &str) -> usize {
         return 0;
     };
     let scheme = &s[..colon];
-    let ok = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    if ok {
+    if scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.chars().all(is_scheme_char) {
         colon + 3
     } else {
         0
@@ -120,7 +182,7 @@ fn is_key(k: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{text, url};
+    use super::{text, url, without_credentials};
 
     #[test]
     fn credentials_are_removed_and_the_rest_kept() {
@@ -144,8 +206,18 @@ mod tests {
                 "postgres://leep:S@SENTINEL@db/leep",
                 "postgres://***@db/leep",
             ),
+            (
+                "postgres://leep:SEN TINEL@db/leep",
+                "postgres://***@db/leep",
+            ),
             ("u:SENTINEL@h/db?x=http://y", "***@h/db?x=***"),
             ("u:SENTINEL@h:5432/db", "***@h:5432/db"),
+            ("//leep:SENTINEL@h/db", "//***@h/db"),
+            ("postgres://leep:SENTINEL/db", "postgres://leep:***"),
+            ("postgres://leep:SENTINEL", "postgres://leep:***"),
+            ("postgres://h:5432/db", "postgres://h:5432/db"),
+            ("postgres://[::1]:5432/db", "postgres://[::1]:5432/db"),
+            ("postgres://[::1]:SENTINEL/db", "postgres://[::1]:***"),
             ("s3://bucket?endpoint=http://u:SENTINEL@m:9000", "s3://***"),
             ("postgres://h/db?password=SEN@TINEL", "postgres://***"),
             ("mysql://u:p@ss:SENTINEL@h/db", "mysql://***@h/db"),
@@ -158,6 +230,7 @@ mod tests {
                 "file:///var/lib/leep@2/blobs",
                 "file:///var/lib/leep@2/blobs",
             ),
+            ("/var/lib/leep@2/blobs", "/var/lib/leep@2/blobs"),
             ("http://localhost:7070", "http://localhost:7070"),
             ("", ""),
         ];
@@ -165,25 +238,66 @@ mod tests {
             assert_eq!(url(input), want, "{input}");
             assert!(!url(input).contains("SENTINEL"), "{input}");
         }
+        assert_eq!(
+            without_credentials("https://bot:SENTINEL@leep.example/"),
+            "https://leep.example/"
+        );
+        assert_eq!(
+            without_credentials("http://127.0.0.1:7070"),
+            "http://127.0.0.1:7070"
+        );
     }
 
     #[test]
     fn every_url_in_a_message_is_redacted() {
-        assert_eq!(
-            text("error sending request for url (http://u:SENTINEL@minio:9000/b/k?X-Sig=SENTINEL): refused"),
-            "error sending request for url (http://***@minio:9000/b/k?X-Sig=***): refused"
-        );
-        assert_eq!(
-            text("connect \"postgres://a:SENTINEL@h/db\" and https://ok/x"),
-            "connect \"postgres://***@h/db\" and https://ok/x"
-        );
-        assert_eq!(text("no url :// here"), "no url :// here");
-        assert_eq!(text(""), "");
+        let cases = [
+            (
+                "error sending request for url (http://u:SENTINEL@minio:9000/b/k?X-Sig=SENTINEL): refused",
+                "error sending request for url (http://***@minio:9000/b/k?X-Sig=***): refused",
+            ),
+            (
+                "connect \"postgres://a:SENTINEL@h/db\" and https://ok/x",
+                "connect \"postgres://***@h/db\" and https://ok/x",
+            ),
+            ("connect postgres://u:a SENTINEL@h/db failed", "connect postgres://***@h/db failed"),
+            ("connect postgres://u:a'SENTINEL@h/db failed", "connect postgres://***@h/db failed"),
+            ("connect (postgres://u:a(SENTINEL@h/db) x", "connect (postgres://***@h/db) x"),
+            ("connect postgres://u:a`SENTINEL@h/db x", "connect postgres://***@h/db x"),
+            ("x \"postgres://u:a\\\"SENTINEL@h/db\"", "x \"postgres://***@h/db\""),
+            ("x postgres://h/db?password=abc)SENTINEL", "x postgres://h/db?password=***"),
+            ("«postgres://u:SENTINEL@h/db»", "«postgres://***@h/db»"),
+            ("→ https://u:SENTINEL@h/é → ok", "→ https://***@h/é → ok"),
+            ("a «b» ünïcode", "a «b» ünïcode"),
+            ("no url :// here", "no url :// here"),
+            ("", ""),
+        ];
+        for (input, want) in cases {
+            assert_eq!(text(input), want, "{input}");
+        }
     }
 
-    /// For any password (printable ASCII, so raw `/`, `?`, `#`, `@`, `&`
-    /// and `:` included), in the userinfo or the query, no part of it longer
-    /// than its two-letter markers comes back.
+    /// No 4-character window of `secret` is in `out`, unless the input has
+    /// it outside the secret too (`b?pa` of a password and of `db?password`).
+    fn no_window(secret: &str, out: &str, input: &str) {
+        let elsewhere = input.replace(secret, "\n");
+        let chars: Vec<char> = secret.chars().collect();
+        for w in chars.windows(4) {
+            let w: String = w.iter().collect();
+            if elsewhere.contains(&w) {
+                continue;
+            }
+            assert!(
+                !out.contains(&w),
+                "{w:?} of {secret:?} survives: {input:?} -> {out:?}"
+            );
+        }
+    }
+
+    /// For random passwords of printable ASCII (raw `/`, `?`, `#`, `@`,
+    /// `&`, `:` and spaces included) in every shape [`url`] and [`text`]
+    /// handle, no 4 characters of the password come back. The exceptions
+    /// are the ones the doc comments name: no space or `&` in a query value,
+    /// and no space in a password whose `@` was lost.
     #[test]
     fn no_password_survives() {
         let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -193,32 +307,46 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let mut word = |n: usize, printable: bool| -> String {
+        let mut word = |n: usize, from: &[u8]| -> String {
             (0..n)
-                .map(|_| {
-                    let r = next();
-                    if printable {
-                        char::from(b' ' + (r % 95) as u8)
-                    } else {
-                        char::from(b'a' + (r % 26) as u8)
-                    }
-                })
+                .map(|_| char::from(from[(next() % from.len() as u64) as usize]))
                 .collect()
         };
+        let printable: Vec<u8> = (b' '..=b'~').collect();
+        // A raw `&` in a query value starts a new key, which is kept: the
+        // trade-off [`url`] names.
+        let query_safe: Vec<u8> = (b'!'..=b'~').filter(|&b| b != b'&').collect();
+        let no_at: Vec<u8> = (b'!'..=b'~').filter(|&b| b != b'@').collect();
+        let lower: Vec<u8> = (b'a'..=b'z').collect();
         for _ in 0..20_000 {
-            let user = word(4, false);
-            let password = format!("PW{}PW", word(12, true));
-            let host = word(8, false);
-            let shapes = [
-                format!("postgres://{user}:{password}@{host}:5432/db"),
-                format!("postgres://{user}:{password}@{host}/db?sslmode=require"),
-                format!("postgres://{host}/db?password={password}"),
-                format!("{user}:{password}@{host}/db"),
+            let user = word(4, &lower);
+            let host = word(8, &lower);
+            let pw = format!("PW{}PW", word(12, &printable));
+            let pw_query = format!("PW{}PW", word(12, &query_safe));
+            let pw_no_at = format!("PW{}PW", word(12, &no_at));
+            let urls = [
+                (format!("postgres://{user}:{pw}@{host}:5432/db"), &pw),
+                (
+                    format!("postgres://{user}:{pw}@{host}/db?sslmode=require"),
+                    &pw,
+                ),
+                (
+                    format!("postgres://{host}/db?password={pw_query}"),
+                    &pw_query,
+                ),
+                (format!("{user}:{pw}@{host}/db"), &pw),
+                (format!("//{user}:{pw}@{host}/db"), &pw),
+                (format!("postgres://{user}:{pw_no_at}"), &pw_no_at),
             ];
-            for s in shapes {
-                let out = url(&s);
-                let inner = &password[2..password.len() - 2];
-                assert!(!out.contains(inner), "{s:?} -> {out:?}");
+            for (s, secret) in &urls {
+                no_window(secret, &url(s), s);
+            }
+            let before = word(6, &printable);
+            let after = word(6, &printable);
+            // text() finds a URL by its scheme; the scheme-less shapes are not.
+            for (s, secret) in urls.iter().filter(|(s, _)| s.starts_with("postgres://")) {
+                let line = format!("{before} {s} {after}");
+                no_window(secret, &text(&line), &line);
             }
         }
     }

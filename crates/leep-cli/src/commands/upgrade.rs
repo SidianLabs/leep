@@ -87,8 +87,12 @@ pub fn run(
         .unwrap_or_else(|| release::DEFAULT_BASE.to_string());
     let fetch = Fetcher::new(server, token)?;
     let manifest_url = release::manifest_url(&base, args.to.as_deref());
-    let manifest = Manifest::parse(&fetch.get(&manifest_url, None)?)
-        .map_err(|e| CliError::new(ErrorKind::Server, format!("{manifest_url}: {e}")))?;
+    let manifest = Manifest::parse(&fetch.get(&manifest_url, None)?).map_err(|e| {
+        CliError::new(
+            ErrorKind::Server,
+            format!("{}: {e}", leep_core::redact::url(&manifest_url)),
+        )
+    })?;
 
     let current = Version::current();
     let current_source = leep_core::build::label(option_env!("LEEP_BUILD_SOURCE"));
@@ -163,7 +167,9 @@ pub fn run(
         );
     }
     let bytes = fetch.get(&url, artifact.size)?;
-    let name = url.rsplit('/').next().unwrap_or(&url);
+    // The file name only: a signed address keeps its signature in the query.
+    let path = url.split(['?', '#']).next().unwrap_or(&url);
+    let name = path.rsplit('/').next().unwrap_or(path);
     release::verify(&bytes, &artifact.sha256, name)
         .map_err(|e| CliError::new(ErrorKind::Server, e))?;
     let files = release::extract(&bytes)

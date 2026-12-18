@@ -17,18 +17,23 @@ check runs the binary, which is I/O, and `leep-core` does none.
 `leep-core` gets two features and an optional `clap` dependency:
 
 - `clap`: `help_env::hide_env_values` and `help_env::parse`. They only
-  change a `clap::Command`; every binary enables this feature.
+  change a `clap::Command`. `leep-cli`, `leep-server`, `leep-git` and
+  `leep-soak` enable it; `leep-mcp` has no clap command and gets the
+  feature through `leep-cli`.
 - `test-support` (implies `clap`): `help_env::help_leaks`, `env_args` and
   `subcommand_paths`. `help_leaks` runs processes. Only `[dev-dependencies]`
   may enable it, so it is never built into a binary.
 
 `scripts/check-test-support.sh`, run in CI, fails when a normal or build
-dependency enables `test-support` (`cargo tree -e normal,build,features`).
-With resolver 2, a feature that dev-dependencies enable is not enabled in
-a normal build, so the binaries never contain it.
+dependency enables `test-support` (`cargo tree --locked -e
+normal,build,features`). With resolver 2, a feature that dev-dependencies
+enable is not enabled in a normal build, so the binaries never contain it.
+To see the check bite, add `"test-support"` to the features of
+`leep-cli`'s normal `leep-core` dependency and run the script: it fails
+and names the path (checked when this was written).
 
-`leep_core::redact` (store and server URLs in errors with their userinfo
-and query values replaced) is plain string handling and needs no feature.
+`leep_core::redact` (URLs in messages with their userinfo and query
+values replaced) is plain string handling and needs no feature.
 
 ## Consequences
 - `leep-core` stays free of I/O in every normal build. The exception is

@@ -63,6 +63,10 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub struct Client {
     base: String,
+    /// `base` as messages show it: userinfo and query values replaced
+    /// (`leep_core::redact::url`), made once here so no message prints the
+    /// raw URL.
+    shown: String,
     http: Http,
     has_token: bool,
     /// Sent as `X-Request-Id` on every request; shared by clones, so
@@ -486,6 +490,7 @@ impl Client {
         Client {
             bad_extra_headers,
             base: server.trim_end_matches('/').to_string(),
+            shown: leep_core::redact::url(server.trim_end_matches('/')),
             http: builder.build().expect("http client builds"),
             has_token: token.is_some(),
             request_id: Arc::new(Mutex::new(invocation_request_id().to_string())),
@@ -826,7 +831,7 @@ impl Client {
     /// A request that never got an answer. A timeout may have taken effect;
     /// a refused connection did not.
     fn unreachable(&self, e: reqwest::Error) -> CliError {
-        if let Some(refused) = crate::redirect::refusal(&self.base, &e) {
+        if let Some(refused) = crate::redirect::refusal(&self.shown, &e) {
             return refused.with_hint(crate::redirect::ELSEWHERE_HINT);
         }
         if let Some(auth) = proxy_refusal(&e) {
@@ -834,7 +839,7 @@ impl Client {
                 .url()
                 .and_then(|u| u.host_str())
                 .map(str::to_string)
-                .unwrap_or_else(|| self.base.clone());
+                .unwrap_or_else(|| self.shown.clone());
             // hyper-util keeps no status for a non-407 refusal: a 403 from an
             // allow-list is the common case, but a 502/503 from a proxy whose
             // upstream is down reads the same, so the hint names both.
@@ -861,7 +866,7 @@ impl Client {
             // No request id: the request never left the proxy.
             return CliError::user(format!(
                 "cannot reach {}: the HTTPS proxy {what}",
-                self.base
+                self.shown
             ))
             .with_hint(hint);
         }
@@ -879,9 +884,16 @@ impl Client {
              `leep whoami` shows which server is asked and where its URL comes from \
              (--server, LEEP_SERVER or .leep/config.json)"
         };
-        CliError::new(kind, format!("cannot reach {}: {e}", self.base))
-            .with_hint(hint)
-            .with_request_id(Some(self.request_id()))
+        CliError::new(
+            kind,
+            format!(
+                "cannot reach {}: {}",
+                self.shown,
+                leep_core::redact::text(&e.to_string())
+            ),
+        )
+        .with_hint(hint)
+        .with_request_id(Some(self.request_id()))
     }
 
     fn json<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
@@ -942,7 +954,13 @@ impl Client {
             } else {
                 ErrorKind::Server
             };
-            CliError::new(kind, format!("download of blob {hash} failed: {e}"))
+            CliError::new(
+                kind,
+                format!(
+                    "download of blob {hash} failed: {}",
+                    leep_core::redact::text(&e.to_string())
+                ),
+            )
         })
     }
 
@@ -955,9 +973,12 @@ impl Client {
             max_bytes,
         };
         let resp = self.send(self.http.post(self.url("/v1/blobs/batch")).json(&req))?;
-        resp.bytes()
-            .map(|b| b.to_vec())
-            .map_err(|e| CliError::server(format!("download of a blob batch failed: {e}")))
+        resp.bytes().map(|b| b.to_vec()).map_err(|e| {
+            CliError::server(format!(
+                "download of a blob batch failed: {}",
+                leep_core::redact::text(&e.to_string())
+            ))
+        })
     }
 
     /// Asks in requests of [`MISSING_BLOBS_CHUNK`] hashes, well under the
@@ -1503,9 +1524,12 @@ impl Client {
             .get("x-leep-kind")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| serde_json::from_value(serde_json::Value::String(s.to_string())).ok());
-        let bytes = resp
-            .bytes()
-            .map_err(|e| CliError::server(format!("download failed: {e}")))?;
+        let bytes = resp.bytes().map_err(|e| {
+            CliError::server(format!(
+                "download failed: {}",
+                leep_core::redact::text(&e.to_string())
+            ))
+        })?;
         Ok((bytes.to_vec(), kind))
     }
 
@@ -1896,7 +1920,11 @@ pub(crate) fn jittered(wait: Duration) -> Duration {
 /// An answer that does not decode: a version mismatch or a broken proxy, so
 /// running the command again will not help.
 fn bad_response(e: reqwest::Error) -> CliError {
-    CliError::server(format!("bad response from server: {e}")).retryable(false)
+    CliError::server(format!(
+        "bad response from server: {}",
+        leep_core::redact::text(&e.to_string())
+    ))
+    .retryable(false)
 }
 
 /// The error a non-success answer means, naming the request: by the id
@@ -2173,6 +2201,20 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// A server URL with a password in it never reaches a message: not
+    /// the client's own text, not reqwest's, not the hint.
+    #[test]
+    fn an_unreachable_server_is_named_without_its_password() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let c = Client::with_token(&format!("http://leep:SENTINEL@{addr}"), None);
+        let e = c.whoami().unwrap_err();
+        let all = format!("{e} {}", e.hint().unwrap_or(""));
+        assert!(!all.contains("SENTINEL"), "{all}");
+        assert!(all.contains(&format!("http://***@{addr}")), "{all}");
+    }
 
     /// Asking for notices, which are advisory, gives up after a few
     /// seconds on a server that does not answer, instead of holding the

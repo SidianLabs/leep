@@ -448,7 +448,8 @@ async fn copy_into(src_url: &str, dest: &SqliteMetaStore) -> Result<SnapshotInfo
         at("copying rows", copy(&mut src, &mut sink).await)?
     } else {
         return Err(Error::Invalid(format!(
-            "cannot snapshot a metadata store at {src_url:?}: only sqlite: and postgres:// are supported"
+            "cannot snapshot a metadata store at {:?}: only sqlite: and postgres:// are supported",
+            leep_core::redact::url(src_url)
         )));
     };
     at(

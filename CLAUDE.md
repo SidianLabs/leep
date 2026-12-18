@@ -23,7 +23,8 @@ pushes to `main` and review refs. Windows and macOS run nightly, and on review r
 (`.github/workflows/platforms.yml`).
 CI runs fmt check, `scripts/check-version.sh` (versions stay below 0.1.0),
 `scripts/check-runbooks.sh`, `scripts/check-adr-numbers.sh` (no two ADRs
-share a number), `scripts/check-test-support.sh` (ADR 0131), clippy with `-D warnings`, and tests against Postgres 16
+share a number), `scripts/check-test-support.sh` (ADR 0131), clippy with
+`-D warnings`, and tests against Postgres 16
 (the tests include the changelog fragment check,
 `scripts/changelog-assemble.sh --check`, and the ADR number check).
 A change isn't done until all of them pass locally. A change that adds an

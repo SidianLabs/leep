@@ -444,16 +444,19 @@ fn login(a: &LoginArgs, ctx: &AuthCtx) -> Result<i32> {
     );
     hosts.save(&path)?;
     if ctx.json {
+        // JSON goes to CI logs too: the address without its userinfo, which
+        // still works as --server wherever the credential is not in it.
         print_json(&LoginOut {
-            server,
-            stored_for: key,
+            server: leep_core::redact::without_credentials(&server),
+            stored_for: leep_core::redact::without_credentials(&key),
             name: who.name,
             role: who.role,
             kind: who.kind,
         })?;
     } else {
         eprintln!(
-            "Logged in to {key} as {} ({}{}).",
+            "Logged in to {} as {} ({}{}).",
+            leep_core::redact::url(&key),
             who.name.as_deref().unwrap_or("?"),
             who.role.as_deref().unwrap_or("?"),
             who.kind
@@ -502,18 +505,18 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
             .whoami()
         {
             Ok(w) => HostStatus {
-                server: k.clone(),
+                server: leep_core::redact::without_credentials(k),
                 name: w.name,
                 role: w.role,
                 kind: w.kind,
                 state: "ok".into(),
             },
             Err(err) => HostStatus {
-                server: k.clone(),
+                server: leep_core::redact::without_credentials(k),
                 name: e.name.clone(),
                 role: None,
                 kind: None,
-                state: err.to_string(),
+                state: leep_core::redact::text(&err.to_string()),
             },
         };
         out.push(s);
@@ -530,7 +533,10 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
         print_json(&StatusOut {
             store: path.display().to_string(),
             hosts: out,
-            server: ctx.server.clone(),
+            server: ctx
+                .server
+                .as_deref()
+                .map(leep_core::redact::without_credentials),
             token_source,
         })?;
     } else {
@@ -580,10 +586,13 @@ fn logout(ctx: &AuthCtx) -> Result<i32> {
     hosts.hosts.remove(&key);
     hosts.save(&path)?;
     if ctx.json {
-        print_json(&serde_json::json!({ "logged_out": key }))?;
+        print_json(&serde_json::json!({
+            "logged_out": leep_core::redact::without_credentials(&key)
+        }))?;
     } else {
         eprintln!(
-            "Logged out of {key}. The token itself still works until the operator revokes it."
+            "Logged out of {}. The token itself still works until the operator revokes it.",
+            leep_core::redact::url(&key)
         );
     }
     Ok(0)

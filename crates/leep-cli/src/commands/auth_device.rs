@@ -36,7 +36,7 @@ fn http_with(redirects: reqwest::redirect::Policy) -> Result<reqwest::blocking::
 
 /// Without the address `e` names: a redirect's may hold a one-time code.
 fn unreachable(server: &str, e: reqwest::Error) -> CliError {
-    match redirect::refusal(server, &e) {
+    match redirect::refusal(&leep_core::redact::url(server), &e) {
         Some(refused) => refused.with_hint(redirect::ELSEWHERE_HINT),
         None => CliError::user(format!(
             "cannot reach {}: {}",
