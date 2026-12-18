@@ -11,7 +11,10 @@ it when it is true of your deployment, and redo the list after an upgrade.
   is practised: add, SIGHUP every server, roll out, remove, SIGHUP
   ([DEPLOY.md](DEPLOY.md#reloading-config)), and
   [LeepTokensExpiringSoon](RUNBOOKS.md#leeptokensexpiringsoon) reaches
-  someone who will rotate.
+  someone who will rotate. `--help` of every Leep binary names the
+  variables that hold a credential (`LEEP_META`, `LEEP_BLOBS`,
+  `LEEP_SERVER`, `LEEP_TOKEN`, URLs) but never prints their values, so a
+  help page pasted into a ticket or a CI log shows no password or token.
 - [ ] **TLS and the proxy.** A TLS-terminating reverse proxy sits in front;
   `leep-server` never terminates TLS ([DEPLOY.md](DEPLOY.md)). The metrics
   port is private and not published through it ([Metrics](#metrics)). Probes

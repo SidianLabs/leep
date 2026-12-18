@@ -17,6 +17,7 @@ mod coord_memory;
 pub mod error;
 pub mod fsync;
 pub mod hash;
+pub mod help_env;
 pub mod intern;
 pub mod lane;
 pub mod lineage;
