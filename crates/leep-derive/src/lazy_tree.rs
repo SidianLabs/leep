@@ -615,11 +615,10 @@ impl Repo {
         false
     }
 
-    /// What a read answers for a tree node nothing could read or derive:
-    /// [`Error::missing_tree`], a 500. Under the sweep switch it also prints the walk's
-    /// changesets and where it was read, which names the read that needs a
-    /// wider scope; with `log`, once per read site, and the read goes on
-    /// with the node as it was remembered, so one run finds every site.
+    /// [`Error::missing_tree`] for a node nothing could read or derive.
+    /// Under `LEEP_TEST_FORGET_LAZY_TREES` it names the read site; with
+    /// `log` the read goes on with the node as remembered. An unscoped read
+    /// under `LEEP_TEST_REQUIRE_SCOPE` fails before it gets here.
     pub(crate) fn missing_tree(&self, tree: Hash) -> Result<Arc<TreeNode>> {
         #[cfg(any(test, feature = "test-hooks"))]
         match sweep_mode() {
@@ -1070,7 +1069,9 @@ fn log_sweep_site(tree: Hash, recovered: bool) {
     let frames: Vec<String> = trace
         .lines()
         .filter_map(|l| l.trim().split_once(": ").map(|(_, f)| f))
-        .filter(|f| !f.contains("missing_tree") && !f.contains("log_sweep_site"))
+        .filter(|f| {
+            !f.ends_with("Repo>::missing_tree") && !f.ends_with("lazy_tree::log_sweep_site")
+        })
         .map(|f| f.replace("::{{closure}}", "").replace("::{closure#0}", ""))
         // The frames of leep and of the test itself (an integration test's
         // helpers are not in a `leep_` crate); not the runtime's.

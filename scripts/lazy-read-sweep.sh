@@ -22,11 +22,19 @@ set -euo pipefail
 keep=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --keep) keep=$(mkdir -p "$2" && cd "$2" && pwd); shift 2 ;;
+    --keep)
+      [ $# -ge 2 ] || { echo "--keep needs a directory" >&2; exit 2; }
+      keep=$(mkdir -p "$2" && cd "$2" && pwd); shift 2 ;;
     -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+command -v timeout > /dev/null || { echo "needs timeout (GNU coreutils)" >&2; exit 2; }
+# With it every unscoped read errors before its miss is logged.
+if [ -n "${LEEP_TEST_REQUIRE_SCOPE:-}" ] && [ "$LEEP_TEST_REQUIRE_SCOPE" != 0 ]; then
+  echo "unset LEEP_TEST_REQUIRE_SCOPE: it fails a read before the sweep can log it" >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 data=scripts/lazy-read-sweep
 out=${keep:-$(mktemp -d "${TMPDIR:-/tmp}/lazy-read-sweep.XXXXXX")}
@@ -74,10 +82,14 @@ export LEEP_TEST_FORGET_LAZY_TREES=log LEEP_TEST_SWEEP_LOG="$out/sites.log"
 : > "$LEEP_TEST_SWEEP_LOG"
 
 failed=0
+# Whether both passes ran to the end: lines no site used say something only
+# then.
+complete=1
 echo "pass 1: lazy creation forced (log in $out/lazy.log)"
 if ! LEEP_TEST_LAZY_CREATE=1 timeout "$limit" cargo test "${crates[@]}" --no-fail-fast -- \
   --exact "${skip_args[@]}" > "$out/lazy.log" 2>&1; then
   failed=1
+  grep -q '^error: [0-9]* targets\? failed' "$out/lazy.log" || complete=0
   show_tail "$out/lazy.log"
 fi
 read -r p f i < <(totals "$out/lazy.log")
@@ -89,6 +101,7 @@ if [ ${#eager[@]} -gt 0 ]; then
   if ! timeout "$limit" cargo test "${crates[@]}" --no-fail-fast -- --exact "${eager[@]}" \
     > "$out/eager.log" 2>&1; then
     failed=1
+    grep -q '^error: [0-9]* targets\? failed' "$out/eager.log" || complete=0
     show_tail "$out/eager.log"
   fi
 fi
@@ -107,7 +120,9 @@ fi
 grep '^LAZY-SWEEP-SITE ' "$LEEP_TEST_SWEEP_LOG" | sed -E 's/.* (scope=[0-9]+ )/\1/' | sort -u > "$out/sites" || true
 awk -v unused="$out/unused" -f "$data/unlisted.awk" "$data/allow.txt" "$out/sites" > "$out/unlisted"
 echo "sites: $(wc -l < "$out/sites") distinct, $(wc -l < "$out/unlisted") not in allow.txt"
-if [ -s "$out/unused" ]; then
+if [ $complete = 0 ]; then
+  echo "a pass did not finish (build failure or timeout): not checking for unused lines"
+elif [ -s "$out/unused" ]; then
   echo "lines of allow.txt no site used (closed: remove them):"
   sort "$out/unused" | sed 's/^/  /'
   failed=1

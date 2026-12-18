@@ -26,8 +26,10 @@ scope_tests::a_predecessor_past_the_chain_limit_gives_whole_rows
 scope_tests::an_unreadable_predecessor_gives_whole_rows_in_a_server_only
 
 # Tests of damage: a tree node or changeset really is gone, and the miss is
-# what they check. Every site they reach would be allowed for them alone,
-# and the sweep logs a site once, for whichever test reaches it first.
+# what they check. Log mode answers a miss with the node when any test in
+# the process built one of that hash, so they pass or fail by what ran
+# before them.
+gc::tests::missing_tree_node_aborts_without_deleting
 integrity::tests::a_missing_changeset_is_reported_with_the_child_that_needs_it
 integrity::tests::rederiving_root_trees_restores_damaged_tree_nodes
 integrity::tests::a_damaged_tree_node_is_named_with_its_changeset_and_directory

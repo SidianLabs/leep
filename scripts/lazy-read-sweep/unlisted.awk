@@ -9,8 +9,12 @@ NR == FNR {
   if ($0 ~ /^[ \t]*$/) next
   class = $1
   frame = trim(substr($0, index($0, class) + length(class)))
+  if (class !~ /^([0-9]+|P|T)$/) {
+    print "allow.txt: unknown class `" class "`" > "/dev/stderr"
+    bad = 1
+    exit 1
+  }
   if (class == "P") pass[frame] = 1
-  else if (class == "T") anywhere[frame] = 1
   else at[frame] = 1
   # A P line allows nothing by itself, so only the others can be stale.
   if (class != "P") line[frame] = class " " frame
@@ -24,15 +28,12 @@ NR == FNR {
   # Generic arguments say who called, not what reads: `under::<...>` is
   # `under`.
   for (i = 1; i <= n; i++) sub(/::<.*>$/, "", f[i])
-  ok = 0
-  for (i = 1; i <= n; i++) if (f[i] in anywhere) { ok = 1; used[f[i]] = 1; break }
-  if (!ok) {
-    for (i = 1; i <= n && (f[i] in pass); i++) used[f[i]] = 1
-    if (i <= n && (f[i] in at)) { ok = 1; used[f[i]] = 1 }
-  }
-  if (!ok) print
+  for (i = 1; i <= n && (f[i] in pass); i++) {}
+  if (i <= n && (f[i] in at)) used[f[i]] = 1
+  else print
 }
 END {
+  if (bad) exit 1
   if (unused != "") {
     printf "" > unused
     for (fr in line) if (!(fr in used)) print line[fr] > unused

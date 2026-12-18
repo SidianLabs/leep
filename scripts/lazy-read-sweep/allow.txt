@@ -6,17 +6,18 @@
 # The frame is a whole frame as the sweep logs it, closures and a trailing
 # generic argument list left out (`::{closure#N}`, `::<...>`), and matched
 # exactly. A logged site is the stack of the read, innermost first. Its
-# read frame is the innermost one that no `P` line names; a numbered or `0` line allows the site when that frame is its
-# frame. A `T` line names test code: it allows a site when its frame is
-# anywhere in the stack. Tests of damage, where a tree really is gone, are
-# in skip.txt instead.
+# read frame is the innermost one that no `P` line names, and a line other
+# than `P` allows the site when that frame is its frame. The grain is the
+# function: a second read added in an allowed function's own body (in
+# effective_changes, gc::walk_tree or derive_tree_with, say) is allowed
+# with it. Tests of damage, where a tree really is gone, are in skip.txt.
 #
 # Classes:
 #   7-16  a read site still to be scoped; the number groups the sites one
 #         fix closes, under the headings below (1 to 6 and 15 are closed)
 #   0     not a hole: the miss is caught and derived again
 #   P     read machinery that only passes a read on; never a site itself
-#   T     a test helper that reads on its own
+#   T     a test helper that reads on its own (its own read only)
 #
 # Remove a line when its site is closed; scripts/lazy-read-sweep.sh fails
 # on any site no line allows.
