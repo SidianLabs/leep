@@ -2027,39 +2027,46 @@ impl MetaStore for PostgresMetaStore {
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(storage)?;
+            // Each statement with the lock it may wait for.
+            let on_derived = "its lock on `derived`, behind a long write";
+            let on_function = "the lock on its trigger function, held by another change to it";
             let sql = if set == on {
                 // Done by the other meanwhile.
                 Vec::new()
             } else if on {
                 // The kind and the name are constants of this binary.
                 vec![
-                    format!(
+                    (on_function, format!(
                         "CREATE OR REPLACE FUNCTION leep_guard_{name}() RETURNS trigger \
                          LANGUAGE plpgsql AS $$ BEGIN \
                          IF current_setting('leep.{name}', true) IS DISTINCT FROM 'on' THEN \
                            RAISE EXCEPTION 'this store needs a newer leep-server to write % rows', NEW.kind \
                              USING HINT = 'upgrade this server (ADR 0128)'; \
                          END IF; RETURN NEW; END $$"
-                    ),
-                    format!(
+                    )),
+                    (on_derived, format!(
                         "CREATE OR REPLACE TRIGGER leep_guard_{name} \
                          BEFORE INSERT OR UPDATE ON derived FOR EACH ROW \
                          WHEN (NEW.kind = '{kind}') EXECUTE FUNCTION leep_guard_{name}()"
-                    ),
+                    )),
                 ]
             } else {
                 vec![
-                    format!("DROP TRIGGER IF EXISTS leep_guard_{name} ON derived"),
-                    format!("DROP FUNCTION IF EXISTS leep_guard_{name}()"),
+                    (
+                        on_derived,
+                        format!("DROP TRIGGER IF EXISTS leep_guard_{name} ON derived"),
+                    ),
+                    (
+                        on_function,
+                        format!("DROP FUNCTION IF EXISTS leep_guard_{name}()"),
+                    ),
                 ]
             };
-            for s in sql {
+            for (waits_for, s) in sql {
                 sqlx::query(AssertSqlSafe(s))
                     .execute(&mut *tx)
                     .await
-                    .map_err(guard_lock_error(
-                        "its lock on `derived`, behind a long write",
-                    ))?;
+                    .map_err(guard_lock_error(waits_for))?;
             }
             tx.commit().await.map_err(storage)?;
         }
