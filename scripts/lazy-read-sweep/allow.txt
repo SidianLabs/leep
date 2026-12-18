@@ -117,6 +117,7 @@ P  <leep_derive::derived::history_tree::Cursor>::preload
 
 # Test helpers that read with no scope.
 T  leep_derive::gc::check_mark_closure
+T  leep_derive::gc::tests::assert_no_dangling
 T  leep_derive::search::tests::tree_shape
 T  leep_derive::derived_segments::content_tests::dirs_of
 T  leep_derive::derived::history_tree::tests::every_entry_is_the_maximal_set_of_changes
