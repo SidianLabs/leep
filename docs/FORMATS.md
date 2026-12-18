@@ -37,7 +37,8 @@ skill.
 | derived `signature-v1` | — | `MetaStore.derived`, key = `Hash::of_object("signature", changeset_id ‖ key_id)`, value = postcard `Signature { key_id: String, public_key: [u8; 32], sig: [u8; 64] }` (`leep_core::signature`) |
 | derived `review-v1` | — | `MetaStore.derived`, key = `Hash::of_object("review", changeset_id ‖ reviewer name utf-8)`, value = postcard `Review { reviewer: String, verdict: Verdict, comment: String, timestamp: i64 }` (`leep_core::review`); `Verdict` is `Approve` (variant 0), `Reject` (variant 1) or `Withdrawn` (variant 2, ADR 0063; a policy reads it as no review) |
 | derived `review-source-v1` | — | `MetaStore.derived`, key as `review-v1` is, value = postcard `ReviewSource { via: String, source: String, timestamp: i64 }` (`leep_core::review`): the token that posted a review and its `source` string (ADR 0063); written before the review it describes, replaced by a later direct post |
-| derived `delegated-reviewer-v1` | — | `MetaStore.derived`, key = `Hash::of_object("delegated-reviewer", name)`, value = postcard `DelegatedReviewer { name: String, expires: i64, jti: String }` (`leep_core::review`): a delegated identity that posted a review with a token holding the `review` grant, that token's expiry and id (ADR 0119); a later post replaces it only with a later expiry |
+| derived `delegated-reviewer-v1` | — | `MetaStore.derived`, key = `Hash::of_object("delegated-reviewer", name)`, value = postcard `DelegatedReviewer { name: String, expires: i64, jti: String }` (`leep_core::review`): a delegated identity that posted a review with a token holding the `review` grant, that token's expiry and id (ADR 0119); a later post replaces it only with a later expiry, and it is removed once the token has been expired for a day |
+| derived `delegated-reviewer-ancestors-v1` | — | `MetaStore.derived`, key = `Hash::of_object("delegated-reviewer-ancestors", jti)`, value = postcard `DelegatedAncestors { jti: String, expires: i64, ancestors: Vec<String> }` (`leep_core::review`): the ids of the signed tokens above the token `jti`, root first, at most 8 (more do not decode), which posted a review (ADR 0119); written before the `delegated-reviewer-v1` row naming that `jti`, never changed, removed once the token has been expired for a day, and absent when there are none or when an older server stored the review. Older servers ignore the kind |
 | derived `created-by-v1` | — | `MetaStore.derived`, key = changeset id, value = postcard `CreatedBy { principal: String, timestamp: i64 }` (`leep_core::review_request`): the token that first stored the changeset and when, by the server's clock; written by `POST /v1/changesets` with authentication only in the store write that inserts the changeset, never for one already stored, never replaced (ADR 0086) |
 | derived `check-v1` | — | `MetaStore.derived`, key = `Hash::of_object("check", changeset_id ‖ check name utf-8)`, value = postcard `Check { check: String, outcome: Outcome, by: String, url: String, summary: String, timestamp: i64 }` (`leep_core::check`); `Outcome` is `Pass` (variant 0) or `Fail` (variant 1), append only; the newest result of one check on one changeset, last write wins; `by` is the posting token, never a body field (ADR 0091) |
 | derived `rebased-origin-v1` | — | `MetaStore.derived`, key = rebased copy id, value = 32 raw bytes (id it was rebased from); written by `Repo::rebase` |
@@ -789,6 +790,23 @@ one. Names so far:
 
 Binaries from before migration 0004 do not read the table.
 
+### Write guards (ADR 0128)
+
+A store can refuse rows of a derived kind from a server that does not know the
+kind's rules, also from one that is already running. The kinds that can have a
+guard are `leep_core::store::GUARDED_KINDS`; today that is `review-v1`, under
+the name `review_index`. Nothing sets a guard yet. No migration ever does.
+
+| Backend | Objects | Who passes |
+|---|---|---|
+| Postgres (14 or newer, for `CREATE OR REPLACE TRIGGER`) | trigger `leep_guard_review_index` on `derived`, for inserts and updates, and the function of the same name | a statement that sets `leep.review_index` to `on` for itself, which only `MetaStore::put_derived_declared` makes |
+| SQLite | triggers `leep_guard_review_index` (inserts) and `leep_guard_review_index_update` (updates) on `derived`, which name the collation `leep_review_index` | any process that registers the collation, which every binary with this section does; an older one cannot insert into or update `derived` at all, whatever the kind |
+
+Reads and deletes pass on both. The triggers are made and removed at run time,
+not by a migration, so they are not part of the schema version (ADR 0023): a
+migration would raise the version and shut out the older servers the guard is
+meant to work beside until they stop. A snapshot does not hold a guard.
+
 ### Schema versioning (ADR 0023)
 
 ```
@@ -886,9 +904,10 @@ No changeset, tree or hash changed. Added:
   (defaults refuse), checked by `check_review_request_contract`; and
   `put_changeset_with_derived_if_new(cs, rows, if_new) -> bool`, which
   writes `if_new` only in the store write that inserts the changeset
-  (default: writes no `if_new` row and returns false), checked by
-  `check_insert_once_contract`. A request needs its target ref to exist (or a land policy to cover it),
-  and a requester may have at most 100 open (`too_many_review_requests`).
+  (the default refuses `if_new` rows), checked by
+  `check_insert_once_contract`, which `check_meta_store_contract` includes. A
+  request needs its target ref to exist (or a land policy to cover it), and a
+  requester may have at most 100 open (`too_many_review_requests`).
 - The derived kind `created-by-v1` (table above), an attestation for verify
   and repair (checked to decode; `repair drop` refuses it) that the
   changeset sweep deletes with its changeset.
@@ -1861,7 +1880,10 @@ encodings and rules of their `blob-*-v1` counterparts (ADR 0012), keyed by
 changeset id: a changeset is condemned iff `condemned > rescue`. Golden
 bytes are asserted in `leep-derive` (`cs_row_encodings_are_stable`).
 `MetaStore` gains `changesets_stored_at(ids)`, whose default is an error
-(like `find_lands`), so a wrapper that does not forward it fails loudly.
+(like `find_lands`), so a wrapper that does not forward it fails loudly. A
+backend implements `supports_stored_at()` beside it, true once its schema
+records the times, and a wrapper forwards both: a caller with another way
+(the derived segment compactor reads the changesets) asks it, not the error.
 
 Wire: `GET /v1/ready` lists `changeset-rescue` in `features` (a server that
 rescues condemned changesets before writing anything that names them). A
@@ -2018,6 +2040,7 @@ Nothing persisted by the server or sent over `/v1` changes.
 <dir>/blobs/packs/...                     packs copied whole from a packed source (ADR 0039): the "Packs" layout above
 <dir>/snapshots/<name>/meta.db            metadata snapshot
 <dir>/snapshots/<name>/manifest.json      written last, atomically; a snapshot without one does not exist
+<dir>/snapshots/<name>/verified.json      the last `backup-verify` that passed, if any
 ```
 `name` is the UTC time the run started, `YYYYMMDDTHHMMSSZ` (or `--name`).
 
@@ -2057,9 +2080,27 @@ work on a scratch copy.
 | `check` | `mode` (`closure`, `closure+rehash`, `skipped`), `ok`, `changesets`, `tree_nodes`, `blobs_checked`, `blobs_rehashed`, `problems`, `first_problems` |
 | `elapsed_secs` | wall time of the run |
 
-A snapshot restores when `check.ok` is true (or `--accept-failed-check`), its
-`meta.db` matches `meta_blake3`, and the blob pool holds every blob its
-changesets need. Adding a manifest field is additive; changing the meaning of
+`verified.json` (UTF-8 JSON, written atomically; readers ignore unknown fields
+and treat a file they cannot read, or with another `format`, as absent):
+
+| Field | Meaning |
+|---|---|
+| `format` | `1` |
+| `leep_version`, `verified_at` | writer version, unix seconds when the check passed |
+| `meta_blake3` | the manifest's, at the time; a record for another file is ignored |
+| `blobs_location` | the blobs checked: `pool` for the backup's own `blobs/`, else the `--blobs-from` URL without trailing slashes |
+| `rehash` | whether the blobs' bytes were hashed too |
+
+`backup-verify` deletes it before it checks, and writes it again only after a
+pass. Binaries from before it ignore it. The sealed manifest is never rewritten.
+
+`restore` accepts a snapshot when its `meta.db` matches `meta_blake3` and
+`check.ok` is true, or a `verified.json` names that `meta_blake3` and the blobs
+being restored from, or it is given `--accept-failed-check`. Both `check` and
+`verified.json` say what the blobs held when they were written. `restore` does
+not look for missing blobs before it loads the metadata; it hashes every blob it
+copies, and its check of the restored stores then finds a missing one. So it
+refuses `--no-check` when only `verified.json` vouches for the snapshot. Adding a manifest field is additive; changing the meaning of
 an existing one needs a new `format`.
 
 ## Page cursors (additive API fields, no persisted change)
@@ -2160,7 +2201,10 @@ needs a rate. A file without them parses as before, and unknown fields are
 still refused. New flags and variables: `--rate-limit`/`LEEP_RATE_LIMIT`,
 `--rate-burst`/`LEEP_RATE_BURST`,
 `--max-concurrent-per-token`/`LEEP_MAX_CONCURRENT_PER_TOKEN`,
-`--read-max-body-bytes`/`LEEP_READ_MAX_BODY_BYTES`.
+`--read-max-body-bytes`/`LEEP_READ_MAX_BODY_BYTES`. A later optional field
+of entries with `"spawn": true` is `agents_limit_factor` (a whole number of at
+least 1, or `"unlimited"`), with the flag
+`--agents-limit-factor`/`LEEP_AGENTS_LIMIT_FACTOR`.
 
 ## Read class refusals (additive header, ADR 0060)
 

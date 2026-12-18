@@ -25,8 +25,13 @@ pub struct ServerBounds {
     pub postgres: bool,
 }
 
-/// The statement term: Postgres only (SQLite statements end with the
-/// request); `Err` when there is no bound, so no fence is safe.
+/// The statement term: Postgres only; `Err` when there is no bound, so no
+/// fence is safe. SQLite has no such timeout, and the skew allowance covers
+/// what a dropped request had handed to its thread. That rests on WAL mode,
+/// where a `COMMIT` takes no lock its transaction lacks, so it waits only for
+/// the disk, and on the 30 s busy timeout, after which a lone statement still
+/// waiting for the write lock fails. A disk stall of half a minute or more
+/// on top of that is not covered.
 fn statement_term(b: &ServerBounds) -> Result<Duration, String> {
     match (b.postgres, b.statement_timeout) {
         (false, _) => Ok(Duration::ZERO),
@@ -73,8 +78,8 @@ pub fn blob_fence_shortfall(fence: Duration, b: &ServerBounds) -> Option<String>
 
 /// Why `fence` does not cover the changeset sweep's bound (ADR 0059 §3 and
 /// §11): the longest of a request (timeout, statement, flag TTL), a land
-/// batch (its lifetime and one swap statement) and an index write window,
-/// plus skew.
+/// batch (its lifetime, one ref move and the commit that move had sent) and
+/// an index write window, plus skew.
 pub fn changeset_fence_shortfall(
     fence: Duration,
     b: &ServerBounds,
@@ -85,7 +90,7 @@ pub fn changeset_fence_shortfall(
         (Err(e), _) | (_, Err(e)) => return Some(e),
     };
     let request = r + s + leep_derive::changeset_gc::FENCE_FLAG_TTL;
-    let batch = leep_derive::MAX_BATCH_LIFETIME + s;
+    let batch = leep_derive::MAX_BATCH_LIFETIME + leep_derive::MAX_MOVE_TIME + s;
     let needed = request.max(batch).max(index_fence) + FENCE_SKEW_ALLOWANCE;
     (fence <= needed).then(|| {
         format!(
@@ -219,6 +224,12 @@ fn print_condemn(r: &SweepCondemnReport) {
     );
     outln!("condemned: {}", r.condemned);
     outln!("already condemned: {}", r.already_condemned);
+    if r.unsettled > 0 {
+        outln!(
+            "rescued from a delete an earlier run left unsettled, for collect: {}",
+            r.unsettled
+        );
+    }
     outln!("reachability rows written: {}", r.reach_rows_written);
 }
 
@@ -429,15 +440,16 @@ mod tests {
         )
         .unwrap();
         assert!(e.contains("raise --fence") && e.contains("675s"), "{e}");
-        // With short requests the land batch bounds it: 60s + 1s + 60s.
+        // With short requests the land batch bounds it: its 60s, a ref
+        // move's 60s, and 60s of skew.
         let short = ServerBounds {
             request_timeout: Duration::from_secs(2),
             statement_timeout: None,
             postgres: false,
         };
-        assert!(changeset_fence_shortfall(Duration::from_secs(100), &short, idx).is_some());
+        assert!(changeset_fence_shortfall(Duration::from_secs(180), &short, idx).is_some());
         assert_eq!(
-            changeset_fence_shortfall(Duration::from_secs(121), &short, idx),
+            changeset_fence_shortfall(Duration::from_secs(181), &short, idx),
             None
         );
         assert!(

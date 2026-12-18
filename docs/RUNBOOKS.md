@@ -532,15 +532,16 @@ ref, and the [standard bundle](#collecting-a-bug-report).
 
 **Meaning.** A land batch was still retrying 60 s after its first attempt
 (`MAX_BATCH_LIFETIME`, ADR 0059) and answered every land in it with HTTP 409
-`conflict: land onto "main" did not finish within 60s; retry`
+`conflict: land onto "main" did not finish within 60s; retry`, or with HTTP
+500 when an attempt's ref move may have applied
 (`leep_land_batch_deadline_total`, one per land). **Ticket.** The bound
 exists so that a changeset sweep's fence outlasts any batch that checked
 for condemned changesets before it; it is not tunable.
 
 **Impact.** The agents' lands fail with a 409 (CLI exit 5) and must be
-repeated. The 409 does not always mean the ref did not move: an attempt
-whose swap failed with an ambiguous store error may have applied before
-the batch ran out of time. Repeating the land is still safe: a keyed land
+repeated. If an attempt's ref move failed with a store error and may have
+applied, the lands get HTTP 500 with that error instead of the 409.
+Repeating the land is safe after either: a keyed land
 (the CLI sends one) is answered from its land id record, and an unkeyed one
 is found on the ref by the landed-copy scan while the copy is within its
 window, so neither lands twice.
@@ -1966,7 +1967,7 @@ The metric is written by `leep-server backup --metrics-file` and served by
 node_exporter's textfile collector. It moves only when a backup is sealed *and*
 its check passes or was skipped: unchecked (`--no-check`) runs count, shown by
 `leep_backup_last_run_checked 0`. `restore` refuses an unchecked snapshot
-unless given `--accept-failed-check`, so if every backup skips the check this
+until a `backup-verify` of it passes (or with `--accept-failed-check`), so if every backup skips the check this
 alert does not track a recovery point restore accepts by default; alert on
 `leep_backup_last_checked_success_timestamp_seconds` instead (it moves only
 when the check ran and passed). A run that exits 2 (nothing sealed) or 3 (sealed, but this file could not be
@@ -2044,10 +2045,10 @@ closure check found problems (the run exits 1). A run with `--no-check` is not a
 failure: it exits 0, writes `leep_backup_last_run_ok 1` and
 `leep_backup_last_run_checked 0`, and does not fire this alert unless you added
 `or leep_backup_last_run_checked == 0` to the rule. **Ticket**, same
-day. That snapshot is not proven restorable and `restore` refuses it: `this
-snapshot's closure check failed (N problem(s): ...); a restore from it would not
-verify. Restore an earlier snapshot, or pass --accept-failed-check` (or `was
-skipped`).
+day. `restore` refuses that snapshot (`this snapshot's closure check failed (N
+problem(s): ...)`, or `was skipped`) until a `backup-verify` of it passes. A pass
+says what the pool held then; a restore checks again, and `leep-server verify
+--full --rehash` still comes after it, before the store serves traffic.
 
 **Impact.** None for users. Your recovery point is the last snapshot that passed,
 which may be older than you think; a failed check usually means the source stores
@@ -2383,8 +2384,11 @@ the next collect either finishes the delete or abandons it.
 2. Was one killed? The cron log.
 
 **Mitigate / fix.** Run `leep-server gc --unreachable --collect-only` now,
-once the killed run's lease has lapsed (60 s). Do not edit `cs-doom-v1`
-rows by hand.
+once the killed run's lease has lapsed (60 s). It waits until one `--fence`
+(15 minutes by default) after it took the lease before it settles the delete
+(ADR 0012, "Deletes that outlive their run"), and creates, lands and ref moves
+naming those changesets keep getting 409 until then. A condemn does not help.
+Do not edit `cs-doom-v1` rows by hand.
 
 **Escalate / collect.** The cron log, the collect's output, and
 `leep-server verify --full`.

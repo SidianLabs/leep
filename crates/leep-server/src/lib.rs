@@ -396,7 +396,8 @@ pub fn router_with_read_classes(
     // any body is read.
     let router = router
         .layer(middleware::from_fn(limits::enforce))
-        .layer(Extension(budget));
+        .layer(Extension(budget))
+        .layer(Extension(limits::LoginGate::new()));
     // Inside authentication, so a request without a token is a 401 first,
     // and before any body is read.
     let router = router.layer(middleware::from_fn(guard::check));
@@ -1230,6 +1231,12 @@ async fn add_review(
             return Ok(review_lineage::forbidden(&why));
         }
     }
+    // Before anything is stored: a verdict that cannot take back every
+    // approval it should is refused whole.
+    let origins = match config.review.as_ref() {
+        Some(service) => service.take_back_origins(&repo, id, req.verdict).await?,
+        None => Vec::new(),
+    };
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
@@ -1256,12 +1263,12 @@ async fn add_review(
         && req.verdict != leep_core::review::Verdict::Withdrawn
     {
         if let (Some(expires), Some(jti)) = (who.expires, who.jti.clone()) {
-            repo.note_delegated_reviewer(&leep_core::review::DelegatedReviewer {
+            let row = leep_core::review::DelegatedReviewer {
                 name: who.name.clone(),
                 expires,
                 jti,
-            })
-            .await?;
+            };
+            repo.note_delegated_reviewer(&row, &who.ancestors).await?;
         }
     }
     let review = leep_core::review::Review {
@@ -1274,7 +1281,11 @@ async fn add_review(
     // A reject or withdrawal also takes back the approvals by the same
     // reviewer that carried to `id` (ADR 0085).
     let taken_back = match config.review.as_ref() {
-        Some(service) => service.take_back(&repo, id, &review, &who.name).await?,
+        Some(service) => {
+            service
+                .take_back(&repo, id, &origins, &review, &who.name)
+                .await?
+        }
         None => Vec::new(),
     };
     // A verdict on a changeset already landed is kept (it counts for its
@@ -1342,7 +1353,13 @@ async fn review_status(
         .ok_or_else(|| Error::Invalid(NEEDS_AUTH.into()))?;
     let target = q.target_ref.unwrap_or_else(|| "main".into());
     let refs = policy_refs(&repo, &config).await?;
-    Ok(Json(service.status(&repo, id, &target, &refs).await?))
+    let required = config
+        .land_policy
+        .as_ref()
+        .is_some_and(|p| p.requires_review(&target));
+    Ok(Json(
+        service.status(&repo, id, &target, required, &refs).await?,
+    ))
 }
 
 async fn list_refs(State(repo): S) -> ApiResult<Json<RefsResponse>> {
@@ -1470,6 +1487,11 @@ async fn rebase_onto(
 ) -> ApiResult<Response> {
     let req: RebaseOntoRequest = parse_json(&body)?;
     let repo = repo.with_land_policy_replaced(config.land_policy.clone());
+    // The new base joins the ref's history, so it is held to the path scope
+    // like a land of it (ADR 0126).
+    if let Some(refused) = agents::path_scope(&repo, who.as_ref(), name, req.onto).await? {
+        return Ok(refused);
+    }
     let actor = who.as_ref().map(|p| p.name.as_str());
     let Some(Extension(coordination)) = coordination.filter(|_| repo.land_coordinator().is_some())
     else {
@@ -1510,14 +1532,14 @@ async fn cas_ref(
     body: Bytes,
 ) -> ApiResult<Response> {
     let req: CasRefRequest = parse_json(&body)?;
+    // One policy snapshot for the whole move: protection, forward-only, checks.
+    let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     if let Some(new) = req.new {
-        if let Some(refused) = agents::path_scope(&repo, who.as_ref(), new).await? {
+        if let Some(refused) = agents::path_scope(&repo, who.as_ref(), name, new).await? {
             return Ok(refused);
         }
     }
     let ctx = ref_context(who.as_ref(), &req)?;
-    // One policy snapshot for the whole move: protection, forward-only, checks.
-    let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     let won = repo
         .cas_ref_checked(name, req.expected, req.new, &ctx)
         .await?;
@@ -1973,16 +1995,18 @@ async fn land(
     body: Bytes,
 ) -> ApiResult<Response> {
     let req: LandRequest = parse_json(&body)?;
+    // The policy the request arrived under, even if the body took a while or
+    // a reload happened since; `land` keeps it across its retries.
+    let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     // Scopes (ADR 0112) before any work, on whichever server takes it.
     if let Some(refused) = agents::ref_scope(who.as_ref(), &req.target_ref, "land on") {
         return Ok(refused);
     }
-    if let Some(refused) = agents::path_scope(&repo, who.as_ref(), req.changeset).await? {
+    if let Some(refused) =
+        agents::path_scope(&repo, who.as_ref(), &req.target_ref, req.changeset).await?
+    {
         return Ok(refused);
     }
-    // The policy the request arrived under, even if the body took a while or
-    // a reload happened since; `land` keeps it across its retries.
-    let repo = repo.with_land_policy_replaced(config.land_policy.clone());
     let actor = who.as_ref().map(|p| p.name.as_str());
     // Old clients send no `create` and keep the original behaviour.
     let create = req.create.unwrap_or(true);

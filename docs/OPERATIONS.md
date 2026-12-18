@@ -185,7 +185,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_derived_segment_age_clock_resets_total` | counter | `family` | Passes that started the `content-v1` age and keyframe clocks again because this server's previous pass of the family ended more than about two pass intervals before (another server held the lease, or no pass ran): expiries by age come later. |
 | `leep_changeset_dictionary` | gauge | none | The id of the newest changeset dictionary (0: none yet). |
 | `leep_land_cancelled_total` | counter | none | Lands whose caller went away (timeout, disconnect) while queued, dropped before their batch replayed them. |
-| `leep_land_batch_deadline_total` | counter | none | Lands answered 409 because their batch was still retrying 60 s after its first attempt (`MAX_BATCH_LIFETIME`, ADR 0059) and gave up instead of moving the ref. Clients resend; keyed lands are then answered from their record. Anything but rare means a store so slow, or a ref so contended, that lands do not finish. |
+| `leep_land_batch_deadline_total` | counter | none | Lands whose batch was still retrying 60 s after its first attempt (`MAX_BATCH_LIFETIME`, ADR 0059) and gave up instead of moving the ref. They are answered 409, or 500 if an earlier ref move of the batch failed and may have applied. Clients resend; keyed lands are then answered from their record. Anything but rare means a store so slow, or a ref so contended, that lands do not finish. |
 | `leep_land_answered_from_record_total` | counter | `original` = `present`, `missing` | Keyed lands answered from their land id record instead of landing again (ADR 0057). `missing`: the changeset was no longer stored (garbage collected, ADR 0059) and the record answered without reading it. |
 | `leep_gc_changeset_doom_conflicts_total` | counter | none | Writers answered 409 because a changeset they named stayed *deleting* for 30 s: a changeset collect was killed between announcing a delete and settling it (ADR 0059). The next collect settles it. |
 | `leep_gc_fence_active` | gauge | none | 1 while a changeset condemnation round is open (`gc-fence-active-v1`), as this server last read it; writers then read fence rows for what they name. 0 when no sweep has condemned anything unresolved. |
@@ -262,7 +262,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_blob_cache_misses_total` | counter | none | Blob reads that went to the durable store. |
 | `leep_blob_cache_bytes` | gauge | none | Bytes held in the cache. |
 | `leep_blob_cache_entries` | gauge | none | Blobs held in the cache. |
-| `leep_requests_limited_total` | counter | `reason` = `rate`, `concurrency`, `size`; `token` | Requests refused by a request limit (ADR 0020). `token` is the token's name, or `anonymous` for every client address when there is no tokens file. |
+| `leep_requests_limited_total` | counter | `reason` = `rate`, `concurrency`, `size`; `token` | Requests refused by a request limit (ADR 0020). `token` is the token's name, `signed` for every signed token, `agents` for the budget the agents below one root share, `login` for GitHub logins, or `anonymous` for every client address when there is no tokens file. |
 | `leep_requests_in_flight` | gauge | `token` | Requests in progress, until their response body has been sent. Only tokens that have a limit are tracked. |
 | `leep_request_body_bytes_in_flight` | gauge | none | Body bytes the requests in flight hold of the `--max-inflight-bytes` budget: each request's `Content-Length`, or its route's cap when it declares none, from admission until its handler finishes. |
 | `leep_request_body_budget_bytes` | gauge | none | The `--max-inflight-bytes` budget, for ratios. |
@@ -293,6 +293,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_text_merges_refused_total` | counter | none | Merges, rebases and lands refused because merging a file both sides changed would cost too much CPU (ADR 0122). Each answers 400 and names the file. |
 | `leep_tokens_expiring_soon` | gauge | none | Tokens in the tokens file whose `expires` is within 7 days and not yet past. Refreshed every minute and on every load. |
 | `leep_tokens_expired` | gauge | none | Tokens still in the tokens file whose `expires` has passed; requests with them get 401. |
+| `leep_revocations_unmatchable` | gauge | none | Entries of `signed.revoked` that no token can have, so they revoke nothing; the log names them at each load. |
 | `leep_token_expired_requests_total` | counter | `token` | Requests refused because their token had expired: an agent still using a token that ran out. |
 | `leep_config_reload_total` | counter | `result` = `ok`, `error` | Config reloads (SIGHUP) by result; both series exist from startup (ADR 0024). |
 | `leep_config_generation` | gauge | none | **Per process:** 1 at startup, plus one per successful reload, even when nothing changed. It resets on restart, so it differs between healthy servers that run identical config; do not alert on it. Use `leep_config_info` to compare servers. |
@@ -498,6 +499,13 @@ Tuning:
   all clients (see DEPLOY.md). The table holds 4096 addresses, idle ones are
   evicted, and extra active clients share one entry, so memory does not grow
   under a flood of spoofed or rotating sources.
+- Signed tokens each get the server-wide defaults, keyed by name (tokens of
+  one name share one budget, whatever their role), in a table
+  bounded the same way. In the metrics they share the label `token="signed"`.
+  Refusals by the budget that all agents below one root share have
+  `token="agents"`, and the client's message says so. Raise
+  `agents_limit_factor` on that root's entry if its fleet is meant to be that
+  busy.
 - Limits do not apply to `GET /v1/health`, `GET /v1/ready` or to unauthenticated requests
   (which fail with 401 without costing a token anything); rate-limit those at
   the proxy.
@@ -878,7 +886,7 @@ each ref an agent checks, gets its own checkout and its own
 
 ```sh
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-# Optional: compiled dependencies shared across refs and agents (see below).
+# Optional, and of no use with a new target dir per ref (see below).
 # export RUSTC_WRAPPER=sccache SCCACHE_DIR="$HOME/.cache/sccache" SCCACHE_CACHE_SIZE=10G
 
 for ref in review/a review/b; do
@@ -919,12 +927,18 @@ holds one target dir (a few GB with the settings below) only while it runs.
   `line-tables-only` for file:line in backtraces; on a small box, rerun a
   single failing test with `CARGO_PROFILE_TEST_DEBUG=line-tables-only`
   when you need them.
-- **Speed without sharing: sccache.** With `RUSTC_WRAPPER=sccache` (and
-  incremental off, as above), the compiled dependencies, which are most of
-  a cold build, come from sccache's cache instead of being rebuilt per
-  ref. sccache only serves finished compiler outputs, so separate target
-  dirs stay separate; cap it with `SCCACHE_CACHE_SIZE` and let one
-  directory serve every agent on the box.
+- **sccache needs the same target path each time.** With
+  `RUSTC_WRAPPER=sccache` (and incremental off, as above), a second build in
+  a target dir of another path took none of its 354 Rust compilations from
+  the cache; with the dir emptied and built again at the same path, 293 of
+  the 354 came from it. So it does nothing for the loop above, where every
+  ref gets a new path. It helps an agent that checks refs one after another:
+  use one fixed path, such as `CARGO_TARGET_DIR=$HOME/leep-target`, and
+  delete it between refs. Two runs must never share it at once, so hold a
+  lock for the whole run, from the first build to the last test: the e2e
+  tests run the binaries in that directory, and another run's build would
+  replace them. `flock` does this on Linux; macOS does not come with it.
+  Cap the cache with `SCCACHE_CACHE_SIZE`.
 - **Or a read-only warm seed.** Without sccache, build the base ref once
   into a seed directory with the same toolchain and environment, leave it
   read-only, and start each ref's target dir as a copy: `cp -a
@@ -1346,10 +1360,11 @@ step; never set it in production.
 Leep's own development runs through a live Leep server. Leep ref
 `main` is the source of truth, and GitHub `main` is its mirror. Agents
 land work on Leep refs `review/<area>-<desc>`; the mirror pushes each one to
-the GitHub branch of the same name. When the checks pass the agent squashes
-and lands its own work on `main`, and the mirror pushes that to GitHub `main`
-as a fast-forward. Nothing is merged on GitHub, and a pull request there is
-optional. What stays with the maintainer is in
+the GitHub branch of the same name. When the checks pass the agent reports to
+the coordinator, who has the diff reviewed; on the coordinator's "land it" the
+agent squashes and lands it on `main`, and the mirror pushes that to GitHub
+`main` as a fast-forward. Nothing is merged on GitHub, and a pull request there is
+optional. The review, and what stays with the maintainer, are in
 [PRODUCT.md](PRODUCT.md#how-work-is-reviewed). Both trunks are called `main`: in this
 section `main` is the Leep ref unless it says GitHub. (Older records, such
 as ADRs 0061 to 0063, call the Leep ref `leep-main`.)
@@ -1436,14 +1451,18 @@ need git credentials: they land in Leep and the mirror pushes.
    A change that adds an ADR runs `scripts/check-adr-numbers.sh --refs
    main` before each land: another review ref may have taken the same
    number under another file name, which no land conflict shows.
-3. If you want GitHub's CI or a review before landing, open a pull request
+3. If you want GitHub's CI before landing, open a pull request
    from that branch into `main`
    (`gh pr create --head review/<area>-<desc> --base main`). The body uses
    the sections of the `commit-and-pr` skill. CI runs on it. Otherwise run
    the checks in `CLAUDE.md` yourself.
-4. Answer any review comments by landing more commits on the review ref. A
-   newer push cancels the PR's older CI run.
-5. When the checks pass, squash and land on `main` in one command
+4. When the checks pass, report the ref, the full tip id, what ran and on
+   which tree, what did not run, and `df -h /` to the coordinator, and leave
+   the ref where it is. Answer the review by landing more commits on the
+   review ref, then report the new tip. A newer push cancels the PR's older
+   CI run.
+5. When the coordinator says "land it" for the reported tip, squash and land
+   on `main` in one command
    ([CLI.md](CLI.md#landing-a-branch-as-one-changeset)):
    ```sh
    leep switch review/<area>-<desc>
@@ -1491,7 +1510,8 @@ need git credentials: they land in Leep and the mirror pushes.
      not resolve it there, since CI never ran on that result. Run
      `leep reset --hard --force "$x"`, merge `main` into the review
      ref as above, and start step 5 again.
-6. The mirror pushes `main` to GitHub `main` as a fast-forward. Close
+6. Report the changeset id to the coordinator. The mirror pushes `main` to
+   GitHub `main` as a fast-forward. Close
    the PR, if there is one, with the comment `Landed as <sha>`, the commit on GitHub `main`
    (its `Leep-Changeset:` trailer names the changeset).
 7. Once the maintainer agrees, delete the review ref
@@ -2704,7 +2724,7 @@ Choosing durations:
 
 | Setting | Must exceed | Default |
 |---|---|---|
-| `--fence` (gc) | the servers' `--request-timeout` plus clock skew between hosts plus a margin | 10m |
+| `--fence` (gc) | the servers' `--request-timeout` plus `--meta-statement-timeout` (Postgres) plus clock skew between hosts plus a margin; and the longest a delete already sent can still take effect (below) | 15m |
 | `--request-timeout` (server, `LEEP_REQUEST_TIMEOUT`) | the longest legitimate request, for example a large blob upload on a slow link | 5m |
 | `--grace` (gc) | the time a client takes from upload to commit, and the request timeout; and 1h, the longest a derived segment filter round holds a stored blob before its manifest names it (ADR 0109), with a margin: `gc` warns under 2h, safe then only while no server runs derived segment passes | 24h |
 
@@ -2712,6 +2732,29 @@ If you raise `--request-timeout`, raise `--fence` with it. `--request-timeout
 0` removes the bound the fence relies on; GC is then not safe beside servers.
 `gc` refuses `--fence 0` unless `--unsafe-no-fence` is given, which is only
 valid with every server stopped.
+
+**A gc that is killed or stalls inside a delete.** A run that cannot renew its
+lease for 50 s stops where it is, whatever the store's own timeouts and
+retries. A request it had already sent can still take effect. So the next
+`gc` that finds an unsettled delete waits one `--fence`, counted from when it
+took the lease, before it settles it, and says so in its log; expect such a
+run to take that much longer. Until then writers are answered 409 after a 30 s
+wait: uploads of the content, and for `gc --unreachable` every create, land and
+ref move that names a changeset of the interrupted batch. A `gc condemn` (or
+`--condemn-only`) in between does not end that; only a collect does. To end it
+sooner, run the collect by hand.
+
+- *Clocks.* On Postgres the database's clock decides when a lease has lapsed
+  (with SQLite, the host's). A run judges its own lease, and that wait, by its
+  own monotonic clock. Clocks of two hosts are never compared, so their skew
+  does not matter here.
+- *What is left exposed.* A delete that takes effect more than a fence after
+  the next run started: a disk call hung that long, or a bucket that applies a
+  request that late (S3 refuses one signed over 15 minutes ago, so keep the
+  default fence or a longer one). And a gc host that is suspended in the middle
+  of a delete and resumed after another gc finished: its clock stood still, so
+  it can send requests until its next renewal, at most 10 s. Don't suspend or
+  snapshot a host while gc runs on it.
 
 Run one GC at a time. A cron job such as `17 3 * * *  leep-env leep-server gc`
 works, in the server user's crontab (see [Packing blobs](#packing-blobs) for
@@ -2738,8 +2781,10 @@ ever lost (ADR 0012, "Pruning claims").
 
 Signals: a burst of 400 "missing blob" right after a condemn is normal (clients
 retry by re-uploading); 409 on `PUT /v1/blobs/{hash}` means a collect was
-killed mid-delete of that blob, so run `leep-server gc collect` again; 408
-means a request exceeded `--request-timeout`.
+killed mid-delete of that blob, so run `leep-server gc collect` again. That
+run waits up to one `--fence` before it settles the delete, since the killed
+run's last request may still be on its way; until then uploads of the blob keep
+getting 409. A 408 means a request exceeded `--request-timeout`.
 
 Upgrade note: servers built before ADR 0012 ignore condemnations. Upgrade every
 server before the first `condemn`.
@@ -2835,11 +2880,12 @@ condemns, waits `--fence` and collects.
   60 s, so the next run may be refused once.
 - **The fence is checked.** `gc` refuses a `--fence` that does not exceed
   the longest a writer can act on what it read: request timeout plus
-  statement timeout plus the flag's 10 s, a land batch's 60 s plus one
-  statement, and the index fence, plus a minute of skew. Blob GC checks
-  the first term. `--unsafe-fence` overrides it, and is only safe while no
-  server runs with those bounds. `--fence 0` still needs
-  `--unsafe-no-fence`.
+  statement timeout plus the flag's 10 s, a land batch's 60 s plus the 60 s
+  its ref move may take plus one statement, and the index fence, plus a
+  minute of skew. Blob GC checks the first term. `--unsafe-fence` and
+  `--unsafe-no-fence` both skip this check, and are only safe while no server
+  runs with those bounds. `--fence 0` needs `--unsafe-no-fence`;
+  `--unsafe-fence` does not allow it.
 - **What it deletes:**
   - the changesets, with their `root_tree`, `generation`, `skiplist`,
     `last_merge-v1`, `gc-mark-v1`, `rebased-origin-v1`, `history-tree-v4`
@@ -2859,6 +2905,29 @@ condemns, waits `--fence` and collects.
   - `gc` refuses a `--backup-fence` longer than `--tombstone-retention`
     (default 7d): tombstones are dropped after the retention. Give both
     jobs the same retention.
+- **Half a git map.** An import writes two rows per commit:
+  `git-to-leep-v1`, by which later imports skip it, and `leep-to-git-v1`,
+  which keeps its changeset from being swept. Early versions wrote them one
+  after the other, so an import killed in between could leave only the first.
+  Such a changeset can be swept if nothing else names it. Nothing has to be
+  done: the next import that reaches the commit writes the missing row, or
+  imports the commit again if the changeset is gone. `verify` does not report
+  these. To list the half-mapped changesets that are still stored, on
+  Postgres:
+
+  ```sql
+  SELECT encode(g.value, 'hex') FROM derived g
+  LEFT JOIN derived l ON l.kind = 'leep-to-git-v1' AND l.key = g.value
+  WHERE g.kind = 'git-to-leep-v1' AND l.key IS NULL
+    AND EXISTS (SELECT 1 FROM changesets c WHERE c.id = g.value);
+  ```
+
+  On SQLite, use `hex(g.value)`. The query reads every map row. Some of the
+  changesets it lists are safe already: a sweep keeps one that a wholly
+  mapped descendant, a ref or anything else reaches. Without the last line
+  it also lists half maps whose changeset was swept; the `git-to-leep-v1`
+  row outlives it, and the next import that reaches the commit imports it
+  again.
 - **Reading a deleted changeset** answers 404. A rebased copy still names
   its deleted original as `via`, and a keyed land retry is answered from
   its record. A client that still has a deleted changeset's body can store
@@ -2885,8 +2954,9 @@ What every server already does (phase 1):
   every new changeset; sweeps and the dry run age changesets by it.
 - **Rescues.** Before a server stores anything that names an existing
   changeset (a child, a land, a rebase or merge, a ref move including
-  `leep undo`, a signature or review), and `leep-git export` before it
-  writes a mirror map, it checks whether a sweep condemned that changeset.
+  `leep undo`, a signature or review), and `leep-git` before an export or
+  import writes a mirror map or moves a ref, it checks whether a sweep
+  condemned that changeset.
   If so, it rescues it and its condemned ancestors, ancestors first. The
   check reads one row (`gc-fence-active-v1`) at most every 10 s per
   server while no sweep runs.
@@ -3259,7 +3329,12 @@ A first repack of millions of loose objects takes hours, and the inodes come
 back only when it finishes (after the fence and cleanup):
 [LeepInodesLow](RUNBOOKS.md#leepinodeslow) has the measured times.
 
-GC and repack may overlap; a blob GC deletes during a repack stays deleted.
+GC and repack may overlap. Live blobs are safe, and a blob GC deletes stays
+deleted, with one exception: if a repack is just then deleting the loose copies
+it packed, it can put the blob back, stored and readable, until the next `gc`
+deletes it. Versions before 2026-12-17 could also leave a blob behind that GC
+deleted as a repack published its pack. When a blob has to be gone for good, run
+`gc` once more with no repack running.
 GC deletes a packed blob by appending a line to `packs/tombstones`. A repack
 leaves those blobs out of every pack it writes, and drops the lines of the
 packs it replaces. Reads of packed blobs decode a delta chain (at most 32
@@ -3650,6 +3725,13 @@ PATH=/usr/local/bin:/usr/bin:/bin
 20 5 * * 0  leep-env leep-server backup-verify --from /backups/leep --rehash
 ```
 
+- **`--no-check` needs a `backup-verify`.** `restore` refuses a snapshot taken
+  with `backup --no-check` until a `backup-verify` of that snapshot has passed
+  (or with `--accept-failed-check`). `backup-verify` checks the newest snapshot
+  unless given `--snapshot`, so a weekly one proves one snapshot in seven:
+  with `--no-check` every night, run it after every backup. If the backup used
+  `--blobs-to URL`, give both `backup-verify` and `restore` the same
+  `--blobs-from URL`: the proof covers only the blobs it checked.
 - **RPO** (data you can lose): everything landed after the newest sealed
   snapshot's instant (`snapshot_taken_at` in the manifest), so the backup
   interval plus the duration of the run is the worst case. The ref log shows
@@ -3725,7 +3807,7 @@ Refusals, which are the point:
 | `destination blob store is not empty` | Blobs already there | `--resume` continues an interrupted restore (metadata must still be empty); `--force` allows it anyway |
 | `newer than this server (vN)` | The backup's schema is newer than this binary | Restore with the newer `leep-server` (ADR 0023); never edit the backup |
 | `does not match its manifest` | `meta.db` was damaged or replaced | Use another snapshot |
-| `closure check failed` / `was skipped` | The backup was sealed with problems, or without a check | Use another snapshot, or `--accept-failed-check` after reading the problems |
+| `closure check failed` / `was skipped` | The backup was sealed with problems, or without a check, and no `backup-verify` of it against these blobs passed since | Run `backup-verify` with the same `--from`, `--snapshot` and `--blobs-from`, then restore again; use another snapshot; or `--accept-failed-check` after reading the problems |
 | `manifest format N` | Written by a newer Leep | Use a newer `leep-server` |
 
 An older schema is not a refusal: it is migrated on a scratch copy and loaded
@@ -3750,7 +3832,13 @@ leep-server backup-verify --from /backups/leep --rehash      # also re-read and 
 Exit `0` clean, `1` problems (with the first ones named), `2` could not run. Run
 it after copying a backup elsewhere, after a `--no-blobs` run, and from cron
 against the backup directory: bit rot in the pool shows up here, not during the
-disaster.
+disaster. A pass is recorded beside the manifest (`verified.json`), so
+`restore` accepts a snapshot whose own check was skipped, though not with
+`--no-check`: a pass says what the pool held then. Each run withdraws the earlier
+pass before it checks. On a medium it cannot write to it still exits `0`, with a
+warning, or `2` if an earlier pass there cannot be withdrawn. Without `--rehash`
+it checks that every blob is there, not its bytes; `restore` hashes what it
+copies.
 
 ### The restore drill
 
@@ -3809,8 +3897,8 @@ point), `duration`, `check_problems`, `changesets`, `blobs_copied`,
 A run is ok (`leep_backup_last_run_ok 1`, last-success time advanced) when it
 sealed and its closure check, if it ran, found nothing. `--no-check` skips the
 check by choice, so it is not a failure: `leep_backup_last_run_checked` is 0
-instead, and `restore` still refuses that snapshot unless given
-`--accept-failed-check`. If your backups skip the check, the weekly
+instead, and `restore` refuses that snapshot until a `backup-verify` of it
+passes, unless given `--accept-failed-check`. If your backups skip the check, the weekly
 `backup-verify` ([LeepBackupVerifyFailed](RUNBOOKS.md#leepbackupverifyfailed))
 is what proves them; if every backup must be checked, alert on
 `leep_backup_last_run_checked == 0` too (the comment on LeepBackupCheckFailed
@@ -3818,10 +3906,11 @@ shows how).
 
 The gap to know about: a deployment whose backups all use `--no-check` gets
 neither LeepBackupStale nor LeepBackupCheckFailed, yet `restore` refuses every
-one of those snapshots (`this snapshot's closure check was skipped`) without `--accept-failed-check`.
+one of those snapshots (`this snapshot's closure check was skipped`) that no
+`backup-verify` has passed, without `--accept-failed-check`.
 `leep_backup_last_checked_success_timestamp_seconds` moves only when the check
-ran and passed, so it is the age of the newest snapshot restore accepts by
-default; point LeepBackupStale at it if that is the recovery point you
+ran and passed, so it is the age of the newest snapshot restore accepts
+without a `backup-verify`; point LeepBackupStale at it if that is the recovery point you
 promise, or check a snapshot now and then without `--no-check`.
 
 ## Crash and fault tests

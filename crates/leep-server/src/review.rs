@@ -31,11 +31,13 @@ use async_trait::async_trait;
 use leep_core::api::{
     OriginReview, OriginStatus, PathReview, ReviewEntry, ReviewStatusResponse, ReviewsResponse,
 };
+use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::review::{Review, ReviewSource, Verdict, NEEDS_REVIEW_MARKER};
 use leep_core::{ChangesetId, Error, Result};
 use leep_derive::owners::OwnersResolver;
 use leep_derive::review::{
     AutoRule, Carried, CarryRefusal, CarryScope, ChangesetReview, PathRule, ReviewRules,
+    MAX_CARRY_CANDIDATES,
 };
 use leep_derive::{LandPolicy, Repo};
 use serde::Deserialize;
@@ -65,9 +67,40 @@ struct LineageFile {
 /// Most candidates with reviews one judgement compares (ADR 0085).
 pub const MAX_CARRY_CHECKS: usize = 16;
 
-/// Reviews of carry candidates read once per status request or land check.
+/// Most origins a rejection or withdrawal takes approvals back from. Far
+/// past what a land reads, since an approval left on one stays live, but
+/// bounded: a client writes the origins, and each costs two reads.
+pub const MAX_TAKE_BACK_ORIGINS: usize = 1024;
+
+/// More origins than one judgement reads. One left out could hold a
+/// rejection, so nothing carries and a land is refused (ADR 0085).
+#[derive(Clone, Copy)]
+enum TooManyOrigins {
+    Named,
+    Reviewed,
+}
+
+impl TooManyOrigins {
+    fn text(self, id: ChangesetId, target_ref: &str) -> String {
+        let (limit, what) = match self {
+            TooManyOrigins::Named => (MAX_CARRY_CANDIDATES, "origins"),
+            TooManyOrigins::Reviewed => (MAX_CARRY_CHECKS, "origins that others reviewed"),
+        };
+        format!(
+            "changeset {id} names more than {limit} {what} (`{EXTRA_REBASED_FROM}`, and theirs \
+             in turn), the most a land reads, so a rejection of one could be missed; land the \
+             change as a new changeset, which names none (from its branch, `leep land --squash \
+             --ref {target_ref}`), and have that one reviewed as it stands"
+        )
+    }
+}
+
+/// What one review decision (a status request, a listing or a land check)
+/// reads once and then keeps: the live delegated reviewers, whose number has
+/// no limit, and the reviews of each carry candidate.
 #[derive(Default)]
 pub struct CarryCache {
+    delegated: Option<Vec<String>>,
     reviews: HashMap<ChangesetId, Vec<Review>>,
 }
 
@@ -184,36 +217,46 @@ impl ReviewService {
                 .any(|(n, exp)| n == root && exp.is_none_or(|e| now < e))
     }
 
-    fn revoked(&self, name: &str, jti: Option<&str>) -> bool {
+    /// `ids` are the token's own id and those above it.
+    fn revoked(&self, name: &str, ids: &[&str]) -> bool {
         self.revoked.iter().any(|r| match r.strip_prefix("jti:") {
-            Some(j) => jti == Some(j),
+            Some(j) => ids.contains(&j),
             None => name == r || leep_core::agent::is_descendant(name, r),
         })
     }
 
-    /// The tokens-file reviewers, then the delegated identities that posted
-    /// a review here with the `review` grant (ADR 0119's roster), while the
-    /// token they reviewed with is live and unrevoked and their root may
-    /// still write, review and spawn. Read on every call, so a revocation
-    /// or an expiry counts at once.
+    /// The tokens-file reviewers, then [`Self::delegated`].
     pub async fn all_reviewers(&self, repo: &Repo) -> Result<Vec<String>> {
         let mut out = self.reviewers.clone();
+        out.extend(self.delegated(repo).await?);
+        Ok(out)
+    }
+
+    /// The delegated identities that posted a review here with the `review`
+    /// grant (ADR 0119's roster), while the token they reviewed with is live
+    /// and unrevoked and their root may still write, review and spawn. Read
+    /// once for every decision, so a revocation or an expiry counts from the
+    /// next one.
+    async fn delegated(&self, repo: &Repo) -> Result<Vec<String>> {
         if self.roots.is_empty() {
-            return Ok(out);
+            return Ok(Vec::new());
         }
         let now = leep_core::store::unix_now();
-        for r in repo
-            .delegated_reviewers(leep_core::agent::MAX_DELEGATED_REVIEWERS)
-            .await?
-        {
-            if now < r.expires
-                && self.live_root(&r.name, now)
-                && !self.revoked(&r.name, Some(&r.jti))
-            {
-                out.push(r.name);
-            }
-        }
-        Ok(out)
+        let mut rows = repo.delegated_reviewers(now).await?;
+        rows.retain(|r| self.live_root(&r.name, now));
+        // Only an id in the list makes what is above a token matter.
+        let above = if self.revoked.iter().any(|r| r.starts_with("jti:")) {
+            let jtis: Vec<&str> = rows.iter().map(|r| r.jti.as_str()).collect();
+            repo.delegated_ancestors(&jtis).await?
+        } else {
+            Default::default()
+        };
+        rows.retain(|r| {
+            let mut ids = vec![r.jti.as_str()];
+            ids.extend(above.get(&r.jti).into_iter().flatten().map(String::as_str));
+            !self.revoked(&r.name, &ids)
+        });
+        Ok(rows.into_iter().map(|r| r.name).collect())
     }
 
     /// Whether `name` may be asked to review now: a tokens-file reviewer,
@@ -231,7 +274,7 @@ impl ReviewService {
                 .split('/')
                 .skip(1)
                 .all(|seg| leep_core::agent::check_segment(seg).is_ok())
-            && !self.revoked(name, None))
+            && !self.revoked(name, &[]))
     }
 
     /// The policy's auto rules, for closing review requests by content.
@@ -246,8 +289,13 @@ impl ReviewService {
 
     /// Stored reviews of exactly `id`, one lookup per principal, sorted by
     /// reviewer. A row that does not decode or names another reviewer counts
-    /// as absent.
-    pub async fn reviews_for(&self, repo: &Repo, id: ChangesetId) -> Result<Vec<Review>> {
+    /// as absent. `seen` is the decision's, which reads the roster once.
+    async fn reviews_for(
+        &self,
+        repo: &Repo,
+        id: ChangesetId,
+        seen: &mut CarryCache,
+    ) -> Result<Vec<Review>> {
         let mut out = Vec::new();
         for name in &self.reviewers {
             match repo.get_review(id, name).await {
@@ -256,15 +304,15 @@ impl ReviewService {
                 Err(e) => return Err(e),
             }
         }
-        if !self.roots.is_empty() {
-            // Delegated reviewers (ADR 0112), in batched lookups: there may
-            // be hundreds.
-            let all = self.all_reviewers(repo).await?;
-            let delegated = &all[self.reviewers.len()..];
-            if !delegated.is_empty() {
-                let mut found = repo.reviews_by(&[id], delegated).await?;
-                out.extend(found.remove(&id).unwrap_or_default());
-            }
+        // Delegated reviewers (ADR 0112), in batched lookups: there may be
+        // thousands.
+        if seen.delegated.is_none() {
+            seen.delegated = Some(self.delegated(repo).await?);
+        }
+        let delegated = seen.delegated.as_deref().unwrap_or_default();
+        if !delegated.is_empty() {
+            let mut found = repo.reviews_by(&[id], delegated).await?;
+            out.extend(found.remove(&id).unwrap_or_default());
         }
         out.sort_by(|a, b| a.reviewer.cmp(&b.reviewer));
         Ok(out)
@@ -272,9 +320,14 @@ impl ReviewService {
 
     /// [`Self::reviews_for`] with each review's `review-source-v1` row, when
     /// there is one.
-    async fn entries_for(&self, repo: &Repo, id: ChangesetId) -> Result<Vec<ReviewEntry>> {
+    async fn entries_for(
+        &self,
+        repo: &Repo,
+        id: ChangesetId,
+        seen: &mut CarryCache,
+    ) -> Result<Vec<ReviewEntry>> {
         let mut out = Vec::new();
-        for review in self.reviews_for(repo, id).await? {
+        for review in self.reviews_for(repo, id, seen).await? {
             let row = repo.get_review_source(id, &review.reviewer).await?;
             out.push(ReviewEntry {
                 source: row
@@ -295,8 +348,13 @@ impl ReviewService {
     /// A changeset with neither but recorded as a server-made rebase of one
     /// that has some reports those, with `via` naming the original: they do
     /// not count, since the copy does not reproduce their change.
+    ///
+    /// With more origins than a judgement reads ([`TooManyOrigins`]) only
+    /// `id`'s own reviews are listed, and nothing says so: this answers what
+    /// was said, never whether `id` is approved. `status` gives the refusal.
     pub async fn describe(&self, repo: &Repo, id: ChangesetId) -> Result<ReviewsResponse> {
-        let mut own = self.entries_for(repo, id).await?;
+        let mut seen = CarryCache::default();
+        let mut own = self.entries_for(repo, id, &mut seen).await?;
         let mine: Vec<Review> = own.iter().map(|e| e.review.clone()).collect();
         // A listing names no ref: judge as the server's default lands do,
         // with the policy's identical-only globs but no ref's `OWNERS`.
@@ -306,11 +364,11 @@ impl ReviewService {
                 id,
                 &mine,
                 &mut CarryScope::for_ref(repo.carry_merges(""), None),
-                &mut CarryCache::default(),
+                &mut seen,
                 None,
             )
             .await?;
-        for c in carried {
+        for c in carried.unwrap_or_default() {
             for review in c.reviews {
                 let row = repo.get_review_source(c.from, &review.reviewer).await?;
                 own.push(ReviewEntry {
@@ -331,7 +389,7 @@ impl ReviewService {
             });
         }
         for origin in repo.rebase_chain(id).await? {
-            let found = self.entries_for(repo, origin).await?;
+            let found = self.entries_for(repo, origin, &mut seen).await?;
             if !found.is_empty() {
                 return Ok(ReviewsResponse {
                     reviews: found,
@@ -347,9 +405,11 @@ impl ReviewService {
 
     /// Judge `id` for a land on `target_ref` with its own reviews and those
     /// carried from the changesets it names as its origins whose reviewed
-    /// changes it reproduces (ADR 0085, 0089). `seen` keeps each
-    /// candidate's reviews for the rest of the request or land check;
-    /// `origins`, when given, gets what was found about each candidate.
+    /// changes it reproduces (ADR 0085, 0089). `seen` keeps the roster and
+    /// each candidate's reviews for the rest of the request or land check;
+    /// `origins`, when given, gets what was found about each candidate. With
+    /// more origins than it reads, the second answer is why a land is
+    /// refused, and the first counts `id`'s own reviews alone.
     async fn judge(
         &self,
         repo: &Repo,
@@ -358,14 +418,20 @@ impl ReviewService {
         owners: &mut OwnersResolver<'_>,
         seen: &mut CarryCache,
         origins: Option<&mut Vec<OriginStatus>>,
-    ) -> Result<ChangesetReview> {
-        let reviews = self.reviews_for(repo, id).await?;
+    ) -> Result<(ChangesetReview, Option<String>)> {
+        let reviews = self.reviews_for(repo, id, seen).await?;
         let mut scope = CarryScope::for_ref(repo.carry_merges(target_ref), Some(&mut *owners));
         let carried = self
             .carried(repo, id, &reviews, &mut scope, seen, origins)
             .await?;
-        repo.review_changeset_carried(id, &self.rules, &reviews, &carried, owners)
-            .await
+        let (carried, refused) = match carried {
+            Ok(c) => (c, None),
+            Err(many) => (Vec::new(), Some(many.text(id, target_ref))),
+        };
+        let review = repo
+            .review_changeset_carried(id, &self.rules, &reviews, &carried, owners)
+            .await?;
+        Ok((review, refused))
     }
 
     /// The verdicts `id` takes from candidate origins. A reviewer with any
@@ -376,9 +442,10 @@ impl ReviewService {
     /// its own, so a resolved stack carries every entry whose reviewed
     /// changes it kept exactly.
     ///
-    /// At most [`MAX_CARRY_CHECKS`] candidates with reviews are compared.
-    /// One more and nothing carries at all: stopping early could drop a
-    /// newer reject that a later candidate holds. `scope` says where a path
+    /// At most [`MAX_CARRY_CANDIDATES`] candidates are read, and at most
+    /// [`MAX_CARRY_CHECKS`] with reviews compared. With one more the answer is
+    /// [`TooManyOrigins`]: stopping early could drop a newer reject that a
+    /// later candidate holds. `scope` says where a path
     /// may carry as the server's rebase or a union of insertions (ADR 0089,
     /// 0092).
     /// `origins`, when given, gets each compared candidate with its
@@ -391,15 +458,19 @@ impl ReviewService {
         scope: &mut CarryScope<'_, '_>,
         seen: &mut CarryCache,
         mut origins: Option<&mut Vec<OriginStatus>>,
-    ) -> Result<Vec<Carried>> {
+    ) -> Result<std::result::Result<Vec<Carried>, TooManyOrigins>> {
+        let (candidates, more) = repo.carry_walk(id).await?;
+        if more {
+            return Ok(Err(TooManyOrigins::Named));
+        }
         let mut out = Vec::new();
         let mine: HashSet<&str> = own.iter().map(|r| r.reviewer.as_str()).collect();
         let mut checks = 0;
-        for from in repo.carry_candidates(id).await? {
+        for from in candidates {
             let reviews: Vec<Review> = match seen.reviews.get(&from) {
                 Some(r) => r.clone(),
                 None => {
-                    let r = self.reviews_for(repo, from).await?;
+                    let r = self.reviews_for(repo, from, seen).await?;
                     seen.reviews.insert(from, r.clone());
                     r
                 }
@@ -413,7 +484,6 @@ impl ReviewService {
             }
             checks += 1;
             if checks > MAX_CARRY_CHECKS {
-                tracing::info!(%id, "review carry: too many reviewed candidates, none carried");
                 if let Some(o) = origins {
                     for s in o.iter_mut() {
                         s.carried = false;
@@ -423,7 +493,7 @@ impl ReviewService {
                         ));
                     }
                 }
-                return Ok(Vec::new());
+                return Ok(Err(TooManyOrigins::Reviewed));
             }
             let check = repo.carry_check(from, id, &self.rules, scope).await?;
             if let Some(o) = origins.as_deref_mut() {
@@ -464,7 +534,34 @@ impl ReviewService {
                 _ => {}
             }
         }
-        Ok(out)
+        Ok(Ok(out))
+    }
+
+    /// The origins a verdict on `id` may take approvals back from: none for
+    /// an approval, else all of them, past the 64 a land reads. Asked before
+    /// the verdict is stored: with more than [`MAX_TAKE_BACK_ORIGINS`] the
+    /// verdict is refused, since it could leave an approval live unsaid.
+    /// Nothing is lost by that: `id` names too many origins to land where
+    /// review is required, so no verdict on it decides anything.
+    pub async fn take_back_origins(
+        &self,
+        repo: &Repo,
+        id: ChangesetId,
+        verdict: Verdict,
+    ) -> Result<Vec<ChangesetId>> {
+        if verdict == Verdict::Approve {
+            return Ok(Vec::new());
+        }
+        let (origins, more) = repo.carry_walk_to(id, MAX_TAKE_BACK_ORIGINS).await?;
+        if more {
+            return Err(Error::Policy(format!(
+                "changeset {id} names more than {MAX_TAKE_BACK_ORIGINS} origins \
+                 (`{EXTRA_REBASED_FROM}`, and theirs in turn), so an approval of yours on one \
+                 of them could be missed; it cannot land where review is required, so give the \
+                 verdict on the changesets you approved instead"
+            )));
+        }
+        Ok(origins)
     }
 
     /// After `reviewer` rejects or withdraws on `id`, the same verdict on
@@ -476,24 +573,23 @@ impl ReviewService {
     /// The verdict being posted is the reviewer's newest word whatever the
     /// clocks say, so an approval stamped later (skewed servers, a clock
     /// stepped back) is still taken back, and the row written is stamped no
-    /// earlier than it so the judge never ranks it below. Not capped: every
-    /// approval left would stay live, and the hint walk bounds the work.
+    /// earlier than it so the judge never ranks it below. `origins` is what
+    /// [`Self::take_back_origins`] found.
     pub async fn take_back(
         &self,
         repo: &Repo,
         id: ChangesetId,
+        origins: &[ChangesetId],
         review: &Review,
         via: &str,
     ) -> Result<Vec<ChangesetId>> {
-        if review.verdict == Verdict::Approve {
-            return Ok(Vec::new());
-        }
+        let mut theirs = repo
+            .reviews_by(origins, std::slice::from_ref(&review.reviewer))
+            .await?;
         let mut written = Vec::new();
-        for from in repo.carry_candidates(id).await? {
-            let theirs = match repo.get_review(from, &review.reviewer).await {
-                Ok(Some(r)) => r,
-                Ok(None) | Err(Error::Encoding(_)) => continue,
-                Err(e) => return Err(e),
+        for &from in origins {
+            let Some(theirs) = theirs.remove(&from).and_then(|mut r| r.pop()) else {
+                continue;
             };
             if theirs.verdict != Verdict::Approve {
                 continue;
@@ -544,19 +640,22 @@ impl ReviewService {
     /// head of `target_ref` as the land policy judges it, with its own
     /// reviews and any carried from an origin it reproduces (ADR 0085).
     /// `on_refs` are the refs to report as already holding `id`, among
-    /// `target_ref` and `policy_refs`.
+    /// `target_ref` and `policy_refs`. `refused` is set only where a land on
+    /// `target_ref` would be refused: `requires_review` says the ref needs
+    /// reviews at all.
     pub async fn status(
         &self,
         repo: &Repo,
         id: ChangesetId,
         target_ref: &str,
+        requires_review: bool,
         policy_refs: &[String],
     ) -> Result<ReviewStatusResponse> {
         repo.get_changeset(id).await?;
         let head = repo.meta().get_ref(target_ref).await?;
         let mut owners = OwnersResolver::new(repo, head).await?;
         let mut origins = Vec::new();
-        let review = self
+        let (review, unread) = self
             .judge(
                 repo,
                 id,
@@ -571,9 +670,12 @@ impl ReviewService {
             refs.extend(policy_refs.iter().filter(|r| *r != target_ref).cloned());
             repo.refs_holding(id, &refs).await?
         };
-        // A changeset already on a ref has nothing left to refuse.
-        let refused = if on_refs.is_empty() {
-            bad_owners_text(repo, id).await?
+        // A changeset already on the target has nothing left to refuse. On
+        // another ref only (a release branch) a land on the target is still
+        // judged.
+        let landed = on_refs.iter().any(|r| r == target_ref);
+        let refused = if requires_review && !landed {
+            bad_owners_text(repo, id).await?.or(unread)
         } else {
             None
         };
@@ -669,6 +771,10 @@ impl LandPolicy for RequireReview {
         self.refs.contains(target_ref)
     }
 
+    fn requires_review(&self, target_ref: &str) -> bool {
+        self.applies_to(target_ref)
+    }
+
     /// Owners come from the head's tree, so a decision is only good for it.
     fn depends_on_head(&self) -> bool {
         true
@@ -688,10 +794,16 @@ impl LandPolicy for RequireReview {
                 tracing::info!(%id, target_ref, "land refused: bad OWNERS line");
                 return Err(Error::Policy(why));
             }
-            let review = self
+            let (review, unread) = self
                 .service
                 .judge(repo, *id, target_ref, &mut owners, &mut seen, None)
                 .await?;
+            // Coded `invalid`, not `needs_review`: asking for a review, which
+            // is what clients do with that code, cannot help here.
+            if let Some(why) = unread {
+                tracing::info!(%id, target_ref, "land refused: too many origins");
+                return Err(Error::Policy(why));
+            }
             if let Some(p) = review.first_blocker() {
                 tracing::info!(%id, target_ref, path = %p.path, "land refused: needs review");
                 return Err(Error::Policy(blocker_text(*id, p)));

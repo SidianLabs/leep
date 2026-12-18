@@ -3,6 +3,7 @@
 //! changeset without its parent, and finish what a killed run left.
 
 use leep_core::api::LandResponse;
+use leep_core::Hash;
 
 use super::*;
 use crate::changeset_gc::{
@@ -643,6 +644,170 @@ async fn collect_killed_between_doom_and_delete_resumes() {
     }
 }
 
+type Meanwhile = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Runs `meanwhile` once, after the tombstone pass has read which changesets
+/// are stored and before it deletes rows.
+struct BeforeRowDelete {
+    inner: Arc<MemoryMetaStore>,
+    meanwhile: std::sync::Mutex<Option<Meanwhile>>,
+}
+
+#[async_trait::async_trait]
+impl MetaStore for BeforeRowDelete {
+    async fn delete_derived_keys(&self, kinds: &[&str], keys: &[Hash]) -> Result<u64> {
+        let meanwhile = self.meanwhile.lock().unwrap().take();
+        if let Some(f) = meanwhile {
+            f.await;
+        }
+        self.inner.delete_derived_keys(kinds, keys).await
+    }
+    async fn put_changeset(&self, cs: &Changeset) -> Result<ChangesetId> {
+        self.inner.put_changeset(cs).await
+    }
+    async fn get_changeset(&self, id: &ChangesetId) -> Result<Option<Changeset>> {
+        self.inner.get_changeset(id).await
+    }
+    async fn list_changesets(
+        &self,
+        after: Option<ChangesetId>,
+        limit: usize,
+    ) -> Result<Vec<ChangesetId>> {
+        self.inner.list_changesets(after, limit).await
+    }
+    async fn get_ref(&self, name: &str) -> Result<Option<ChangesetId>> {
+        self.inner.get_ref(name).await
+    }
+    async fn cas_ref_logged(
+        &self,
+        name: &str,
+        expected: Option<ChangesetId>,
+        new: Option<ChangesetId>,
+        ctx: &leep_core::RefUpdateContext,
+    ) -> Result<bool> {
+        self.inner.cas_ref_logged(name, expected, new, ctx).await
+    }
+    async fn ref_log(
+        &self,
+        name: Option<&str>,
+        before_seq: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<leep_core::RefLogEntry>> {
+        self.inner.ref_log(name, before_seq, limit).await
+    }
+    async fn list_refs(&self) -> Result<BTreeMap<String, ChangesetId>> {
+        self.inner.list_refs().await
+    }
+    async fn get_derived(&self, kind: &str, key: &Hash) -> Result<Option<Bytes>> {
+        self.inner.get_derived(kind, key).await
+    }
+    async fn put_derived(&self, kind: &str, key: &Hash, value: Bytes) -> Result<()> {
+        self.inner.put_derived(kind, key, value).await
+    }
+    async fn cas_derived(
+        &self,
+        kind: &str,
+        key: &Hash,
+        expected: Option<&[u8]>,
+        new: Bytes,
+    ) -> Result<bool> {
+        self.inner.cas_derived(kind, key, expected, new).await
+    }
+    async fn list_derived(
+        &self,
+        kind: &str,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> Result<Vec<(Hash, Bytes)>> {
+        self.inner.list_derived(kind, after, limit).await
+    }
+    async fn find_lands(
+        &self,
+        name: &str,
+        ids: &[LandId],
+    ) -> Result<Vec<Option<leep_core::LandRecord>>> {
+        self.inner.find_lands(name, ids).await
+    }
+    fn supports_stored_at(&self) -> bool {
+        self.inner.supports_stored_at()
+    }
+
+    async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
+        self.inner.changesets_stored_at(ids).await
+    }
+    async fn delete_changesets(&self, ids: &[ChangesetId], kinds: &[&str]) -> Result<u64> {
+        self.inner.delete_changesets(ids, kinds).await
+    }
+}
+
+/// What is written with a changeset goes with it. Stored again while the
+/// tombstone pass runs, a changeset keeps the rows that do not derive again.
+#[tokio::test(start_paused = true)]
+async fn a_changeset_stored_again_during_the_tombstone_pass_keeps_its_rows() {
+    let w = World::new(5);
+    let base = commit_file(5, &w.clean, None, "base.txt", "b\n", "base").await;
+    w.meta.cas_ref("main", None, Some(base)).await.unwrap();
+    // A commit and the server's copy of it, as a client asks for them.
+    let post = {
+        let repo = w.clean.clone();
+        move || {
+            let repo = repo.clone();
+            async move {
+                let body = Bytes::from_static(b"a\n");
+                let cs = |parents: Vec<ChangesetId>, path: &str, content| Changeset {
+                    parents,
+                    author: "agent".into(),
+                    timestamp: 7,
+                    message: path.into(),
+                    changes: BTreeMap::from([(
+                        rp(path),
+                        FileChange::Modify {
+                            content,
+                            kind: FileKind::Regular,
+                            size: 2,
+                        },
+                    )]),
+                    extra: BTreeMap::new(),
+                };
+                let content = repo.put_blob(body).await.unwrap();
+                let onto = cs(vec![base], "onto", content);
+                let onto = repo.create_changeset_by(onto, Some("w")).await.unwrap();
+                let made = cs(vec![base], "made", content);
+                let made = repo.create_changeset_by(made, Some("w")).await.unwrap();
+                match repo.rebase(made, onto).await.unwrap() {
+                    leep_core::api::RebaseResponse::Rebased { id } => (made, id),
+                    r => panic!("{r:?}"),
+                }
+            }
+        }
+    };
+    let (made, copy) = post().await;
+    let rows = || async {
+        let by = w.clean.created_by(made).await.unwrap().map(|c| c.principal);
+        (by, w.clean.rebased_origin(copy).await.unwrap())
+    };
+    let written = (Some("w".to_string()), Some(made));
+    assert_eq!(rows().await, written);
+    let t = later();
+    sweep(&w.clean, &opts(), t).await;
+    assert!(!stored(&w, made).await && !stored(&w, copy).await);
+    assert_eq!(rows().await, (None, None));
+
+    let meta = Arc::new(BeforeRowDelete {
+        inner: w.meta.clone(),
+        meanwhile: std::sync::Mutex::new(Some(Box::pin(async move {
+            assert_eq!(post().await, (made, copy));
+        }))),
+    });
+    let repo = w.clean.with_stores(w.blobs.clone(), meta.clone());
+    changeset_sweep::collect(&repo, &opts(), &TestClock::at(t + 3600))
+        .await
+        .unwrap();
+    assert!(meta.meanwhile.lock().unwrap().is_none());
+    assert!(stored(&w, made).await && stored(&w, copy).await);
+    assert_eq!(rows().await, written);
+}
+
 /// Per-changeset rows written for a changeset after it was deleted (a late
 /// index write) are removed by the tombstone pass, and tombstones are
 /// dropped once past their retention.
@@ -993,4 +1158,362 @@ async fn the_row_stamp_alone_keeps_a_changeset_condemned_during_a_slow_mark() {
         .unwrap();
     assert_eq!((r.deleted, r.fence_pending), (0, 1), "{r:?}");
     assert!(stored(&w, x).await);
+}
+
+/// A land whose blob writes, or whose ref move, stall past the sweep's
+/// fence: a sweep that started after the batch had looked for one deletes
+/// the changeset, which no ref reaches yet. The ref must not move at all
+/// then. `Fault::Delay` sleeps before the call, so a move given up on is
+/// never made here; one that applies after it was given up on is
+/// `fault_tests::a_move_answered_too_late_is_found_by_its_land_id`.
+#[tokio::test(start_paused = true)]
+async fn a_land_that_outlasts_the_fence_does_not_move_the_ref() {
+    for op in [Op::Put, Op::CasRef] {
+        for rebase_onto in [false, true] {
+            outlast_the_fence(op, rebase_onto).await;
+        }
+    }
+}
+
+async fn outlast_the_fence(op: Op, rebase_onto: bool) {
+    let meta: Arc<dyn MetaStore> = Arc::new(leep_core::memory::MemoryMetaStore::new());
+    let blobs: Arc<dyn BlobStore> = Arc::new(leep_core::memory::MemoryBlobStore::new());
+    // As the server creates them: a land stores the trees.
+    let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(true);
+    let base = try_commit(&r, None, "base", "0", None).await.unwrap();
+    assert_eq!(try_land(&r, base, None).await, Some(base));
+    let cs = try_commit(&r, Some(base), "a", "1", None).await.unwrap();
+    let o = opts();
+    let plan = FaultPlan::new(1);
+    plan.script(op, 1, Fault::Delay(o.fence * 2));
+    let stalled = Repo::new(
+        Arc::new(FaultyBlobStore::new(blobs, plan.clone())),
+        Arc::new(FaultyMetaStore::new(meta.clone(), plan.clone())),
+    )
+    .with_lazy_create_trees(true);
+    if rebase_onto {
+        // Work of its own on the ref, to copy onto `cs`.
+        let own = try_commit(&r, Some(base), "own", "2", None).await.unwrap();
+        assert_eq!(try_land(&r, own, None).await, Some(own));
+    }
+    let before = meta.get_ref("main").await.unwrap();
+    let land = tokio::spawn(async move {
+        if rebase_onto {
+            let moved = stalled.rebase_onto("main", cs, base, None, None).await;
+            moved.map(|m| format!("{m:?}"))
+        } else {
+            stalled.land(cs, "main").await.map(|l| format!("{l:?}"))
+        }
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        plan.calls(op),
+        1,
+        "{op:?} {rebase_onto}: the land is under way"
+    );
+    let t = later();
+    changeset_sweep::condemn(&r, &o, &TestClock::at(t))
+        .await
+        .unwrap();
+    tokio::time::sleep(o.fence).await;
+    let swept = changeset_sweep::collect(&r, &o, &TestClock::at(t + o.fence.as_secs() as i64 + 1))
+        .await
+        .unwrap();
+    assert!(
+        meta.get_changeset(&cs).await.unwrap().is_none(),
+        "{swept:?}"
+    );
+    let answer = land.await.unwrap();
+    assert_eq!(
+        meta.get_ref("main").await.unwrap(),
+        before,
+        "main moved; answered {answer:?}"
+    );
+    for id in history(&r, before.unwrap()).await {
+        assert!(
+            meta.get_changeset(&id).await.unwrap().is_some(),
+            "main reaches {id}, which the sweep deleted; answered {answer:?}"
+        );
+    }
+    match op {
+        // Its outcome is unknown to the land, so not "nothing moved".
+        Op::CasRef => assert!(matches!(answer, Err(Error::Storage(_))), "{answer:?}"),
+        _ => assert!(matches!(answer, Err(Error::Conflict(_))), "{answer:?}"),
+    }
+}
+
+/// A clock that starts at `.0` and follows tokio's.
+struct Ticking(i64, tokio::time::Instant);
+
+#[async_trait::async_trait]
+impl crate::gc::Clock for Ticking {
+    fn now(&self) -> i64 {
+        self.0 + self.1.elapsed().as_secs() as i64
+    }
+    async fn sleep(&self, d: Duration) {
+        tokio::time::sleep(d).await;
+    }
+}
+
+/// A sweep whose delete stalls past its lease, a writer that waits to build
+/// on the changeset, and the next sweep, which lets the writer go on: the
+/// stalled delete must not take the changeset then.
+#[tokio::test(start_paused = true)]
+async fn a_changeset_delete_held_past_the_lease_spares_a_later_child() {
+    for sent in [false, true] {
+        held_changeset_delete(sent).await;
+    }
+}
+
+/// `sent`: the stalled delete had left the first sweep, and takes effect as
+/// late as the next one waits for. The writer is then told that the parent
+/// is gone, never that its child is stored.
+async fn held_changeset_delete(sent: bool) {
+    let origin = tokio::time::Instant::now();
+    let shared: Arc<dyn MetaStore> = Arc::new(
+        leep_core::memory::MemoryMetaStore::new()
+            .with_lease_clock(Arc::new(move || origin.elapsed().as_millis() as i64)),
+    );
+    let blobs: Arc<dyn BlobStore> = Arc::new(leep_core::memory::MemoryBlobStore::new());
+    let plan = FaultPlan::new(1);
+    for call in 2..100 {
+        plan.script(Op::Lease, call, Fault::Fail);
+    }
+    plan.script(
+        Op::DeleteChangesets,
+        1,
+        Fault::Delay(Duration::from_secs(90)),
+    );
+    let stalled = Repo::new(
+        blobs.clone(),
+        Arc::new(FaultyMetaStore::new(shared.clone(), plan)),
+    );
+    let r = Repo::new(blobs, shared.clone());
+    let victim = try_commit(&r, None, "a", "1", None).await.unwrap();
+    let (t, o) = (later(), opts());
+    let fence = o.fence.as_secs() as i64;
+    changeset_sweep::condemn(&r, &o, &TestClock::at(t))
+        .await
+        .unwrap();
+    // Writers know of the sweep by the time a collect may run.
+    tokio::time::sleep(o.fence).await;
+    let first = tokio::spawn({
+        let o = o.clone();
+        async move { changeset_sweep::collect(&stalled, &o, &TestClock::at(t + fence + 1)).await }
+    });
+    while shared
+        .get_derived(CS_DOOM, &victim.0)
+        .await
+        .unwrap()
+        .is_none()
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let child = tokio::spawn({
+        let r = r.clone();
+        async move {
+            // Each gives up after 40 refusals, sooner than collect settles.
+            for _ in 0..5 {
+                if let Some(id) = try_commit(&r, Some(victim), "b", "2", None).await {
+                    return Some(id);
+                }
+            }
+            None
+        }
+    });
+    tokio::time::sleep(crate::gc_lease::GC_LEASE_TTL + Duration::from_secs(1)).await;
+    let clock = Ticking(t + fence + 62, tokio::time::Instant::now());
+    changeset_sweep::condemn(&r, &o, &clock).await.unwrap();
+    tokio::time::sleep(o.fence + Duration::from_secs(1)).await;
+    let late = tokio::spawn({
+        let (shared, wait) = (shared.clone(), o.fence - Duration::from_secs(1));
+        async move {
+            if sent {
+                tokio::time::sleep(wait).await;
+                let n = shared
+                    .delete_changesets(&[victim], crate::gc_unreachable::PER_CHANGESET_KINDS)
+                    .await
+                    .unwrap();
+                assert_eq!(n, 1, "it had something to take");
+            }
+        }
+    });
+    changeset_sweep::collect(&r, &o, &clock).await.unwrap();
+    late.await.unwrap();
+    assert!(first.await.unwrap().is_err());
+    let child = child.await.unwrap();
+    if sent {
+        assert_eq!(child, None, "stored on a deleted parent");
+        return;
+    }
+    let child = child.expect("the parent is kept");
+    for id in [victim, child] {
+        assert!(
+            shared.get_changeset(&id).await.unwrap().is_some(),
+            "{id} was deleted after its child was stored"
+        );
+    }
+}
+
+/// A sweep killed after it announced a delete and before it made it leaves
+/// the changeset refusing writers, on its own and as a parent. The next
+/// collect, with no condemn before it (`--collect-only`), lets them go on.
+/// The sweep always did this; the test pins it beside the blob side, whose
+/// collect did not.
+#[tokio::test(start_paused = true)]
+async fn a_collect_alone_clears_the_delete_of_a_killed_sweep() {
+    for child in [false, true] {
+        let origin = tokio::time::Instant::now();
+        let shared: Arc<dyn MetaStore> = Arc::new(
+            leep_core::memory::MemoryMetaStore::new()
+                .with_lease_clock(Arc::new(move || origin.elapsed().as_millis() as i64)),
+        );
+        let blobs: Arc<dyn BlobStore> = Arc::new(leep_core::memory::MemoryBlobStore::new());
+        let plan = FaultPlan::new(1);
+        plan.script(
+            Op::DeleteChangesets,
+            1,
+            Fault::Delay(Duration::from_secs(40)),
+        );
+        let killed = Repo::new(
+            blobs.clone(),
+            Arc::new(FaultyMetaStore::new(shared.clone(), plan)),
+        );
+        let r = Repo::new(blobs, shared.clone());
+        let victim = try_commit(&r, None, "a", "1", None).await.unwrap();
+        let write = || async {
+            match child {
+                true => try_commit(&r, Some(victim), "b", "2", None).await,
+                false => try_commit(&r, None, "a", "1", None).await,
+            }
+        };
+        let (t, o) = (later(), opts());
+        let fence = o.fence.as_secs() as i64;
+        changeset_sweep::condemn(&r, &o, &TestClock::at(t))
+            .await
+            .unwrap();
+        tokio::time::sleep(o.fence).await;
+        let run = tokio::spawn({
+            let o = o.clone();
+            async move { changeset_sweep::collect(&killed, &o, &TestClock::at(t + fence + 1)).await }
+        });
+        let doom = || async { shared.get_derived(CS_DOOM, &victim.0).await.unwrap() };
+        while doom().await.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        assert_eq!(doom().await.unwrap().last(), Some(&0), "still announced");
+        assert!(shared.get_changeset(&victim).await.unwrap().is_some());
+
+        assert_eq!(write().await, None, "child {child}: refused until settled");
+
+        tokio::time::sleep(crate::gc_lease::GC_LEASE_TTL + Duration::from_secs(1)).await;
+        let clock = Ticking(t + fence + 62, tokio::time::Instant::now());
+        let report = changeset_sweep::collect(&r, &o, &clock).await.unwrap();
+        assert_eq!(report.deleted, 0, "child {child}: {report:?}");
+        assert_eq!(doom().await.unwrap().last(), Some(&1), "abandoned");
+        let id = write().await.expect("the writer goes on");
+        for id in [victim, id] {
+            assert!(shared.get_changeset(&id).await.unwrap().is_some());
+        }
+    }
+}
+
+/// A land's copy is not always new: an attempt that stored it and moved
+/// nothing leaves it behind, and the land sent again makes the same one. A
+/// sweep that is deleting it then must not take it from under the ref, nor
+/// the copies below it when a stack of two lands.
+#[tokio::test(start_paused = true)]
+async fn a_copy_left_by_an_earlier_attempt_is_kept_when_the_ref_moves_to_it() {
+    for (rebase_onto, stack) in [(false, 1), (false, 2), (true, 1)] {
+        let origin = tokio::time::Instant::now();
+        let meta: Arc<dyn MetaStore> = Arc::new(
+            leep_core::memory::MemoryMetaStore::new()
+                .with_lease_clock(Arc::new(move || origin.elapsed().as_millis() as i64)),
+        );
+        let blobs: Arc<dyn BlobStore> = Arc::new(leep_core::memory::MemoryBlobStore::new());
+        let r = Repo::new(blobs.clone(), meta.clone());
+        let base = try_commit(&r, None, "base", "0", None).await.unwrap();
+        assert_eq!(try_land(&r, base, None).await, Some(base));
+        let head = try_commit(&r, Some(base), "head", "1", None).await.unwrap();
+        assert_eq!(try_land(&r, head, None).await, Some(head));
+        let mut stacked = vec![try_commit(&r, Some(base), "a", "2", None).await.unwrap()];
+        if stack == 2 {
+            stacked.push(
+                try_commit(&r, Some(stacked[0]), "b", "3", None)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let cs = *stacked.last().unwrap();
+        // Another ref keeps the change itself.
+        meta.cas_ref("work", None, Some(cs)).await.unwrap();
+        // The copies, stored and named by no ref: each changeset of the
+        // stack onto the copy below it, as the land makes them.
+        let rebase = |from, onto| {
+            let r = &r;
+            async move {
+                let leep_core::api::RebaseResponse::Rebased { id } =
+                    r.rebase(from, onto).await.unwrap()
+                else {
+                    panic!("conflicts")
+                };
+                id
+            }
+        };
+        let mut copies = Vec::new();
+        if rebase_onto {
+            copies.push(rebase(head, cs).await);
+        } else {
+            let mut onto = head;
+            for c in &stacked {
+                onto = rebase(*c, onto).await;
+                copies.push(onto);
+            }
+        }
+        let copy = *copies.last().unwrap();
+
+        let (o, t) = (opts(), later());
+        changeset_sweep::condemn(&r, &o, &TestClock::at(t))
+            .await
+            .unwrap();
+        for c in &copies {
+            assert!(is_condemned_for_test(&r, *c).await, "stack {stack}");
+        }
+        tokio::time::sleep(o.fence).await;
+        let plan = FaultPlan::new(1);
+        plan.script(
+            Op::DeleteChangesets,
+            1,
+            Fault::Delay(Duration::from_secs(5)),
+        );
+        let sweeper = Repo::new(
+            blobs.clone(),
+            Arc::new(FaultyMetaStore::new(meta.clone(), plan.clone())),
+        );
+        let collect = tokio::spawn({
+            let (o, at) = (o.clone(), t + o.fence.as_secs() as i64 + 1);
+            async move { changeset_sweep::collect(&sweeper, &o, &TestClock::at(at)).await }
+        });
+        while plan.calls(Op::DeleteChangesets) == 0 {
+            assert!(!collect.is_finished());
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let answer = if rebase_onto {
+            let moved = r.rebase_onto("main", cs, base, None, None).await;
+            format!("{moved:?}")
+        } else {
+            format!("{:?}", r.land(cs, "main").await)
+        };
+        collect.await.unwrap().unwrap();
+        assert_eq!(meta.get_ref("main").await.unwrap(), Some(copy), "{answer}");
+        for c in copies {
+            assert!(
+                meta.get_changeset(&c).await.unwrap().is_some(),
+                "rebase_onto {rebase_onto}, stack {stack}: main reaches {c}, \
+                 which the sweep deleted; {answer}"
+            );
+        }
+    }
 }

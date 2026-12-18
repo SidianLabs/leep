@@ -227,6 +227,12 @@ struct Args {
     /// a token entry's `concurrency` overrides it.
     #[arg(long, env = "LEEP_MAX_CONCURRENT_PER_TOKEN")]
     max_concurrent_per_token: Option<usize>,
+    /// What all the agents spawned below one token may use together, in
+    /// multiples of --rate-limit, --rate-burst and
+    /// --max-concurrent-per-token, or `unlimited`; a token entry's
+    /// `agents_limit_factor` overrides it. Default 10.
+    #[arg(long, env = "LEEP_AGENTS_LIMIT_FACTOR")]
+    agents_limit_factor: Option<leep_server::limits::Quota>,
     /// Maximum request body size in bytes for `read` tokens, which should not
     /// upload; a token entry's `max_body` overrides it. Needs --tokens-file.
     /// Defaults to 1 MiB when there is one.
@@ -842,9 +848,10 @@ enum Cmd {
         /// Delete only what was condemned at least this long ago. Must exceed
         /// the servers' --request-timeout plus their --meta-statement-timeout
         /// (Postgres) plus clock skew, and for --unreachable also a land
-        /// batch's 60 s and the index fence; give `gc` the servers' values of
-        /// those flags (or their LEEP_ variables). It refuses a fence that
-        /// does not, unless --unsafe-fence.
+        /// batch's 60 s with the 60 s of its ref move, and the index fence;
+        /// give `gc` the servers' values of those flags (or their LEEP_
+        /// variables). It refuses a fence that does not, unless
+        /// --unsafe-fence.
         #[arg(long, global = true, default_value = "15m", value_parser = parse_grace)]
         fence: std::time::Duration,
         /// Allow --fence 0. Only safe while no server is running.
@@ -1468,6 +1475,12 @@ async fn run_gc(
             "collect: fence rows of long-deleted blobs pruned: {}",
             r.fence_rows_pruned
         );
+        if r.finished_from_earlier > 0 {
+            outln!(
+                "collect: deletes an earlier run left unsettled, finished: {}",
+                r.finished_from_earlier
+            );
+        }
         if r.kept_derived_unknown > 0 {
             outln!(
                 "collect: kept as possibly live derived segments (a manifest does not \
@@ -2618,6 +2631,7 @@ async fn run() -> anyhow::Result<()> {
             burst: args.rate_burst,
             concurrency: args.max_concurrent_per_token,
             read_max_body,
+            agents_factor: args.agents_limit_factor,
         },
         require_signatures: args.require_signatures.clone(),
         require_review: args.require_review.clone(),

@@ -441,6 +441,13 @@ fn resolved_of(resp: &Response) -> Option<ChangesetId> {
 /// send a request on a connection the server is closing.
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
+fn http_builder() -> reqwest::blocking::ClientBuilder {
+    Http::builder()
+        .timeout(Duration::from_secs(300))
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .redirect(crate::redirect::same_address_only())
+}
+
 impl Client {
     pub fn new(server: &str) -> Self {
         Self::with_token(server, None)
@@ -461,9 +468,7 @@ impl Client {
 
     /// [`Client::with_token`] with `extra` in place of [`EXTRA_HEADERS_ENV`].
     fn with_headers(server: &str, token: Option<&str>, extra: Option<&str>) -> Self {
-        let mut builder = Http::builder()
-            .timeout(Duration::from_secs(300))
-            .pool_idle_timeout(POOL_IDLE_TIMEOUT);
+        let mut builder = http_builder();
         let (mut h, bad_extra_headers) = match extra.map(parse_extra_headers) {
             None => (HeaderMap::new(), None),
             Some(Ok(h)) => (h, None),
@@ -797,6 +802,9 @@ impl Client {
     /// A request that never got an answer. A timeout may have taken effect;
     /// a refused connection did not.
     fn unreachable(&self, e: reqwest::Error) -> CliError {
+        if let Some(refused) = crate::redirect::refusal(&self.base, &e) {
+            return refused.with_hint(crate::redirect::ELSEWHERE_HINT);
+        }
         if let Some(auth) = proxy_refusal(&e) {
             let host = e
                 .url()
@@ -3090,6 +3098,92 @@ mod tests {
         let (url, seen) = body_stub(vec![not_admitted(0), landed(land_request(false).changeset)]);
         Client::new(&url).land(&land_request(true)).unwrap_err();
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    const GATE: &str = "X-Test-Gate: gate-secret";
+
+    /// Neither the token nor the extra headers go where a redirect points,
+    /// whatever kind of request it answers.
+    #[test]
+    fn a_redirect_to_another_address_is_not_followed() {
+        for status in ["302 Found", "307 Temporary Redirect"] {
+            let (other, reached) = recording_stub(vec![reply("200 OK", "", "{}")]);
+            let to = format!("location: {other}/login?code=one-time\r\n");
+            let (url, asked) = recording_stub(vec![reply(status, &to, "")]);
+            let c = Client::with_headers(&url, Some("leep-secret"), Some(GATE));
+            let rebase = RebaseRequest {
+                changeset: ChangesetId(Hash::of_blob(b"x")),
+                onto: ChangesetId(Hash::of_blob(b"y")),
+            };
+            for e in [c.whoami().unwrap_err(), c.rebase(&rebase).unwrap_err()] {
+                assert_eq!(e.kind(), ErrorKind::User, "{e}");
+                let text = e.to_string();
+                assert!(text.contains(&format!("{other}/login")), "{text}");
+                assert!(!text.contains("one-time"), "{text}");
+                let hint = e.hint().unwrap_or_default();
+                assert!(hint.contains("LEEP_EXTRA_HEADERS"), "{hint}");
+            }
+            assert_eq!(*reached.lock().unwrap(), Vec::<String>::new());
+            let asked = asked.lock().unwrap();
+            assert_eq!(asked.len(), 2);
+            assert!(asked.iter().all(|r| r.contains("gate-secret")));
+        }
+    }
+
+    /// Every hop is checked, not only the first.
+    #[test]
+    fn a_redirect_that_leaves_on_a_later_hop_is_not_followed() {
+        let (other, reached) = recording_stub(vec![reply("200 OK", "", "{}")]);
+        let (url, asked) = recording_stub(vec![
+            reply("307 Temporary Redirect", "location: /moved\r\n", ""),
+            reply(
+                "307 Temporary Redirect",
+                &format!("location: {other}/login\r\n"),
+                "",
+            ),
+        ]);
+        let c = Client::with_headers(&url, Some("leep-secret"), Some(GATE));
+        let e = c.whoami().unwrap_err().to_string();
+        assert!(e.contains(&format!("{other}/login")), "{e}");
+        assert_eq!(asked.lock().unwrap().len(), 2);
+        assert_eq!(*reached.lock().unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_redirect_at_the_same_address_is_followed_with_the_headers() {
+        let me = r#"{"name":"me","role":"write","lineage":["me"]}"#;
+        let (url, asked) = recording_stub(vec![
+            reply("307 Temporary Redirect", "location: /moved\r\n", ""),
+            reply("200 OK", "", me),
+        ]);
+        let c = Client::with_headers(&url, Some("leep-secret"), Some(GATE));
+        c.whoami().unwrap();
+        let asked = asked.lock().unwrap();
+        assert!(asked[1].starts_with("get /moved"), "{}", asked[1]);
+        assert!(asked[1].contains("gate-secret") && asked[1].contains("leep-secret"));
+    }
+
+    /// A gateway that sends http to https on its own host is still followed:
+    /// the proxy is asked to connect there.
+    #[test]
+    fn an_upgrade_to_https_is_followed() {
+        let (proxy, asked) = recording_stub(vec![
+            reply(
+                "308 Permanent Redirect",
+                "location: https://leep.test/v1/whoami\r\n",
+                "",
+            ),
+            reply("403 Forbidden", "", ""),
+        ]);
+        let mut c = Client::new("http://leep.test");
+        c.http = http_builder()
+            .proxy(reqwest::Proxy::all(&proxy).unwrap())
+            .build()
+            .unwrap();
+        c.whoami().unwrap_err();
+        let asked = asked.lock().unwrap();
+        assert!(asked[0].starts_with("get http://leep.test/"), "{asked:?}");
+        assert!(asked[1].starts_with("connect leep.test:443"), "{asked:?}");
     }
 
     /// A client for `https://leep.test` whose HTTPS goes through a proxy

@@ -72,14 +72,17 @@ reachable changesets are kept. The roots are exactly:
 3. **The landed-copy scan window.** For every ref head *h*: every ancestor
    *c* of *h* with `generation(c) >= generation(h) - 1023` that has a
    `rebased-origin-v1` row makes that row's value, the original, a root.
-   - `landed_copy` in `land.rs` walks with a LIFO stack, not in generation
-     order. It visits at most `LANDED_COPY_SCAN` (1024) changesets.
-   - Each visited node other than the head is pushed by a node visited
-     before it, so it lies at most 1023 parent hops from the head.
-   - Generation falls by at least 1 per hop.
-   - So every copy the scan can reach has a generation of at least
-     `generation(h) - 1023`, and the band covers it. The band only moves up
-     as the head advances.
+   - `landed_copy` in `land.rs` walks by parent hops from the head. It
+     visits at most `LANDED_COPY_SCAN` (1024) changesets, so none is more
+     than 1023 hops away.
+   - On a line without merges the generation falls by 1 per hop, and the
+     band covers every copy the scan can reach.
+   - Past a merge it does not (corrected): the shorter side can be many
+     generations below the merge, so the scan may reach a copy below the
+     band, whose original was swept. A resend of that original without a land
+     id then gets "not found" instead of "landed"; with one it is answered
+     from its record.
+   - The band only moves up as the head advances.
 4. **Attestations.** Every changeset with a `signature-v1` or `review-v1`
    row. These rows are keyed by `hash(changeset, key id or reviewer)`.
    Policies check them on the original, not on the copy (ARCHITECTURE §10),
@@ -212,10 +215,16 @@ existence check, in the order ADR 0012 uses. That covers:
 
 - a create with *X* as a parent;
 - a land, rebase or merge of *X*;
+- a land batch or `rebase-onto` about to move a ref to the copies it
+  staged: a copy is deterministic, so `/v1/rebase` or an earlier attempt
+  that moved nothing may already have stored it, and a sweep may have
+  condemned it since (`Staging::flush_rescued`);
 - any ref move to *X*, through `land`, `cas_ref_checked`, raw
   `POST /v1/refs` or `leep undo`;
 - a signature or review on *X*;
-- a mirror map write.
+- a mirror map write, and `leep-git import`'s own ref move. An import also
+  completes a map that has only its `git-to-leep-v1` row, which is no root
+  (added 2026-12-17).
 
 If *X* is condemned, the writer writes `cs-rescue-v1` for *X* and for every
 condemned ancestor reached from it. That walk is iterative. It follows
@@ -241,7 +250,9 @@ it. Therefore:
 - **Each attempt re-checks.** Beside its per-attempt head read, each batch
   attempt re-reads `gc-fence-active-v1`, bypassing the cache. When the flag
   is active, the attempt also reads the fence state of every land's subject
-  and its unlanded stack (`new_history`) and rescues as above.
+  and its unlanded stack (`new_history`) and rescues as above. Before it
+  stores them, it rescues the copies it is about to move the ref to in the
+  same way, and stores again any that a collect deleted all the same.
 - **The re-check comes before the CAS.** Its read happens before the
   attempt's CAS, and the attempt's own duration is bounded by its replays.
 - **Batches have a deadline.** A new constant, `MAX_BATCH_LIFETIME` (60 s),
@@ -312,8 +323,15 @@ throughout.
   stalls between the re-check and the CAS for longer than the fence, it is
   outside the assumption above, as a VM freeze is in ADR 0012. The fence
   margin covers it.
-- The copies a batch writes are new and cannot be condemned. The originals
-  become scan-window roots (root 3) as soon as the move commits.
+- The copies a batch writes need not be new: the same copy of the same
+  changeset onto the same head has the same id, so an earlier attempt or
+  `/v1/rebase` may have stored it, and a sweep may have condemned it. The
+  batch rescues its copies while a sweep is under way, then stores them
+  (see "Who rescues"). The originals become scan-window roots (root 3) as
+  soon as the move commits.
+- A copy's blobs are not this sweep's to protect: blob GC (ADR 0012) marks
+  the blobs of every stored changeset, and its fence covers the batch that
+  writes them, as it covers any other writer.
 
 **The indexer lease (ADR 0058).** The index holder derives from ref heads,
 whose ancestry is reachable. Content-keyed index rows are left alone
@@ -614,8 +632,8 @@ it until an operator schedules it.
 | Deleted | How |
 |---|---|
 | Unreachable changesets older than `--changeset-grace` (section 1, ref log kept) | `MetaStore::delete_changesets`, children first, one transaction per batch |
-| Their per-changeset rows: `root_tree`, `generation`, `skiplist`, `last_merge-v1`, `gc-mark-v1`, `rebased-origin-v1` (of an unreachable copy), `history-tree-v4`, `log-filter-v1` | in the same transaction |
-| Late per-changeset rows written after the delete, and the deleted ids' `cs-condemned-v1` and `cs-rescue-v1` | the tombstone pass (`MetaStore::delete_derived_keys`), after `--index-fence` |
+| Their per-changeset rows: `root_tree`, `generation`, `skiplist`, `last_merge-v1`, `gc-mark-v1`, `rebased-origin-v1` (of an unreachable copy), `created-by-v1`, `history-tree-v4`, `log-filter-v1`, `git-commit-v1` | in the same transaction |
+| Late per-changeset rows written after the delete (not `rebased-origin-v1` and `created-by-v1`, which do not derive again and are always written in their changeset's transaction; a land that stores a copy again during its delete can leave a `rebased-origin-v1` row without the copy, which `verify` reports and which is right if the copy is stored again), and the deleted ids' `cs-condemned-v1` and `cs-rescue-v1` | the tombstone pass (`MetaStore::delete_derived_keys`), after `--index-fence` |
 | `cs-tombstone-v1` and `cs-doom-v1` of deleted ids | the tombstone pass, past `--tombstone-retention` (7 days) |
 | Tree nodes and contents only deleted changesets used | blob GC: `gc --full` frees all of them, an incremental `gc` those no mark recorded. Either mark keeps the trees of changesets deleted within `--backup-fence`, which may not exceed `--tombstone-retention` (amended in review) |
 | Ref log entries | **nothing.** Retention stays a follow-up ADR, which must keep keyed lands answerable |
@@ -666,7 +684,11 @@ and both sweep phases hold the ADR 0056 lease scope `gc`, name `store`
 (repository 0), with a 60 s TTL renewed every 10 s. Each refuses, naming
 the other job, while another holder is live. A run that cannot renew
 stops before its next write. A killed run's lease lapses after 60 s, so
-the next cron run may be refused once.
+the next cron run may be refused once. Amended 2026-12-17: a run stops
+inside a stalled store call too, and the next run waits a fence before it
+settles a delete it finds announced; its condemn leaves a changeset rescued
+from such a delete to that collect (ADR 0012, "Deletes that outlive their
+run").
 
 **Fence.**
 - **Measured from the row write.** A condemnation is stamped when it is
@@ -677,8 +699,10 @@ the next cron run may be refused once.
   flag, and `--collect-only` refuses until a fence after it. Test:
   `condemnation_is_stamped_when_written_not_when_condemn_started`.
 - **Invariant and default.** The invariant is `fence > max(request
-  timeout + statement timeout + flag TTL, MAX_BATCH_LIFETIME + statement
-  timeout, index fence) + skew`. The default is 15 minutes, as for blobs
+  timeout + statement timeout + flag TTL, MAX_BATCH_LIFETIME +
+  MAX_MOVE_TIME + statement timeout, index fence) + skew` (`MAX_MOVE_TIME`
+  since 2026-12-17, see "A land's last step is bounded"). The default is 15
+  minutes, as for blobs
   since ADR 0012's statement bound; this replaces section 3's 10 minutes.
 - **Refusal.** `gc` now **refuses**, for blobs and for the sweep, a fence
   that the request and statement timeouts it is given do not cover.
@@ -689,10 +713,82 @@ the next cron run may be refused once.
   safe: the deadline is checked again just before the swap, so the attempt
   moves nothing and answers 409, and a keyed land is then answered from its
   record when resent.
+- **A land's last step is bounded (amended 2026-12-17).** The deadline was
+  checked before the batch's flush, which takes as long as the store does,
+  and not after. A flush that stalled past the fence let a sweep that had
+  started meanwhile delete the unlanded stack, and the ref then moved onto
+  it. The ref move had no bound either: it waits for a connection and runs
+  several statements, where the fence allowed for one. Now the deadline is
+  checked after the flush, and a move is given up on after `MAX_MOVE_TIME`
+  (60 s), which rolls it back unless its commit was sent already. The land
+  batch term is `MAX_BATCH_LIFETIME + MAX_MOVE_TIME + statement timeout`,
+  which with the default timeouts stays below the request's. The statement
+  timeout there is an allowance for a commit already sent, not a limit:
+  Postgres does not apply `statement_timeout` to `COMMIT`.
+  - *What a land is told.* A move given up on, or that failed with a store
+    error, has an unknown outcome: it may have applied, or still may. From
+    then on a land of that batch is answered "landed" or with that move's
+    error (500), also a land that was not part of the move, and it is not
+    handed to another server if the lease is lost. A 409, a refusal or a list
+    of conflicts would say that nothing moved. A `rebase-onto` does the same.
+    Test: `after_an_unknown_move_no_answer_says_that_nothing_moved`.
+    This holds within one server. When a land forwarded to the lease holder
+    (ADR 0056) loses its answer, the holder may have landed it or still have
+    a move pending; if no server can be reached in time, the sender answers
+    409 `forward_failed`, which says only that its own request got no answer.
+    A resend finds the land.
+  - A batch past its deadline without such a move answers 409: this request
+    moved nothing. The ref may hold the land already, from an earlier
+    request. A resend with a land id finds that in the ref's record, with no
+    bound, and answers "landed". One without an id finds a rebased copy only
+    among the 1,024 changesets nearest to the ref's head, counted in hops
+    through any parent (`LANDED_COPY_SCAN`); past those it can land a second
+    copy. `leep land` always sends an id.
+  - Without an id, "landed" means that the ref's history holds the changeset
+    or a copy of it: also one from an older land, one reverted since, or one
+    merged in from another ref. Landing a reverted change again needs a new
+    changeset.
+  - A refusal at admission ("nothing was done, send it again", for a full
+    queue) speaks for that request only: the move of an earlier request for
+    the same land may still be pending.
+  - A batch waiting behind a stuck move (ADR 0072) spends its own 60 s on the
+    wait, so it normally fails with 409 too; nothing of it has moved.
+
+  - *A flush that stalls past the blob fence.* The flush itself has no
+    bound, so it can store a copy after blob GC deleted blobs that only the
+    copy names; no ref moves to it, and no answer gives its id. A resend
+    replays the land and writes every tree node and merged text of its copy
+    again through the rescue check, whether or not the copy is stored, so the
+    ref never names a copy with a missing blob. Test:
+    `a_copy_stored_after_its_blobs_were_deleted_is_whole_when_resent`.
+
+  Tests: `a_land_that_outlasts_the_fence_does_not_move_the_ref`,
+  `a_move_answered_too_late_is_found_by_its_land_id`.
 
 **The rest of the safety argument is section 3's.**
 - **Concurrent and forwarded lands.** Each batch attempt re-checks before
-  its compare-and-swap. A batch has a 60 s deadline, and copies are new.
+  its compare-and-swap. A batch has a 60 s deadline.
+- **A land's copies (corrected).** This section said that copies are new.
+  They are not always: `/v1/rebase`, or a land that stored its copy and then
+  moved nothing, leaves a copy no ref names, and while the ref's head stays
+  the same the next land of that change makes the same id. Collect looks for
+  rescues after its mark, not at refs, so it could delete such a copy after
+  the ref had moved to it. While a sweep is under way, a land and a
+  `rebase-onto` now rescue the ids of their copies just before they store
+  them, which waits out a delete in progress; a copy deleted by then is
+  stored again. The wait is at most 30 s, and the batch's deadline is checked
+  after it. Test:
+  `a_copy_left_by_an_earlier_attempt_is_kept_when_the_ref_moves_to_it`.
+  A copy stored again that way keeps its old `cs-condemned-v1` row and gets
+  no rescue (the rescue skips a changeset that is gone). That is safe: its
+  new `stored_at` makes it grace-young, so while it is young every mark keeps
+  it as a root (root 6), and the first collect in that time writes a rescue
+  by reference; a later condemn condemns it again with a new time. If no
+  collect runs while it is young, it is still condemned: the flag has been
+  up since, or a condemn raises it at least a fence before the next collect,
+  so a writer that names it rescues it, as for any condemned changeset. The
+  collect that deleted it visits each id once and does not delete it a
+  second time, and the tombstone pass leaves stored ids alone.
 - **In-flight uploads and creates.** Deleting a changeset deletes no blob.
   A create naming a deleted parent fails with "unknown parent", and the
   client can post the body again. Existence checks that decide a write

@@ -17,6 +17,8 @@ use bytes::Bytes;
 use leep_core::agent::{self, SpawnAsk};
 use leep_core::api::{error_code, AgentInfo, SpawnAgentRequest, SpawnAgentResponse};
 use leep_core::coord::EventKind;
+use leep_core::review_request::{CreatedBy, CREATED_BY_KIND};
+use leep_core::ChangesetId;
 
 use crate::signed::DelegateRefusal;
 use crate::{auth, parse_json, ApiResult, Cfg, S};
@@ -124,81 +126,162 @@ pub(crate) fn ref_scope(who: Option<&auth::Principal>, name: &str, verb: &str) -
     )))
 }
 
-/// The refusal when a changeset `who` (or one of its descendants) created,
-/// among those `tip` brings, changes a path outside `who`'s path scopes
-/// (ADR 0112). Walks back from `tip` through the changesets the caller's
-/// lineage created and stops at any other creator's: work already on the
-/// server, which this caller did not write. A path a merge takes unchanged
-/// from one of its other parents was not written by the merge.
+/// Merges one path-scope check compares with Leep's own, each of which costs
+/// about what making it did. A branch that merges the trunk every working
+/// day stays below this for a year. Merges found clean before are not
+/// counted, so a longer one gets further each time it is sent.
+const MAX_MERGE_CHECKS: usize = 256;
+
+/// The refusal when a changeset created under `who`'s root, among those
+/// `tip` would bring to `target_ref`, writes a path outside `who`'s path
+/// scopes (ADR 0112): a scope must hold for a root and everything it spawns
+/// (ADR 0126).
+///
+/// Walks everything `tip` would bring, whoever made it, down to what
+/// `target_ref` already holds, which landed and was judged then. Unless a
+/// land policy guards `target_ref`, what the trunk holds ends the walk too:
+/// a branch is brought up to date with that. Another root's changesets are
+/// walked through but not checked. A copy the server made by rebasing is its
+/// original's creator's work, or the caller's if nobody was recorded.
 pub(crate) async fn path_scope(
     repo: &leep_derive::Repo,
     who: Option<&auth::Principal>,
-    tip: leep_core::ChangesetId,
+    target_ref: &str,
+    tip: ChangesetId,
 ) -> ApiResult<Option<Response>> {
-    use leep_core::review_request::{CreatedBy, CREATED_BY_KIND};
     let Some(who) = who else {
         return Ok(None);
     };
-    if who.grants.paths.is_empty() {
+    let grants = &who.grants;
+    if grants.paths.is_empty() {
         return Ok(None);
     }
-    let mine = |p: &str| p == who.name || agent::is_descendant(p, &who.name);
-    let mut seen = std::collections::HashSet::new();
+    let root = |p: &str| p.split('/').next().unwrap_or_default().to_string();
+    let callers_root = root(&who.name);
+    let refuse = |id: &ChangesetId, path: &leep_core::RepoPath, how: &str| {
+        Ok(Some(out_of_scope(format!(
+            "{:?} may not change {:?}: changeset {id} {how}, and its path scope (\"paths\") \
+             is {:?}; leave that file to an identity whose scope covers it",
+            who.name,
+            path.as_str(),
+            grants.paths
+        ))))
+    };
+    let guarded = repo.land_policy().is_some_and(|p| p.applies_to(target_ref));
+    let mut heads = Vec::new();
+    for name in [Some(target_ref), (!guarded).then(|| repo.default_ref())] {
+        let Some(name) = name else { continue };
+        if let Some(h) = repo.meta().get_ref(name).await? {
+            if !heads.contains(&h) {
+                heads.push(h);
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::from([tip]);
     let mut frontier = vec![tip];
-    seen.insert(tip);
+    let mut merge_checks = 0;
     while !frontier.is_empty() {
         if seen.len() > MAX_SCOPE_WALK {
             return Ok(Some(out_of_scope(format!(
-                "{:?} has a path scope, and more than {MAX_SCOPE_WALK} changesets it created \
-                 lead to {tip}: too many to check; land in smaller steps",
+                "{:?} has a path scope, and more than {MAX_SCOPE_WALK} changesets lead to \
+                 {tip} that {target_ref:?} does not hold: too many to check; land in smaller \
+                 steps",
                 who.name
             ))));
         }
-        let keys: Vec<leep_core::Hash> = frontier.iter().map(|c| c.0).collect();
-        let creators = repo.meta().get_derived_many(CREATED_BY_KIND, &keys).await?;
-        let mut next = Vec::new();
-        for (id, created) in frontier.iter().zip(creators) {
-            let by = created.and_then(|b| CreatedBy::decode(&b).ok());
-            if !by.is_some_and(|c| mine(&c.principal)) {
-                continue;
-            }
-            let cs = repo.get_changeset(*id).await?;
-            for (path, change) in &cs.changes {
-                if who.grants.path_allowed(path.as_str()) {
-                    continue;
-                }
-                let mut taken = false;
-                for other in cs.parents.iter().skip(1) {
-                    let there = repo.lookup_file(*other, path).await?;
-                    taken = match (change, there) {
-                        (leep_core::FileChange::Delete, None) => true,
-                        (leep_core::FileChange::Modify { content, kind, .. }, Some(f)) => {
-                            f.content == *content && f.kind == *kind
-                        }
-                        _ => false,
-                    };
-                    if taken {
-                        break;
-                    }
-                }
-                if !taken {
-                    return Ok(Some(out_of_scope(format!(
-                        "{:?} may not change {:?}: changeset {id} changes it, and its path \
-                         scope (\"paths\") is {:?}; leave that file to an identity whose scope \
-                         covers it",
-                        who.name,
-                        path.as_str(),
-                        who.grants.paths
-                    ))));
-                }
-            }
-            for p in cs.parents {
-                if seen.insert(p) {
-                    next.push(p);
-                }
+        let mut new = Vec::new();
+        for id in std::mem::take(&mut frontier) {
+            if !on_any(repo, id, &heads).await? {
+                new.push(id);
             }
         }
-        frontier = next;
+        let keys: Vec<leep_core::Hash> = new.iter().map(|c| c.0).collect();
+        let creators = repo.meta().get_derived_many(CREATED_BY_KIND, &keys).await?;
+        for (id, created) in new.iter().zip(creators) {
+            let ours = match created.and_then(|b| CreatedBy::decode(&b).ok()) {
+                Some(by) => root(&by.principal) == callers_root,
+                None => match copied_from(repo, *id).await? {
+                    Copied::From(by) => root(&by.principal) == callers_root,
+                    Copied::FromUnrecorded => true,
+                    Copied::No => false,
+                },
+            };
+            let cs = repo.get_changeset(*id).await?;
+            if ours && cs.parents.len() > 1 {
+                if !repo.merge_known_clean(*id, grants) {
+                    merge_checks += 1;
+                    if merge_checks > MAX_MERGE_CHECKS {
+                        return Ok(Some(out_of_scope(format!(
+                            "{:?} has a path scope, and more than {MAX_MERGE_CHECKS} merges \
+                             lead to {tip} that {target_ref:?} does not hold: too many to \
+                             check at once; land in smaller steps, or send this again to \
+                             check the next ones",
+                            who.name
+                        ))));
+                    }
+                }
+                if let Some(p) = repo.merge_writes_outside(*id, grants).await? {
+                    return refuse(id, &p, "does not hold it as a clean merge would");
+                }
+            } else if ours {
+                let outside = |p: &&leep_core::RepoPath| !grants.path_allowed(p.as_str());
+                if let Some(p) = cs.changes.keys().find(outside) {
+                    return refuse(id, p, "changes it");
+                }
+            }
+            frontier.extend(cs.parents.into_iter().filter(|p| seen.insert(*p)));
+        }
     }
     Ok(None)
+}
+
+/// Whose work a changeset with no creator of its own is.
+enum Copied {
+    /// Not a copy the server made by rebasing.
+    No,
+    /// A copy, through as many rebases as there were, of this one's work.
+    From(CreatedBy),
+    /// A copy of a changeset whose creator was never recorded.
+    FromUnrecorded,
+}
+
+async fn copied_from(repo: &leep_derive::Repo, id: ChangesetId) -> ApiResult<Copied> {
+    let mut at = id;
+    let mut walked = 0;
+    // `rebase_chain` answers a bounded stretch at a time.
+    loop {
+        let chain = repo.rebase_chain(at).await?;
+        let Some(&last) = chain.last() else {
+            return Ok(if at == id {
+                Copied::No
+            } else {
+                Copied::FromUnrecorded
+            });
+        };
+        if let Some(by) = repo.created_by_through_rebases(at).await? {
+            return Ok(Copied::From(by));
+        }
+        walked += chain.len();
+        if walked > MAX_SCOPE_WALK {
+            return Err(leep_core::Error::Invalid(format!(
+                "{id} was rebased more than {MAX_SCOPE_WALK} times; commit the change again"
+            ))
+            .into());
+        }
+        at = last;
+    }
+}
+
+/// Whether the history of one of `heads` holds `id`.
+async fn on_any(
+    repo: &leep_derive::Repo,
+    id: ChangesetId,
+    heads: &[ChangesetId],
+) -> ApiResult<bool> {
+    for &head in heads {
+        if id == head || repo.is_ancestor(id, head).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
