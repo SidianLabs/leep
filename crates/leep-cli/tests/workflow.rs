@@ -19,6 +19,7 @@ use leep_cli::commands::restore::{self, RestoreArgs};
 use leep_cli::commands::stash::{self, ApplyArg, IndexArg, PushArgs, StashArgs, StashCmd};
 use leep_cli::commands::Ctx;
 use leep_cli::error::CliError;
+use leep_cli::fmt::short;
 use leep_cli::state::{
     pin_fs_clock, MergeState, PickState, ResolvingLand, State, WorkCopy, RACY_MTIME_NS,
 };
@@ -938,13 +939,75 @@ fn reset_hard_discards_only_with_force_and_keeps_new_files() {
     assert_eq!(read(&ctx, "n.txt"), "untracked\n", "new files stay");
     assert_eq!(changes(&ctx), [("n.txt".to_string(), Change::Added)]);
 
-    // Clean: --hard needs no force, and the default target is the parent.
+    // Clean: --hard needs no force.
     fs::remove_file(ctx.wc.abs("n.txt")).unwrap();
     write(&ctx, "a.txt", "a c3\n");
     commit::run(&mut ctx, &commit_args("three")).unwrap();
-    reset::run(&mut ctx, &reset_args(None, true, false)).unwrap();
+    reset::run(&mut ctx, &reset_args(Some(&cs1.to_string()), true, false)).unwrap();
     assert_eq!(ctx.wc.state.base, Some(cs1));
     assert_eq!(read(&ctx, "a.txt"), "a\n");
+}
+
+/// Unlike git's, `reset --hard` with no REV would drop the last commit, so
+/// it refuses, changes nothing, and names both targets the caller may mean.
+#[test]
+fn reset_hard_without_a_rev_refuses_and_names_both_targets() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    // On a root changeset there is no commit to undo: only the first line.
+    let msg = user_err(reset::run(&mut ctx, &reset_args(None, true, false)).unwrap_err());
+    assert!(
+        msg.contains(&format!("\n  leep reset --hard {}    discard", short(cs1))),
+        "{msg}"
+    );
+    assert!(!msg.contains("undo the last commit"), "{msg}");
+    assert!(!msg.contains("--force"), "{msg}");
+
+    write(&ctx, "a.txt", "a c1\n");
+    commit::run(&mut ctx, &commit_args("one")).unwrap();
+    let c1 = ctx.wc.state.base.unwrap();
+    // A clean tree: the commands as they are, no --force.
+    let msg = user_err(reset::run(&mut ctx, &reset_args(None, true, false)).unwrap_err());
+    assert!(
+        msg.contains(&format!("\n  leep reset --hard {}    discard", short(c1))),
+        "{msg}"
+    );
+    assert!(
+        msg.contains(&format!("\n  leep reset --hard {}    undo", short(cs1))),
+        "{msg}"
+    );
+    assert!(!msg.contains("--force"), "{msg}");
+
+    // Uncommitted changes: both commands carry --force, and the bare command
+    // is refused with --force too, changing nothing.
+    write(&ctx, "b.txt", "b edited\n");
+    let state = ctx.wc.state.clone();
+    for force in [false, true] {
+        let e = reset::run(&mut ctx, &reset_args(None, true, force)).unwrap_err();
+        let msg = user_err(e);
+        assert!(
+            msg.contains(&format!(
+                "\n  leep reset --hard --force {}    discard",
+                short(c1)
+            )),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(&format!(
+                "\n  leep reset --hard --force {}    undo",
+                short(cs1)
+            )),
+            "{msg}"
+        );
+        assert_eq!(ctx.wc.state, state);
+        assert_eq!(read(&ctx, "a.txt"), "a c1\n");
+        assert_eq!(read(&ctx, "b.txt"), "b edited\n");
+    }
+    // Without --hard the default stays: undo the last commit, keep the files.
+    reset::run(&mut ctx, &reset_args(None, false, false)).unwrap();
+    assert_eq!(ctx.wc.state.base, Some(cs1));
+    assert_eq!(read(&ctx, "a.txt"), "a c1\n");
 }
 
 #[test]

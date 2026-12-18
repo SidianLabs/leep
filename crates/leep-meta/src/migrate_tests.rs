@@ -1102,6 +1102,7 @@ async fn upgrade_from_v6_adds_stored_at() {
             ],
             "{kind}"
         );
+        assert!(!old.supports_stored_at(), "{kind}");
         assert!(
             old.changesets_stored_at(&[d.changesets[0].id()])
                 .await

@@ -532,15 +532,16 @@ ref, and the [standard bundle](#collecting-a-bug-report).
 
 **Meaning.** A land batch was still retrying 60 s after its first attempt
 (`MAX_BATCH_LIFETIME`, ADR 0059) and answered every land in it with HTTP 409
-`conflict: land onto "main" did not finish within 60s; retry`
+`conflict: land onto "main" did not finish within 60s; retry`, or with HTTP
+500 when an attempt's ref move may have applied
 (`leep_land_batch_deadline_total`, one per land). **Ticket.** The bound
 exists so that a changeset sweep's fence outlasts any batch that checked
 for condemned changesets before it; it is not tunable.
 
 **Impact.** The agents' lands fail with a 409 (CLI exit 5) and must be
-repeated. The 409 does not always mean the ref did not move: an attempt
-whose swap failed with an ambiguous store error may have applied before
-the batch ran out of time. Repeating the land is still safe: a keyed land
+repeated. If an attempt's ref move failed with a store error and may have
+applied, the lands get HTTP 500 with that error instead of the 409.
+Repeating the land is safe after either: a keyed land
 (the CLI sends one) is answered from its land id record, and an unkeyed one
 is found on the ref by the landed-copy scan while the copy is within its
 window, so neither lands twice.
