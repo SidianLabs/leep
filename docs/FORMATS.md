@@ -1888,7 +1888,10 @@ encodings and rules of their `blob-*-v1` counterparts (ADR 0012), keyed by
 changeset id: a changeset is condemned iff `condemned > rescue`. Golden
 bytes are asserted in `leep-derive` (`cs_row_encodings_are_stable`).
 `MetaStore` gains `changesets_stored_at(ids)`, whose default is an error
-(like `find_lands`), so a wrapper that does not forward it fails loudly.
+(like `find_lands`), so a wrapper that does not forward it fails loudly. A
+backend implements `supports_stored_at()` beside it, true once its schema
+records the times, and a wrapper forwards both: a caller with another way
+(the derived segment compactor reads the changesets) asks it, not the error.
 
 Wire: `GET /v1/ready` lists `changeset-rescue` in `features` (a server that
 rescues condemned changesets before writing anything that names them). A

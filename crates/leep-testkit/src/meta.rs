@@ -21,6 +21,7 @@ pub struct FaultyMetaStore {
     inner: Arc<dyn MetaStore>,
     plan: Arc<FaultPlan>,
     no_guards: bool,
+    no_stored_at: bool,
 }
 
 impl FaultyMetaStore {
@@ -29,7 +30,14 @@ impl FaultyMetaStore {
             inner,
             plan,
             no_guards: false,
+            no_stored_at: false,
         }
+    }
+
+    /// As a store that does not record when changesets were stored.
+    pub fn without_stored_at(mut self) -> Self {
+        self.no_stored_at = true;
+        self
     }
 
     /// As a backend without write guards: it says so, and a declared write
@@ -243,8 +251,15 @@ impl MetaStore for FaultyMetaStore {
             .await
     }
 
+    fn supports_stored_at(&self) -> bool {
+        !self.no_stored_at && self.inner.supports_stored_at()
+    }
+
     /// Faults as for `get_changeset`: a read of the changesets table.
     async fn changesets_stored_at(&self, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
+        if self.no_stored_at {
+            return Err(leep_core::Error::Other("no store times here".into()));
+        }
         self.plan
             .run(
                 Op::GetChangeset,
