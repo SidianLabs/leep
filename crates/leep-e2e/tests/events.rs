@@ -1,8 +1,12 @@
 //! Events across servers (ADR 0099), with the real binaries on SQLite and
 //! Postgres: two servers share one store while agents declare sessions on
-//! both at once, and a reader long-polls each server in turn, resuming
-//! every time from a cursor the other server gave it. It must see every
-//! event exactly once. `leep watch --once` reads the same events.
+//! both at once, and a reader long-polls each server in turn, from the
+//! cursor the last one gave it. It must see every event exactly once, in
+//! order. When one server has caught up with every event, its first page
+//! holds them all, so the reader alternates only when timing allows; the
+//! check that always runs is the handoff after it: a cursor from the middle,
+//! resumed on the server that did not give it, yields exactly the rest.
+//! `leep watch --once` reads the same events.
 
 mod common;
 
@@ -115,7 +119,7 @@ fn run_two_servers(stores: &Stores, root: &std::path::Path) {
     let mid = cursors.len() / 2;
     let other = [b.addr, a.addr][from[mid]];
     // Paged as the reader pages: the other server may not have caught up
-    // with the newest events yet.
+    // with the newest events yet (its own tail of the log lags).
     let mut rest: Vec<String> = Vec::new();
     let mut after = cursors[mid].clone();
     let deadline = Instant::now() + Duration::from_secs(30);
