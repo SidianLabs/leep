@@ -45,6 +45,10 @@ pub const MAX_LAZY_DEPTH: u32 = 8;
 /// under another bound still reads; a run this long means damage.
 pub const MAX_LAZY_CHAIN: usize = 64;
 
+/// How many root tree derivations may nest, each for a row missing above
+/// a present one ([`Repo::root_for_lazy`]).
+pub(crate) const MAX_ROOT_NESTING: usize = 8;
+
 /// Part of the error for a changeset whose tree is not stored and has no
 /// stored ancestor tree within [`MAX_LAZY_CHAIN`] first parents.
 pub(crate) const NO_STORED_TREE: &str = "is missing: not stored, and no stored tree is";
@@ -399,36 +403,39 @@ impl Repo {
     }
 
     /// [`Repo::root_tree`] for deriving an unstored tree. Inside a
-    /// derivation of root tree rows it reads the row and never derives it:
-    /// a node lost there would otherwise start a derivation of a missing
-    /// row from within one, and that one another for its parent's, as deep
-    /// as a run of ancestors whose rows are missing (rows dropped, or in a
-    /// segment this process has not loaded). The wave derives a range's
-    /// missing rows parents first and stores each as it goes, so the rows
-    /// it reads are there; one that is not fails this read, NotFound, and
-    /// the nesting stays one derivation deep (ADR 0069 section 5).
+    /// derivation of root tree rows a lost node can need the row of an
+    /// ancestor that is missing above one that is present (a partial repair,
+    /// an interrupted rederive, a segment not loaded), which the derivation's
+    /// own range never reaches: its walk down stops at the present row. Such
+    /// a row is derived here, one derivation deeper, and the next missing row
+    /// below a present one deeper again: at most [`MAX_ROOT_NESTING`] deep,
+    /// past which the read fails naming the row and the repair, rather than
+    /// nesting without bound or answering that the changeset has no tree
+    /// (ADR 0069 section 5).
     pub(crate) async fn root_for_lazy(&self, id: ChangesetId) -> Result<Hash> {
-        use crate::derived::DerivedKind;
-        if !crate::derived::holds(crate::derived::RootTree::NAME) {
+        use crate::derived::{DerivedKind, RootTree};
+        let depth = crate::derived::depth(RootTree::NAME);
+        if depth == 0 {
             return self.root_tree(id).await;
         }
         if let Some(r) = self.cached_root(id) {
             self.note_root(id, r);
             return Ok(r);
         }
-        let row = self
-            .meta()
-            .get_derived(crate::derived::RootTree::NAME, &id.0)
-            .await?;
-        let Some(v) = row else {
-            return Err(Error::NotFound(format!(
-                "root tree row of {id}, which a root tree derivation does not derive again"
+        if let Some(v) = crate::derived::existing::<RootTree>(self, id).await? {
+            let r = crate::derived::decode_hash(&v)?;
+            self.note_root(id, r);
+            self.remember_root(id, r);
+            return Ok(r);
+        }
+        if depth >= MAX_ROOT_NESTING {
+            return Err(Error::Other(format!(
+                "the root tree row of {id} is missing below {depth} nested root tree \
+                 derivations, each for a row missing above a present one; run \
+                 `leep-server repair rederive --kind root_tree --missing` (ADR 0069)"
             )));
-        };
-        let r = crate::derived::decode_hash(&v)?;
-        self.note_root(id, r);
-        self.remember_root(id, r);
-        Ok(r)
+        }
+        crate::derived::nested(RootTree::NAME, Box::pin(self.root_tree(id))).await
     }
 
     /// Run `read`, a read of the trees of `ids`, under them: the rule of

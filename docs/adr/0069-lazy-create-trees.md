@@ -203,8 +203,9 @@ trees (a search page's walk, a blame's computation) set their own list
 inside the task.
 
 - A create builds under its first parent, whose tree it is built on. That
-  covers the copies a land or a restricted merge stores, but not the
-  merge's own reads of the trees it merges (sites 8 and 9, below).
+  covers the copies a land or a merge stores. The merges' own reads (a
+  rebase, a land's slow replay, `/v1/merge` and the merge scope check)
+  read under the changesets they merge and their base.
 - A derivation reads under the changeset and its parents (the history
   tree compares the two trees).
 - `RootTree` is the exception: it reads under its first parent alone,
@@ -217,20 +218,27 @@ inside the task.
   only that its own changesets are not searched for a node of the parent's
   tree, which the parent's chain holds anyway; its list is back in force
   when the derivation returns.
-- Inside a derivation of root tree rows, deriving an unstored tree reads
-  the root rows it needs and never derives one (`Repo::root_for_lazy`).
-  Otherwise a lost node could start a derivation of a missing row from
-  within one, and that one another for its parent's, as deep as a run of
-  ancestors whose rows are missing (dropped, or in a segment this process
-  has not loaded): nesting over history, on the heap rather than the call
-  stack. The wave derives a range's missing rows parents first and stores
-  each as it goes, and `RootTree` keeps its parent's root in the root
-  cache, so the rows such a read needs are there; one that is not fails
-  the read (NotFound), and the nesting stays one derivation deep.
+- Inside a derivation of root tree rows, deriving an unstored tree can
+  need the row of an ancestor that its range did not reach: the range's
+  walk down stops at the first present row, so a row missing above a
+  present one (a partial repair, an interrupted rederive, a segment this
+  process has not loaded) is not in it. `Repo::root_for_lazy` derives such
+  a row then, one derivation deeper, inside the one holding the lock; the
+  next such row below is one deeper again. This nests over history, on
+  the heap (each level a wave of spawned tasks) rather than the call
+  stack, so it is bounded: `HELD` lists the kind once more per level, wave
+  tasks inherit it, and at `MAX_ROOT_NESTING` (8) levels the read fails
+  with an error naming the row and `repair rederive --kind root_tree
+  --missing`, a 500 rather than a 404 for a changeset that exists. A run
+  of missing rows with no present row between them is one level: the
+  range takes the whole run. A lazy create stores a tree at least every
+  `MAX_LAZY_DEPTH` (8) first parents and a stored tree ends the chain, so
+  history written under that bound nests a few levels at most.
 - A predecessor read only as a patch base (the search filters of a tree
   are patched on its first parent's, ADR 0094) is not needed for the
   answer: a whole row is always valid. When its tree does not derive (a
-  node gone below it, or no stored tree within `MAX_LAZY_CHAIN`), a server
+  node gone below it, no stored tree within `MAX_LAZY_CHAIN`, or a parent's
+  row in a derived segment this process has not loaded yet), a server
   derives the rows whole, counts it in `leep_search_pred_unreadable_total`
   and logs the predecessor's changeset once per searched tree, rather than
   failing the search of a healthy changeset. Any other error (a corrupt
@@ -241,11 +249,11 @@ inside the task.
   fallback.
 
 Not yet under the rule, each on its own change: land staging (a
-fast-forward's tree stored before the ref moves), land replay's fast path
-(the parent's files a copy compares with), the restricted merge's reads
-(sites 7 to 9); GC mark, the changeset sweep, the repack's pack-order walk,
-retention's content and search backfill, and verify's git tree ids and
-trigram rows (sites 10 to 14); and `gc-unreachable`'s report.
+fast-forward's tree stored before the ref moves) and land replay's fast
+path (the parent's files a copy compares with), sites 7 and 8; GC mark,
+the changeset sweep, the repack's pack-order walk, retention's content and
+search backfill, and verify's git tree ids and trigram rows (sites 10 to
+14); and `gc-unreachable`'s report.
 
 In a test build, `LEEP_TEST_REQUIRE_SCOPE=1` (or a handle's
 `require_scope`) makes a node answered from the lazy caches or derived

@@ -534,7 +534,9 @@ impl Repo {
     /// With the scope check on, a test build fails instead, so that a
     /// predecessor read under the wrong changesets is not hidden.
     /// Logged once per searched tree (`root`), naming the predecessor's
-    /// changeset (`of`), so that a burst of searches of one tree logs once.
+    /// changeset (`of`), so that a burst of searches of one tree logs once;
+    /// the remembered trees are forgotten all at once at 4096, after which
+    /// one may log again.
     fn pred_unreadable(&self, e: Error, root: Hash, of: Option<ChangesetId>) -> Result<()> {
         if self.scope_required() {
             return Err(e);
@@ -1900,12 +1902,16 @@ pub(crate) fn same_keyframe(row: &[u8], expected: &[u8]) -> bool {
         )
 }
 
-/// Whether `e` says a tree does not derive (a node gone, or no stored tree
-/// within the chain limit), rather than that a read failed.
+/// Whether `e` says a tree does not derive (a node gone, no stored tree
+/// within the chain limit, or a parent's row this process does not see
+/// yet, which may clear on a later try), rather than that a read failed.
 fn underivable(e: &Error) -> bool {
     match e {
         Error::NotFound(_) => true,
-        Error::Storage(m) => m.contains(crate::lazy_tree::NO_STORED_TREE),
+        Error::Storage(m) => {
+            m.contains(crate::lazy_tree::NO_STORED_TREE)
+                || m.contains(crate::derived::OUTSIDE_PARENT_MISSING)
+        }
         _ => false,
     }
 }

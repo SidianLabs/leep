@@ -312,6 +312,63 @@ async fn an_unreadable_predecessor_gives_whole_rows_in_a_server_only() {
     }
 }
 
+/// The predecessor fallback for a tree past the chain limit: no tree on
+/// the predecessor's first-parent line within [`MAX_LAZY_CHAIN`] is stored
+/// (their roots lost), so its tree does not derive, and a server derives
+/// the copy's rows whole.
+///
+/// [`MAX_LAZY_CHAIN`]: crate::lazy_tree::MAX_LAZY_CHAIN
+#[tokio::test]
+async fn a_predecessor_past_the_chain_limit_gives_whole_rows() {
+    let (blobs, r, base) = between_repo().await;
+    let mut line = vec![base];
+    for i in 0..crate::lazy_tree::MAX_LAZY_CHAIN + 2 {
+        let path = format!("x/{i}");
+        let c = cs(
+            &[*line.last().unwrap()],
+            changes(&r, &[(&path, Some("line x\n"))]).await,
+            "c",
+        );
+        line.push(r.create_changeset(c).await.unwrap());
+    }
+    let tip = *line.last().unwrap();
+    r.derive_search(tip).await.unwrap();
+    let other = cs(
+        &[base],
+        changes(&r, &[("a/b/c/h", Some("line h\n"))]).await,
+        "other",
+    );
+    let other = r.create_changeset(other).await.unwrap();
+    let copy = match r.rebase(other, tip).await.unwrap() {
+        leep_core::api::RebaseResponse::Rebased { id } => id,
+        x => panic!("{x:?}"),
+    };
+    let root = r.root_tree(copy).await.unwrap();
+    assert!(r.read_tree_stored_opt(root).await.unwrap().is_some());
+    for &id in &line[1..] {
+        let h = r.root_tree(id).await.unwrap();
+        blobs.inner.delete(&h).await.unwrap();
+    }
+    let f = cold(&r);
+    let proot = f.root_tree(tip).await.unwrap();
+    let err = crate::Repo::under(&[tip], f.read_tree(proot))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, leep_core::Error::Storage(m) if m.contains(crate::lazy_tree::NO_STORED_TREE)),
+        "{err:?}"
+    );
+    f.derive_search(copy).await.unwrap();
+    let found = f
+        .search(copy, &crate::SearchQuery::new("line"))
+        .await
+        .unwrap();
+    assert_eq!(
+        found.matches.len(),
+        crate::lazy_tree::MAX_LAZY_CHAIN + 2 + 4
+    );
+}
+
 /// Site 4 in a bounded query: while another process holds the index lease,
 /// the path log and the follow walk examine the changesets without rows
 /// directly, each against its first parent's tree.
@@ -393,31 +450,71 @@ async fn notes_on_unstored_trees_past_the_caches() {
     assert_eq!(stale(dir.id), Some(true));
 }
 
-/// A run of changesets whose root rows are missing derives in one wave,
-/// parents first, each reading the tree of the one before past the caches:
-/// a lost node there derives the parent's tree from its row, stored a
-/// moment before, and never starts a derivation of a row from within one.
-#[tokio::test]
-async fn a_run_of_missing_root_rows_derives_once_each_past_the_caches() {
-    let (blobs, r, base) = between_repo().await;
-    let c1 = commit(&r, base, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
-    let c2 = commit(&r, c1, &[("a/k/m/n", Some("line n\nline 2\n"))]).await;
-    let c3 = commit(&r, c2, &[("s/t/u/v", Some("line v\nline 2\n"))]).await;
+/// Commits c1, c2 and c3 on `base`, their trees not stored, and the root
+/// rows of c1 and c3 deleted: c1's is missing above c2's, which is present.
+async fn row_missing_above_a_present_one(r: &Repo, base: ChangesetId) -> [ChangesetId; 3] {
+    let c1 = commit(r, base, &[("a/b/c/f", Some("line f\nline 2\n"))]).await;
+    let c2 = commit(r, c1, &[("a/k/m/n", Some("line n\nline 2\n"))]).await;
+    let c3 = commit(r, c2, &[("s/t/u/v", Some("line v\nline 2\n"))]).await;
     use crate::derived::DerivedKind;
     r.meta()
-        .delete_derived_keys(&[crate::derived::RootTree::NAME], &[c2.0, c3.0])
+        .delete_derived_keys(&[crate::derived::RootTree::NAME], &[c1.0, c3.0])
         .await
         .unwrap();
+    [c1, c2, c3]
+}
+
+/// Deriving c3's root row needs c2's tree; a lost node of it needs c1's
+/// row, which the derivation's range does not reach (its walk down stops at
+/// c2's row). It is derived one derivation deeper, and the read answers.
+#[tokio::test]
+async fn a_root_row_missing_above_a_present_one_is_derived_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let [c1, _, c3] = row_missing_above_a_present_one(&r, base).await;
     let f = strict(&blobs, &r);
-    let before = f.derive_calls.load(std::sync::atomic::Ordering::Relaxed);
-    let path = rp("a/k/m/n");
+    let path = rp("a/b/c/f");
     let read = f.read_file(c3, &path);
     let (_, data) = tokio::time::timeout(std::time::Duration::from_secs(10), read)
         .await
         .expect("the read ends")
         .unwrap()
         .unwrap();
-    assert_eq!(&data[..], b"line n\nline 2\n");
-    let after = f.derive_calls.load(std::sync::atomic::Ordering::Relaxed);
-    assert_eq!(after - before, 2, "one derivation for each missing row");
+    assert_eq!(&data[..], b"line f\nline 2\n");
+    use crate::derived::DerivedKind;
+    for id in [c1, c3] {
+        let row = r.meta().get_derived(crate::derived::RootTree::NAME, &id.0);
+        assert!(row.await.unwrap().is_some(), "{id}'s row is stored again");
+    }
+}
+
+/// The same read already as deep as root tree derivations may nest: the
+/// row it would derive one deeper is refused, naming the repair, instead of
+/// nesting further or answering that the changeset has no tree.
+#[tokio::test]
+async fn nested_root_derivations_stop_at_the_bound_naming_the_repair() {
+    let (blobs, r, base) = between_repo().await;
+    let [_, _, c3] = row_missing_above_a_present_one(&r, base).await;
+    let f = strict(&blobs, &r);
+    let path = rp("a/b/c/f");
+    use crate::derived::DerivedKind;
+    type Read<'a> = std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = leep_core::Result<Option<(leep_core::api::FileInfo, bytes::Bytes)>>,
+                > + Send
+                + 'a,
+        >,
+    >;
+    let mut read: Read<'_> = Box::pin(f.read_file(c3, &path));
+    for _ in 0..crate::lazy_tree::MAX_ROOT_NESTING {
+        read = Box::pin(crate::derived::nested(crate::derived::RootTree::NAME, read));
+    }
+    let err = tokio::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .expect("the read ends")
+        .unwrap_err();
+    assert!(
+        matches!(&err, leep_core::Error::Other(m) if m.contains("repair rederive --kind root_tree")),
+        "{err:?}"
+    );
 }
