@@ -58,6 +58,13 @@ if [ -n "$stale" ]; then
   exit 1
 fi
 
+both=$(comm -12 <(names "$data/skip.txt" | sort -u) <(names "$data/eager.txt" | sort -u))
+if [ -n "$both" ]; then
+  echo "names in both skip.txt and eager.txt:"
+  echo "$both" | sed 's/^/  /'
+  exit 1
+fi
+
 skip_args=()
 while read -r t; do skip_args+=(--skip "$t"); done < <(names "$data/skip.txt"; names "$data/eager.txt")
 eager=()

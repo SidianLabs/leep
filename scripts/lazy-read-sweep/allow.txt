@@ -3,20 +3,20 @@
 #
 #   <class> <frame>   # why
 #
-# The frame is a whole frame as the sweep logs it, closures left out
-# (`::{closure#N}`), and matched exactly. A logged site is the stack of the
-# read, innermost first. Its read frame is the innermost one that no `P`
-# line names; a numbered or `0` line allows the site when that frame is its
-# frame. `T` and `D` lines name test code: they allow a site when their
-# frame is anywhere in the stack.
+# The frame is a whole frame as the sweep logs it, closures and a trailing
+# generic argument list left out (`::{closure#N}`, `::<...>`), and matched
+# exactly. A logged site is the stack of the read, innermost first. Its
+# read frame is the innermost one that no `P` line names; a numbered or `0` line allows the site when that frame is its
+# frame. A `T` line names test code: it allows a site when its frame is
+# anywhere in the stack. Tests of damage, where a tree really is gone, are
+# in skip.txt instead.
 #
 # Classes:
-#   1-16  a read site still to be scoped; the number groups the sites one
-#         fix closes, under the headings below
+#   7-16  a read site still to be scoped; the number groups the sites one
+#         fix closes, under the headings below (1 to 6 and 15 are closed)
 #   0     not a hole: the miss is caught and derived again
 #   P     read machinery that only passes a read on; never a site itself
 #   T     a test helper that reads on its own
-#   D     a test of damage, where the tree really is gone
 #
 # Remove a line when its site is closed; scripts/lazy-read-sweep.sh fails
 # on any site no line allows.
@@ -44,36 +44,14 @@ P  <leep_derive::repo::Repo>::files_at
 P  <leep_derive::repo::Repo>::diff_trees
 P  <leep_derive::repo::Repo>::diff_trees_after
 P  <leep_derive::repo::Repo>::materialize_tree
+P  <leep_derive::repo::Repo>::reading_under
+P  <leep_derive::repo::Repo>::under
 P  <leep_derive::tree_ops::Reads>::read
 P  leep_derive::tree_ops::ensure_dir
 P  leep_derive::tree_ops::build_tree
 P  leep_derive::tree_ops::apply_changes_inner
 P  <leep_derive::derived::history_tree::Cursor>::load
 P  <leep_derive::derived::history_tree::Cursor>::preload
-
-# 1: GET file.
-1  <leep_derive::repo::Repo>::read_file
-
-# 3: blame and the blame warmer.
-3  <leep_derive::repo::Repo>::blame_run
-3  <leep_derive::repo::Repo>::walk_chain
-3  <leep_derive::repo::Repo>::walk_stretch
-3  <leep_derive::repo::Repo>::follow
-3  <leep_derive::repo::Repo>::follow_sides
-3  <leep_derive::repo::Repo>::blame_extend
-
-# 4: path log, with and without --follow.
-4  <leep_derive::repo::Repo>::log_scan_from
-4  <leep_derive::repo::Repo>::log_follow_from
-4  <leep_derive::repo::Repo>::examine_path
-4  <leep_derive::repo::Repo>::rename_into
-
-# 5: review status owners.
-5  <leep_derive::owners::OwnersResolver>::read
-
-# 6: a create on an unstored parent tree.
-6  leep_derive::tree_ops::apply_changes
-6  <leep_derive::repo::Repo>::store_changeset
 
 # 7: land staging.
 7  <leep_derive::land_stage::Staging>::stage_tree
@@ -105,12 +83,8 @@ P  <leep_derive::derived::history_tree::Cursor>::preload
 # 14: verify.
 14 <leep_derive::repo::Repo>::expected_git_tree_id
 
-# 15: history-tree derivation.
-15 <leep_derive::derived::history_tree::HistoryTree>::derive_into
-
-# 16: tree rows: the bounded search scan and a row with no predecessor.
+# 16: tree rows: the bounded search scan.
 16 <leep_derive::repo::Repo>::recompute_tree_row
-16 <leep_derive::repo::Repo>::missing_dirs
 
 # Not holes.
 0  <leep_derive::repo::Repo>::derive_tree_with   # derive_tree catches the miss and derives from stored trees
@@ -126,6 +100,3 @@ T  leep_derive::land_fast_tests::check_strict
 T  auto_repack::assert_main_readable
 T  land_packs::assert_main_readable
 T  <backup::FastForwardBetween as leep_server::backup::Hooks>::after_meta_snapshot
-
-# A test of damage: the changeset whose tree is read is missing.
-D  leep_derive::integrity::tests::a_missing_changeset_is_reported_with_the_child_that_needs_it

@@ -22,3 +22,13 @@ lazy_tree_tests::a_walk_under_a_changeset_that_cannot_hold_a_node_still_misses_i
 lazy_tree_tests::gc_sweeps_and_reports_keep_and_count_what_eager_mode_does
 lazy_tree_tests::the_retention_pass_looks_for_a_lost_node_under_its_own_head
 path_page_tests::reads_share_cached_tree_nodes
+scope_tests::a_predecessor_past_the_chain_limit_gives_whole_rows
+scope_tests::an_unreadable_predecessor_gives_whole_rows_in_a_server_only
+
+# Tests of damage: a tree node or changeset really is gone, and the miss is
+# what they check. Every site they reach would be allowed for them alone,
+# and the sweep logs a site once, for whichever test reaches it first.
+integrity::tests::a_missing_changeset_is_reported_with_the_child_that_needs_it
+integrity::tests::rederiving_root_trees_restores_damaged_tree_nodes
+integrity::tests::a_damaged_tree_node_is_named_with_its_changeset_and_directory
+a_missing_tree_node_is_a_500_and_a_missing_changeset_or_path_a_404

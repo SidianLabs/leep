@@ -30,8 +30,6 @@ gc::tests::pages_through_more_than_one_page_of_blobs
 gc_unreachable::tests::counts_originals_of_rebased_lands_and_abandoned_work
 gc_unreachable::tests::exact_trees_drop_objects_live_history_shares
 gc_unreachable::tests::originals_past_the_scan_window_are_reclaimable
-integrity::tests::a_damaged_tree_node_is_named_with_its_changeset_and_directory
-integrity::tests::rederiving_root_trees_restores_damaged_tree_nodes
 land_batch_tests::a_batch_stores_its_replays_in_one_metadata_write
 land_batch_tests::a_batch_that_cannot_store_its_replays_moves_nothing
 land_batch_tests::staged_batches_store_what_unstaged_lands_store
@@ -44,6 +42,13 @@ lazy_tree_tests::verify_accepts_derivable_trees_and_reports_a_wrong_root
 path_page_tests::a_page_reads_only_the_trees_it_needs
 search::tests::a_gap_of_many_lands_costs_round_trips_per_level
 tests::create_rows::created_rows_match_derivation_with_and_without_batches
+
+# Count reads of a blame walk over stored trees (a lazy tree is derived
+# from changesets, which costs meta calls).
+blame_tests::a_blame_answered_by_a_changers_cached_blame_is_kept_at_the_head
+blame_tests::first_blame_of_a_busy_file_is_not_one_read_per_change
+budget_tests::blame_budget
+deep_blame_tests::a_cold_blame_on_a_deep_linear_history_reads_per_version
 
 # leep-server: count loose objects, packs, files or derivations.
 a_loose_object_larger_than_the_batch_is_packed

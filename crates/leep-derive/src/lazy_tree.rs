@@ -1083,7 +1083,9 @@ fn log_sweep_site(tree: Hash, recovered: bool) {
                 && !f.contains("futures_util")
                 && !matches!(f.as_str(), "start_thread" | "clone3" | "main")
         })
-        .take(14)
+        // Deep enough to reach the test's own frame under the walk-scope
+        // wrappers.
+        .take(24)
         .collect();
     let scope = Repo::walk_scope().map_or(0, |s| s.len());
     let site = format!("scope={scope} {}", frames.join(" < "));

@@ -10,7 +10,7 @@ NR == FNR {
   class = $1
   frame = trim(substr($0, index($0, class) + length(class)))
   if (class == "P") pass[frame] = 1
-  else if (class == "T" || class == "D") anywhere[frame] = 1
+  else if (class == "T") anywhere[frame] = 1
   else at[frame] = 1
   # A P line allows nothing by itself, so only the others can be stale.
   if (class != "P") line[frame] = class " " frame
@@ -21,6 +21,9 @@ NR == FNR {
   sub(/^scope=[0-9]+ /, "", stack)
   gsub(/::\{closure#[0-9]+\}/, "", stack)
   n = split(stack, f, " < ")
+  # Generic arguments say who called, not what reads: `under::<...>` is
+  # `under`.
+  for (i = 1; i <= n; i++) sub(/::<.*>$/, "", f[i])
   ok = 0
   for (i = 1; i <= n; i++) if (f[i] in anywhere) { ok = 1; used[f[i]] = 1; break }
   if (!ok) {
