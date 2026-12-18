@@ -35,6 +35,8 @@ struct DefaultStores {
 
 #[derive(Parser)]
 #[command(version = leep_core::build_version!(), about = "Leep HTTP server")]
+// `small` and `quick` may be given together; `retire_after` needs either.
+#[command(group(clap::ArgGroup::new("debug_segments_limits").multiple(true)))]
 struct Args {
     /// Address to listen on.
     #[arg(long, env = "LEEP_LISTEN", default_value = "127.0.0.1:7070")]
@@ -633,7 +635,7 @@ struct Args {
     debug_derived_segments_small: bool,
     /// Testing only: the default limits, without the waits (seal whatever
     /// is unsealed, retire rows at once), so a measurement settles in
-    /// seconds.
+    /// seconds. With `small`, the small limits without the waits.
     #[arg(long, hide = true, group = "debug_segments_limits")]
     debug_derived_segments_quick: bool,
     /// Testing only: how long a segment is live before the rows it holds
@@ -3628,6 +3630,16 @@ mod tests {
         .err()
         .expect("refused without a debug mode");
         assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        // `small` and `quick` combine.
+        let a = parse_args([
+            "leep-server",
+            "--debug-derived-segments-small",
+            "--debug-derived-segments-quick",
+            "--debug-derived-segments-retire-after",
+            "120s",
+        ])
+        .unwrap();
+        assert!(a.debug_derived_segments_small && a.debug_derived_segments_quick);
     }
 
     /// The search retention's skew defaults to the constant the passes
