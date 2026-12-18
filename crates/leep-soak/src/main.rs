@@ -23,7 +23,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::Parser;
 use ed25519_dalek::SigningKey;
 use leep_core::signature::format_public_key;
 
@@ -211,7 +210,7 @@ fn locate_bins(args: &Args) -> Result<PathBuf> {
 
 #[tokio::main]
 async fn main() {
-    let args = Args::parse();
+    let args: Args = leep_core::help_env::parse();
     match run(args).await {
         Ok(true) => {}
         Ok(false) => std::process::exit(1),

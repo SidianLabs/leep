@@ -268,7 +268,7 @@ fn fmt_values(v: &[f64]) -> String {
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let args: Args = leep_core::help_env::parse();
     if args.a.len() < 2 {
         bail!("give at least two A runs, so their difference can be measured");
     }

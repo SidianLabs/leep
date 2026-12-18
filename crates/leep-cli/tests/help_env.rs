@@ -1,26 +1,45 @@
-//! `--help` never prints a credential from the caller's environment: every
-//! help page, subcommands included, read with each secret variable it names
-//! set to a sentinel (`leep_core::help_env`).
+//! No help page of `leep`, at any depth and with `-h` or `--help`, prints
+//! an environment variable's value: each variable a page names is set to a
+//! sentinel and every page read again (`leep_core::help_env`).
+
+use std::path::Path;
+
+/// Every subcommand a help page lists, at any depth.
+fn visible(cmd: &clap::Command, path: &[String], out: &mut Vec<Vec<String>>) {
+    for sc in cmd.get_subcommands() {
+        if sc.is_hide_set() || sc.get_name() == "help" {
+            continue;
+        }
+        let mut p = path.to_vec();
+        p.push(sc.get_name().to_string());
+        out.push(p.clone());
+        visible(sc, &p, out);
+    }
+}
 
 #[test]
-fn help_prints_no_credential_from_the_environment() {
-    let scan = leep_core::help_env::help_leaks(std::path::Path::new(env!("CARGO_BIN_EXE_leep")));
+fn help_prints_no_environment_value() {
+    let bin = Path::new(env!("CARGO_BIN_EXE_leep"));
+    let cmd = leep_cli::cli::command();
+    // From the help text alone, the scan reaches every listed page.
+    let scan = leep_core::help_env::help_leaks(bin, None);
+    let mut want = Vec::new();
+    visible(&cmd, &[], &mut want);
+    assert!(want.iter().any(|p| p.len() == 2), "{want:?}");
+    let missed: Vec<_> = want.iter().filter(|p| !scan.pages.contains(p)).collect();
+    assert!(missed.is_empty(), "pages the scan missed: {missed:?}");
     assert!(
-        scan.leaks.is_empty(),
-        "help pages printing a credential: {:?}",
-        scan.leaks
+        scan.vars.iter().any(|n| n == "LEEP_AGENT_MODEL"),
+        "{:?}",
+        scan.vars
     );
+    assert!(scan.leaks.is_empty(), "{:?}", scan.leaks);
+    // And with the hidden subcommands and options of the command itself.
+    let scan = leep_core::help_env::help_leaks(bin, Some(&cmd));
     assert!(
-        scan.pages.len() >= 20,
-        "{} help pages read",
-        scan.pages.len()
+        scan.vars.iter().any(|n| n == "LEEP_SERVER"),
+        "{:?}",
+        scan.vars
     );
-    let want: &[&str] = &[];
-    for w in want {
-        assert!(
-            scan.secrets.iter().any(|s| s == w),
-            "{w} not found among {:?}",
-            scan.secrets
-        );
-    }
+    assert!(scan.leaks.is_empty(), "{:?}", scan.leaks);
 }

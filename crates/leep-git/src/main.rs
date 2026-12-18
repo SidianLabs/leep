@@ -27,10 +27,10 @@ enum Cmd {
     /// Import a git revision (and its ancestry) into Leep.
     Import {
         /// Metadata store URL (sqlite:, postgres://, mem://), as the server's.
-        #[arg(long, env = "LEEP_META", hide_env_values = true)]
+        #[arg(long, env = "LEEP_META")]
         meta: String,
         /// Blob store URL (file://, s3://, mem://), as the server's.
-        #[arg(long, env = "LEEP_BLOBS", hide_env_values = true)]
+        #[arg(long, env = "LEEP_BLOBS")]
         blobs: String,
         /// The git repository: a work tree or a bare or `.git` directory.
         #[arg(long)]
@@ -48,10 +48,10 @@ enum Cmd {
     /// Export a Leep revision (ref name or changeset id) as a git branch.
     Export {
         /// Metadata store URL (sqlite:, postgres://, mem://), as the server's.
-        #[arg(long, env = "LEEP_META", hide_env_values = true)]
+        #[arg(long, env = "LEEP_META")]
         meta: String,
         /// Blob store URL (file://, s3://, mem://), as the server's.
-        #[arg(long, env = "LEEP_BLOBS", hide_env_values = true)]
+        #[arg(long, env = "LEEP_BLOBS")]
         blobs: String,
         #[arg(long)]
         rev: String,
@@ -90,7 +90,7 @@ enum MirrorCmd {
 #[derive(clap::Args)]
 struct RunArgs {
     /// Leep server URL.
-    #[arg(long, env = "LEEP_SERVER", hide_env_values = true)]
+    #[arg(long, env = "LEEP_SERVER")]
     server: String,
     /// File holding the Leep token (LEEP_TOKEN also works). Never pass a
     /// token on the command line, where process listings show it.
@@ -478,7 +478,7 @@ fn main() {
     limit_malloc_arenas();
     // An import opens every pack it writes (see leep_store::fdlimit).
     leep_store::raise_open_file_limit();
-    let cli = Cli::parse();
+    let cli: Cli = leep_core::help_env::parse();
     let result = (|| -> Result<()> {
         if let Cmd::Mirror { cmd } = cli.cmd {
             let code = run_mirror(cmd)?;
@@ -571,50 +571,4 @@ async fn run(cmd: Cmd) -> Result<()> {
         Cmd::Mirror { .. } => unreachable!("handled before the runtime starts"),
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod help_env_tests {
-    use super::*;
-
-    /// Every option whose environment variable can hold a credential hides
-    /// its value in `--help` (clap prints it otherwise), in every
-    /// subcommand; a new one fails here until it sets `hide_env_values` or
-    /// `leep_core::help_env` lists it as no secret.
-    #[test]
-    fn options_reading_a_credential_hide_their_value_in_help() {
-        fn walk(c: &clap::Command, path: &str, seen: &mut Vec<String>, bad: &mut Vec<String>) {
-            for a in c.get_arguments() {
-                let Some(env) = a.get_env() else { continue };
-                let env = env.to_string_lossy();
-                if leep_core::help_env::env_value_is_secret(&env) {
-                    seen.push(env.to_string());
-                    if !a.is_hide_env_values_set() {
-                        bad.push(format!("{path} --{} ({env})", a.get_id()));
-                    }
-                }
-            }
-            for s in c.get_subcommands() {
-                walk(s, &format!("{path} {}", s.get_name()), seen, bad);
-            }
-        }
-        let (mut seen, mut bad) = (Vec::new(), Vec::new());
-        walk(
-            &<Cli as clap::CommandFactory>::command(),
-            "leep-git",
-            &mut seen,
-            &mut bad,
-        );
-        assert!(
-            bad.is_empty(),
-            "options showing a credential in --help: {bad:?}"
-        );
-        seen.sort();
-        seen.dedup();
-        assert_eq!(
-            seen,
-            ["LEEP_BLOBS", "LEEP_META", "LEEP_SERVER"],
-            "the credential options this binary has"
-        );
-    }
 }

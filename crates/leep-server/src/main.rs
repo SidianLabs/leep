@@ -46,7 +46,6 @@ struct Args {
         long,
         global = true,
         env = "LEEP_META",
-        hide_env_values = true,
         default_value = "sqlite://./leep-data/meta.db?mode=rwc"
     )]
     meta: String,
@@ -55,7 +54,6 @@ struct Args {
         long,
         global = true,
         env = "LEEP_BLOBS",
-        hide_env_values = true,
         default_value = "file://./leep-data/blobs"
     )]
     blobs: String,
@@ -317,7 +315,7 @@ struct Args {
     land_coordination: Coordination,
     /// URL other servers reach this one at directly (not through the load
     /// balancer), e.g. `http://10.0.3.7:7070`. Checked at startup.
-    #[arg(long, env = "LEEP_ADVERTISE_URL", hide_env_values = true)]
+    #[arg(long, env = "LEEP_ADVERTISE_URL")]
     advertise_url: Option<String>,
     /// Servers' origins, e.g. `https://leep-1.internal:7070/`; lands, with
     /// their client's token, are forwarded only to an address on one of
@@ -325,12 +323,7 @@ struct Args {
     /// with no port allows any port) or whose IP address is in a
     /// --peer-cidr. Repeatable; the environment variable takes a
     /// comma-separated list.
-    #[arg(
-        long,
-        env = "LEEP_PEER_URL_PREFIX",
-        hide_env_values = true,
-        value_delimiter = ','
-    )]
+    #[arg(long, env = "LEEP_PEER_URL_PREFIX", value_delimiter = ',')]
     peer_url_prefix: Vec<String>,
     /// Networks the servers are in, e.g. `10.0.0.0/16`. Requests from these
     /// addresses may carry forwarded lands. Repeatable.
@@ -2209,9 +2202,10 @@ const STORELESS_SUBCOMMANDS: [&str; 3] = ["hash-token", "gen-token", "backup-ver
 /// [`STORELESS_SUBCOMMANDS`]. They stay accepted there (in either position,
 /// and from the environment), so no existing invocation breaks: each
 /// subcommand gets its own hidden copy of every global flag, which clap
-/// then treats exactly like the copy it would have propagated.
+/// then treats exactly like the copy it would have propagated. No
+/// option's environment value shows in help (`leep_core::help_env`).
 fn cli() -> clap::Command {
-    let cmd = <Args as clap::CommandFactory>::command();
+    let cmd = leep_core::help_env::hide_env_values(<Args as clap::CommandFactory>::command());
     let globals: Vec<clap::Arg> = cmd
         .get_arguments()
         .filter(|a| a.is_global_set())
@@ -3475,52 +3469,6 @@ impl BlobStore for ArcBlobs {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every option whose environment variable can hold a credential hides
-    /// its value in `--help` (clap prints it otherwise), in every
-    /// subcommand; a new one fails here until it sets `hide_env_values` or
-    /// `leep_core::help_env` lists it as no secret.
-    #[test]
-    fn options_reading_a_credential_hide_their_value_in_help() {
-        fn walk(c: &clap::Command, path: &str, seen: &mut Vec<String>, bad: &mut Vec<String>) {
-            for a in c.get_arguments() {
-                let Some(env) = a.get_env() else { continue };
-                let env = env.to_string_lossy();
-                if leep_core::help_env::env_value_is_secret(&env) {
-                    seen.push(env.to_string());
-                    if !a.is_hide_env_values_set() {
-                        bad.push(format!("{path} --{} ({env})", a.get_id()));
-                    }
-                }
-            }
-            for s in c.get_subcommands() {
-                walk(s, &format!("{path} {}", s.get_name()), seen, bad);
-            }
-        }
-        let (mut seen, mut bad) = (Vec::new(), Vec::new());
-        walk(
-            &<Args as clap::CommandFactory>::command(),
-            "leep-server",
-            &mut seen,
-            &mut bad,
-        );
-        assert!(
-            bad.is_empty(),
-            "options showing a credential in --help: {bad:?}"
-        );
-        seen.sort();
-        seen.dedup();
-        assert_eq!(
-            seen,
-            [
-                "LEEP_ADVERTISE_URL",
-                "LEEP_BLOBS",
-                "LEEP_META",
-                "LEEP_PEER_URL_PREFIX"
-            ],
-            "the credential options this binary has"
-        );
-    }
     use std::time::Duration;
 
     #[test]

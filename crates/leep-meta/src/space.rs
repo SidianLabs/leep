@@ -60,7 +60,10 @@ pub async fn storage_facts(url: &str) -> Result<StorageFacts> {
             file: None,
         })
     } else {
-        Err(Error::Invalid(format!("unsupported meta store url: {url}")))
+        Err(Error::Invalid(format!(
+            "unsupported meta store url: {}",
+            leep_core::redact::url(url)
+        )))
     }
 }
 
@@ -155,7 +158,10 @@ pub async fn vacuum_analyze_derived(url: &str) -> Result<bool> {
     } else if url.starts_with("sqlite:") || url.starts_with("mem://") {
         Ok(false)
     } else {
-        Err(Error::Invalid(format!("unsupported meta store url: {url}")))
+        Err(Error::Invalid(format!(
+            "unsupported meta store url: {}",
+            leep_core::redact::url(url)
+        )))
     }
 }
 
@@ -273,7 +279,10 @@ pub async fn logical_sizes(url: &str) -> Result<Option<LogicalSizes>> {
     } else if url.starts_with("mem://") {
         Ok(None)
     } else {
-        Err(Error::Invalid(format!("unsupported meta store url: {url}")))
+        Err(Error::Invalid(format!(
+            "unsupported meta store url: {}",
+            leep_core::redact::url(url)
+        )))
     }
 }
 

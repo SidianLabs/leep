@@ -1,27 +1,24 @@
-//! `--help` never prints a credential from the caller's environment: every
-//! help page, subcommands included, read with each secret variable it names
-//! set to a sentinel (`leep_core::help_env`).
+//! No help page of this crate's binaries, at any depth and with `-h` or
+//! `--help`, prints an environment variable's value: each variable a page
+//! names is set to a sentinel and every page read again
+//! (`leep_core::help_env`).
+
+use std::path::Path;
 
 #[test]
-fn help_prints_no_credential_from_the_environment() {
-    let scan =
-        leep_core::help_env::help_leaks(std::path::Path::new(env!("CARGO_BIN_EXE_leep-git")));
+fn help_prints_no_environment_value() {
+    let scan = leep_core::help_env::help_leaks(Path::new(env!("CARGO_BIN_EXE_leep-git")), None);
     assert!(
-        scan.leaks.is_empty(),
-        "help pages printing a credential: {:?}",
-        scan.leaks
+        scan.pages.iter().any(|p| p == &["mirror", "run"]),
+        "{:?}",
+        scan.pages
     );
-    assert!(
-        scan.pages.len() >= 3,
-        "{} help pages read",
-        scan.pages.len()
-    );
-    let want: &[&str] = &["LEEP_META", "LEEP_BLOBS", "LEEP_SERVER"];
-    for w in want {
+    for v in ["LEEP_META", "LEEP_BLOBS", "LEEP_SERVER"] {
         assert!(
-            scan.secrets.iter().any(|s| s == w),
-            "{w} not found among {:?}",
-            scan.secrets
+            scan.vars.iter().any(|n| n == v),
+            "{v} not seen: {:?}",
+            scan.vars
         );
     }
+    assert!(scan.leaks.is_empty(), "{:?}", scan.leaks);
 }

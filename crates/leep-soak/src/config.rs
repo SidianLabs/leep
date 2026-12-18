@@ -54,7 +54,7 @@ pub struct Args {
 
     /// Postgres admin URL; a throwaway database is created in it and dropped
     /// at the end. Falls back to LEEP_TEST_POSTGRES_URL.
-    #[arg(long, env = "LEEP_SOAK_POSTGRES_URL", hide_env_values = true)]
+    #[arg(long, env = "LEEP_SOAK_POSTGRES_URL")]
     pub postgres_url: Option<String>,
     /// Use SQLite metadata even when a Postgres URL is available.
     #[arg(long)]
@@ -71,7 +71,7 @@ pub struct Args {
     #[arg(long, requires = "server")]
     pub seed_on_existing: bool,
     /// Bearer token for --server (write role).
-    #[arg(long, env = "LEEP_TOKEN", hide_env_values = true)]
+    #[arg(long, env = "LEEP_TOKEN")]
     pub token: Option<String>,
     /// Prometheus URL of --server (for example http://127.0.0.1:9187/metrics).
     #[arg(long)]
@@ -268,51 +268,5 @@ fn interval(
         Some(d) if d.is_zero() => None,
         Some(d) => Some(d),
         None => Some((total / parts).clamp(Duration::from_secs(lo), Duration::from_secs(hi))),
-    }
-}
-
-#[cfg(test)]
-mod help_env_tests {
-    use super::*;
-
-    /// Every option whose environment variable can hold a credential hides
-    /// its value in `--help` (clap prints it otherwise), in every
-    /// subcommand; a new one fails here until it sets `hide_env_values` or
-    /// `leep_core::help_env` lists it as no secret.
-    #[test]
-    fn options_reading_a_credential_hide_their_value_in_help() {
-        fn walk(c: &clap::Command, path: &str, seen: &mut Vec<String>, bad: &mut Vec<String>) {
-            for a in c.get_arguments() {
-                let Some(env) = a.get_env() else { continue };
-                let env = env.to_string_lossy();
-                if leep_core::help_env::env_value_is_secret(&env) {
-                    seen.push(env.to_string());
-                    if !a.is_hide_env_values_set() {
-                        bad.push(format!("{path} --{} ({env})", a.get_id()));
-                    }
-                }
-            }
-            for s in c.get_subcommands() {
-                walk(s, &format!("{path} {}", s.get_name()), seen, bad);
-            }
-        }
-        let (mut seen, mut bad) = (Vec::new(), Vec::new());
-        walk(
-            &<Args as clap::CommandFactory>::command(),
-            "leep-soak",
-            &mut seen,
-            &mut bad,
-        );
-        assert!(
-            bad.is_empty(),
-            "options showing a credential in --help: {bad:?}"
-        );
-        seen.sort();
-        seen.dedup();
-        assert_eq!(
-            seen,
-            ["LEEP_SOAK_POSTGRES_URL", "LEEP_TOKEN"],
-            "the credential options this binary has"
-        );
     }
 }

@@ -33,13 +33,7 @@ const DEFAULT_SERVER: &str = "http://127.0.0.1:8080";
 )]
 pub struct Cli {
     /// Server URL (overrides the working copy config).
-    #[arg(
-        long,
-        global = true,
-        env = "LEEP_SERVER",
-        hide_env_values = true,
-        hide = true
-    )]
+    #[arg(long, global = true, env = "LEEP_SERVER", hide = true)]
     pub server: Option<String>,
     /// Bearer token (or set LEEP_TOKEN; falls back to `.leep/config.json`).
     #[arg(long, global = true, hide_env_values = true, hide = true)]
@@ -222,7 +216,7 @@ pub enum Command {
 
 /// The command line definition with the help text of [`help`].
 pub fn command() -> clap::Command {
-    help::decorate(Cli::command())
+    leep_core::help_env::hide_env_values(help::decorate(Cli::command()))
 }
 
 /// `checkout` is the base of the checkout the binary was built in, if any.
@@ -847,42 +841,6 @@ fn read_only_cmd(cmd: &Command, r: &Remote) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Every option whose environment variable can hold a credential hides
-    /// its value in `--help` (clap prints it otherwise), in every
-    /// subcommand; a new one fails here until it sets `hide_env_values` or
-    /// `leep_core::help_env` lists it as no secret.
-    #[test]
-    fn options_reading_a_credential_hide_their_value_in_help() {
-        fn walk(c: &clap::Command, path: &str, seen: &mut Vec<String>, bad: &mut Vec<String>) {
-            for a in c.get_arguments() {
-                let Some(env) = a.get_env() else { continue };
-                let env = env.to_string_lossy();
-                if leep_core::help_env::env_value_is_secret(&env) {
-                    seen.push(env.to_string());
-                    if !a.is_hide_env_values_set() {
-                        bad.push(format!("{path} --{} ({env})", a.get_id()));
-                    }
-                }
-            }
-            for s in c.get_subcommands() {
-                walk(s, &format!("{path} {}", s.get_name()), seen, bad);
-            }
-        }
-        let (mut seen, mut bad) = (Vec::new(), Vec::new());
-        walk(&command(), "leep", &mut seen, &mut bad);
-        assert!(
-            bad.is_empty(),
-            "options showing a credential in --help: {bad:?}"
-        );
-        seen.sort();
-        seen.dedup();
-        assert_eq!(
-            seen,
-            ["LEEP_SERVER"],
-            "the credential options this binary has"
-        );
-    }
 
     fn join(args: &[&str]) -> Vec<String> {
         let args = std::iter::once("leep")
