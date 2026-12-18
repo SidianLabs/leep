@@ -304,6 +304,10 @@ async fn run(args: Args) -> Result<bool> {
             args.derived_segments.clone(),
         ]);
         if args.derived_segments != "off" {
+            extra.extend([
+                "--debug-derived-segments-retire-after".to_string(),
+                format!("{}s", report::RETIRE_AFTER_SECS),
+            ]);
             extra.extend(
                 [
                     "--debug-derived-segments-small",

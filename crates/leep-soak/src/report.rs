@@ -14,6 +14,14 @@ use crate::repo::Layout;
 use crate::shared::{Shared, Violation};
 use crate::util::{percentile, round2};
 
+/// How long the soak's server keeps rows after the segment that holds them
+/// is live (`--debug-derived-segments-retire-after`), where its small
+/// limits would retire at once. The gc runs in a process of its own and
+/// decides a miss against a manifest up to a minute old
+/// (`derived_segments::view::REFRESH`), so rows it may still read must
+/// outlive that; at once, it reported live data missing.
+pub const RETIRE_AFTER_SECS: u64 = 120;
+
 pub struct Inputs<'a> {
     pub args: &'a Args,
     pub sh: &'a Arc<Shared>,
@@ -213,7 +221,8 @@ pub fn write(i: Inputs) -> Result<bool> {
     }
     // Derived segments (ADR 0104, 0105): passes ran under the load, sealed,
     // and in mode retire deleted rows, in every family. Counted over every
-    // server incarnation.
+    // server incarnation. Rows are retired only RETIRE_AFTER_SECS after
+    // their segment, so a shorter run is not asked for them.
     if !tr.scrapes.is_empty() && args.derived_segments != "off" && run_secs >= 60.0 {
         let sum = |p: &str| -> f64 {
             tr.scrapes
@@ -226,7 +235,8 @@ pub fn write(i: Inputs) -> Result<bool> {
             crate::metrics::sum_prefix(m, "leep_derived_segments_live")
         });
         let retired = sum("leep_derived_segment_rows_retired_total");
-        let retire = args.derived_segments == "retire";
+        let retire =
+            args.derived_segments == "retire" && run_secs >= RETIRE_AFTER_SECS as f64 + 120.0;
         // Per family: the last scrape's live segments, rows retired over
         // every incarnation.
         let of_family = |m: &BTreeMap<String, f64>, p: &str, family: &str| -> f64 {

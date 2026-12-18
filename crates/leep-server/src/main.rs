@@ -635,6 +635,12 @@ struct Args {
     /// seconds.
     #[arg(long, hide = true)]
     debug_derived_segments_quick: bool,
+    /// Testing only: how long a segment is live before the rows it holds
+    /// are deleted, over what `small` or `quick` set (at once). A reader in
+    /// another process decides a miss against a manifest up to a minute old,
+    /// so one that runs beside the server (the soak's gc) needs more.
+    #[arg(long, hide = true, value_parser = parse_grace)]
+    debug_derived_segments_retire_after: Option<std::time::Duration>,
     /// Testing only: stop the derived segments task for good at a point of
     /// a pass (`seal-stored`, `seal-swapped`, `merge-stored`,
     /// `retire-deleted`; `changeset-v2:` or `content-v1:` before one of those families), printing
@@ -1523,6 +1529,9 @@ fn start_derived_segments(args: &Args, repo: &Repo) {
         pass.idle = std::time::Duration::ZERO;
         pass.lone_wait = std::time::Duration::ZERO;
         pass.retire_after = std::time::Duration::ZERO;
+    }
+    if let Some(d) = args.debug_derived_segments_retire_after {
+        pass.retire_after = d;
     }
     if !args.debug_derived_segments_small {
         pass.drop_failing_after = match args.derived_segments_drop_failing_after {
@@ -3550,6 +3559,24 @@ mod tests {
             .map(|e| e.to_string_lossy().into_owned())
             .collect();
         assert_eq!(listed, read, "{path} and the flags' variables differ");
+    }
+
+    /// Unset, `small` and `quick` keep retiring at once; set, it wins.
+    #[test]
+    fn debug_retire_after_parses() {
+        let a = parse_args(["leep-server"]).unwrap();
+        assert_eq!(a.debug_derived_segments_retire_after, None);
+        let a = parse_args([
+            "leep-server",
+            "--debug-derived-segments-small",
+            "--debug-derived-segments-retire-after",
+            "120s",
+        ])
+        .unwrap();
+        assert_eq!(
+            a.debug_derived_segments_retire_after,
+            Some(std::time::Duration::from_secs(120))
+        );
     }
 
     /// The search retention's skew defaults to the constant the passes
