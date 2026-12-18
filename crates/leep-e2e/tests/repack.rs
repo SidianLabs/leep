@@ -492,6 +492,23 @@ fn retired_ids(stores: &Stores) -> Vec<String> {
         .collect()
 }
 
+/// Every entry of `dir` with its size: a merge in progress changes it
+/// (temp files, a new pack, the retired record).
+fn dir_state(dir: &Path) -> Vec<(String, u64)> {
+    let mut v: Vec<(String, u64)> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| {
+                    let len = e.metadata().ok()?.len();
+                    Some((e.file_name().to_string_lossy().into_owned(), len))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
 fn dir_bytes(dir: &Path) -> u64 {
     fs::read_dir(dir)
         .map(|rd| rd.flatten().map(|e| e.metadata().unwrap().len()).sum())
@@ -539,8 +556,11 @@ fn background_merges_killed_inside_the_fence_do_not_grow_the_pack_dir() {
             client.ok(&wc, &["commit", "-m", &format!("round {round} change {i}")]);
             client.ok(&wc, &["land"]);
         }
-        // Wait for a background merge to retire packs, then kill the
-        // server inside the fence.
+        // Wait for a background merge to retire packs, then for the merges
+        // to settle, and kill the server inside the fence. A kill between a
+        // merge's publish and its retire leaves its packs unretired until
+        // the next merge (ADR 0080, accepted); the store's own tests kill
+        // merges at every step, this one checks what restarts do.
         let deadline = Instant::now() + Duration::from_secs(60);
         while retired_ids(&stores).len() <= retired_before {
             assert!(
@@ -550,6 +570,22 @@ fn background_merges_killed_inside_the_fence_do_not_grow_the_pack_dir() {
                 server.log_text()
             );
             std::thread::sleep(Duration::from_millis(100));
+        }
+        // Unchanged for three merge intervals: no merge is under way.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (mut state, mut since) = (dir_state(&packs_dir), Instant::now());
+        while since.elapsed() < Duration::from_secs(3) {
+            assert!(
+                Instant::now() < deadline,
+                "round {round}: merges never settled; packs {:?}\n{}",
+                pack_files(&stores),
+                server.log_text()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            let now = dir_state(&packs_dir);
+            if now != state {
+                (state, since) = (now, Instant::now());
+            }
         }
         server.kill();
         let dup: Vec<_> = pack_copies(&stores, true)
