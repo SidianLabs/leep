@@ -1102,6 +1102,10 @@ fn storage_stays_within_its_budgets() {
     flags.extend(["--metrics-listen", &listen]);
     let server = Server::start_with(free_port(), &stores, work, &flags);
     let wide_before = settle(&stores, &server, true);
+    // Consolidations so far, so that one during the settle above is not
+    // taken for one during the lands.
+    const CONSOLIDATED: &str = "leep_repack_consolidate_runs_total{outcome=\"ran\"}";
+    let consolidated_before = metric(wide_metrics, CONSOLIDATED).unwrap_or(0.0);
     for k in 0..WIDE_LANDS {
         let files = corpus.edit_nth(k);
         let msg = corpus.message(IMPORT_COMMITS + LANDS + PACED_LANDS + k);
@@ -1110,10 +1114,7 @@ fn storage_stays_within_its_budgets() {
     }
     let wide_after = settle(&stores, &server, true);
     let counters = repack_counters(wide_metrics);
-    let consolidations = metric(
-        wide_metrics,
-        "leep_repack_consolidate_runs_total{outcome=\"ran\"}",
-    );
+    let consolidations = metric(wide_metrics, CONSOLIDATED).unwrap_or(0.0) - consolidated_before;
     drop(server);
     let wide_per_land = wide_after.blobs.saturating_sub(wide_before.blobs) / WIDE_LANDS as u64;
     println!(
@@ -1121,7 +1122,7 @@ fn storage_stays_within_its_budgets() {
         wide_before.blobs, wide_after.blobs
     );
     assert!(
-        consolidations.unwrap_or(0.0) >= 1.0,
+        consolidations >= 1.0,
         "no consolidation during the wide lands: {counters}"
     );
     assert!(
