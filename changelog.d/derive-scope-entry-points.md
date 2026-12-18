@@ -32,4 +32,4 @@
   and batched; each fails without its fix. In a test build,
   `LEEP_TEST_REQUIRE_SCOPE=1` makes a node answered from the lazy caches
   while the task reads under no changeset an error that names the read
-  (off by default until the land and maintenance reads are scoped).
+  (off by default, since test helpers still read with no scope).

@@ -14,9 +14,6 @@
   more metadata call for a search in a process that does not hold the
   searched changeset, also when every index row is stored (`search warm`
   in the operation budgets).
-- **Not covered.** The backfill's walk below a head's root, and the
-  filters it derives for those directories, still read outside any scope;
-  that is left for the maintenance reads.
 - **Tests.** A search of a rebased copy, a merge and a land batch; a
   search in a fresh process; a search under a path of an unstored tree;
   the index derivation of a rebased copy, and after a stand-in ancestor;

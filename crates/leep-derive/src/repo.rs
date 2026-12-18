@@ -129,6 +129,9 @@ pub struct Repo {
     /// Whether creates of client changesets leave their tree nodes out
     /// (ADR 0069).
     pub(crate) lazy_create: bool,
+    /// What [`Repo::with_cache_budget`] set, for handles made from this one
+    /// (verify's shadow) to take the same budget.
+    pub(crate) cache_budget: usize,
     /// Encoded `tree-trigrams-v2` rows, and the keyframes their patches
     /// are on, read from the store by searches and search derivations (see
     /// `Repo::search_tree_rows`).
@@ -789,6 +792,7 @@ impl Repo {
             nodes: Arc::default(),
             lazy: Arc::default(),
             lazy_create: crate::lazy_tree::lazy_create_default(),
+            cache_budget: DEFAULT_CACHE_BYTES,
             search_trees: Arc::default(),
             skiplists: Arc::default(),
             skip_reads: Arc::default(),
@@ -1066,6 +1070,7 @@ impl Repo {
     /// Call it before cloning: it replaces the caches, which clones share.
     pub fn with_cache_budget(mut self, bytes: usize) -> Self {
         let s = CacheScale { total: bytes };
+        self.cache_budget = bytes;
         self.ancestry = Arc::new(AncestryCache::scaled(s));
         self.history_rows = Arc::new(SizedCache::scaled(s));
         self.history_raw = Arc::new(SizedCache::scaled(s));

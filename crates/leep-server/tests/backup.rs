@@ -302,7 +302,11 @@ async fn gc_between_the_halves_cannot_break_a_backup() {
 /// Lazy trees (ADR 0069) through a backup GC runs in the middle of: a
 /// stack past `MAX_LAZY_DEPTH`, a merge, and an unreachable changeset, none
 /// of whose trees need be stored. A cold handle on the restored stores
-/// lists every file of every changeset and reads each content blob.
+/// lists every file of every changeset and reads each content blob. The
+/// handle is a plain one; `LEEP_TEST_FORGET_LAZY_TREES=1` with
+/// `LEEP_TEST_REQUIRE_SCOPE=1` makes it empty its caches before every read
+/// and refuse unscoped reads, and `LEEP_TEST_LAZY_CREATE=1` makes every
+/// handle create lazily (ADR 0069 section 5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_backup_of_lazy_trees_restores_every_file() {
     let root = tempfile::tempdir().unwrap();

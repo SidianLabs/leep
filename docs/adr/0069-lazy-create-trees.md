@@ -264,22 +264,33 @@ inside the task.
   changeset's tree under that changeset; the roots of deleted changesets
   it still keeps live read under no changeset, as before, and a node gone
   there is tolerated. The repack's pack-order walk reads each changeset
-  under it and its first parent. Retention's content liveness first reads
-  from the caches alone (under no changeset) and retries what they miss
-  under the head that owns it, as it already did; its new heads and its
-  search backfill read under the heads they walk. `gc-unreachable`'s
-  report reads each page's nodes under the page's changesets, their first
-  parents and copies, so a lost node can cost a derivation per page
-  rather than per node. Rows keyed by a tree, not a changeset (verify's
+  under it and its first parent. Retention's walks (content liveness, its
+  new heads, the search backfill) read each level once under no
+  changeset, which derives any node whose origin the caches still know,
+  and read a node whose origin is lost again under the one head that
+  reached it first, so a lost node costs one head's derivation, never one
+  per head; the backfill derives a directory's filter under that head
+  too. `gc-unreachable`'s report reads each page's nodes under the page's
+  changesets, their first parents and copies, so a lost node can cost a
+  derivation per changeset on the page's list rather than per node. Rows keyed by a tree, not a changeset (verify's
   trigram rows and git tree ids, and `repair rederive`'s trigram rows),
   read under no changeset: a node they cannot reach is reported as
   recoverable, never derived from a guess at its holder.
+- "Under no changeset" is an empty list (`Repo::under_no_changeset`), not
+  no list: the check below refuses only a read with no list at all, so an
+  empty list is a decision that the read has nothing to name, and it
+  passes. Its call sites are the five above (gc's deleted roots,
+  retention's first read, verify's two row checks, repair's trigram
+  recompute), pinned by a test that fails when the set changes.
 - A backup of lazy trees restores whole. A test takes one of lazy history
   (a stack past `MAX_LAZY_DEPTH`, a merge, an unreachable changeset) while
-  gc runs between its halves, restores it, and has a cold handle list
-  every file of every changeset and read each content blob, with the
-  caches emptied before every read and unscoped reads refused, with lazy
-  creation by the handle's setting and forced.
+  gc runs between its halves, restores it, and has a cold handle on the
+  restored stores list every file of every changeset and read each
+  content blob. The test itself reads through a plain handle; run with
+  `LEEP_TEST_FORGET_LAZY_TREES=1` and `LEEP_TEST_REQUIRE_SCOPE=1` it also
+  empties the caches before every read and refuses unscoped reads, and
+  with `LEEP_TEST_LAZY_CREATE=1` every handle creates lazily. It passed in
+  all four combinations.
 
 In a test build, `LEEP_TEST_REQUIRE_SCOPE=1` (or a handle's
 `require_scope`) makes a node answered from the lazy caches or derived

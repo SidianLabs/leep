@@ -95,6 +95,9 @@ pub(crate) struct LazyTrees {
     depths: Mutex<TwoGen<ChangesetId, u32>>,
     /// Derivations made, for tests and the metric.
     pub(crate) derivations: std::sync::atomic::AtomicU64,
+    /// Cache entries [`Repo::lost_origin`]'s climb has scanned, for tests:
+    /// each level of each climb scans both node caches whole.
+    pub(crate) climb_scanned: std::sync::atomic::AtomicU64,
     /// [`Repo::forget_before_tree_read`] for this handle and its clones
     /// alone, from the moment a test sets it (after its setup).
     #[cfg(any(test, feature = "test-hooks"))]
@@ -119,6 +122,7 @@ impl LazyTrees {
             node_origins: Mutex::new(TwoGen::new(entries)),
             depths: Mutex::new(TwoGen::new(entries)),
             derivations: Default::default(),
+            climb_scanned: Default::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             forget_always: Default::default(),
             #[cfg(any(test, feature = "test-hooks"))]
@@ -294,6 +298,16 @@ impl Repo {
                 continue;
             }
             let Some(id) = self.lazy.origin(&tree) else {
+                // A walk's scope names the changesets that hold the node, so
+                // it is tried first; the climb scans both node caches whole
+                // at every level, which a verify of a long lazy history pays
+                // per node otherwise.
+                if Self::walk_scope().is_some_and(|s| !s.is_empty()) {
+                    if let Some(n) = self.walked_holder(tree, &mut chains, &mut tried).await? {
+                        out.insert(tree, n);
+                        continue;
+                    }
+                }
                 if let Some(id) = self.lost_origin(tree).await? {
                     // From stored trees: a chain started from a cached root
                     // leaves out what it inherits, such as this node.
@@ -302,8 +316,6 @@ impl Repo {
                         out.insert(tree, n.clone());
                     }
                     chains.insert(id, derived.chain);
-                } else if let Some(n) = self.walked_holder(tree, &mut chains, &mut tried).await? {
-                    out.insert(tree, n);
                 }
                 continue;
             };
@@ -390,10 +402,15 @@ impl Repo {
                 .filter(|(_, v, _)| v.dirs().any(|t| trees.contains(&t))))
             .map(|(h, ..)| *h),
         );
+        let mut scanned = nodes.len() + views.len();
         if let Some(m) = &self.node_memo {
             let nodes = m.derived_nodes();
+            scanned += nodes.len();
             out.extend(nodes.iter().filter(|(_, n)| names_one(n)).map(|(h, _)| *h));
         }
+        self.lazy
+            .climb_scanned
+            .fetch_add(scanned as u64, std::sync::atomic::Ordering::Relaxed);
         out
     }
 
@@ -453,10 +470,18 @@ impl Repo {
 
     /// Run `read`, a read of tree nodes for which no changeset is known (a
     /// row keyed by a tree hash, say), as such: under an empty list, which
-    /// replaces any outer one. A node the lazy caches lost is then not
-    /// derived again and answers NotFound, which the caller must take as
-    /// gone (ADR 0069 section 5). Also the first, cache-only attempt of a
-    /// read that retries a miss under its changesets.
+    /// replaces any outer one. A node whose origin the caches still know
+    /// derives as anywhere else; one whose origin is lost is not derived
+    /// again and answers NotFound, which the caller must take as gone (ADR
+    /// 0069 section 5). Also the first attempt of a read that retries such
+    /// a miss under its changesets.
+    ///
+    /// The scope check ([`Repo::check_read_scope`]) lets an empty list
+    /// through: it refuses only a read with no list at all. So every call
+    /// is a decision that the read has no changeset to name, and the call
+    /// sites are pinned by `under_no_changeset_call_sites_are_pinned`
+    /// (scope_maint_tests): adding one fails that test until it is listed
+    /// there, so it shows in review.
     pub(crate) async fn under_no_changeset<F: std::future::Future>(read: F) -> F::Output {
         Self::reading_under_scope(Arc::from([]), read).await
     }

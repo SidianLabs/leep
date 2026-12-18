@@ -1003,6 +1003,16 @@ async fn mark(
         // Stopping at marked nodes is safe: a marked node is kept anyway.
         // The changeset is deleted: a node of its tree the caches lost is
         // not derived again, and counts as gone.
+        //
+        // `walk_tree` puts a node in `walked` before it reads it, so a node
+        // whose read fails here stays there unmarked, with nothing below it
+        // walked. That hides no live node. Every stored changeset's walk ran
+        // above and failed the whole mark on any error. These walks come
+        // last and record nothing (`out.write` is off), so `walked` ends
+        // with this run and no incremental run trusts it. And the changeset
+        // sweep stores a doomed changeset's unstored tree before it deletes
+        // the changeset (`store_unstored_trees`), so a NotFound here is a
+        // node an earlier full collect deleted, or damage.
         let walk = walk_tree(repo, *root, trust, trust, &mut walked, &mut out);
         match Repo::under_no_changeset(Box::pin(walk)).await {
             Ok(()) => {}
@@ -1028,6 +1038,13 @@ async fn backup_roots(repo: &Repo, opts: &GcOptions, started_at: i64) -> Result<
         }
         None => Ok(Vec::new()),
     }
+}
+
+/// What a full mark walks: every node and content it keeps.
+#[cfg(test)]
+pub(crate) async fn full_mark_walked(r: &Repo) -> Result<HashSet<Hash>> {
+    let mut stats = MarkStats::default();
+    Ok(mark(r, Mark::Full, false, &mut stats, &[], &None).await?.walked)
 }
 
 /// Test oracle: an incremental mark that records what it walks must agree

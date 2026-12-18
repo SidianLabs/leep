@@ -613,9 +613,10 @@ impl Repo {
         Ok(ContentLive { seq, all, order })
     }
 
-    /// The nodes `chunk`, in order. A node of an unstored tree the caches
-    /// lost since its directory was read is found by deriving a tree that
-    /// holds it: on a miss the chunk is read again in groups, each under the
+    /// The nodes `chunk`, in order. The first read sets no changeset: an
+    /// unstored node whose origin the caches still know is derived from
+    /// that origin, as anywhere else, and only a node whose origin is lost
+    /// misses. On a miss the chunk is read again in groups, each under the
     /// one head that reached its nodes first (`owner`), so a miss derives
     /// that head's tree only, never every head of the pass.
     async fn read_owned(
@@ -1002,23 +1003,31 @@ impl Repo {
             .into_iter()
             .filter(|h| live.heads.insert(*h))
             .collect();
-        let mut level: Vec<Hash> = self
-            .roots_of(&todo)
-            .await?
-            .into_iter()
-            .filter(|t| live.trees.insert(*t))
-            .collect();
+        // Each node walked, by the head that reached it first: a node the
+        // caches lost is derived from that head's tree alone
+        // ([`Repo::read_owned`]).
+        let pairs = self.heads_and_roots(&todo).await?;
+        let owners: Vec<ChangesetId> = pairs.iter().map(|(h, _)| *h).collect();
+        let mut owner: HashMap<Hash, u32> = HashMap::new();
+        let mut level: Vec<Hash> = Vec::new();
+        for (i, (_, t)) in pairs.iter().enumerate() {
+            if live.trees.insert(*t) {
+                owner.insert(*t, i as u32);
+                level.push(*t);
+            }
+        }
         let mut added = HashSet::new();
         while !level.is_empty() {
             let mut next = Vec::new();
             for chunk in level.chunks(TREE_BATCH) {
-                // Under the heads walked: each node is in one of their trees.
-                let read = Repo::under(&todo, self.read_trees_shared(chunk));
-                for node in read.await? {
+                let read = self.read_owned(chunk, &owner, &owners).await?;
+                for (at, node) in chunk.iter().zip(read) {
+                    let o = owner[at];
                     for entry in node.entries.values() {
                         match *entry {
                             TreeEntry::Dir { tree } => {
                                 if live.trees.insert(tree) {
+                                    owner.insert(tree, o);
                                     next.push(tree);
                                 }
                             }
@@ -1091,10 +1100,16 @@ impl Repo {
         let mut seen: HashSet<Hash> = HashSet::new();
         // The head of each root, for its predecessor.
         let mut head_of: HashMap<Hash, ChangesetId> = HashMap::new();
+        // Each node walked, by the head that reached it first: a node the
+        // caches lost is derived from that head's tree alone, never from
+        // every head's ([`Repo::read_owned`]).
+        let owners: Vec<ChangesetId> = pairs.iter().map(|(h, _)| *h).collect();
+        let mut owner: HashMap<Hash, u32> = HashMap::new();
         let mut level: Vec<Hash> = Vec::new();
-        for (head, root) in pairs {
+        for (i, (head, root)) in pairs.into_iter().enumerate() {
             if !state.verified.contains(&root) && seen.insert(root) {
                 head_of.insert(root, head);
+                owner.insert(root, i as u32);
                 level.push(root);
             }
         }
@@ -1131,9 +1146,7 @@ impl Repo {
             let mut this_level = Vec::new();
             let mut next = Vec::new();
             for chunk in level.chunks(TREE_BATCH) {
-                // Every node walked is in a current head's tree: read, and
-                // derive filters, under the heads (ADR 0069).
-                let nodes = Repo::under(&heads, self.read_trees_shared(chunk)).await?;
+                let nodes = self.read_owned(chunk, &owner, &owners).await?;
                 let mut lacking: Vec<Hash> = chunk
                     .iter()
                     .filter(|t| missing_roots.contains(t))
@@ -1180,8 +1193,10 @@ impl Repo {
                         complete = false;
                         continue;
                     }
+                    // Under the head that reached the node (ADR 0069).
+                    let by = [owners[owner[&tree] as usize]];
                     let derive = deriver.derive_filter(tree, head_of.get(&tree), c);
-                    if let Err(e) = Repo::under(&heads, derive).await {
+                    if let Err(e) = Repo::under(&by, derive).await {
                         // A lost lease stops the pass rather than failing
                         // every directory below.
                         check()?;
@@ -1200,6 +1215,7 @@ impl Repo {
                         continue;
                     }
                     let lost = unfiltered.contains(tree);
+                    let o = owner[tree];
                     for entry in node.entries.values() {
                         match *entry {
                             TreeEntry::Dir { tree } => {
@@ -1210,6 +1226,7 @@ impl Repo {
                                     state.verified.remove(&tree);
                                 }
                                 if !state.verified.contains(&tree) && seen.insert(tree) {
+                                    owner.insert(tree, o);
                                     next.push(tree);
                                     if lost {
                                         ask.insert(tree);
