@@ -414,10 +414,14 @@ async fn random_histories_answer_the_same_eager_and_lazy() {
                 "seed {seed}: {id}"
             );
         }
-        assert!(
-            tree_nodes(&p.lazy_blobs).await < tree_nodes(&p.eager_blobs).await,
-            "seed {seed}"
-        );
+        // Forced lazy creation (the lazy-read sweep) makes the eager side
+        // lazy too, so only the answers can be compared.
+        if !crate::lazy_tree::sweep_forces_lazy_create() {
+            assert!(
+                tree_nodes(&p.lazy_blobs).await < tree_nodes(&p.eager_blobs).await,
+                "seed {seed}"
+            );
+        }
     }
 }
 
