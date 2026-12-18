@@ -7,8 +7,9 @@
 #                                       # with `scripts/test-postgres.sh --stop DIR`
 #
 # The command runs with LEEP_TEST_POSTGRES_URL pointing at the new server, so
-# the Postgres tests run instead of skipping (each test binary that skips them
-# prints `SKIPPED: postgres (set LEEP_TEST_POSTGRES_URL)`).
+# the Postgres tests run instead of skipping. Without it, each test binary that
+# skips them prints `SKIPPED: postgres (set LEEP_TEST_POSTGRES_URL) in <binary>`,
+# or fails if LEEP_TEST_REQUIRE_POSTGRES is set.
 #
 # Needs the Postgres server binaries (initdb, pg_ctl): on Debian/Ubuntu
 # `apt-get install postgresql`, on macOS `brew install postgresql@16`. They are

@@ -2307,16 +2307,26 @@ impl Repo {
         // Strict judges a stack as a whole: a member that made the head's
         // own change passes alone, and a later member could then change the
         // path again on top of it.
+        // The stack's whole change against the head, as one merge.
+        let mut under = vec![head, cs];
+        under.extend(fork);
+        let whole = || {
+            Repo::reading_under(
+                &under,
+                Box::pin(async {
+                    self.merge_trees_as(
+                        self.tree_or_empty(fork).await?,
+                        self.root_tree(head).await?,
+                        self.root_tree(cs).await?,
+                        policy,
+                        &work,
+                    )
+                    .await
+                }),
+            )
+        };
         if policy == ConflictPolicy::Strict && stack.len() > 1 {
-            let m = self
-                .merge_trees_as(
-                    self.tree_or_empty(fork).await?,
-                    self.root_tree(head).await?,
-                    self.root_tree(cs).await?,
-                    policy,
-                    &work,
-                )
-                .await?;
+            let m = whole().await?;
             if !m.conflicts.is_empty() {
                 return Ok(Err(LandResponse::Conflicts {
                     onto: head,
@@ -2335,15 +2345,7 @@ impl Repo {
                     onto = copy;
                 }
                 RebaseResponse::Conflicts { .. } => {
-                    let m = self
-                        .merge_trees_as(
-                            self.tree_or_empty(fork).await?,
-                            self.root_tree(head).await?,
-                            self.root_tree(cs).await?,
-                            policy,
-                            &work,
-                        )
-                        .await?;
+                    let m = whole().await?;
                     if m.conflicts.is_empty() {
                         // A member clashes with `head` alone, but the stack
                         // as a whole merges cleanly (`head` already has what
