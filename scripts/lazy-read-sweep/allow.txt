@@ -1,0 +1,54 @@
+# Read sites of an unstored tree known to read outside the scope of the
+# changesets that can derive it again. Each line: the site's number in the
+# plan for review/derive-scope-entry-points and the maintenance and
+# derivation refs, then a frame (a substring of the logged stack, no
+# spaces) that names it, then why. Remove a line when its site is closed;
+# scripts/lazy-read-sweep.sh fails on any site no line matches.
+
+# API reads.
+1  Repo>::read_file                 # GET file: lookup_file > file_at > entry_at
+3  Repo>::blame_run                 # blame
+3  Repo>::walk_chain                # blame
+3  Repo>::walk_stretch              # blame
+3  Repo>::follow                    # blame follow and follow_sides
+3  Repo>::blame_extend              # the blame warmer
+4  Repo>::log_scan_from             # path log
+4  Repo>::log_follow_from           # path log --follow
+4  Repo>::examine_path              # path log walk
+4  Repo>::rename_into               # path log --follow
+5  OwnersResolver                   # review status owners
+
+# Creates and lands.
+6  apply_changes                    # a tree built on an unstored parent tree
+6  Repo>::store_changeset           # a lazy create on an unstored parent tree
+7  Staging>::stage_tree             # land staging
+8  Repo>::replay_fast               # land replay
+9  Repo>::resolve_merge             # the restricted merge
+9  Repo>::merge_trees_as            # the restricted merge
+9  walk_entries                     # the restricted merge
+
+# Maintenance.
+10 gc::walk_tree                    # gc mark
+11 store_unstored_trees             # changeset sweep
+12 pack_order                       # background repack's pack-order walk
+13 Repo>::content_live_of           # content retention
+13 retire_search_rows               # search retention: backfill and add_heads
+14 expected_git_tree_id             # verify
+
+# Derivations.
+15 history_tree::Cursor             # history-tree derivation
+16 Repo>::recompute_tree_row        # the bounded search scan
+16 Repo>::missing_dirs              # tree_row with no predecessor
+
+# Not holes.
+0  Repo>::derive_tree_with          # derive_tree catches the miss and derives from stored trees
+
+# Test helpers that read with no scope.
+T  check_mark_closure
+T  tree_shape
+T  dirs_of
+T  every_entry_is_the_maximal_set_of_changes
+T  reads_share_cached_tree_nodes
+T  tree_nodes_are_read_once_and_in_batches
+T  FastForwardBetween
+T  GcBetween

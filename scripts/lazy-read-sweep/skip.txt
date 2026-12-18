@@ -1,0 +1,9 @@
+# Tests the sweep does not run, one per line (the full name cargo prints),
+# with why.
+
+# Hangs under forced lazy creation: verify re-derives a root row whose
+# segment gc deleted, and RootTree::derive reads the parent's unstored tree
+# under a scope holding only the changeset itself, so each miss starts the
+# same derivation again. review/derive-scope-entry-points scopes that read
+# to the parent; remove this line once it is on main.
+live_segments_are_copied_before_gc_can_collect_them

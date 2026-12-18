@@ -1,0 +1,8 @@
+# Tests that assume trees are created stored (they count stored nodes or
+# read a tree's nodes from the blob store directly). The sweep runs them in
+# a second pass without forced lazy creation, still in log mode. One per
+# line, the full name cargo prints, with why.
+
+# The backup pool copies stored nodes; a lazily created side tree has none.
+gc_between_the_halves_cannot_break_a_backup
+a_packed_object_deleted_at_the_source_stays_in_the_pool_for_older_snapshots

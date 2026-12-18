@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# The lazy-read sweep (ADR 0069): find every read of a tree created without
+# its nodes that happens outside the walk scope that could derive it again.
+#
+# It runs the leep-derive and leep-server tests with every repository
+# creating trees lazily (LEEP_TEST_LAZY_CREATE=1) and the caches emptied
+# before every read from the blob store (LEEP_TEST_FORGET_LAZY_TREES=log).
+# A read that then finds nothing records its site once, as its walk scope
+# size and its leep stack frames, and goes on with the node, so one run
+# finds every site. It fails when a site matches no line of
+# scripts/lazy-read-sweep/allow.txt, or when a test fails.
+#
+# The tests in scripts/lazy-read-sweep/eager.txt assume stored trees; they
+# run in a second pass without forced lazy creation, still in log mode. The
+# tests in skip.txt do not run; each line says why.
+#
+# Usage: scripts/lazy-read-sweep.sh [--keep DIR]
+# Memory stores only; it reports, and is not a required check yet.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+data=scripts/lazy-read-sweep
+keep=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keep) keep=$2; shift 2 ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+out=${keep:-$(mktemp -d "${TMPDIR:-/tmp}/lazy-read-sweep.XXXXXX")}
+mkdir -p "$out"
+[ -n "$keep" ] || trap 'rm -rf "$out"' EXIT
+
+# Test names, one per line, without comments or blank lines.
+names() { sed -e 's/#.*//' -e 's/[[:space:]]*$//' -e '/^$/d' "$1"; }
+
+skip_args=()
+while read -r t; do skip_args+=(--skip "$t"); done < <(names "$data/skip.txt"; names "$data/eager.txt")
+eager=()
+while read -r t; do eager+=("$t"); done < <(names "$data/eager.txt")
+
+unset LEEP_TEST_POSTGRES_URL
+export LEEP_TEST_FORGET_LAZY_TREES=log LEEP_TEST_SWEEP_LOG="$out/sites.log"
+: > "$LEEP_TEST_SWEEP_LOG"
+crates=(-p leep-derive -p leep-server)
+
+failed=0
+echo "pass 1: lazy creation forced (log in $out/lazy.log)"
+if ! LEEP_TEST_LAZY_CREATE=1 cargo test "${crates[@]}" --no-fail-fast -- --exact "${skip_args[@]}" \
+  > "$out/lazy.log" 2>&1; then
+  failed=1
+fi
+echo "pass 2: ${#eager[@]} tests that assume stored trees (log in $out/eager.log)"
+if [ ${#eager[@]} -gt 0 ] &&
+  ! cargo test "${crates[@]}" --no-fail-fast -- --exact "${eager[@]}" > "$out/eager.log" 2>&1; then
+  failed=1
+fi
+
+totals() {
+  grep '^test result' "$1" | awk '{p+=$4; f+=$6; i+=$8} END {print p+0 " passed, " f+0 " failed, " i+0 " ignored"}'
+}
+echo "pass 1: $(totals "$out/lazy.log")"
+echo "pass 2: $(totals "$out/eager.log" 2>/dev/null || echo none)"
+if [ $failed = 1 ]; then
+  echo "failed tests (fix them, or list them in eager.txt or skip.txt with why):"
+  cat "$out/lazy.log" "$out/eager.log" 2>/dev/null | grep -E '^test .* FAILED$' | sed 's/^/  /' | sort -u
+fi
+
+# A site is allowed when its frames contain the pattern of a line of
+# allow.txt ("<site> <pattern>  # why").
+patterns="$out/patterns"
+sed -e 's/#.*//' -e '/^[[:space:]]*$/d' "$data/allow.txt" | awk '{print $2}' > "$patterns"
+grep '^LAZY-SWEEP-SITE ' "$LEEP_TEST_SWEEP_LOG" | sed -E 's/.* (scope=[0-9]+ )/\1/' | sort -u > "$out/sites"
+grep -vF -f "$patterns" "$out/sites" > "$out/unlisted" || true
+echo "sites: $(wc -l < "$out/sites") distinct, $(wc -l < "$out/unlisted") not in allow.txt"
+if [ -s "$out/unlisted" ]; then
+  echo "sites not in allow.txt (a read outside its walk's scope, or a site to add with why):"
+  while read -r s; do
+    grep -m1 -F -- "$s" "$LEEP_TEST_SWEEP_LOG" | sed -E 's/^LAZY-SWEEP-SITE //; s/^/  /'
+  done < "$out/unlisted"
+  failed=1
+fi
+exit $failed
