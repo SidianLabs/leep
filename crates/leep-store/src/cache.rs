@@ -25,6 +25,10 @@ pub(crate) struct Lru {
 }
 
 impl Lru {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(crate) fn get(&mut self, hash: &Hash) -> Option<Bytes> {
         let (data, old) = self.map.get_mut(hash)?;
         self.order.remove(old);

@@ -2,15 +2,16 @@ name: Rust
 
 on:
   push:
-    branches: ["main"]
+    # Review refs too: the mirror pushes them, often with no pull request open.
+    branches: ["main", "review/**"]
   pull_request:
 
-# A newer push to a pull request cancels its older runs. Every push to main
-# gets a group of its own (the run id), so those runs are never cancelled or
-# replaced while queued.
+# A newer push to a pull request or a review ref cancels its older runs.
+# Every push to main gets a group of its own (the run id), so those runs are
+# never cancelled or replaced while queued.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || startsWith(github.ref, 'refs/heads/review/') && github.ref || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/review/') }}
 
 # Read-only token: the jobs check out, build and test, and write nothing.
 permissions:
@@ -19,9 +20,21 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# `pipefail`, so a test step piped to `tee` fails with cargo.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    # A pull request from a review ref of this repository is tested by the
+    # push run of the same commit; one from another branch (Dependabot) or a
+    # fork is tested here.
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || !startsWith(github.event.pull_request.head.ref, 'review/')
     # A hung test fails the job with its log instead of holding a runner for
     # the 6-hour default.
     timeout-minutes: 90
@@ -64,11 +77,10 @@ jobs:
       # is on the image).
       - name: Install zsh and fish
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends zsh fish
-      - run: cargo test --workspace --exclude leep-e2e 2>&1 | tee "$RUNNER_TEMP/test.log"
-        shell: bash
+      - run: cargo test --workspace --exclude leep-e2e 2>&1 | tee test.log
       # Tests that need a tool they do not find pass and print this.
       - name: No test skipped for want of Postgres, git or a shell
-        run: "! grep 'SKIPPED:' \"$RUNNER_TEMP/test.log\""
+        run: "! grep 'SKIPPED:' test.log"
       # The e2e tests drive the built binaries. The crash target runs in the
       # `crash` job; every other leep-e2e test target runs here.
       - run: cargo build --workspace
@@ -78,7 +90,15 @@ jobs:
             .packages[] | select(.name == "leep-e2e") | .targets[]
             | select(.kind[0] == "test" and .name != "crash") | "--test=\(.name)"')
           test -n "$targets"
-          cargo test -p leep-e2e $targets
+          cargo test -p leep-e2e $targets 2>&1 | tee -a test.log
+      # A log needs a GitHub sign-in to read; an annotation does not.
+      - name: Name the failed tests
+        if: failure()
+        run: |
+          touch test.log
+          grep -E '^test .* FAILED' test.log | head -n 5 | sed 's/^/::error::/' || true
+          grep -A 2 -E "panicked at" test.log | grep -v '^--' | head -n 12 |
+            awk '{ printf "%s%s", (NR > 1 ? "%0A" : "::error::"), $0 } END { print "" }' || true
       - name: Disk usage after the tests
         if: always()
         run: df -h . && du -sh target
@@ -91,6 +111,13 @@ jobs:
   # exactly one.
   crash:
     runs-on: ubuntu-latest
+    # A pull request from a review ref of this repository is tested by the
+    # push run of the same commit; one from another branch (Dependabot) or a
+    # fork is tested here.
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || !startsWith(github.event.pull_request.head.ref, 'review/')
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -123,19 +150,31 @@ jobs:
           key: crash
           save-if: ${{ matrix.name == 'segment' }}
       - run: cargo build --workspace
-      - run: cargo test -p leep-e2e --test crash -- ${{ matrix.args }}
+      - run: cargo test -p leep-e2e --test crash -- ${{ matrix.args }} 2>&1 | tee test.log
+      # A log needs a GitHub sign-in to read; an annotation does not.
+      - name: Name the failed tests
+        if: failure()
+        run: |
+          touch test.log
+          grep -E '^test .* FAILED' test.log | head -n 5 | sed 's/^/::error::/' || true
+          grep -A 2 -E "panicked at" test.log | grep -v '^--' | head -n 12 |
+            awk '{ printf "%s%s", (NR > 1 ? "%0A" : "::error::"), $0 } END { print "" }' || true
 
   # The ratio bench (ADR 0081; docs/PERFORMANCE.md, "Ratio bench in CI"):
-  # the merge base's server and this change's, built on one runner and run
+  # the base's server and this change's, built on one runner and run
   # in turn (A B A B) under a short land bench and a 200-agent swarm.
   # Counts gate hard; wall-time ratios only on collapses, and a check whose
   # two A runs disagree is reported inconclusive, not failed. The per-flow
   # operation budgets in `cargo test` are the primary guard; this catches
   # what only a real server and Postgres show. Its own runner, so it adds
-  # no time to `test`.
+  # no time to `test`. The base is a pull request's merge base, or for a
+  # push to main the main it moved from (the push's `before`, so the
+  # landings of one push are measured together; HEAD^ when there is none,
+  # or it is not in the clone), so a change that landed without a pull
+  # request is still measured. docker builds on the same.
   perf:
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     timeout-minutes: 60
     services:
       postgres:
@@ -159,9 +198,17 @@ jobs:
           mkdir -p "$RUNNER_TEMP/perf/pr"
           cp target/release/leep-{server,land-bench,swarm,perf-compare} "$RUNNER_TEMP/perf/pr/"
       # The same target directory: dependencies build once for both.
-      - name: Build the merge base
+      - name: Build the base
         run: |
-          base=$(git merge-base HEAD "origin/${{ github.base_ref }}")
+          before="${{ github.event.before }}"
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            base=$(git merge-base HEAD "origin/${{ github.base_ref }}")
+          elif [ "${{ github.event_name }}" = push ] && [ -n "${before//0/}" ] &&
+            git cat-file -e "$before^{commit}" 2>/dev/null; then
+            base=$before
+          else
+            base=$(git rev-parse HEAD^)
+          fi
           git worktree add "$RUNNER_TEMP/perf/base-src" "$base"
           (cd "$RUNNER_TEMP/perf/base-src" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --release -p leep-server)
           mkdir -p "$RUNNER_TEMP/perf/base"
@@ -176,7 +223,7 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     steps:
       - uses: actions/checkout@v7
       - run: docker build .

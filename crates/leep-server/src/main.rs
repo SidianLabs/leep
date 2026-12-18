@@ -20,6 +20,7 @@ use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::EnvFilter;
 
 mod backup_cli;
+mod index_reviews_cli;
 mod repack_cli;
 mod repair;
 mod sweep_cli;
@@ -34,6 +35,8 @@ struct DefaultStores {
 
 #[derive(Parser)]
 #[command(version = leep_core::build_version!(), about = "Leep HTTP server")]
+// `small` and `quick` may be given together; `retire_after` needs either.
+#[command(group(clap::ArgGroup::new("debug_segments_limits").multiple(true)))]
 struct Args {
     /// Address to listen on.
     #[arg(long, env = "LEEP_LISTEN", default_value = "127.0.0.1:7070")]
@@ -131,6 +134,11 @@ struct Args {
         default_value_t = leep_derive::DEFAULT_CACHE_BYTES
     )]
     derive_cache_bytes: usize,
+    /// Give memory malloc keeps after it was freed back to the kernel once
+    /// more than this many bytes of it are resident, looked at every 10 s; 0
+    /// leaves it to malloc. Linux with glibc only.
+    #[arg(long, env = "LEEP_MALLOC_TRIM_BYTES", default_value_t = 64 << 20)]
+    malloc_trim_bytes: u64,
     /// Abort requests that run longer than this (0, 90s, 5m); 0 disables the
     /// bound. `gc --fence` must exceed it plus --meta-statement-timeout; `gc`
     /// warns when the values it is given do not.
@@ -628,13 +636,20 @@ struct Args {
     /// Testing only: small limits (seal at 4 changesets, segments of at
     /// most 64, rows retired at once) so small histories seal, merge and
     /// retire.
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, group = "debug_segments_limits")]
     debug_derived_segments_small: bool,
     /// Testing only: the default limits, without the waits (seal whatever
     /// is unsealed, retire rows at once), so a measurement settles in
-    /// seconds.
-    #[arg(long, hide = true)]
+    /// seconds. With `small`, the small limits without the waits.
+    #[arg(long, hide = true, group = "debug_segments_limits")]
     debug_derived_segments_quick: bool,
+    /// Testing only: how long a segment is live before the rows it holds
+    /// are deleted, over what `small` or `quick` set (at once). A reader in
+    /// another process decides a miss against a manifest up to a minute old,
+    /// so one that runs beside the server (the soak's gc) needs more. Only
+    /// with one of those: alone it would replace the production delay.
+    #[arg(long, hide = true, value_parser = parse_grace, requires = "debug_segments_limits")]
+    debug_derived_segments_retire_after: Option<std::time::Duration>,
     /// Testing only: stop the derived segments task for good at a point of
     /// a pass (`seal-stored`, `seal-swapped`, `merge-stored`,
     /// `retire-deleted`; `changeset-v2:` or `content-v1:` before one of those families), printing
@@ -1027,6 +1042,15 @@ enum Cmd {
     /// Without --yes it only plans. Exit status 0 done or nothing to do, 1
     /// work to do, 2 could not run.
     UpgradeIndex(upgrade_cli::UpgradeIndexArgs),
+    /// Index the stored reviews by changeset, so a land reads the reviews
+    /// that exist and not every possible reviewer (ADR 0128; uses --meta and
+    /// --blobs). Once, after every server is upgraded: from then on an older
+    /// server cannot post a review here, and on SQLite cannot write at all.
+    /// Safe beside servers of this version, and safe to repeat. Exit status
+    /// 0 done; 1 not complete (index rows written stay, unused; marker,
+    /// feature and guard as before this run); 2 could not run. After 1 or 2:
+    /// run it again, or --undo.
+    IndexReviews(index_reviews_cli::IndexReviewsArgs),
 }
 
 #[derive(Subcommand, Clone, Copy)]
@@ -1149,6 +1173,22 @@ async fn run_migrate(meta: &str, dry_run: bool, status: bool) -> anyhow::Result<
         outln!("{verb:<8} v{:04} {}", m.version, m.name);
         if dry_run {
             outln!("{}", m.sql.trim_end());
+        }
+    }
+    // Made at run time, not by migrations, so not in the history above
+    // (ADR 0128).
+    if status && r.is_current() {
+        // Only read: a status never migrates.
+        let store = leep_meta::open_meta_store_with(meta, leep_meta::SchemaMode::RequireCurrent)
+            .await
+            .context("opening meta store")?;
+        for (kind, name) in leep_core::store::GUARDED_KINDS {
+            let state = match store.write_guard(kind).await? {
+                leep_core::WriteGuard::Set => "set",
+                leep_core::WriteGuard::Unset => "not set",
+                leep_core::WriteGuard::Unsupported => "not supported by this database",
+            };
+            outln!("write guard {name} ({kind}): {state}");
         }
     }
     if r.is_current() && !r.performed {
@@ -1523,6 +1563,9 @@ fn start_derived_segments(args: &Args, repo: &Repo) {
         pass.idle = std::time::Duration::ZERO;
         pass.lone_wait = std::time::Duration::ZERO;
         pass.retire_after = std::time::Duration::ZERO;
+    }
+    if let Some(d) = args.debug_derived_segments_retire_after {
+        pass.retire_after = d;
     }
     if !args.debug_derived_segments_small {
         pass.drop_failing_after = match args.derived_segments_drop_failing_after {
@@ -1956,7 +1999,8 @@ fn run_command(cmd: Cmd) -> anyhow::Result<()> {
         | Cmd::Backup(_)
         | Cmd::Restore(_)
         | Cmd::BackupVerify(_)
-        | Cmd::UpgradeIndex(_) => {
+        | Cmd::UpgradeIndex(_)
+        | Cmd::IndexReviews(_) => {
             unreachable!("handled in main")
         }
         Cmd::GenSigningKey { file } => {
@@ -2217,7 +2261,8 @@ fn check_settings(args: &Args) -> anyhow::Result<()> {
             | Cmd::Verify(_)
             | Cmd::Repair(_)
             | Cmd::Backup(_)
-            | Cmd::UpgradeIndex(_),
+            | Cmd::UpgradeIndex(_)
+            | Cmd::IndexReviews(_),
         ) => true,
     };
     let meta = args.default_stores.meta && !std::path::Path::new("./leep-data/meta.db").exists();
@@ -2304,6 +2349,7 @@ async fn run() -> anyhow::Result<()> {
                 | Cmd::Restore(_)
                 | Cmd::BackupVerify(_)
                 | Cmd::UpgradeIndex(_)
+                | Cmd::IndexReviews(_)
         )
     ) {
         (
@@ -2356,7 +2402,13 @@ async fn run() -> anyhow::Result<()> {
         // These report "could not run" as 2.
         if matches!(
             args.command,
-            Some(Cmd::Verify(_) | Cmd::Repair(_) | Cmd::Backup(_) | Cmd::UpgradeIndex(_))
+            Some(
+                Cmd::Verify(_)
+                    | Cmd::Repair(_)
+                    | Cmd::Backup(_)
+                    | Cmd::UpgradeIndex(_)
+                    | Cmd::IndexReviews(_)
+            )
         ) {
             eprintln!("error: {e:#}");
             std::process::exit(backup_cli::EXIT_COULD_NOT_RUN);
@@ -2589,6 +2641,9 @@ async fn run() -> anyhow::Result<()> {
         Some(Cmd::UpgradeIndex(u)) => {
             std::process::exit(upgrade_cli::run_upgrade_index(&args.meta, &args.blobs, u).await)
         }
+        Some(Cmd::IndexReviews(a)) => std::process::exit(
+            index_reviews_cli::run_index_reviews(&args.meta, &args.blobs, a).await,
+        ),
         Some(cmd) => return run_command(cmd),
         None => {}
     }
@@ -2731,6 +2786,7 @@ async fn run() -> anyhow::Result<()> {
         config.clone(),
         std::time::Duration::from_secs(60),
     );
+    leep_server::observe::spawn_memory_upkeep(repo.clone(), args.malloc_trim_bytes);
     let index_leases = index_policy(&args, &mut repo)?;
     // The same gates as the lease candidates and the search retention's
     // filter backfill (`warms_indexes`, `warms_search`).
@@ -3550,6 +3606,46 @@ mod tests {
             .map(|e| e.to_string_lossy().into_owned())
             .collect();
         assert_eq!(listed, read, "{path} and the flags' variables differ");
+    }
+
+    /// Unset, `small` and `quick` keep retiring at once; set, it wins, and
+    /// it is refused without one of them.
+    #[test]
+    fn debug_retire_after_parses() {
+        let a = parse_args(["leep-server"]).unwrap();
+        assert_eq!(a.debug_derived_segments_retire_after, None);
+        let a = parse_args([
+            "leep-server",
+            "--debug-derived-segments-small",
+            "--debug-derived-segments-retire-after",
+            "120s",
+        ])
+        .unwrap();
+        assert_eq!(
+            a.debug_derived_segments_retire_after,
+            Some(std::time::Duration::from_secs(120))
+        );
+        // Without `small` or `quick` it would replace the production delay.
+        let e = parse_args([
+            "leep-server",
+            "--derived-segments",
+            "retire",
+            "--debug-derived-segments-retire-after",
+            "120s",
+        ])
+        .err()
+        .expect("refused without a debug mode");
+        assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        // `small` and `quick` combine.
+        let a = parse_args([
+            "leep-server",
+            "--debug-derived-segments-small",
+            "--debug-derived-segments-quick",
+            "--debug-derived-segments-retire-after",
+            "120s",
+        ])
+        .unwrap();
+        assert!(a.debug_derived_segments_small && a.debug_derived_segments_quick);
     }
 
     /// The search retention's skew defaults to the constant the passes

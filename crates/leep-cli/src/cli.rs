@@ -211,6 +211,10 @@ pub enum Command {
     /// Install the latest prebuilt leep and leep-mcp, checksum-verified.
     #[command(after_help = help::UPGRADE)]
     Upgrade(upgrade::UpgradeArgs),
+    /// Mark this checkout private, so commands that write to the server
+    /// refuse, or clear the mark.
+    #[command(after_help = help::PRIVATE)]
+    Private(crate::private::PrivateArgs),
 }
 
 /// The command line definition with the help text of [`help`].
@@ -562,6 +566,22 @@ fn run_with(
     focus: &Arc<Mutex<NoticeFocus>>,
     used: &Arc<Mutex<Option<Client>>>,
 ) -> Result<i32> {
+    // First, before any request: a private checkout sends no write. The
+    // client checks each request too (`private::check_request`).
+    if let Some(what) = crate::private::writes(&cli.command) {
+        match crate::private::marked_here() {
+            Ok(None) => {}
+            Ok(Some(root)) => return Err(crate::private::refusal(what, &root)),
+            Err(e) => {
+                return Err(CliError::user(format!(
+                    "{e}, so it may be in a private checkout: `leep {what}` was not sent"
+                )))
+            }
+        }
+    }
+    if let Command::Private(args) = &cli.command {
+        return crate::private::run(&std::env::current_dir()?, args, cli.json);
+    }
     if let Command::Keygen(args) = &cli.command {
         return keygen::run(args);
     }
@@ -766,7 +786,8 @@ fn run_with(
         | Command::Env(_)
         | Command::Completions(_)
         | Command::Whoami
-        | Command::Upgrade(_) => {
+        | Command::Upgrade(_)
+        | Command::Private(_) => {
             unreachable!("handled above")
         }
         Command::Checkout(a) => checkout::checkout(&mut ctx, a),

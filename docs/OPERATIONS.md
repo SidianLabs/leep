@@ -54,7 +54,9 @@ it when it is true of your deployment, and redo the list after an upgrade.
 - [ ] **Upgrade steps written down.** Back up, `migrate --status` and
   `--dry-run` with the new binary, read the CHANGELOG, then roll out as
   [Upgrading](#upgrading) and [DEPLOY.md](DEPLOY.md#upgrades) describe.
-  There is no downgrade except restoring the backup.
+  There is no downgrade except restoring the backup, and once
+  `index-reviews` has run, `index-reviews --undo` first ([Format
+  features](#format-features)).
 - [ ] **Limits tuned for your fleet.** Per-token rate, burst and concurrency
   ([Request limits](#request-limits)); the body budget against container
   memory ([Body limits](#body-limits-and-the-in-flight-budget)); the search
@@ -173,6 +175,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_derived_segments_live` / `leep_derived_segment_bytes` | gauge | `family` = `changeset-v1`, `changeset-v2`, `content-v1` | Live derived segments of each family after the last pass, and the bytes of their data blobs (ADR 0105). |
 | `leep_derived_segment_unsealed_rows` | gauge | `family` | Rows of the family's kinds no live segment held when the last pass looked; seals start at 1,024 changesets (or 64 after 10 quiet minutes). |
 | `leep_derived_segment_index_bytes` | gauge | `family` | Bytes the family's live segment indexes hold in memory. |
+| `leep_derived_segment_merged_bytes` | gauge | `family` | Bytes the family's merged segment index holds in memory on top of the segment indexes, about 18 a key. |
 | `leep_derived_segment_reads_total` | counter | `outcome` = `hit`; `family` | Values a read found in a segment because the row was missing. |
 | `leep_derived_segment_errors_total` | counter | `what` = `manifest`, `index`, `segment`, `missing`; `family` | A manifest row that does not decode; a segment index not stored or damaged; segment data that does not decode; a data blob not stored. Each reads as missing rows, which derive again. Anything but rare: run `leep-server verify --derived`. |
 | `leep_derived_segment_mismatch_total` | counter | `kind`, `family` | Rows a `retire` pass kept because they differ from their segment's value (rows win). Should stay 0: run `verify --full --derived <kind>`. |
@@ -262,6 +265,13 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_blob_cache_misses_total` | counter | none | Blob reads that went to the durable store. |
 | `leep_blob_cache_bytes` | gauge | none | Bytes held in the cache. |
 | `leep_blob_cache_entries` | gauge | none | Blobs held in the cache. |
+| `leep_derive_cache_bytes` | gauge | `cache` | Bytes each in-memory cache of derived data holds, as the cache counts them (`--derive-cache-bytes`). Set every 10 s. `ancestry` and `new-skiplists` are bounded by entries and estimated at a fixed size per entry. |
+| `leep_derive_cache_entries` | gauge | `cache` | Entries each of those caches holds. |
+| `leep_derive_cache_limit_bytes` | gauge | `cache` | What each may hold. The byte-bounded ones add up to `--derive-cache-bytes`; `ancestry` and `new-skiplists` come on top. A cache at its limit is full, not leaking. |
+| `leep_pack_cache_bytes` | gauge | none | Bytes of decoded objects the packed blob store keeps (64 MiB at most per store), apart from `--cache-bytes`. |
+| `leep_malloc_bytes` | gauge | `state` = `used`, `free` | Linux with glibc: what malloc has handed out (`used`) and what it holds freed (`free`, including pages already given back). Resident memory well above `used` is freed memory malloc keeps; see [Malloc arenas](#malloc-arenas). |
+| `leep_malloc_trims_total` | counter | none | Times freed memory was given back to the kernel (`--malloc-trim-bytes`). |
+| `leep_malloc_trim_seconds` | histogram | none | Time one of those took. Allocation waits while it runs. |
 | `leep_requests_limited_total` | counter | `reason` = `rate`, `concurrency`, `size`; `token` | Requests refused by a request limit (ADR 0020). `token` is the token's name, `signed` for every signed token, `agents` for the budget the agents below one root share, `login` for GitHub logins, or `anonymous` for every client address when there is no tokens file. |
 | `leep_requests_in_flight` | gauge | `token` | Requests in progress, until their response body has been sent. Only tokens that have a limit are tracked. |
 | `leep_request_body_bytes_in_flight` | gauge | none | Body bytes the requests in flight hold of the `--max-inflight-bytes` budget: each request's `Content-Length`, or its route's cap when it declares none, from admission until its handler finishes. |
@@ -528,7 +538,7 @@ anything.
 
 - Memory: plan for `--cache-bytes` plus `--derive-cache-bytes` plus
   `--max-inflight-bytes` plus a few hundred MB, and set the budget to fit the
-  container. With 1 GiB of budget, four maximum-size uploads run at once; real
+  container. [Memory per process](#memory-per-process) has the parts. With 1 GiB of budget, four maximum-size uploads run at once; real
   uploads are mostly a few KB, so thousands do.
 - `leep_request_body_bytes_in_flight` near `leep_request_body_budget_bytes`
   means uploads are queuing for memory. If it sits there with few requests per
@@ -1604,13 +1614,17 @@ The metadata schema is versioned (ADR 0023). Each database records the
 migrations applied to it in the `schema_migrations` table; the server knows
 the list that was compiled into it. The newest applied version is the
 `leep_schema_version` gauge, and `leep-server migrate --status` prints it.
+After the history it prints whether each write guard is set (ADR 0128): those
+are made by `index-reviews`, not by a migration.
 
 **Procedure.** For every upgrade, whether or not it changes the schema:
 
 1. **Back up** metadata and blobs (`leep-server backup`, [Backup and
    restore](#backup-and-restore)) and check it (`backup-verify`). There is no
    downgrade: going back means restoring the backup, which needs a binary at
-   least as new as the schema in the backup.
+   least as new as the schema in the backup. The one exception is the review
+   index (ADR 0128): `leep-server index-reviews --undo`, run with the newer
+   binary, lets an older one back in without a restore.
 2. Look at what the new version would do. With the new binary (for example
    `docker compose run --rm leep-server migrate --status`, or `docker run --rm leep:new migrate --status` with the same `LEEP_META`):
    ```sh
@@ -1633,14 +1647,18 @@ the list that was compiled into it. The newest applied version is the
    [DEPLOY.md](DEPLOY.md#upgrades). With `--no-migrate` (`LEEP_NO_MIGRATE=1`) a server
    refuses to start while a migration is pending, which is how to make steps
    2 and 3 mandatory in a deployment.
+5. Once every server runs a version with the review index (ADR 0128), run
+   `leep-server index-reviews` once. From then on older servers are locked out
+   until `index-reviews --undo` has run with this version, so keep it
+   installed until then (DEPLOY.md lists what the command exits 1 for).
 
 **Default: servers migrate on start.** Without `--no-migrate`, a starting
 server applies pending migrations itself, as it always created its tables.
 This is what a single-container deployment wants, and the same transaction and
 lock apply, so a fleet that starts together migrates once. Use `--no-migrate`
 whenever you want a change window or the server's database account may not
-alter the schema. `gc`, `derive-search`, `verify`, `repair` and `upgrade-index` follow the same
-flag.
+alter the schema. `gc`, `derive-search`, `verify`, `repair`, `upgrade-index` and `index-reviews`
+follow the same flag.
 
 **First start after the versioning release.** A database made by an older
 Leep has no `schema_migrations` table. The first server or `migrate` to open it
@@ -2242,6 +2260,14 @@ already written, and an older binary would fail on them anyway.
 `leep-server verify` and backups behave the same way, and backups carry the
 table.
 
+One feature can be taken back: `review-by-changeset`, which
+`leep-server index-reviews` records (ADR 0128). To go back to a binary from
+before it, run `leep-server index-reviews --undo` with the newer binary. A
+backup taken after `index-reviews` carries the feature, so an older binary
+refuses to restore it, as it refuses `verify` and `backup` on the store. To go
+back through a backup, run `--undo` before taking it, or restore it with the
+newer binary and then run `--undo`.
+
 `gc --retire-mark-rows` records `gc-mark-segments` (ADR 0103) before it
 deletes the `gc-mark-v1` rows, because a `gc` from before ADR 0103 would
 trust what is left of them half way; run it only after every binary is
@@ -2278,9 +2304,45 @@ apply to the server and to its tools (`verify`, `repair`, `upgrade-index`,
 | `--meta-land-pool-size` / `LEEP_META_LAND_POOL_SIZE` | an eighth of `--meta-pool-size`, at least 4 | Further Postgres connections reserved for land leaders (ADR 0067), opened on first use. `0` reserves none. SQLite ignores it. |
 | `--meta-index-pool-size` / `LEEP_META_INDEX_POOL_SIZE` | a sixteenth of `--meta-pool-size`, at least 4 | Further Postgres connections reserved for the index warmer (ADR 0073), opened on first use (only by a server that warms). `0` reserves none. SQLite ignores it. |
 | `--meta-pool-min` / `LEEP_META_POOL_MIN` | 4 | The server's warm floor (ADR 0084): connections opened at startup and kept open, this many of `--meta-pool-size` and of the land reserve and one each of the index and lease pools (10 at the default). `0` opens every connection on first use. Server only: commands (`gc`, `repack`, `migrate`, `backup`, ...) always open lazily. SQLite ignores it. |
-| `--derive-cache-bytes` / `LEEP_DERIVE_CACHE_BYTES` | 490733568 (468 MiB) | The in-memory caches of derived indexes: path-history nodes, parts and roots (148 MiB), tree nodes (32 MiB), nodes of unstored trees derived on read (16 MiB, ADR 0069), search's directory filters (64 MiB), skiplists read by blame and filtered logs (32 MiB), the filtered-log caches (128 MiB), and derived segments' decompressed blocks (16 MiB) and data blobs (32 MiB, ADR 0104). The ancestry and skiplist caches are bounded by entries, about 100 MB together by default, and scale by the same factor. |
+| `--derive-cache-bytes` / `LEEP_DERIVE_CACHE_BYTES` | 490733568 (468 MiB) | The in-memory caches of derived indexes: path-history nodes, parts and roots (148 MiB), tree nodes (32 MiB), nodes of unstored trees derived on read (16 MiB, ADR 0069), search's directory filters (64 MiB), skiplists read by blame and filtered logs (32 MiB), the filtered-log caches (128 MiB), and derived segments' decompressed blocks (16 MiB) and data blobs (32 MiB, ADR 0104). The ancestry and skiplist caches are bounded by entries, about 145 MB together by default, and scale by the same factor. |
+| `--malloc-trim-bytes` / `LEEP_MALLOC_TRIM_BYTES` | 67108864 (64 MiB) | Linux with glibc: give freed memory back to the kernel once more than this is resident and not in use, looked at every 10 s. `0` leaves it to malloc. See [Malloc arenas](#malloc-arenas). |
 
 `--cache-bytes` (256 MiB) is separate: it caches blobs.
+
+
+### Memory per process
+
+What one `leep-server` process holds, at the defaults. The metrics name
+in brackets shows each part.
+
+| Part | Bound | Default |
+|---|---|---|
+| Derived-data caches (`leep_derive_cache_bytes`) | `--derive-cache-bytes` | 468 MiB |
+| Ancestry and skiplist caches (`ancestry`, `new-skiplists`) | entries, scaled with `--derive-cache-bytes` | about 117 MB and 26 MB |
+| Origins of unstored trees (ADR 0069) | entries, scaled the same way | a few MB |
+| Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes` | 256 MiB |
+| Decoded pack objects (`leep_pack_cache_bytes`) | fixed | 64 MiB |
+| Land fast path (ADR 0066), per ref this process leads | 4096 tips, 2^20 paths and directories | small unless a ref writes many distinct paths |
+| Repack's base objects | while a repack runs | up to 256 MiB |
+| Request bodies (`leep_request_body_bytes_in_flight`) | `--max-inflight-bytes` | 1 GiB |
+| Pack and derived segment indexes, segment profiles | the repository's size | about 40 to 50 B per object or row |
+| Merged derived segment indexes (`leep_derived_segment_merged_bytes`) | the repository's size | about 18 B per segmented row, on top of the segment indexes |
+| Freed memory malloc keeps | `--malloc-trim-bytes` paces the trim; not a bound | 64 MiB above what the last trim could not give back |
+
+The caches fill over hours: the ancestry cache holds 2^19 changesets, and
+the byte-bounded caches fill as reads reach older history. A process that
+has run a day at the defaults with no large uploads in flight sits at 0.9
+to 1.2 GB resident. The indexes grow with the repository, not with time;
+a compaction or repack does not shrink them, because it keeps the same
+rows and objects. Only expiry and GC remove rows.
+
+On a host with many small repositories, one process each, size the caches
+to the repositories, not to the defaults: `--derive-cache-bytes 67108864`
+and `--cache-bytes 33554432` bring the bounded parts to about 160 MB, and
+the ancestry and skiplist caches shrink with the first. Lower
+`--max-inflight-bytes` to what the host can spare for uploads.
+`leep_derive_cache_bytes` against `leep_derive_cache_limit_bytes` shows
+whether a smaller cache is full; a full cache is not a leak.
 
 ### Readiness while a pack index loads
 
@@ -2309,6 +2371,28 @@ in use over 32 arenas. To choose another limit, set `MALLOC_ARENA_MAX` in
 the server's environment (for example `8` for the glibc behaviour on a
 2-core host, or `1`); when it is set the server leaves it alone. Other
 allocators (musl, macOS, Windows) are unaffected.
+
+Two arenas still keep what is freed in the middle of them. A repack, a
+derived segment pass or a burst of searches allocates many small objects
+and frees them again, and glibc returns only the free memory at the top of
+an arena, so those pages stayed resident. Every 10 s the server compares its
+resident memory with what malloc has handed out, and when more than
+`--malloc-trim-bytes` (64 MiB) is free it calls `malloc_trim`, which gives
+back every free page. Some memory cannot be given back (pages that still
+hold one live object, thread stacks), so after a trim the server waits until
+64 MiB more than that is free. That makes 64 MiB a pace, not a bound: what
+a trim cannot give back is the floor the next one starts from, and
+fragmentation can raise it without limit. `leep_malloc_trims_total` and
+`leep_malloc_trim_seconds` show how often it trims and how long that takes.
+Set `--malloc-trim-bytes 0` to turn it off.
+
+Measured in hour-long soaks (50 agents, 3.7 lands/s, default caches, two
+arenas in each): resident memory at the end was 884 MiB without the trim
+and 740 MiB with it (65 trims, 12 ms each on average, none over 100 ms);
+the mean land took 18.1 and 18.0 ms. jemalloc 5, loaded with `LD_PRELOAD`
+and no trim, ended at 772 MiB with a mean land of 15.4 ms (p90 under
+25 ms, against under 50 ms with glibc). It is not built in: it would be a
+new dependency, and one that does not build for Windows with MSVC.
 
 - **Pool.** A request or derivation job holds at most one connection at a
   time. Raise the pool with `--derive-jobs` or `rederive --jobs` past 16 on
@@ -3492,6 +3576,7 @@ history, trees and blobs first, derived rows after.
 | `derived_unverifiable` | A row could not be recomputed because something it reads is damaged | Fix the damaged tree node, blob or parent, then verify again |
 | `corrupt_history_node`, `missing_history_node` | A part of a history pack fails its checksum or does not decode, a `history-node-v4` row holds another part than its key says, a split node's chunk does not fit its list, a patch does not fit its keyframe, or a `history-tree-v4` row, chunk list or patch points at nothing | `repair rederive --kind history-tree-v4` rewrites the packs. Or `repair drop --kind history-tree-v4` and let the index rebuild on the next path query (slow on a long history: it derives the whole index at once) |
 | `bad_attestation`, `invalid_signature` | A signature or review row does not decode, does not belong to any changeset, or a signature does not verify | These are not derived from history and are never rewritten by `repair`. Restore the row from a backup, or delete it with SQL if it is junk, and have the author sign again |
+| `missing_review_index`, `stale_review_index` | The review index (ADR 0128). Missing: while the index is in use, a review has no `review-by-changeset-v1` row, so a land would not see it (`--full` only: a review row alone does not say its changeset). Stale: an index row names a review that is not stored; decisions read the review and find none, so it only costs a read (the rows checked, in either mode). An index row that does not decode or sits under another key is `bad_attestation` | Missing: `leep-server index-reviews` writes it. Stale or `bad_attestation`: `leep-server repair drop --kind review-by-changeset-v1`, then `leep-server index-reviews`. `repair rederive` does not write these rows |
 | `bad_rebased_origin`, `bad_gc_row` | Bookkeeping rows that are malformed or name changesets that do not exist (a rebased-origin row may name a swept original, but must agree with its copy's `leep.rebased_from`) | Restore from a backup. A bad GC row can be deleted with SQL while no `gc` runs; `repair` refuses to touch them |
 | `bad_gc_segment` | A GC mark segment the manifest names does not decode, or holds a different number of marks (ADR 0103). One that is not stored is only a note (normal after restoring a backup taken while `gc` ran) | Nothing is lost: the next `gc` trusts only the segments before it, walks the rest and stops naming it. Run `gc` (or `gc --full`) |
 | `bad_derived_manifest` | The `derived-segments-v1` row does not decode (ADR 0104). No derived segment is read (rows still are), and `gc` keeps every blob that starts like a derived segment (it cannot tell live segments from orphans) while collecting the rest | In mode `build` every row is still stored: the next derived segments pass replaces the row. After `retire`, a pass refuses to; run `repair drop --kind skiplist --kind history-tree-v4` (it replaces the manifest with an empty one and drops the rows), then `repair rederive --kind history-tree-v4 --missing` or let reads derive them |
@@ -3575,12 +3660,14 @@ their patches read.
 
 Kinds that cannot be rederived (and so are refused by `drop` with an
 explanation and exit status 2): `signature-v1`, `review-v1` and `review-source-v1` (clients wrote
-them), `rebased-origin-v1` (written by rebase; `land`'s retry detection depends
+them), `review-by-changeset-complete-v1` (`index-reviews --undo` removes it), `rebased-origin-v1` (written by rebase; `land`'s retry detection depends
 on it), `blob-claim-v1`, `blob-condemned-v1`, `blob-rescue-v1`, `blob-doom-v1`, `blob-doom-seen-v1`, `gc-mark-v1`,
 `gc-mark-segments-v1` (the GC fence and marks, ADR 0012, 0033, 0103), `derived-segments-v1` (ADR 0104; drop `skiplist` or `history-tree-v4` instead), `history-node-v4` (or `-v3`, `-v2`, `-v1`) and
 `tree-trigrams-keyframe-v2` on their own, and the ref log. The full table
 with reasons is in ADR 0025. `blame-v2` can be dropped but not rederived: its rows
 are keyed by a hash of (changeset, path) and cannot be listed.
+`review-by-changeset-v1` can be dropped too: lands then look every reviewer up,
+and `leep-server index-reviews` writes it again (ADR 0128).
 
 **Restart servers after a repair of the search kinds.** A running server
 keeps the `tree-trigrams-v2` and `tree-trigrams-keyframe-v2` rows its
@@ -3798,6 +3885,13 @@ after losing the stores:
 5. Start the servers. Clients with work that landed after the snapshot find
    their refs behind: they `leep sync` and land again; nothing else changes.
    The ref log continues from the snapshot's last entry.
+
+**Write guards (ADR 0128).** In the transaction that loads the metadata,
+`restore` first removes the review guard of the target, whether `index-reviews`
+or an operator set it there before, and sets it again at the end only if the
+backup records the feature `review-by-changeset`. So a restore never fails on
+the guard, and the restored store is guarded exactly when its index is in use.
+A backup's own `meta.db` carries the guard the same way.
 
 Refusals, which are the point:
 
@@ -4079,14 +4173,18 @@ history's depth.
 | `--chaos`, `--chaos-restarts` | off, 4 | Restart the server, SIGTERM for two in three and SIGKILL for the others |
 | `--rate-limit`, `--rate-burst`, `--max-concurrent` | off | Passed to the server per token. The `leep` agents' tokens are exempt: a checkout is thousands of reads (see Request limits above) |
 | `--cache-mib` | 32 | The server's blob cache. Keep it small: a cache still filling looks like a leak |
+| `--derive-cache-mib` | 64 | The server's `--derive-cache-bytes`. Small for the same reason, and so reads meet evicted trees and index rows |
 | `--no-policy` | off | No tokens, signatures or review (then limits apply per address) |
 | `--check-interval`, `--sample-interval` | 20s, 10s | Invariant rounds; metric and resource samples |
 | `--stall-timeout` | 120s | An agent with no progress for this long is a deadlock |
 | `--max-land-p99` | 5s | Client-side p99 of land requests |
-| `--max-rss-slope-mib-h`, `--rss-min-window-secs` | 64, 300 | Leak bound and the shortest window it is judged over |
+| `--max-rss-slope-mib-h`, `--rss-min-window-secs` | not judged, 300 | The RSS slope over the second half is reported; it fails the run only when this is set. The window is also the shortest the held-memory bound is judged over |
+| `--max-rss-over-bounds-mib` | 384 | Most the server's RSS at the end may exceed its bounded parts: every derive cache's limit and the derived segment indexes from its gauges, plus `--cache-mib`, the 64 MiB pack cache and the 64 MiB the malloc trim waits for (a pace, not a bound: fragmentation can hold more). Judged on a sample from the last three sample intervals of the run; not judged against a server without the cache limit gauges, and the summary says so |
+| `--max-held-kib-per-land` | 24 | Leak bound on what the server holds outside its bounded caches (`leep_malloc_bytes{state="used"}` less the derive, blob and pack caches), per acknowledged land over the second half. Per land because indexes of history grow with it. Not judged without the malloc gauge (Linux with glibc only), and the summary says "NOT JUDGED" with the reason |
+| `--max-held-mib-h`, `--held-slope-min-window-secs` | 160, 1800 | The same memory's growth per hour over the second half, judged when that half is at least 30 minutes long. Hour-long runs at 50 agents read 110 to 130 MiB/h |
 | `--max-blob-store-ratio`, `--auto-repack-max-age` | 0.9, 2m | Most `leep_blob_store_size_ratio` (blob store bytes over the bytes they hold) in the second half, after the server's first automatic delta repack (not judged if none ran): the repack keeps up (ADR 0101). The second is passed to the server so the repack runs within a short soak |
 | `--baseline`, `--max-regression` | none, 1.5 | Compare p99 and throughput with an earlier `report.json` |
-| `--no-fail-fast` | off | Keep running after the first violation |
+| `--no-fail-fast` | off | Keep running after the first violation: the agents go on, and so do the invariant rounds, each checking again |
 
 **Size `--think` to the machine.** Lands to one ref are replayed one after
 another in the server (in batches, ADR 0032), so a ref takes only as many lands
@@ -4102,6 +4200,37 @@ on purpose, to measure saturation. A land also costs more the further behind
 main its stack is (ADR 0022), so the workload keeps a branch for only a few
 iterations; an agent that sits on work for minutes will see slower lands than
 the report.
+
+**Why the RSS slope is not judged.** Within a run of hours the server's
+caches are still filling: the byte-bounded ones as reads reach older
+history, and those bounded by entries (ancestry, skiplists, the origins of
+unstored trees) over hours to a day. RSS grows while they fill, 225 MiB/h
+in an hour-long run with the default caches and the malloc trim on, and
+the old bound of 64 MiB/h failed every such run without a leak. Two checks
+replace it, on memory outside the caches (malloc in use less what the
+caches count, so neither caches filling nor freed memory malloc keeps moves
+it): its growth per land (`--max-held-kib-per-land`) and per hour
+(`--max-held-mib-h`); and RSS at the end against the sum of the bounds
+(`--max-rss-over-bounds-mib`), which catches memory the caches' own
+accounting misses. Set `--max-rss-slope-mib-h` to judge the RSS slope
+again, for a run long enough that the caches are full.
+
+What each catches, for a steady leak at the workflow's load (50 agents,
+about 13,000 lands an hour), from hour-long runs:
+
+| Check | Runs read | Limit | Smallest leak it fails |
+|---|---|---|---|
+| Held per land | 8 to 10 KiB | 24 KiB | about 180 to 200 MiB/h |
+| Held per hour | 110 to 130 MiB/h | 160 MiB/h | about 30 to 50 MiB/h |
+| RSS over the bounds at the end | -20 (default caches) to 270 MiB (`--derive-cache-mib 64`) | 384 MiB | about 115 MiB/h in an hour with the small caches; the leak times the run's length must pass the headroom |
+
+Most of the 110 to 130 MiB/h is caches bounded by entries filling and
+indexes that grow with history (Memory per process). Over a run of hours
+the first part flattens, so the per-hour check gets tighter in effect; but
+the indexes keep growing, and RSS over the bounds with them. A run much
+longer than an hour can therefore approach the 384 MiB allowance without a
+leak. Read `held_fit.mib_per_hour` and `rss_ceiling` in such a run before
+changing either limit.
 
 ### Reading the report
 
@@ -4130,7 +4259,7 @@ What fails a run, and what to do:
 | `blob_lost`, `blob_corrupt`, `deep_read`, `changeset_integrity`, `generation` | Something stored no longer reads back as it was written (GC, a store, or derived data) |
 | `reflog`, `path_log`, `last_change`, `blame`, `search_token`, `search`, `read_integrity`, `rename_detection` | A derived answer disagrees with the history it is derived from |
 | `server_error`, `transport_error`, `stall`, `deadlock`, `postgres_deadlock`, `unexpected_status`, `cli_server_error` | A 5xx, a dropped connection or a hang outside a restart, a request that gave no answer in 90 s, an agent with no progress, an answer nobody expected |
-| `threshold_land_p99`, `threshold_rss_slope`, `baseline_regression` | A bound on latency, memory growth or a baseline was exceeded |
+| `threshold_land_p99`, `threshold_rss_slope`, `threshold_held_growth`, `threshold_rss_ceiling`, `baseline_regression` | A bound on latency, memory growth, memory at the end or a baseline was exceeded |
 | `policy`, `land_rejected`, `release` | Signing and review did not behave: an unsigned or unreviewed land was accepted, or a good one refused |
 | `verify` | `leep-server verify --full --rehash` over the stores after the swarm stopped found a problem: the message names the first ones. Run it by hand on the kept data (see Verify and repair) |
 

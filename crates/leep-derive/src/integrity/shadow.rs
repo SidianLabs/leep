@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use leep_core::store::WriteGuard;
 use leep_core::{
-    BlobMeta, BlobStore, Changeset, ChangesetId, DeleteStep, Error, Hash, MetaStore, RefLogEntry,
-    RefUpdateContext, Result,
+    BlobMeta, BlobStore, Changeset, ChangesetId, DeleteStep, DerivedRow, Error, Hash, MetaStore,
+    RefLogEntry, RefUpdateContext, Result,
 };
 
 fn read_only() -> Error {
@@ -210,6 +211,26 @@ impl MetaStore for ShadowMeta {
     async fn delete_derived_step(&self, _: &[&str], _: Option<&[u8]>) -> Result<DeleteStep> {
         Err(read_only())
     }
+
+    /// The real store's answer: the trait's default would claim no guard.
+    async fn write_guard(&self, kind: &str) -> Result<WriteGuard> {
+        self.inner.write_guard(kind).await
+    }
+
+    /// Setting a guard is a write to the real store, which verification never
+    /// makes.
+    async fn set_write_guard(&self, _: &str, _: bool) -> Result<WriteGuard> {
+        Err(read_only())
+    }
+
+    /// In memory like any derived write; the declaration is for the real
+    /// store's guard, which these rows never reach.
+    async fn put_derived_declared(&self, _: &str, rows: &[DerivedRow]) -> Result<()> {
+        for r in rows {
+            self.set(&r.kind, &r.key, r.value.clone());
+        }
+        Ok(())
+    }
 }
 
 /// A blob store whose writes stay in memory until [`ShadowBlobs::clear`].
@@ -289,8 +310,42 @@ impl BlobStore for ShadowBlobs {
 #[cfg(test)]
 mod tests {
     use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+    use leep_core::review::REVIEW_KIND;
 
     use super::*;
+
+    /// The guard reads as the real store's; setting it and declared writes
+    /// leave the real store alone.
+    #[tokio::test]
+    async fn guard_reads_pass_through_and_writes_stay_in_memory() {
+        let inner = Arc::new(MemoryMetaStore::new());
+        let shadow = ShadowMeta::new(inner.clone());
+        let real = inner.write_guard(REVIEW_KIND).await.unwrap();
+        assert_ne!(real, WriteGuard::Unsupported);
+        assert_eq!(shadow.write_guard(REVIEW_KIND).await.unwrap(), real);
+        assert!(shadow.set_write_guard(REVIEW_KIND, false).await.is_err());
+        assert_eq!(inner.write_guard(REVIEW_KIND).await.unwrap(), real);
+
+        let key = Hash([9; 32]);
+        let row = DerivedRow {
+            kind: REVIEW_KIND.into(),
+            key,
+            value: Bytes::from_static(b"r"),
+        };
+        shadow
+            .put_derived_declared(REVIEW_KIND, &[row])
+            .await
+            .unwrap();
+        assert_eq!(
+            shadow
+                .get_derived(REVIEW_KIND, &key)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(&b"r"[..])
+        );
+        assert_eq!(inner.get_derived(REVIEW_KIND, &key).await.unwrap(), None);
+    }
 
     /// A batch answers as its single reads do, in order, with overriding
     /// and stored values, absent keys and repeats mixed.

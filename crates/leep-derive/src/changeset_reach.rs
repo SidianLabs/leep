@@ -388,7 +388,7 @@ async fn attested(repo: &Repo, ids: &[ChangesetId]) -> Result<Vec<ChangesetId>> 
     for k in &reviewers {
         out.extend(
             having(repo, REVIEW_KIND, ids, |id| {
-                crate::reviews::storage_key(id, k)
+                leep_core::review::review_key(id, k)
             })
             .await?,
         );

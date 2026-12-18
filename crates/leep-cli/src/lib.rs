@@ -25,6 +25,7 @@ pub mod notices;
 pub mod overlay;
 pub mod patch;
 pub mod paths;
+pub mod private;
 pub mod redirect;
 pub mod release;
 pub mod sign;
