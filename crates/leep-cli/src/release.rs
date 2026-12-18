@@ -448,36 +448,38 @@ mod tests {
 
     #[test]
     fn install_replaces_both_and_leaves_no_temporaries() {
+        // The names an archive holds: `.exe` on Windows, where the old files
+        // are renamed aside and cleaned up by those names.
+        let (leep, mcp) = (exe_name("leep"), exe_name("leep-mcp"));
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("leep"), b"old").unwrap();
+        std::fs::write(dir.path().join(&leep), b"old").unwrap();
         let files = vec![
-            ("leep".to_string(), b"new leep".to_vec()),
-            ("leep-mcp".to_string(), b"new mcp".to_vec()),
+            (leep.clone(), b"new leep".to_vec()),
+            (mcp.clone(), b"new mcp".to_vec()),
         ];
         let refused = install(dir.path(), &files, &|_| Err("no".into())).unwrap_err();
         assert!(
             refused.contains("does not run on this machine"),
             "{refused}"
         );
-        assert_eq!(std::fs::read(dir.path().join("leep")).unwrap(), b"old");
+        assert_eq!(std::fs::read(dir.path().join(&leep)).unwrap(), b"old");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         let done = install(dir.path(), &files, &|_| Ok(())).unwrap();
         assert_eq!(done.len(), 2);
-        assert_eq!(std::fs::read(dir.path().join("leep")).unwrap(), b"new leep");
-        assert_eq!(
-            std::fs::read(dir.path().join("leep-mcp")).unwrap(),
-            b"new mcp"
-        );
+        assert_eq!(std::fs::read(dir.path().join(&leep)).unwrap(), b"new leep");
+        assert_eq!(std::fs::read(dir.path().join(&mcp)).unwrap(), b"new mcp");
         let mut names: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         names.sort();
-        assert_eq!(names, ["leep", "leep-mcp"]);
+        let mut want = [leep, mcp.clone()];
+        want.sort();
+        assert_eq!(names, want);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.path().join("leep-mcp"))
+            let mode = std::fs::metadata(dir.path().join(&mcp))
                 .unwrap()
                 .permissions()
                 .mode();

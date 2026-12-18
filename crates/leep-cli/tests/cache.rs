@@ -153,7 +153,8 @@ fn prune_keeps_what_working_copies_have_checked_out() {
     assert_eq!(missing.len(), 1, "{s}");
     assert_eq!(
         PathBuf::from(missing[0]["root"].as_str().unwrap()),
-        std::fs::canonicalize(gone.parent().unwrap())
+        // As the CLI shows it: on Windows without the `\\?\` prefix.
+        leep_cli::paths::canonical(gone.parent().unwrap())
             .unwrap()
             .join(gone.file_name().unwrap()),
         "{s}"
