@@ -25,6 +25,7 @@ pub mod context;
 mod cursor;
 pub mod derived;
 pub mod derived_segments;
+mod dry_run;
 pub mod events;
 mod filter_log;
 pub mod gc;

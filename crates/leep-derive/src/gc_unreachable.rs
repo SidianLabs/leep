@@ -341,8 +341,12 @@ fn age_bucket(now: i64, time: i64) -> usize {
         .unwrap_or(AGE_BUCKETS_DAYS.len())
 }
 
-/// Count what ADR 0059 would reclaim. Writes nothing.
+/// Count what ADR 0059 would reclaim. Writes nothing: it runs on a
+/// dry-run handle, so a `root_tree` row or a node it derives on the way
+/// (a tree created without its nodes, ADR 0069) is held in memory and
+/// dropped with it.
 pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<UnreachableReport> {
+    let repo = &repo.dry_run();
     let mut r = UnreachableReport::default();
     let (g, missing) = load_graph(repo).await?;
     let n = g.ids.len();
