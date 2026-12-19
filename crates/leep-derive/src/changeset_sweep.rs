@@ -153,6 +153,9 @@ pub struct SweepCondemnReport {
     /// Rescued from a delete no run settled: left to the next collect.
     pub unsettled: u64,
     pub reach_rows_written: u64,
+    /// `rebased-origin-v1` rows on the scan windows' chains that do not
+    /// decode ([`changeset_reach::Reach::bad_origin_rows`]).
+    pub bad_origin_rows: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -187,6 +190,8 @@ pub struct SweepCollectReport {
     /// store's blame rows per changeset: they leak until
     /// `repair drop --kind blame-v2` (ADR 0059 section 1).
     pub blame_rows_of_deleted_estimate: u64,
+    /// As in [`SweepCondemnReport::bad_origin_rows`], from collect's mark.
+    pub bad_origin_rows: u64,
 }
 
 fn secs(d: Duration) -> i64 {
@@ -304,6 +309,7 @@ async fn condemn_leased(
     report.unreachable = reach.unreachable.len() as u64;
     report.transient = reach.transient;
     report.reach_rows_written = reach.rows_written;
+    report.bad_origin_rows = reach.bad_origin_rows;
     for chunk in reach.unreachable.chunks(PAGE) {
         gc_lease::check(lease)?;
         let fences = repo.cs_fences(chunk).await?;
@@ -398,6 +404,7 @@ async fn collect_leased(
     )
     .await?;
     report.stored = reach.stored;
+    report.bad_origin_rows = reach.bad_origin_rows;
     report.unreachable = reach.unreachable.len() as u64;
     let unreachable: HashSet<ChangesetId> = reach.unreachable.iter().copied().collect();
 

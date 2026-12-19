@@ -118,6 +118,9 @@ pub struct UnreachableReport {
     /// Ref log entries with operation `land`.
     pub lands: u64,
     pub rebased_links: u64,
+    /// `rebased-origin-v1` rows whose value does not decode, each counted
+    /// once. The sweep's mark ends a chain at such a row.
+    pub bad_origin_rows: u64,
     /// Originals whose copy is in some head's scan window.
     pub window_originals: u64,
     pub attested: u64,
@@ -352,10 +355,11 @@ pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<Unreachabl
     let mut origin_of: HashMap<u32, u32> = HashMap::new();
     let mut copy_of: HashMap<u32, u32> = HashMap::new();
     for (key, value) in all_rows(repo, REBASED_ORIGIN_KIND).await? {
-        let (Some(copy), Some(orig)) = (
-            g.idx(&ChangesetId(key)),
-            decode_id(&value).and_then(|o| g.idx(&o)),
-        ) else {
+        let Some(orig) = decode_id(&value) else {
+            r.bad_origin_rows += 1;
+            continue;
+        };
+        let (Some(copy), Some(orig)) = (g.idx(&ChangesetId(key)), g.idx(&orig)) else {
             continue;
         };
         origin_of.insert(copy, orig);
