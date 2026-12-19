@@ -71,7 +71,6 @@ P  <leep_derive::derived::history_tree::Cursor>::preload
 # 17: found once the sweep logged reads the caches answered (2026-12-19).
 17 <leep_derive::repo::Repo>::missing_dirs   # tree_row, backfill, retire_search_rows
 17 <leep_derive::repo::Repo>::git_tree_id   # the git bridge's tree ids
-17 leep_derive::gc_unreachable::read_nodes   # gc_unreachable::report
 
 # Not holes.
 0  <leep_derive::repo::Repo>::derive_tree_with   # derive_tree catches the miss and derives from stored trees
