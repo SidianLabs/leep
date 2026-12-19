@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use leep_core::review_index::REVIEW_INDEX_KIND;
 use leep_core::{Changeset, ChangesetId, DeleteStep, Error, Hash, Result};
 use serde::Serialize;
 
@@ -804,10 +803,41 @@ pub struct DropReport {
     pub elapsed_secs: f64,
 }
 
+/// The kinds a drop of `names` deletes, in two phases: the kinds vouching
+/// for others ([`DropPolicy::Allowed`]'s `first`), then the named kinds and
+/// those that go with them. Every name is checked first.
+pub(crate) fn drop_phases(names: &[&str]) -> Result<(Vec<&'static str>, Vec<&'static str>)> {
+    let mut first: Vec<&'static str> = Vec::new();
+    let mut rest: Vec<&'static str> = Vec::new();
+    for name in names {
+        let info = kinds::check_droppable(name)?;
+        let DropPolicy::Allowed {
+            first: before,
+            also,
+        } = info.drop
+        else {
+            unreachable!("checked above")
+        };
+        for k in before.iter().copied() {
+            if !first.contains(&k) {
+                first.push(k);
+            }
+        }
+        for k in std::iter::once(info.name).chain(also.iter().copied()) {
+            if !rest.contains(&k) {
+                rest.push(k);
+            }
+        }
+    }
+    rest.retain(|k| !first.contains(k));
+    Ok((first, rest))
+}
+
 /// Delete every row of each named kind (and the kinds that only make sense
 /// with it), so they derive again on demand. All names are checked before
-/// anything is deleted; one refusal refuses the whole command. The kinds go
-/// in one [`MetaStore::delete_derived_step`] walk (ADR 0052), with a progress
+/// anything is deleted; one refusal refuses the whole command. The kinds that
+/// vouch for others go first, in a walk of their own; the rest go in one
+/// [`MetaStore::delete_derived_step`] walk (ADR 0052), with a progress
 /// line every ten seconds; a dry run counts them.
 pub async fn drop_kinds(
     repo: &Repo,
@@ -851,19 +881,9 @@ async fn drop_kinds_inner(
     progress: &dyn Progress,
     retention: &mut RetentionGuard,
 ) -> Result<DropReport> {
-    let mut order: Vec<&'static str> = Vec::new();
-    for name in names {
-        let info = kinds::check_droppable(name)?;
-        let also = match info.drop {
-            DropPolicy::Allowed { also } => also,
-            DropPolicy::Refused(_) => unreachable!("checked above"),
-        };
-        for k in std::iter::once(info.name).chain(also.iter().copied()) {
-            if !order.contains(&k) {
-                order.push(k);
-            }
-        }
-    }
+    let (first, rest) = drop_phases(names)?;
+    // Reported in the order they go.
+    let order: Vec<&'static str> = first.iter().chain(&rest).copied().collect();
     let meta = repo.meta();
     let started = Instant::now();
     let mut deleted = vec![0u64; order.len()];
@@ -926,43 +946,46 @@ async fn drop_kinds_inner(
             lease
         };
         let _lease = LeaseGuard(lease);
-        // Before any of its rows go, or a land would miss the reviews they
-        // name (ADR 0128).
-        if order.contains(&REVIEW_INDEX_KIND) {
-            repo.unmark_review_index().await?;
-        }
         progress.info(&format!("repair: dropping {}", order.join(" ")));
         let mut ticks = Ticker::new(Duration::from_secs(10));
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            // A pass sealing the rows not reached yet while the lease is
-            // lost would let a segment answer with what this drop purges.
-            crate::gc_lease::check(&_lease.0).map_err(|e| {
-                Error::Conflict(format!(
-                    "repair drop lost the derived-segments lease part way ({e}); run it again"
-                ))
-            })?;
-            if let Some(r) = &retention.0 {
-                r.check().map_err(|e| {
+        // The kinds vouching for others go first, to the last row: a land
+        // that trusted a review index marker over rows that are gone would
+        // miss the reviews they name (ADR 0128).
+        for (at, phase) in [(0, &first), (first.len(), &rest)] {
+            if phase.is_empty() {
+                continue;
+            }
+            let mut cursor: Option<Vec<u8>> = None;
+            loop {
+                // A pass sealing the rows not reached yet while the lease is
+                // lost would let a segment answer with what this drop purges.
+                crate::gc_lease::check(&_lease.0).map_err(|e| {
                     Error::Conflict(format!(
-                        "repair drop lost the search retention lease part way ({e}); run it again"
+                        "repair drop lost the derived-segments lease part way ({e}); run it again"
                     ))
                 })?;
-            }
-            let mut step = meta.delete_derived_step(&order, cursor.as_deref()).await?;
-            for (n, d) in deleted.iter_mut().zip(&step.deleted) {
-                *n += d;
-            }
-            let Some(next) = step.next.take() else {
-                break;
-            };
-            cursor = Some(next);
-            if ticks.due() {
-                progress.info(&drop_progress(
-                    deleted.iter().sum(),
-                    &step,
-                    started.elapsed(),
-                ));
+                if let Some(r) = &retention.0 {
+                    r.check().map_err(|e| {
+                        Error::Conflict(format!(
+                            "repair drop lost the search retention lease part way ({e}); run it again"
+                        ))
+                    })?;
+                }
+                let mut step = meta.delete_derived_step(phase, cursor.as_deref()).await?;
+                for (n, d) in deleted[at..].iter_mut().zip(&step.deleted) {
+                    *n += d;
+                }
+                let Some(next) = step.next.take() else {
+                    break;
+                };
+                cursor = Some(next);
+                if ticks.due() {
+                    progress.info(&drop_progress(
+                        deleted.iter().sum(),
+                        &step,
+                        started.elapsed(),
+                    ));
+                }
             }
         }
     }

@@ -234,6 +234,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_land_routed_total` | counter | `route` = `uncoordinated` | Lands batched here with coordination on but no lease: no live lease was known and none could be taken (the store failing). They race the CAS as without coordination. |
 | `leep_derive_total` | counter | `kind` | Derived values computed (cache hits in the meta store are not counted). |
 | `leep_derive_duration_seconds` | histogram | `kind` | Time to compute one derived value. |
+| `leep_generation_input_mismatches_total` | counter | none | Refusals of a parent `generation` row that did not equal one more than its own parents', where a create or a derived range read it: a retry of the same create counts again, so it counts refusals, not distinct rows. Any rise is damage or a bug: run `leep-server verify`, then `leep-server repair rederive --kind generation`. |
 | `leep_tree_noop_modifies_total` | counter | none | `Modify` changes that set a file to exactly the entry its parent's tree already held, counted once, where a client's changeset is created or its root first derived; gc, merges, rebased copies and land retries do not count. Clients may send them, so they are not refused. A rise with no client change may mean a parent's `root_tree` row names a later tree than it should: run `leep-server verify`. |
 | `leep_warm_refs_total` | counter | `result` = `ok`, `error` | Ref heads the background warmer derived indexes for (ADR 0028). Each index group warms in a loop of its own, so a head counts once per group (three times with `--warm-search`). Each loop tails the ref log every pass and lists every ref every 5 s on its own, so the warmer makes up to three times those cheap reads. Errors are retried by the next full listing of refs, every 5 s. |
 | `leep_warm_duration_seconds` | histogram | `group` = `history`, `log-filter`, `search`, `blame` | Time for one index group's loop to warm the heads that moved since its last pass, together (ADR 0058). Seconds to hours after an import or a restart onto a large history; milliseconds once warm. `blame` is the blame warmer's passes that looked at a changeset (ADR 0083), at most about 200 ms each. |
@@ -969,7 +970,13 @@ holds one target dir (a few GB with the settings below) only while it runs.
   SIGKILL crash test (`--test crash`, "Crash and fault tests" below) runs
   its rounds several times over, and takes 20 minutes or more on a small
   shared box: run it only for refs that touch `land`, GC, a store backend
-  or the ref log, one at a time. The other `leep-e2e` suites (backup,
+  or the ref log, one at a time. Its harness builds the workspace's test
+  binaries itself (`cargo test --workspace --no-run`), on top of whatever
+  the other checks left in the target dir; on an 8 GB box with 22 GB of
+  disk that once failed every round, the linker killed by `SIGBUS`. Run it
+  from a cleared target dir, so it does not stack on the other builds:
+  `rm -rf "$CARGO_TARGET_DIR/debug"`, then `cargo build --workspace` and
+  `cargo test -p leep-e2e --test crash`. The other `leep-e2e` suites (backup,
   repack, compaction, indexing, migration, soak smoke) belong to the change
   that touches their area.
 - **A full disk is not a failed test.** Treat `os error 28` and the LLVM
@@ -3692,7 +3699,10 @@ A kind that is a large share of `derived` is deleted by walking the table in
 storage order, a range of pages per transaction of under a second; a small one
 in key-order batches of 10,000 (ADR 0052). The kinds of one command go in one
 walk, with a progress line (rows, rate, position, ETA) every ten seconds, and
-`--dry-run` counts rows from the index without reading values. It is safe
+`--dry-run` counts rows from the index without reading values. A kind that
+vouches for the rows of another (a marker saying they are complete) goes
+first, in a walk of its own, so a drop stopped part way never leaves a marker
+over rows that are gone; the first progress line names the kinds in the order they go. It is safe
 beside servers: rows of other kinds are untouched, and a row of the dropped
 kind that a server writes while it runs may survive, as one written just after
 it would. A stopped `drop` is finished by running it again. It changes no answer, only latency: the next query that needs a row
@@ -3718,8 +3728,9 @@ on it), `blob-claim-v1`, `blob-condemned-v1`, `blob-rescue-v1`, `blob-doom-v1`, 
 `tree-trigrams-keyframe-v2` on their own, and the ref log. The full table
 with reasons is in ADR 0025. `blame-v2` can be dropped but not rederived: its rows
 are keyed by a hash of (changeset, path) and cannot be listed.
-`review-by-changeset-v1` can be dropped too: lands then look every reviewer up,
-and `leep-server index-reviews` writes it again (ADR 0128).
+`review-by-changeset-v1` can be dropped too: its marker
+`review-by-changeset-complete-v1` goes first, lands then look every reviewer
+up, and `leep-server index-reviews` writes both again (ADR 0128).
 
 **Restart servers after a repair of the search kinds.** A running server
 keeps the `tree-trigrams-v2` and `tree-trigrams-keyframe-v2` rows its

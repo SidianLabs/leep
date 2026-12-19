@@ -368,6 +368,15 @@ nodes like stored ones (ADR 0069 section 4).
 eagerly when a changeset is created and written with it in one call (ADR
 0031, see "Commit" below; `last_merge-v1` from the parents' rows only, never
 by deriving, and skipped when they lack one, ADR 0058).
+A parent's `generation` row is checked before anything is derived from it:
+where a create reads it (in the same round trip, with the rows of the
+parent's own parents) and where a derived range reads the row below it,
+a value that does not equal one more than its parents' is refused with an
+error naming `leep-server repair rederive --kind generation`, since every
+generation, skiplist and ancestry answer after it would be wrong without a
+word. A parent whose generation this process already holds in its cache
+is not checked at create (the value was read or computed before), nor is
+one whose own parents' values are not at hand (cached or read there).
 Other kinds are derived on first read (the search kinds on the first search
 that needs them; see "Code search"), and every server also warms them in the
 background for each ref head that moved (ADR 0028), so queries on an imported
