@@ -83,6 +83,31 @@ reachable changesets are kept. The roots are exactly:
      id then gets "not found" instead of "landed"; with one it is answered
      from its record.
    - The band only moves up as the head advances.
+   - *Amended 2026-12-18:* the original's own `rebased-origin-v1` value is
+     a root too, and so on along the chain for up to `MAX_REBASE_CHAIN`
+     (64) links. A change copied twice (onto a review ref, then onto
+     `main`) is found from the last copy only through each middle copy's
+     row: the land's landed-copy walk follows the rows in turn and stops
+     at the first missing one. With only the first original kept, a middle
+     copy could be swept once grace had passed, and work built on the
+     original could then land it again.
+     - A row that does not decode ends what its chain keeps: the members
+       behind it are not kept, as the land's walk fails on the same row.
+       The mark counts such rows, each once, and logs one line; the sweep
+       and `gc --unreachable` reports print the count when it is above
+       zero, and `verify` reports the rows.
+     - Cost: each member kept also keeps its unmarked ancestry, and through
+       it trees and contents. The worst case per head is 1,024 windowed
+       copies times 64 links, though members a head's copies share are
+       counted once. A member is released when the copy that named it
+       leaves every window.
+     - A chain a sweep broke before this change stays broken: a middle
+       copy already deleted has no row left to follow, and nothing
+       restores it.
+   - *Amended 2026-12-19:* the window is now every changeset at most 1023
+     parent hops from the head, the scan's own bound, so it also covers
+     the merge case above, and no generation is read (section 4, "The
+     mark derives nothing").
 4. **Attestations.** Every changeset with a `signature-v1` or `review-v1`
    row. These rows are keyed by `hash(changeset, key id or reviewer)`.
    Policies check them on the original, not on the copy (ARCHITECTURE §10),
