@@ -358,7 +358,7 @@ static KINDS: &[KindInfo] = &[
         summary: "the marker that every squash-of-v1 row has its squash-held-v1 entries",
         rederive: Rederive::No("set by `leep-server index-squash-holds`"),
         drop: DropPolicy::Refused(
-            "without it merges read no squash-held-v1 row; `leep-server \
+            "without it no squash row counts in a merge; `leep-server \
              index-squash-holds` sets it again",
         ),
     },

@@ -1215,12 +1215,16 @@ might). `@` and short ids are expanded by the client, which then sends
 Malformed suffixes and reflog syntax (`@{...}`) are 400, a walk past a root 404.
 
 **Merge**: three-way, per path, against the first of `merge_bases(ours,
-theirs)`. That is `merge_base(ours, theirs)` unless a squash row applies: a
-changeset that a `squash-of-v1` row of a squash only one side holds names,
-and that only the other side holds, counts as common, so a branch stacked on
-a squashed review tip merges against that tip, not against the squash's
-parent ([ADR 0129](adr/0129-merges-know-what-a-squash-holds.md)). The walk
-that finds what each side alone holds is refused past 100,000 changesets.
+theirs)`. That is `merge_base(ours, theirs)` unless a squash row applies
+(once the store's `squash-held-complete-v1` marker is set): a changeset
+that a `squash-of-v1` row of a squash only one side holds names, and that
+only the other side holds, counts as common, so a branch stacked on a
+squashed review tip merges against that tip, not against the squash's
+parent ([ADR 0129](adr/0129-merges-know-what-a-squash-holds.md)). When one
+side has nothing behind the merge base that the base lacks (`side_is_clear`,
+up to 10,000 changesets, shorter side first), its walk is all it alone
+holds, and the `squash-of-v1` and `squash-held-v1` rows of what it walked
+find every such pair; otherwise the paint-down walk lists both sides.
 Identical changes on both sides merge trivially. Text files merge by line
 (`diffy`). Binary files and delete-vs-modify cases are returned as conflicts.
 A text merge that would cost too much CPU is refused with an error, by a price

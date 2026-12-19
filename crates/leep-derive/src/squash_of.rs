@@ -258,7 +258,8 @@ impl Repo {
     }
 
     /// Whether every `squash-of-v1` row has its `squash-held-v1` entries
-    /// (the backfill's marker). Merges read no such row until it is set.
+    /// (the backfill's marker). Until it is set no squash row counts in a
+    /// merge.
     pub async fn squash_held_complete(&self) -> Result<bool> {
         Ok(self
             .meta()
@@ -301,7 +302,7 @@ impl Repo {
         Ok((squashes, held))
     }
 
-    /// Take the marker away: merges stop reading `squash-held-v1` rows.
+    /// Take the marker away: merges stop counting squash rows.
     pub async fn unmark_squash_held(&self) -> Result<()> {
         self.meta()
             .delete_derived_keys(&[SQUASH_HELD_COMPLETE_KIND], &[squash_held_complete_key()])

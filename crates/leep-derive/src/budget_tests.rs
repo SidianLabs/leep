@@ -85,6 +85,13 @@ const BUDGETS: &[Limit] = &[
     Limit::linear("squash", "land squash-held swaps", 0, 1),
     Limit::linear("squash", "land squash-held reads", 0, 1),
     Limit::fixed("squash", "land lane in flight", 4),
+    // merge_bases of a three-changeset branch 2,000 changesets behind the
+    // trunk (ADR 0129): the walk of the branch alone, as before squash rows
+    // counted (22 calls), the marker's read (an unmarked store stops
+    // there), then one batched read each of the branch's squash-of-v1 and
+    // squash-held-v1 rows. The trunk is not walked.
+    Limit::fixed("merge far behind", "meta calls", 25),
+    Limit::fixed("merge far behind", "meta calls over the unmarked store", 2),
     // The first 100 entries of a log without a path (ADR 0030): changesets
     // and their summary rows a page at a time.
     Limit::fixed("log 100", "meta calls", 26),
@@ -464,6 +471,46 @@ async fn squash_budget() {
         usages.push_str(&format!("h = {h}, create:\n{create}h = {h}, land:\n{land}"));
     }
     budget_check("squash", &measured, &usages);
+}
+
+/// `merge_bases` of a branch of three changesets made 2,000 changesets
+/// back on the trunk and the trunk's head, on a new process, without and
+/// with the `squash-held-complete-v1` marker.
+async fn merge_far_behind(marked: bool) -> Usage {
+    let (r, blobs, meta) = plain();
+    build(&r, &[]).await;
+    let old = r.meta().get_ref("main").await.unwrap().unwrap();
+    let head = long_history(&r, 2_000, 0).await;
+    let mut branch = old;
+    for i in 0..3 {
+        let file = format!("b/{i}");
+        branch = make(&r, &[branch], &[(file, Some(format!("{i}\n")))], "b").await;
+    }
+    if marked {
+        r.index_squash_holds().await.unwrap();
+    }
+    let (fresh, b) = counted(blobs, meta);
+    b.start();
+    assert_eq!(fresh.merge_bases(branch, head).await.unwrap(), vec![old]);
+    b.stop()
+}
+
+#[tokio::test]
+async fn merge_far_behind_budget() {
+    let before = merge_far_behind(false).await;
+    let after = merge_far_behind(true).await;
+    budget_check(
+        "merge far behind",
+        &[
+            ("meta calls", 0, after.meta_calls()),
+            (
+                "meta calls over the unmarked store",
+                0,
+                after.meta_calls() - before.meta_calls(),
+            ),
+        ],
+        &format!("without the marker:\n{before}with it:\n{after}"),
+    );
 }
 
 #[tokio::test]
