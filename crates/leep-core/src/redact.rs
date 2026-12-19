@@ -9,8 +9,9 @@
 /// The URLs this is for are often malformed, with a raw `/`, `?`, `#`, `@`
 /// or space in the password, so the rules lean to redacting too much:
 ///
-/// - The scheme counts only at the front. A scheme-less `//` starts an
-///   authority too.
+/// - The scheme counts only at the front, and is whatever comes before the
+///   first `://` if that holds no `/`, `?`, `#` or `@` (`my_pg://` too), as
+///   in [`text`]. A scheme-less `//` starts an authority too.
 /// - The userinfo runs to the *last* `@` after the scheme, wherever it is.
 ///   Only a `/` straight after the scheme (`file:///...`, an empty
 ///   authority) means there is none. So `https://h/a@b` becomes
@@ -127,7 +128,8 @@ const AFTER_URL: &[char] = &['"', '\'', '`', ')', ']', '}', '>', ',', '.', ';', 
 ///
 /// Limits, besides [`url`]'s: a credential with no `://` before it
 /// (`u:pw@host`, `//u:pw@host`) is not found, and a space in a query
-/// value, or in a password whose `@` was lost, ends the URL, and what
+/// value, in a password whose `@` was lost, or in a userinfo with no `:`
+/// before the space (`postgres://SEC RET@h/db`) ends the URL, and what
 /// follows it is printed. Each URL rescans the rest of its line, which is
 /// quadratic in the line's length; error lines are short.
 pub fn text(text: &str) -> String {
@@ -168,21 +170,14 @@ pub fn text(text: &str) -> String {
     out
 }
 
-fn is_scheme_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
-}
-
-/// The length of `scheme://` at the front of `s` (RFC 3986: a letter, then
-/// letters, digits, `+`, `-` or `.`), or 0.
+/// The length of `scheme://` at the front of `s`, or 0. The scheme is
+/// whatever comes before the first `://` if it holds no `/`, `?`, `#` or
+/// `@`, the rule [`text`] uses: a mistyped or made-up scheme (`my_pg://`,
+/// `1pg://`) still names a credential, so all three functions agree.
 fn scheme_len(s: &str) -> usize {
-    let Some(colon) = s.find("://") else {
-        return 0;
-    };
-    let scheme = &s[..colon];
-    if scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.chars().all(is_scheme_char) {
-        colon + 3
-    } else {
-        0
+    match s.find("://") {
+        Some(colon) if !s[..colon].contains(['/', '?', '#', '@']) => colon + 3,
+        _ => 0,
     }
 }
 
@@ -230,6 +225,11 @@ mod tests {
             ("//leep:SENTINEL@h/db", "//***@h/db"),
             ("postgres://leep:SENTINEL/db", "postgres://leep:***"),
             ("postgres://leep:SENTINEL", "postgres://leep:***"),
+            // Any run before `://` is a scheme, as in `text`.
+            ("my_pg://u:SENTINEL@h/db", "my_pg://***@h/db"),
+            ("my_pg://u:SENTINEL", "my_pg://u:***"),
+            ("1pg://u:SENTINEL@h", "1pg://***@h"),
+            ("é://u:SENTINEL@h", "é://***@h"),
             ("postgres://h:5432/db", "postgres://h:5432/db"),
             // An unclosed `[` falls to the colon rule.
             ("postgres://[u:SENTINEL/db", "postgres://[u:***"),
@@ -263,6 +263,13 @@ mod tests {
             without_credentials("http://127.0.0.1:7070"),
             "http://127.0.0.1:7070"
         );
+        assert_eq!(without_credentials("my_pg://u:SENTINEL@h/db"), "my_pg://h/db");
+        // The three agree on a made-up scheme.
+        for s in ["my_pg://u:SENTINEL@h", "my_pg://u:SENTINEL", "x.y-z://u:SENTINEL@h"] {
+            assert!(!url(s).contains("SENTINEL"), "{s}");
+            assert!(!without_credentials(s).contains("SENTINEL"), "{s}");
+            assert!(!text(&format!("at {s} now")).contains("SENTINEL"), "{s}");
+        }
     }
 
     #[test]
@@ -306,6 +313,8 @@ mod tests {
             ("login u:SECRET@h failed", "login u:SECRET@h failed"),
             ("x //u:SECRET@h y", "x //u:SECRET@h y"),
             ("postgres://leep:12345678 failed", "postgres://leep:12345678 failed"),
+            // A space in a userinfo with no `:` before it ends the URL.
+            ("x postgres://SEC RET@h/db", "x postgres://SEC RET@h/db"),
             ("tab\tpostgres://u:SENTINEL@h\tx", "tab\tpostgres://***@h\tx"),
             ("a\npostgres://u:SENTINEL@h\nb", "a\npostgres://***@h\nb"),
             ("", ""),

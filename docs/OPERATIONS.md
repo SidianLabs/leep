@@ -21,8 +21,9 @@ it when it is true of your deployment, and redo the list after an upgrade.
   `whoami --json` remove the userinfo, and that address does not reach a
   server whose credential was in it). Query keys are kept, so a secret put
   where a key goes is not hidden. In free text a credential is found only
-  after a `scheme://`, and a password of digits alone that lost its `@`
-  reads as a port and is shown. `leep env export` prints the server in
+  after a `scheme://`, a password of digits alone that lost its `@`
+  reads as a port and is shown, and a space in a userinfo with no `:`
+  before it (`postgres://SEC RET@h/db`) ends the URL there. `leep env export` prints the server in
   full by design, for `eval`. A URL inside other messages and logs may
   still be printed whole: keep credentials out of URLs where a variable or
   a file can hold them.

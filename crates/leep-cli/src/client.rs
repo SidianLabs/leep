@@ -2011,20 +2011,29 @@ fn proxy_refusal(e: &(dyn std::error::Error + 'static)) -> Option<bool> {
 /// hint when the address had a credential that must be given again.
 pub(crate) fn hint_server(server: &str) -> (String, &'static str) {
     let bare = leep_core::redact::without_credentials(server);
-    if bare.contains("***") {
-        // The authority itself is hidden: no command could be pasted.
-        (
-            bare,
-            " (the server's address is hidden here: give it in full)",
-        )
-    } else if bare != leep_core::redact::url(server) {
-        (
-            bare,
-            " (shown without the credential in the server's address: give it again)",
-        )
+    // Only the authority decides whether a command can be pasted at all; a
+    // masked query value leaves a usable address short of that value.
+    let start = bare.find("://").map_or(0, |i| i + 3);
+    let end = bare[start..]
+        .find(['/', '?', '#'])
+        .map_or(bare.len(), |j| start + j);
+    let lost_userinfo = bare != leep_core::redact::url(server);
+    let note = if bare[start..end].contains("***") {
+        " (the server's address is hidden here: give it in full)"
     } else {
-        (bare, "")
-    }
+        match (lost_userinfo, bare[end..].contains("***")) {
+            (false, false) => "",
+            (true, false) => {
+                " (shown without the credential in the server's address: give it again)"
+            }
+            (false, true) => " (shown with its query values hidden: give them again)",
+            (true, true) => {
+                " (shown without the credential and with its query values hidden: give \
+                 them again)"
+            }
+        }
+    };
+    (bare, note)
 }
 
 /// The next command to run, for a failed request whose error names none:
@@ -2289,6 +2298,13 @@ mod tests {
         assert!(again.contains("give it again"), "{again}");
         let (shown, again) = hint_server("https://leep.example/repo");
         assert_eq!((shown.as_str(), again), ("https://leep.example/repo", ""));
+        // A masked query value is not a hidden address.
+        let (shown, again) = hint_server("https://leep.example/x?token=SECRET");
+        assert_eq!(shown, "https://leep.example/x?token=***");
+        assert!(again.contains("query values hidden"), "{again}");
+        assert!(!again.contains("address is hidden"), "{again}");
+        let (_, again) = hint_server("https://u:pw@leep.example/x?token=SECRET");
+        assert!(again.contains("credential") && again.contains("query"), "{again}");
         // A password that lost its `@` hides the authority itself.
         let (shown, again) = hint_server("https://bot:hunter2x/repo");
         assert!(!shown.contains("hunter2"), "{shown}");

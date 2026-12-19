@@ -567,7 +567,9 @@ fn default_git_ref(leep: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Debug by hand ([`Config`]'s `impl Debug`): its addresses may carry a
+/// credential and the token is one.
+#[derive(Clone)]
 pub struct Config {
     pub server: String,
     pub token: Option<String>,
@@ -611,6 +613,37 @@ pub struct Config {
     /// prefix refs (ADR 0063), pull requests for prefix refs and GitHub
     /// checks into Leep checks (ADR 0114).
     pub github: Option<github::GitHubConfig>,
+}
+
+// Manual so neither the token nor a credential in an address can reach
+// logs through `{:?}`.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("server", &leep_core::redact::url(&self.server))
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("remote", &leep_core::redact::url(&self.remote))
+            .field("work_dir", &self.work_dir)
+            .field("refs", &self.refs)
+            .field("primary", &self.primary)
+            .field("tags", &self.tags)
+            .field("ref_prefixes", &self.ref_prefixes)
+            .field("import", &self.import)
+            .field("allow_rewind", &self.allow_rewind)
+            .field("diverged_prefix", &self.diverged_prefix)
+            .field("on_divergence", &self.on_divergence)
+            .field("merge_author", &self.merge_author)
+            .field("land_prefix", &self.land_prefix)
+            .field("style", &self.style)
+            .field("interval", &self.interval)
+            .field("git_poll", &self.git_poll)
+            .field("reconcile", &self.reconcile)
+            .field("git_timeout", &self.git_timeout)
+            .field("max_backoff", &self.max_backoff)
+            .field("listen", &self.listen)
+            .field("github", &self.github.as_ref().map(|_| "<set>"))
+            .finish()
+    }
 }
 
 impl Config {
@@ -968,7 +1001,7 @@ impl<'a> Mirror<'a> {
         let status = Status {
             version: status::STATUS_VERSION,
             pid: std::process::id(),
-            server: redact(&cfg.server),
+            server: leep_core::redact::url(&cfg.server),
             remote: remote.display_url(),
             started: now,
             updated: now,
@@ -1029,7 +1062,7 @@ impl<'a> Mirror<'a> {
     pub fn run(&mut self, wake: &status::Wake) -> ! {
         log(format!(
             "mirroring {} to {} ({} refs{}{})",
-            redact(&self.cfg.server),
+            leep_core::redact::url(&self.cfg.server),
             self.remote.display_url(),
             self.refs.len(),
             if self.cfg.tags { " and tags" } else { "" },
@@ -2471,6 +2504,22 @@ mod tests {
             listen: None,
             github: None,
         }
+    }
+
+    /// `{:?}` shows no token and no credential in either address.
+    #[test]
+    fn config_debug_hides_credentials() {
+        let cfg = Config {
+            server: "https://bot:SENTINEL1@leep.example".into(),
+            token: Some("SENTINEL2".into()),
+            remote: "https://u:SENTINEL3@github.example/o/r.git".into(),
+            ..config()
+        };
+        let shown = format!("{cfg:?}");
+        for s in ["SENTINEL1", "SENTINEL2", "SENTINEL3"] {
+            assert!(!shown.contains(s), "{shown}");
+        }
+        assert!(shown.contains("github.example/o/r.git"), "{shown}");
     }
 
     #[test]
