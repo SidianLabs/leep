@@ -242,8 +242,9 @@ struct Undo {
     prev: Option<(Vec<u8>, FileKind)>,
 }
 
-/// The first file in the directory `abs` (walked without following links)
-/// that this change does not remove.
+/// What stays in the directory `abs` (walked without following links):
+/// the first file this change does not remove, or an empty directory,
+/// which no removal prunes. Said as the end of a sentence.
 fn first_file_left(abs: &Path, path: &str, todo: &[&String], plan: &Plan) -> Option<String> {
     let removed: HashSet<&str> = todo
         .iter()
@@ -253,15 +254,23 @@ fn first_file_left(abs: &Path, path: &str, todo: &[&String], plan: &Plan) -> Opt
     let mut stack = vec![(abs.to_path_buf(), path.to_string())];
     while let Some((dir, rel)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
-            return Some(rel);
+            return Some(format!("{rel} in it stays"));
         };
-        for e in entries.flatten() {
+        let mut entries = entries.flatten().peekable();
+        if entries.peek().is_none() {
+            return Some(if rel == path {
+                "it is empty; leep does not remove a directory it did not empty".into()
+            } else {
+                format!("the empty directory {rel} in it stays")
+            });
+        }
+        for e in entries {
             let name = e.file_name().to_string_lossy().into_owned();
             let child = format!("{rel}/{name}");
             match e.file_type() {
                 Ok(t) if t.is_dir() => stack.push((e.path(), child)),
                 _ if removed.contains(child.as_str()) => {}
-                _ => return Some(child),
+                _ => return Some(format!("{child} in it stays")),
             }
         }
     }
@@ -334,9 +343,24 @@ fn precheck(ctx: &Ctx, plan: &Plan, disk: &Disk, todo: &[&String], fetch: bool) 
             plan.want.contains_key(*p) && fs::symlink_metadata(&abs).is_ok_and(|md| md.is_dir());
         if emptied {
             if let Some(left) = first_file_left(&abs, p, todo, plan) {
-                return Err(CliError::user(format!(
-                    "{p} is a directory, and {left} in it stays"
-                )));
+                return Err(CliError::user(format!("{p} is a directory, and {left}")));
+            }
+        }
+        // A file this change keeps (an ignored one, say) where a directory
+        // must be: the write would fail on it.
+        if plan.want.contains_key(*p) {
+            let removed =
+                |a: &str| todo.iter().any(|t| t.as_str() == a) && !plan.want.contains_key(a);
+            let mut at = 0;
+            while let Some(i) = p[at..].find('/') {
+                let anc = &p[..at + i];
+                let md = fs::symlink_metadata(ctx.wc.root.join(anc));
+                if md.is_ok_and(|m| !m.is_dir()) && !removed(anc) {
+                    return Err(CliError::user(format!(
+                        "{p}: {anc} is a file, not a directory"
+                    )));
+                }
+                at += i + 1;
             }
         }
         let free = !emptied && disk.get(*p).copied().flatten().is_none();

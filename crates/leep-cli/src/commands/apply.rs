@@ -604,15 +604,26 @@ fn check_path(ctx: &Ctx, p: &FilePatch, path: &str) -> Result<()> {
 fn keep_unfreed(planned: &mut [Planned], remade: &BTreeSet<String>) {
     loop {
         let freed: BTreeSet<String> = planned.iter().filter_map(|p| p.frees.clone()).collect();
+        // Paths whose making block is kept: the block freeing one is kept
+        // too, so the pair stays whole and the report says what is there.
+        let unmade: BTreeSet<String> = planned
+            .iter()
+            .filter(|p| p.makes.is_none() && p.out.kept.is_some())
+            .filter_map(|p| p.target.clone())
+            .filter(|t| remade.contains(t))
+            .collect();
         let mut changed = false;
         for pl in planned.iter_mut() {
-            let Some((path, _)) = &pl.makes else { continue };
-            if !remade.contains(path) || freed.contains(path) {
-                continue;
-            }
-            pl.out.kept = Some(format!(
-                "the patch's block that frees {path} kept the file there as it is"
-            ));
+            let why = match (&pl.makes, &pl.frees) {
+                (Some((path, _)), _) if remade.contains(path) && !freed.contains(path) => {
+                    format!("the patch's block that frees {path} kept the file there as it is")
+                }
+                (_, Some(path)) if unmade.contains(path) => format!(
+                    "the patch's block that makes {path} again was kept, so {path} stays as it is"
+                ),
+                _ => continue,
+            };
+            pl.out.kept = Some(why);
             pl.out.conflicts = 0;
             pl.out.moved.clear();
             pl.makes = None;
@@ -632,6 +643,9 @@ struct Planned {
     out: FileOutcome,
     frees: Option<String>,
     makes: Option<(String, Want)>,
+    /// The path the block makes where it had none (an addition, or a
+    /// rename's new path), whether or not it is kept.
+    target: Option<String>,
 }
 
 /// Work out one file's result from the files on disk; new binary contents
@@ -670,6 +684,10 @@ fn plan_file(
         },
         frees: None,
         makes: None,
+        target: p
+            .new_path
+            .clone()
+            .filter(|n| p.old_path.as_ref() != Some(n)),
     };
     let out = &mut planned.out;
     let old = match &p.old_path {
@@ -797,8 +815,10 @@ fn plan_file(
     // another block frees it (`run` checks that block did).
     let free = remade.contains(new_path);
     if let Some(from) = p.old_path.as_ref().filter(|o| *o != new_path) {
-        if let Some((now, _)) = on_disk_or_dir(ctx, new_path, true)?.filter(|_| !free) {
-            if now != data {
+        // Holding the result counts only with the result's kind: a link or
+        // an executable there would change mode without a word.
+        if let Some((now, k)) = on_disk_or_dir(ctx, new_path, true)?.filter(|_| !free) {
+            if now != data || k != kind {
                 return Err(CliError::user(format!(
                     "{new_path} already exists; the patch renames {from} to it"
                 )));

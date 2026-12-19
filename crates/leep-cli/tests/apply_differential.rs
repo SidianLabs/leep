@@ -192,6 +192,11 @@ fn tree_b(rng: &mut Rng, a: &Tree) -> Tree {
             _ => {}
         }
     }
+    // An empty file added: a block with no hunk at all.
+    if rng.chance(10) && !free.is_empty() {
+        let to = free.remove(rng.below(free.len()));
+        b.insert(to.to_string(), File::new(String::new(), rng.chance(20)));
+    }
     for _ in 0..rng.below(3) {
         if free.is_empty() {
             break;
@@ -501,6 +506,28 @@ fn case(mock: &Mock, seed: u64, with_git: bool, tally: &mut Tally) {
         "{}",
         say("leep diff --binary", &patch.stdout, &out)
     );
+
+    // leep diff without --binary: the same, or refused for a binary file,
+    // changing nothing. An empty file added or deleted is in it too.
+    let plain = made.run(&["diff"]);
+    assert!(plain.status.success(), "seed {seed}: leep diff: {plain:?}");
+    let wc = Wc::at(mock, &id);
+    let out = wc.apply(&plain.stdout);
+    let t = tally.entry("leep diff").or_default();
+    let msg = || say("leep diff", &plain.stdout, &out);
+    if out.status.success() {
+        assert_eq!(wc.tree(), b, "{}", msg());
+        t.ok += 1;
+    } else {
+        assert_eq!(out.status.code(), Some(1), "{}", msg());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--binary"),
+            "{}",
+            msg()
+        );
+        assert_eq!(wc.tree(), a, "{}", msg());
+        t.refused(&out);
+    }
 
     if with_git {
         let patches = git_patches(&a, &b);

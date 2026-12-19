@@ -1069,7 +1069,11 @@ git format-patch -1 --binary --stdout | leep apply -
 nothing to apply; `--binary` carries the file whole instead (new side, then
 old, zlib and base85 as git writes them), and starts each file with a
 `diff --git` line and the mode of a new or deleted file. Without it, a
-patch with a binary change is refused.
+patch with a binary change is refused. Plain `leep diff` writes that header
+too when a block needs it to say a mode: an empty file added or deleted
+(which has no hunk), or an executable or symbolic link added or deleted;
+then every block of the patch has one, so a block with no hunk never takes
+the next file's `---` line.
 
 A hunk applies where its old lines match exactly: at the line it names, or
 the nearest other place after the hunk before it, as when lines were added
@@ -1104,7 +1108,10 @@ file block: apply patches that change the same file one at a time. The one
 exception is a path one block frees (deletes, or renames away) and another
 makes (as a new file or a rename's new name); the freeing block goes first.
 A file may take the place of a directory only when the patch removes every
-file in it; otherwise the error names a file that stays. A patch
+file in it; otherwise the error names a file that stays, or an empty
+directory left in it (leep removes only the directories it empties). A file
+the patch makes may not go under a file that stays, an ignored one
+included. A patch
 whose hunk header lines end in CRLF (the whole patch converted by a mail
 client on the way) is refused; convert it back first. Only the modes Leep
 keeps are taken: `100644`, `100755` and `120000` (a symbolic link). A
@@ -1128,7 +1135,10 @@ Every line of a block that names a side (`diff --git`, `---`/`+++`,
 the others: a side one line says has no file and another names, two names
 for one side, or two paths with no rename line are refused. So are paths
 with prefixes other than `a/` and `b/` (`diff.mnemonicPrefix`,
-`--src-prefix`) outside `--no-prefix`. Where the other lines name both
+`--src-prefix`) outside `--no-prefix`. A `renamed:` or `mode change` line
+with no hunk of its own (a pure rename, a mode flip) is followed by the
+next file's `---` line: other paths there start a block, as `leep diff`
+writes it; after a `diff --git` line they are refused. Where the other lines name both
 sides, the `diff --git` line must split into exactly those two paths. In a
 git block a `/dev/null` side needs its `new file mode` or
 `deleted file mode` line, `old mode` and `new mode` come as a pair, and so
@@ -1177,7 +1187,10 @@ Every block is worked out from the files on disk, so renames that swap two
 files or go round in a cycle apply. A path that one block frees and
 another makes counts as free only when the freeing block freed it: when
 the deletion or rename is kept (the file differs from what the patch
-expects), the block making the path is kept too, and says so. A file the
+expects), the block making the path is kept too, and says so; and when
+the block making it is kept, so is the one freeing it, so a kept pair
+leaves both files as they were. A rename onto a file that already holds
+the result applies only if the file has the result's mode too. A file the
 working copy ignores is not the patch's to delete or rename. `--check` runs
 every check the write would, short of writing. On Windows a symbolic link
 is written as a plain file holding its target and the executable bit is

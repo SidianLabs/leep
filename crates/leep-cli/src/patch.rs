@@ -932,9 +932,23 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
         }
         if line.starts_with("--- ") && lines.get(i + 1).is_some_and(|l| l.starts_with("+++ ")) {
             let next = lines[i + 1].trim_end_matches('\n');
-            let reuse = open && out.last().is_some_and(|p| !p.has_body);
+            let mut reuse = open && out.last().is_some_and(|p| !p.has_body);
             let mut old = header_path(&line[4..], "").map_err(|e| bad(n, e))?;
             let mut new = header_path(&next[4..], "").map_err(|e| bad(n + 1, e))?;
+            // leep's own `renamed:` or `mode change` lines with no hunk
+            // after them (a pure rename, a mode flip) are followed by the
+            // next file's `---`: other paths, read with or without the
+            // prefixes, start a block. After `diff --git` they are an error.
+            if let Some(p) = out.last().filter(|p| reuse && p.named && !p.git) {
+                let fits = |said: &Option<String>, named: &Option<String>, pre: &str| {
+                    said.is_none()
+                        || said == named
+                        || said.as_deref().and_then(|s| s.strip_prefix(pre)) == named.as_deref()
+                };
+                if !(fits(&old, &p.old_path, "a/") && fits(&new, &p.new_path, "b/")) {
+                    reuse = false;
+                }
+            }
             // `a/` and `b/` are dropped only as a pair (or beside
             // `/dev/null`): a `--no-prefix` patch of a directory named `a`
             // keeps its paths.
@@ -1978,6 +1992,25 @@ mod tests {
         assert_eq!(v.len(), 1, "{v:?}");
         assert_eq!(v[0].new_kind, Some(FileKind::Executable));
         assert_eq!(v[0].hunks.len(), 1);
+    }
+
+    #[test]
+    fn a_mode_change_or_rename_alone_ends_before_the_next_files_diff() {
+        // As `leep diff` writes them: a mode flip, a pure rename, then
+        // another file's hunk.
+        let text = "mode change b/y: regular -> executable\nrenamed: p -> q (100%)\n--- a/back\n+++ b/back\n@@ -1 +1 @@\n-a\n+b\n";
+        let v = parse_t(text).unwrap();
+        assert_eq!(v.len(), 3, "{v:?}");
+        assert_eq!(v[0].new_path.as_deref(), Some("b/y"));
+        assert!(v[0].hunks.is_empty());
+        assert_eq!(v[1].old_path.as_deref(), Some("p"));
+        assert_eq!(v[1].new_path.as_deref(), Some("q"));
+        assert!(v[1].hunks.is_empty());
+        assert_eq!(v[2].new_path.as_deref(), Some("back"));
+        assert_eq!(v[2].hunks.len(), 1);
+        // After `diff --git` other paths are still an error.
+        let git = "diff --git a/s b/s\nold mode 100644\nnew mode 100755\n--- a/t\n+++ b/t\n@@ -1 +1 @@\n-a\n+b\n";
+        assert!(parse_t(git).is_err());
     }
 
     #[test]

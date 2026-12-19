@@ -94,16 +94,56 @@ pub fn rename_line(from: &str, to: &str, similarity: u8) -> String {
 /// [`file_diff`] for a file that moved from `from` to `to`. An unchanged
 /// content prints nothing, so an exact rename is just its `renamed:` line.
 pub fn renamed_diff(from: &str, to: &str, old: Side, new: Side) -> String {
-    renamed_patch(from, to, old, new, false)
+    renamed_patch(from, to, old, new, false, false)
+}
+
+/// A file added or deleted whose mode the plain block cannot say: an
+/// empty one (no hunk at all), an executable or a link.
+pub fn needs_header(old: Side, new: Side) -> bool {
+    match (old, new) {
+        (None, Some((d, k))) | (Some((d, k)), None) => d.is_empty() || k != FileKind::Regular,
+        _ => false,
+    }
 }
 
 /// [`renamed_diff`], and with `binary` a binary file's content as git's
 /// `GIT binary patch` (the new side, then the old), so `leep apply` can
-/// take it.
-pub fn renamed_patch(from: &str, to: &str, old: Side, new: Side, binary: bool) -> String {
+/// take it. `headed`: the caller wrote the block's `diff --git` header.
+pub fn renamed_patch(
+    from: &str,
+    to: &str,
+    old: Side,
+    new: Side,
+    binary: bool,
+    headed: bool,
+) -> String {
     let mut out = String::new();
     let a = old.map_or("/dev/null".to_string(), |_| quote_path("a/", from));
     let b = new.map_or("/dev/null".to_string(), |_| quote_path("b/", to));
+    // A file added or deleted says its mode only in git's header: without
+    // it an empty file's block would be empty and the change lost, and an
+    // executable or a link would be made a plain file. A patch of several
+    // files with one such block heads every block
+    // ([`crate::commands::diff::Item::patch`]): a `---` after a block with
+    // no hunk would otherwise be read as part of it.
+    if !headed && needs_header(old, new) {
+        let added_or_deleted = match (old, new) {
+            (None, Some((d, k))) => Some(("new", d, k)),
+            (Some((d, k)), None) => Some(("deleted", d, k)),
+            _ => None,
+        };
+        if let Some((what, d, k)) = added_or_deleted {
+            out.push_str(&format!(
+                "diff --git {} {}\n{what} file mode {}\n",
+                quote_path("a/", from),
+                quote_path("b/", to),
+                crate::patch::mode_of_kind(k)
+            ));
+            if d.is_empty() {
+                return out;
+            }
+        }
+    }
     if let (Some((_, ok)), Some((_, nk))) = (old, new) {
         if ok != nk {
             out.push_str(&format!(
@@ -481,6 +521,7 @@ mod tests {
             Some((&b"a\nx\r"[..], FileKind::Regular)),
             Some((&b"a\n"[..], FileKind::Regular)),
             false,
+            false,
         );
         assert!(p.ends_with("-x\r\n\\ No newline at end of file\n"), "{p:?}");
         let p = renamed_patch(
@@ -489,8 +530,35 @@ mod tests {
             Some((&b"a\n"[..], FileKind::Regular)),
             Some((&b"a\ny\r"[..], FileKind::Regular)),
             false,
+            false,
         );
         assert!(p.ends_with("+y\r\n\\ No newline at end of file\n"), "{p:?}");
+    }
+
+    #[test]
+    fn an_empty_or_unplain_file_added_or_deleted_says_its_mode() {
+        let empty = Some((&b""[..], FileKind::Regular));
+        assert_eq!(
+            file_diff("e", None, empty),
+            "diff --git a/e b/e\nnew file mode 100644\n"
+        );
+        let exec = Some((&b""[..], FileKind::Executable));
+        assert_eq!(
+            file_diff("e", exec, None),
+            "diff --git a/e b/e\ndeleted file mode 100755\n"
+        );
+        // A new executable or link says its mode before its hunk; a plain
+        // file as before.
+        let run = Some((&b"x\n"[..], FileKind::Executable));
+        assert_eq!(
+            file_diff("r", None, run),
+            "diff --git a/r b/r\nnew file mode 100755\n--- /dev/null\n+++ b/r\n@@ -0,0 +1 @@\n+x\n"
+        );
+        let plain = Some((&b"x\n"[..], FileKind::Regular));
+        assert_eq!(
+            file_diff("r", None, plain),
+            "--- /dev/null\n+++ b/r\n@@ -0,0 +1 @@\n+x\n"
+        );
     }
 
     #[test]

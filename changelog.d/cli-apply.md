@@ -18,7 +18,9 @@
   reverse block must give back the file on disk, a binary delta is checked
   against the file's git blob id from the `index` line, renames that swap or
   cycle files apply, and a deletion kept as it is keeps the file another
-  block would add in its place.
+  block would add in its place (and the other way round). `--check` refuses
+  what the write would, an ignored file or an empty directory in the way
+  included.
 - **Changed.** A command that writes files (apply, merge, rebase,
   cherry-pick, revert, stash apply, sync, land) and is killed while writing
   now leaves the working copy refusing status, commit, a checkout without
@@ -35,3 +37,8 @@
   so a file holding one diffs and applies line for line as git does.
 - **Added.** `leep diff --binary` carries binary files whole and names each
   new or deleted file's mode, so its output applies with `leep apply`.
+- **Fixed.** Plain `leep diff` now shows an empty file that is added or
+  deleted (it printed nothing for one), and the mode of an executable or
+  symbolic link added or deleted, with git's `diff --git` and
+  `new file mode`/`deleted file mode` lines; a patch with such a block has
+  the header on every block.

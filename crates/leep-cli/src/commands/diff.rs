@@ -283,9 +283,11 @@ impl Item {
     }
 
     /// With `binary`, the block `leep apply` takes whole: a `diff --git`
-    /// line, the new or deleted file's mode, and binary content.
-    pub fn patch(&self, binary: bool) -> String {
-        if !binary {
+    /// line, the new or deleted file's mode, and binary content. With
+    /// `headed` alone, the same header and binary files as `Binary files
+    /// ... differ`.
+    pub fn patch(&self, binary: bool, headed: bool) -> String {
+        if !binary && !headed {
             return self.text();
         }
         let from = self.from.as_ref().map_or(self.path.as_str(), |(f, _)| f);
@@ -312,9 +314,16 @@ impl Item {
             &self.path,
             side(&self.old),
             side(&self.new),
+            binary,
             true,
         ));
         out
+    }
+
+    /// Whether the plain block cannot say this file's mode
+    /// ([`crate::fmt::needs_header`]).
+    fn needs_header(&self) -> bool {
+        crate::fmt::needs_header(side(&self.old), side(&self.new))
     }
 
     pub fn stat(&self) -> FileStat {
@@ -360,15 +369,23 @@ fn print_items(json: bool, items: &[Item], view: &View) -> Result<i32> {
         }
         return Ok(0);
     }
-    let text: String = items.iter().map(|i| i.patch(view.binary)).collect();
+    let text: String = patch_text(&items, view.binary);
     term::page(&term::diff(&text), false)?;
     Ok(0)
+}
+
+/// The patch of `items`: when one block needs git's header to say a mode
+/// (an empty, executable or linked file added or deleted), every block has
+/// one, so a block with no hunk does not take the next file's `---`.
+fn patch_text(items: &[Item], binary: bool) -> String {
+    let headed = binary || items.iter().any(Item::needs_header);
+    items.iter().map(|i| i.patch(binary, headed)).collect()
 }
 
 fn working_copy(ctx: &Ctx, view: &View) -> Result<i32> {
     let (items, renames) = working_items(ctx, view.threshold, &view.filter)?;
     if ctx.json && !view.stat {
-        let text: String = items.iter().map(|i| i.patch(view.binary)).collect();
+        let text: String = patch_text(&items, view.binary);
         print_json(&serde_json::json!({ "diff": text, "renames": renames }))?;
         return Ok(0);
     }

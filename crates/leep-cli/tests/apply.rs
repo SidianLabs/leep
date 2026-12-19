@@ -983,3 +983,111 @@ fn a_file_under_a_path_the_patch_deletes_gets_a_sentence() {
     ok(&b.apply(&text, &[]));
     assert_eq!(b.tree()["b.txt/x"].0, b"x\n");
 }
+
+#[test]
+fn a_deletion_is_kept_with_the_block_that_makes_its_path_again() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    let before = b.tree();
+    // b.txt's deletion matches, but the rename onto it says a mode c.txt
+    // does not have, so it is kept: b.txt must stay too.
+    let text = "diff --git a/b.txt b/b.txt\ndeleted file mode 100644\n--- a/b.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-to be deleted\ndiff --git a/c.txt b/b.txt\nold mode 100755\nnew mode 100755\nsimilarity index 100%\nrename from c.txt\nrename to b.txt\n";
+    let out = b.apply(text, &[]);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("makes b.txt again was kept"), "{said}");
+    assert_eq!(b.tree(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rename_onto_the_same_content_with_another_mode_is_refused() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    b.write("d.txt", b"moved\nwith\nthese\nlines\n");
+    chmod_x(&b.path("d.txt"));
+    let before = b.tree();
+    let err = refused(&b.apply(&renames("c.txt", "d.txt"), &[]));
+    assert!(err.contains("d.txt already exists"), "{err}");
+    assert_eq!(b.tree(), before);
+}
+
+#[test]
+fn check_agrees_on_an_ignored_file_and_an_empty_directory_in_the_way() {
+    let mock = seeded();
+    // An ignored file d, and a patch adding d/x.
+    let b = Wc::new(&mock);
+    b.write(".leepignore", b"d\n");
+    b.write("d", b"ignored\n");
+    let before = b.tree();
+    let checked = b.apply(&adds("d/x"), &["--check"]);
+    let real = b.apply(&adds("d/x"), &[]);
+    assert_eq!(real.status.code(), Some(1), "{real:?}");
+    assert!(
+        String::from_utf8_lossy(&real.stderr).contains("d is a file, not a directory"),
+        "{real:?}"
+    );
+    assert_eq!(checked.status.code(), real.status.code(), "{checked:?}");
+    assert_eq!(checked.stderr, real.stderr);
+    assert_eq!(b.tree(), before);
+
+    // A directory holding only an empty directory, where a file goes.
+    let b = Wc::new(&mock);
+    fs::create_dir_all(b.path("e/sub")).unwrap();
+    let checked = b.apply(&adds("e"), &["--check"]);
+    let real = b.apply(&adds("e"), &[]);
+    assert_eq!(real.status.code(), Some(1), "{real:?}");
+    assert!(
+        String::from_utf8_lossy(&real.stderr).contains("the empty directory e/sub in it stays"),
+        "{real:?}"
+    );
+    assert_eq!(checked.status.code(), real.status.code(), "{checked:?}");
+    assert_eq!(checked.stderr, real.stderr);
+    assert!(b.path("e/sub").is_dir());
+    // Once it is gone the file goes there.
+    fs::remove_dir(b.path("e/sub")).unwrap();
+    let err = refused(&b.apply(&adds("e"), &[]));
+    assert!(err.contains("e is a directory, and it is empty"), "{err}");
+    fs::remove_dir(b.path("e")).unwrap();
+    ok(&b.apply(&adds("e"), &[]));
+}
+
+#[test]
+fn a_plain_diff_carries_empty_and_executable_files_and_mode_flips() {
+    let mock = seeded();
+    let a = Wc::new(&mock);
+    let b = Wc::new(&mock);
+    // A mode flip with no hunk, then another file's hunk; an empty file
+    // added and one emptied then deleted; an executable added.
+    #[cfg(unix)]
+    chmod_x(&a.path("a.txt"));
+    a.write("b.txt", b"changed\n");
+    a.write("empty", b"");
+    a.write("new.sh", b"echo new\n");
+    #[cfg(unix)]
+    chmod_x(&a.path("new.sh"));
+    let patch = a.patch_file(&["diff"]);
+    let text = fs::read_to_string(patch.path()).unwrap();
+    assert!(
+        text.contains("diff --git a/empty b/empty\nnew file mode 100644\n"),
+        "{text}"
+    );
+    ok(&b.run(&["apply", patch.path().to_str().unwrap()]));
+    assert_eq!(b.tree(), a.tree());
+
+    // And an empty file deleted.
+    let c = Wc::new(&mock);
+    c.write("empty", b"");
+    ok(&c.run(&["commit", "-m", "empty"]));
+    let d = Wc::new(&mock);
+    ok(&d.run(&["checkout", "--force", &head_of(&c).to_string()]));
+    fs::remove_file(c.path("empty")).unwrap();
+    let patch = c.patch_file(&["diff"]);
+    let text = fs::read_to_string(patch.path()).unwrap();
+    assert_eq!(
+        text,
+        "diff --git a/empty b/empty\ndeleted file mode 100644\n"
+    );
+    ok(&d.run(&["apply", patch.path().to_str().unwrap()]));
+    assert!(!d.path("empty").exists());
+}
