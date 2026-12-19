@@ -22,7 +22,7 @@ use crate::Repo;
 pub const REBASED_ORIGIN_KIND: &str = "rebased-origin-v1";
 
 /// Longest rebase chain followed when looking for an original.
-const MAX_REBASE_CHAIN: usize = 64;
+pub(crate) const MAX_REBASE_CHAIN: usize = 64;
 
 /// Veto point for `land`, so policy lives outside this backend-agnostic crate.
 #[async_trait]

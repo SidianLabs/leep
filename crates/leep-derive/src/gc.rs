@@ -985,7 +985,7 @@ async fn mark(
                 }
             }
             if !known.contains(&root) {
-                let walk = walk_tree(repo, root, trust, check, &mut walked, &mut out);
+                let walk = walk_tree(repo, root, trust, check, false, &mut walked, &mut out);
                 Repo::under(&[*id], Box::pin(walk)).await?;
             }
             out.push(id.0).await?;
@@ -1004,23 +1004,17 @@ async fn mark(
         // The changeset is deleted: a node of its tree the caches lost is
         // not derived again, and counts as gone.
         //
-        // `walk_tree` puts a node in `walked` before it reads it, so a node
-        // whose read fails here stays there unmarked, with nothing below it
-        // walked. That hides no live node. Every stored changeset's walk ran
-        // above and failed the whole mark on any error. These walks come
-        // last and record nothing (`out.write` is off), so `walked` ends
-        // with this run and no incremental run trusts it. And the changeset
-        // sweep stores a doomed changeset's unstored tree before it deletes
-        // the changeset (`store_unstored_trees`), so a NotFound here is a
-        // node an earlier full collect deleted, or damage.
-        let walk = walk_tree(repo, *root, trust, trust, &mut walked, &mut out);
-        match Repo::under_no_changeset(Box::pin(walk)).await {
-            Ok(()) => {}
-            // Already gone (an earlier full collect, before this tombstone's
-            // fence was set): nothing of it is left to keep.
-            Err(Error::NotFound(_)) => {}
-            Err(e) => return Err(e),
-        }
+        // A node not found is skipped and the walk goes on with the rest of
+        // its stack, so one node an earlier full collect deleted (or
+        // damage) loses only what is below it. It stays in `walked`,
+        // unmarked; that hides no live node. Every stored changeset's walk
+        // ran above and failed the whole mark on any error. These walks
+        // come last and record nothing (`out.write` is off), so `walked`
+        // ends with this run and no incremental run trusts it. And the
+        // changeset sweep stores a doomed changeset's unstored tree before
+        // it deletes the changeset (`store_unstored_trees`).
+        let walk = walk_tree(repo, *root, trust, trust, true, &mut walked, &mut out);
+        Repo::under_no_changeset(Box::pin(walk)).await?;
     }
     Ok(Marked {
         walked,
@@ -1212,11 +1206,14 @@ pub(crate) async fn check_mark_closure(r: &Repo) -> std::result::Result<(), Stri
 /// explicit stack. A node joins `walked` when it is expanded, so a node in
 /// `walked` but not yet written is on the current path, which content
 /// addressing makes impossible below itself.
+/// With `skip_missing`, a node that is not found is left out and the walk
+/// goes on with the rest of the stack, its siblings included.
 async fn walk_tree(
     repo: &Repo,
     root: Hash,
     trust: bool,
     check: bool,
+    skip_missing: bool,
     walked: &mut HashSet<Hash>,
     out: &mut MarkWriter<'_>,
 ) -> Result<()> {
@@ -1231,7 +1228,14 @@ async fn walk_tree(
             continue;
         }
         stack.push((tree, true));
-        let entries = repo.read_tree(tree).await?.entries;
+        let entries = match repo.read_tree(tree).await {
+            Ok(node) => node.entries,
+            Err(Error::NotFound(_)) if skip_missing => {
+                stack.pop();
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let fresh: Vec<Hash> = entries
             .values()
             .map(|e| match e {
@@ -1900,6 +1904,44 @@ mod tests {
         let blobs = Arc::new(MemoryBlobStore::new());
         let repo = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new()));
         (repo, blobs)
+    }
+
+    /// The walk of a deleted changeset's tree, kept until the backup fence
+    /// passes, skips a node that is gone and marks the rest of the tree:
+    /// the gone node's sibling, and what is below it.
+    #[tokio::test]
+    async fn a_kept_tree_with_a_node_gone_still_marks_its_siblings() {
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let meta = Arc::new(MemoryMetaStore::new());
+        let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(false);
+        let c = commit(
+            &r,
+            &[],
+            &[("x/a.txt", Some("kept a\n")), ("y/b.txt", Some("lost b\n"))],
+        )
+        .await;
+        let root = r.root_tree(c).await.unwrap();
+        let node = r.read_tree(root).await.unwrap();
+        let dir = |name: &str| match node.entries.get(name) {
+            Some(TreeEntry::Dir { tree }) => *tree,
+            other => panic!("{name}: {other:?}"),
+        };
+        let (x, y) = (dir("x"), dir("y"));
+        assert!(meta.remove_changeset(&c));
+        // The stack takes the last entry first, so `y` is read before `x`:
+        // its NotFound used to end the walk with `x` unmarked.
+        blobs.delete(&y).await.unwrap();
+        let fresh = Repo::new(blobs.clone(), meta.clone());
+        let mut stats = MarkStats::default();
+        let walked = mark(&fresh, Mark::Full, false, &mut stats, &[root], &None)
+            .await
+            .unwrap()
+            .walked;
+        let a = Hash::of_blob(b"kept a\n");
+        assert!(walked.contains(&root), "the kept root");
+        assert!(walked.contains(&x), "the gone node's sibling");
+        assert!(walked.contains(&a), "the file below the sibling");
+        assert!(!walked.contains(&Hash::of_blob(b"lost b\n")));
     }
 
     /// One GC at a time (ADR 0059 section 6): blob condemn and collect

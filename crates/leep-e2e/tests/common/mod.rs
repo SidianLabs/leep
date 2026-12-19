@@ -302,10 +302,10 @@ impl Drop for Server {
 }
 
 /// Lines of a server's log a failing test prints.
-const LOG_TAIL_LINES: usize = 60;
+pub const LOG_TAIL_LINES: usize = 60;
 
 /// The last `n` lines of the log at `path`, under a line naming it.
-fn log_tail(path: &Path, n: usize) -> String {
+pub fn log_tail(path: &Path, n: usize) -> String {
     let text = fs::read(path)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_else(|e| format!("(cannot read it: {e})"));

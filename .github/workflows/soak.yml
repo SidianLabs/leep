@@ -35,8 +35,9 @@ env:
 jobs:
   soak:
     runs-on: ubuntu-latest
-    # The run, plus the build, setup and final checks.
-    timeout-minutes: 600
+    # Below the hosted runners' 6 hours, so the job ends on our terms and
+    # uploads what it has. The plan step fits the run inside it.
+    timeout-minutes: 355
     services:
       postgres:
         image: postgres:16
@@ -50,11 +51,55 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p leep-soak -p leep-server -p leep-cli
-      - name: Soak
+      # eu-stack dumps a final step that runs out of time; leep-soak starts
+      # it beside the stuck process, not above it, hence ptrace_scope 0.
+      - name: Stack dump tools
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq elfutils
+          sudo sysctl -w kernel.yama.ptrace_scope=0
+      - name: Plan
+        id: plan
         env:
           DURATION: ${{ inputs.duration || '30m' }}
+        run: |
+          # Job budget, minutes: build 40 (the build step's own limit), then
+          # the Soak step: setup 5, the swarm, --max-overrun 2, five final
+          # steps (final check, verify, backup, restore, verify of the
+          # restore) of up to 20 each plus up to 5 each for the stack dumps
+          # and pg_stat_activity of one that runs out (HUNG_EVIDENCE_LIMIT),
+          # evidence 10; margin 10. The swarm gets the rest; a longer
+          # request is shortened, with a warning.
+          job=355 build=40 margin=10 setup=5 overrun=2 final_step=20 dumps=5 steps=5 evidence=10
+          soak=$(( job - build - margin ))
+          max=$(( soak - setup - overrun - steps * (final_step + dumps) - evidence ))
+          d="$DURATION"
+          # 90s, 45m, 2h, 1h30m; nothing else, and at most four digits a
+          # unit, so the arithmetic cannot wrap.
+          if ! [[ "$d" =~ ^(([0-9]{1,4})h)?(([0-9]{1,4})m)?(([0-9]{1,4})s)?$ ]] || [ -z "$d" ]; then
+            echo "::error::duration $d: use h, m and s, as in 2h, 45m or 1h30m"
+            exit 1
+          fi
+          secs=$(( 10#${BASH_REMATCH[2]:-0} * 3600 + 10#${BASH_REMATCH[4]:-0} * 60 + 10#${BASH_REMATCH[6]:-0} ))
+          if (( secs == 0 )); then echo "::error::duration $d is zero"; exit 1; fi
+          mins=$(( (secs + 59) / 60 ))
+          # leep-soak reads one unit: pass minutes, or seconds when not whole.
+          if (( secs % 60 == 0 )); then d="${mins}m"; else d="${secs}s"; fi
+          if [ "$mins" -gt "$max" ]; then
+            echo "::warning::duration $DURATION does not fit the ${job}-minute job with its final steps; running ${max}m"
+            d="${max}m"
+          fi
+          echo "duration=$d" >> "$GITHUB_OUTPUT"
+          echo "final_step=${final_step}m" >> "$GITHUB_OUTPUT"
+          echo "soak_minutes=$soak" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        timeout-minutes: 40
+        run: cargo build --release -p leep-soak -p leep-server -p leep-cli
+      - name: Soak
+        timeout-minutes: ${{ fromJSON(steps.plan.outputs.soak_minutes) }}
+        env:
+          DURATION: ${{ steps.plan.outputs.duration }}
+          FINAL_STEP: ${{ steps.plan.outputs.final_step }}
           AGENTS: ${{ inputs.agents || '50' }}
           THINK: ${{ inputs.think || '10s' }}
           CHAOS: ${{ inputs.chaos && '--chaos' || '' }}
@@ -65,8 +110,10 @@ jobs:
           # secret leep-soak makes for each run.
           ./target/release/leep-soak \
             --duration "$DURATION" --agents "$AGENTS" --think "$THINK" --seed "$SEED" $CHAOS \
-            --out soak-out
-      # The report and the server's log are what a failure is diagnosed from.
+            --final-step-timeout "$FINAL_STEP" --out soak-out
+      # The report and the server's log are what a failure is diagnosed from;
+      # final-* is a final step that ran out of time, evidence-* a missing
+      # tree (docs/OPERATIONS.md, "Soak tests").
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -76,5 +123,7 @@ jobs:
             soak-out/summary.txt
             soak-out/server.log
             soak-out/gc.log
+            soak-out/final-*
+            soak-out/evidence-*
           if-no-files-found: warn
           retention-days: 30

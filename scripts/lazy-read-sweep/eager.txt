@@ -22,6 +22,7 @@ derived_segments::content_tests::an_overdue_segment_stays_overdue_when_its_round
 derived_segments::content_tests::filter_rounds_keep_to_the_floor_and_the_round_bytes
 flush_tests::a_create_flushes_its_contents_and_tree_before_storing
 gc::tests::a_damaged_row_still_reads_as_a_mark
+gc::tests::a_kept_tree_with_a_node_gone_still_marks_its_siblings
 gc::tests::dry_run_marks_without_recording
 gc::tests::incremental_runs_walk_only_what_is_new
 gc::tests::never_deletes_anything_reachable_from_history

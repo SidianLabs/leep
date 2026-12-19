@@ -43,6 +43,10 @@ pub struct Inputs<'a> {
     pub layout: Layout,
     pub base_url: &'a str,
     pub backend: &'a str,
+    /// `pending` when written before the final steps (verify and the restore
+    /// drill), so a job killed during them still leaves its report; `done`
+    /// after them.
+    pub final_steps: &'a str,
 }
 
 fn ms(us: u32) -> f64 {
@@ -80,11 +84,14 @@ fn push_violation(sh: &Shared, run_secs: f64, kind: &str, detail: String) {
         at_secs: run_secs,
         kind: kind.to_string(),
         detail,
+        judged: true,
     });
 }
 
 pub fn write(i: Inputs) -> Result<bool> {
     let sh = i.sh;
+    // Written before the final steps and again after: judge afresh.
+    sh.violations.lock().unwrap().retain(|v| !v.judged);
     let args = i.args;
     let run_secs = sh.stats.get("run_secs_x1000") as f64 / 1000.0;
     let run_secs = if run_secs > 0.0 {
@@ -490,8 +497,18 @@ pub fn write(i: Inputs) -> Result<bool> {
         .iter()
         .map(|s| serde_json::to_value(s).unwrap())
         .collect();
+    let pending = i.final_steps == "pending";
+    // A run whose first check never completed was not run: not a pass.
+    let result = match (passed, i.final_steps) {
+        (false, _) => "fail",
+        (true, "pending") => "pending",
+        (true, "skipped") => "incomplete",
+        (true, _) => "pass",
+    };
+    let passed = result == "pass" || result == "pending";
     let report = json!({
-        "result": if passed { "pass" } else { "fail" },
+        "result": result,
+        "final_steps": i.final_steps,
         "run_id": sh.run_id,
         "seed": args.seed,
         "config": {
@@ -594,7 +611,12 @@ pub fn write(i: Inputs) -> Result<bool> {
         "leep-soak {} ({}): {} after {:.0}s, {} agents + {} cli, seed {}, backend {}\n",
         sh.run_id,
         if args.chaos { "chaos" } else { "steady" },
-        if passed { "PASS" } else { "FAIL" },
+        match result {
+            "pass" => "PASS",
+            "pending" => "no violation yet, final steps pending",
+            "incomplete" => "INCOMPLETE (the first check did not complete; nothing ran)",
+            _ => "FAIL",
+        },
         run_secs,
         args.agents,
         args.cli_agents,
@@ -728,6 +750,10 @@ pub fn write(i: Inputs) -> Result<bool> {
         ));
     }
     std::fs::write(i.out.join("summary.txt"), &s)?;
+    if pending {
+        eprintln!("report and summary written; final steps pending");
+        return Ok(passed);
+    }
     println!("\n{s}");
     println!("report: {}", i.out.join("report.json").display());
     Ok(passed)
