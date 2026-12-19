@@ -74,17 +74,21 @@ const BUDGETS: &[Limit] = &[
     Limit::fixed("land among copies", "warm meta calls", 21),
     Limit::fixed("land among copies", "warm rebased-origin calls", 3),
     Limit::fixed("land among copies", "warm changesets read", 4),
-    // A squash holding h changesets (ADR 0129, amendment of 2026-12-19):
-    // one batched read of their squash-held-v1 rows (256 keys a read), then
-    // one swap each, four at a time: unlike a plain create, a squash's
-    // create asks the shared pool for four connections. Its land copy, in
-    // the land batch's flush, the same, within the land lane's four.
-    Limit::linear("squash", "squash-held swaps", 0, 1),
+    // A squash holding h changesets (ADR 0129, amendment of 2026-12-19),
+    // counted per batch of 256 held ids: one batched read of their
+    // squash-held-v1 rows, then one batched swap (cas_derived_many), one
+    // call at a time, as a plain create (h = 1,000: 4 swap calls; one per
+    // held id, 1,000, four at a time, before the batched swap). Its land
+    // copy, in the land batch's flush, the same; the land's own reads still
+    // overlap two at a time on its lane (four before).
+    Limit::linear("squash", "squash-held swap calls", 0, 1),
     Limit::linear("squash", "squash-held reads", 0, 1),
-    Limit::fixed("squash", "meta in flight", 4),
-    Limit::linear("squash", "land squash-held swaps", 0, 1),
+    Limit::fixed("squash", "single swaps", 0),
+    Limit::fixed("squash", "meta in flight", 1),
+    Limit::linear("squash", "land squash-held swap calls", 0, 1),
     Limit::linear("squash", "land squash-held reads", 0, 1),
-    Limit::fixed("squash", "land lane in flight", 4),
+    Limit::fixed("squash", "land single swaps", 0),
+    Limit::fixed("squash", "land lane in flight", 2),
     // merge_bases of a three-changeset branch 2,000 changesets behind the
     // trunk (ADR 0129): the walk of the branch alone, as before squash rows
     // counted (22 calls), the marker's read (an unmarked store stops
@@ -451,19 +455,31 @@ async fn squash_budget() {
     use leep_core::squash_of::SQUASH_HELD_KIND;
     let mut measured = Vec::new();
     let mut usages = String::new();
-    for h in [1u64, 50, 500] {
+    for h in [1u64, 50, 500, 1000] {
         let (create, land) = squash_and_land(h as usize).await;
-        // Reads are counted per batch of 256 keys, swaps per held id.
+        // Reads and swaps are both counted per batch of 256 keys.
         let batches = h.div_ceil(256);
         let names = [
-            ("squash-held swaps", "squash-held reads", &create),
-            ("land squash-held swaps", "land squash-held reads", &land),
+            (
+                "squash-held swap calls",
+                "squash-held reads",
+                "single swaps",
+                &create,
+            ),
+            (
+                "land squash-held swap calls",
+                "land squash-held reads",
+                "land single swaps",
+                &land,
+            ),
         ];
-        for (swaps_name, reads_name, u) in names {
-            let swaps = u.calls("meta.cas_derived");
-            let reads = u.kind_calls(SQUASH_HELD_KIND) - swaps;
-            measured.push((swaps_name, h, swaps));
+        for (swaps_name, reads_name, singles_name, u) in names {
+            let swaps = u.calls("meta.cas_derived_many");
+            let singles = u.calls("meta.cas_derived");
+            let reads = u.kind_calls(SQUASH_HELD_KIND) - swaps - singles;
+            measured.push((swaps_name, batches, swaps));
             measured.push((reads_name, batches, reads));
+            measured.push((singles_name, 0, singles));
         }
         if h < 500 {
             usages.push_str(&format!("h = {h}, create:\n{create}h = {h}, land:\n{land}"));
