@@ -285,6 +285,28 @@ fn follow_lines(info: &ChangesetInfo) -> Vec<String> {
     out
 }
 
+/// The first line of a commit message, without a trailing carriage return:
+/// what `--oneline` shows and scripts want, without parsing `message`.
+pub fn subject(message: &str) -> &str {
+    let line = message.split('\n').next().unwrap_or("");
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// `resp` as JSON, each entry with a `subject` added beside the server's
+/// fields. Added here, not in `/v1`: the server's answer is unchanged.
+fn with_subjects(resp: &leep_core::api::LogResponse) -> Result<serde_json::Value> {
+    let mut v = serde_json::to_value(resp)?;
+    if let Some(entries) = v.get_mut("entries").and_then(|e| e.as_array_mut()) {
+        for (entry, info) in entries.iter_mut().zip(&resp.entries) {
+            if let Some(map) = entry.as_object_mut() {
+                let s = subject(&info.changeset.message);
+                map.insert("subject".into(), serde_json::Value::String(s.into()));
+            }
+        }
+    }
+    Ok(v)
+}
+
 pub fn log(r: &Remote, args: &LogArgs) -> Result<i32> {
     let head = r.head(args.rev.as_deref())?;
     let client = r.client.clone().with_stale_ok(args.stale_ok);
@@ -314,7 +336,7 @@ pub fn log(r: &Remote, args: &LogArgs) -> Result<i32> {
     let resp = r.ask(&head, |h| client.log_all_at(h, &q, want))?.0;
     note_stale(resp.answered_at, resp.behind);
     if r.json {
-        print_json(&resp)?;
+        print_json(&with_subjects(&resp)?)?;
         return Ok(0);
     }
     let mut graph = args.graph.then(Graph::new);
@@ -679,6 +701,16 @@ pub fn refs(r: &Remote) -> Result<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_subject_is_the_first_line_without_a_carriage_return() {
+        assert_eq!(super::subject("one\r\ntwo\r\n"), "one");
+        assert_eq!(super::subject("one\ntwo"), "one");
+        assert_eq!(super::subject("one\r"), "one");
+        assert_eq!(super::subject("a\rb\nc"), "a\rb");
+        assert_eq!(super::subject(""), "");
+        assert_eq!(super::subject("\nbody"), "");
+    }
+
     use std::collections::BTreeMap;
 
     use leep_core::api::{AgentStat, BlameLine, ChangesetSummary, HumanStat};
