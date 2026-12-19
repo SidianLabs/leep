@@ -119,26 +119,33 @@ async fn verify_cold(
 }
 
 /// The derivations and scans a verify makes grow with the changesets, not
-/// with their square: about one chain derivation per changeset, and no
-/// climb through the caches, as every lazy node is read under its
-/// changeset.
+/// with their square, however small the caches: twice the history costs
+/// about twice the derivations, and no climb through the caches, as every
+/// lazy node is read under its changeset. With caches this small each
+/// changeset's root tree row is derived again from its chain, a level of
+/// its path at a time: about 35 derivations per changeset, where the
+/// default caches need about one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verify_of_a_lazy_history_derives_each_tree_about_once() {
-    const N: usize = 300;
-    let (blobs, meta) = lazy_line(N).await;
-    let (report, _) = verify_cold(&blobs, &meta, SMALL_CACHES).await;
-    assert!(report.problems.is_empty(), "{:?}", report.problems);
-    let s = &report.stats;
-    assert!(s.lazy_tree_nodes > 0, "the history is lazy: {s:?}");
+    const N: usize = 150;
+    let mut derivations = Vec::new();
+    for n in [N, 2 * N] {
+        let (blobs, meta) = lazy_line(n).await;
+        let (report, _) = verify_cold(&blobs, &meta, SMALL_CACHES).await;
+        assert!(report.problems.is_empty(), "{:?}", report.problems);
+        let s = &report.stats;
+        assert!(s.lazy_tree_nodes > 0, "the history is lazy: {s:?}");
+        assert!(
+            s.lazy_derivations <= 48 * n as u64,
+            "{} derivations for {n} changesets: {s:?}",
+            s.lazy_derivations
+        );
+        assert_eq!(s.lazy_climb_scanned, 0, "{s:?}");
+        derivations.push(s.lazy_derivations);
+    }
     assert!(
-        s.lazy_derivations <= 4 * N as u64,
-        "{} derivations for {N} changesets: {s:?}",
-        s.lazy_derivations
-    );
-    assert!(
-        s.lazy_climb_scanned <= 64 * N as u64,
-        "{} cache entries scanned for {N} changesets: {s:?}",
-        s.lazy_climb_scanned
+        derivations[1] * 2 <= derivations[0] * 5,
+        "derivations grew faster than the history: {derivations:?}"
     );
 }
 

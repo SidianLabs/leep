@@ -84,12 +84,17 @@ async fn content_liveness_walks_unstored_heads_past_the_caches() {
         .content_live(None, std::time::Duration::ZERO, 0)
         .await
         .unwrap();
-    assert!(live.live(&n()), "the head's own file");
+    // Retention is off, so everything is live; the walk's order is what
+    // shows which files the heads' trees hold.
+    assert!(live.order(&n()).is_some(), "the head's own file");
     assert!(
-        live.live(&f()),
+        live.order(&f()).is_some(),
         "the file the head inherits from its parent"
     );
-    assert!(!live.live(&w()), "the file of a changeset no ref reaches");
+    assert!(
+        live.order(&w()).is_none(),
+        "the file of a changeset no ref reaches"
+    );
 }
 
 /// Retention's pass walks the current heads' trees, adding their blobs and
