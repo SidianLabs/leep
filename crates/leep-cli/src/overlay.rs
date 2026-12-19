@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::path::Path;
 
 use leep_core::api::{Conflict, FileInfo, RebaseRequest, RebaseResponse};
 use leep_core::{ChangesetId, FileChange, FileKind, Hash, RepoPath};
@@ -243,6 +244,32 @@ struct Undo {
 
 /// Make the disk match `plan.want`, and record `plan.new_base` and its files
 /// as the state, so the difference shows up as local changes.
+/// The first file in the directory `abs` (walked without following links)
+/// that this change does not remove.
+fn first_file_left(abs: &Path, path: &str, todo: &[&String], plan: &Plan) -> Option<String> {
+    let removed: HashSet<&str> = todo
+        .iter()
+        .filter(|p| !plan.want.contains_key(**p))
+        .map(|p| p.as_str())
+        .collect();
+    let mut stack = vec![(abs.to_path_buf(), path.to_string())];
+    while let Some((dir, rel)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Some(rel);
+        };
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let child = format!("{rel}/{name}");
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push((e.path(), child)),
+                _ if removed.contains(child.as_str()) => {}
+                _ => return Some(child),
+            }
+        }
+    }
+    None
+}
+
 pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
     let st = status::status(&ctx.wc)?;
     // What is on disk now: the recorded files, except where status saw an edit.
@@ -276,17 +303,36 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
         }
     }
 
+    // Removals first: a file may take the place of a directory the same
+    // change empties (`dir/a` goes, `dir` comes).
+    let todo: Vec<&String> = {
+        let (gone, made): (Vec<&String>, Vec<&String>) =
+            todo.into_iter().partition(|p| !plan.want.contains_key(*p));
+        gone.into_iter().chain(made).collect()
+    };
+
     // Everything that can fail without touching the disk happens first.
     for p in &todo {
         let abs = ctx.wc.abs_for_write(p)?;
+        // A directory this change empties is not in the way.
+        let emptied =
+            plan.want.contains_key(*p) && fs::symlink_metadata(&abs).is_ok_and(|md| md.is_dir());
+        if emptied {
+            if let Some(left) = first_file_left(&abs, p, &todo, plan) {
+                return Err(CliError::user(format!(
+                    "{p} is a directory, and {left} in it stays"
+                )));
+            }
+        }
+        let free = !emptied && disk.get(*p).copied().flatten().is_none();
         match plan.want.get(*p) {
             Some(Want::File { content, .. }) => {
                 ctx.cache.fetch(&ctx.client, content)?;
-                if disk.get(*p).copied().flatten().is_none() {
+                if free {
                     check_not_in_the_way(&abs, p, content)?;
                 }
             }
-            Some(w @ Want::Text { .. }) if disk.get(*p).copied().flatten().is_none() => {
+            Some(w @ Want::Text { .. }) if free => {
                 check_not_in_the_way(&abs, p, &w.hash())?;
             }
             Some(Want::Text { .. }) => {}

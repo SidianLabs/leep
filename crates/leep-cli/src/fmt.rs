@@ -121,7 +121,10 @@ pub fn renamed_patch(from: &str, to: &str, old: Side, new: Side, binary: bool) -
     }
     match (as_text(old_bytes), as_text(new_bytes)) {
         (Some(o), Some(n)) => {
-            let diff = TextDiff::from_lines(o, n);
+            let (ol, nl) = (lines(o), lines(n));
+            let diff = TextDiff::configure()
+                .newline_terminated(true)
+                .diff_slices(&ol, &nl);
             out.push_str(
                 &diff
                     .unified_diff()
@@ -140,6 +143,13 @@ pub fn renamed_patch(from: &str, to: &str, old: Side, new: Side, binary: bool) -
         }
     }
     out
+}
+
+/// Lines as git and `leep apply` count them: ended by `\n` only. A lone
+/// `\r` is part of its line (`TextDiff::from_lines` would end a line there,
+/// and the hunk counts would not match the lines a reader finds).
+fn lines(text: &str) -> Vec<&str> {
+    text.split_inclusive('\n').collect()
 }
 
 /// `prefix` and `path` as git writes them in a patch header: quoted in C
@@ -219,7 +229,8 @@ pub fn file_stat(path: &str, from: Option<&str>, old: Side, new: Side) -> FileSt
     match (as_text(old_bytes), as_text(new_bytes)) {
         (Some(o), Some(n)) => {
             let (mut added, mut removed) = (0, 0);
-            for op in TextDiff::from_lines(o, n).ops() {
+            let (ol, nl) = (lines(o), lines(n));
+            for op in TextDiff::from_slices(&ol, &nl).ops() {
                 match *op {
                     similar::DiffOp::Equal { .. } => {}
                     similar::DiffOp::Delete { old_len, .. } => removed += old_len,
@@ -444,6 +455,17 @@ mod tests {
         assert!(b.contains("Binary files"));
         let add = file_diff("n", None, Some((b"x\n", FileKind::Regular)));
         assert!(add.contains("--- /dev/null") && add.contains("+x"));
+    }
+
+    #[test]
+    fn a_lone_carriage_return_does_not_end_a_line() {
+        let d = file_diff("cr", None, Some((b"a\rb\nc", FileKind::Regular)));
+        assert!(
+            d.contains("@@ -0,0 +1,2 @@\n+a\rb\n+c\n\\ No newline at end of file\n"),
+            "{d:?}"
+        );
+        let s = file_stat("cr", None, None, Some((b"a\rb\n", FileKind::Regular)));
+        assert_eq!(s.added, Some(1));
     }
 
     #[test]

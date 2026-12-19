@@ -96,7 +96,7 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
     // On a file system that ignores case (macOS and Windows by default),
     // `a.txt` and `A.txt` are one file: paths are compared as it does.
     let fold = folds_case(&ctx.wc.root);
-    refuse_repeated_paths(&patches, fold)?;
+    let remade = refuse_repeated_paths(&patches, fold)?;
     let Some(base) = ctx.wc.state.base else {
         return Err(CliError::user(
             "the working copy has no base yet; check out a revision first",
@@ -151,8 +151,28 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
         problems.extend(case_twins(&patches, &want));
     }
     let mut work = Compares::default();
-    for p in &patches {
-        match plan_file(ctx, p, &mut want, &mut blobs, &mut budget, &mut work) {
+    // A path one block frees and another makes again: the freeing block is
+    // worked out first, and the making one finds the path free.
+    let frees = |p: &FilePatch| {
+        p.old_path
+            .as_ref()
+            .is_some_and(|o| remade.contains(o) && p.new_path.as_ref() != Some(o))
+    };
+    let order: Vec<&FilePatch> = patches
+        .iter()
+        .filter(|p| frees(p))
+        .chain(patches.iter().filter(|p| !frees(p)))
+        .collect();
+    for p in order {
+        match plan_file(
+            ctx,
+            p,
+            &mut want,
+            &mut blobs,
+            &mut budget,
+            &mut work,
+            &remade,
+        ) {
             Ok(o) => {
                 if o.conflicts > 0 {
                     conflicts.push(o.path.clone());
@@ -170,6 +190,18 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
                  (raise it with --max-binary-mib)",
                 budget.limit_mib()
             )));
+        }
+    }
+    // A file the patch makes where a directory is must leave that directory
+    // empty: every file in it deleted or renamed away by the patch.
+    for p in &patches {
+        if let Some(path) = &p.new_path {
+            let under = format!("{}/", key(path, fold));
+            if let Some(kept) = want.keys().find(|k| key(k, fold).starts_with(&under)) {
+                problems.push(format!(
+                    "{path} is a directory, and the patch keeps {kept} in it"
+                ));
+            }
         }
     }
     // A file the patch makes may not sit inside another file it makes
@@ -360,9 +392,14 @@ fn key(path: &str, fold: bool) -> String {
 /// Refuse a patch that names one file in two blocks, or renames a file to
 /// a name that is the same file here (`a.txt` to `A.txt` where case is
 /// ignored). Each block is worked out against the file on disk, so a second
-/// change to it would silently replace the first.
-fn refuse_repeated_paths(patches: &[FilePatch], fold: bool) -> Result<()> {
-    let mut seen: BTreeMap<String, (&str, usize)> = BTreeMap::new();
+/// change to it would silently replace the first. One pair is git's own
+/// and allowed: a block that frees a path (deletes it or renames it away)
+/// and one that makes it (adds it or renames to it), as git writes a file
+/// that becomes a symbolic link, or a name a rename leaves and a new file
+/// takes. The paths so freed and made again are returned.
+fn refuse_repeated_paths(patches: &[FilePatch], fold: bool) -> Result<BTreeSet<String>> {
+    // Per path: each block naming it, and whether it frees or makes it.
+    let mut seen: BTreeMap<String, Vec<(&str, usize, Role)>> = BTreeMap::new();
     for p in patches {
         if let (Some(a), Some(b)) = (&p.old_path, &p.new_path) {
             if a != b && key(a, fold) == key(b, fold) {
@@ -380,9 +417,35 @@ fn refuse_repeated_paths(patches: &[FilePatch], fold: bool) -> Result<()> {
             .map(String::as_str)
             .collect();
         for path in paths {
-            if let Some((first, line)) = seen.insert(key(path, fold), (path, p.line)) {
+            let role = match (
+                p.old_path.as_deref() == Some(path),
+                p.new_path.as_deref() == Some(path),
+            ) {
+                (true, false) => Role::Frees,
+                (false, true) => Role::Makes,
+                _ => Role::Changes,
+            };
+            seen.entry(key(path, fold))
+                .or_default()
+                .push((path, p.line, role));
+        }
+    }
+    let mut remade = BTreeSet::new();
+    for blocks in seen.values() {
+        match blocks.as_slice() {
+            [_] => {}
+            [(a, _, ra), (b, _, rb)]
+                if a == b
+                    && matches!(
+                        (ra, rb),
+                        (Role::Frees, Role::Makes) | (Role::Makes, Role::Frees)
+                    ) =>
+            {
+                remade.insert(a.to_string());
+            }
+            [(first, line, _), (path, second, _), ..] => {
                 let what = if first == path {
-                    format!("{path} is in two file blocks of the patch")
+                    format!("{path} is in {} file blocks of the patch", blocks.len())
                 } else {
                     format!(
                         "{first} and {path} are one file on this file system, which \
@@ -390,13 +453,20 @@ fn refuse_repeated_paths(patches: &[FilePatch], fold: bool) -> Result<()> {
                     )
                 };
                 return Err(CliError::user(format!(
-                    "{what} (lines {line} and {}); apply such patches one at a time",
-                    p.line
+                    "{what} (lines {line} and {second}); apply such patches one at a time"
                 )));
             }
+            [] => {}
         }
     }
-    Ok(())
+    Ok(remade)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Frees,
+    Makes,
+    Changes,
 }
 
 /// Where case is ignored: each path the patch names that is one file with
@@ -447,6 +517,13 @@ fn inside(ctx: &Ctx, path: &str) -> Result<PathBuf> {
 
 /// The file at `path` as it is on disk, if there is one.
 fn on_disk(ctx: &Ctx, path: &str) -> Result<Option<(Vec<u8>, FileKind)>> {
+    on_disk_or_dir(ctx, path, false)
+}
+
+/// As [`on_disk`], but a directory is no file: a path the patch makes may
+/// be one the patch empties (`dir/a` deleted, `dir` added), which `run`
+/// checks once every block is planned.
+fn on_disk_or_dir(ctx: &Ctx, path: &str, dir_is_none: bool) -> Result<Option<(Vec<u8>, FileKind)>> {
     let abs = inside(ctx, path)?;
     let md = match fs::symlink_metadata(&abs) {
         Ok(md) => md,
@@ -454,6 +531,9 @@ fn on_disk(ctx: &Ctx, path: &str) -> Result<Option<(Vec<u8>, FileKind)>> {
         Err(e) => return Err(e.into()),
     };
     if md.is_dir() {
+        if dir_is_none {
+            return Ok(None);
+        }
         return Err(CliError::user(format!("{path} is a directory")));
     }
     if !md.is_file() && !md.file_type().is_symlink() {
@@ -504,6 +584,7 @@ fn plan_file(
     blobs: &mut Vec<(Hash, Vec<u8>)>,
     budget: &mut Budget,
     work: &mut Compares,
+    remade: &BTreeSet<String>,
 ) -> Result<FileOutcome> {
     let name = p.path().to_string();
     if p.binary_without_content {
@@ -648,9 +729,11 @@ fn plan_file(
         }
     };
 
-    // Where it goes must be free, unless it already holds the result.
+    // Where it goes must be free, unless it already holds the result, or
+    // another block frees it.
+    let free = remade.contains(new_path);
     if let Some(from) = p.old_path.as_ref().filter(|o| *o != new_path) {
-        if let Some((now, _)) = on_disk(ctx, new_path)? {
+        if let Some((now, _)) = on_disk_or_dir(ctx, new_path, true)?.filter(|_| !free) {
             if now != data {
                 return Err(CliError::user(format!(
                     "{new_path} already exists; the patch renames {from} to it"
@@ -659,7 +742,7 @@ fn plan_file(
         }
         want.remove(from);
     } else if p.old_path.is_none() {
-        if let Some((now, k)) = on_disk(ctx, new_path)? {
+        if let Some((now, k)) = on_disk_or_dir(ctx, new_path, true)?.filter(|_| !free) {
             if now == data && k == kind {
                 out.change = "unchanged";
                 return Ok(out);
@@ -700,6 +783,38 @@ mod tests {
 
     fn block(old: Option<&str>, new: Option<&str>, line: usize) -> FilePatch {
         FilePatch::named(old, new, line)
+    }
+
+    #[test]
+    fn a_path_may_be_freed_by_one_block_and_made_by_another() {
+        // git's type change: the file deleted, the link added.
+        let swap = [block(Some("x"), None, 1), block(None, Some("x"), 5)];
+        assert_eq!(
+            refuse_repeated_paths(&swap, false).unwrap(),
+            BTreeSet::from(["x".to_string()])
+        );
+        // A name a rename leaves and a new file takes, in either order.
+        let reuse = [block(None, Some("a"), 1), block(Some("a"), Some("b"), 5)];
+        refuse_repeated_paths(&reuse, false).unwrap();
+        // A change and an addition of one path, or three blocks: refused.
+        let both = [block(Some("x"), Some("x"), 1), block(None, Some("x"), 5)];
+        let e = refuse_repeated_paths(&both, false).unwrap_err().to_string();
+        assert!(
+            e.contains("x is in 2 file blocks") && e.contains("lines 1 and 5"),
+            "{e}"
+        );
+        let three = [
+            block(Some("x"), None, 1),
+            block(None, Some("x"), 5),
+            block(Some("x"), Some("y"), 9),
+        ];
+        let e = refuse_repeated_paths(&three, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("x is in 3 file blocks"), "{e}");
+        // Two additions of one path are not a pair either.
+        let twice = [block(None, Some("x"), 1), block(None, Some("x"), 5)];
+        refuse_repeated_paths(&twice, false).unwrap_err();
     }
 
     #[test]

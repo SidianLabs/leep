@@ -283,14 +283,15 @@ Examples:
 Reads `leep diff` output and git patches (git diff, format-patch mail):
 new, deleted and renamed files, mode changes, and binary files as `GIT binary
 patch` blocks. Paths are from the root of the working copy. A hunk applies
-where its old lines match exactly, at its line or the nearest other place;
-one that matches nowhere is written between conflict markers with what the
-file holds, what the patch expected and what it wants. A binary file or a
-deletion that does not match what the patch expects is kept as it is. Either
+where its old lines match exactly, at its line or at the one other place
+they match; one that matches nowhere, or at more than one other place, is
+written between conflict markers with what the file holds, what the patch
+expected and what it wants. A binary file, a deletion or a mode change that
+does not match what the patch expects is kept as it is. Either
 way the exit code is 5 and `leep commit` waits for `leep resolve`. Any other
 problem (a file missing, a path taken, a path outside the working copy or
-behind a symbolic link, a path in two blocks, a malformed line) applies
-nothing. In a format-patch mail everything up to the first `---` line is
+behind a symbolic link, a path in two blocks other than one freed and remade,
+a malformed line, header lines that disagree on a path) applies nothing. In a format-patch mail everything up to the first `---` line is
 skipped, so a diff quoted in the message is not applied (git am would). The
 patch is read up to --max-patch-mib (512) and binary content unpacked up to
 --max-binary-mib (256) in all. Where the file system ignores case, paths that

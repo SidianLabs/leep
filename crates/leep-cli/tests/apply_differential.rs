@@ -399,8 +399,32 @@ fn kinds(t: &Tree) -> Vec<(&str, &str, FileKind)> {
         .collect()
 }
 
-/// How often each kind of patch applied and was refused.
-type Tally = BTreeMap<&'static str, (u64, u64)>;
+/// How often each kind of patch applied and was refused, and why.
+#[derive(Debug, Default)]
+struct Count {
+    ok: u64,
+    no: u64,
+    why: BTreeMap<String, u64>,
+}
+
+impl Count {
+    fn refused(&mut self, out: &Output) {
+        self.no += 1;
+        let e = String::from_utf8_lossy(&out.stderr);
+        // The reason without the paths and numbers that vary by case.
+        let mut reason: String = e
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '#' } else { c })
+            .collect();
+        reason.truncate(120);
+        *self.why.entry(reason).or_default() += 1;
+    }
+}
+
+type Tally = BTreeMap<&'static str, Count>;
 
 fn case(mock: &Mock, seed: u64, with_git: bool, tally: &mut Tally) {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
@@ -447,11 +471,14 @@ fn case(mock: &Mock, seed: u64, with_git: bool, tally: &mut Tally) {
             let t = tally.entry(what).or_default();
             if out.status.success() {
                 assert_eq!(wc.tree(), b, "{}", say(what, patch, &out));
-                t.0 += 1;
+                t.ok += 1;
             } else {
                 assert_eq!(out.status.code(), Some(1), "{}", say(what, patch, &out));
                 assert_eq!(wc.tree(), a, "{}", say(what, patch, &out));
-                t.1 += 1;
+                if std::env::var_os("LEEP_APPLY_DIFF_SEED").is_some() {
+                    eprintln!("refused: {}", say(what, patch, &out));
+                }
+                t.refused(&out);
             }
         }
         // One header line of git's patch changed or added: refused, or
@@ -466,7 +493,7 @@ fn case(mock: &Mock, seed: u64, with_git: bool, tally: &mut Tally) {
                 let theirs = git_apply(&a, bad.as_bytes());
                 let msg = say(&format!("{what} ({how})"), bad.as_bytes(), &out);
                 assert_eq!(Some(wc.tree()), theirs, "git apply differs: {msg}");
-                t.0 += 1;
+                t.ok += 1;
             } else {
                 let msg = say(&format!("{what} ({how})"), bad.as_bytes(), &out);
                 match out.status.code() {
@@ -479,7 +506,7 @@ fn case(mock: &Mock, seed: u64, with_git: bool, tally: &mut Tally) {
                     }
                     _ => panic!("{msg}"),
                 }
-                t.1 += 1;
+                t.refused(&out);
             }
         }
     }
@@ -599,7 +626,9 @@ fn patches_of_random_trees_apply_exactly_or_not_at_all() {
     for seed in 0..cases {
         case(&mock, seed, with_git, &mut tally);
     }
-    eprintln!("applied, refused: {tally:?}");
+    for (what, c) in &tally {
+        eprintln!("{what}: {} applied, {} refused: {:?}", c.ok, c.no, c.why);
+    }
     // A test that passes because every patch of a kind is refused checks
     // nothing: git's own patches must mostly apply. Those without
     // `--binary` are refused for every binary file, and mnemonic prefixes
@@ -611,10 +640,12 @@ fn patches_of_random_trees_apply_exactly_or_not_at_all() {
             ("git format-patch --binary", 90),
             ("git diff", 30),
         ] {
-            let (ok, no) = tally.get(what).copied().unwrap_or_default();
+            let c = tally.get(what);
+            let (ok, no) = c.map_or((0, 0), |c| (c.ok, c.no));
             assert!(
                 ok * 100 >= floor * (ok + no),
-                "{what}: {ok} applied, {no} refused, under {floor}%"
+                "{what}: {ok} applied, {no} refused, under {floor}%; why: {:?}",
+                c.map(|c| &c.why)
             );
         }
     }

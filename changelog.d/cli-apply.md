@@ -10,9 +10,11 @@
   up to `--max-binary-mib` (256 by default), the patch read up to
   `--max-patch-mib` (512). Where the file system ignores case, paths that
   differ only in case are refused as one file. The patch is read strictly:
-  a line that can be read two ways is refused and named, never guessed
-  (docs/CLI.md, "Applying a patch", lists the cases); at most 8,000,000
-  lines are read; a `git diff --no-prefix` block's paths are taken whole.
+  a line that can be read two ways is refused and named, never guessed,
+  and the lines of a block that name its paths, modes and whether a side
+  exists must agree (docs/CLI.md, "Applying a patch", lists the cases); a
+  hunk whose text is at more than one place other than its own line is a
+  conflict, not moved; at most 8,000,000 lines are read.
 - **Changed.** A command that writes files (apply, merge, rebase,
   cherry-pick, revert, stash apply, sync, land) and is killed while writing
   now leaves the working copy refusing status, commit, a checkout without
@@ -25,5 +27,7 @@
 - **Changed.** `leep diff` quotes a path with a tab, newline, quote,
   backslash or other control character the way git does, and the paths of
   a `renamed:` line that hold ` -> ` (`leep status` too).
+- **Fixed.** `leep diff` no longer ends a line at a lone carriage return,
+  so a file holding one diffs and applies line for line as git does.
 - **Added.** `leep diff --binary` carries binary files whole and names each
   new or deleted file's mode, so its output applies with `leep apply`.

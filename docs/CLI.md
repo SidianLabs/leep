@@ -1037,7 +1037,11 @@ as part of the patch; and a `---` line inside the message ends the skip
 there. A mail whose message never reaches a `---` line, or a mail that
 starts inside another's message, is an error. Several mails may follow each
 other in one file (`cat 1.patch 2.patch`), but a path may be in only one
-file block: apply patches that change the same file one at a time. A patch
+file block: apply patches that change the same file one at a time. The one
+exception is a path one block frees (deletes, or renames away) and another
+makes (as a new file or a rename's new name); the freeing block goes first.
+A file may take the place of a directory only when the patch removes every
+file in it; otherwise the error names a file that stays. A patch
 whose hunk header lines end in CRLF (the whole patch converted by a mail
 client on the way) is refused; convert it back first. Only the modes Leep
 keeps are taken: `100644`, `100755` and `120000` (a symbolic link). A
@@ -1055,15 +1059,38 @@ an unknown escape, without its closing quote or that is not UTF-8, a
 `diff --git` line whose two paths cannot be told apart, `---`/`+++` paths
 that can be read with or without `a/` and `b/`, a `renamed:` line with more
 than one unquoted ` -> `, and a last hunk line cut off with no line ending.
-Text before the first block is skipped, even a line that starts like a git
-header. A patch of more than 8,000,000 lines is refused before it is read
+Every line of a block that names a side (`diff --git`, `---`/`+++`,
+`/dev/null`, `rename from`/`to`, `renamed:`, `new file mode`,
+`deleted file mode`, `old mode`/`new mode`, `mode change`) must agree with
+the others: a side one line says has no file and another names, two names
+for one side, or two paths with no rename line are refused. So are paths
+with prefixes other than `a/` and `b/` (`diff.mnemonicPrefix`,
+`--src-prefix`) outside `--no-prefix`. Where the other lines name both
+sides, the `diff --git` line must split into exactly those two paths. In a
+git block a `/dev/null` side needs its `new file mode` or
+`deleted file mode` line, `old mode` and `new mode` come as a pair, and so
+do `rename from` and `rename to`. A git block may not turn a symbolic link
+into a file or back with `old mode`/`new mode` (git writes that as a
+deletion and a new file; leep's own `mode change` line still does it). A
+deletion whose hunk adds lines, a new file whose hunk takes lines away, and
+a binary deletion or new file with a non-empty part on the wrong side are
+refused. Text before the first block is
+skipped, except a git header line that says something (a mode, a rename,
+a new or deleted file, a similarity), which is refused; an `index` line
+there is skipped. A hunk not at its own line moves to where its text is
+only when that is the one other place it is; at more than one it is a
+conflict. A mode line that does not match the file on disk keeps the file
+as it is and says so, and a symbolic link that becomes a file (or back)
+needs the new content in the block. A patch of more than 8,000,000 lines is refused before it is read
 further. `leep diff` quotes a path with a control character, `"` or `\` in
 C style as git does (git also quotes bytes from 0x80 unless
 `core.quotePath` is off; leep writes them as they are, and reads both), and
 also quotes the paths of a `renamed:` line holding ` -> ` and of a rename
 whose `diff --git` line holds ` b/`. A `diff --git` line naming one path
-twice is a `git diff --no-prefix` block: its paths are taken whole, `b/x b/x`
-being the file `b/x`.
+twice is a `git diff --no-prefix` block: that one path is read whole, `b/x
+b/x` being the file `b/x`. A rename in such a block takes its paths from
+its `rename from`/`rename to` lines, which the `---`/`+++` lines must agree
+with.
 
 A patch is untrusted input. Its paths stay inside the working copy: an
 absolute path, `..`, `.leep` or `.git` is refused, and so is a path with a

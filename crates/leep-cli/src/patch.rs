@@ -61,6 +61,10 @@ pub struct FilePatch {
     no_prefix: bool,
     /// The block has a `diff --git` line.
     git: bool,
+    /// The `diff --git` line's two paths as written, and its line: where
+    /// other lines name both sides, it is checked against them as a whole
+    /// rather than split on its own ([`git_line_names`]).
+    git_line: Option<(String, usize)>,
     /// What each line of the block says about its two sides, held until
     /// the block is read and then checked against each other
     /// ([`settle_paths`]).
@@ -200,6 +204,31 @@ fn settle_paths(p: &mut FilePatch) -> Result<()> {
             _ => None,
         };
     }
+    // Where the other lines name both sides, the `diff --git` line must be
+    // those two paths, with `a/` and `b/` or (`--no-prefix`) without: it is
+    // checked whole, as a split of its own could read a path holding a
+    // space or starting `a/` or `b/` two ways. A side with no file is
+    // named after the other.
+    let both = match (&resolved, absent) {
+        ([Some(a), Some(b)], _) => Some((a.clone(), b.clone())),
+        ([Some(a), None], [false, true]) => Some((a.clone(), a.clone())),
+        ([None, Some(b)], [true, false]) => Some((b.clone(), b.clone())),
+        _ => None,
+    };
+    if let (Some((a, b)), Some((raw, line))) = (&both, &p.git_line) {
+        if !git_line_names(raw, a, b) {
+            return Err(bad(
+                *line,
+                format!(
+                    "the `diff --git` line does not name {a} and {b}, the paths the \
+                     block's other lines name"
+                ),
+            ));
+        }
+        p.old_path = (!absent[0]).then(|| a.clone());
+        p.new_path = (!absent[1]).then(|| b.clone());
+        return check_rename(p, &resolved);
+    }
     // `diff --git`'s names: a side's path, or, for a side with no file,
     // the other side's.
     for (k, old) in [(0, true), (1, false)] {
@@ -224,22 +253,7 @@ fn settle_paths(p: &mut FilePatch) -> Result<()> {
             }
         }
     }
-    if let [Some(a), Some(b)] = &resolved {
-        let renamed = p
-            .claims
-            .iter()
-            .any(|c| matches!(c.what, "rename from" | "rename to" | "renamed:"));
-        if a != b && !renamed {
-            return Err(bad(
-                p.line,
-                format!(
-                    "the block names two paths, {a} and {b}, and no rename: with prefixes \
-                     other than `a/` and `b/` (such as diff.mnemonicPrefix's) give the \
-                     patch with the default ones"
-                ),
-            ));
-        }
-    }
+    check_rename(p, &resolved)?;
     for (k, old) in [(0, true), (1, false)] {
         if !p.claims.is_empty() && !absent[k] && resolved[k].is_none() {
             return Err(bad(
@@ -258,6 +272,70 @@ fn settle_paths(p: &mut FilePatch) -> Result<()> {
         p.new_path = if absent[1] { None } else { n };
     }
     Ok(())
+}
+
+/// Two paths are one file renamed only when a line says so.
+fn check_rename(p: &FilePatch, resolved: &[Option<String>; 2]) -> Result<()> {
+    if let [Some(a), Some(b)] = resolved {
+        let renamed = p
+            .claims
+            .iter()
+            .any(|c| matches!(c.what, "rename from" | "rename to" | "renamed:"));
+        if a != b && !renamed {
+            return Err(bad(
+                p.line,
+                format!(
+                    "the block names two paths, {a} and {b}, and no rename: with prefixes \
+                     other than `a/` and `b/` (such as diff.mnemonicPrefix's) give the \
+                     patch with the default ones"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether a `diff --git` line (after `diff --git `) is the paths `a` and
+/// `b`, as git writes them: each quoted or not, with `a/` and `b/`, or
+/// both without (`--no-prefix`). Every split at a space is tried, so a path
+/// holding spaces, ` b/` or a leading `a/` is matched, never guessed.
+fn git_line_names(raw: &str, a: &str, b: &str) -> bool {
+    let fits = |x: &str, y: &str| {
+        [("a/", "b/"), ("", "")]
+            .iter()
+            .any(|(pa, pb)| x.strip_prefix(pa) == Some(a) && y.strip_prefix(pb) == Some(b))
+    };
+    let read = |half: &str| unquote(half).ok();
+    if let Some((x, y)) = split_quoted(raw) {
+        if let (Some(x), Some(y)) = (read(x), read(y)) {
+            if fits(&x, &y) {
+                return true;
+            }
+        }
+    }
+    raw.match_indices(' ').any(|(i, _)| {
+        let (x, y) = (&raw[..i], &raw[i + 1..]);
+        // An unquoted half is taken as written; a quoted one must be whole.
+        let x = if x.starts_with('"') {
+            if whole_quoted(x) {
+                read(x)
+            } else {
+                None
+            }
+        } else {
+            Some(x.to_string())
+        };
+        let y = if y.starts_with('"') {
+            if whole_quoted(y) {
+                read(y)
+            } else {
+                None
+            }
+        } else {
+            Some(y.to_string())
+        };
+        matches!((x, y), (Some(x), Some(y)) if fits(&x, &y))
+    })
 }
 
 /// A text hunk. Lines keep their line ending, so a last line without one
@@ -628,6 +706,7 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             // the same; `---`/`+++` or `rename` lines, when present, name
             // the paths, and a block they do not settle names none.
             out.last_mut().unwrap().git = true;
+            out.last_mut().unwrap().git_line = Some((rest.to_string(), n));
             if let Some((a, b)) = split_quoted(rest) {
                 // git quotes a path with a control character, `"` or `\\`;
                 // the same path twice is `--no-prefix`, as below.
@@ -1165,6 +1244,111 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
                 format!(
                     "the block for {} changes nothing: no hunk, binary part, mode \
                      change or rename",
+                    p.path()
+                ),
+            ));
+        }
+        // git writes a new or deleted file with its mode line; a `diff
+        // --git` block whose `/dev/null` has none is read two ways (git
+        // apply takes `/dev/null` as the path `dev/null`).
+        let says = |what: &str| p.claims.iter().any(|c| c.what == what);
+        if p.git && p.new_path.is_none() && !says("deleted file mode") {
+            return Err(bad(
+                p.line,
+                format!(
+                    "the block deletes {} with `/dev/null` but no `deleted file mode` line",
+                    p.path()
+                ),
+            ));
+        }
+        if p.git && p.old_path.is_none() && !says("new file mode") {
+            return Err(bad(
+                p.line,
+                format!(
+                    "the block adds {} with `/dev/null` but no `new file mode` line",
+                    p.path()
+                ),
+            ));
+        }
+        // git writes `old mode` and `new mode` together, and a file that
+        // becomes a symbolic link (or back) as a deletion and an addition.
+        for (one, other) in [("old mode", "new mode"), ("rename from", "rename to")] {
+            if p.git && says(one) != says(other) {
+                let (has, lacks) = if says(one) {
+                    (one, other)
+                } else {
+                    (other, one)
+                };
+                return Err(bad(
+                    p.line,
+                    format!("the block for {} has `{has}` without `{lacks}`", p.path()),
+                ));
+            }
+        }
+        // (leep writes it in one block, with its `mode change` line and the
+        // new content; that stays.)
+        let link = |k: Option<FileKind>| k.map(|k| k == FileKind::Symlink);
+        if p.git && says("old mode") && p.old_path.is_some() && p.new_path.is_some() {
+            if let (Some(a), Some(b)) = (link(p.old_kind), link(p.new_kind)) {
+                if a != b {
+                    return Err(bad(
+                        p.line,
+                        format!(
+                            "the block changes {} between a symbolic link and a file; git \
+                             writes that as a deletion and an addition",
+                            p.path()
+                        ),
+                    ));
+                }
+            }
+        }
+        // A side with no file has no lines: a deletion whose hunk writes
+        // lines, or a new file whose hunk takes some away, says two things.
+        let side = |old: bool| {
+            p.hunks
+                .iter()
+                .any(|h| !(if old { &h.old } else { &h.new }).is_empty())
+        };
+        // The same for a binary part: the side with no file is empty.
+        let empty = |h: Option<&BinaryHunk>| match h {
+            None => true,
+            Some(BinaryHunk::Literal(d)) => d.is_empty(),
+            Some(BinaryHunk::Delta(_)) => false,
+        };
+        if let Some(b) = &p.binary {
+            if p.new_path.is_none() && !empty(Some(&b.forward)) {
+                return Err(bad(
+                    p.line,
+                    format!(
+                        "the block deletes {}, but its binary part writes content",
+                        p.path()
+                    ),
+                ));
+            }
+            if p.old_path.is_none() && !empty(b.reverse.as_ref()) {
+                return Err(bad(
+                    p.line,
+                    format!(
+                        "the block adds {}, but its binary part says it had content",
+                        p.path()
+                    ),
+                ));
+            }
+        }
+        if p.new_path.is_none() && side(false) {
+            return Err(bad(
+                p.line,
+                format!(
+                    "the block deletes {}, but a hunk of it writes lines",
+                    p.path()
+                ),
+            ));
+        }
+        if p.old_path.is_none() && side(true) {
+            return Err(bad(
+                p.line,
+                format!(
+                    "the block adds {}, but a hunk of it takes lines away",
                     p.path()
                 ),
             ));
@@ -2300,7 +2484,7 @@ diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
             // Two names for one side.
             (
                 "diff --git a/x b/y\nrename from z\nrename to y\n",
-                "names the old file",
+                "does not name z and y",
             ),
             (
                 "diff --git a/a b/x\nrename from a\nrename to x\n--- a/a\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n",
@@ -2323,6 +2507,79 @@ diff --git a/g b/g\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-c\n+d\n";
             let e = err(text);
             assert!(e.contains(want), "{text}: {e}");
         }
+        // A side with no file has no lines.
+        let e = err("diff --git a/x b/x\ndeleted file mode 100644\n--- a/x\n+++ /dev/null\n@@ -1 +1 @@\n-a\n+b\n");
+        assert!(
+            e.contains("deletes x, but a hunk of it writes lines"),
+            "{e}"
+        );
+        let e = err("diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
+        assert!(
+            e.contains("adds x, but a hunk of it takes lines away"),
+            "{e}"
+        );
+        // git's pairs and its way of writing a type change.
+        let e = err("diff --git a/x b/x\nnew mode 120000\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
+        assert!(e.contains("`new mode` without `old mode`"), "{e}");
+        let e = err("diff --git a/f b/f\nrename from f\ndeleted file mode 100644\n--- a/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n");
+        assert!(e.contains("`rename from` without `rename to`"), "{e}");
+        let e = err("diff --git a/x b/x\nold mode 100644\nnew mode 120000\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
+        assert!(e.contains("between a symbolic link and a file"), "{e}");
+        // leep's own form of it reads.
+        let p = one("diff --git a/x b/x\nmode change x: symlink -> regular\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-t\n\\ No newline at end of file\n+b\n");
+        assert_eq!(p.new_kind, Some(FileKind::Regular));
+        // A deleted binary file's forward part is empty, a new one's
+        // reverse part too.
+        let deleted = format!(
+            "diff --git a/x b/x\ndeleted file mode 100644\nGIT binary patch\n{}{}",
+            literal_block(b"new"),
+            literal_block(b"old")
+        );
+        let e = err(&deleted);
+        assert!(
+            e.contains("deletes x, but its binary part writes content"),
+            "{e}"
+        );
+        let added = format!(
+            "diff --git a/x b/x\nnew file mode 100644\nGIT binary patch\n{}{}",
+            literal_block(b"new"),
+            literal_block(b"old")
+        );
+        let e = err(&added);
+        assert!(
+            e.contains("adds x, but its binary part says it had content"),
+            "{e}"
+        );
+        let ok = format!(
+            "diff --git a/x b/x\ndeleted file mode 100644\nGIT binary patch\n{}{}",
+            literal_block(b""),
+            literal_block(b"old")
+        );
+        assert_eq!(one(&ok).new_path, None);
+        // In a git block, `/dev/null` comes with its mode line.
+        let e = err("diff --git a/x b/x\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n");
+        assert!(e.contains("no `deleted file mode` line"), "{e}");
+        let e = err("diff --git a/x b/x\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+a\n");
+        assert!(e.contains("no `new file mode` line"), "{e}");
+        // A `--no-prefix` rename: the `diff --git` line is the two paths
+        // as the rename lines name them, though it splits two ways.
+        let p = one("diff --git x a/x\nsimilarity index 100%\nrename from x\nrename to a/x\n");
+        assert_eq!(
+            (p.old_path.as_deref(), p.new_path.as_deref()),
+            (Some("x"), Some("a/x"))
+        );
+        let p = one("diff --git dir/s p s p\nrename from dir/s p\nrename to s p\n--- dir/s p\t\n+++ s p\t\n@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(
+            (p.old_path.as_deref(), p.new_path.as_deref()),
+            (Some("dir/s p"), Some("s p"))
+        );
+        let p = one("diff --git \"\\303\\251\" b/y\nrename from \"\\303\\251\"\nrename to b/y\n");
+        assert_eq!(
+            (p.old_path.as_deref(), p.new_path.as_deref()),
+            (Some("é"), Some("b/y"))
+        );
+        assert!(git_line_names("a/x b/y", "x", "y") && git_line_names("x y", "x", "y"));
+        assert!(!git_line_names("i/x w/y", "x", "y") && !git_line_names("a/x y", "x", "y"));
         // What git writes for each still reads.
         let both = |p: &FilePatch| (p.old_path.clone(), p.new_path.clone());
         let p = one("diff --git a/x b/x\ndeleted file mode 100644\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n");
