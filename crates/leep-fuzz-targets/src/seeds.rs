@@ -521,6 +521,24 @@ fn rows(out: &mut Out) {
     }
     out.add("skiplist_row", "three", skip);
     out.add("skiplist_row", "empty", b"");
+
+    use leep_core::squash_of::{SquashHeld, SquashOf};
+    let of = SquashOf {
+        tip: id(1),
+        holds: vec![id(1), id(2)],
+    };
+    out.add("squash_rows", "squash-of", with_prefix(0, &of.encode()));
+    let held = SquashHeld::default()
+        .with(id(3))
+        .unwrap()
+        .with(id(2))
+        .unwrap();
+    out.add("squash_rows", "squash-held", with_prefix(1, &held.encode()));
+    out.add(
+        "squash_rows",
+        "squash-held-empty",
+        with_prefix(1, &SquashHeld::default().encode()),
+    );
 }
 
 fn api(out: &mut Out) {

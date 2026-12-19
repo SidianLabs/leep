@@ -168,6 +168,24 @@ Similarity is quadratic in the candidates, which is why it stops at 1000 x 1000
 pairs; a followed `log` pays it once per changeset that created the file, over
 that changeset's own deleted and added files only.
 
+## Squashes
+
+`cargo bench -p leep-derive --bench repo_ops -- squash/` times a squash of a
+review ref holding h changesets on a 1,000-file store: its create (the claim's
+check and the `squash-held-v1` appends, ADR 0129) and its land onto a head
+that moved, which makes a copy with the same rows. Each iteration starts with
+no `squash-held-v1` rows. In-memory stores, so a swap costs no round trip;
+the budget test `squash_budget` counts them: one batched read per 256 held
+ids and one compare-and-swap per held id, four at a time, in the create and
+again in the land. On Postgres that is about h / 4 round trips more for
+each.
+
+| h | create, without / with the appends | land, without / with |
+|---|---|---|
+| 1 | 258 us / 262 us | 442 us / 427 us |
+| 50 | 414 us / 446 us | 642 us / 720 us |
+| 500 | 1.56 ms / 2.00 ms | 2.68 ms / 3.36 ms |
+
 ## Code search
 
 `crates/leep-derive/benches/search.rs` compares an indexed search with a full
