@@ -149,8 +149,11 @@ async fn the_unreachable_report_reads_unstored_trees_past_the_caches() {
 #[test]
 fn under_no_changeset_call_sites_are_pinned() {
     const PINNED: &[(&str, usize)] = &[
-        // Deleted changesets' roots, kept until the backup fence.
-        ("gc.rs", 1),
+        // Deleted changesets' roots, kept until the backup fence; and the
+        // blob mark's roots computed without a row (`mark_roots`): their
+        // apply on a stored or empty base, and the walk of the tree it
+        // stored.
+        ("gc.rs", 3),
         // Trigram rows keyed by a tree, recomputed.
         ("integrity/repair.rs", 1),
         // Trigram rows and git tree ids keyed by a tree, checked.
