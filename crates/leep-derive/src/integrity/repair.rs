@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use leep_core::review_index::REVIEW_INDEX_KIND;
 use leep_core::{Changeset, ChangesetId, DeleteStep, Error, Hash, Result};
@@ -20,11 +21,12 @@ use super::kinds::{self, DropPolicy, KindClass};
 use super::problems::{damage_of, recoverable, Damage, Problem, ProblemLog, Progress, Ticker};
 use super::rows::{derive_kind, expected_blob_row, prepare, recompute, RowScan, PAGE};
 use super::shadow::{ShadowBlobs, ShadowMeta};
+use super::tree_rows::{self, OrderedTreeRows};
 use super::walk::{plan, Unreadable};
 use crate::derived::history_pack::same_part;
 use crate::derived::wavefront::{self, Dag, Preparer, Wave, Window, OUTSIDE};
 use crate::derived::{DerivedKind, HistoryTree};
-use crate::search::index::{same_keyframe, TreeRowMemo};
+use crate::search::index::same_keyframe;
 use crate::search::trigram::SATURATED_ROW;
 use crate::search::{
     BLOB_KEYFRAME_KIND as BLOB_KEYFRAMES, BLOB_KIND as BLOB_TRIGRAMS,
@@ -79,6 +81,10 @@ pub struct RederiveKindReport {
     /// in the search window, else left alone, as `verify` does.
     #[serde(default)]
     pub stale_patches: u64,
+    /// Tree filter rows only: roots whose rows could not be recomputed in
+    /// history order, left to the key-order scan.
+    #[serde(default)]
+    pub roots_left_to_key_order: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -128,6 +134,9 @@ struct Rederive<'a> {
     unreadable: u64,
     /// The search window, for filter patches on a keyframe no longer stored.
     live: super::LazyLive,
+    /// Every readable changeset's root, parents first: the order tree
+    /// filter rows are checked in ([`OrderedTreeRows`]).
+    tree_roots: Option<Arc<Vec<(ChangesetId, Hash)>>>,
 }
 
 /// Recompute derived rows and write the ones that are missing or wrong.
@@ -193,6 +202,7 @@ async fn rederive_leased(
         visited: 0,
         unreadable: 0,
         live: super::LazyLive::default(),
+        tree_roots: None,
     };
     let mut notes = Vec::new();
     let verb = if opts.dry_run {
@@ -384,71 +394,171 @@ impl Rederive<'_> {
         Ok(())
     }
 
-    /// Rows are compared by the filter they stand for (ADR 0094); one that
-    /// differs is rewritten whole.
-    async fn tree_trigrams(&mut self, kind: &'static str) -> Result<()> {
+    /// Every readable changeset's root tree, parents first, read once for
+    /// both kinds of tree rows. A changeset whose root cannot be read is
+    /// left out: its nodes' rows are the key-order scan's.
+    async fn roots_in_history_order(&mut self) -> Result<Arc<Vec<(ChangesetId, Hash)>>> {
+        if let Some(roots) = &self.tree_roots {
+            return Ok(roots.clone());
+        }
+        /// Unreadable changesets are the per-changeset pass's to report.
+        struct Ignore;
+        #[async_trait]
+        impl Unreadable for Ignore {
+            async fn broken(
+                &mut self,
+                _: ChangesetId,
+                _: Option<ChangesetId>,
+                _: Damage,
+                _: String,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
         let meta = self.real.meta().clone();
-        let mut scan = RowScan::of(self.real, kind, true, 0).await?;
-        let mut memo = TreeRowMemo::new();
-        while let Some(page) = scan.next(&*meta).await? {
-            for (key, value) in page {
-                self.report(kind).examined += 1;
-                // Keyed by a tree, not a changeset: a node the caches lost
-                // is derived only if the climb through the caches finds a
-                // holder; else the row is counted as skipped.
-                let recompute = self.compute.recompute_tree_row(key, &mut memo);
-                let expected = match Repo::under_no_changeset(recompute).await {
-                    Ok(v) => v,
-                    Err(e) if recoverable(&e) => {
-                        self.report(kind).skipped += 1;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-                self.clear_shadow();
-                let same = if kind == TREE_KEYFRAMES {
-                    same_keyframe(&value, &expected)
-                } else {
-                    match self.real.same_filter_unless_gone(&value, &expected).await? {
-                        Some(same) => same,
-                        // As `verify`: wrong only where a search may still
-                        // want it.
-                        None => {
-                            self.report(kind).stale_patches += 1;
-                            if !self.live.live(self.real, &key).await? {
-                                self.report(kind).skipped += 1;
-                                continue;
-                            }
-                            false
-                        }
-                    }
-                };
-                if same {
-                    self.report(kind).matched += 1;
-                } else if kind == TREE_KEYFRAMES && expected[..] == [SATURATED_ROW] {
-                    // A keyframe is always whole, and this tree's filter is
-                    // saturated: no keyframe is right. The patches on it no
-                    // longer match their trees and are rewritten whole by
-                    // the tree-trigrams-v2 pass that follows.
-                    self.report(kind).failed += 1;
-                    self.log.push(
-                        Problem::new(
-                            "derived",
-                            "rederive_failed",
-                            format!(
-                                "the {kind} row of {key} is wrong, and its tree's filter is \
-                                 saturated, which a keyframe cannot hold; it was left as it is"
-                            ),
-                        )
-                        .kind(kind)
-                        .key(&key),
-                    );
-                } else {
-                    self.report(kind).overwritten += 1;
-                    self.write(kind, &key, expected).await?;
-                }
+        let mut starts = Vec::new();
+        let mut after = None;
+        loop {
+            let page = meta.list_changesets(after, PAGE).await?;
+            let Some(last) = page.last().copied() else {
+                break;
+            };
+            after = Some(last);
+            starts.extend(page);
+        }
+        let dag = plan(&*meta, &starts, &mut Ignore).await?;
+        let mut roots = Vec::with_capacity(dag.len());
+        for i in 0..dag.len() {
+            let id = dag.id(i);
+            match Repo::under(&[id], Box::pin(self.compute.root_tree(id))).await {
+                Ok(root) => roots.push((id, root)),
+                Err(e) if recoverable(&e) => {}
+                Err(e) => return Err(e),
             }
             self.tick();
+        }
+        let roots = Arc::new(roots);
+        self.tree_roots = Some(roots.clone());
+        Ok(roots)
+    }
+
+    /// Rows are compared by the filter they stand for (ADR 0094); one that
+    /// differs is rewritten whole. The rows of the trees changesets reach
+    /// are compared root by root in history order first, each node once
+    /// ([`OrderedTreeRows`]); the key-order scan does the rest.
+    async fn tree_trigrams(&mut self, kind: &'static str) -> Result<()> {
+        let meta = self.real.meta().clone();
+        let mut ordered = OrderedTreeRows::new(&self.compute);
+        if tree_rows::passes().0 {
+            let roots = self.roots_in_history_order().await?;
+            for chunk in roots.chunks(PAGE) {
+                // Rows derive from a root down: a root with no row of
+                // either kind has none below it worth a walk.
+                let hashes: Vec<Hash> = chunk.iter().map(|(_, root)| *root).collect();
+                let keyframes = meta.get_derived_many(TREE_KEYFRAMES, &hashes).await?;
+                let patches = meta.get_derived_many(TREE_TRIGRAMS, &hashes).await?;
+                for (i, &(id, root)) in chunk.iter().enumerate() {
+                    if keyframes[i].is_none() && patches[i].is_none() {
+                        continue;
+                    }
+                    let fresh = match ordered.below(&self.compute, id, root).await {
+                        Ok(fresh) => fresh,
+                        // Left to the key-order scan, which counts it.
+                        Err(e) if recoverable(&e) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    self.clear_shadow();
+                    let keys: Vec<Hash> = fresh.iter().map(|(key, _)| *key).collect();
+                    let values = meta.get_derived_many(kind, &keys).await?;
+                    for ((key, expected), value) in fresh.into_iter().zip(values) {
+                        if let Some(value) = value {
+                            ordered.compared(kind, key);
+                            self.report(kind).examined += 1;
+                            self.repair_tree_row(kind, key, value, expected).await?;
+                        }
+                    }
+                    self.tick();
+                }
+            }
+        }
+        self.report(kind).roots_left_to_key_order += ordered.roots_left;
+        if tree_rows::passes().1 {
+            let mut scan = RowScan::of(self.real, kind, true, 0).await?;
+            while let Some(page) = scan.next(&*meta).await? {
+                for (key, value) in page {
+                    if ordered.was_compared(kind, &key) {
+                        continue;
+                    }
+                    self.report(kind).examined += 1;
+                    // Keyed by a tree, not a changeset: a node the caches
+                    // lost is derived only if the climb through the caches
+                    // finds a holder; else the row is counted as skipped.
+                    let recompute = self.compute.recompute_tree_row(key, &mut ordered.memo);
+                    let expected = match Repo::under_no_changeset(recompute).await {
+                        Ok(v) => v,
+                        Err(e) if recoverable(&e) => {
+                            self.report(kind).skipped += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    self.clear_shadow();
+                    self.repair_tree_row(kind, key, value, expected).await?;
+                }
+                self.tick();
+            }
+        }
+        Ok(())
+    }
+
+    /// The tree filter row `value` of `key` against `expected`, the whole
+    /// row recomputed: rewritten if it stands for another filter.
+    async fn repair_tree_row(
+        &mut self,
+        kind: &'static str,
+        key: Hash,
+        value: Bytes,
+        expected: Bytes,
+    ) -> Result<()> {
+        let same = if kind == TREE_KEYFRAMES {
+            same_keyframe(&value, &expected)
+        } else {
+            match self.real.same_filter_unless_gone(&value, &expected).await? {
+                Some(same) => same,
+                // As `verify`: wrong only where a search may still want it.
+                None => {
+                    self.report(kind).stale_patches += 1;
+                    if !self.live.live(self.real, &key).await? {
+                        self.report(kind).skipped += 1;
+                        return Ok(());
+                    }
+                    false
+                }
+            }
+        };
+        if same {
+            self.report(kind).matched += 1;
+        } else if kind == TREE_KEYFRAMES && expected[..] == [SATURATED_ROW] {
+            // A keyframe is always whole, and this tree's filter is
+            // saturated: no keyframe is right. The patches on it no longer
+            // match their trees and are rewritten whole by the
+            // tree-trigrams-v2 pass that follows.
+            self.report(kind).failed += 1;
+            self.log.push(
+                Problem::new(
+                    "derived",
+                    "rederive_failed",
+                    format!(
+                        "the {kind} row of {key} is wrong, and its tree's filter is \
+                         saturated, which a keyframe cannot hold; it was left as it is"
+                    ),
+                )
+                .kind(kind)
+                .key(&key),
+            );
+        } else {
+            self.report(kind).overwritten += 1;
+            self.write(kind, &key, expected).await?;
         }
         Ok(())
     }

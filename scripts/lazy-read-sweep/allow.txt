@@ -81,7 +81,7 @@ P  <leep_derive::derived::history_tree::Cursor>::preload
 0  <leep_derive::repo::Repo>::content_live_of   # read_owned: under none first, then a miss again under the head that reached it
 0  <leep_derive::repo::Repo>::add_heads   # read_owned, as content_live_of
 0  <leep_derive::repo::Repo>::backfill   # read_owned, as content_live_of
-0  <leep_derive::repo::Repo>::recompute_tree_row   # verify and repair: under none, rows keyed by a tree; search and bounded-scan test helpers call it directly
+0  <leep_derive::repo::Repo>::recompute_tree_rows   # verify and repair: under none, rows keyed by a tree; search and bounded-scan test helpers call it directly
 0  <leep_derive::repo::Repo>::expected_git_tree_id   # verify: under none, rows keyed by a tree
 
 # Test helpers that read with no scope.
@@ -106,5 +106,6 @@ T  segments_filter_closure::dir
 T  leep_derive::search::tests::unknown_path_through_a_file_is_empty
 T  leep_derive::search::retention_tests::a_filter_missing_below_a_stored_one_is_derived_after_an_expiry
 T  leep_derive::integrity::tests::first_dir
+T  leep_derive::integrity::tests::dir_of
 T  leep_derive::gc::tests::the_closure_oracle_rejects_a_record_that_is_not_closed
 T  leep_derive::gc::tests::a_damaged_mark_row_still_keeps_its_object
