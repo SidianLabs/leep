@@ -49,6 +49,7 @@ impl DryRunMeta {
     }
 
     /// How many rows the dry run held back instead of storing.
+    #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
         self.rows.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -439,6 +440,7 @@ impl DryRunBlobs {
     }
 
     /// How many blobs the dry run held back instead of storing.
+    #[cfg(test)]
     pub(crate) fn count(&self) -> usize {
         self.blobs.lock().unwrap_or_else(|e| e.into_inner()).len()
     }

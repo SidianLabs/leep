@@ -945,11 +945,7 @@ mod tests {
         let before = snapshot(&r).await;
 
         let rep = report(&r, &opts()).await.unwrap();
-        assert_eq!(
-            snapshot(&r).await,
-            before,
-            "the report writes nothing"
-        );
+        assert_eq!(snapshot(&r).await, before, "the report writes nothing");
         assert_eq!(rep.changesets, 5); // base, one, two, two's copy, wip
         assert_eq!(rep.lands, 2);
         assert_eq!(rep.rebased_links, 1);
@@ -976,7 +972,7 @@ mod tests {
     async fn the_report_stores_nothing_where_it_derives() {
         use crate::derived::{DerivedKind, RootTree};
         use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
-        use leep_core::BlobStore;
+        use leep_core::{BlobStore, MetaStore};
         let blobs = std::sync::Arc::new(MemoryBlobStore::new());
         let meta = std::sync::Arc::new(MemoryMetaStore::new());
         let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(true);
