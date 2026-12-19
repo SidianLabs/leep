@@ -1625,77 +1625,30 @@ impl<'a> Writes<'a> {
 pub(crate) struct TreeRowMemo {
     trees: RowMemo,
     runs: RowMemo,
-    /// Tree nodes read to recompute rows the memo did not hold.
-    pub frames: u64,
 }
 
 impl TreeRowMemo {
     pub fn new() -> Self {
         Self::default()
     }
-
-    /// A memo whose budget follows `repo`'s cache budget, so a smaller
-    /// budget (`--cache-budget`, or a test) holds fewer rows.
-    pub(crate) fn for_repo(repo: &Repo) -> Self {
-        let budget = crate::repo::CacheScale::new(repo.cache_budget).of(MEMO_BUDGET);
-        TreeRowMemo {
-            trees: RowMemo::with_budget(budget),
-            runs: RowMemo::with_budget(budget),
-            frames: 0,
-        }
-    }
-
-    /// Times either memo outgrew its budget and was emptied.
-    pub fn clears(&self) -> u64 {
-        self.trees.clears + self.runs.clears
-    }
 }
 
-/// Filter rows by hash, in two generations of half the budget each: when
-/// the newer is full it becomes the older and the older is dropped, and a
-/// row read from the older moves to the newer. The rows a walk keeps using
-/// (the directories that did not change) stay; a row dropped is computed
-/// again, which costs time and not correctness.
+/// Filter rows by hash. Cleared when it outgrows its budget; a row is then
+/// computed again, which costs time and not correctness.
 #[derive(Default)]
 struct RowMemo {
     rows: std::collections::HashMap<Hash, Bytes>,
-    older: std::collections::HashMap<Hash, Bytes>,
     bytes: usize,
-    clears: u64,
-    /// Zero for [`MEMO_BUDGET`].
-    budget: usize,
 }
 
 /// Bytes of filters each memo holds: a few hundred dense 64 KiB ones.
 const MEMO_BUDGET: usize = 32 << 20;
 
 impl RowMemo {
-    fn with_budget(budget: usize) -> Self {
-        RowMemo {
-            budget: budget.max(1),
-            ..RowMemo::default()
-        }
-    }
-
-    fn get(&mut self, key: &Hash) -> Option<Bytes> {
-        if let Some(row) = self.rows.get(key) {
-            return Some(row.clone());
-        }
-        let row = self.older.remove(key)?;
-        self.insert(*key, row.clone());
-        Some(row)
-    }
-
     fn insert(&mut self, key: Hash, row: Bytes) {
-        let budget = if self.budget == 0 {
-            MEMO_BUDGET
-        } else {
-            self.budget
-        };
-        if self.bytes + row.len() > budget / 2 {
-            self.older = std::mem::take(&mut self.rows);
+        if self.bytes + row.len() > MEMO_BUDGET {
+            self.rows.clear();
             self.bytes = 0;
-            self.clears += 1;
         }
         self.bytes += row.len();
         self.rows.insert(key, row);
@@ -1740,32 +1693,18 @@ impl Repo {
         root: Hash,
         memo: &mut TreeRowMemo,
     ) -> Result<Bytes> {
-        self.recompute_tree_rows(root, memo, &mut Vec::new()).await
-    }
-
-    /// [`Repo::recompute_tree_row`], also pushing to `fresh` the row of
-    /// every node it computed rather than took from `memo`, the root's
-    /// last: a caller that checks each of them checks every node of a
-    /// history once if it goes through the roots in history order.
-    pub(crate) async fn recompute_tree_rows(
-        &self,
-        root: Hash,
-        memo: &mut TreeRowMemo,
-        fresh: &mut Vec<(Hash, Bytes)>,
-    ) -> Result<Bytes> {
-        if let Some(row) = memo.trees.get(&root) {
-            return Ok(row);
+        if let Some(row) = memo.trees.rows.get(&root) {
+            return Ok(row.clone());
         }
         let c = Counters::default();
-        memo.frames += 1;
         let mut stack = vec![self.frame(root).await?];
         loop {
             let top = stack.last_mut().expect("stack is non-empty");
             let mut missing = None;
             for (_, entry) in top.entries.by_ref() {
                 match entry {
-                    TreeEntry::Dir { tree } => match memo.trees.get(&tree) {
-                        Some(row) => top.union.or_row(&row, None)?,
+                    TreeEntry::Dir { tree } => match memo.trees.rows.get(&tree) {
+                        Some(row) => top.union.or_row(row, None)?,
                         None => {
                             missing = Some(tree);
                             break;
@@ -1780,7 +1719,6 @@ impl Repo {
                 }
             }
             if let Some(tree) = missing {
-                memo.frames += 1;
                 stack.push(self.frame(tree).await?);
                 continue;
             }
@@ -1788,8 +1726,8 @@ impl Repo {
             let files = std::mem::take(&mut done.files);
             let mut missing = Vec::new();
             for (key, run) in file_runs(&files) {
-                match memo.runs.get(&key) {
-                    Some(row) => done.union.or_row(&row, None)?,
+                match memo.runs.rows.get(&key) {
+                    Some(row) => done.union.or_row(row, None)?,
                     None => missing.push((key, run)),
                 }
             }
@@ -1810,7 +1748,6 @@ impl Repo {
             }
             let row = Bytes::from(row_of(done.union.finish().as_ref()));
             memo.trees.insert(done.hash, row.clone());
-            fresh.push((done.hash, row.clone()));
             match stack.last_mut() {
                 Some(parent) => parent.union.or_row(&row, None)?,
                 None => return Ok(row),
