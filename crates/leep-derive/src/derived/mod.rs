@@ -5,7 +5,7 @@
 //! each under `(kind, changeset id)` in the `MetaStore`.
 
 mod chain_walk;
-mod generation;
+pub(crate) mod generation;
 pub mod history_pack;
 mod history_tree;
 mod last_merge;
@@ -96,6 +96,15 @@ pub trait DerivedKind: Send + Sync + 'static {
     /// Whether a derivation of this kind keeps the skiplist rows its
     /// ancestry queries read until it ends (see `ancestry::SKIPLIST_READS`).
     const KEEP_SKIPLIST_READS: bool = false;
+
+    /// Check the stored `value` of `parent`, a parent outside the range
+    /// being derived, before a child is derived from it: a value that
+    /// decodes but is wrong would go into every row derived after it. A
+    /// kind whose rule can be checked against the parent's own parents
+    /// cheaply does so; the rest trust the row, as before.
+    async fn check_input(_repo: &Repo, _parent: ChangesetId, _value: &Bytes) -> Result<()> {
+        Ok(())
+    }
 }
 
 tokio::task_local! {
@@ -582,10 +591,14 @@ impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
             for (p, v) in cs.parents.iter().zip(known) {
                 pv.push(match v {
                     Some(v) => v,
-                    None => meta
-                        .get_derived(K::NAME, &p.0)
-                        .await?
-                        .ok_or_else(|| outside_parent_missing(K::NAME, *p, id))?,
+                    None => {
+                        let v = meta
+                            .get_derived(K::NAME, &p.0)
+                            .await?
+                            .ok_or_else(|| outside_parent_missing(K::NAME, *p, id))?;
+                        K::check_input(&repo, *p, &v).await?;
+                        v
+                    }
                 });
             }
             let started = std::time::Instant::now();
