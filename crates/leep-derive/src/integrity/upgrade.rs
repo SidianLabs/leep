@@ -179,7 +179,7 @@ fn current_kinds() -> impl Iterator<Item = &'static KindInfo> {
 
 fn companions(info: &KindInfo) -> &'static [&'static str] {
     match info.drop {
-        DropPolicy::Allowed { also } => also,
+        DropPolicy::Allowed { also, .. } => also,
         DropPolicy::Refused(_) => &[],
     }
 }
@@ -317,7 +317,7 @@ impl UpgradePlan {
         }
         self.retired.clear();
         for info in kinds::retired() {
-            let DropPolicy::Allowed { also } = info.drop else {
+            let DropPolicy::Allowed { also, .. } = info.drop else {
                 continue;
             };
             let mut rows = BTreeMap::new();

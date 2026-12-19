@@ -37,7 +37,8 @@ per 10,000-row batch with autovacuum running: about 5.5 hours.
    progress. `delete_derived_kind` becomes a provided method looping over
    steps. `repair drop` puts all the kinds it drops (a kind and its `also`
    kinds) in one delete and prints rows, rate, position and an ETA every
-   ten seconds.
+   ten seconds. Kinds that vouch for those rows (a kind's `first`, such as
+   ADR 0128's marker) go before, in a delete of their own.
 3. The database backends plan on the first step. If the kinds hold at least
    one row per four pages (rowids in SQLite), they **walk the table in
    physical order**: each statement deletes the rows of the kinds in a range
