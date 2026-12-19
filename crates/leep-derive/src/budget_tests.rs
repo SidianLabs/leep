@@ -74,6 +74,17 @@ const BUDGETS: &[Limit] = &[
     Limit::fixed("land among copies", "warm meta calls", 21),
     Limit::fixed("land among copies", "warm rebased-origin calls", 3),
     Limit::fixed("land among copies", "warm changesets read", 4),
+    // A squash holding h changesets (ADR 0129, amendment of 2026-12-19):
+    // one batched read of their squash-held-v1 rows (256 keys a read), then
+    // one swap each, four at a time: unlike a plain create, a squash's
+    // create asks the shared pool for four connections. Its land copy, in
+    // the land batch's flush, the same, within the land lane's four.
+    Limit::linear("squash", "squash-held swaps", 0, 1),
+    Limit::linear("squash", "squash-held reads", 0, 1),
+    Limit::fixed("squash", "meta in flight", 4),
+    Limit::linear("squash", "land squash-held swaps", 0, 1),
+    Limit::linear("squash", "land squash-held reads", 0, 1),
+    Limit::fixed("squash", "land lane in flight", 4),
     // The first 100 entries of a log without a path (ADR 0030): changesets
     // and their summary rows a page at a time.
     Limit::fixed("log 100", "meta calls", 26),
@@ -385,6 +396,74 @@ async fn land_among_copies_budget() {
         usages.push_str(&format!("k = {k}, cold:\n{cold}k = {k}, warm:\n{warm}"));
     }
     budget_check("land among copies", &measured, &usages);
+}
+
+/// A squash of a review ref of `h` changesets made on `main`'s head, on a
+/// new process, then its land onto `main` moved by one change, which
+/// rebases it into a copy with the same row: what each asked of the
+/// stores.
+async fn squash_and_land(h: usize) -> (Usage, Usage) {
+    let (r, blobs, meta) = plain();
+    build(&r, &[]).await;
+    let base = long_history(&r, 64, 0).await;
+    let mut tip = base;
+    let mut files = BTreeMap::new();
+    for i in 0..h {
+        let (path, body) = (format!("s/{i}"), format!("{i}\n"));
+        let content = r.put_blob(Bytes::from(body.clone())).await.unwrap();
+        files.extend(one_file(&path, content, body.len()));
+        tip = make(&r, &[tip], &[(path, Some(body))], &format!("t{i}")).await;
+    }
+    let other = make(&r, &[base], &[("o".into(), Some("o\n".into()))], "o").await;
+    r.land(other, "main").await.unwrap();
+    let (fresh, b) = counted(blobs, meta);
+    b.start();
+    let (s, row) = fresh
+        .create_squash(changeset(base, files), tip, None)
+        .await
+        .unwrap();
+    let create = b.stop();
+    assert_eq!(row.unwrap().holds.len(), h);
+    b.start();
+    let landed = fresh.land(s, "main").await.unwrap();
+    let land = b.stop();
+    assert!(matches!(landed, LandResponse::Landed { rebased: true, .. }));
+    (create, land)
+}
+
+#[tokio::test]
+async fn squash_budget() {
+    use leep_core::squash_of::SQUASH_HELD_KIND;
+    let mut measured = Vec::new();
+    let mut usages = String::new();
+    for h in [1u64, 50, 500] {
+        let (create, land) = squash_and_land(h as usize).await;
+        // Reads are counted per batch of 256 keys, swaps per held id.
+        let batches = h.div_ceil(256);
+        let names = [
+            ("squash-held swaps", "squash-held reads", &create),
+            ("land squash-held swaps", "land squash-held reads", &land),
+        ];
+        for (swaps_name, reads_name, u) in names {
+            let swaps = u.calls("meta.cas_derived");
+            let reads = u.kind_calls(SQUASH_HELD_KIND) - swaps;
+            measured.push((swaps_name, h, swaps));
+            measured.push((reads_name, batches, reads));
+        }
+        if h < 500 {
+            usages.push_str(&format!("h = {h}, create:\n{create}h = {h}, land:\n{land}"));
+            continue;
+        }
+        // The most at once, where every round of swaps is full.
+        measured.push(("meta in flight", 0, create.meta_in_flight as u64));
+        measured.push((
+            "land lane in flight",
+            0,
+            land.lane_in_flight(Lane::Land) as u64,
+        ));
+        usages.push_str(&format!("h = {h}, create:\n{create}h = {h}, land:\n{land}"));
+    }
+    budget_check("squash", &measured, &usages);
 }
 
 #[tokio::test]

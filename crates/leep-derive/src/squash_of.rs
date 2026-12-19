@@ -5,7 +5,10 @@
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use bytes::Bytes;
-use leep_core::squash_of::{SquashOf, MAX_SQUASH_HOLDS, SQUASH_OF_KIND};
+use leep_core::squash_of::{
+    squash_held_complete_key, SquashHeld, SquashOf, MAX_SQUASH_HOLDS, SQUASH_HELD_COMPLETE_KIND,
+    SQUASH_HELD_KIND, SQUASH_OF_KIND,
+};
 use leep_core::{Changeset, ChangesetId, DerivedRow, Error, Result};
 
 use crate::changeset_gc::RescueBy;
@@ -190,6 +193,151 @@ impl<'a> StackSquashes<'a> {
             }
         }
         Some(rows)
+    }
+}
+
+/// How many `squash-held-v1` swaps one squash's write runs at once: each
+/// is a round trip on its own key, and a squash holds up to
+/// [`MAX_SQUASH_HOLDS`]. Four is the land pool's default size (ADR 0067),
+/// so a land batch's flush never asks its lane for more than it has.
+const HELD_APPENDS_AT_ONCE: usize = 4;
+
+impl Repo {
+    /// Add each squash among `rows` (its `squash-of-v1` row, paired with its
+    /// id) to the `squash-held-v1` row of every changeset the row names
+    /// (ADR 0129, "The reverse row"). Runs before the write that stores the
+    /// squash, against the store itself, so a squash is never visible
+    /// without its entries; a write that then fails leaves entries naming a
+    /// squash that is not stored, which readers skip.
+    pub(crate) async fn append_squash_held(
+        &self,
+        rows: Vec<(ChangesetId, DerivedRow)>,
+    ) -> Result<()> {
+        for (squash, row) in rows {
+            if row.kind != SQUASH_OF_KIND {
+                continue;
+            }
+            let Ok(of) = SquashOf::decode(&row.value) else {
+                continue;
+            };
+            self.append_held_by(squash, of.holds).await?;
+        }
+        Ok(())
+    }
+
+    /// Add `squash` to the `squash-held-v1` rows of `holds`: one batched
+    /// read, then a compare-and-swap per row that lacks it, several at once.
+    /// A row that does not decode is replaced, as if empty, and one out of
+    /// order is put in order, so the backfill run again mends both.
+    async fn append_held_by(&self, squash: ChangesetId, holds: Vec<ChangesetId>) -> Result<()> {
+        let mut todo: Vec<(ChangesetId, Option<Bytes>)> = Vec::new();
+        for ids in holds.chunks(crate::prefetch::MAX_BATCH) {
+            let keys: Vec<_> = ids.iter().map(|c| c.0).collect();
+            let got = self
+                .meta()
+                .get_derived_many(SQUASH_HELD_KIND, &keys)
+                .await?;
+            for (&id, now) in ids.iter().zip(got) {
+                let listed = now
+                    .as_deref()
+                    .and_then(|b| SquashHeld::decode(b).ok())
+                    .is_some_and(|h| h.is_ordered() && h.squashes.binary_search(&squash).is_ok());
+                if !listed {
+                    todo.push((id, now));
+                }
+            }
+        }
+        metrics::counter!("leep_squash_held_appends_total").increment(todo.len() as u64);
+        for part in todo.chunks(HELD_APPENDS_AT_ONCE) {
+            let swaps = part
+                .iter()
+                .map(|(id, now)| Box::pin(self.append_one(squash, *id, now.clone())));
+            futures_util::future::try_join_all(swaps).await?;
+        }
+        Ok(())
+    }
+
+    /// Whether every `squash-of-v1` row has its `squash-held-v1` entries
+    /// (the backfill's marker). Merges read no such row until it is set.
+    pub async fn squash_held_complete(&self) -> Result<bool> {
+        Ok(self
+            .meta()
+            .get_derived(SQUASH_HELD_COMPLETE_KIND, &squash_held_complete_key())
+            .await?
+            .is_some())
+    }
+
+    /// Give every stored `squash-of-v1` row its `squash-held-v1` entries,
+    /// then set the marker (`leep-server index-squash-holds`). Rows are
+    /// paged, so a store of any size is covered; running it again appends
+    /// nothing. Answers the squashes and held ids it went through.
+    pub async fn index_squash_holds(&self) -> Result<(u64, u64)> {
+        let (mut squashes, mut held) = (0u64, 0u64);
+        let mut after = None;
+        loop {
+            let page = self
+                .meta()
+                .list_derived(SQUASH_OF_KIND, after, crate::prefetch::MAX_BATCH)
+                .await?;
+            let Some((last, _)) = page.last() else { break };
+            after = Some(*last);
+            for (key, value) in page {
+                // verify reports a row that does not decode; it names nothing.
+                let Ok(row) = SquashOf::decode(&value) else {
+                    continue;
+                };
+                squashes += 1;
+                held += row.holds.len() as u64;
+                self.append_held_by(ChangesetId(key), row.holds).await?;
+            }
+        }
+        self.meta()
+            .put_derived(
+                SQUASH_HELD_COMPLETE_KIND,
+                &squash_held_complete_key(),
+                Bytes::from_static(b"complete"),
+            )
+            .await?;
+        Ok((squashes, held))
+    }
+
+    /// Take the marker away: merges stop reading `squash-held-v1` rows.
+    pub async fn unmark_squash_held(&self) -> Result<()> {
+        self.meta()
+            .delete_derived_keys(&[SQUASH_HELD_COMPLETE_KIND], &[squash_held_complete_key()])
+            .await?;
+        Ok(())
+    }
+
+    async fn append_one(
+        &self,
+        squash: ChangesetId,
+        id: ChangesetId,
+        mut now: Option<Bytes>,
+    ) -> Result<()> {
+        loop {
+            let mut held = now
+                .as_deref()
+                .and_then(|b| SquashHeld::decode(b).ok())
+                .unwrap_or_default();
+            if !held.is_ordered() {
+                held.squashes.sort();
+                held.squashes.dedup();
+            }
+            let next = held.with(squash).unwrap_or(held).encode();
+            if now.as_deref() == Some(&next[..]) {
+                return Ok(());
+            }
+            let swapped = self
+                .meta()
+                .cas_derived(SQUASH_HELD_KIND, &id.0, now.as_deref(), next.into())
+                .await?;
+            if swapped {
+                return Ok(());
+            }
+            metrics::counter!("leep_squash_held_append_retries_total").increment(1);
+            now = self.meta().get_derived(SQUASH_HELD_KIND, &id.0).await?;
+        }
     }
 }
 

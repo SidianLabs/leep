@@ -784,6 +784,25 @@ async fn a_rebased_squash_keeps_its_row_under_faults() {
             row,
             "seed {seed}: the landed copy holds what the squash holds"
         );
+        // The reverse entries are written before the copy is, so a fault
+        // between the two can leave only an extra, stale one.
+        for id in [t1, t2] {
+            let held = w
+                .meta
+                .get_derived(leep_core::squash_of::SQUASH_HELD_KIND, &id.0)
+                .await
+                .unwrap()
+                .map(|b| {
+                    leep_core::squash_of::SquashHeld::decode(&b)
+                        .unwrap()
+                        .squashes
+                })
+                .unwrap_or_default();
+            assert!(
+                held.contains(&s) && held.contains(&copy),
+                "seed {seed}: {id} names the squash and its copy: {held:?}"
+            );
+        }
         assert_ref_sound(seed, c, "main").await;
         assert_ref_log_replays(seed, &*w.meta).await;
     }

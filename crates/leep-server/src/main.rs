@@ -21,6 +21,7 @@ use tracing_subscriber::EnvFilter;
 
 mod backup_cli;
 mod index_reviews_cli;
+mod index_squash_holds_cli;
 mod repack_cli;
 mod repair;
 mod sweep_cli;
@@ -1057,6 +1058,14 @@ enum Cmd {
     /// feature and guard as before this run); 2 could not run. After 1 or 2:
     /// run it again, or --undo.
     IndexReviews(index_reviews_cli::IndexReviewsArgs),
+    /// Give every stored squash its `squash-held-v1` entries, so merges
+    /// find a squash from the side that holds what it squashed (ADR 0129;
+    /// uses --meta and --blobs). Once, after every server is upgraded; safe
+    /// beside servers of this version, and safe to repeat. A squash an
+    /// older server stores later lacks its entries, which `verify` reports;
+    /// run it again then. Exit status 0 done; 2 could not run (run it
+    /// again). --undo stops merges reading the rows.
+    IndexSquashHolds(index_squash_holds_cli::IndexSquashHoldsArgs),
 }
 
 #[derive(Subcommand, Clone, Copy)]
@@ -2018,7 +2027,8 @@ fn run_command(cmd: Cmd) -> anyhow::Result<()> {
         | Cmd::Restore(_)
         | Cmd::BackupVerify(_)
         | Cmd::UpgradeIndex(_)
-        | Cmd::IndexReviews(_) => {
+        | Cmd::IndexReviews(_)
+        | Cmd::IndexSquashHolds(_) => {
             unreachable!("handled in main")
         }
         Cmd::GenSigningKey { file } => {
@@ -2280,7 +2290,8 @@ fn check_settings(args: &Args) -> anyhow::Result<()> {
             | Cmd::Repair(_)
             | Cmd::Backup(_)
             | Cmd::UpgradeIndex(_)
-            | Cmd::IndexReviews(_),
+            | Cmd::IndexReviews(_)
+            | Cmd::IndexSquashHolds(_),
         ) => true,
     };
     let meta = args.default_stores.meta && !std::path::Path::new("./leep-data/meta.db").exists();
@@ -2368,6 +2379,7 @@ async fn run() -> anyhow::Result<()> {
                 | Cmd::BackupVerify(_)
                 | Cmd::UpgradeIndex(_)
                 | Cmd::IndexReviews(_)
+                | Cmd::IndexSquashHolds(_)
         )
     ) {
         (
@@ -2426,6 +2438,7 @@ async fn run() -> anyhow::Result<()> {
                     | Cmd::Backup(_)
                     | Cmd::UpgradeIndex(_)
                     | Cmd::IndexReviews(_)
+                    | Cmd::IndexSquashHolds(_)
             )
         ) {
             eprintln!("error: {e:#}");
@@ -2661,6 +2674,9 @@ async fn run() -> anyhow::Result<()> {
         }
         Some(Cmd::IndexReviews(a)) => std::process::exit(
             index_reviews_cli::run_index_reviews(&args.meta, &args.blobs, a).await,
+        ),
+        Some(Cmd::IndexSquashHolds(a)) => std::process::exit(
+            index_squash_holds_cli::run_index_squash_holds(&args.meta, &args.blobs, a).await,
         ),
         Some(cmd) => return run_command(cmd),
         None => {}

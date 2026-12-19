@@ -1428,6 +1428,12 @@ impl Repo {
         if if_new.is_empty() {
             self.meta.put_changeset_with_derived(&cs, &rows).await?;
         } else {
+            // A land batch's staged handle appends at its flush, against
+            // the store; staged, the swap could not be atomic.
+            if self.node_memo.is_none() {
+                let squashes = if_new.iter().map(|r| (id, r.clone())).collect();
+                self.append_squash_held(squashes).await?;
+            }
             self.meta
                 .put_changeset_with_derived_if_new(&cs, &rows, &if_new)
                 .await?;

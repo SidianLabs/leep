@@ -10,3 +10,11 @@
 - **Changed.** A merge is refused with a 400 when more than 100,000
   changesets are held by one side only (both sides counted together). The
   error says to merge an older changeset of the other side first.
+- **Added.** `squash-held-v1` rows name, for each changeset a squash holds,
+  the squashes that hold it, so a merge can find them from one side. They are
+  written before the squash is stored, for a claim and for a land's copy.
+  `leep-server index-squash-holds` builds them for squashes stored before
+  this and sets a marker; until it runs, merges walk both sides and get the
+  same bases. `verify --full` reports `missing_squash_held` once the marker
+  is set. Run it only once every server of the store is on this version.
+  `land` is unchanged.

@@ -61,6 +61,8 @@ pub mod sessions;
 mod signatures;
 #[cfg(test)]
 mod squash_bases_tests;
+#[cfg(test)]
+mod squash_held_tests;
 mod squash_of;
 #[cfg(test)]
 mod squash_of_tests;

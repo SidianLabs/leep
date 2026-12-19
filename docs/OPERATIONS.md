@@ -1652,14 +1652,27 @@ are made by `index-reviews`, not by a migration.
    `leep-server index-reviews` once. From then on older servers are locked out
    until `index-reviews --undo` has run with this version, so keep it
    installed until then (DEPLOY.md lists what the command exits 1 for).
+6. Once every server runs a version that writes `squash-held-v1` (ADR 0129),
+   run `leep-server index-squash-holds` once, when the maintainer says so. It
+   lists every `squash-of-v1` row in pages, adds the squash to the
+   `squash-held-v1` row of each changeset it holds (reads batched, 16
+   compare-and-swaps at a time), then sets the `squash-held-complete-v1`
+   marker and prints how many squashes and held ids it went through. Until the
+   marker is set, merges walk both sides to find what squashes hold; after it,
+   they read the reverse rows and walk one side. The bases are the same either
+   way, only the cost differs. Running it again adds nothing and mends a row
+   that does not decode or is out of order. Before going back to a version
+   that does not write the rows, run `leep-server index-squash-holds --undo`,
+   which takes the marker away, so that squashes stored by the older version
+   cost a merge a walk again rather than a base.
 
 **Default: servers migrate on start.** Without `--no-migrate`, a starting
 server applies pending migrations itself, as it always created its tables.
 This is what a single-container deployment wants, and the same transaction and
 lock apply, so a fleet that starts together migrates once. Use `--no-migrate`
 whenever you want a change window or the server's database account may not
-alter the schema. `gc`, `derive-search`, `verify`, `repair`, `upgrade-index` and `index-reviews`
-follow the same flag.
+alter the schema. `gc`, `derive-search`, `verify`, `repair`, `upgrade-index`, `index-reviews`
+and `index-squash-holds` follow the same flag.
 
 **First start after the versioning release.** A database made by an older
 Leep has no `schema_migrations` table. The first server or `migrate` to open it
@@ -1694,9 +1707,11 @@ use a `leep` that sends claims (`leep land --squash` from the release with
 ADR 0129). A claim that reaches an older server is ignored: it stores the
 squash without a `squash-of-v1` row, and the row can never be added later.
 The CLI still lands the squash and says so on stderr (`note: the server does
-not record what a squash holds, ...`). Merges do not read the rows yet; once
-they do, a branch made on such a squash merges against the squash's parent,
-as every branch does today.
+not record what a squash holds, ...`). A branch made on such a squash merges
+against the squash's parent, as every branch did before ADR 0129. An older
+server of ADR 0129's first part writes `squash-of-v1` rows but not their
+`squash-held-v1` entries; `verify --full` reports those as
+`missing_squash_held` once the marker is set (step 6 above).
 
 **Migration 5 (land ids, ADR 0057) on a large Postgres.** The migration adds
 two nullable columns to `ref_log` (instant) and builds a unique index on it,
@@ -3587,6 +3602,7 @@ history, trees and blobs first, derived rows after.
 | `corrupt_history_node`, `missing_history_node` | A part of a history pack fails its checksum or does not decode, a `history-node-v4` row holds another part than its key says, a split node's chunk does not fit its list, a patch does not fit its keyframe, or a `history-tree-v4` row, chunk list or patch points at nothing | `repair rederive --kind history-tree-v4` rewrites the packs. Or `repair drop --kind history-tree-v4` and let the index rebuild on the next path query (slow on a long history: it derives the whole index at once) |
 | `bad_attestation`, `invalid_signature` | A signature or review row does not decode, does not belong to any changeset, or a signature does not verify | These are not derived from history and are never rewritten by `repair`. Restore the row from a backup, or delete it with SQL if it is junk, and have the author sign again |
 | `missing_review_index`, `stale_review_index` | The review index (ADR 0128). Missing: while the index is in use, a review has no `review-by-changeset-v1` row, so a land would not see it (`--full` only: a review row alone does not say its changeset). Stale: an index row names a review that is not stored; decisions read the review and find none, so it only costs a read (the rows checked, in either mode). An index row that does not decode or sits under another key is `bad_attestation` | Missing: `leep-server index-reviews` writes it. Stale or `bad_attestation`: `leep-server repair drop --kind review-by-changeset-v1`, then `leep-server index-reviews`. `repair rederive` does not write these rows |
+| `missing_squash_held` | `--full`, once `index-squash-holds` has set its marker: a `squash-of-v1` row names a changeset whose `squash-held-v1` row does not name the squash, so a merge that walks one side could miss a base (ADR 0129). Before the marker such entries are only counted as missing. An entry naming a squash that is not stored, or whose row does not name the key, is stale: counted as skipped, not a problem (a write that failed after its appends, or a swept squash). A `squash-held-v1` row that does not decode or is out of order is `bad_attestation` | `leep-server index-squash-holds`, which rewrites both. Find out how the entry was lost: a server older than the marker storing squashes is the expected cause |
 | `bad_rebased_origin`, `bad_gc_row` | Bookkeeping rows that are malformed or name changesets that do not exist (a rebased-origin row may name a swept original, but must agree with its copy's `leep.rebased_from`) | Restore from a backup. A bad GC row can be deleted with SQL while no `gc` runs; `repair` refuses to touch them |
 | `bad_gc_segment` | A GC mark segment the manifest names does not decode, or holds a different number of marks (ADR 0103). One that is not stored is only a note (normal after restoring a backup taken while `gc` ran) | Nothing is lost: the next `gc` trusts only the segments before it, walks the rest and stops naming it. Run `gc` (or `gc --full`) |
 | `bad_derived_manifest` | The `derived-segments-v1` row does not decode (ADR 0104). No derived segment is read (rows still are), and `gc` keeps every blob that starts like a derived segment (it cannot tell live segments from orphans) while collecting the rest | In mode `build` every row is still stored: the next derived segments pass replaces the row. After `retire`, a pass refuses to; run `repair drop --kind skiplist --kind history-tree-v4` (it replaces the manifest with an empty one and drops the rows), then `repair rederive --kind history-tree-v4 --missing` or let reads derive them |

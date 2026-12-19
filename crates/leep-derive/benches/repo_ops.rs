@@ -307,6 +307,82 @@ fn land(c: &mut Criterion) {
     g.finish();
 }
 
+/// A squash of a review ref holding `h` changesets (ADR 0129): its create,
+/// which checks the claim and appends the squash to every held id's
+/// `squash-held-v1` row, and its land onto a head that moved, which makes a
+/// copy with the same rows. Each iteration starts with no `squash-held-v1`
+/// rows, as for a review ref squashed once.
+fn squash(c: &mut Criterion) {
+    let rt = Runtime::new().unwrap();
+    let mut g = c.benchmark_group("squash");
+    g.sample_size(20).measurement_time(Duration::from_secs(3));
+    for h in [1usize, 50, 500] {
+        let (repo, root, tip, moved, files) = rt.block_on(async {
+            let (repo, root) = big_repo(1_000).await;
+            let mut tip = root;
+            let mut files = BTreeMap::new();
+            for i in 0..h {
+                let change = blob(&repo, format!("s{i}").as_bytes()).await;
+                let path = RepoPath::new(format!("s/f{i}")).unwrap();
+                files.insert(path.clone(), change.clone());
+                tip = repo
+                    .create_changeset(changeset(&[tip], BTreeMap::from([(path, change)])))
+                    .await
+                    .unwrap();
+            }
+            let moved = edit(&repo, root, 1).await;
+            let moved = repo.create_changeset(moved).await.unwrap();
+            (repo, root, tip, moved, files)
+        });
+        let fresh = || {
+            let (repo, files) = (repo.clone(), files.clone());
+            async move {
+                repo.meta()
+                    .delete_derived_kind(leep_core::squash_of::SQUASH_HELD_KIND)
+                    .await
+                    .unwrap();
+                changeset(&[root], files)
+            }
+        };
+        g.bench_function(BenchmarkId::new("create", h), |b| {
+            timed(&rt, b, fresh, |cs| {
+                let repo = repo.clone();
+                async move {
+                    repo.create_squash(cs, tip, None).await.unwrap();
+                }
+            })
+        });
+        let name = format!("sq{h}");
+        g.bench_function(BenchmarkId::new("land_rebased", h), |b| {
+            timed(
+                &rt,
+                b,
+                || {
+                    let (repo, name, cs) = (repo.clone(), name.clone(), fresh());
+                    async move {
+                        let cs = cs.await;
+                        let (s, _) = repo.create_squash(cs, tip, None).await.unwrap();
+                        repo.meta()
+                            .delete_derived_kind(leep_core::squash_of::SQUASH_HELD_KIND)
+                            .await
+                            .unwrap();
+                        let cur = repo.meta().get_ref(&name).await.unwrap();
+                        repo.meta().cas_ref(&name, cur, Some(moved)).await.unwrap();
+                        s
+                    }
+                },
+                |s| {
+                    let (repo, name) = (repo.clone(), name.clone());
+                    async move {
+                        repo.land(s, &name).await.unwrap();
+                    }
+                },
+            )
+        });
+    }
+    g.finish();
+}
+
 fn diff(c: &mut Criterion) {
     let rt = Runtime::new().unwrap();
     let mut g = c.benchmark_group("diff_one_file");
@@ -606,6 +682,7 @@ criterion_group!(
     detect_renames,
     create_changeset,
     land,
+    squash,
     diff,
     ancestry,
     log,

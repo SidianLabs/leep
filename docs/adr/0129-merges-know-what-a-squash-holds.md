@@ -186,11 +186,11 @@ unchanged.
   T never left the server, unless the review branch was imported with it,
   and then the same checks apply.
 - **Finding the squash that holds a changeset** (a land that replays work
-  built on a squashed ref's commits) needs a row keyed by the held
-  changeset, not anything more on this one. That kind is a pure function of
-  the `squash-of-v1` rows, so it can be built for every existing row when it
-  is added and need not be written in S's store write: no merge base depends
-  on it, and building it later gives the same rows.
+  built on a squashed ref's commits, and merges, so that they need not walk
+  both sides) needs a row keyed by the held changeset, not anything more on
+  this one. That kind, `squash-held-v1`, is a pure function of the
+  `squash-of-v1` rows; the amendment of 2026-12-19 below says when it is
+  written and why no merge base depends on whether it is complete.
 - **A row left by a deleted changeset.** A sweep from before this kind
   existed deletes S and leaves its row. If S is stored again without a claim,
   nothing replaces the row, so S has a row although this write made no
@@ -227,7 +227,8 @@ unchanged.
   sweep takes the row with its changeset; a `KindInfo` in `integrity/kinds.rs`,
   an attestation like `created-by-v1`, neither rederived nor dropped
   (`Rederive::No`, `DropPolicy::Refused`); a row in `docs/FORMATS.md` beside
-  `rebased-origin-v1`.
+  `rebased-origin-v1`. `squash-held-v1` and its marker are registered the same
+  way, but not in `PER_CHANGESET_KINDS` (the amendment below).
 
 ## Compatibility
 - An old client sends no claim. An old server ignores the parameter and stores
@@ -276,6 +277,61 @@ on a long trunk.
 - Find out whether the refusal at the limit can be kept to merges where a
   squash row could apply, so that a branch far behind with no squash in play
   still merges as today.
+
+## Amendment (2026-12-19): the row keyed by the held changeset
+**Why.** Reading the rows means knowing every changeset only one side holds,
+on both sides, where `merge_base`'s shortcut walked only the shorter side.
+A trunk far ahead of a branch then costs a walk of the trunk's whole
+only-set on every merge, and the first version of the second part refused
+merges past 100,000 changesets. The reverse row lets a merge walk one side
+only.
+
+**The row.** `squash-held-v1`, keyed by a changeset x that some squash holds,
+value `SquashHeld { squashes }`: every squash whose `squash-of-v1` row names
+x, sorted by id, without repeats (`docs/FORMATS.md`).
+
+**When it is written.** Before S's own store write, for a claim and for a
+land's copy of S (in a land batch, in the staging flush, before the batch's
+one store write), one compare-and-swap per held id that lacks S: one batched
+read of the rows first, then the swaps, 16 at a time. A write that fails
+after its appends leaves entries naming a squash that is not stored; a land
+retried makes the same copy, so the entry becomes true. An entry is never
+removed.
+
+**Stale entries.** An entry naming a squash whose `squash-of-v1` row is
+missing, or does not name the key, is stale. A reader checks the squash's
+row before it counts the entry, so a stale entry costs a read and changes no
+answer. `verify` counts it as skipped, never as damage.
+
+**GC.** The sweep does not delete `squash-held-v1` rows, neither with S nor
+with x. Deleting the row with S would need a read-modify-write of every row
+S names inside the sweep, for no gain over the stale rule. Deleting it with
+x is wrong: S can outlive x (T may be gone, above), and if x is stored again
+later, by a push of the same content, its row must still name S, or merges
+would answer differently for the same history. What stays is at most one
+entry per id a swept squash held.
+
+**The marker.** `leep-server index-squash-holds` adds the entries for every
+existing `squash-of-v1` row, in pages, then sets `squash-held-complete-v1`.
+Running it again adds nothing and rewrites a row that does not decode or is
+out of order. `--undo` takes the marker away. Until the marker is set,
+merges do not read the reverse rows and walk both sides, as the second part
+first did; after it they walk one side and read the reverse rows. The bases
+are the same either way, so a merge judged before the marker is judged the
+same after it: the marker changes the cost of a merge, never its bases.
+"No row comes later" holds for the rows merges depend on.
+
+**Older servers.** A server of the first part alone writes `squash-of-v1`
+rows without entries, and one older still writes neither. Neither can do
+harm before the marker. After it, a squash stored by such a server has a
+row without entries: `verify --full` reports `missing_squash_held`, and
+`index-squash-holds` run again repairs it. That is why the marker waits until
+every server of the store writes the entries.
+
+**Land is unchanged.** `land` compares the review ref's base with
+`merge_base` only to check the base it expects; it reads no squash rows and
+no reverse rows. Only merges (`POST /v1/merge` and other server merges,
+review rules on merges and the path-scope check) use `merge_bases`.
 
 ## Related
 A private review ref, readable by named identities only, has been suggested. A
