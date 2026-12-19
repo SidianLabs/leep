@@ -2092,3 +2092,85 @@ async fn every_tree_row_is_compared_once_per_kind() {
         }
     }
 }
+
+/// Every blame row's lines and credits are checked; within the budget only
+/// some rows are recomputed, from the run's offset, at least one, and the
+/// report says how many of how many; `All` recomputes every row. A row
+/// whose recomputation differs (consistent with the file) is a note, seen
+/// only when its row is the one recomputed.
+#[tokio::test]
+async fn blame_rows_are_recomputed_within_a_budget_from_an_offset() {
+    let w = world().await;
+    let key = crate::blame::cache_key(w.tip(), &rp("a.txt"));
+    let mut row_a: crate::blame::CachedBlame =
+        postcard::from_bytes(&row(&w, BLAME_KIND, &key).await).unwrap();
+    // Credited to another stored changeset: the lines still match the
+    // file, only a recomputation sees it.
+    let other = w.ids[0];
+    assert_ne!(row_a.1[0].changeset, other);
+    row_a.1[0].changeset = other;
+    put_row(&w, BLAME_KIND, &key, postcard::to_stdvec(&row_a).unwrap()).await;
+    let differs = |r: &VerifyReport| {
+        (r.notes.iter()).any(|n| n.contains("blame row for a.txt") && n.contains("differs"))
+    };
+    let with = |recompute: BlameRecompute, offset: u64| VerifyOptions {
+        blame_recompute: recompute,
+        blame_offset: Some(offset),
+        ..full()
+    };
+
+    let all = run_verify(&w, &with(BlameRecompute::All, 0)).await;
+    assert!(
+        all.ok(),
+        "a differing recomputation is not a problem: {:#?}",
+        all.problems
+    );
+    let rows = all.stats.blame_rows_to_recompute;
+    assert!(rows >= 3, "{:?}", all.stats);
+    assert_eq!(all.stats.blame_rows_recomputed, rows);
+    assert!(differs(&all), "{:#?}", all.notes);
+
+    let mut seen = 0;
+    for offset in 0..rows {
+        let r = run_verify(
+            &w,
+            &with(BlameRecompute::Budget(std::time::Duration::ZERO), offset),
+        )
+        .await;
+        assert!(r.ok(), "{:#?}", r.problems);
+        assert_eq!(r.stats.blame_offset, offset);
+        assert_eq!(r.stats.blame_rows_to_recompute, rows);
+        assert_eq!(
+            r.stats.blame_rows_recomputed, 1,
+            "at least one, here no more"
+        );
+        assert_eq!(
+            r.derived[BLAME_KIND].checked, rows,
+            "every row's lines are checked"
+        );
+        let note = format!("blame rows recomputed: 1 of {rows}, from offset {offset}");
+        assert!(
+            r.notes.iter().any(|n| n.starts_with(&note)),
+            "{:#?}",
+            r.notes
+        );
+        if differs(&r) {
+            seen += 1;
+            // The same offset recomputes the same row.
+            let again = run_verify(
+                &w,
+                &with(BlameRecompute::Budget(std::time::Duration::ZERO), offset),
+            )
+            .await;
+            assert!(differs(&again));
+        }
+    }
+    assert_eq!(seen, 1, "each row is recomputed from exactly one offset");
+    // An offset past the rows (the clock's, say) reports the row it starts at.
+    let r = run_verify(
+        &w,
+        &with(BlameRecompute::Budget(std::time::Duration::ZERO), rows + 1),
+    )
+    .await;
+    assert_eq!(r.stats.blame_offset, 1);
+}

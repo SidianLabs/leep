@@ -87,7 +87,35 @@ pub struct VerifyOptions {
     /// Verifies stored signatures cryptographically (`full` only). Without
     /// it signature rows are checked for structure.
     pub signature_check: Option<SignatureCheck>,
+    /// How many blame rows are recomputed. Every row's lines are checked
+    /// against its file and its credits read; a recomputation that differs
+    /// only adds a note (blame diffs are time-limited), and costs a walk of
+    /// the file's history, about 3 s a row at 13 thousand changesets.
+    pub blame_recompute: BlameRecompute,
+    /// Where in the rows the recomputation starts; by default a value of
+    /// the clock, reported, so runs cover different rows and one can be
+    /// repeated.
+    pub blame_offset: Option<u64>,
 }
+
+/// How many blame rows [`verify`] recomputes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlameRecompute {
+    /// As many as this time allows, at least one.
+    Budget(Duration),
+    /// Every row.
+    All,
+}
+
+/// Changesets checked together, their stored rows read in one round trip
+/// per kind.
+const VISIT_WINDOW: usize = 64;
+
+/// Decoded history parts [`Verifier::history_row`] keeps.
+const HISTORY_PARTS_KEPT: usize = 64;
+
+/// The default time for recomputing blame rows.
+pub const BLAME_RECOMPUTE_BUDGET: Duration = Duration::from_secs(30);
 
 impl Default for VerifyOptions {
     fn default() -> Self {
@@ -99,6 +127,8 @@ impl Default for VerifyOptions {
             sample: 256,
             max_problems: 1000,
             signature_check: None,
+            blame_recompute: BlameRecompute::Budget(BLAME_RECOMPUTE_BUDGET),
+            blame_offset: None,
         }
     }
 }
@@ -131,6 +161,11 @@ pub struct Stats {
     pub reflog_refs_without_entries: u64,
     /// Wall time per phase, in the order the progress lines name them.
     pub phase_millis: BTreeMap<&'static str, u64>,
+    /// Blame rows recomputed, of those whose lines and credits checked
+    /// out, starting at `blame_offset` (modulo their number).
+    pub blame_rows_recomputed: u64,
+    pub blame_rows_to_recompute: u64,
+    pub blame_offset: u64,
 }
 
 /// What was found for one derived kind.
@@ -359,10 +394,13 @@ pub async fn verify(
         current_ref: None,
         visited_trees: HashSet::new(),
         walk_roots: Vec::new(),
+        visits: Vec::new(),
         blame_credits: HashSet::new(),
+        blame_todo: Vec::new(),
         visited_blobs: HashSet::new(),
         visited_hnodes: HashSet::new(),
         damaged_hnodes: HashSet::new(),
+        history_parts: HashMap::new(),
         damaged_blobs: HashSet::new(),
         pending: Vec::new(),
         ticker: Ticker::new(Duration::from_secs(5)),
@@ -427,11 +465,20 @@ struct Verifier<'a> {
     /// order, newest first along each line: tree rows are checked in this
     /// order, where the next root shares most of its rows with the last.
     walk_roots: Vec<(ChangesetId, Hash)>,
+    /// Changesets the walk visited and [`Verifier::flush_visits`] has not
+    /// checked yet.
+    visits: Vec<(ChangesetId, Changeset, bool)>,
     /// Changesets a blame row credits that were read and found readable.
     blame_credits: HashSet<ChangesetId>,
+    /// Blame rows whose lines and credits checked out, in the order they
+    /// were checked: the recomputation picks from these.
+    blame_todo: Vec<(ChangesetId, RepoPath, Hash)>,
     visited_blobs: HashSet<Hash>,
     visited_hnodes: HashSet<NodeRef>,
     damaged_hnodes: HashSet<NodeRef>,
+    /// Decoded history parts, a few at a time: a changeset's new nodes
+    /// share a few parts, each read and decompressed once per node before.
+    history_parts: HashMap<(ChangesetId, u32), Arc<Vec<RawNode>>>,
     /// Blobs already reported unreadable, so a trigram row naming one does
     /// not report it again.
     damaged_blobs: HashSet<Hash>,
@@ -512,6 +559,8 @@ impl Verifier<'_> {
         for (name, tip) in &selected {
             self.current_ref = Some(name.clone());
             walk.run_from(&*meta, *tip, self).await?;
+            // Problems found checking them name this ref.
+            self.flush_visits().await?;
         }
         self.current_ref = None;
         // Named refs scope the run; without any, --full also covers the
@@ -529,6 +578,7 @@ impl Verifier<'_> {
                     walk.run_from(&*meta, id, self).await?;
                 }
             }
+            self.flush_visits().await?;
         }
         self.flush_blobs().await?;
         drop(walk);
@@ -598,6 +648,7 @@ impl Verifier<'_> {
             self.phase("blame");
             let t = Instant::now();
             self.check_blame(&selected).await?;
+            self.recompute_blame().await?;
             self.kstats(BLAME_KIND).millis += t.elapsed().as_millis() as u64;
         }
         self.phase("ref log");
@@ -684,6 +735,70 @@ impl Verifier<'_> {
                     self.log.push(p);
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Check the changesets the walk has visited since the last call, in
+    /// the walk's order, with each per-changeset kind's stored rows for
+    /// all of them read in one round trip: those rows are only compared,
+    /// never read by a recomputation.
+    async fn flush_visits(&mut self) -> Result<()> {
+        let window = std::mem::take(&mut self.visits);
+        if window.is_empty() {
+            return Ok(());
+        }
+        let kinds = self.per_changeset_kinds();
+        let checked: Vec<bool> = (window.iter())
+            .map(|(id, cs, _)| !kinds.is_empty() && self.sampled(id, cs))
+            .collect();
+        let ids: Vec<Hash> = (window.iter().zip(&checked))
+            .filter(|(_, c)| **c)
+            .map(|((id, _, _), _)| id.0)
+            .collect();
+        let mut stored: HashMap<(&'static str, Hash), Bytes> = HashMap::new();
+        if !ids.is_empty() {
+            for &kind in &kinds {
+                let rows = self.repo.meta().get_derived_many(kind, &ids).await?;
+                for (key, row) in ids.iter().zip(rows) {
+                    if let Some(row) = row {
+                        stored.insert((kind, *key), row);
+                    }
+                }
+            }
+        }
+        for ((id, cs, parent_broken), check) in window.into_iter().zip(checked) {
+            if self.in_ref_phase {
+                self.stats.changesets_reachable += 1;
+            } else {
+                self.stats.changesets_other += 1;
+            }
+            for (path, change) in &cs.changes {
+                if let FileChange::Modify { content, size, .. } = change {
+                    self.blob_ref(*content, *size, id, path.as_str());
+                }
+            }
+            // A full walk of `id`'s tree: a node of an unstored tree it
+            // misses is looked for in `id`'s, never reported missing for
+            // the caches' sake.
+            Repo::reading_under(&[id], Box::pin(self.check_tree(id))).await?;
+            if check {
+                for &kind in &kinds {
+                    if parent_broken {
+                        self.kstats(kind).skipped += 1;
+                    } else {
+                        let t = Instant::now();
+                        let row = stored.remove(&(kind, id.0));
+                        self.check_changeset_kind(kind, id, &cs, row).await?;
+                        self.kstats(kind).millis += t.elapsed().as_millis() as u64;
+                    }
+                }
+            }
+            if self.pending.len() >= BLOB_BATCH {
+                self.flush_blobs().await?;
+            }
+            self.shadow_blobs.clear();
+            self.tick();
         }
         Ok(())
     }
@@ -824,8 +939,9 @@ impl Verifier<'_> {
         kind: &'static str,
         id: ChangesetId,
         cs: &Changeset,
+        stored: Option<Bytes>,
     ) -> Result<()> {
-        let Some(stored) = self.repo.meta().get_derived(kind, &id.0).await? else {
+        let Some(stored) = stored else {
             self.kstats(kind).missing += 1;
             return Ok(());
         };
@@ -949,9 +1065,8 @@ impl Verifier<'_> {
         id: ChangesetId,
         node: NodeRef,
     ) -> Result<Option<StoredHistoryNode>> {
-        let meta = self.repo.meta().clone();
-        let row = match load_history_row(&*meta, node).await {
-            Ok((row, _)) => row,
+        let row = match self.history_row(node).await {
+            Ok(row) => row,
             Err(e) => {
                 self.history_damage(id, node, e)?;
                 return Ok(None);
@@ -959,8 +1074,8 @@ impl Verifier<'_> {
         };
         let key = match row.base() {
             None => None,
-            Some(base) => match load_history_row(&*meta, base).await {
-                Ok((RawNode::Ready(key), _)) => Some(key),
+            Some(base) => match self.history_row(base).await {
+                Ok(RawNode::Ready(key)) => Some(key),
                 Ok(_) => {
                     let e = Error::Storage(format!(
                         "corrupt history node {node}: its base is not a keyframe"
@@ -981,6 +1096,36 @@ impl Verifier<'_> {
                 Ok(None)
             }
         }
+    }
+
+    /// [`load_history_row`], through [`Verifier::history_parts`].
+    async fn history_row(&mut self, r: NodeRef) -> Result<RawNode> {
+        if r == NodeRef::EMPTY {
+            return Ok(load_history_row(&**self.repo.meta(), r).await?.0);
+        }
+        let part = (r.cs, r.part);
+        let nodes = match self.history_parts.get(&part) {
+            Some(nodes) => nodes.clone(),
+            None => {
+                let (kind, key) = part_row(r.cs, r.part);
+                let Some(bytes) = self.repo.meta().get_derived(kind, &key).await? else {
+                    return Err(Error::Storage(format!("history node {r} missing")));
+                };
+                let nodes: Vec<RawNode> = decode_part(&bytes, r.cs, r.part)?
+                    .nodes
+                    .into_iter()
+                    .map(|(n, _)| n)
+                    .collect();
+                let nodes = Arc::new(nodes);
+                if self.history_parts.len() >= HISTORY_PARTS_KEPT {
+                    self.history_parts.clear();
+                }
+                self.history_parts.insert(part, nodes.clone());
+                nodes
+            }
+        };
+        (nodes.get(r.idx as usize).cloned())
+            .ok_or_else(|| Error::Storage(format!("history node {r} missing")))
     }
 
     /// Report a damaged history node or chunk, or pass on an error that is
@@ -2366,21 +2511,69 @@ impl Verifier<'_> {
             self.log.push(problem(why));
             return Ok(());
         }
-        // Blame diffs under a time limit, so a recomputation of a huge file
-        // may legitimately credit lines differently; note it, do not fail.
-        match self.shadow.blame_walk(tip, path, false, false).await {
-            Ok((fresh, _)) => {
-                let fresh = postcard::to_stdvec(&fresh)?;
-                if fresh != stored.as_ref() {
-                    self.notes.push(format!(
-                        "blame row for {path} at {tip} differs from a recomputation but is \
-                         consistent with the file; blame diffs are time-limited, and \
-                         `repair drop --kind blame-v2` refreshes the cache"
-                    ));
+        self.blame_todo.push((tip, path.clone(), key));
+        Ok(())
+    }
+
+    /// Recompute the blame rows whose lines and credits checked out: all,
+    /// or from the run's offset for the budget's time, at least one. Blame
+    /// diffs under a time limit, so a recomputation of a huge file may
+    /// legitimately credit lines differently: a difference is a note, not
+    /// a problem.
+    async fn recompute_blame(&mut self) -> Result<()> {
+        let todo = std::mem::take(&mut self.blame_todo);
+        let offset = self.opts.blame_offset.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64)
+        });
+        self.stats.blame_rows_to_recompute = todo.len() as u64;
+        if todo.is_empty() {
+            return Ok(());
+        }
+        // Reported as the row it starts at, which repeats the same choice
+        // as long as the rows are the same.
+        let start = (offset % todo.len() as u64) as usize;
+        self.stats.blame_offset = start as u64;
+        let t0 = Instant::now();
+        for k in 0..todo.len() {
+            if let BlameRecompute::Budget(budget) = self.opts.blame_recompute {
+                if k > 0 && t0.elapsed() >= budget {
+                    break;
                 }
             }
-            Err(e) if recoverable(&e) => self.kstats(kind).unverifiable += 1,
-            Err(e) => return Err(e),
+            let (tip, path, key) = &todo[(start + k) % todo.len()];
+            let Some(stored) = self.repo.meta().get_derived(BLAME_KIND, key).await? else {
+                continue;
+            };
+            self.stats.blame_rows_recomputed += 1;
+            match self.shadow.blame_walk(*tip, path, false, false).await {
+                Ok((fresh, _)) => {
+                    let fresh = postcard::to_stdvec(&fresh)?;
+                    if fresh != stored.as_ref() {
+                        self.notes.push(format!(
+                            "blame row for {path} at {tip} differs from a recomputation but is \
+                             consistent with the file; blame diffs are time-limited, and \
+                             `repair drop --kind blame-v2` refreshes the cache"
+                        ));
+                    }
+                }
+                Err(e) if recoverable(&e) => self.kstats(BLAME_KIND).unverifiable += 1,
+                Err(e) => return Err(e),
+            }
+            self.shadow_blobs.clear();
+            self.tick();
+        }
+        let (done, of) = (
+            self.stats.blame_rows_recomputed,
+            self.stats.blame_rows_to_recompute,
+        );
+        if done < of {
+            self.notes.push(format!(
+                "blame rows recomputed: {done} of {of}, from offset {start}; \
+                 `--blame-offset {start}` repeats this choice, `--blame-recompute all` \
+                 recomputes every row"
+            ));
         }
         Ok(())
     }
@@ -2491,37 +2684,10 @@ fn show(id: Option<ChangesetId>) -> String {
 #[async_trait]
 impl Visitor for Verifier<'_> {
     async fn visit(&mut self, id: ChangesetId, cs: &Changeset, parent_broken: bool) -> Result<()> {
-        if self.in_ref_phase {
-            self.stats.changesets_reachable += 1;
-        } else {
-            self.stats.changesets_other += 1;
+        self.visits.push((id, cs.clone(), parent_broken));
+        if self.visits.len() >= VISIT_WINDOW {
+            self.flush_visits().await?;
         }
-        for (path, change) in &cs.changes {
-            if let FileChange::Modify { content, size, .. } = change {
-                self.blob_ref(*content, *size, id, path.as_str());
-            }
-        }
-        // A full walk of `id`'s tree: a node of an unstored tree it misses
-        // is looked for in `id`'s, never reported missing for the caches'
-        // sake.
-        Repo::reading_under(&[id], Box::pin(self.check_tree(id))).await?;
-        let per_changeset = self.per_changeset_kinds();
-        if !per_changeset.is_empty() && self.sampled(&id, cs) {
-            for kind in per_changeset {
-                if parent_broken {
-                    self.kstats(kind).skipped += 1;
-                } else {
-                    let t = Instant::now();
-                    self.check_changeset_kind(kind, id, cs).await?;
-                    self.kstats(kind).millis += t.elapsed().as_millis() as u64;
-                }
-            }
-        }
-        if self.pending.len() >= BLOB_BATCH {
-            self.flush_blobs().await?;
-        }
-        self.shadow_blobs.clear();
-        self.tick();
         Ok(())
     }
 }

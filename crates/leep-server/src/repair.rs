@@ -11,13 +11,13 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
 use leep_core::outln;
 use leep_core::signature::signing_message;
 use leep_derive::integrity::{
-    self, kinds, DropReport, Problem, Progress, RederiveOptions, RederiveReport, Scope,
-    VerifyOptions, VerifyReport,
+    self, kinds, BlameRecompute, DropReport, Problem, Progress, RederiveOptions, RederiveReport,
+    Scope, VerifyOptions, VerifyReport, BLAME_RECOMPUTE_BUDGET,
 };
 use leep_derive::search::retention;
 use leep_derive::Repo;
@@ -121,6 +121,21 @@ pub struct VerifyArgs {
     /// Print the report as one JSON object.
     #[arg(long)]
     json: bool,
+    /// Blame rows recomputed: `budget` (as many as 30 s allows, at least
+    /// one) or `all`. Every row's lines and credits are checked either way;
+    /// a recomputation that differs only adds a note.
+    #[arg(long, value_enum, default_value_t = BlameRecomputeArg::Budget)]
+    blame_recompute: BlameRecomputeArg,
+    /// Where in the blame rows the recomputation starts (a run prints the
+    /// one it took); by default one taken from the clock.
+    #[arg(long, value_name = "N")]
+    blame_offset: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BlameRecomputeArg {
+    Budget,
+    All,
 }
 
 #[derive(Args)]
@@ -359,6 +374,14 @@ fn print_verify(r: &VerifyReport) {
             );
         }
     }
+    if r.stats.blame_rows_to_recompute > 0 {
+        outln!(
+            "blame rows recomputed: {} of {} (offset {})",
+            r.stats.blame_rows_recomputed,
+            r.stats.blame_rows_to_recompute,
+            r.stats.blame_offset
+        );
+    }
     if !r.notes.is_empty() {
         outln!("notes:");
         for n in r.notes.iter().take(20) {
@@ -401,6 +424,11 @@ async fn verify_inner(meta: &str, blobs: &str, args: VerifyArgs) -> anyhow::Resu
         sample: args.sample,
         max_problems: args.max_problems,
         signature_check: Some(signature_check()),
+        blame_recompute: match args.blame_recompute {
+            BlameRecomputeArg::Budget => BlameRecompute::Budget(BLAME_RECOMPUTE_BUDGET),
+            BlameRecomputeArg::All => BlameRecompute::All,
+        },
+        blame_offset: args.blame_offset,
     };
     let report = integrity::verify(&repo, &opts, &Stderr).await?;
     let code = if report.ok() {

@@ -3535,10 +3535,21 @@ What each mode costs, for a store of N changesets and F distinct files:
 | Mode | Reads | Notes |
 |---|---|---|
 | default | every changeset twice, every new tree node once, one existence check per distinct blob, the ref log, and about 256 rows of each kind | memory about 100 bytes per changeset plus 50 per tree node and blob |
-| `--full` | the above, plus a recomputation of every derived row: tree nodes along every changeset's changes, history nodes, every trigram row against its blob | the cost of deriving everything again; read-only |
+| `--full` | the above, plus a recomputation of every derived row: tree nodes along every changeset's changes, history nodes, every trigram row against its blob | the cost of deriving everything again; read-only. Time: about 40 ms per changeset with every blame row recomputed (509 s for 13,148 changesets of a soak store, 8 vCPUs), about 25 ms with the default blame budget (332 s for the same store). Memory: about 2-3 MiB more per 10,000 changesets (the sets of what was compared), not bounded |
 | `--rehash` | additionally every reachable blob's bytes, eight at a time | I/O bound: the size of the repository |
 
 See [PERFORMANCE.md](PERFORMANCE.md#verify) for measured times.
+
+**Blame rows.** Every blame row of a ref's tip is checked against its file,
+line by line, and each changeset it credits is read. Recomputing a row walks
+the file's history: about 3 s a row on a store of 13,000 changesets, more as
+the history deepens. A recomputation that differs only adds a note (blame
+diffs run under a time limit), so by default `verify` recomputes as many rows
+as 30 s allows, at least one, starting at an offset it takes from the clock
+and prints: `blame rows recomputed: N of M (offset X)`, and `blame_offset` in
+the JSON. Runs on different days cover different rows; `--blame-offset X`
+repeats a run's choice, and `--blame-recompute all` recomputes every row, at
+the cost above.
 
 ### Reading the report
 
