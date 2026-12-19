@@ -1,8 +1,10 @@
 //! What garbage collection of unreachable changesets would reclaim, counted
 //! without changing anything (ADR 0059, experiment E4).
 //!
-//! Read-only by construction: it lists and reads changesets, refs, the ref
-//! log, derived rows and tree nodes, and never derives a missing row. The
+//! It lists and reads changesets, refs, the ref log, derived rows and tree
+//! nodes, and writes nothing of its own; but a tree node it reads that was
+//! never stored (ADR 0069) is derived, and that can store a missing
+//! `root_tree` row of the chain it is built from. The
 //! roots are ADR 0059's (refs, every ref log entry, scan windows,
 //! attestations, mirror maps, grace; land ids are not roots), and a second
 //! policy keeps the ref log only for a retention, to size the follow-up ADR
@@ -676,6 +678,9 @@ async fn tree_candidates(
         want.sort_unstable();
         want.dedup();
         let keys: Vec<Hash> = want.iter().map(|&i| g.ids[i as usize].0).collect();
+        // The nodes walked below are in the trees of the chunk, its first
+        // parents and its copies: read under them (ADR 0069).
+        let scope: Vec<ChangesetId> = want.iter().map(|&i| g.ids[i as usize]).collect();
         let rows = repo.meta().get_derived_many("root_tree", &keys).await?;
         let roots: HashMap<u32, Hash> = want
             .iter()
@@ -709,7 +714,7 @@ async fn tree_candidates(
             }
             read.sort_unstable();
             read.dedup();
-            let nodes = read_nodes(repo, &read, r).await?;
+            let nodes = Repo::under(&scope, read_nodes(repo, &read, r)).await?;
             for (a, refs, kept) in level {
                 if a == empty || refs.contains(&Some(a)) {
                     continue;
@@ -827,6 +832,7 @@ impl Live {
         let mut stack: Vec<Hash> = Vec::new();
         for chunk in changesets.chunks(PAGE) {
             let keys: Vec<Hash> = chunk.iter().map(|&i| g.ids[i as usize].0).collect();
+            let scope: Vec<ChangesetId> = chunk.iter().map(|&i| g.ids[i as usize]).collect();
             let rows = repo.meta().get_derived_many("root_tree", &keys).await?;
             for (&i, v) in chunk.iter().zip(rows) {
                 let Some(v) = v else { continue };
@@ -840,7 +846,8 @@ impl Live {
             while !stack.is_empty() {
                 let take = stack.len().min(NODE_BATCH);
                 let level: Vec<Hash> = stack.split_off(stack.len() - take);
-                for (node, size) in read_nodes(repo, &level, r).await?.into_values() {
+                let read = Repo::under(&scope, read_nodes(repo, &level, r));
+                for (node, size) in read.await?.into_values() {
                     if let Some(size) = size {
                         self.tally.tree_nodes += 1;
                         self.tally.tree_node_bytes += size;
@@ -919,7 +926,11 @@ mod tests {
         let before = snapshot(&r).await;
 
         let rep = report(&r, &opts()).await.unwrap();
-        assert_eq!(snapshot(&r).await, before, "the report must write nothing");
+        assert_eq!(
+            snapshot(&r).await,
+            before,
+            "the report writes nothing while every root_tree row is stored"
+        );
         assert_eq!(rep.changesets, 5); // base, one, two, two's copy, wip
         assert_eq!(rep.lands, 2);
         assert_eq!(rep.rebased_links, 1);

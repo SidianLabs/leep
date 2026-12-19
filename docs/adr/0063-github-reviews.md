@@ -1,5 +1,5 @@
 # 0063. GitHub pull request reviews satisfy the Leep review gate
-Status: Proposed
+Status: Accepted (built: reviews for a named reviewer with a `"review_for"` token, and the mirror's `--github-reviews`; see OPERATIONS.md "GitHub reviews")
 Date: 2026-10-23
 
 ## Context

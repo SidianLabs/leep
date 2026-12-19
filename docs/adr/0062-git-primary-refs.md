@@ -1,5 +1,5 @@
 # 0062. Git-primary refs and two-way review branches in the mirror
-Status: Proposed
+Status: Accepted (built: `--primary git` and `@git` per `--ref`, `POST /v1/refs/{name}/rebase-onto`, and two-way prefix refs with `--import`; see OPERATIONS.md "Git mirror" and "Prefix refs")
 Date: 2026-10-23
 
 ## Context

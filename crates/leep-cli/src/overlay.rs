@@ -51,7 +51,7 @@ impl Want {
         }
     }
 
-    fn kind(&self) -> FileKind {
+    pub(crate) fn kind(&self) -> FileKind {
         match self {
             Want::File { kind, .. } | Want::Text { kind, .. } => *kind,
         }
@@ -355,9 +355,14 @@ fn precheck(ctx: &Ctx, plan: &Plan, disk: &Disk, todo: &[&String], fetch: bool) 
             while let Some(i) = p[at..].find('/') {
                 let anc = &p[..at + i];
                 let md = fs::symlink_metadata(ctx.wc.root.join(anc));
-                if md.is_ok_and(|m| !m.is_dir()) && !removed(anc) {
+                if let Some(m) = md.ok().filter(|m| !m.is_dir() && !removed(anc)) {
+                    let what = if m.file_type().is_symlink() {
+                        "a symbolic link"
+                    } else {
+                        "a file"
+                    };
                     return Err(CliError::user(format!(
-                        "{p}: {anc} is a file, not a directory"
+                        "{p}: {anc} is {what}, not a directory"
                     )));
                 }
                 at += i + 1;

@@ -1,5 +1,5 @@
 # 0114. Native GitHub sync: pull requests and checks
-Status: Proposed
+Status: Accepted (built: `--github-pulls`, `--github-checks` and `--github-calls-per-hour`; see OPERATIONS.md "GitHub pull requests and checks"). The logins from identities of the first draft were dropped
 Date: 2026-12-12
 
 ## Context

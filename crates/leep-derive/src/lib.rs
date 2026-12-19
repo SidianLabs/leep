@@ -126,11 +126,15 @@ mod path_page_tests;
 #[cfg(test)]
 mod rebase_onto_tests;
 #[cfg(test)]
+mod scope_maint_tests;
+#[cfg(test)]
 mod scope_tests;
 #[cfg(test)]
 mod sessions_equivalence_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod verify_lazy_tests;
 #[cfg(test)]
 mod write_batch_tests;
 

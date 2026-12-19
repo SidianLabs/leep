@@ -1499,6 +1499,12 @@ async fn run_gc(
             "referenced blobs marked by earlier runs: {}",
             r.marked_earlier
         );
+        if r.kept_tree_nodes_missing > 0 {
+            outln!(
+                "kept-tree nodes not found: {} (blobs only they reach are not marked)",
+                r.kept_tree_nodes_missing
+            );
+        }
         outln!("blobs scanned: {}", r.blobs_scanned);
         outln!("{verb}: {} blobs, {} bytes", r.condemned, r.condemned_bytes);
         outln!("already condemned: {}", r.already_condemned);
