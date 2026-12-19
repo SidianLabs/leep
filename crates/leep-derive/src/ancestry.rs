@@ -257,16 +257,6 @@ impl Repo {
         Ok(false)
     }
 
-    /// The maximal common ancestors of `a` and `b`, newest first.
-    #[cfg(test)]
-    pub(crate) async fn common_ancestor_heads(
-        &self,
-        a: ChangesetId,
-        b: ChangesetId,
-    ) -> Result<Vec<ChangesetId>> {
-        Ok(self.paint_down(a, b, None).await?.heads)
-    }
-
     /// git's paint-down walk (each changeset marked with the sides reaching
     /// it; one both reach marks everything behind it stale): the maximal
     /// common ancestors of `a` and `b`, newest first, and the changesets
