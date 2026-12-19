@@ -68,7 +68,14 @@ impl Repo {
             return Err(Error::Invalid(format!("unknown parent {parent}")));
         }
         let base = self.root_tree(parent).await?;
-        let tree = build_tree(self, Reads::Repo, base, &cs.changes).await?.root;
+        // Under the parent, whose tree this one is built on, which may be
+        // unstored (ADR 0069), as `store_changeset` builds it.
+        let tree = Repo::under(
+            &[parent],
+            Box::pin(build_tree(self, Reads::Repo, base, &cs.changes)),
+        )
+        .await?
+        .root;
         if tree != self.root_tree(tip).await? {
             return refuse("the changeset's tree is not the tree of the tip".into());
         }
