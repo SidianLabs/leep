@@ -653,7 +653,7 @@ impl<V, const BUDGET: usize> SizedCache<V, BUDGET> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn clear(&self) {
         let mut m = self.inner.lock().unwrap();
         m.new.clear();
@@ -788,7 +788,7 @@ impl Repo {
             trees: Arc::default(),
             nodes: Arc::default(),
             lazy: Arc::default(),
-            lazy_create: false,
+            lazy_create: crate::lazy_tree::sweep_forces_lazy_create(),
             search_trees: Arc::default(),
             skiplists: Arc::default(),
             skip_reads: Arc::default(),
@@ -992,7 +992,7 @@ impl Repo {
     /// them when read (ADR 0069). Off stores them, as before; either way a
     /// tree created without its nodes reads the same.
     pub fn with_lazy_create_trees(mut self, on: bool) -> Self {
-        self.lazy_create = on;
+        self.lazy_create = on || crate::lazy_tree::sweep_forces_lazy_create();
         self
     }
 
@@ -1202,16 +1202,6 @@ impl Repo {
             .await
     }
 
-    /// [`Repo::store_server_changeset`] writing `rows` with the changeset, as
-    /// in [`Repo::create_changeset_with_rows`].
-    pub(crate) async fn store_server_changeset_with_rows(
-        &self,
-        cs: Changeset,
-        rows: Vec<DerivedRow>,
-    ) -> Result<ChangesetId> {
-        self.store_changeset(cs, false, rows, Vec::new()).await
-    }
-
     /// Validate `cs`, build its tree, and store it with its root tree,
     /// generation and skiplist rows and `extra` in one write (ADR 0031). What
     /// it reads first (parents, their rows, blob condemnations) is read in two
@@ -1334,36 +1324,49 @@ impl Repo {
         // restart, after the checks above found them. A lazy create
         // flushes the contents alone.
         let mut lazily = false;
-        let tree = match lazy_depth {
-            None => apply_changes(self, base, &cs.changes).await?,
-            Some(_) => {
-                let built = build_tree(self, Reads::Repo, base, &cs.changes).await?;
-                // Not exact (ADR 0070): nearly every lazy create misses here.
-                // A loose root is read directly; one in a pack another
-                // process published a moment ago has its whole tree below it
-                // (packs are written whole, roots after their nodes), and
-                // taking it for unstored only makes this tree lazy over
-                // stored nodes, which readers derive alike.
-                if self
-                    .read_tree_stored_with(built.root, false)
-                    .await?
-                    .is_some()
-                {
-                    // A root that is stored must have its whole tree below
-                    // it, and this one may be left from an interrupted
-                    // write: store the tree after all.
-                    lazy_depth = None;
-                    apply_changes(self, base, &cs.changes).await?
-                } else {
-                    let named = named_contents(&cs.changes);
-                    if !named.is_empty() {
-                        self.blobs.flush_blobs(&named).await?;
+        // Under the parent, whose tree this one is built on, which may be
+        // unstored (ADR 0069).
+        let scope: Vec<ChangesetId> = cs.parents.first().copied().into_iter().collect();
+        let tree = Repo::under(
+            &scope,
+            Box::pin(async {
+                Ok::<_, Error>(match lazy_depth {
+                    None => apply_changes(self, base, &cs.changes).await?,
+                    Some(_) => {
+                        let built = build_tree(self, Reads::Repo, base, &cs.changes).await?;
+                        // Not exact (ADR 0070): nearly every lazy create
+                        // misses here. A loose root is read directly; one in
+                        // a pack another process published a moment ago has
+                        // its whole tree below it (packs are written whole,
+                        // roots after their nodes), and taking it for
+                        // unstored only makes this tree lazy over stored
+                        // nodes, which readers derive alike.
+                        if self
+                            .read_tree_stored_with(built.root, false)
+                            .await?
+                            .is_some()
+                        {
+                            // A root that is stored must have its whole
+                            // tree below it, and this one may be left from
+                            // an interrupted write: store the tree after all.
+                            lazy_depth = None;
+                            apply_changes(self, base, &cs.changes).await?
+                        } else {
+                            let named = named_contents(&cs.changes);
+                            if !named.is_empty() {
+                                self.blobs.flush_blobs(&named).await?;
+                            }
+                            lazily = true;
+                            crate::lazy_tree::sweep_shadow(
+                                built.nodes.iter().map(|(h, _, n)| (h, n)),
+                            );
+                            built.root
+                        }
                     }
-                    lazily = true;
-                    built.root
-                }
-            }
-        };
+                })
+            }),
+        )
+        .await?;
 
         let started = std::time::Instant::now();
         let mut parent_generations = Vec::with_capacity(cs.parents.len());
@@ -1653,7 +1656,7 @@ impl Repo {
     }
 
     /// Keep `id`'s root tree for [`Repo::root_tree`], read or computed.
-    fn remember_root(&self, id: ChangesetId, root: Hash) {
+    pub(crate) fn remember_root(&self, id: ChangesetId, root: Hash) {
         if self.root_cache {
             self.ancestry.update(id, |e| e.root = Some(root));
         }
@@ -1819,9 +1822,10 @@ impl Repo {
         if let Some(n) = self.read_tree_stored_opt(tree).await? {
             return Ok(n);
         }
-        self.lazy_node(tree)
-            .await?
-            .ok_or_else(|| Error::NotFound(format!("tree {tree}")))
+        match self.lazy_node(tree).await? {
+            Some(n) => Ok(n),
+            None => self.missing_tree(tree),
+        }
     }
 
     /// [`Repo::read_tree`] of a stored node (or one a land batch attempt
@@ -1844,6 +1848,7 @@ impl Repo {
         if let Some(n) = self.nodes.get(&tree) {
             return Ok(Some(n));
         }
+        self.forget_before_tree_read();
         let stored = match self.blobs.get(&tree).await? {
             None if exact && tree != TreeNode::empty_hash() => self.blobs.get_exact(&tree).await?,
             b => b,
@@ -1928,7 +1933,9 @@ impl Repo {
                     Some(n) => {
                         nodes.insert(t, n);
                     }
-                    None => return Err(Error::NotFound(format!("tree {t}"))),
+                    None => {
+                        nodes.insert(t, self.missing_tree(t)?);
+                    }
                 }
             }
         }
@@ -1962,6 +1969,7 @@ impl Repo {
         let mut found = if distinct.is_empty() {
             Vec::new()
         } else {
+            self.forget_before_tree_read();
             self.blobs.get_many(&distinct).await?
         };
         if found.len() != distinct.len() {
@@ -2054,10 +2062,13 @@ impl Repo {
         let derived = self.lazy_first(&[tree]).await?.remove(&tree);
         let stored = match derived {
             Some(n) => Some(Bytes::from(n.encode())),
-            None => match self.blobs.get(&tree).await? {
-                None if tree != TreeNode::empty_hash() => self.blobs.get_exact(&tree).await?,
-                b => b,
-            },
+            None => {
+                self.forget_before_tree_read();
+                match self.blobs.get(&tree).await? {
+                    None if tree != TreeNode::empty_hash() => self.blobs.get_exact(&tree).await?,
+                    b => b,
+                }
+            }
         };
         let view = match stored {
             Some(b) if Hash::of_object(TreeNode::KIND, &b) != tree => {
@@ -2067,7 +2078,7 @@ impl Repo {
             None if tree == TreeNode::empty_hash() => TreeView::empty(),
             None => match self.lazy_node(tree).await? {
                 Some(n) => TreeView::parse(Bytes::from(n.encode()))?,
-                None => return Err(Error::NotFound(format!("tree {tree}"))),
+                None => TreeView::parse(Bytes::from(self.missing_tree(tree)?.encode()))?,
             },
         };
         let view = Arc::new(view);

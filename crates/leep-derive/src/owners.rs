@@ -106,7 +106,8 @@ fn ancestor_dirs(path: &RepoPath) -> Vec<&str> {
 /// Resolves owners against one tree, reading each directory's file once.
 pub struct OwnersResolver<'a> {
     repo: &'a Repo,
-    tree: Option<Hash>,
+    /// The head and its root: each read is under the head (ADR 0069).
+    tree: Option<(ChangesetId, Hash)>,
     files: HashMap<String, Option<OwnersFile>>,
 }
 
@@ -114,7 +115,7 @@ impl<'a> OwnersResolver<'a> {
     /// Owners as of `head`'s tree; with no head nothing has owners.
     pub async fn new(repo: &'a Repo, head: Option<ChangesetId>) -> Result<Self> {
         let tree = match head {
-            Some(h) => Some(repo.root_tree(h).await?),
+            Some(h) => Some((h, repo.root_tree(h).await?)),
             None => None,
         };
         Ok(OwnersResolver {
@@ -133,7 +134,7 @@ impl<'a> OwnersResolver<'a> {
     }
 
     async fn read(&self, dir: &str) -> Result<Option<OwnersFile>> {
-        let Some(tree) = self.tree else {
+        let Some((head, tree)) = self.tree else {
             return Ok(None);
         };
         let name = if dir.is_empty() {
@@ -141,10 +142,8 @@ impl<'a> OwnersResolver<'a> {
         } else {
             format!("{dir}/{OWNERS_FILE}")
         };
-        let Some(info) = self
-            .repo
-            .file_at(tree, &RepoPath::new(name.clone())?)
-            .await?
+        let path = RepoPath::new(name.clone())?;
+        let Some(info) = Repo::under(&[head], Box::pin(self.repo.file_at(tree, &path))).await?
         else {
             return Ok(None);
         };

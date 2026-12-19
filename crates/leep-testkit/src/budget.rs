@@ -1040,6 +1040,33 @@ impl MetaStore for Budget {
         Ok(())
     }
 
+    async fn put_changesets_with_derived_if_new(
+        &self,
+        changesets: &[Changeset],
+        rows: &[DerivedRow],
+        if_new: &[(ChangesetId, DerivedRow)],
+    ) -> Result<Vec<ChangesetId>> {
+        let new_rows: Vec<DerivedRow> = if_new.iter().map(|(_, r)| r.clone()).collect();
+        let inserted = self
+            .meta(
+                "meta.put_changesets_with_derived",
+                n(changesets.len() + rows.len() + if_new.len()),
+                changesets.iter().map(cs_len).sum::<u64>() + rows_len(rows) + rows_len(&new_rows),
+                self.meta
+                    .put_changesets_with_derived_if_new(changesets, rows, if_new),
+                none,
+            )
+            .await?;
+        self.kind_rows(rows);
+        let written: Vec<DerivedRow> = if_new
+            .iter()
+            .filter(|(id, _)| inserted.contains(id))
+            .map(|(_, r)| r.clone())
+            .collect();
+        self.kind_rows(&written);
+        Ok(inserted)
+    }
+
     fn supports_leases(&self) -> bool {
         self.meta.supports_leases()
     }

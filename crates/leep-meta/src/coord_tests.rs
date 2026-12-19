@@ -155,10 +155,11 @@ async fn a_schema_before_events_keeps_no_events() {
     assert_eq!(c.sweep_events(i64::MAX, 10).await.unwrap(), 0);
 }
 
-/// A stuck appender holding the events lock costs the others an error
+/// A stuck appender holding the events lock costs the others a refusal
 /// within the lock timeout (ADR 0099), never a data-pool connection held
-/// until the statement timeout: bounds reads fail, appends fail (the
-/// server counts them as dropped), and both work once it lets go.
+/// until the statement timeout: bounds reads and appends are refused with
+/// `events-lock` (safe to retry: nothing was read or written; the server
+/// counts a refused append as dropped), and both work once it lets go.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stuck_event_appender_does_not_hold_others_for_long() {
     use leep_core::coord::NewEvent;
@@ -185,11 +186,11 @@ async fn a_stuck_event_appender_does_not_hold_others_for_long() {
     let r = tokio::time::timeout(bound, c.events_bounds())
         .await
         .expect("a bounds read fails within its lock timeout, not hung");
-    assert!(r.is_err(), "{r:?}");
+    assert_events_lock_refused(r);
     let r = tokio::time::timeout(bound, c.append_events(std::slice::from_ref(&e)))
         .await
         .expect("an append fails within its lock timeout, not hung");
-    assert!(r.is_err(), "{r:?}");
+    assert_events_lock_refused(r);
     assert!(c.events_after(0, 10).await.unwrap().is_empty());
     sqlx::query("SELECT pg_advisory_unlock($1, 1)")
         .bind(crate::coord::EVENTS_LOCK)
@@ -198,6 +199,58 @@ async fn a_stuck_event_appender_does_not_hold_others_for_long() {
         .unwrap();
     let top = c.append_events(&[e]).await.unwrap();
     assert_eq!(c.events_bounds().await.unwrap().newest, top);
+}
+
+/// A statement behind the events lock that waits out the lock timeout on
+/// the events table (held here by a lock on the table itself) is refused
+/// the same way: nothing was written or read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_events_table_refuses_the_append_and_the_bounds_read() {
+    use leep_core::coord::NewEvent;
+    let Some((s, _schema)) = crate::tests::pg_store("coordeventtable").await else {
+        return;
+    };
+    let c = s.coord_store().unwrap();
+    let e = NewEvent {
+        kind: "note.added".into(),
+        session_id: None,
+        principal: "ada".into(),
+        subject: "note:1".into(),
+        paths: Vec::new(),
+        payload: "{}".into(),
+        created: T0,
+    };
+    let mut held = s.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let bound = std::time::Duration::from_secs(10);
+    let r = tokio::time::timeout(bound, c.append_events(std::slice::from_ref(&e)))
+        .await
+        .expect("an append fails within its lock timeout, not hung");
+    assert_events_lock_refused(r);
+    let r = tokio::time::timeout(bound, c.events_bounds())
+        .await
+        .expect("a bounds read fails within its lock timeout, not hung");
+    assert_events_lock_refused(r);
+    held.rollback().await.unwrap();
+    let top = c.append_events(&[e]).await.unwrap();
+    assert_eq!(c.events_bounds().await.unwrap().newest, top);
+}
+
+fn assert_events_lock_refused<T: std::fmt::Debug>(r: leep_core::Result<T>) {
+    match r {
+        Err(leep_core::Error::Refused {
+            refused,
+            retry_after_ms,
+            ..
+        }) => {
+            assert_eq!(refused, leep_core::api::REFUSED_EVENTS_LOCK);
+            assert!(retry_after_ms > 0);
+        }
+        r => panic!("expected an events-lock refusal, got {r:?}"),
+    }
 }
 
 /// Paths compare bytewise on Postgres too: a directory's range scan holds
@@ -353,4 +406,78 @@ async fn a_stuck_note_writer_does_not_hold_others_for_long() {
         .unwrap();
     drop(held);
     c.add_note(&n).await.unwrap();
+}
+
+/// A note write that waits past the note lock timeout on a row another
+/// transaction holds (a report by someone else, a slow supersession) is
+/// refused like one that waits on the note lock: 503 with a retry and
+/// nothing written, never a storage error (500).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn postgres_a_note_row_held_past_the_lock_timeout_refuses_the_write() {
+    use leep_core::coord::{AnchorType, NewNote, NoteChange, NoteKind, NoteState, NoteTrust};
+    let Some((s, _schema)) = crate::tests::pg_store("coord_row_lock").await else {
+        return;
+    };
+    let c = s.coord_store().unwrap();
+    let t0 = leep_core::store::unix_now();
+    let new = |who: &str, title: &str| NewNote {
+        kind: NoteKind::Finding,
+        anchor_type: AnchorType::Path,
+        anchor: "race/a.rs".into(),
+        at_changeset: None,
+        at_blob: None,
+        lines: None,
+        title: title.into(),
+        body: String::new(),
+        principal: who.into(),
+        agent_model: None,
+        session_id: None,
+        trust: NoteTrust::Agent,
+        supersedes: None,
+        created: t0,
+        expires: Some(t0 + 3600),
+        max_open: 100,
+        max_per_hour: 1000,
+        max_per_day: 1000,
+    };
+    // Principals no other test uses: the note lock's keys are database-wide.
+    let target = c.add_note(&new("row-lock-eve", "v0")).await.unwrap();
+    let mut hold = s.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM notes WHERE id = $1 FOR UPDATE")
+        .bind(target.id as i64)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let mut next = new("row-lock-eve", "v1");
+    next.supersedes = Some(target.id);
+    // Refused for the held row, not for another test's hold on the
+    // principal's note lock.
+    let refused = |what: &str, e: leep_core::Error| {
+        assert!(
+            matches!(&e, leep_core::Error::Refused { message, .. }
+                if message.contains("holds this note")),
+            "{what}: {e:?}"
+        );
+    };
+    refused("supersede", c.add_note(&next).await.unwrap_err());
+    let report = NoteChange::Report {
+        by: "row-lock-bob".into(),
+        max_per_hour: 10,
+        owner: false,
+    };
+    refused(
+        "report",
+        c.change_note(target.id, &report, t0).await.unwrap_err(),
+    );
+    hold.rollback().await.unwrap();
+    // Nothing was written, and both go through once the row is free.
+    assert_eq!(
+        c.get_note(target.id).await.unwrap().unwrap().state,
+        NoteState::Open
+    );
+    let won = c.add_note(&next).await.unwrap();
+    assert_eq!(
+        c.get_note(target.id).await.unwrap().unwrap().superseded_by,
+        Some(won.id)
+    );
 }

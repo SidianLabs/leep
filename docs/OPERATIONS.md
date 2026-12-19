@@ -207,14 +207,14 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_notices_followed_total` | counter | `level` | Notices followed within 10 minutes: the session's declared scope and claims stopped covering the path the notice was about, or the session ended. Against `leep_overlap_notices_total` it is the share of notices agents act on; a level that is almost never followed is noise (design F.3). |
 | `leep_notices_omitted_total` | counter | `reason` = `timeout`, `error`, `full` | Parts of notices left out of an answer: the path, `landed` or duplicate part took over 150 ms (`timeout`; 2 s for an overlaps query) or failed (`error`), or the server's memory of said notices was full (`full`, 100,000 sessions, purged of expired entries at most once a minute). The other parts still came, and the answers themselves were unaffected; a steady `timeout` rate means the coordination store, or the history reads of `landed`, are slow. |
 | `leep_notes_added_total` | counter | `trust` = `agent`, `human`; `kind` = `finding`, `gotcha`, `decision`, `howto` | Notes written (`POST /v1/notes`, ADR 0098). `trust` is the writing token's `kind`. |
-| `leep_notes_refused_total` | counter | `reason` = `too_many`, `rate`, `daily`, `invalid`, `supersede`, `report_rate`, `endorse_forbidden`, `endorse_conflict`, `endorse_other` | Notes and reports refused (`report_rate`: a principal that hid 30 notes by reports in the last hour, 429): the principal had 200 open (`too_many`, 400) or wrote 30 in the last hour (`rate`, 429) or 100 in the last day (`daily`, 429), the text, anchor or kind was bad (`invalid`; also a path not at the revision), or the note it superseded was another's or no longer open (`supersede`). A steady `rate` or `too_many` from one token is a runaway or hostile writer: look at its notes (`leep note list --principal NAME`). |
+| `leep_notes_refused_total` | counter | `reason` = `too_many`, `rate`, `daily`, `invalid`, `supersede`, `lock`, `report_rate`, `endorse_forbidden`, `endorse_conflict`, `endorse_other` | Notes and reports refused (`report_rate`: a principal that hid 30 notes by reports in the last hour, 429): the principal had 200 open (`too_many`, 400) or wrote 30 in the last hour (`rate`, 429) or 100 in the last day (`daily`, 429), the text, anchor or kind was bad (`invalid`; also a path not at the revision), or the note it superseded was another's or no longer open (`supersede`). `lock` counts a note write (`POST /v1/notes`, a supersession included), a report or an endorsement refused with 503 `note-lock` after waiting 2 s: for a write, on another write of the same principal or on the note's row; for a report or an endorsement, on the note's row (safe to retry; a steady rate means writes are stuck behind one another). A steady `rate` or `too_many` from one token is a runaway or hostile writer: look at its notes (`leep note list --principal NAME`). |
 | `leep_notes_reported_total` | counter | `effect` = `hidden`, `counted` | Notes reported: an open agent note nobody endorsed is hidden at once (`hidden`), as is a human or endorsed one reported by a human owner of its path; any other report of those, or of one already closed, is only counted. Many `hidden` reports of one principal's notes are a reason to revoke them (`leep-server notes revoke`). The reporter is not a label (unbounded); each report is an INFO log line `note reported` with `note`, `reporter` and `effect`, and a hidden note records `reported_by`. |
-| `leep_notes_endorsed_total` | counter | none | Notes a human owner endorsed (`POST /v1/notes/{id}/endorse`, ADR 0098). Refusals count in `leep_notes_refused_total` as `endorse_forbidden` (not a person's token, not an owner, the writer), `endorse_conflict` (closed or stale) or `endorse_other`. |
+| `leep_notes_endorsed_total` | counter | none | Notes a human owner endorsed (`POST /v1/notes/{id}/endorse`, ADR 0098). Refusals count in `leep_notes_refused_total` as `endorse_forbidden` (not a person's token, not an owner, the writer), `endorse_conflict` (closed or stale), `lock` (503 `note-lock`) or `endorse_other`. |
 | `leep_notes_stale_suppressed_total` | counter | none | Stale agent notes left out of context packs: their file changed since they were written. Steadily high means agents leave notes on fast-moving files; they are still listed by `GET /v1/notes` with `stale: true`. |
 | `leep_context_notes_total` | counter | `trust` = `endorsed`, `human`, `agent` | Notes context packs carried, after the budget cut. Against `leep_context_packs_total`, notes per pack; `endorsed` near zero means owners are not endorsing. |
 | `leep_notes_swept_total` | counter | `reason` = `expired`, `closed` | Notes deleted by the per-minute sweep: open ones past their life (90 days for agents, 365 for humans), and superseded, retracted or reported ones 30 days after they closed. |
 | `leep_events_appended_total` | counter | `kind` = `session.started`, `session.paths`, `session.ended`, `note.added`, `note.endorsed`, `note.superseded` | Coordination events appended (ADR 0099), by the server that emitted them, every 250 ms. |
-| `leep_events_dropped_total` | counter | `reason` = `full`, `error`, `off` | Events lost before they were stored: the server's buffer of 10,000 was full (`full`), the append failed (`error`, logged as `appending events failed`), or the store keeps no events (`off`). No answer was affected; readers miss those events and resync from state. A steady `error` rate means the coordination store is failing. |
+| `leep_events_dropped_total` | counter | `reason` = `full`, `error`, `off` | Events lost before they were stored: the server's buffer of 10,000 was full (`full`), the append failed (`error`, logged as `appending events failed`; also an append refused after waiting 2 s for the events lock, logged with `another events append is in progress`, which means an append is stuck rather than the store failing), or the store keeps no events (`off`). No answer was affected; readers miss those events and resync from state. A steady `error` rate means the coordination store is failing. |
 | `leep_event_waiters` | gauge | – | Long-polls and streams of `GET /v1/events` waiting on this server. At most 10,000 (64 per principal). |
 | `leep_events_refused_total` | counter | `reason` = `server`, `principal`, `lagged` | Waiting event reads refused with 503 `Leep-Refused: events` because the server (`server`) or the principal (`principal`) had as many waiting as it allows, and streams reset because their reader fell 64 events behind (`lagged`). |
 | `leep_events_oldest_age_seconds` | gauge | – | Age of the oldest event kept, set by each sweep. Above `--events-retention` plus a few minutes, the sweep is falling behind the appends (it deletes for up to 5 s a minute per server). |
@@ -289,6 +289,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_lazy_tree_derivations_total` | counter | | Trees of creates rebuilt in memory because a read needed a node that was not stored (ADR 0069). A rate near the read rate of unlanded changesets is normal; one that tracks every log or blame means a history made of lazy creates is walked cold. |
 | `leep_lazy_tree_derive_seconds` | histogram | | Time of one such rebuild, the whole chain down to a stored tree. |
 | `leep_lazy_tree_materialized_total` | counter | | Unstored trees a land stored because it moved a ref to the changeset as it is (a fast-forward or a first land). |
+| `leep_search_pred_unreadable_total` | counter | | Search filter derivations whose predecessor's tree (the first parent's, which rows are patched on) could not be derived, so the rows were derived whole (ADR 0069 section 5). The answer is right, the rows larger. A warning names the predecessor's changeset (once per tree, until the remembered set of 4096 is cleared). Other read errors, such as a corrupt node, still fail the derivation. Causes and actions: (1) a node lost from a stored tree on the line: `leep-server verify` reports `missing_tree`, and `leep-server repair rederive --kind root_tree` restores it; (2) no stored tree within 64 first parents: a lazy create stores a tree at least every 8, so this means stored roots were lost (as in 1) or the line was written under a longer bound, and no tool stores such a line's trees yet; (3) a parent's row in a derived segment this process has not loaded yet, which clears by itself within the segment view's refresh, so a rate that stops needs nothing; (4) a read under changesets that do not lead to the tree, which `verify` cannot see: a bug in Leep, worth reporting with the logged changeset. |
 | `leep_land_replay_seconds` | histogram | `path` | Time one land's replay took, by path. |
 | `leep_land_fast_map_total` | counter | `result` = `hit`, `overlap`, `cold`, `window`, `ineligible` | What the leader's write map said about a replayed land: `hit` took the fast path; `overlap` touches a path the ref changed since its base; `cold` is based on a head older than what the map has seen since this server started leading the ref (or since another server moved it); `window` is based further back than the map's 4,096 changesets; `ineligible` has no base on the ref's first-parent line (a stack on its own landed copy, a root). All but `hit` replay the slow way. |
 | `leep_land_fast_map_resets_total` | counter | none | Times a write map started again from the current head: another server moved the ref, a swap was lost, a fast-forward was too long to follow, or the map outgrew its bound. |
@@ -1687,6 +1688,15 @@ understand:
 A failed migration rolls back completely and leaves the database as it was;
 fix the cause and run `migrate` again. Fresh SQLite and Postgres databases
 need no setup: the first server creates them at the current version.
+
+**Squash claims (ADR 0129).** Upgrade every server of a store before agents
+use a `leep` that sends claims (`leep land --squash` from the release with
+ADR 0129). A claim that reaches an older server is ignored: it stores the
+squash without a `squash-of-v1` row, and the row can never be added later.
+The CLI still lands the squash and says so on stderr (`note: the server does
+not record what a squash holds, ...`). Merges do not read the rows yet; once
+they do, a branch made on such a squash merges against the squash's parent,
+as every branch does today.
 
 **Migration 5 (land ids, ADR 0057) on a large Postgres.** The migration adds
 two nullable columns to `ref_log` (instant) and builds a unique index on it,
@@ -4107,6 +4117,40 @@ A killed repack leaves `.tmp-*` files in `packs/` and `.repack-*` files in the
 shard directories; leave them, the next sweep deletes the first, and a
 server's first sweep after it starts (or the next repack) puts the second
 (whole objects) back.
+
+**Lazy-read sweep** (ADR 0069). A tree created without its nodes is read
+by deriving them from the changesets of the walk's scope; a read outside
+the right scope works only while the caches still hold what built the
+tree, so ordinary tests never see it miss. `scripts/lazy-read-sweep.sh`
+runs the leep-derive and leep-server tests with every create lazy
+(`LEEP_TEST_LAZY_CREATE=1`) and the caches emptied before every read from
+the blob store (`LEEP_TEST_FORGET_LAZY_TREES=log`), records each read site
+that then finds nothing (its walk's scope size and stack frames) and goes
+on with the node, so one run finds every site. It fails on a site no line
+of `scripts/lazy-read-sweep/allow.txt` allows, and on a failed test. A
+line allows a site by the exact name of the function that does the read
+(the innermost frame that is not read machinery, which the file lists
+too), so a new read in a function its callers reach still shows. The
+grain is the function: a second read added in an allowed function's own
+body (in `derive_tree_with`, say) is allowed with it.
+`LEEP_TEST_REQUIRE_SCOPE` fails an unscoped read before it can be logged,
+so the script refuses to start with it set. Which sites a run logs
+can move a little between runs (a miss that cannot go on returns an
+error, and what follows depends on test order), so run it again before
+adding a line for a new site. The tests in `eager.txt`
+assume stored trees and run in a second pass without forced lazy
+creation; `skip.txt` lists the tests it does not run, each with why. A
+name in either that is not a test fails the run, as does a second pass
+that ran fewer tests than `eager.txt` lists. Memory stores only, about an
+hour on 8 cores; `LEEP_SWEEP_TIMEOUT` bounds each pass (default `2h`). It
+reports and is not a required check yet.
+
+```sh
+scripts/lazy-read-sweep.sh --keep /tmp/sweep   # sites.log, lazy.log, eager.log kept
+```
+
+`LEEP_TEST_FORGET_LAZY_TREES=1` instead fails the first such read with its
+backtrace, for one test at a time.
 
 ## Soak tests
 

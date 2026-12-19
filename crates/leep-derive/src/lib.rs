@@ -59,6 +59,9 @@ mod revision;
 pub mod search;
 pub mod sessions;
 mod signatures;
+mod squash_of;
+#[cfg(test)]
+mod squash_of_tests;
 mod text_merge;
 mod tree_ops;
 pub mod warm;
@@ -116,6 +119,8 @@ mod page_tests;
 mod path_page_tests;
 #[cfg(test)]
 mod rebase_onto_tests;
+#[cfg(test)]
+mod scope_tests;
 #[cfg(test)]
 mod sessions_equivalence_tests;
 #[cfg(test)]

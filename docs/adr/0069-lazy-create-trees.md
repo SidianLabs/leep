@@ -175,6 +175,118 @@ paths. The fast path reads only the head and the land's base, both stored.
   tree node answers 404: tree nodes were never part of that endpoint's
   contract for clients, and the clients here fetch only file contents.
 
+### 5. Every read of an unstored tree names its changeset (amendment)
+The origin maps and the climb through cached directories (section 3) are
+caches. Once both have dropped what a read needs, nothing says which
+changeset holds a node, and the read answers "not found: tree" for a
+changeset that exists. A sweep that emptied the caches before every tree
+read found sixteen places that read with nothing else to go on: GET file,
+blame, the path log, review owners, creates on an unstored parent, the
+history-tree derivations, the bounded search scan, land staging and
+replay, the restricted merge, GC mark and sweeps, repack, retention and
+verify. The notes paths (a note's anchor, and its staleness at a head and
+at its own revision) landed after the sweep and read the same way.
+
+The rule: a read of a tree runs under the changesets whose trees it reads
+(`Repo::under(ids, read)`, a task-local list). It is set where a
+changeset id is first turned into its root (GET file and tree, a head's
+owners, a search's start, a note's anchor), and per step of a walk over
+history (blame's batch of steps, the path log and follow per changeset
+and first parent). A read under a list that misses a node derives, last,
+each changeset on the list whose tree is unstored, each at most once per
+read (`Repo::walked_holder`; for a stored one that costs a root read); a
+list set inside another adds to it. Correctness then rests on the list,
+which the caller always has, and not on what the caches still hold. A
+task-local is not inherited by `tokio::spawn`: the tasks of a derivation
+wave carry it (`wavefront::scoped`), and the two other spawns that read
+trees (a search page's walk, a blame's computation) set their own list
+inside the task.
+
+- A create builds under its first parent, whose tree it is built on. That
+  covers the copies a land or a merge stores. The merges' own reads (a
+  rebase, a land's slow replay, `/v1/merge` and the merge scope check)
+  read under the changesets they merge and their base.
+- A land reads under its batch: each land's replay and the staging of a
+  tree it moves the ref to read under the batch's changesets and the head
+  the attempt started from, its own first, since `walked_holder` tries
+  the list in order and stops at the first that holds the node. The heads
+  the batch moves through after that are copies or lands whose trees the
+  staging holds, which are not read through the lazy caches. A read that
+  misses derives each unstored tree on the list again (the chains last
+  one read), so on cold caches a batch of `MAX_BATCH` (64) lazy lands
+  can derive up to 64 chains for one lost node; only the lost-origin path
+  pays it, and a land's own changeset, first on its list, usually holds
+  the node. Storing a
+  changeset's unstored tree (the staging, `materialize_tree`, the sweep's
+  `store_unstored_trees`) reads under that changeset.
+- A derivation reads under the changeset and its parents (the history
+  tree compares the two trees).
+- `RootTree` is the exception: it reads under its first parent alone,
+  replacing whatever the caller reads under. The only tree it reads is the
+  parent's, and the changeset itself on the list is harmful: for a node the
+  caches lost, `walked_holder` asks for the root of each changeset listed,
+  and for the changeset being derived that starts the same derivation again
+  in a new wave, which loses the node the same way, without end. Under
+  forced lazy creation a backup check hung there. For the caller this means
+  only that its own changesets are not searched for a node of the parent's
+  tree, which the parent's chain holds anyway; its list is back in force
+  when the derivation returns.
+- Inside a derivation of root tree rows, deriving an unstored tree can
+  need the row of an ancestor that its range did not reach: the range's
+  walk down stops at the first present row, so a row missing above a
+  present one (a partial repair, an interrupted rederive, a segment this
+  process has not loaded) is not in it. `Repo::root_for_lazy` derives such
+  a row then, one derivation deeper, inside the one holding the lock; the
+  next such row below is one deeper again. This nests over history, on
+  the heap (each level a wave of spawned tasks) rather than the call
+  stack, so it is bounded: `HELD` lists the kind once more per level, wave
+  tasks inherit it, and at `MAX_ROOT_NESTING` (8) levels the read fails
+  with an error naming the row and `repair rederive --kind root_tree
+  --missing`: a 500, like a missing tree, but one that says what to run. A run
+  of missing rows with no present row between them is one level: the
+  range takes the whole run. A lazy create stores a tree at least every
+  `MAX_LAZY_DEPTH` (8) first parents and a stored tree ends the chain, so
+  history written under that bound nests a few levels at most.
+- A predecessor read only as a patch base (the search filters of a tree
+  are patched on its first parent's, ADR 0094) is not needed for the
+  answer: a whole row is always valid. When its tree does not derive (a
+  node gone below it, no stored tree within `MAX_LAZY_CHAIN`, or a parent's
+  row in a derived segment this process has not loaded yet), a server
+  derives the rows whole, counts it in `leep_search_pred_unreadable_total`
+  and logs the predecessor's changeset once per searched tree, rather than
+  failing the search of a healthy changeset. Any other error (a corrupt
+  node, a failing store) fails the derivation as before. Only the node
+  read falls back: the predecessor's rows and keyframes are read as
+  optional anyway. A test build with the check below on fails instead, so
+  that a predecessor read under the wrong list is not hidden behind the
+  fallback.
+
+Not yet under the rule, each on its own change: GC mark, the repack's
+pack-order walk, retention's content liveness and search backfill, and
+verify's git tree ids and trigram rows (sites 10 and 12 to 14); and
+`gc-unreachable`'s report. The changeset sweep (site 11) reads only to
+store a changeset's tree, under that changeset.
+
+In a test build, `LEEP_TEST_REQUIRE_SCOPE=1` (or a handle's
+`require_scope`) makes a node answered from the lazy caches or derived
+while the task reads under no changeset an error, which names the read
+(and is printed, since through a server it is a bare 500). It needs no
+cache to be emptied at the right moment, so a test that reaches such a
+read fails at once. It stays off by default until every place above reads
+under its changesets; `LEEP_TEST_FORGET_LAZY_TREES` empties the caches
+before every tree read, which shows a read under the wrong list. Few tests
+create lazily, so `LEEP_TEST_LAZY_CREATE=1` makes every handle a test
+builds create lazily, including those built with
+`with_lazy_create_trees(false)`: with the check on, one run of a crate's
+tests names the unscoped reads it reaches. Tests of eager layouts and read
+counts fail under it for that reason alone. `scripts/lazy-read-sweep.sh`
+sets it too, logging read sites instead of failing them (docs/OPERATIONS.md,
+"Lazy-read sweep"). A site the sweep no longer finds has a scope; that the
+scope is complete is a matter of reading the code. For the land sites it
+was read: `walked_holder` derives each listed changeset's whole unstored
+chain, stack members' nodes included, and `reading_under` only extends an
+outer list, never narrows it.
+
 ## Consequences
 - A create writes no tree node: on the filesystem store, a create three
   levels down added five tree files before and none now

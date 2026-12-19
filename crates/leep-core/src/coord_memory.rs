@@ -1277,7 +1277,7 @@ pub async fn check_note_anchors_contract(store: &dyn CoordStore) {
         [on_review.id, on_ref.id, planned.id, path.id]
     );
     let at = |p: &str| NoteFilter {
-        path: Some(p.into()),
+        paths: vec![p.into()],
         ..all.clone()
     };
     assert_eq!(list(at("anc/b/c.rs")).await, [planned.id]);
@@ -1285,6 +1285,49 @@ pub async fn check_note_anchors_contract(store: &dyn CoordStore) {
     assert_eq!(list(at("anc/a.rs")).await, [path.id]);
     assert!(list(at("review/anc")).await.is_empty(), "a ref is no path");
     assert!(list(at("17")).await.is_empty(), "a review is no path");
+    // Several paths: the notes on any, each once, newest first.
+    let on_any = |ps: &[&str]| NoteFilter {
+        paths: ps.iter().map(|p| p.to_string()).collect(),
+        ..all.clone()
+    };
+    assert_eq!(
+        list(on_any(&[
+            "anc/a.rs",
+            "anc/b/c.rs/d",
+            "anc/b/c.rs",
+            "nowhere"
+        ]))
+        .await,
+        [planned.id, path.id]
+    );
+    assert!(list(on_any(&["review/anc", "17"])).await.is_empty());
+    let too_many: Vec<String> = (0..=crate::coord::MAX_NOTE_FILTER_PATHS)
+        .map(|i| format!("p{i}"))
+        .collect();
+    let f = NoteFilter {
+        paths: too_many,
+        ..all.clone()
+    };
+    assert!(store.list_notes(&f).await.is_err(), "past the path cap");
+    // Under the path cap, but past the anchor cap: 4 trees of 99 levels.
+    let deep: Vec<String> = (0..4)
+        .map(|t| format!("t{t}/{}", vec!["d"; 98].join("/")))
+        .collect();
+    let f = NoteFilter {
+        paths: deep.clone(),
+        ..all.clone()
+    };
+    assert!(
+        f.path_anchors().len() > crate::coord::MAX_NOTE_FILTER_ANCHORS,
+        "{}",
+        f.path_anchors().len()
+    );
+    assert!(store.list_notes(&f).await.is_err(), "past the anchor cap");
+    let f = NoteFilter {
+        paths: deep[..3].to_vec(),
+        ..all.clone()
+    };
+    assert!(store.list_notes(&f).await.is_ok(), "at most the anchor cap");
     let by_ref = NoteFilter {
         anchor_ref: Some("review/anc".into()),
         ..all.clone()
@@ -1412,7 +1455,7 @@ pub async fn check_notes_contract(store: &dyn CoordStore) {
         [below.id, sib.id, on_cs.id, dir.id, a.id]
     );
     let at = |p: &str| NoteFilter {
-        path: Some(p.into()),
+        paths: vec![p.into()],
         ..all.clone()
     };
     assert_eq!(list(at("src/auth/token.rs")).await, [dir.id, a.id]);
@@ -1444,7 +1487,7 @@ pub async fn check_notes_contract(store: &dyn CoordStore) {
     .is_empty());
     // Probes are bounded: a path past MAX_PATH_BYTES, or too many anchors.
     let long = NoteFilter {
-        path: Some("a/".repeat(200)),
+        paths: vec!["a/".repeat(200)],
         ..all.clone()
     };
     assert!(store.list_notes(&long).await.is_err());
@@ -1495,23 +1538,47 @@ pub async fn check_notes_contract(store: &dyn CoordStore) {
     };
     assert_eq!(list(closed).await, [a.id]);
 
-    // Concurrent supersessions of one note: one winner, the rest refused
-    // and stored nothing.
+    // Concurrent supersessions of one note: at most one winner, the rest
+    // refused and stored nothing. A loser is told the note is no longer
+    // open (409) or, on a loaded database where it waited out the note
+    // lock, to try again (503); if every writer waited it out, nothing was
+    // stored, and supersede again (a few times, while refused) to get one.
     let target = store
         .add_note(&note("eve", "race/a.rs", "v0"))
         .await
         .unwrap();
-    let tasks = (0..16).map(|i| {
-        let mut n = note("eve", "race/a.rs", &format!("v{}", i + 1));
+    let superseding = |title: &str| {
+        let mut n = note("eve", "race/a.rs", title);
         n.supersedes = Some(target.id);
+        n
+    };
+    let tasks = (0..16).map(|i| {
+        let n = superseding(&format!("v{}", i + 1));
         async move { store.add_note(&n).await }
     });
     let results = futures_util::future::join_all(tasks).await;
-    let won: Vec<&Note> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
-    assert_eq!(won.len(), 1, "one winner");
+    let mut won: Vec<Note> = results
+        .iter()
+        .filter_map(|r| r.as_ref().ok().cloned())
+        .collect();
+    assert!(won.len() <= 1, "one winner at most: {}", won.len());
     for r in &results {
         if let Err(e) = r {
-            assert!(matches!(e, Error::Conflict(_)), "{e}");
+            assert!(
+                matches!(e, Error::Conflict(_))
+                    || matches!(e, Error::Refused { refused, .. }
+                        if *refused == crate::api::REFUSED_NOTE_LOCK),
+                "{e}"
+            );
+        }
+    }
+    let mut tries = 0;
+    while won.is_empty() {
+        tries += 1;
+        match store.add_note(&superseding("v17")).await {
+            Ok(n) => won.push(n),
+            Err(Error::Refused { .. }) if tries < 10 => {}
+            Err(e) => panic!("superseding after every writer was refused: {e}"),
         }
     }
     let eve = NoteFilter {
@@ -1519,6 +1586,11 @@ pub async fn check_notes_contract(store: &dyn CoordStore) {
         ..all.clone()
     };
     assert_eq!(list(eve.clone()).await, [won[0].id, target.id]);
+    let old = store.get_note(target.id).await.unwrap().unwrap();
+    assert_eq!(
+        (old.state, old.superseded_by),
+        (NoteState::Superseded, Some(won[0].id))
+    );
 
     // Caps: open notes per principal, and notes per hour.
     let mut capped = note("cap", "cap/a", "one");

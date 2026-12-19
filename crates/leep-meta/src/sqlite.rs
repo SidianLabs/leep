@@ -1507,6 +1507,39 @@ impl MetaStore for SqliteMetaStore {
         tx.commit().await.map_err(storage)
     }
 
+    /// One immediate transaction; each insert decides its `if_new` rows.
+    async fn put_changesets_with_derived_if_new(
+        &self,
+        changesets: &[Changeset],
+        rows: &[DerivedRow],
+        if_new: &[(ChangesetId, DerivedRow)],
+    ) -> Result<Vec<ChangesetId>> {
+        let mut encoded = Vec::with_capacity(changesets.len());
+        for cs in changesets {
+            encoded.push((cs.id(), self.encode(cs).await?));
+        }
+        let mut tx = self
+            .db_for("put_changesets_with_derived")
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let mut inserted = Vec::new();
+        for (id, data) in &encoded {
+            if self.insert_changeset(&mut tx, id, data).await? {
+                inserted.push(*id);
+            }
+        }
+        put_rows(&mut tx, rows).await?;
+        let new: Vec<DerivedRow> = if_new
+            .iter()
+            .filter(|(id, _)| inserted.contains(id))
+            .map(|(_, r)| r.clone())
+            .collect();
+        put_rows(&mut tx, &new).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(inserted)
+    }
+
     async fn schema_version(&self) -> Result<Option<u64>> {
         let v: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations")
             .fetch_one(self.db_for("schema_version"))

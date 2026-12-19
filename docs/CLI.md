@@ -787,7 +787,7 @@ what lands. Before anything is made, it refuses:
 | The branch has commits this copy lacks | 1 | `leep sync`, look at them |
 | With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
 | The target has moved, and the two have merged each other, or the branch has more than 64 changesets | 5 | the same; the branch's own changes cannot be told from the target's |
-| The branch changes no file | 6 | nothing to land |
+| The branch changes no file, and its head is not in the target's history | 6 | nothing to land (a head in it, as with no commits of its own or a branch behind the target, exits 0: below) |
 
 Then it compares the new changeset with the branch's head, and lands it only
 if no file differs.
@@ -808,9 +808,42 @@ if no file differs.
 - **Running it again** is safe. After a lost answer it sends the same land
   again, which cannot land twice; after a refusal for review it uses the same
   changeset, as long as the branch, the target and the message are the same.
+- **Already landed.** Nothing is made or moved, and it exits 0, in two
+  cases, also with `--exact`:
+  - The branch's head is in the target's history: it landed as itself, or
+    the branch has no commits of its own, or is behind the target.
+    `nothing to land: BRANCH's head ID is already in TARGET's history`.
+    Whatever the target did since stands, a revert included; to apply the
+    change again, commit it again (revert the revert) and land that.
+  - The target has every file the branch changes (content, kind, or its
+    absence) as the branch's head has it: the squash landed, or the branch
+    landed commit by commit as copies.
+    `nothing to land: TARGET already has BRANCH's files (landed as ID)`,
+    where `ID` is the changeset that put them there, looked for among the
+    target's last 200 changesets; without the parenthesis when it is not
+    found. If the target has since changed one of those files back, the
+    test fails and the squash lands again: that is how to apply it again
+    on purpose.
+
+  A branch only part of which is on the target lands the rest. The working
+  copy stays on the branch, and a squash left waiting for a review is
+  dropped. `--json` keeps the land answer's shape, with `landed` the
+  target's head and `attempts` 0, and adds
+  `nothing_to_land: {reason, landed_as}` (`reason` is `in_history` or
+  `has_files`; `landed_as` the id or `null`); `squashed.changeset` is
+  `null`. A consumer must look at `nothing_to_land` first: `status` is
+  `landed` though nothing landed.
 - **Reviews do not carry over.** The changeset is new, and it does not name
   the ones it replaces. On a ref that requires reviews, have the squash
   itself approved; the refusal prints its id.
+- **What the squash holds is recorded.** The changeset is sent with the
+  claim that it is a squash of the branch's head (ADR 0129). The server
+  checks it (the same tree, its parent in the head's history, at most 1,000
+  changesets held) and keeps it beside the changeset, and beside the copy a
+  rebase makes of it. A server that refuses the claim, or does not know
+  claims, still gets the squash, with a note on stderr (also under
+  `--json`): a branch made on the squashed one may then conflict with the
+  squash when it merges the target.
 
 `--json` adds `squashed: {ref, head, changeset}` to the land's answer.
 
@@ -910,6 +943,36 @@ they marked, cleared or found marked, and `off` says when a mark further up
 still guards. A mark that cannot be checked (a `.leep` that cannot be
 searched) counts as set. It is the stopgap that
 private review refs (ADR 0130) replace.
+
+## Notes on changed files
+
+When the working copy has changes, `leep status` asks the server once,
+with the changed paths, for the open notes on those files and the
+directories above them (ADR 0098), and prints one line:
+`2 notes on changed files: leep note list src/a.rs`, or with notes on
+several changed files `5 notes on changed files (a.rs, b.rs, c.rs and 2
+more): leep note list PATH`. It names at most three files and only your
+changed paths, never a note's text. A name with anything but letters,
+digits and `/._-+,:@%=` is single-quoted, so the hint can be pasted:
+`leep note list 'my file.rs'`. `leep --json status` carries
+`notes: [{id, path, kind, trust, stale, endorsed}]`, `path` being the
+note's own anchor, with no title or body. Staleness is judged at the
+base.
+
+Paths are sent as the server reads them, with surrounding spaces and a
+leading `./` dropped, so a file named ` a.rs` shows the notes on `a.rs`.
+One request takes at most 100 paths and 384 anchors (the paths and the
+directories above them); past either, status asks about the first changed
+paths in sorted order that fit and says so:
+`3 notes on the first 100 of 140 changed files: ...`.
+
+The notes add at most 2 s to status: it gives up on them then and prints
+no line. It also shows nothing about notes when the server is unreachable,
+refuses, or is older than repeated `path` parameters (it refuses two or
+more with a 400, so status never counts the notes on one path as all of
+them). Status still lists the changes and exits as before. Its other
+server lookups (the base against the target ref, below) use the client's
+usual request timeout.
 
 ## The base against the target ref
 

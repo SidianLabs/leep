@@ -541,6 +541,9 @@ impl IntoResponse for ApiError {
             // Well-formed but refused by the ref's rules (ADR 0085). Old
             // clients treat any other 4xx as 400, by `code` and marker.
             Error::Policy(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            e @ Error::NotFound(_) if errors::internal_missing(e) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Conflict(_) => StatusCode::CONFLICT,
             Error::Indexing { .. } | Error::Refused { .. } => StatusCode::SERVICE_UNAVAILABLE,
@@ -602,7 +605,15 @@ impl IntoResponse for ApiError {
             // The detail (a database or object store message, a path) stays
             // in the log, where the request span names the request id; the
             // client gets that id with a generic message.
-            tracing::error!(error = %self.0, "request failed");
+            if errors::internal_missing(&self.0) {
+                // An object a stored changeset names is missing: a lost
+                // read (a scope that names too little) or damage. Not a
+                // 404, which reads as "no such changeset" and is not
+                // retried or reported.
+                tracing::warn!(error = %self.0, "request failed: an object below a stored changeset is missing");
+            } else {
+                tracing::error!(error = %self.0, "request failed");
+            }
             let body = ErrorResponse::new(INTERNAL_ERROR_MESSAGE.to_string())
                 .with_code(errors::code_of(&self.0));
             return (status, Json(body)).into_response();
@@ -1056,6 +1067,7 @@ async fn blob_batch_answer(repo: &Repo, hashes: &[Hash], budget: u64) -> ApiResu
 async fn create_changeset(
     State(repo): S,
     auth::MaybePrincipal(who): auth::MaybePrincipal,
+    Query(q): Query<leep_core::api::CreateChangesetQuery>,
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<CreateChangesetResponse>> {
@@ -1065,14 +1077,23 @@ async fn create_changeset(
     let seed = repo
         .coord()
         .and_then(|_| leep_derive::sessions::SessionSeed::of(&cs));
-    let id = repo
-        .create_changeset_by(cs, who.as_ref().map(|p| p.name.as_str()))
-        .await?;
+    let principal = who.as_ref().map(|p| p.name.as_str());
+    let (id, squash_of) = match q.squash_of {
+        Some(tip) => {
+            let (id, row) = repo.create_squash(cs, tip, principal).await?;
+            (id, row.map(|r| r.tip))
+        }
+        None => (repo.create_changeset_by(cs, principal).await?, None),
+    };
     let notices = match seed {
         Some(seed) => sessions::after_create(&repo, seed, id, &who, &headers).await,
         None => Vec::new(),
     };
-    Ok(Json(CreateChangesetResponse { id, notices }))
+    Ok(Json(CreateChangesetResponse {
+        id,
+        notices,
+        squash_of,
+    }))
 }
 
 /// `{id}` of a read endpoint that also takes a revision (ADR 0082): a full

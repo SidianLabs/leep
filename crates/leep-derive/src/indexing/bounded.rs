@@ -391,6 +391,8 @@ enum Need {
     /// The search index of the directory or file `path` of a changeset's
     /// tree: its rows, or what computing them costs.
     Search {
+        /// The changeset whose tree it is, which its reads are under.
+        at: ChangesetId,
         path: String,
         start: Option<SearchStart>,
     },
@@ -488,13 +490,14 @@ impl Repo {
                     ..Default::default()
                 }))
             }
-            Need::Search { start, .. } => {
+            Need::Search { at, start, .. } => {
                 let scan = Arc::new(SearchScan::new(budgets));
                 let counters = crate::search::index::Counters::scanning(scan.clone());
                 let r = match start {
                     None => Ok(()),
                     Some(SearchStart::Dir(tree)) => {
-                        self.tree_row(*tree, &counters).await.map(|_| ())
+                        let row = self.tree_row(*tree, &counters);
+                        Repo::under(&[*at], Box::pin(row)).await.map(|_| ())
                     }
                     Some(SearchStart::File { content, size }) => self
                         .blob_row_stored(*content, *size, &counters)
@@ -749,6 +752,7 @@ impl Repo {
             Need::Reachable(_) => Need::Reachable(vec![at]),
             Need::Chain(_) => Need::Chain(at),
             Need::Search { path, .. } => Need::Search {
+                at,
                 path: path.clone(),
                 start: self.search_start(at, path).await?,
             },
@@ -758,8 +762,15 @@ impl Repo {
     /// What a search of `path` at `at` starts from; `None` when there is
     /// nothing there the index covers.
     async fn search_start(&self, at: ChangesetId, path: &str) -> Result<Option<SearchStart>> {
-        let root = self.root_tree(at).await?;
-        Ok(match self.entry_at(root, path).await? {
+        let entry = Repo::under(
+            &[at],
+            Box::pin(async {
+                let root = self.root_tree(at).await?;
+                self.entry_at(root, path).await
+            }),
+        )
+        .await?;
+        Ok(match entry {
             Some(TreeEntry::Dir { tree }) => Some(SearchStart::Dir(tree)),
             Some(TreeEntry::File {
                 content,
@@ -886,13 +897,22 @@ impl Repo {
         if !touches {
             return Ok(false);
         }
-        let root = self.root_tree(id).await?;
-        let parent = match cs.parents.first() {
-            Some(p) => self.root_tree(*p).await?,
-            None => TreeNode::empty_hash(),
-        };
-        Ok(root != parent
-            && self.entry_at(root, path).await? != self.entry_at(parent, path).await?)
+        let scope: Vec<ChangesetId> = std::iter::once(id)
+            .chain(cs.parents.first().copied())
+            .collect();
+        Repo::under(
+            &scope,
+            Box::pin(async {
+                let root = self.root_tree(id).await?;
+                let parent = match cs.parents.first() {
+                    Some(p) => self.root_tree(*p).await?,
+                    None => TreeNode::empty_hash(),
+                };
+                Ok(root != parent
+                    && self.entry_at(root, path).await? != self.entry_at(parent, path).await?)
+            }),
+        )
+        .await
     }
 
     /// [`Repo::last_change`] in a bounded query: the newest changes of
@@ -1195,6 +1215,7 @@ impl Repo {
         }
         let path = q.path.trim_matches('/').to_string();
         let need = Need::Search {
+            at: id,
             start: self.search_start(id, &path).await?,
             path,
         };

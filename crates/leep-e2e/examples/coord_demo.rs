@@ -32,7 +32,7 @@ fn main() {
     let tmp = tempfile::tempdir().expect("temporary directory");
     let data = tmp.path().join("data");
     let db = if postgres {
-        let Some(db) = common::PgDb::create("leep_demo") else {
+        let Some(db) = common::PgDb::create("leep_e2e_demo") else {
             eprintln!("--postgres needs LEEP_TEST_POSTGRES_URL");
             std::process::exit(2);
         };
