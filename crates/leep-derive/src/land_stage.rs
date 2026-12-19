@@ -529,6 +529,9 @@ impl Staging {
             repo.put_rescuing_many(late, &[]).await?;
         }
         if !if_new.is_empty() {
+            // Before the write, as a lone squash does: a copy is never
+            // stored without its `squash-held-v1` entries (ADR 0129).
+            repo.append_squash_held(if_new.clone()).await?;
             repo.meta()
                 .put_changesets_with_derived_if_new(&changesets, &rows, &if_new)
                 .await?;

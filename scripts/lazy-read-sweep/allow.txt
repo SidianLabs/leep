@@ -57,6 +57,8 @@ P  <leep_derive::tree_ops::Reads>::read
 P  leep_derive::tree_ops::ensure_dir
 P  leep_derive::tree_ops::build_tree
 P  leep_derive::tree_ops::apply_changes
+P  leep_derive::tree_ops::apply_changes_noting
+P  leep_derive::tree_ops::apply_changes_with
 P  leep_derive::tree_ops::apply_changes_inner
 P  <leep_derive::derived::history_tree::Cursor>::load
 P  <leep_derive::derived::history_tree::Cursor>::preload

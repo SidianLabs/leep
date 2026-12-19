@@ -2583,11 +2583,28 @@ mod tests {
         age_all(&blobs).await;
         let report = gc(&r2, 0, false).await;
         assert_eq!(report.collect.deleted, 0);
-        assert_eq!(
-            rows(RootTree::NAME).await.len(),
-            1,
-            "a root_tree row was stored"
-        );
+        // No row for a changeset the mark computed above `mid`. Created
+        // lazily (the lazy-read sweep forces it), `mid`'s tree is derived
+        // under `mid` when the mark walks it, which may store the rows of
+        // the first-parent ancestors that hold its nodes (ADR 0069); with
+        // stored trees nothing is derived.
+        let stored: HashSet<Hash> = rows(RootTree::NAME)
+            .await
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert!(stored.contains(&mid.0));
+        let holders: HashSet<Hash> = [ids[0], ids[1], mid].iter().map(|c| c.0).collect();
+        let lazy = r.lazy_create;
+        for id in &ids {
+            if *id == mid || !stored.contains(&id.0) {
+                continue;
+            }
+            assert!(
+                lazy && holders.contains(&id.0),
+                "a root_tree row was stored for {id}, which the mark computed"
+            );
+        }
         assert!(rows(Generation::NAME).await.is_empty());
         assert_eq!(read_everything(&r2).await, before);
     }

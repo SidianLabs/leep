@@ -77,7 +77,7 @@ pub enum Command {
     /// Show added, modified, deleted and conflicted files.
     #[command(after_help = help::STATUS)]
     Status,
-    /// Show changes (working copy vs base, one changeset, or `FROM TO`).
+    /// Show changes (working copy vs base, one changeset, `FROM TO`, or `A...B`).
     #[command(after_help = help::DIFF)]
     Diff(diff::DiffArgs),
     /// Create an author signing key for `leep commit --sign`.
