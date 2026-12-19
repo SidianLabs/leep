@@ -285,7 +285,11 @@ impl Repo {
                 // A walk's scope names the changesets that hold the node, so
                 // it is tried first; the climb scans both node caches whole
                 // at every level, which a verify of a long lazy history pays
-                // per node otherwise.
+                // per node otherwise. So a real error deriving a listed
+                // changeset's chain fails the read even where the climb
+                // could have answered it from a cache: the caller named that
+                // changeset, and damage in its chain is reported, not worked
+                // around (ADR 0069 section 5).
                 if Self::walk_scope().is_some_and(|s| !s.is_empty()) {
                     if let Some(n) = self.walked_holder(tree, &mut chains, &mut tried).await? {
                         out.insert(tree, n);
@@ -455,9 +459,10 @@ impl Repo {
     /// Run `read`, a read of tree nodes for which no changeset is known (a
     /// row keyed by a tree hash, say), as such: under an empty list, which
     /// replaces any outer one. A node whose origin the caches still know
-    /// derives as anywhere else; one whose origin is lost is not derived
-    /// again and answers NotFound, which the caller must take as gone (ADR
-    /// 0069 section 5). Also the first attempt of a read that retries such
+    /// derives as anywhere else; one whose origin is lost is derived only
+    /// if the climb through the caches finds a holder
+    /// ([`Repo::lost_origin`]), else it answers NotFound, which the caller
+    /// counts as skipped (ADR 0069 section 5). Also the first attempt of a read that retries such
     /// a miss under its changesets.
     ///
     /// The scope check ([`Repo::check_read_scope`]) lets an empty list

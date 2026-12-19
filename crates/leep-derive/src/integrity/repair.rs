@@ -394,7 +394,8 @@ impl Rederive<'_> {
             for (key, value) in page {
                 self.report(kind).examined += 1;
                 // Keyed by a tree, not a changeset: a node the caches lost
-                // is not derived again, and the row is skipped as gone.
+                // is derived only if the climb through the caches finds a
+                // holder; else the row is counted as skipped.
                 let recompute = self.compute.recompute_tree_row(key, &mut memo);
                 let expected = match Repo::under_no_changeset(recompute).await {
                     Ok(v) => v,

@@ -18,13 +18,16 @@ budget_tests::create_sealed_budget
 budget_tests::search_land_budget
 budget_tests::search_warm_budget
 budget_tests::land_batch_budget
+budget_tests::land_among_copies_budget
 derived_segments::content_tests::an_overdue_segment_stays_overdue_when_its_round_ends_early
 derived_segments::content_tests::filter_rounds_keep_to_the_floor_and_the_round_bytes
 flush_tests::a_create_flushes_its_contents_and_tree_before_storing
 gc::tests::a_damaged_row_still_reads_as_a_mark
 gc::tests::a_kept_tree_with_a_node_gone_still_marks_its_siblings
+gc::tests::a_live_tree_with_a_node_gone_fails_the_mark
 gc::tests::dry_run_marks_without_recording
 gc::tests::incremental_runs_walk_only_what_is_new
+gc::tests::kept_trees_are_walked_but_not_recorded
 gc::tests::never_deletes_anything_reachable_from_history
 gc::tests::pages_through_more_than_one_page_of_blobs
 gc_unreachable::tests::counts_originals_of_rebased_lands_and_abandoned_work

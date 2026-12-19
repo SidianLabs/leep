@@ -145,6 +145,10 @@ pub struct KindStats {
     /// stored (ADR 0109): counted in `mismatched` too when the tree is in
     /// the search window, else left alone (readers take them as no filter).
     pub stale_patches: u64,
+    /// Of `skipped`, rows keyed by a tree whose node could not be read with
+    /// no changeset to derive it under (ADR 0069 section 5): a rise means
+    /// verify checked fewer rows.
+    pub unreachable: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -1044,8 +1048,9 @@ impl Verifier<'_> {
         let mut memo = TreeRowMemo::new();
         while let Some(page) = scan.next(&*meta).await? {
             for (key, value) in page {
-                // Keyed by a tree, not a changeset: a node the caches lost
-                // is not derived again, and the row is skipped as gone.
+                // Keyed by a tree, not a changeset: a node whose origin the
+                // caches lost is derived only if the climb through them
+                // finds a holder; else the row is counted as skipped.
                 let recompute = self.shadow.recompute_tree_row(key, &mut memo);
                 let expected = match Repo::under_no_changeset(recompute).await {
                     Ok(v) => v,
@@ -1053,6 +1058,7 @@ impl Verifier<'_> {
                         // The node may have been collected, or is damaged and
                         // reported by the tree check if any changeset reaches it.
                         self.kstats(kind).skipped += 1;
+                        self.kstats(kind).unreachable += 1;
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -1132,6 +1138,7 @@ impl Verifier<'_> {
                     }
                     Err(e) if recoverable(&e) => {
                         self.kstats(kind).skipped += 1;
+                        self.kstats(kind).unreachable += 1;
                         continue;
                     }
                     Err(e) => return Err(e),

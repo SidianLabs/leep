@@ -141,6 +141,11 @@ async fn verify_of_a_lazy_history_derives_each_tree_about_once() {
             s.lazy_derivations
         );
         assert_eq!(s.lazy_climb_scanned, 0, "{s:?}");
+        // Rows keyed by a tree are recomputed under no changeset: none may
+        // be skipped because the small caches lost its node's origin.
+        let k = &report.derived[crate::search::TREE_KIND];
+        assert!(k.checked > 0, "{k:?}");
+        assert_eq!((k.skipped, k.unreachable), (0, 0), "{k:?}");
         derivations.push(s.lazy_derivations);
     }
     assert!(

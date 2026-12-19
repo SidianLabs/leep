@@ -155,6 +155,8 @@ fn under_no_changeset_call_sites_are_pinned() {
         ("integrity/repair.rs", 1),
         // Trigram rows and git tree ids keyed by a tree, checked.
         ("integrity/verify.rs", 2),
+        // Its definition.
+        ("lazy_tree.rs", 1),
         // Content liveness's first read, retried under each node's head.
         ("search/retention.rs", 1),
     ];
@@ -181,7 +183,11 @@ fn under_no_changeset_call_sites_are_pinned() {
             }
             let text = std::fs::read_to_string(&path).unwrap();
             let calls = text.matches("Repo::under_no_changeset(").count()
-                + text.matches("Self::under_no_changeset(").count();
+                + text.matches("Self::under_no_changeset(").count()
+                // Other spellings of an empty list: `Repo::under(&[], ..)`,
+                // `reading_under(&[], ..)`, and the scope itself.
+                + text.matches("under(&[]").count()
+                + text.matches("reading_under_scope(Arc::from([])").count();
             if calls > 0 {
                 found.push((rel, calls));
             }

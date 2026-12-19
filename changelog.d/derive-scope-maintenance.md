@@ -5,8 +5,9 @@
   caches had dropped what built a tree created without its nodes
   (`--lazy-create-trees`). Each now reads under the changesets it walks.
   Verify and `repair rederive`, whose trigram rows and git tree ids are
-  keyed by a tree rather than a changeset, read under none and report a
-  node they cannot reach as recoverable.
+  keyed by a tree rather than a changeset, read under none and count a row
+  whose node they cannot reach as skipped; verify's report also gives the
+  number per kind (`unreachable`).
 - **Fixed.** Garbage collection's walk of a recently deleted changeset's
   tree, kept until the backup fence passes, stopped at the first node it
   could not find and left the rest of the tree unmarked. It now skips that
