@@ -30,7 +30,10 @@ async fn squash_cs(r: &Repo, parent: ChangesetId, tip: ChangesetId) -> Changeset
         r.root_tree(tip).await.unwrap(),
     );
     let mut changes = BTreeMap::new();
-    for e in r.diff_trees(from, to, "").await.unwrap() {
+    // Both trees may be unstored: read them as the changesets' own.
+    let ids = [parent, tip];
+    let diff = Repo::under(&ids, r.diff_trees(from, to, "")).await.unwrap();
+    for e in diff {
         let ch = match e.new {
             Some(f) => FileChange::Modify {
                 content: f.content,
