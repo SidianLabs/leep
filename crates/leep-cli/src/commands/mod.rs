@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod amend;
+pub mod apply;
 pub mod auth;
 pub mod auth_device;
 pub mod bisect;
@@ -110,6 +111,7 @@ impl Ctx {
     /// Refuse while a checkout was cut off part-way: the files are a mix of
     /// two changesets, so status and commit would misreport them.
     pub fn refuse_interrupted(&self) -> Result<()> {
+        self.refuse_overlaying()?;
         match self.wc.state.materializing {
             Some(id) => Err(CliError::user(format!(
                 "a checkout of {} was interrupted and the working copy is part-way \
@@ -119,6 +121,34 @@ impl Ctx {
             ))),
             None => Ok(()),
         }
+    }
+
+    /// Refuse while a command that writes files over the working copy was
+    /// cut off part-way (`overlaying`).
+    pub fn refuse_overlaying(&self) -> Result<()> {
+        if let Some(o) = &self.wc.state.overlaying {
+            let (back, has) = match o.base {
+                Some(b) => (b.to_string(), "the base has".to_string()),
+                None => {
+                    let r = self.wc.config.target_ref.clone();
+                    (r.clone(), format!("the head of {r} has"))
+                }
+            };
+            return Err(CliError::user(format!(
+                "a command that writes files (merge, rebase, cherry-pick, revert, stash \
+                 apply, sync, land or apply) was cut off while writing {}; they may be a \
+                 mix of before and after, and a merge or pick it made is not recorded",
+                o.paths.join(", ")
+            ))
+            .with_hint(format!(
+                "`leep checkout --force {back}` puts every file back as {has} it, \
+                 and discards every uncommitted edit in the working copy, not only \
+                 these files: copy any edit you want to keep elsewhere first. Files \
+                 among these that the base does not have stay; delete them. Then run \
+                 the command again"
+            )));
+        }
+        Ok(())
     }
 
     pub fn require_clean(&self) -> Result<()> {

@@ -285,7 +285,11 @@ impl Repo {
                 // A walk's scope names the changesets that hold the node, so
                 // it is tried first; the climb scans both node caches whole
                 // at every level, which a verify of a long lazy history pays
-                // per node otherwise.
+                // per node otherwise. So a real error deriving a listed
+                // changeset's chain fails the read even where the climb
+                // could have answered it from a cache: the caller named that
+                // changeset, and damage in its chain is reported, not worked
+                // around (ADR 0069 section 5).
                 if Self::walk_scope().is_some_and(|s| !s.is_empty()) {
                     if let Some(n) = self.walked_holder(tree, &mut chains, &mut tried).await? {
                         out.insert(tree, n);
@@ -455,9 +459,10 @@ impl Repo {
     /// Run `read`, a read of tree nodes for which no changeset is known (a
     /// row keyed by a tree hash, say), as such: under an empty list, which
     /// replaces any outer one. A node whose origin the caches still know
-    /// derives as anywhere else; one whose origin is lost is not derived
-    /// again and answers NotFound, which the caller must take as gone (ADR
-    /// 0069 section 5). Also the first attempt of a read that retries such
+    /// derives as anywhere else; one whose origin is lost is derived only
+    /// if the climb through the caches finds a holder
+    /// ([`Repo::lost_origin`]), else it answers NotFound, which the caller
+    /// counts as skipped (ADR 0069 section 5). Also the first attempt of a read that retries such
     /// a miss under its changesets.
     ///
     /// The scope check ([`Repo::check_read_scope`]) lets an empty list
@@ -608,9 +613,20 @@ impl Repo {
     /// ([`Repo::under`]). Such a read works only while the caches still
     /// know the node or who built it, so a test that reaches it fails here
     /// at once, not when a busy server's caches have dropped the entry.
+    ///
+    /// Under the sweep's `LEEP_TEST_FORGET_LAZY_TREES=log` such a read is
+    /// logged as a site even when the caches answer it: emptying them does
+    /// not forget who built a tree in this process, so the read would never
+    /// miss here, and would on a server that did not build it.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn check_read_scope(&self, tree: Hash) -> Result<()> {
-        if self.scope_required() && Self::walk_scope().is_none() {
+        if Self::walk_scope().is_some() {
+            return Ok(());
+        }
+        if matches!(sweep_mode(), Sweep::Log) && !self.scope_required() {
+            log_sweep_site(tree, true);
+        }
+        if self.scope_required() {
             let trace = std::backtrace::Backtrace::force_capture().to_string();
             let frames: Vec<&str> = trace
                 .lines()
@@ -1117,7 +1133,9 @@ fn log_sweep_site(tree: Hash, recovered: bool) {
         .lines()
         .filter_map(|l| l.trim().split_once(": ").map(|(_, f)| f))
         .filter(|f| {
-            !f.ends_with("Repo>::missing_tree") && !f.ends_with("lazy_tree::log_sweep_site")
+            !f.ends_with("Repo>::missing_tree")
+                && !f.ends_with("Repo>::check_read_scope")
+                && !f.ends_with("lazy_tree::log_sweep_site")
         })
         .map(|f| f.replace("::{{closure}}", "").replace("::{closure#0}", ""))
         // The frames of leep and of the test itself (an integration test's

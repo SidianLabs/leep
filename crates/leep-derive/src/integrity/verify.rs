@@ -193,6 +193,10 @@ pub struct KindStats {
     /// Wall time spent checking this kind's rows, to tell which kind a
     /// slow verify spends it on.
     pub millis: u64,
+    /// Of `skipped`, rows keyed by a tree whose node could not be read with
+    /// no changeset to derive it under (ADR 0069 section 5): a rise means
+    /// verify checked fewer rows.
+    pub unreachable: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -1296,9 +1300,10 @@ impl Verifier<'_> {
                     if ordered.was_compared(kind, &key) {
                         continue;
                     }
-                    // Keyed by a tree, not a changeset: a node the caches
-                    // lost is not derived again, and the row is skipped as
-                    // gone.
+                    // Keyed by a tree, not a changeset: a node whose origin
+                    // the caches lost is derived only if the climb through
+                    // them finds a holder; else the row is counted as
+                    // skipped.
                     let recompute = self.shadow.recompute_tree_row(key, &mut ordered.memo);
                     let expected = match Repo::under_no_changeset(recompute).await {
                         Ok(v) => v,
@@ -1307,6 +1312,7 @@ impl Verifier<'_> {
                             // and reported by the tree check if any changeset
                             // reaches it.
                             self.kstats(kind).skipped += 1;
+                            self.kstats(kind).unreachable += 1;
                             continue;
                         }
                         Err(e) => return Err(e),
@@ -1421,6 +1427,7 @@ impl Verifier<'_> {
                     }
                     Err(e) if recoverable(&e) => {
                         self.kstats(kind).skipped += 1;
+                        self.kstats(kind).unreachable += 1;
                         continue;
                     }
                     Err(e) => return Err(e),

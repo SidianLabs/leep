@@ -195,7 +195,13 @@ history (blame's batch of steps, the path log and follow per changeset
 and first parent). A read under a list that misses a node derives, last,
 each changeset on the list whose tree is unstored, each at most once per
 read (`Repo::walked_holder`; for a stored one that costs a root read); a
-list set inside another adds to it. Correctness then rests on the list,
+list set inside another adds to it. With a list set, this comes before
+the climb through the caches (`Repo::lost_origin`), so a real error
+deriving a listed changeset's chain (damage in it) fails the read even
+where the climb could have answered from a cache. That is intended: the
+caller named that changeset, and its damage is reported, not worked
+around. A long list (`gc-unreachable`'s page) can derive several chains
+for one miss; the list bounds it. Correctness then rests on the list,
 which the caller always has, and not on what the caches still hold. A
 task-local is not inherited by `tokio::spawn`: the tasks of a derivation
 wave carry it (`wavefront::scoped`), and the two other spawns that read
@@ -262,8 +268,9 @@ inside the task.
   fallback.
 - Maintenance reads under what it walks. GC mark walks each stored
   changeset's tree under that changeset; the roots of deleted changesets
-  it still keeps live read under no changeset, as before, and a node gone
-  there is tolerated. The repack's pack-order walk reads each changeset
+  it still keeps live read under no changeset, as before; a node not found
+  there (any NotFound) is skipped and the walk goes on with the rest of
+  that tree, recording nothing. The repack's pack-order walk reads each changeset
   under it and its first parent. Retention's walks (content liveness, its
   new heads, the search backfill) read each level once under no
   changeset, which derives any node whose origin the caches still know,
@@ -274,8 +281,15 @@ inside the task.
   changesets, their first parents and copies, so a lost node can cost a
   derivation per changeset on the page's list rather than per node. Rows keyed by a tree, not a changeset (verify's
   trigram rows and git tree ids, and `repair rederive`'s trigram rows),
-  read under no changeset: a node they cannot reach is reported as
-  recoverable, never derived from a guess at its holder.
+  read under no changeset: a node whose origin the caches lost is derived
+  only if the climb through the caches finds a holder, never from a guess
+  at one, and a row whose node cannot be read is counted as skipped (in
+  verify's report also as `unreachable`, per kind). Verify recomputes
+  these rows on the handle that walked the history, whose caches still
+  know most origins: at caches a 64th of the default, a lazy history's
+  trigram rows are all checked, none skipped
+  (`verify_of_a_lazy_history_derives_each_tree_about_once`). A fresh
+  handle at the default budget skipped a tenth of them.
 - "Under no changeset" is an empty list (`Repo::under_no_changeset`), not
   no list: the check below refuses only a read with no list at all, so an
   empty list is a decision that the read has nothing to name, and it
@@ -284,22 +298,24 @@ inside the task.
   recompute), pinned by a test that fails when the set changes.
 - A backup of lazy trees restores whole. A test takes one of lazy history
   (a stack past `MAX_LAZY_DEPTH`, a merge, an unreachable changeset) while
-  gc runs between its halves, restores it, and has a cold handle on the
+  gc runs between its halves, restores it, and has a fresh handle on the
   restored stores list every file of every changeset and read each
-  content blob. The test itself reads through a plain handle; run with
-  `LEEP_TEST_FORGET_LAZY_TREES=1` and `LEEP_TEST_REQUIRE_SCOPE=1` it also
-  empties the caches before every read and refuses unscoped reads, and
-  with `LEEP_TEST_LAZY_CREATE=1` every handle creates lazily. It passed in
-  all four combinations.
+  content blob (`a_backup_of_lazy_trees_restores_every_file`). The handle
+  is a plain one; run with `LEEP_TEST_FORGET_LAZY_TREES=1` and
+  `LEEP_TEST_REQUIRE_SCOPE=1` it also empties the caches before every
+  read and refuses unscoped reads, and with `LEEP_TEST_LAZY_CREATE=1`
+  every handle creates lazily. It passed with none of them, with the
+  first two, with the third, and with all three.
 
 In a test build, `LEEP_TEST_REQUIRE_SCOPE=1` (or a handle's
 `require_scope`) makes a node answered from the lazy caches or derived
 while the task reads under no changeset an error, which names the read
 (and is printed, since through a server it is a bare 500). It needs no
 cache to be emptied at the right moment, so a test that reaches such a
-read fails at once. Every place above now reads under its changesets;
-the check stays off by default because test helpers still read under
-none. `LEEP_TEST_FORGET_LAZY_TREES` empties the caches
+read fails at once. Every place above reads under its changesets, or,
+where it has none to name (the five sites under no changeset), under an
+empty list on purpose; the check stays off by default because test
+helpers still read with no list. `LEEP_TEST_FORGET_LAZY_TREES` empties the caches
 before every tree read, which shows a read under the wrong list. Few tests
 create lazily, so `LEEP_TEST_LAZY_CREATE=1` makes every handle a test
 builds create lazily, including those built with

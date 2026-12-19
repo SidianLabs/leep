@@ -13,9 +13,12 @@
 # with it. Tests of damage, where a tree really is gone, are in skip.txt.
 #
 # Classes:
-#   9-16  a read site still to be scoped; the number groups the sites one
-#         fix closes, under the headings below (1 to 8, 11 and 15 are closed)
-#   0     not a hole: the miss is caught and derived again
+#   9, 17 a read site still to be scoped; the number groups the sites one
+#         fix closes, under the headings below (1 to 8 and 10 to 16 are
+#         closed)
+#   0     not a hole: the miss is caught and derived again, or the read
+#         names its changesets (or, by design, none: ADR 0069 section 5)
+#         and logs only because log mode records every miss
 #   P     read machinery that only passes a read on; never a site itself
 #   T     a test helper that reads on its own (its own read only)
 #
@@ -32,6 +35,7 @@ P  <leep_derive::repo::Repo>::read_owned
 P  <leep_derive::repo::Repo>::frame
 P  <leep_derive::repo::Repo>::lazy_first
 P  <leep_derive::repo::Repo>::lazy_nodes
+P  <leep_derive::repo::Repo>::lazy_node
 P  <leep_derive::repo::Repo>::derive_tree
 P  <leep_derive::repo::Repo>::unstored_closure
 P  <leep_derive::repo::Repo>::unstored_below
@@ -47,9 +51,12 @@ P  <leep_derive::repo::Repo>::diff_trees_after
 P  <leep_derive::repo::Repo>::materialize_tree
 P  <leep_derive::repo::Repo>::reading_under
 P  <leep_derive::repo::Repo>::under
+P  <leep_derive::repo::Repo>::under_no_changeset
+P  <leep_derive::repo::Repo>::reading_under_scope
 P  <leep_derive::tree_ops::Reads>::read
 P  leep_derive::tree_ops::ensure_dir
 P  leep_derive::tree_ops::build_tree
+P  leep_derive::tree_ops::apply_changes
 P  leep_derive::tree_ops::apply_changes_inner
 P  <leep_derive::derived::history_tree::Cursor>::load
 P  <leep_derive::derived::history_tree::Cursor>::preload
@@ -61,25 +68,19 @@ P  <leep_derive::derived::history_tree::Cursor>::preload
 9  <leep_derive::repo::Repo>::collides
 9  <leep_derive::repo::Repo>::walk_entries
 
-# 10: gc mark.
-10 leep_derive::gc::walk_tree
-
-# 12: background repack's pack-order walk.
-12 <leep_derive::pack_order::Walk>::view
-
-# 13: content and search retention.
-13 <leep_derive::repo::Repo>::content_live_of
-13 <leep_derive::repo::Repo>::add_heads
-13 <leep_derive::repo::Repo>::backfill
-
-# 14: verify.
-14 <leep_derive::repo::Repo>::expected_git_tree_id
-
-# 16: tree rows: the bounded search scan.
-16 <leep_derive::repo::Repo>::recompute_tree_row
+# 17: found once the sweep logged reads the caches answered (2026-12-19).
+17 <leep_derive::repo::Repo>::missing_dirs   # tree_row, backfill, retire_search_rows
+17 <leep_derive::repo::Repo>::git_tree_id   # the git bridge's tree ids
 
 # Not holes.
 0  <leep_derive::repo::Repo>::derive_tree_with   # derive_tree catches the miss and derives from stored trees
+0  leep_derive::gc::walk_tree   # under the changeset whose tree it walks, kept trees under none; logs only a node really gone (gc fault sweeps, damage tests)
+0  <leep_derive::pack_order::Walk>::view   # under the changesets it walks; logs only a damage test's gone node
+0  <leep_derive::repo::Repo>::content_live_of   # read_owned: under none first, then a miss again under the head that reached it
+0  <leep_derive::repo::Repo>::add_heads   # read_owned, as content_live_of
+0  <leep_derive::repo::Repo>::backfill   # read_owned, as content_live_of
+0  <leep_derive::repo::Repo>::recompute_tree_row   # verify and repair: under none, rows keyed by a tree; search and bounded-scan test helpers call it directly
+0  <leep_derive::repo::Repo>::expected_git_tree_id   # verify: under none, rows keyed by a tree
 
 # Test helpers that read with no scope.
 T  leep_derive::gc::check_mark_closure
@@ -92,3 +93,16 @@ T  leep_derive::land_fast_tests::check_strict
 T  auto_repack::assert_main_readable
 T  land_packs::assert_main_readable
 T  <backup::FastForwardBetween as leep_server::backup::Hooks>::after_meta_snapshot
+T  leep_derive::land_fast_tests::a_batch_builds_trees_from_the_nodes_it_holds
+T  land_packs::assert_main_readable_through
+T  shared_nodes::a_lookup_in_a_wide_directory_does_not_copy_it
+T  leep_derive::pack_order::tests::the_derived_nodes_stay_under_the_cap
+T  leep_derive::pack_order::tests::the_walk_leaves_the_shared_caches_alone
+T  leep_derive::derived_segments::content_tests::content_segments_round_trip_real_head_trees
+T  leep_derive::derived_segments::content_tests::a_file_shared_across_directories_is_numbered_once
+T  segments_filter_closure::dir
+T  leep_derive::search::tests::unknown_path_through_a_file_is_empty
+T  leep_derive::search::retention_tests::a_filter_missing_below_a_stored_one_is_derived_after_an_expiry
+T  leep_derive::integrity::tests::first_dir
+T  leep_derive::gc::tests::the_closure_oracle_rejects_a_record_that_is_not_closed
+T  leep_derive::gc::tests::a_damaged_mark_row_still_keeps_its_object

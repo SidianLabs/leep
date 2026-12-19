@@ -4,6 +4,26 @@ Milestones are ordered. Each one should leave `main` releasable. Who Leep is
 for, and why the milestones are in this order, is in
 [PRODUCT.md](PRODUCT.md).
 
+## Where things stand
+
+Updated 2026-12-19. Update this section in the same change that ticks a box.
+
+| Milestone | State | What stands between it and its exit |
+|---|---|---|
+| M1 Core loop | Closed 2026-11-02 | — |
+| M2 Operable | Closed 2026-11-02 | — |
+| M3 Agent-native | Closed 2026-11-02 | — |
+| M4 History and search | Closed 2026-11-02 | — |
+| M5 Hardening | Every item done; exit not yet met | The two clean weeks have not started: see [M5 exit](#m5-exit-the-clock) |
+| M6 Operations | All but two items | Design partners running Leep for real work; published verify and GC times |
+| M7 Product | Under half shipped | Multiple repositories, a second identity provider, the web view, sparse profiles |
+| M8 Scale out | Not started | — |
+| M9 Release candidate | Not started | — |
+
+Leep's own development runs on a Leep server (`leep.sidian.dev`), mirrored
+to GitHub. Most of what is listed under M5 and
+M7 below as "found by self-hosting" came from agents using it every day.
+
 ## How versions move
 
 Milestones are numbered M1, M2, ... and are planning labels, not versions.
@@ -24,6 +44,17 @@ call M1 to M3 "v0.1" to "v0.3".
 - `1.0` means a promise: on-disk formats, the `/v1` API and the CLI stay
   compatible, with a documented deprecation policy. That promise is only
   made once the [1.0 criteria](#10-criteria) are met.
+
+## How this file is kept
+
+- Tick a box in the change that finishes the item, and name the ADR, doc or
+  command that shows it. A box is ticked when the work is on `main`, not when
+  it is on a review ref.
+- An item that is partly shipped lists its parts, each with its own box.
+- New work found while using Leep goes under the milestone it blocks, in a
+  "Found by self-hosting" list, with the date it was found. If it blocks
+  nothing, it goes in [Later](#later--research).
+- Only the maintainer writes "Closed" on a milestone.
 
 ## M1: Core loop
 **Closed 2026-11-02** by the maintainer: every item done.
@@ -79,8 +110,9 @@ operator action, and their benchmarks are in `docs/PERFORMANCE.md`.
 - [x] Ref log (history of every ref move) and `leep undo` (ADR 0018)
 
 ### Hardening
-- [ ] Self-host Leep's own development on a Leep server, mirrored to GitHub,
-  with the git bridge keeping the mirror in sync
+- [x] Self-host Leep's own development on a Leep server, mirrored to GitHub,
+  with the git bridge keeping the mirror in sync (`leep.sidian.dev`;
+  "Dogfooding: Leep on Leep" in `docs/OPERATIONS.md`)
 - [x] Fuzz every decoder (postcard objects, derived rows, API request bodies,
   OWNERS and policy files) and the comment lexer; run the fuzzers in CI
   (`docs/FUZZING.md`)
@@ -93,7 +125,37 @@ operator action, and their benchmarks are in `docs/PERFORMANCE.md`.
   fixed or written down in the relevant ADR (`docs/SECURITY-REVIEW.md`)
 - [x] Request size, rate and concurrency limits per token (ADR 0020)
 
+### Found by self-hosting
+These keep the exit clock from starting. Each one was found by the soak, the
+fault sweeps or agents landing on `leep.sidian.dev`.
+
+- [x] A land the server copied twice is not landed again (2026-12-18)
+- [x] `land --squash` lands nothing when the branch is already there (2026-12-18)
+- [x] A squash claim's tree is built under its parent's read scope (2026-12-19)
+- [x] Land batches read unstored trees under the batch's scope (2026-12-18)
+- [x] The soak bounds its final steps and gathers evidence for a missing tree (2026-12-18)
+- [x] The lazy-read sweep also logs unscoped reads that the caches answer,
+  which it used to miss (2026-12-19; `scripts/lazy-read-sweep.sh`)
+- [ ] The GC sweep writes no derived rows: it read generations through a
+  path that stored them, so one bad read left a wrong generation behind
+  (found 2026-12-19 by the fault sweep, seeds 57155 and 292; ADR 0059)
+- [ ] `leep-server verify --full` finishes inside the soak's limit: it took
+  1,805 s on 13,148 changesets, now 509 s (38.7 ms a changeset) on a review
+  ref; the soak's limit should follow the changeset count (2026-12-18)
+- [ ] Every lazy tree read runs under a scope, so the lazy-read sweep's allow
+  list can shrink to nothing (`scripts/lazy-read-sweep.sh`, ADR 0069 §5)
+- [ ] GC keeps whole copy chains, including a copy made inside the fence
+- [ ] A damaged row in the land's 1,024-changeset rebase window fails one
+  check, not every non-fast-forward land
+- [ ] Deploy the land fixes above to `leep.sidian.dev`
+
+### M5 exit: the clock
 Exit: a full soak run and the fuzzers find nothing new for two weeks.
+
+The two weeks start on the day the "Found by self-hosting" list above is
+empty and the scheduled soak and fault sweeps pass. Last result: the
+2026-12-18 30-minute soak failed only on the verify time limit, and the
+2026-12-19 fault sweep failed on the GC generation row above.
 
 ## M6: Operations
 - [x] Backup and restore for metadata and blobs, with a tested restore drill
@@ -110,26 +172,80 @@ Exit: a full soak run and the fuzzers find nothing new for two weeks.
 - [x] Config reload without restart (tokens, keys, policies; SIGHUP, ADR 0024)
 - [ ] Two or three design partners from the first market (see
   [PRODUCT.md](PRODUCT.md)) running Leep for real work
+- [ ] Published times for `verify --full` and GC against history length, so
+  an operator can plan the maintenance window (`docs/OPERATIONS.md`)
 
 Exit: an operator who has never seen Leep can deploy, back up, restore and
 upgrade it from the docs alone.
 
 ## M7: Product
-- Multiple repositories per server, each with its own refs, tokens and
-  policies (design: [ADR 0054](adr/0054-multiple-repositories-per-server.md))
-- Identity: OIDC or mTLS in addition to static tokens; per-repository roles
-- Client polish: clear errors, `leep status`/`diff` UX, conflict resolution
-  flow, shell completions (`leep completions`)
-- Named sparse profiles (`leep init --profile NAME`), so an agent checks out
-  only the crates it edits and they still build (proposed:
+
+### Many agents on one codebase
+- [x] Coordination: sessions, overlap notices and duplicate flags, context
+  packs, notes and an event feed (ADRs 0095 to 0099, 0113, 0115;
+  `leep session`, `leep who`, `leep note`, `leep watch`, `leep context`)
+- [x] Review requests and an inbox that close when the change lands, is
+  superseded or expires (ADRs 0086, 0087, 0110, 0121)
+- Private work:
+  - [x] A checkout marked private sends no write to the server
+    (`leep private`; the stopgap in ADR 0130)
+  - [ ] Private review refs (proposed:
+    [ADR 0130](adr/0130-private-review-refs.md))
+- [x] An index from a changeset to its reviewers
+  ([ADR 0128](adr/0128-index-from-a-changeset-to-its-reviewers.md);
+  `leep-server index-reviews`)
+- Merges that know what a squash holds
+  ([ADR 0129](adr/0129-merges-know-what-a-squash-holds.md)):
+  - [x] A squash records the tip it holds (the row and the claim)
+  - [ ] Merges read those rows (in review)
+
+### Repositories and identity
+- [ ] Multiple repositories per server, each with its own refs, tokens and
+  policies (design accepted, not built:
+  [ADR 0054](adr/0054-multiple-repositories-per-server.md))
+- Identity beyond static tokens:
+  - [x] GitHub login and signed tokens (ADRs 0116, 0117)
+  - [x] Agent identities as signed tokens carrying their grants (ADR 0119)
+  - [ ] OIDC or mTLS
+  - [ ] Per-repository roles (needs ADR 0054)
+  - [ ] Leep accounts with passkeys (proposed: ADR 0118)
+
+### Client
+- [x] Shell completions (`leep completions`)
+- [x] Review requests and notes addressed to you shown on every command
+- [x] `leep commit -F FILE`, `leep restore --source REV PATH` and
+  `leep diff FROM TO`
+- [ ] `leep apply` for git-format patches (in review)
+- [ ] One documented `leep diff` format, and the flags agents asked for:
+  `--functions` and `leep log -L`
+- [ ] Several working copies of one checkout (`leep workspace add`)
+- [ ] Landing without a working copy, with the expected ref ids checked by
+  the server, and `land --squash` that leaves the copy on the review ref
+- [ ] Clear errors: a scope-check failure names where it came from; a 409
+  says whether resending can succeed
+- [ ] Named sparse profiles (`leep init --profile NAME`), so an agent checks
+  out only the crates it edits and they still build (proposed:
   [ADR 0124](adr/0124-builds-and-tests-on-shared-runners.md), section 1)
-- Installable releases: prebuilt binaries, a published container image,
-  `cargo install`
-- A read-only web view of history, diffs and reviews
-- The mirror with git as the source of truth: git-primary refs, two-way
-  review branches ([ADR 0062](adr/0062-git-primary-refs.md)) and GitHub
-  approvals satisfying the review gate ([ADR 0063](adr/0063-github-reviews.md)),
-  so a team keeps GitHub's rules unchanged while agents land through Leep
+
+### Install and integrate
+- Installable releases:
+  - [x] Release archives, `install.sh`, `install.ps1`, `leep upgrade` and a
+    version handshake (ADR 0120; `scripts/release.sh`)
+  - [ ] A release site at `/dl/v1/releases/`, public hosting and a
+    published container image (proposed in `docs/RELEASING.md`; needs the
+    owner's go-ahead, ADR 0120). Until then the operator serves the
+    binaries (`docs/CLOUD-AGENTS.md`)
+  - [ ] `cargo install`
+- [ ] A read-only web view of history, diffs and reviews
+- The mirror with git as the source of truth, so a team keeps GitHub's rules
+  unchanged while agents land through Leep:
+  - [x] Git-primary refs and two-way review branches (`--primary git`;
+    ADR 0062)
+  - [x] Pull requests and GitHub checks from the mirror (`--github-pulls`,
+    `--github-checks`; ADR 0114)
+  - [x] GitHub approvals satisfy the review gate (`--github-reviews`;
+    [ADR 0063](adr/0063-github-reviews.md))
+- [ ] The git wire protocol on the server, beyond derived git ids (ADR 0090)
 
 Exit: the design partners' top requests for this milestone are shipped,
 and Leep's own development has run on a Leep server since M5.
@@ -142,7 +258,7 @@ and Leep's own development has run on a Leep server since M5.
   (`leep run`; proposed:
   [ADR 0124](adr/0124-builds-and-tests-on-shared-runners.md))
 - Published performance targets (land latency, read latency, repository
-  size) with benchmarks that check them
+  size, and verify and GC time per changeset) with benchmarks that check them
 
 Exit: the targets hold in a multi-region test deployment.
 
@@ -163,4 +279,7 @@ Exit: no format or API change needed for one full milestone.
 
 ## Later / research
 - DeltaDB-style live edit streams (CRDT worktrees) between commits
-- Linking each change to the agent conversation that produced it
+- Linking each change to the agent conversation that produced it, and
+  showing that conversation next to the diff in review
+- Whether private content can share a content-addressed object store with
+  public content (an open question for ADR 0130)
