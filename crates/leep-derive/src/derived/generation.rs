@@ -35,7 +35,8 @@ impl DerivedKind for Generation {
                 _ => return Ok(()),
             },
         };
-        let mut gens: Vec<Option<u64>> = parents.iter().map(|p| repo.cached_generation(*p)).collect();
+        let mut gens: Vec<Option<u64>> =
+            parents.iter().map(|p| repo.cached_generation(*p)).collect();
         let unknown: Vec<_> = parents
             .iter()
             .zip(&gens)
