@@ -365,6 +365,19 @@ A run does three things:
 `--full` ignores the rows and walks from the roots. It is exposed as
 `gc --unreachable --reach-full`.
 
+**The mark derives nothing.** *Amended 2026-12-19.* The mark writes its own
+kind (`cs-reach-v1`) and no row of a history kind. The band of the scan window needs
+generations: the mark reads them (from rows or segments), computes a
+missing one in memory as one more than its parents' when all of those are
+read, and otherwise counts the changeset as inside the band, so what it
+cannot know it keeps. A head whose generation does not follow from its
+parents' stops the mark, as the band hangs on it. Before this, a missing
+generation was derived and stored through the sweep's handle, so a damaged
+read there became a permanent wrong row under every ancestry answer that
+uses it. A wrong value read only once could still narrow the band, which
+is why the head's is checked. The mark walks heads and attestation names in
+order, so a fault test's seed fixes its reads.
+
 ### 5. Land ids answer without the original
 **The change.** In `land_enqueue`, `self.get_changeset(cs)` comes before
 anything else. When that read returns `NotFound` and the request carries a

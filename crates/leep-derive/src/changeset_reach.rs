@@ -362,10 +362,11 @@ pub async fn mark(repo: &Repo, opts: &ReachOptions) -> Result<Reach> {
     Ok(reach)
 }
 
-/// Those of `ids` some signature, review or check result names.
+/// Those of `ids` some signature, review or check result names. Names are
+/// taken in order, so a run's reads do not depend on a hash seed.
 async fn attested(repo: &Repo, ids: &[ChangesetId]) -> Result<Vec<ChangesetId>> {
     let mut out = Vec::new();
-    let mut signers = HashSet::new();
+    let mut signers = std::collections::BTreeSet::new();
     for (_, v) in all_rows(repo, SIGNATURE_KIND).await? {
         if let Ok(s) = Signature::decode(&v) {
             signers.insert(s.key_id);
@@ -379,7 +380,7 @@ async fn attested(repo: &Repo, ids: &[ChangesetId]) -> Result<Vec<ChangesetId>> 
             .await?,
         );
     }
-    let mut reviewers = HashSet::new();
+    let mut reviewers = std::collections::BTreeSet::new();
     for (_, v) in all_rows(repo, REVIEW_KIND).await? {
         if let Ok(r) = Review::decode(&v) {
             reviewers.insert(r.reviewer);
@@ -393,7 +394,9 @@ async fn attested(repo: &Repo, ids: &[ChangesetId]) -> Result<Vec<ChangesetId>> 
             .await?,
         );
     }
-    for k in &check_names(repo).await? {
+    let mut checks: Vec<String> = check_names(repo).await?.into_iter().collect();
+    checks.sort_unstable();
+    for k in &checks {
         out.extend(
             having(repo, CHECK_KIND, ids, |id| {
                 crate::checks::storage_key(id, k)
@@ -448,17 +451,32 @@ async fn having(
 /// generation is at most `LANDED_COPY_SCAN - 1` below the head's. On a line
 /// without merges the scan in `land` visits nothing outside that band; past a
 /// merge it may, as a parent can be many generations below its child.
+///
+/// It reads and never writes (ADR 0059, "The sweep derives nothing"). A
+/// changeset whose generation cannot be known counts as inside the band, so
+/// what is unknown is kept; a head whose generation does not follow from
+/// its parents' fails the mark rather than narrow the band. Heads are
+/// walked in id order, so a run's reads do not depend on a hash seed.
 async fn window_originals(repo: &Repo) -> Result<Vec<ChangesetId>> {
-    let heads: HashSet<ChangesetId> = repo.meta().list_refs().await?.into_values().collect();
+    let mut heads: Vec<ChangesetId> = repo.meta().list_refs().await?.into_values().collect();
+    heads.sort_unstable();
+    heads.dedup();
     let band = crate::land::LANDED_COPY_SCAN as u64 - 1;
     let mut out = Vec::new();
     for head in heads {
-        let Some(top) = generations(repo, &[head]).await?[0] else {
-            continue;
+        // Without the head's generation, the walk goes by hops instead: no
+        // changeset the land's scan visits is more than `band` hops away.
+        let floor = match generations(repo, &[head]).await?[0] {
+            Gen::Absent => continue,
+            Gen::Known(top) => {
+                check_head_generation(repo, head, top).await?;
+                Some(top.saturating_sub(band))
+            }
+            Gen::Unknown => None,
         };
-        let floor = top.saturating_sub(band);
         let mut seen = HashSet::from([head]);
         let mut level = vec![head];
+        let mut hops = 0u64;
         while !level.is_empty() {
             let keys: Vec<Hash> = level.iter().map(|id| id.0).collect();
             let origins = repo
@@ -470,6 +488,10 @@ async fn window_originals(repo: &Repo) -> Result<Vec<ChangesetId>> {
                     .ok()
                     .map(|a| ChangesetId(Hash(a)))
             }));
+            hops += 1;
+            if floor.is_none() && hops > band {
+                break;
+            }
             let mut next: Vec<ChangesetId> = Vec::new();
             for ps in parents_of(repo, &level).await?.into_iter().flatten() {
                 next.extend(ps.into_iter().filter(|p| seen.insert(*p)));
@@ -478,7 +500,11 @@ async fn window_originals(repo: &Repo) -> Result<Vec<ChangesetId>> {
             level = next
                 .into_iter()
                 .zip(gens)
-                .filter(|(_, g)| g.is_some_and(|g| g >= floor))
+                .filter(|(_, g)| match (g, floor) {
+                    (Gen::Absent, _) => false,
+                    (Gen::Known(g), Some(floor)) => *g >= floor,
+                    (Gen::Known(_), None) | (Gen::Unknown, _) => true,
+                })
                 .map(|(id, _)| id)
                 .collect();
         }
@@ -486,9 +512,21 @@ async fn window_originals(repo: &Repo) -> Result<Vec<ChangesetId>> {
     Ok(out)
 }
 
-/// The generations of `ids`: stored rows in one batch, any missing one
-/// derived. `None` for a changeset that is not stored.
-async fn generations(repo: &Repo, ids: &[ChangesetId]) -> Result<Vec<Option<u64>>> {
+/// A generation as the mark can know it without deriving.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gen {
+    Known(u64),
+    /// Stored, but no row and not computable from its parents' rows.
+    Unknown,
+    /// Not stored.
+    Absent,
+}
+
+/// The generations of `ids`, read and never derived or stored: a stored row
+/// (through segments, as `repo.meta()` reads them), else one more than the
+/// largest of the parents' rows when all of those are there (1 for a root),
+/// as the derivation computes it.
+async fn generations(repo: &Repo, ids: &[ChangesetId]) -> Result<Vec<Gen>> {
     let mut out = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(BATCH) {
         let keys: Vec<Hash> = chunk.iter().map(|id| id.0).collect();
@@ -496,18 +534,73 @@ async fn generations(repo: &Repo, ids: &[ChangesetId]) -> Result<Vec<Option<u64>
             .meta()
             .get_derived_many(Generation::NAME, &keys)
             .await?;
-        for (id, row) in chunk.iter().zip(rows) {
-            out.push(match row.and_then(|v| decode_u64(&v).ok()) {
-                Some(g) => Some(g),
-                None => match repo.generation(*id).await {
-                    Ok(g) => Some(g),
-                    Err(Error::NotFound(_)) => None,
-                    Err(e) => return Err(e),
-                },
+        let mut gens: Vec<Option<u64>> = rows
+            .into_iter()
+            .map(|r| r.and_then(|v| decode_u64(&v).ok()))
+            .collect();
+        let missing: Vec<ChangesetId> = chunk
+            .iter()
+            .zip(&gens)
+            .filter(|(_, g)| g.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        let mut computed: HashMap<ChangesetId, Gen> = HashMap::new();
+        if !missing.is_empty() {
+            let parents = parents_of(repo, &missing).await?;
+            for (id, ps) in missing.iter().zip(parents) {
+                let g = match ps {
+                    None => Gen::Absent,
+                    Some(ps) => match parent_generations(repo, &ps).await? {
+                        Some(m) => Gen::Known(m + 1),
+                        None => Gen::Unknown,
+                    },
+                };
+                computed.insert(*id, g);
+            }
+        }
+        for (id, g) in chunk.iter().zip(gens.iter_mut()) {
+            out.push(match g.take() {
+                Some(g) => Gen::Known(g),
+                None => computed[id],
             });
         }
     }
     Ok(out)
+}
+
+/// The largest stored generation among `parents` (0 for none), `None`
+/// unless every one has a row that decodes.
+async fn parent_generations(repo: &Repo, parents: &[ChangesetId]) -> Result<Option<u64>> {
+    let keys: Vec<Hash> = parents.iter().map(|id| id.0).collect();
+    let rows = repo
+        .meta()
+        .get_derived_many(Generation::NAME, &keys)
+        .await?;
+    let mut max = 0;
+    for r in rows {
+        match r.and_then(|v| decode_u64(&v).ok()) {
+            Some(g) => max = max.max(g),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(max))
+}
+
+/// `top`, the head's generation as read, follows from its parents' rows
+/// where those are known: the band hangs on it, and a damaged read that
+/// raised it would leave copies below the floor and their originals
+/// unkept.
+async fn check_head_generation(repo: &Repo, head: ChangesetId, top: u64) -> Result<()> {
+    let Some(ps) = parents_of(repo, &[head]).await?.pop().flatten() else {
+        return Ok(());
+    };
+    match parent_generations(repo, &ps).await?.map(|m| m + 1) {
+        Some(w) if w != top => Err(Error::Encoding(format!(
+            "the generation of ref head {head} reads {top}, its parents' give {w}; \
+             the mark stops rather than narrow the scan window"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Every [`CS_REACH`] row's closure is stored: each rowed changeset's
@@ -601,7 +694,7 @@ mod tests {
     use super::*;
     use crate::tests::{commit, repo};
     use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
-    use leep_core::RefUpdateContext;
+    use leep_core::{MetaStore, RefUpdateContext};
     use std::sync::Arc;
 
     fn later() -> ReachOptions {
@@ -672,6 +765,171 @@ mod tests {
         assert!(third.unreachable.is_empty(), "{:?}", third.unreachable);
         assert!(third.rows_written > 0);
         check_reach_rows(&r).await.unwrap();
+    }
+
+    /// A history on `main` whose last land was rebased, so its original is
+    /// kept only by the scan window (root 3); returns the repo, the
+    /// original and the head.
+    async fn copied_history(meta: &Arc<MemoryMetaStore>) -> (Repo, ChangesetId, ChangesetId) {
+        let r = Repo::new(Arc::new(MemoryBlobStore::new()), meta.clone());
+        let base = commit(&r, &[], &[("f", Some("0"))], "base").await;
+        r.meta()
+            .cas_ref_logged("main", None, Some(base), &RefUpdateContext::new("cas"))
+            .await
+            .unwrap();
+        let mut head = base;
+        for i in 0..5 {
+            head = commit(&r, &[head], &[("g", Some(&format!("{i}")))], "on").await;
+            r.land(head, "main").await.unwrap();
+        }
+        let o = commit(&r, &[base], &[("o", Some("1"))], "o").await;
+        r.land(o, "main").await.unwrap();
+        let head = r.meta().get_ref("main").await.unwrap().unwrap();
+        assert_eq!(r.rebased_origin(head).await.unwrap(), Some(o));
+        (r, o, head)
+    }
+
+    /// Every row of the history kinds, by kind: what a sweep must not
+    /// change.
+    async fn history_rows(meta: &MemoryMetaStore) -> Vec<(&'static str, Vec<Hash>)> {
+        let mut out = Vec::new();
+        for kind in [
+            Generation::NAME,
+            crate::derived::Skiplist::NAME,
+            crate::derived::RootTree::NAME,
+            crate::derived::LastMerge::NAME,
+            crate::derived::LogFilterIndex::NAME,
+            crate::derived::HistoryTree::NAME,
+        ] {
+            let mut keys = meta
+                .list_derived_keys(kind, None, usize::MAX)
+                .await
+                .unwrap();
+            keys.sort_unstable();
+            out.push((kind, keys));
+        }
+        out
+    }
+
+    /// Generation rows gone (retired and lost, say): the mark computes
+    /// nothing it would store, writes no generation row, and keeps the
+    /// window's original, since an unknown generation counts as in the band.
+    #[tokio::test]
+    async fn the_mark_derives_no_generation_row() {
+        let meta = Arc::new(MemoryMetaStore::new());
+        let (r, o, _) = copied_history(&meta).await;
+        let keys = meta
+            .list_derived_keys(Generation::NAME, None, usize::MAX)
+            .await
+            .unwrap();
+        meta.delete_derived_keys(&[Generation::NAME], &keys)
+            .await
+            .unwrap();
+        // A fresh handle: nothing cached from the lands.
+        let r2 = Repo::new(r.blobs().clone(), meta.clone());
+        let run = mark(&r2, &later()).await.unwrap();
+        assert_eq!(meta.count_derived(Generation::NAME).await.unwrap(), 0);
+        assert!(!run.unreachable.contains(&o), "{:?}", run.unreachable);
+    }
+
+    /// A head generation that reads wrong (as through a damaged read, here
+    /// stored so) does not follow from its parents': the mark stops, so the
+    /// sweep condemns nothing, and no row is written.
+    #[tokio::test]
+    async fn a_head_generation_that_does_not_follow_stops_the_mark() {
+        let meta = Arc::new(MemoryMetaStore::new());
+        let (r, o, head) = copied_history(&meta).await;
+        let g = r.generation(head).await.unwrap();
+        let bad = g | 1 << 47;
+        meta.put_derived(
+            Generation::NAME,
+            &head.0,
+            Bytes::copy_from_slice(&bad.to_be_bytes()),
+        )
+        .await
+        .unwrap();
+        let before = history_rows(&meta).await;
+        let r2 = Repo::new(r.blobs().clone(), meta.clone());
+        let e = mark(&r2, &later()).await.unwrap_err();
+        assert!(matches!(e, Error::Encoding(_)), "{e:?}");
+        let o_ = crate::changeset_sweep::SweepOptions::default();
+        let clock = crate::fault_tests::TestClock::at(later().now);
+        assert!(crate::changeset_sweep::condemn(&r2, &o_, &clock)
+            .await
+            .is_err());
+        assert!(r2.meta().get_changeset(&o).await.unwrap().is_some());
+        assert_eq!(history_rows(&meta).await, before);
+    }
+
+    /// After a Retire pass (history rows sealed into segments and deleted),
+    /// a fault-free sweep reads the generations it needs from the segments
+    /// and writes no row of any history kind.
+    #[tokio::test]
+    async fn a_sweep_after_a_retire_pass_writes_no_history_row() {
+        use crate::derived_segments::{compact_pass, CompactOptions, CompactState, Features, Mode};
+        let meta = Arc::new(MemoryMetaStore::new());
+        let (r, o, _) = copied_history(&meta).await;
+        // Abandoned work for the sweep to take.
+        let base = r.meta().list_changesets(None, 1).await.unwrap();
+        let wip = commit(&r, &[base[0]], &[("w", Some("1"))], "wip").await;
+        let recorded = Arc::new(std::sync::Mutex::new(HashSet::<&'static str>::new()));
+        let (rec, probe) = (recorded.clone(), recorded.clone());
+        let features = Features {
+            record: Arc::new(move |name| {
+                rec.lock().unwrap().insert(name);
+                Box::pin(async { Ok(()) })
+            }),
+            recorded: Arc::new(move |name| {
+                let has = probe.lock().unwrap().contains(name);
+                Box::pin(async move { Ok(has) })
+            }),
+        };
+        let opts = CompactOptions {
+            idle_rows: 1,
+            ..CompactOptions::small(Mode::Retire)
+        };
+        let gens_before = meta.count_derived(Generation::NAME).await.unwrap();
+        let mut st = CompactState::default();
+        for _ in 0..20 {
+            compact_pass(&r, &opts, &mut st, Some(&features))
+                .await
+                .unwrap();
+        }
+        let gens_after = meta.count_derived(Generation::NAME).await.unwrap();
+        assert!(
+            gens_after < gens_before,
+            "{gens_after} of {gens_before}: nothing retired"
+        );
+        let before = history_rows(&meta).await;
+        let r2 = Repo::new(r.blobs().clone(), meta.clone());
+        let o_ = crate::changeset_sweep::SweepOptions::default();
+        let t = later().now;
+        crate::changeset_sweep::condemn(&r2, &o_, &crate::fault_tests::TestClock::at(t))
+            .await
+            .unwrap();
+        let fence = o_.fence.as_secs() as i64 + 1;
+        crate::changeset_sweep::collect(&r2, &o_, &crate::fault_tests::TestClock::at(t + fence))
+            .await
+            .unwrap();
+        assert!(
+            r2.meta().get_changeset(&wip).await.unwrap().is_none(),
+            "wip not swept"
+        );
+        assert!(
+            r2.meta().get_changeset(&o).await.unwrap().is_some(),
+            "the original was swept"
+        );
+        // Only the swept changeset's own rows may go.
+        let after = history_rows(&meta).await;
+        for ((kind, b), (_, a)) in before.iter().zip(&after) {
+            let gone: Vec<&Hash> = b.iter().filter(|k| !a.contains(k)).collect();
+            let new: Vec<&Hash> = a.iter().filter(|k| !b.contains(k)).collect();
+            assert!(new.is_empty(), "the sweep wrote {kind} rows: {new:?}");
+            assert!(
+                gone.iter().all(|k| **k == wip.0),
+                "{kind} rows went: {gone:?}"
+            );
+        }
     }
 
     #[tokio::test]

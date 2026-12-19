@@ -919,7 +919,11 @@ mod tests {
         let before = snapshot(&r).await;
 
         let rep = report(&r, &opts()).await.unwrap();
-        assert_eq!(snapshot(&r).await, before, "the report must write nothing");
+        assert_eq!(
+            snapshot(&r).await,
+            before,
+            "the report writes nothing while every root_tree row is stored"
+        );
         assert_eq!(rep.changesets, 5); // base, one, two, two's copy, wip
         assert_eq!(rep.lands, 2);
         assert_eq!(rep.rebased_links, 1);
