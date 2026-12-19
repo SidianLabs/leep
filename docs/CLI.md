@@ -12,7 +12,7 @@ command's options with examples for the common ones.
 
 | Group | Commands |
 |---|---|
-| Work | `init`, `checkout`, `status`, `diff`, `commit`, `amend`, `stash`, `restore`, `resolve`, `reset`, `sync`, `land` |
+| Work | `init`, `checkout`, `status`, `diff`, `commit`, `amend`, `stash`, `restore`, `apply`, `resolve`, `reset`, `sync`, `land` |
 | Branches | `branch`, `switch`, `tag`, `merge`, `rebase`, `cherry-pick`, `revert` |
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
@@ -787,7 +787,7 @@ what lands. Before anything is made, it refuses:
 | The branch has commits this copy lacks | 1 | `leep sync`, look at them |
 | With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
 | The target has moved, and the two have merged each other, or the branch has more than 64 changesets | 5 | the same; the branch's own changes cannot be told from the target's |
-| The branch changes no file | 6 | nothing to land |
+| The branch changes no file, and its head is not in the target's history | 6 | nothing to land (a head in it, as with no commits of its own or a branch behind the target, exits 0: below) |
 
 Then it compares the new changeset with the branch's head, and lands it only
 if no file differs.
@@ -808,9 +808,42 @@ if no file differs.
 - **Running it again** is safe. After a lost answer it sends the same land
   again, which cannot land twice; after a refusal for review it uses the same
   changeset, as long as the branch, the target and the message are the same.
+- **Already landed.** Nothing is made or moved, and it exits 0, in two
+  cases, also with `--exact`:
+  - The branch's head is in the target's history: it landed as itself, or
+    the branch has no commits of its own, or is behind the target.
+    `nothing to land: BRANCH's head ID is already in TARGET's history`.
+    Whatever the target did since stands, a revert included; to apply the
+    change again, commit it again (revert the revert) and land that.
+  - The target has every file the branch changes (content, kind, or its
+    absence) as the branch's head has it: the squash landed, or the branch
+    landed commit by commit as copies.
+    `nothing to land: TARGET already has BRANCH's files (landed as ID)`,
+    where `ID` is the changeset that put them there, looked for among the
+    target's last 200 changesets; without the parenthesis when it is not
+    found. If the target has since changed one of those files back, the
+    test fails and the squash lands again: that is how to apply it again
+    on purpose.
+
+  A branch only part of which is on the target lands the rest. The working
+  copy stays on the branch, and a squash left waiting for a review is
+  dropped. `--json` keeps the land answer's shape, with `landed` the
+  target's head and `attempts` 0, and adds
+  `nothing_to_land: {reason, landed_as}` (`reason` is `in_history` or
+  `has_files`; `landed_as` the id or `null`); `squashed.changeset` is
+  `null`. A consumer must look at `nothing_to_land` first: `status` is
+  `landed` though nothing landed.
 - **Reviews do not carry over.** The changeset is new, and it does not name
   the ones it replaces. On a ref that requires reviews, have the squash
   itself approved; the refusal prints its id.
+- **What the squash holds is recorded.** The changeset is sent with the
+  claim that it is a squash of the branch's head (ADR 0129). The server
+  checks it (the same tree, its parent in the head's history, at most 1,000
+  changesets held) and keeps it beside the changeset, and beside the copy a
+  rebase makes of it. A server that refuses the claim, or does not know
+  claims, still gets the squash, with a note on stderr (also under
+  `--json`): a branch made on the squashed one may then conflict with the
+  squash when it merges the target.
 
 `--json` adds `squashed: {ref, head, changeset}` to the land's answer.
 
@@ -990,6 +1023,7 @@ text file, `leep` writes conflict markers into it, labelled by role:
 | `merge REV` | `yours` | `ID (merging)` |
 | `cherry-pick REV`, `revert REV` | `yours` | `ID (cherry-pick)`, `ID (revert)` |
 | `stash apply`, `stash pop` | `working copy` | `stash ID` |
+| `apply FILE` | `working copy` | `patch (after)`, after the patch's own `patch (before)` section ("Applying a patch") |
 
 Between the `<<<<<<<` line and `=======` is the first side's text, between
 `=======` and `>>>>>>>` the second's. The server writes diff3 style, with the
@@ -1013,6 +1047,189 @@ A conflicted file counts as resolved once no line starts with `<<<<<<< `,
 `amend` and `land`, as do files written by older clients with
 `<<<<<<< ours`. A `=======` line alone does not count: Markdown and
 reStructuredText underline headings with it.
+
+## Applying a patch
+
+`leep apply FILE` takes a patch into the working files; `-` reads standard
+input. It reads what `leep diff` prints and what git makes (`git diff`,
+`git format-patch` mail, with or without `--binary`): changed, new, deleted
+and renamed files, mode changes, and binary files carried as `GIT binary
+patch` blocks, literal or delta. Paths are from the root of the working
+copy. Nothing is sent to the server, so a diff that came by mail never
+reaches it before you commit.
+
+```sh
+leep diff --binary > fix.patch      # in one working copy (or: leep diff --binary REV)
+leep apply --check fix.patch        # in another: what would happen, nothing written
+leep apply fix.patch
+git format-patch -1 --binary --stdout | leep apply -
+```
+
+`leep diff` prints `Binary files ... differ` for a binary file, which says
+nothing to apply; `--binary` carries the file whole instead (new side, then
+old, zlib and base85 as git writes them), and starts each file with a
+`diff --git` line and the mode of a new or deleted file. Without it, a
+patch with a binary change is refused. Plain `leep diff` writes that header
+too when a block needs it to say a mode: an empty file added or deleted
+(which has no hunk), or an executable or symbolic link added or deleted;
+then every block of the patch has one, so a block with no hunk never takes
+the next file's `---` line.
+
+A hunk applies where its old lines match exactly: at the line it names, or
+the nearest other place after the hunk before it, as when lines were added
+above it; the report says how far it moved. One that matches nowhere is
+written between markers, at the place most of its old lines are: what the
+file holds there (`<<<<<<< working copy`), what the patch expected
+(`||||||| patch (before)`) and what it wants (`=======` to
+`>>>>>>> patch (after)`). A binary file, or a deletion, whose content is not
+what the patch expects is kept as it is and listed as unresolved. Either
+way `leep apply` exits 5, and `leep commit` waits for the files to be
+resolved ("Resolving a conflicted file"). Anything else (a file the patch
+changes that is missing, a path it adds that is taken, a path outside the
+checkout's prefixes, a malformed patch) applies nothing and exits 1. The
+working copy may have other uncommitted changes; a merge, cherry-pick or
+conflict in progress must be finished first. `--json` gives each file's
+`change` (`added`, `modified`, `deleted`, `renamed`, `unchanged`), the
+hunks that `moved` and by how much, `conflicts`, and why a file was `kept`.
+
+A hunk with no old lines (an insertion from `diff -U0`) has nothing to be
+found by: it applies at the line it names, moved only as far as the hunks
+before it moved, and is a conflict if the file is shorter.
+
+In a `git format-patch` mail (a line `From <40 hex> Mon Sep 17 00:00:00
+2001` starts one) everything up to the first `---` line is the message and
+is skipped, so a diff the message quotes is not applied. This differs from
+`git am`, which applies a diff quoted at the start of a line in the message
+as part of the patch; and a `---` line inside the message ends the skip
+there. A mail whose message never reaches a `---` line, or a mail that
+starts inside another's message, is an error. Several mails may follow each
+other in one file (`cat 1.patch 2.patch`), but a path may be in only one
+file block: apply patches that change the same file one at a time. The one
+exception is a path one block frees (deletes, or renames away) and another
+makes (as a new file or a rename's new name); the freeing block goes first.
+A file may take the place of a directory only when the patch removes every
+file in it; otherwise the error names a file that stays, or an empty
+directory left in it (leep removes only the directories it empties). A file
+the patch makes may not go under a file that stays, an ignored one
+included. A patch
+whose hunk header lines end in CRLF (the whole patch converted by a mail
+client on the way) is refused; convert it back first. Only the modes Leep
+keeps are taken: `100644`, `100755` and `120000` (a symbolic link). A
+submodule (`160000`) or any other mode is refused.
+
+The patch is read strictly, by one rule: where a line can be read two ways
+it is refused, and the message names the line; `leep apply` never picks.
+After a block's first hunk or binary part, a line that is not part of one
+ends the block, so a hunk, a `GIT binary patch` or a git header line after
+it is an error rather than dropped; before it, a line leep does not read is
+an error. So is a header line after a block's first hunk, a block with both
+hunks and a binary part, a binary part with a third block or a blank line
+too many between its two, a block that changes nothing, a quoted path with
+an unknown escape, without its closing quote or that is not UTF-8, a
+`diff --git` line whose two paths cannot be told apart, `---`/`+++` paths
+that can be read with or without `a/` and `b/`, a `renamed:` line with more
+than one unquoted ` -> `, and a last hunk line cut off with no line ending.
+Every line of a block that names a side (`diff --git`, `---`/`+++`,
+`/dev/null`, `rename from`/`to`, `renamed:`, `new file mode`,
+`deleted file mode`, `old mode`/`new mode`, `mode change`) must agree with
+the others: a side one line says has no file and another names, two names
+for one side, or two paths with no rename line are refused. So are paths
+with prefixes other than `a/` and `b/` (`diff.mnemonicPrefix`,
+`--src-prefix`) outside `--no-prefix`. A `renamed: ... (100%)` or `mode
+change` line with no hunk of its own (a pure rename, a mode flip) is
+followed by the next file's `---` line: other paths there start a block, as
+`leep diff` writes it; after a `diff --git` line or a rename under 100% they
+are refused. Where the other lines name both
+sides, the `diff --git` line must split into exactly those two paths. In a
+git block a `/dev/null` side needs its `new file mode` or
+`deleted file mode` line, `old mode` and `new mode` come as a pair, and so
+do `rename from` and `rename to`. A git block may not turn a symbolic link
+into a file or back with `old mode`/`new mode` (git writes that as a
+deletion and a new file; leep's own `mode change` line still does it). A
+deletion whose hunk adds lines, a new file whose hunk takes lines away, and
+a binary deletion or new file with a non-empty part on the wrong side are
+refused. Text before the first block is
+skipped, except a git header line that says something (a mode, a rename,
+a new or deleted file, a similarity), which is refused; an `index` line
+there is skipped. A hunk not at its own line moves to where its text is
+only when that is the one other place it is; at more than one it is a
+conflict. A mode line that does not match the file on disk keeps the file
+as it is and says so, and a symbolic link that becomes a file (or back)
+needs the new content in the block. A patch of more than 8,000,000 lines is refused before it is read
+further. `leep diff` quotes a path with a control character, `"` or `\` in
+C style as git does (git also quotes bytes from 0x80 unless
+`core.quotePath` is off; leep writes them as they are, and reads both), and
+also quotes the paths of a `renamed:` line holding ` -> ` and of a rename
+whose `diff --git` line holds ` b/`. A `diff --git` line naming one path
+twice is a `git diff --no-prefix` block: that one path is read whole, `b/x
+b/x` being the file `b/x`. A rename in such a block takes its paths from
+its `rename from`/`rename to` lines, which the `---`/`+++` lines must agree
+with.
+
+A `\ No newline at end of file` line ends its side of the file: a line of
+that side after it, a second one, one with no line before it, and a hunk
+after a hunk that so ends are refused. A hunk whose new side ends with no
+newline fits only where its old lines reach the end of the file (git would
+join the next line onto it); elsewhere it is a conflict. A block's hunks
+must come in file order without overlapping. After a block ends at a line
+leep does not read, a line starting with `+`, `-` or `\` is refused until
+the next block, a `-- ` signature or the next mail: a cut or edited hunk is
+not skipped as text. A hunk with no context and no removed line (`diff
+-U0` output) has nothing to place it by, and goes only into an empty or new
+file; leep has no `--unidiff-zero`. A binary part's reverse block must give
+back the file on disk, a reverse delta applied to the result to check it;
+with no reverse block an existing file is kept as it is. A delta copies
+ranges of the file it is applied to, so an edit inside a copied range would
+pass both: a block with a delta must also have git's full `index` line
+(`git diff --binary` writes it), whose old id must be the file's git blob
+id, as git apply checks; without it the file is kept as it is.
+
+Every block is worked out from the files on disk, so renames that swap two
+files or go round in a cycle apply. A path that one block frees and
+another makes counts as free only when the freeing block freed it: when
+the deletion or rename is kept (the file differs from what the patch
+expects), the block making the path is kept too, and says so; and when
+the block making it is kept, so is the one freeing it, so a kept pair
+leaves both files as they were. A rename onto a file that already holds
+the result applies only if the file has the result's mode too. A file the
+working copy ignores is not the patch's to delete or rename. `--check` runs
+every check the write would, short of writing. On Windows a symbolic link
+is written as a plain file holding its target and the executable bit is
+not set or cleared; `leep apply` says so once, and `leep commit` records
+such a link as a regular file, and a file as executable only when the base
+has it so.
+
+A patch is untrusted input. Its paths stay inside the working copy: an
+absolute path, `..`, `.leep` or `.git` is refused, and so is a path with a
+symbolic link for any of its directories on disk, at any depth, before
+anything behind it is read, as is a FIFO or device the patch would read. A
+symbolic link the patch makes may point anywhere; nothing is later read or
+written through it. A file the patch makes may not be the directory of
+another it makes. The patch is read up to `--max-patch-mib` (default 512).
+Binary content is unpacked up to `--max-binary-mib` (default 256) in all,
+counted at the sizes the patch states, before any of it is inflated.
+Looking for where hunks fit stops after 200 million line compares; a hunk
+not at its own line after that is written as a conflict, and a note says
+so.
+
+Where the file system ignores case (as macOS and Windows do by default),
+two paths that differ only in case are one file: a patch that names both,
+renames one to the other, or names a path the working copy has under a
+differently cased name is refused, and the message says which. Where case
+counts, `a.txt` and `A.txt` are two files.
+
+The writes are undone if one fails. A `leep apply` (or merge, rebase,
+cherry-pick, revert, stash apply, sync or land) that is killed while
+writing cannot undo them: the files it was about to write were recorded
+first, so until `leep checkout --force BASE` puts the base's files back,
+`leep status`, `leep commit`, `leep squash`, `leep checkout` without
+`--force` and the commands that write files refuse and name them. That
+checkout discards every uncommitted edit in the working copy, not only
+these files: copy any edit you want to keep elsewhere first. Files among
+them the base does not have stay, and are yours to delete. If the command
+was a `leep sync` that had taken a snapshot of your edits, the refusal does
+not name the snapshot. A merge or pick cut off this way is not recorded,
+so run it again. `leep restore PATH` puts a file back to its base version.
 
 ## Resolving a conflicted file
 

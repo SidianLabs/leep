@@ -1071,6 +1071,7 @@ async fn blob_batch_answer(repo: &Repo, hashes: &[Hash], budget: u64) -> ApiResu
 async fn create_changeset(
     State(repo): S,
     auth::MaybePrincipal(who): auth::MaybePrincipal,
+    Query(q): Query<leep_core::api::CreateChangesetQuery>,
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> ApiResult<Json<CreateChangesetResponse>> {
@@ -1080,14 +1081,23 @@ async fn create_changeset(
     let seed = repo
         .coord()
         .and_then(|_| leep_derive::sessions::SessionSeed::of(&cs));
-    let id = repo
-        .create_changeset_by(cs, who.as_ref().map(|p| p.name.as_str()))
-        .await?;
+    let principal = who.as_ref().map(|p| p.name.as_str());
+    let (id, squash_of) = match q.squash_of {
+        Some(tip) => {
+            let (id, row) = repo.create_squash(cs, tip, principal).await?;
+            (id, row.map(|r| r.tip))
+        }
+        None => (repo.create_changeset_by(cs, principal).await?, None),
+    };
     let notices = match seed {
         Some(seed) => sessions::after_create(&repo, seed, id, &who, &headers).await,
         None => Vec::new(),
     };
-    Ok(Json(CreateChangesetResponse { id, notices }))
+    Ok(Json(CreateChangesetResponse {
+        id,
+        notices,
+        squash_of,
+    }))
 }
 
 /// `{id}` of a read endpoint that also takes a revision (ADR 0082): a full

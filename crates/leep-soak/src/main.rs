@@ -9,6 +9,7 @@ mod agent;
 mod api;
 mod cli_agent;
 mod config;
+mod evidence;
 mod invariants;
 mod metrics;
 mod ops;
@@ -177,7 +178,7 @@ fn write_policy(args: &Args, dir: &Path) -> Result<(Identity, Vec<String>)> {
     ))
 }
 
-fn free_port() -> u16 {
+pub(crate) fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
         .expect("bind")
         .local_addr()
@@ -294,6 +295,10 @@ async fn run(args: Args) -> Result<bool> {
             identity = Some(id);
             extra.extend(flags);
         }
+        // What a server for evidence runs with: the same sign-in, and no
+        // background worker, so it reads the stores without changing them.
+        let mut quiet = extra.clone();
+        quiet.extend(ops::QUIET_FLAGS.map(String::from));
         extra.extend([
             "--cache-bytes".to_string(),
             (args.cache_mib * 1024 * 1024).to_string(),
@@ -340,9 +345,19 @@ async fn run(args: Args) -> Result<bool> {
             metrics_port: free_port(),
             log: out.join("server.log"),
             extra,
+            quiet,
             request_timeout: args.request_timeout,
         }));
         s.start().await?;
+        // A server for evidence must start, or every capture would read as
+        // a failed read: try one now, with its flags, and stop it.
+        let probe = s.fresh(out.join("evidence-probe-server.log"));
+        probe
+            .start()
+            .await
+            .context("a server with the evidence flags (ops::QUIET_FLAGS) did not start")?;
+        probe.stop(true).await;
+        let _ = std::fs::remove_file(out.join("evidence-probe-server.log"));
         base_url = s.url();
         server = Some(s);
         stores = Some(st);
@@ -429,6 +444,15 @@ async fn drive(
         .map(|i| i.ops.clone())
         .or(args.token.clone());
     let ops_api = Api::new(sh.clone(), base_url, ops_token.clone(), "ops");
+    if let (Some(srv), Some(st)) = (&server, stores) {
+        let _ = sh.evidence.set(Arc::new(evidence::Ctx {
+            server: srv.clone(),
+            stores: st.clone(),
+            out: out.to_path_buf(),
+            base: ops_api.base().to_string(),
+            token: ops_token.clone(),
+        }));
+    }
     let layout = repo::Layout::new(args.files);
 
     // ---- setup: the repository and the release lineage ----
@@ -479,6 +503,7 @@ async fn drive(
             layout,
             base_url,
             backend,
+            "skipped",
         )
         .await;
     }
@@ -694,25 +719,121 @@ async fn drive(
         .insert("run_secs_x1000", (run_secs * 1000.0) as u64);
 
     // ---- final checks, with the swarm stopped ----
+    // Evidence for a tree violation is taken while the stores are as the run
+    // left them, before the final steps change anything.
+    // No capture starts from here on, and none outlives the wait: a capture
+    // still running is aborted, which drops (and kills) its fresh server,
+    // before the final steps begin.
+    let mut pending: Vec<_> = {
+        let mut tasks = sh.evidence_tasks.lock().unwrap();
+        sh.evidence_closed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        std::mem::take(&mut *tasks)
+    };
+    if !pending.is_empty() {
+        eprintln!("waiting for {} evidence captures ...", pending.len());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+        for t in pending.iter_mut() {
+            if tokio::time::timeout_at(deadline, &mut *t).await.is_err() {
+                break;
+            }
+        }
+        let late = pending.iter().filter(|t| !t.is_finished()).count();
+        if late > 0 {
+            eprintln!("{late} evidence captures still running after 10 minutes; aborting them");
+        }
+        // A handle already awaited to its end must not be awaited again.
+        for t in pending.into_iter().filter(|t| !t.is_finished()) {
+            t.abort();
+            let _ = t.await;
+        }
+    }
+    // Written now and again after the final steps: a job killed while they
+    // run still leaves the swarm's report.
+    finish(
+        args,
+        sh,
+        out,
+        &trends,
+        &gc_runs,
+        &derive_runs,
+        &checker,
+        server.as_deref(),
+        layout,
+        base_url,
+        backend,
+        "pending",
+    )
+    .await?;
     sh.finishing
         .store(true, std::sync::atomic::Ordering::Relaxed);
     sh.stop.store(false, std::sync::atomic::Ordering::Relaxed);
     eprintln!("final checks after {run_secs:.0}s ...");
+    let progress = {
+        let sh = sh.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                if let Some((step, t0)) = sh.final_step.lock().unwrap().clone() {
+                    eprintln!(
+                        "[final] {step}: {:.0}s so far (limit {:?})",
+                        t0.elapsed().as_secs_f64(),
+                        sh.args.final_step_timeout
+                    );
+                }
+            }
+        })
+    };
+    sh.final_step("final check");
+    let limit = args.final_step_timeout;
+    let before = sh.violation_count();
     let fin = {
         let mut c = checker.lock().await;
-        c.tick(true).await
+        tokio::time::timeout(limit, c.tick(true)).await
     };
-    if let Err(e) = fin {
-        eprintln!("final check did not complete: {e:?}");
+    match fin {
+        Ok(Ok(())) => {}
+        // A check that did not complete checked nothing, so the run cannot
+        // pass. A violation rather than "incomplete": the swarm ran and its
+        // numbers stand, only the end state went unchecked. When the check
+        // stopped on a violation of its own, that one says it.
+        Ok(Err(e)) if sh.violation_count() == before => sh.violate(
+            "final_check",
+            format!("the final check did not complete ({e:?}); the end state is unchecked"),
+        ),
+        Ok(Err(e)) => eprintln!("final check did not complete: {e:?}"),
+        Err(_) => {
+            // The check runs in this process; what it waits on is the server.
+            eprintln!("the final check passed {limit:?}; saving what the server is doing");
+            let saved = match (&server, stores.as_ref()) {
+                (Some(s), Some(st)) => {
+                    let pid = s.pid.load(std::sync::atomic::Ordering::Relaxed);
+                    ops::hung_evidence((pid != 0).then_some(pid), "final check", st, out).await
+                }
+                _ => Vec::new(),
+            };
+            sh.violate(
+                "final_step_timeout",
+                format!(
+                    "the final check did not finish within {limit:?}; saved: {}",
+                    if saved.is_empty() {
+                        "nothing".to_string()
+                    } else {
+                        saved.join(", ")
+                    }
+                ),
+            );
+        }
     }
     if let (Some(st), Some(bins)) = (stores.as_ref(), bin_dir) {
         eprintln!("final verify ...");
-        ops::final_verify(bins, st, sh).await;
+        ops::final_verify(bins, st, sh, out, "final verify").await;
         if args.backup_every().is_some() {
             eprintln!("final backup and restore drill ...");
-            ops::final_restore_drill(bins, st, sh, &out.join("backup")).await;
+            ops::final_restore_drill(bins, st, sh, &out.join("backup"), out).await;
         }
     }
+    progress.abort();
     sh.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     finish(
         args,
@@ -726,6 +847,7 @@ async fn drive(
         layout,
         base_url,
         backend,
+        "done",
     )
     .await
 }
@@ -810,6 +932,7 @@ async fn finish(
     layout: repo::Layout,
     base_url: &str,
     backend: &str,
+    final_steps: &str,
 ) -> Result<bool> {
     let _ = server;
     let c = checker.lock().await;
@@ -825,6 +948,7 @@ async fn finish(
         layout,
         base_url,
         backend,
+        final_steps,
     })?;
     Ok(ok)
 }

@@ -33,6 +33,7 @@ pub mod review_index;
 pub mod review_request;
 pub mod revision;
 pub mod signature;
+pub mod squash_of;
 pub mod stdout;
 pub mod store;
 pub mod tree;

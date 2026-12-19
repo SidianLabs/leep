@@ -2283,6 +2283,90 @@ impl MetaStore for PostgresMetaStore {
         Ok(())
     }
 
+    /// One statement, as for `put_changesets_with_derived`: each `if_new`
+    /// row is inserted only when its changeset is among the ids the insert
+    /// returned, which only the statement that inserted it sees.
+    async fn put_changesets_with_derived_if_new(
+        &self,
+        changesets: &[Changeset],
+        rows: &[DerivedRow],
+        if_new: &[(ChangesetId, DerivedRow)],
+    ) -> Result<Vec<ChangesetId>> {
+        if changesets.is_empty() {
+            self.put_derived_many(rows).await?;
+            return Ok(Vec::new());
+        }
+        let mut encoded: Vec<(ChangesetId, Vec<u8>)> = Vec::with_capacity(changesets.len());
+        for c in changesets {
+            encoded.push((c.id(), self.encode(c).await?));
+        }
+        let ids: Vec<&[u8]> = encoded
+            .iter()
+            .map(|(id, _)| id.0.as_bytes().as_slice())
+            .collect();
+        let data: Vec<&[u8]> = encoded.iter().map(|(_, d)| d.as_slice()).collect();
+        let (kinds, keys, values) = derived_columns(rows);
+        // Columns of one length: `derived_columns` would drop a repeated
+        // row from the values but not from the ids, and UNNEST pads the
+        // short arrays with NULLs, and DO UPDATE may not touch one row
+        // twice in a statement. The first of a repeated row stands.
+        let mut seen = std::collections::HashSet::new();
+        let first: Vec<&(ChangesetId, DerivedRow)> = if_new
+            .iter()
+            .filter(|(id, r)| seen.insert((*id, r.kind.as_str(), r.key)))
+            .collect();
+        let new_ids: Vec<&[u8]> = first
+            .iter()
+            .map(|(id, _)| id.0.as_bytes().as_slice())
+            .collect();
+        let new_kinds: Vec<&str> = first.iter().map(|(_, r)| r.kind.as_str()).collect();
+        let new_keys: Vec<&[u8]> = first
+            .iter()
+            .map(|(_, r)| r.key.as_bytes().as_slice())
+            .collect();
+        let new_values: Vec<&[u8]> = first.iter().map(|(_, r)| r.value.as_ref()).collect();
+        let insert = if self.has_stored_at {
+            "INSERT INTO changesets (id, data, stored_at) \
+             SELECT i, d, $10 FROM UNNEST($1::bytea[], $2::bytea[]) AS u (i, d) ORDER BY 1"
+        } else {
+            "INSERT INTO changesets (id, data) \
+             SELECT * FROM UNNEST($1::bytea[], $2::bytea[]) ORDER BY 1"
+        };
+        let sql = format!(
+            "WITH c AS ({insert} ON CONFLICT DO NOTHING RETURNING id), \
+             d AS (INSERT INTO derived (kind, key, value) \
+               SELECT * FROM UNNEST($3::text[], $4::bytea[], $5::bytea[]) ORDER BY 1, 2 \
+               ON CONFLICT (kind, key) DO UPDATE SET value = excluded.value \
+               WHERE derived.value IS DISTINCT FROM excluded.value), \
+             n AS (INSERT INTO derived (kind, key, value) \
+               SELECT t.k, t.y, t.v \
+               FROM UNNEST($6::bytea[], $7::text[], $8::bytea[], $9::bytea[]) AS t (cs, k, y, v) \
+               WHERE t.cs IN (SELECT id FROM c) ORDER BY 1, 2 \
+               ON CONFLICT (kind, key) DO UPDATE SET value = excluded.value) \
+             SELECT id FROM c"
+        );
+        let mut q = sqlx::query_scalar::<_, Vec<u8>>(AssertSqlSafe(sql))
+            .bind(ids)
+            .bind(data)
+            .bind(kinds)
+            .bind(keys)
+            .bind(values)
+            .bind(new_ids)
+            .bind(new_kinds)
+            .bind(new_keys)
+            .bind(new_values);
+        if self.has_stored_at {
+            q = q.bind(crate::stored_now());
+        }
+        let got = q
+            .fetch_all(self.db_for("put_changesets_with_derived"))
+            .await
+            .map_err(storage)?;
+        got.iter()
+            .map(|b| crate::to_hash(b).map(ChangesetId))
+            .collect()
+    }
+
     async fn schema_version(&self) -> Result<Option<u64>> {
         let v: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations")
             .fetch_one(self.db_for("schema_version"))

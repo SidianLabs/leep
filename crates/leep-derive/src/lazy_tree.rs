@@ -466,7 +466,12 @@ impl Repo {
     /// whose tree is not stored, derived here, if one holds `tree`. Each
     /// changeset is tried at most once per call (`tried`), and only a chain
     /// actually derived goes into `chains`, which the origin path reads as
-    /// "derived".
+    /// "derived". The list is tried in order: first holder, first error. A
+    /// changeset that cannot hold the node is skipped, but a real error (a
+    /// corrupt node, a failing store) from one ends the walk before a later
+    /// changeset that holds the node is tried. `chains` and `tried` last
+    /// one `lazy_nodes` call, so each read that misses derives the list's
+    /// unstored trees again.
     async fn walked_holder(
         &self,
         tree: Hash,
@@ -568,9 +573,20 @@ impl Repo {
     /// ([`Repo::under`]). Such a read works only while the caches still
     /// know the node or who built it, so a test that reaches it fails here
     /// at once, not when a busy server's caches have dropped the entry.
+    ///
+    /// Under the sweep's `LEEP_TEST_FORGET_LAZY_TREES=log` such a read is
+    /// logged as a site even when the caches answer it: emptying them does
+    /// not forget who built a tree in this process, so the read would never
+    /// miss here, and would on a server that did not build it.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn check_read_scope(&self, tree: Hash) -> Result<()> {
-        if self.scope_required() && Self::walk_scope().is_none() {
+        if Self::walk_scope().is_some() {
+            return Ok(());
+        }
+        if matches!(sweep_mode(), Sweep::Log) && !self.scope_required() {
+            log_sweep_site(tree, true);
+        }
+        if self.scope_required() {
             let trace = std::backtrace::Backtrace::force_capture().to_string();
             let frames: Vec<&str> = trace
                 .lines()
@@ -864,13 +880,20 @@ impl Repo {
     }
 
     /// `id`'s tree nodes the store lacks, children before parents (the root
-    /// last). Empty when its tree is stored (its root node present).
+    /// last). Empty when its tree is stored (its root node present). Read
+    /// under `id`, which can derive any of them again.
     pub(crate) async fn unstored_tree(
         &self,
         id: ChangesetId,
     ) -> Result<Vec<(Hash, Bytes, Arc<TreeNode>)>> {
-        let root = self.root_tree(id).await?;
-        self.unstored_closure(vec![root], &HashMap::new()).await
+        Repo::under(
+            &[id],
+            Box::pin(async {
+                let root = self.root_tree(id).await?;
+                self.unstored_closure(vec![root], &HashMap::new()).await
+            }),
+        )
+        .await
     }
 
     /// Whether the tree with root `root` is stored: one read, none for the
@@ -1070,7 +1093,9 @@ fn log_sweep_site(tree: Hash, recovered: bool) {
         .lines()
         .filter_map(|l| l.trim().split_once(": ").map(|(_, f)| f))
         .filter(|f| {
-            !f.ends_with("Repo>::missing_tree") && !f.ends_with("lazy_tree::log_sweep_site")
+            !f.ends_with("Repo>::missing_tree")
+                && !f.ends_with("Repo>::check_read_scope")
+                && !f.ends_with("lazy_tree::log_sweep_site")
         })
         .map(|f| f.replace("::{{closure}}", "").replace("::{closure#0}", ""))
         // The frames of leep and of the test itself (an integration test's

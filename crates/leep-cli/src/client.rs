@@ -1016,14 +1016,41 @@ impl Client {
         cs: &Changeset,
         target_ref: Option<&str>,
     ) -> Result<ChangesetId> {
-        let mut req = self.http.post(self.url("/v1/changesets")).json(cs);
+        Ok(self.create(cs, target_ref, None)?.id)
+    }
+
+    /// Store `cs` as a squash of `tip` (ADR 0129): the server checks the
+    /// claim, and keeps it beside the changeset so merges of branches
+    /// stacked on `tip` find their base. Answers the id and the tip the
+    /// server recorded: `None` from a server that does not know claims. A
+    /// claim the server refuses is an error naming `squash_of=`.
+    pub fn create_squash(
+        &self,
+        cs: &Changeset,
+        tip: ChangesetId,
+    ) -> Result<(ChangesetId, Option<ChangesetId>)> {
+        let r = self.create(cs, self.target_ref.as_deref(), Some(tip))?;
+        Ok((r.id, r.squash_of))
+    }
+
+    fn create(
+        &self,
+        cs: &Changeset,
+        target_ref: Option<&str>,
+        squash_of: Option<ChangesetId>,
+    ) -> Result<CreateChangesetResponse> {
+        let path = match squash_of {
+            Some(tip) => format!("/v1/changesets?squash_of={tip}"),
+            None => "/v1/changesets".to_string(),
+        };
+        let mut req = self.http.post(self.url(&path)).json(cs);
         if let Some(t) = target_ref.filter(|t| HeaderValue::from_str(t).is_ok()) {
             req = req.header(TARGET_REF_HEADER, t);
         }
-        let r: CreateChangesetResponse = self.json(req)?;
+        let mut r: CreateChangesetResponse = self.json(req)?;
         self.notices_about(cs.changes.keys().map(|p| p.as_str().to_string()));
-        self.gather(r.notices);
-        Ok(r.id)
+        self.gather(std::mem::take(&mut r.notices));
+        Ok(r)
     }
 
     pub fn get_changeset(&self, id: &ChangesetId) -> Result<ChangesetInfo> {

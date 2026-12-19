@@ -18,6 +18,7 @@ budget_tests::create_sealed_budget
 budget_tests::search_land_budget
 budget_tests::search_warm_budget
 budget_tests::land_batch_budget
+budget_tests::land_among_copies_budget
 derived_segments::content_tests::an_overdue_segment_stays_overdue_when_its_round_ends_early
 derived_segments::content_tests::filter_rounds_keep_to_the_floor_and_the_round_bytes
 flush_tests::a_create_flushes_its_contents_and_tree_before_storing
