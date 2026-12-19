@@ -80,8 +80,13 @@ fn watch_lock_waits(admin: &str) {
 
 /// The locks other backends hold or wait for on the server of `admin`, as
 /// lines for a failing test's output: every advisory lock, every lock not
-/// granted, and every lock of a backend that blocks one. Never panics (it
-/// runs inside a panic hook) and gives up after 5 s.
+/// granted, and every lock of a backend that blocks one. Each sort has a
+/// bound of its own: 200 advisory locks held (Leep's own locks, few, and
+/// what such a failure most often waits for), 40 other locks held and 40
+/// waiting. With one shared bound, 40 backends waiting on one row (an
+/// `upgrade_from_v9` run beside the test) pushed every holder, the side
+/// this is for, out of the list. Never panics (it runs inside a panic hook) and gives
+/// up after 5 s.
 pub fn lock_holders(admin: &str) -> String {
     let admin = admin.to_string();
     let read = std::thread::spawn(move || {
@@ -126,20 +131,27 @@ async fn read_locks(admin: &str) -> Result<Vec<String>, sqlx::Error> {
     let rows: Vec<LockRow> = sqlx::query_as(
         "WITH blockers AS ( \
              SELECT DISTINCT unnest(pg_blocking_pids(pid)) AS pid \
-             FROM pg_locks WHERE NOT granted) \
-         SELECT l.pid, coalesce(a.datname::text, ''), coalesce(a.application_name, ''), \
-                coalesce(a.state, ''), \
-                CASE WHEN l.locktype = 'advisory' \
-                     THEN 'advisory ' || l.classid || '/' || l.objid \
-                     WHEN l.relation IS NOT NULL THEN l.locktype || ' ' || l.relation \
-                     ELSE l.locktype END, \
-                l.mode, l.granted, \
-                coalesce(extract(epoch FROM now() - a.xact_start)::float8, 0) \
-         FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid \
-         WHERE l.pid <> pg_backend_pid() \
-           AND (l.locktype = 'advisory' OR NOT l.granted \
-                OR l.pid IN (SELECT pid FROM blockers)) \
-         ORDER BY l.granted, l.pid LIMIT 40",
+             FROM pg_locks WHERE NOT granted), \
+         seen AS ( \
+             SELECT l.pid, coalesce(a.datname::text, '') AS db, \
+                    coalesce(a.application_name, '') AS app, coalesce(a.state, '') AS state, \
+                    CASE WHEN l.locktype = 'advisory' \
+                         THEN 'advisory ' || l.classid || '/' || l.objid \
+                         WHEN l.relation IS NOT NULL THEN l.locktype || ' ' || l.relation \
+                         ELSE l.locktype END AS lock, \
+                    l.mode, l.granted, l.locktype = 'advisory' AS advisory, \
+                    coalesce(extract(epoch FROM now() - a.xact_start)::float8, 0) AS secs \
+             FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid \
+             WHERE l.pid <> pg_backend_pid() \
+               AND (l.locktype = 'advisory' OR NOT l.granted \
+                    OR l.pid IN (SELECT pid FROM blockers))), \
+         advisory AS (SELECT * FROM seen WHERE granted AND advisory ORDER BY pid LIMIT 200), \
+         held AS (SELECT * FROM seen WHERE granted AND NOT advisory ORDER BY pid LIMIT 40), \
+         waiting AS (SELECT * FROM seen WHERE NOT granted ORDER BY pid LIMIT 40) \
+         SELECT pid, db, app, state, lock, mode, granted, secs FROM ( \
+             SELECT * FROM advisory UNION ALL SELECT * FROM held \
+             UNION ALL SELECT * FROM waiting) r \
+         ORDER BY granted DESC, advisory DESC, pid",
     )
     .fetch_all(&mut c)
     .await?;

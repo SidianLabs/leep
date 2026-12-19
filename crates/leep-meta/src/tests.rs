@@ -735,11 +735,15 @@ fn postgres_old_leftover_test_databases_are_dropped() {
     assert!(crate::pg_test::database_exists(&admin, &fresh.name));
     rt.block_on(async {
         held.close().await.unwrap();
+        // Once let go it is an old leftover like any other, which another
+        // test process's sweep may drop first.
         let mut c = sqlx::PgConnection::connect(&admin).await.unwrap();
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP DATABASE {used}")))
-            .execute(&mut c)
-            .await
-            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS {used}"
+        )))
+        .execute(&mut c)
+        .await
+        .unwrap();
     });
 }
 
