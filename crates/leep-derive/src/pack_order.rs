@@ -184,9 +184,13 @@ pub async fn pack_order(repo: &Repo) -> Result<PackOrder> {
                     r => Some(*walk.ids.hash(r)),
                 },
             };
-            roots[i as usize] = walk
-                .changeset(repo, root, parent_root, &|_| true, &|_| true)
-                .await?;
+            let id = ChangesetId(*cs.ids.hash(i));
+            let mut under = vec![id];
+            if let Some(p) = cs.first_parent.get(i as usize).filter(|p| **p != NO_ID) {
+                under.push(ChangesetId(*cs.ids.hash(*p)));
+            }
+            let read = walk.changeset(repo, root, parent_root, &|_| true, &|_| true);
+            roots[i as usize] = Repo::under(&under, Box::pin(read)).await?;
         }
     }
     walk.warn_stops();
@@ -305,8 +309,9 @@ async fn walk_where(
             },
             None => None,
         };
-        walk.changeset(repo, roots[&id], parent_root, wanted, walk_through)
-            .await?;
+        let under: Vec<ChangesetId> = std::iter::once(id).chain(first_parent).collect();
+        let read = walk.changeset(repo, roots[&id], parent_root, wanted, walk_through);
+        Repo::under(&under, Box::pin(read)).await?;
     }
     walk.warn_stops();
     let (truncated, limited) = (walk.truncated, walk.limited);

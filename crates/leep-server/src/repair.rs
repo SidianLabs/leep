@@ -349,8 +349,13 @@ fn print_verify(r: &VerifyReport) {
     if !r.derived.is_empty() {
         outln!("derived rows:");
         for (kind, s) in &r.derived {
+            let unreachable = if s.unreachable > 0 {
+                format!(" ({} unreachable)", s.unreachable)
+            } else {
+                String::new()
+            };
             outln!(
-                "  {kind:<18} checked {}, missing {}, mismatched {}, unverifiable {}, skipped {}",
+                "  {kind:<18} checked {}, missing {}, mismatched {}, unverifiable {}, skipped {}{unreachable}",
                 s.checked,
                 s.missing,
                 s.mismatched,

@@ -17,7 +17,7 @@ use crate::lazy_tree_tests::{
 use crate::Repo;
 
 /// [`cold_forgetting`] that also refuses unscoped reads of derived nodes.
-fn strict(blobs: &Between, r: &Repo) -> Repo {
+pub(crate) fn strict(blobs: &Between, r: &Repo) -> Repo {
     let f = cold_forgetting(blobs, r, |_| {});
     f.lazy
         .require_scope
@@ -50,7 +50,11 @@ async fn reading_a_file_of_an_unstored_tree_past_the_caches() {
 }
 
 /// A client commit on `parent` writing `files`, its tree not stored.
-async fn commit(r: &Repo, parent: ChangesetId, files: &[(&str, Option<&str>)]) -> ChangesetId {
+pub(crate) async fn commit(
+    r: &Repo,
+    parent: ChangesetId,
+    files: &[(&str, Option<&str>)],
+) -> ChangesetId {
     let id = r
         .create_changeset(cs(&[parent], changes(r, files).await, "c"))
         .await

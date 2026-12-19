@@ -393,7 +393,11 @@ impl Rederive<'_> {
         while let Some(page) = scan.next(&*meta).await? {
             for (key, value) in page {
                 self.report(kind).examined += 1;
-                let expected = match self.compute.recompute_tree_row(key, &mut memo).await {
+                // Keyed by a tree, not a changeset: a node the caches lost
+                // is derived only if the climb through the caches finds a
+                // holder; else the row is counted as skipped.
+                let recompute = self.compute.recompute_tree_row(key, &mut memo);
+                let expected = match Repo::under_no_changeset(recompute).await {
                     Ok(v) => v,
                     Err(e) if recoverable(&e) => {
                         self.report(kind).skipped += 1;

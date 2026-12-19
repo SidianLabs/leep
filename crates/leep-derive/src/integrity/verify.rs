@@ -114,6 +114,11 @@ pub struct Stats {
     /// 0069): not stored, derived from the first parent's tree and checked
     /// against the `root_tree` rows on the way.
     pub lazy_tree_nodes: u64,
+    /// Tree derivations the check made for them, and cache entries scanned
+    /// for a node whose origin the caches had lost: what a verify of a
+    /// long lazy history costs.
+    pub lazy_derivations: u64,
+    pub lazy_climb_scanned: u64,
     pub blobs_checked: u64,
     pub blobs_rehashed: u64,
     pub bytes_rehashed: u64,
@@ -140,6 +145,10 @@ pub struct KindStats {
     /// stored (ADR 0109): counted in `mismatched` too when the tree is in
     /// the search window, else left alone (readers take them as no filter).
     pub stale_patches: u64,
+    /// Of `skipped`, rows keyed by a tree whose node could not be read with
+    /// no changeset to derive it under (ADR 0069 section 5): a rise means
+    /// verify checked fewer rows.
+    pub unreachable: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -315,7 +324,11 @@ pub async fn verify(
     let kinds = kinds::with_dependencies(&opts.derived);
     let shadow_meta = ShadowMeta::new(repo.meta().clone());
     let shadow_blobs = ShadowBlobs::new(repo.blobs().clone());
-    let shadow = Repo::new(shadow_blobs.clone(), shadow_meta.clone()).without_root_cache();
+    // The caller's cache budget: an operator who bounds a server's caches
+    // bounds its verify too.
+    let shadow = Repo::new(shadow_blobs.clone(), shadow_meta.clone())
+        .with_cache_budget(repo.cache_budget)
+        .without_root_cache();
     shadow.log_filter.copy_side_budget(&repo.log_filter);
     let mut v = Verifier {
         repo,
@@ -345,6 +358,9 @@ pub async fn verify(
         phase: "starting",
     };
     let refs = v.run().await?;
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    v.stats.lazy_derivations = v.shadow.lazy.derivations.load(relaxed);
+    v.stats.lazy_climb_scanned = v.shadow.lazy.climb_scanned.load(relaxed);
     if v.unbudgeted > 0 {
         v.notes.push(format!(
             "{} log-filter-v1 merge row(s) hold exactly what the merge brings in, as rows \
@@ -674,19 +690,24 @@ impl Verifier<'_> {
                 self.shadow.forget_lazy_trees();
             }
             let read = match read {
-                Err(("missing_tree", why)) => match self.shadow.lazy_node(tree).await {
-                    Ok(Some(n)) => {
-                        self.stats.lazy_tree_nodes += 1;
-                        self.walk_node(id, Arc::unwrap_or_clone(n), &dir, &mut stack);
-                        continue;
+                // Under `id`: the node is in its tree, so a node whose
+                // origin the caches lost derives from `id`'s chain rather
+                // than by a climb through the caches (ADR 0069 section 5).
+                Err(("missing_tree", why)) => {
+                    match Repo::under(&[id], Box::pin(self.shadow.lazy_node(tree))).await {
+                        Ok(Some(n)) => {
+                            self.stats.lazy_tree_nodes += 1;
+                            self.walk_node(id, Arc::unwrap_or_clone(n), &dir, &mut stack);
+                            continue;
+                        }
+                        Ok(None) => Err(("missing_tree", why)),
+                        Err(e) if recoverable(&e) => Err((
+                            "missing_tree",
+                            format!("is missing and its tree does not derive: {e}"),
+                        )),
+                        Err(e) => return Err(e),
                     }
-                    Ok(None) => Err(("missing_tree", why)),
-                    Err(e) if recoverable(&e) => Err((
-                        "missing_tree",
-                        format!("is missing and its tree does not derive: {e}"),
-                    )),
-                    Err(e) => return Err(e),
-                },
+                }
                 r => r,
             };
             let bytes = match read {
@@ -1027,12 +1048,17 @@ impl Verifier<'_> {
         let mut memo = TreeRowMemo::new();
         while let Some(page) = scan.next(&*meta).await? {
             for (key, value) in page {
-                let expected = match self.shadow.recompute_tree_row(key, &mut memo).await {
+                // Keyed by a tree, not a changeset: a node whose origin the
+                // caches lost is derived only if the climb through them
+                // finds a holder; else the row is counted as skipped.
+                let recompute = self.shadow.recompute_tree_row(key, &mut memo);
+                let expected = match Repo::under_no_changeset(recompute).await {
                     Ok(v) => v,
                     Err(e) if recoverable(&e) => {
                         // The node may have been collected, or is damaged and
                         // reported by the tree check if any changeset reaches it.
                         self.kstats(kind).skipped += 1;
+                        self.kstats(kind).unreachable += 1;
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -1103,7 +1129,8 @@ impl Verifier<'_> {
         let mut scan = RowScan::new(kind, self.opts.full, self.opts.sample);
         while let Some(page) = scan.next(&*meta).await? {
             for (key, value) in page {
-                let expected = match self.shadow.expected_git_tree_id(key).await {
+                let id = self.shadow.expected_git_tree_id(key);
+                let expected = match Repo::under_no_changeset(id).await {
                     Ok(Some(oid)) => Bytes::copy_from_slice(oid.as_bytes()),
                     Ok(None) => {
                         self.kstats(kind).skipped += 1;
@@ -1111,6 +1138,7 @@ impl Verifier<'_> {
                     }
                     Err(e) if recoverable(&e) => {
                         self.kstats(kind).skipped += 1;
+                        self.kstats(kind).unreachable += 1;
                         continue;
                     }
                     Err(e) => return Err(e),
