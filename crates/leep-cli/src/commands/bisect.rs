@@ -129,12 +129,7 @@ fn require_tracked_clean(ctx: &Ctx) -> Result<()> {
 }
 
 fn subject(info: &ChangesetInfo) -> String {
-    info.changeset
-        .message
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string()
+    super::history::subject(&info.changeset.message).to_string()
 }
 
 fn record(ctx: &Ctx, bs: &mut BisectState, op: Mark, rev: &str) -> Result<()> {
