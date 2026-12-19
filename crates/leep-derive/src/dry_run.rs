@@ -7,7 +7,7 @@
 //! that tried one has a bug.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -22,36 +22,92 @@ fn refused(op: &str) -> Error {
     Error::Other(format!("a dry run writes nothing, and was asked to {op}"))
 }
 
-/// The metadata store of a dry run: reads fall through to `inner` after the
-/// derived rows written here.
+/// Derived rows a dry run held back, by kind and then key. A row is never
+/// taken out, only replaced.
+type Rows = HashMap<String, HashMap<Hash, Bytes>>;
+
+/// The metadata store of a dry run: point reads fall through to `inner`
+/// after the derived rows written here. Scans and counts
+/// (`list_derived`, `list_derived_keys`, `count_derived`,
+/// `estimate_derived`) read `inner` only: they answer what is stored, which
+/// is what a report counts.
 pub(crate) struct DryRunMeta {
     inner: Arc<dyn MetaStore>,
-    rows: Mutex<HashMap<(String, Hash), Bytes>>,
+    rows: Arc<Mutex<Rows>>,
 }
 
 impl DryRunMeta {
     pub(crate) fn new(inner: Arc<dyn MetaStore>) -> Self {
         DryRunMeta {
             inner,
-            rows: Mutex::new(HashMap::new()),
+            rows: Arc::default(),
         }
+    }
+
+    /// A dry run over `inner` holding its rows with `other`'s, so a row
+    /// either one writes is read back through both: the row store under a
+    /// view (`Repo::row_meta`) and the view.
+    pub(crate) fn sharing(inner: Arc<dyn MetaStore>, other: &DryRunMeta) -> Self {
+        DryRunMeta {
+            inner,
+            rows: Arc::clone(&other.rows),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Rows> {
+        self.rows.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The row written here, if any: `Some(Some(v))`.
     fn overlay(&self, kind: &str, key: &Hash) -> Option<Option<Bytes>> {
-        let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
-        rows.get(&(kind.to_string(), *key)).cloned().map(Some)
+        let rows = self.lock();
+        if rows.is_empty() {
+            return None;
+        }
+        rows.get(kind)?.get(key).cloned().map(Some)
     }
 
     fn keep(&self, kind: &str, key: &Hash, value: Bytes) {
-        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
-        rows.insert((kind.to_string(), *key), value);
+        keep_in(&mut self.lock(), kind, key, value);
+    }
+
+    /// The row of `key` as the dry run sees it, with the lock held, so a
+    /// swap decided on it cannot overwrite a row another writer of the same
+    /// dry run held meanwhile. `inner` is read first, without the lock;
+    /// rows held here are never taken out, so a key the overlay lacks
+    /// under the lock still has the row read from `inner`.
+    async fn read_locked(
+        &self,
+        kind: &str,
+        key: &Hash,
+    ) -> Result<(MutexGuard<'_, Rows>, Option<Bytes>)> {
+        let stored = match self.overlay(kind, key) {
+            Some(_) => None,
+            None => self.inner.get_derived(kind, key).await?,
+        };
+        let rows = self.lock();
+        let now = match rows.get(kind).and_then(|m| m.get(key)) {
+            Some(v) => Some(v.clone()),
+            None => stored,
+        };
+        Ok((rows, now))
     }
 
     /// How many rows the dry run held back instead of storing.
     #[cfg(test)]
     pub(crate) fn held(&self) -> usize {
-        self.rows.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.lock().values().map(HashMap::len).sum()
+    }
+}
+
+fn keep_in(rows: &mut Rows, kind: &str, key: &Hash, value: Bytes) {
+    match rows.get_mut(kind) {
+        Some(m) => {
+            m.insert(*key, value);
+        }
+        None => {
+            rows.insert(kind.to_string(), HashMap::from([(*key, value)]));
+        }
     }
 }
 
@@ -245,10 +301,11 @@ impl MetaStore for DryRunMeta {
     }
 
     async fn put_derived_if_absent(&self, kind: &str, key: &Hash, value: Bytes) -> Result<Bytes> {
-        match self.get_derived(kind, key).await? {
+        let (mut rows, now) = self.read_locked(kind, key).await?;
+        match now {
             Some(v) => Ok(v),
             None => {
-                self.keep(kind, key, value.clone());
+                keep_in(&mut rows, kind, key, value.clone());
                 Ok(value)
             }
         }
@@ -261,11 +318,11 @@ impl MetaStore for DryRunMeta {
         expected: Option<&[u8]>,
         new: Bytes,
     ) -> Result<bool> {
-        let now = self.get_derived(kind, key).await?;
+        let (mut rows, now) = self.read_locked(kind, key).await?;
         if now.as_deref() != expected {
             return Ok(false);
         }
-        self.keep(kind, key, new);
+        keep_in(&mut rows, kind, key, new);
         Ok(true)
     }
 
@@ -410,7 +467,10 @@ impl MetaStore for DryRunMeta {
 }
 
 /// The blob store of a dry run: blobs written here are read back, never
-/// stored.
+/// stored. A blob `inner` already holds is not held again, so a derive
+/// that rewrites stored nodes costs no memory; the rest are held for the
+/// life of the handle, with no bound, so a dry run is for one operator
+/// command, not a server's lifetime.
 pub(crate) struct DryRunBlobs {
     inner: Arc<dyn BlobStore>,
     blobs: Mutex<HashMap<Hash, Bytes>>,
@@ -450,22 +510,26 @@ impl DryRunBlobs {
 impl BlobStore for DryRunBlobs {
     async fn put(&self, data: Bytes) -> Result<Hash> {
         let hash = Hash::of_blob(&data);
-        self.keep(hash, data);
+        self.put_with_hash(hash, data).await?;
         Ok(hash)
     }
 
     async fn put_with_hash(&self, hash: Hash, data: Bytes) -> Result<()> {
-        self.keep(hash, data);
+        if !self.inner.contains(&hash).await? {
+            self.keep(hash, data);
+        }
         Ok(())
     }
 
     async fn put_many(&self, items: Vec<(Hash, Bytes)>) -> Result<Vec<Hash>> {
-        let mut out = Vec::with_capacity(items.len());
-        for (h, d) in items {
-            self.keep(h, d);
-            out.push(h);
+        let hashes: Vec<Hash> = items.iter().map(|(h, _)| *h).collect();
+        let stored = self.inner.contains_many(&hashes).await?;
+        for ((h, d), s) in items.into_iter().zip(stored) {
+            if !s {
+                self.keep(h, d);
+            }
         }
-        Ok(out)
+        Ok(hashes)
     }
 
     async fn get(&self, hash: &Hash) -> Result<Option<Bytes>> {
@@ -475,12 +539,22 @@ impl BlobStore for DryRunBlobs {
         }
     }
 
+    /// As [`get`](Self::get): what is held here first, then `inner` for the
+    /// rest.
     async fn get_many(&self, hashes: &[Hash]) -> Result<Vec<Option<Bytes>>> {
-        let mut out = self.inner.get_many(hashes).await?;
-        for (h, v) in hashes.iter().zip(out.iter_mut()) {
-            if v.is_none() {
-                *v = self.held(h);
-            }
+        let mut out: Vec<Option<Bytes>> = hashes.iter().map(|h| self.held(h)).collect();
+        let rest: Vec<Hash> = hashes
+            .iter()
+            .zip(&out)
+            .filter(|(_, v)| v.is_none())
+            .map(|(h, _)| *h)
+            .collect();
+        if rest.is_empty() {
+            return Ok(out);
+        }
+        let mut got = self.inner.get_many(&rest).await?.into_iter();
+        for v in out.iter_mut().filter(|v| v.is_none()) {
+            *v = got.next().flatten();
         }
         Ok(out)
     }
@@ -593,6 +667,103 @@ mod tests {
         assert_eq!(dry.count(), 1);
         assert!(blobs.get(&h).await.unwrap().is_none());
         assert!(dry.delete(&h).await.is_err());
+    }
+
+    /// Swaps racing on one key of a dry run, each reading the store first
+    /// (the budget store yields before every call): one wins, as on a
+    /// store, and every `put_derived_if_absent` answers the one row kept.
+    #[tokio::test]
+    async fn racing_swaps_have_one_winner() {
+        let budget = leep_testkit::budget::Budget::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        );
+        budget.start();
+        let dry = DryRunMeta::new(budget.clone());
+        let (k1, k2) = (key(1), key(2));
+        let swaps = (0..8u8).map(|i| dry.cas_derived("k", &k1, None, Bytes::from(vec![i])));
+        let won = futures_util::future::join_all(swaps).await;
+        let winners: Vec<usize> = (0..8).filter(|&i| *won[i].as_ref().unwrap()).collect();
+        assert_eq!(winners.len(), 1, "{won:?}");
+        assert_eq!(
+            dry.get_derived("k", &key(1)).await.unwrap(),
+            Some(Bytes::from(vec![winners[0] as u8]))
+        );
+        let puts = (0..8u8).map(|i| dry.put_derived_if_absent("k", &k2, Bytes::from(vec![i])));
+        let kept: Vec<Bytes> = futures_util::future::join_all(puts)
+            .await
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(kept.iter().all(|v| *v == kept[0]), "{kept:?}");
+        assert_eq!(
+            dry.get_derived("k", &key(2)).await.unwrap(),
+            Some(kept[0].clone())
+        );
+        budget.stop();
+    }
+
+    /// A blob the store underneath holds is not held again; one it lacks is.
+    #[tokio::test]
+    async fn a_stored_blob_is_not_held() {
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let stored = blobs.put(Bytes::from_static(b"stored")).await.unwrap();
+        let dry = DryRunBlobs::new(blobs.clone());
+        assert_eq!(
+            dry.put(Bytes::from_static(b"stored")).await.unwrap(),
+            stored
+        );
+        let got = dry
+            .put_many(vec![
+                (stored, Bytes::from_static(b"stored")),
+                (Hash::of_blob(b"new"), Bytes::from_static(b"new")),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(got, vec![stored, Hash::of_blob(b"new")]);
+        assert_eq!(dry.count(), 1);
+        assert_eq!(
+            dry.get_many(&[stored, Hash::of_blob(b"new"), key(9)])
+                .await
+                .unwrap(),
+            vec![
+                Some(Bytes::from_static(b"stored")),
+                Some(Bytes::from_static(b"new")),
+                None
+            ]
+        );
+    }
+
+    /// The row store under the view is a dry run too, holding its rows
+    /// with the view's: a write through either reaches no store and is
+    /// read back through both.
+    #[tokio::test]
+    async fn the_row_store_of_a_dry_run_stores_nothing() {
+        let r = crate::tests::repo();
+        let dry = r.dry_run();
+        dry.row_meta()
+            .put_derived("k", &key(1), Bytes::from_static(b"row"))
+            .await
+            .unwrap();
+        dry.meta()
+            .put_derived("k", &key(2), Bytes::from_static(b"view"))
+            .await
+            .unwrap();
+        for m in [dry.meta(), dry.row_meta()] {
+            assert_eq!(
+                m.get_derived_many("k", &[key(1), key(2)]).await.unwrap(),
+                vec![
+                    Some(Bytes::from_static(b"row")),
+                    Some(Bytes::from_static(b"view"))
+                ]
+            );
+        }
+        for m in [r.meta(), r.row_meta()] {
+            assert_eq!(
+                m.get_derived_many("k", &[key(1), key(2)]).await.unwrap(),
+                vec![None, None]
+            );
+        }
     }
 
     #[tokio::test]

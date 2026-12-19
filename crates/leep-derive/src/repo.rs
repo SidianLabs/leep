@@ -1176,12 +1176,19 @@ impl Repo {
 
     /// A handle on the same stores and caches whose writes are held in
     /// memory and read back (`dry_run`): what an operator's report runs
-    /// on, so a row or node it derives on the way stores nothing.
+    /// on, so a row or node it derives on the way stores nothing. The row
+    /// store under the view ([`Repo::row_meta`]) holds its writes with the
+    /// view's, so neither path reaches a store.
     pub(crate) fn dry_run(&self) -> Self {
-        self.with_stores(
-            Arc::new(crate::dry_run::DryRunBlobs::new(Arc::clone(&self.blobs))),
-            Arc::new(crate::dry_run::DryRunMeta::new(Arc::clone(&self.meta))),
-        )
+        use crate::dry_run::{DryRunBlobs, DryRunMeta};
+        let meta = Arc::new(DryRunMeta::new(Arc::clone(&self.meta)));
+        let rows = Arc::new(DryRunMeta::sharing(Arc::clone(&self.rows), &meta));
+        Repo {
+            blobs: Arc::new(DryRunBlobs::new(Arc::clone(&self.blobs))),
+            meta,
+            rows,
+            ..self.clone()
+        }
     }
 
     pub fn blobs(&self) -> &Arc<dyn BlobStore> {

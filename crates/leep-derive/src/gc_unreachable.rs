@@ -346,6 +346,12 @@ fn age_bucket(now: i64, time: i64) -> usize {
 /// (a tree created without its nodes, ADR 0069) is held in memory and
 /// dropped with it.
 pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<UnreachableReport> {
+    // Counted from the stores: a row or node the dry run derived was never
+    // stored, so it frees nothing.
+    let stored = Stored {
+        meta: repo.meta().clone(),
+        blobs: repo.blobs().clone(),
+    };
     let repo = &repo.dry_run();
     let mut r = UnreachableReport::default();
     let (g, missing) = load_graph(repo).await?;
@@ -583,7 +589,7 @@ pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<Unreachabl
     for kind in PER_CHANGESET_KINDS {
         for chunk in doomed.chunks(PAGE) {
             let keys: Vec<Hash> = chunk.iter().map(|&i| g.ids[i as usize].0).collect();
-            let rows = repo.meta().get_derived_many(kind, &keys).await?;
+            let rows = stored.meta.get_derived_many(kind, &keys).await?;
             for (&i, row) in chunk.iter().zip(rows) {
                 let Some(v) = row else { continue };
                 let b = 32 + v.len() as u64;
@@ -601,14 +607,14 @@ pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<Unreachabl
         }
     }
 
-    let trees = tree_candidates(repo, &g, &doomed, &copy_of, &in_kept, &mut r).await?;
+    let trees = tree_candidates(repo, &stored, &g, &doomed, &copy_of, &in_kept, &mut r).await?;
     // Exact: what the retention policy keeps is a subset of what the kept
     // log keeps, so one live set, marked for the first and then extended by
     // the rest, answers both without a second full walk.
     let (dead_pruned, dead_kept): (HashSet<Hash>, HashSet<Hash>) = if opts.exact_trees {
         let mut live = Live::default();
         let pruned_live: Vec<u32> = (0..n as u32).filter(|i| pruned_seen[*i as usize]).collect();
-        live.mark(repo, &g, &pruned_live, &mut r).await?;
+        live.mark(repo, &stored, &g, &pruned_live, &mut r).await?;
         let dp = trees
             .keys()
             .filter(|h| !live.contains(h))
@@ -617,7 +623,7 @@ pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<Unreachabl
         let kept_only: Vec<u32> = (0..n as u32)
             .filter(|i| kept_seen[*i as usize] && !pruned_seen[*i as usize])
             .collect();
-        live.mark(repo, &g, &kept_only, &mut r).await?;
+        live.mark(repo, &stored, &g, &kept_only, &mut r).await?;
         let dk = trees
             .iter()
             .filter(|(h, c)| c.in_kept && !live.contains(h))
@@ -675,6 +681,7 @@ type Step = (Hash, Vec<Option<Hash>>, bool);
 /// unrelated changeset.
 async fn tree_candidates(
     repo: &Repo,
+    stored: &Stored,
     g: &Graph,
     doomed: &[u32],
     copy_of: &HashMap<u32, u32>,
@@ -733,7 +740,7 @@ async fn tree_candidates(
             }
             read.sort_unstable();
             read.dedup();
-            let nodes = Repo::under(&scope, read_nodes(repo, &read, r)).await?;
+            let nodes = Repo::under(&scope, read_nodes(repo, stored, &read, r)).await?;
             for (a, refs, kept) in level {
                 if a == empty || refs.contains(&Some(a)) {
                     continue;
@@ -797,15 +804,23 @@ async fn tree_candidates(
     Ok(out)
 }
 
+/// The stores under the report's dry-run handle.
+struct Stored {
+    meta: std::sync::Arc<dyn leep_core::MetaStore>,
+    blobs: std::sync::Arc<dyn leep_core::BlobStore>,
+}
+
 /// Decode tree nodes, with their stored sizes; a node of a tree created
-/// without its nodes is derived (ADR 0069) and has no size. Missing ones
-/// are counted and left out; the empty tree need not be stored.
+/// without its nodes is derived (ADR 0069) on the dry-run `repo` and has no
+/// size, as it was never stored. Missing ones are counted and left out; the
+/// empty tree need not be stored.
 async fn read_nodes(
     repo: &Repo,
+    stored: &Stored,
     hashes: &[Hash],
     r: &mut UnreachableReport,
 ) -> Result<HashMap<Hash, (TreeNode, Option<u64>)>> {
-    let found = repo.blobs().get_many(hashes).await?;
+    let found = stored.blobs.get_many(hashes).await?;
     let mut out = HashMap::with_capacity(hashes.len());
     for (h, b) in hashes.iter().zip(found) {
         match b {
@@ -844,6 +859,7 @@ impl Live {
     async fn mark(
         &mut self,
         repo: &Repo,
+        stored: &Stored,
         g: &Graph,
         changesets: &[u32],
         r: &mut UnreachableReport,
@@ -865,7 +881,7 @@ impl Live {
             while !stack.is_empty() {
                 let take = stack.len().min(NODE_BATCH);
                 let level: Vec<Hash> = stack.split_off(stack.len() - take);
-                let read = Repo::under(&scope, read_nodes(repo, &level, r));
+                let read = Repo::under(&scope, read_nodes(repo, stored, &level, r));
                 for (node, size) in read.await?.into_values() {
                     if let Some(size) = size {
                         self.tally.tree_nodes += 1;
@@ -997,6 +1013,65 @@ mod tests {
             nodes,
             "the report stored a blob"
         );
+    }
+
+    /// What the report counts is what is stored: nodes and rows the dry run
+    /// derived on the way free nothing, however often they are read again,
+    /// with the store lazy (ADR 0069) or not, `root_tree` rows dropped or
+    /// not.
+    #[tokio::test]
+    async fn only_stored_rows_and_nodes_are_counted() {
+        use crate::derived::{DerivedKind, RootTree};
+        use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+        use leep_core::{BlobStore, MetaStore};
+        for lazy in [false, true] {
+            for drop_rows in [false, true] {
+                let blobs = std::sync::Arc::new(MemoryBlobStore::new());
+                let meta = std::sync::Arc::new(MemoryMetaStore::new());
+                let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(lazy);
+                let c1 = commit(&r, &[], &[("d/e/a", Some("1"))], "c1").await;
+                let c2 = commit(&r, &[c1], &[("d/e/b", Some("2"))], "c2").await;
+                let c3 = commit(&r, &[c2], &[("d/c", Some("3"))], "c3").await;
+                r.meta()
+                    .cas_ref_logged("main", None, Some(c3), &RefUpdateContext::new("cas"))
+                    .await
+                    .unwrap();
+                // Abandoned work on the head: its row, its new `d/` node and
+                // root (stored unless lazy) and its contents go.
+                commit(&r, &[c3], &[("d/w", Some("wip"))], "wip").await;
+                if drop_rows {
+                    meta.delete_derived_keys(&[RootTree::NAME], &[c1.0, c2.0])
+                        .await
+                        .unwrap();
+                }
+                let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(lazy);
+                let nodes = blobs.list_page(None, usize::MAX).await.unwrap().len();
+                let rep = report(&r, &opts()).await.unwrap();
+                let case = format!("lazy {lazy}, rows dropped {drop_rows}");
+                for p in [&rep.log_kept, &rep.log_pruned] {
+                    let t = &p.reclaimable;
+                    assert_eq!(t.changesets, 1, "{case}");
+                    assert_eq!(t.rows.get("root_tree").map(|r| r.0), Some(1), "{case}");
+                    assert_eq!(t.tree_nodes, if lazy { 0 } else { 2 }, "{case}");
+                    assert_eq!(t.contents, 1, "{case}");
+                }
+                let live = rep.live_trees.as_ref().unwrap();
+                // c1's root, `d/` and `d/e/`; c2's three; c3's root and `d/`.
+                // With c1's and c2's rows gone only c3's tree is walked: its
+                // root, `d/` and c2's `d/e/`.
+                let want = match (lazy, drop_rows) {
+                    (true, _) => 0,
+                    (false, false) => 8,
+                    (false, true) => 3,
+                };
+                assert_eq!(live.tree_nodes, want, "{case}");
+                assert_eq!(
+                    blobs.list_page(None, usize::MAX).await.unwrap().len(),
+                    nodes,
+                    "{case}: the report stored a blob"
+                );
+            }
+        }
     }
 
     /// Past the scan window an original is reclaimable, keyed or not: its
