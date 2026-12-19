@@ -5,7 +5,7 @@ use bytes::Bytes;
 use leep_core::{Changeset, ChangesetId, Hash, Result, TreeNode};
 
 use super::{decode_hash, DerivedKind};
-use crate::tree_ops::apply_changes;
+use crate::tree_ops::apply_changes_noting;
 use crate::Repo;
 
 /// Root tree hash: `changes` applied to `parents[0]`'s tree. Value: 32 bytes.
@@ -42,10 +42,10 @@ impl DerivedKind for RootTree {
         // again (ADR 0069).
         let tree = match cs.parents.first() {
             Some(p) => {
-                let apply = apply_changes(repo, base, &cs.changes);
+                let apply = apply_changes_noting(repo, base, &cs.changes);
                 Repo::reading_under_scope(Arc::from([*p]), Box::pin(apply)).await?
             }
-            None => apply_changes(repo, base, &cs.changes).await?,
+            None => apply_changes_noting(repo, base, &cs.changes).await?,
         };
         Ok(Bytes::copy_from_slice(tree.as_bytes()))
     }

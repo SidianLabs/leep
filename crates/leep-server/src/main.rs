@@ -1496,6 +1496,13 @@ async fn run_gc(
                 r.kept_tree_nodes_missing
             );
         }
+        if r.roots_computed > 0 {
+            outln!(
+                "root trees computed (no stored row): {} (`repair rederive --kind root_tree \
+                 --missing` stores them)",
+                r.roots_computed
+            );
+        }
         outln!("blobs scanned: {}", r.blobs_scanned);
         outln!("{verb}: {} blobs, {} bytes", r.condemned, r.condemned_bytes);
         outln!("already condemned: {}", r.already_condemned);
@@ -1522,6 +1529,12 @@ async fn run_gc(
     if let Some(r) = collect {
         let verb = if dry { "would delete" } else { "deleted" };
         outln!("collect: condemnations examined: {}", r.condemned);
+        if r.roots_computed > 0 {
+            outln!(
+                "collect: root trees computed (no stored row): {}",
+                r.roots_computed
+            );
+        }
         outln!("collect: newer than fence, left alone: {}", r.fence_pending);
         outln!("collect: rescued by upload claim: {}", r.rescued_by_claim);
         outln!("collect: rescued by reference: {}", r.rescued_by_reference);
@@ -1804,7 +1817,7 @@ async fn run_unreachable_report(
     outln!("rebased-origin links: {}", r.rebased_links);
     if r.bad_origin_rows > 0 {
         outln!(
-            "rebased-origin rows that do not decode (each ends its chain; see verify): {}",
+            "rebased-origin rows in the store that do not decode (see verify): {}",
             r.bad_origin_rows
         );
     }
