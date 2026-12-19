@@ -473,7 +473,7 @@ fn a_path_in_two_blocks_is_refused() {
     let second = "--- a/a.txt\n+++ b/a.txt\n@@ -7 +7 @@\n-seven\n+SEVEN\n";
     let before = b.tree();
     let err = refused(&b.apply(&format!("{first}{second}"), &[]));
-    assert!(err.contains("a.txt is in two file blocks"), "{err}");
+    assert!(err.contains("a.txt is in 2 file blocks"), "{err}");
     assert_eq!(b.tree(), before);
     // A rename onto a path another block changes, too.
     let text = format!(
@@ -481,7 +481,7 @@ fn a_path_in_two_blocks_is_refused() {
         "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+1\n"
     );
     let err = refused(&b.apply(&text, &[]));
-    assert!(err.contains("two file blocks"), "{err}");
+    assert!(err.contains("2 file blocks"), "{err}");
     // And a `---`/`+++` pair naming other paths than its `renamed:` line.
     let text = "renamed: c.txt -> d.txt (100%)\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+1\n";
     let err = refused(&b.apply(text, &[]));
@@ -827,6 +827,6 @@ fn a_mode_line_does_not_turn_a_symlink_into_a_file() {
         "diff --git a/lnk b/lnk\nold mode 120000\nnew mode 100755\n",
         &[],
     ));
-    assert!(err.contains("symlink into a file"), "{err}");
+    assert!(err.contains("between a symbolic link and a file"), "{err}");
     assert_eq!(b.tree(), before);
 }
