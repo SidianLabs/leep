@@ -2050,6 +2050,11 @@ async fn rows_of_a_tree_whose_recompute_fails_are_left_to_the_key_order_scan() {
     tree_row_passes(true, true);
     let report = verify(&fresh, &full(), &Quiet).await.unwrap();
     assert_eq!(mismatch_of(&report, &a1).len(), 1, "{:#?}", report.problems);
+    assert_eq!(
+        report.stats.tree_roots_left_to_key_order, 2,
+        "both roots reach the gone node: {:?}",
+        report.stats
+    );
     let z_hex = z.to_hex();
     assert!(
         (report.problems.iter())
@@ -2065,6 +2070,53 @@ async fn rows_of_a_tree_whose_recompute_fails_are_left_to_the_key_order_scan() {
         skipped >= 2,
         "both roots' rows are skipped as unrecomputable: {report:#?}"
     );
+}
+
+/// A memo small enough to drop a node partway through one root: the same
+/// subtree under two directories is computed twice, and still compared
+/// once, so a damaged row of it is reported once.
+#[tokio::test]
+async fn a_node_the_memo_drops_mid_root_is_compared_once() {
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let r = Repo::new(blobs.clone(), meta.clone());
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for d in ["a", "b"] {
+        files.push((format!("{d}/x/same.txt"), b"one subtree\n".to_vec()));
+        // Enough rows besides between the two copies to fill a tiny memo.
+        for i in 0..8 {
+            files.push((format!("{d}/y{i}/f.txt"), format!("{d} {i}\n").into_bytes()));
+        }
+    }
+    let refs: Vec<(&str, Option<&[u8]>)> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), Some(b.as_slice())))
+        .collect();
+    let c = commit(&r, &[], &refs).await;
+    r.derive_search(c).await.unwrap();
+    assert!(meta.cas_ref("main", None, Some(c)).await.unwrap());
+    let root = r.root_tree(c).await.unwrap();
+    let x = dir_of(&r, dir_of(&r, root, "a").await, "x").await;
+    assert_eq!(x, dir_of(&r, dir_of(&r, root, "b").await, "x").await);
+    let kind = tree_row_kind(&meta, &x).await;
+    meta.put_derived(kind, &x, Bytes::from(vec![2]))
+        .await
+        .unwrap();
+
+    let fresh = Repo::new(blobs.clone(), meta.clone()).with_cache_budget(1);
+    tree_row_passes(true, true);
+    let report = verify(&fresh, &full(), &Quiet).await.unwrap();
+    assert!(report.stats.tree_row_memo_clears > 0, "{:?}", report.stats);
+    assert_eq!(mismatch_of(&report, &x).len(), 1, "{:#?}", report.problems);
+    for kind in TREE_ROW_KINDS {
+        let rows = meta
+            .list_derived_keys(kind, None, usize::MAX)
+            .await
+            .unwrap()
+            .len() as u64;
+        let s = &report.derived[kind];
+        assert_eq!(s.checked, rows, "{kind}: {s:?}");
+    }
 }
 
 /// The history-order pass and the key-order scan together compare every
@@ -2150,8 +2202,8 @@ async fn blame_rows_are_recomputed_within_a_budget_from_an_offset() {
         );
         let note = format!("blame rows recomputed: 1 of {rows}, from offset {offset}");
         assert!(
-            r.notes.iter().any(|n| n.starts_with(&note)),
-            "{:#?}",
+            r.notes[0].starts_with(&note),
+            "first, ahead of the row notes: {:#?}",
             r.notes
         );
         if differs(&r) {
@@ -2173,4 +2225,28 @@ async fn blame_rows_are_recomputed_within_a_budget_from_an_offset() {
     )
     .await;
     assert_eq!(r.stats.blame_offset, 1);
+}
+
+/// Under `--full`, a blame row keyed by a changeset no ref points at is
+/// counted, not checked.
+#[tokio::test]
+async fn blame_rows_of_no_tip_are_counted() {
+    let w = world().await;
+    let before = run_verify(&w, &full()).await;
+    assert!(before.ok(), "{:#?}", before.problems);
+    let tip_key = crate::blame::cache_key(w.tip(), &rp("a.txt"));
+    let stored = row(&w, BLAME_KIND, &tip_key).await;
+    let old = crate::blame::cache_key(w.ids[0], &rp("a.txt"));
+    assert_ne!(old, tip_key);
+    put_row(&w, BLAME_KIND, &old, stored).await;
+    let after = run_verify(&w, &full()).await;
+    assert!(after.ok(), "{:#?}", after.problems);
+    assert_eq!(
+        after.stats.blame_rows_of_no_tip,
+        before.stats.blame_rows_of_no_tip + 1
+    );
+    assert_eq!(
+        after.derived[BLAME_KIND].checked,
+        before.derived[BLAME_KIND].checked
+    );
 }

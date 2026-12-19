@@ -81,6 +81,10 @@ pub struct RederiveKindReport {
     /// in the search window, else left alone, as `verify` does.
     #[serde(default)]
     pub stale_patches: u64,
+    /// Tree filter rows only: roots whose rows could not be recomputed in
+    /// history order, left to the key-order scan.
+    #[serde(default)]
+    pub roots_left_to_key_order: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -477,6 +481,7 @@ impl Rederive<'_> {
                 }
             }
         }
+        self.report(kind).roots_left_to_key_order += ordered.roots_left;
         if tree_rows::passes().1 {
             let mut scan = RowScan::of(self.real, kind, true, 0).await?;
             while let Some(page) = scan.next(&*meta).await? {

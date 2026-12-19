@@ -37,6 +37,9 @@ pub(crate) struct OrderedTreeRows {
     /// scan of that kind skips exactly these.
     compared: HashMap<&'static str, HashSet<Hash>>,
     fresh: Vec<(Hash, Bytes)>,
+    /// Roots whose recompute failed, their rows left to the key-order
+    /// scan: what explains a drop in the rows compared in history order.
+    pub(crate) roots_left: u64,
 }
 
 impl OrderedTreeRows {
@@ -45,12 +48,15 @@ impl OrderedTreeRows {
             memo: TreeRowMemo::for_repo(repo),
             compared: HashMap::new(),
             fresh: Vec::new(),
+            roots_left: 0,
         }
     }
 
     /// The recomputed rows of the nodes of `root`, the tree of `id`, that
     /// this pass computed now and has compared for no kind, read under
-    /// `id`. An error leaves them to the key-order scan.
+    /// `id`, each once: the memo can drop a node partway through one root,
+    /// and a sibling sharing it then computes it again. An error leaves
+    /// them to the key-order scan, and is counted in `roots_left`.
     pub(crate) async fn below(
         &mut self,
         compute: &Repo,
@@ -59,12 +65,17 @@ impl OrderedTreeRows {
     ) -> Result<Vec<(Hash, Bytes)>> {
         self.fresh.clear();
         let recompute = compute.recompute_tree_rows(root, &mut self.memo, &mut self.fresh);
-        Repo::under(&[id], Box::pin(recompute)).await?;
+        if let Err(e) = Repo::under(&[id], Box::pin(recompute)).await {
+            self.roots_left += 1;
+            return Err(e);
+        }
         let compared = &self.compared;
+        let mut once = HashSet::new();
         Ok(self
             .fresh
             .drain(..)
             .filter(|(key, _)| !compared.values().any(|keys| keys.contains(key)))
+            .filter(|(key, _)| once.insert(*key))
             .collect())
     }
 

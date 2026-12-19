@@ -111,7 +111,8 @@ pub enum BlameRecompute {
 /// per kind.
 const VISIT_WINDOW: usize = 64;
 
-/// Decoded history parts [`Verifier::history_row`] keeps.
+/// Decoded history parts [`Verifier::history_row`] keeps. Bounded by
+/// count, not bytes: a part of a hot path is larger than most.
 const HISTORY_PARTS_KEPT: usize = 64;
 
 /// The default time for recomputing blame rows.
@@ -154,6 +155,10 @@ pub struct Stats {
     /// memo was emptied: what `--full` costs on a long history.
     pub tree_row_frames: u64,
     pub tree_row_memo_clears: u64,
+    /// Roots whose tree filter rows could not be recomputed in history
+    /// order (a node below is gone or damaged), so their rows were left to
+    /// the key-order scan: what explains fewer rows `in_history_order`.
+    pub tree_roots_left_to_key_order: u64,
     pub blobs_checked: u64,
     pub blobs_rehashed: u64,
     pub bytes_rehashed: u64,
@@ -166,6 +171,16 @@ pub struct Stats {
     pub blame_rows_recomputed: u64,
     pub blame_rows_to_recompute: u64,
     pub blame_offset: u64,
+    /// Rows chosen for recomputation that were gone when their turn came
+    /// (dropped by a repair or gc meanwhile): not counted as recomputed.
+    pub blame_rows_vanished: u64,
+    /// Under `--full`, blame rows whose key is no ref tip's key for the path
+    /// they name, so they were not checked: rows of changesets no ref points
+    /// at any more (blames of earlier tips), and tip rows whose path field
+    /// is damaged. A blame row missing for a tip's file is not counted under
+    /// `--full`: rows derive on demand, so a missing one costs a blame its
+    /// recomputation, never a wrong answer.
+    pub blame_rows_of_no_tip: u64,
 }
 
 /// What was found for one derived kind.
@@ -1332,6 +1347,7 @@ impl Verifier<'_> {
         }
         self.stats.tree_row_frames += ordered.memo.frames;
         self.stats.tree_row_memo_clears += ordered.memo.clears();
+        self.stats.tree_roots_left_to_key_order += ordered.roots_left;
         Ok(())
     }
 
@@ -2393,6 +2409,7 @@ impl Verifier<'_> {
                 };
                 // A row of a changeset no ref points at is not checked.
                 let Some(tip) = tips.iter().copied().find(|t| cache_key(*t, &path) == key) else {
+                    self.stats.blame_rows_of_no_tip += 1;
                     continue;
                 };
                 self.check_blame_row(tip, &path, key, stored).await?;
@@ -2551,6 +2568,7 @@ impl Verifier<'_> {
             }
             let (tip, path, key) = &todo[(start + k) % todo.len()];
             let Some(stored) = self.repo.meta().get_derived(BLAME_KIND, key).await? else {
+                self.stats.blame_rows_vanished += 1;
                 continue;
             };
             self.stats.blame_rows_recomputed += 1;
@@ -2571,16 +2589,30 @@ impl Verifier<'_> {
             self.shadow_blobs.clear();
             self.tick();
         }
-        let (done, of) = (
+        let (done, of, vanished) = (
             self.stats.blame_rows_recomputed,
             self.stats.blame_rows_to_recompute,
+            self.stats.blame_rows_vanished,
         );
-        if done < of {
-            self.notes.push(format!(
-                "blame rows recomputed: {done} of {of}, from offset {start}; \
-                 `--blame-offset {start}` repeats this choice, `--blame-recompute all` \
-                 recomputes every row"
-            ));
+        let gone = if vanished > 0 {
+            format!(" ({vanished} were gone when their turn came)")
+        } else {
+            String::new()
+        };
+        // First: repair prints only the first notes, and the row notes
+        // above can be many.
+        if done + vanished < of {
+            self.notes.insert(
+                0,
+                format!(
+                    "blame rows recomputed: {done} of {of}{gone}, from offset {start}; \
+                     `--blame-offset {start}` repeats this choice, `--blame-recompute all` \
+                     recomputes every row"
+                ),
+            );
+        } else if vanished > 0 {
+            self.notes
+                .insert(0, format!("blame rows recomputed: {done} of {of}{gone}"));
         }
         Ok(())
     }

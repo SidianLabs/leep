@@ -381,10 +381,17 @@ fn print_verify(r: &VerifyReport) {
     }
     if r.stats.blame_rows_to_recompute > 0 {
         outln!(
-            "blame rows recomputed: {} of {} (offset {})",
+            "blame rows recomputed: {} of {} (offset {}, {} gone meanwhile)",
             r.stats.blame_rows_recomputed,
             r.stats.blame_rows_to_recompute,
-            r.stats.blame_offset
+            r.stats.blame_offset,
+            r.stats.blame_rows_vanished
+        );
+    }
+    if r.stats.blame_rows_of_no_tip > 0 {
+        outln!(
+            "blame rows of no ref tip, not checked: {}",
+            r.stats.blame_rows_of_no_tip
         );
     }
     if !r.notes.is_empty() {
