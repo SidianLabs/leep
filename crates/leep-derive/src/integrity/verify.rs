@@ -42,6 +42,7 @@ use super::kinds::{self, KindClass, BLAME_KIND};
 use super::problems::{damage_of, recoverable, Damage, Problem, ProblemLog, Progress, Ticker};
 use super::rows::{describe, expected_blob_row, recompute, RowScan, PAGE};
 use super::shadow::{ShadowBlobs, ShadowMeta};
+use super::tree_rows::OrderedTreeRows;
 use super::walk::{HistoryWalk, Unreadable, Visitor};
 use crate::blame::{cache_key, CachedBlame};
 use crate::derived::history_pack::{
@@ -89,7 +90,36 @@ pub struct VerifyOptions {
     /// Verifies stored signatures cryptographically (`full` only). Without
     /// it signature rows are checked for structure.
     pub signature_check: Option<SignatureCheck>,
+    /// How many blame rows are recomputed. Every row's lines are checked
+    /// against its file and its credits read; a recomputation that differs
+    /// only adds a note (blame diffs are time-limited), and costs a walk of
+    /// the file's history, about 3 s a row at 13 thousand changesets.
+    pub blame_recompute: BlameRecompute,
+    /// Where in the rows the recomputation starts; by default a value of
+    /// the clock, reported, so runs cover different rows and one can be
+    /// repeated.
+    pub blame_offset: Option<u64>,
 }
+
+/// How many blame rows [`verify`] recomputes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlameRecompute {
+    /// As many as this time allows, at least one.
+    Budget(Duration),
+    /// Every row.
+    All,
+}
+
+/// Changesets checked together, their stored rows read in one round trip
+/// per kind.
+pub(crate) const VISIT_WINDOW: usize = 64;
+
+/// Decoded history parts [`Verifier::history_row`] keeps. Bounded by
+/// count, not bytes: a part of a hot path is larger than most.
+const HISTORY_PARTS_KEPT: usize = 64;
+
+/// The default time for recomputing blame rows.
+pub const BLAME_RECOMPUTE_BUDGET: Duration = Duration::from_secs(30);
 
 impl Default for VerifyOptions {
     fn default() -> Self {
@@ -101,6 +131,8 @@ impl Default for VerifyOptions {
             sample: 256,
             max_problems: 1000,
             signature_check: None,
+            blame_recompute: BlameRecompute::Budget(BLAME_RECOMPUTE_BUDGET),
+            blame_offset: None,
         }
     }
 }
@@ -122,11 +154,36 @@ pub struct Stats {
     /// long lazy history costs.
     pub lazy_derivations: u64,
     pub lazy_climb_scanned: u64,
+    /// Tree nodes read to recompute tree filter rows, and times the row
+    /// memo was emptied: what `--full` costs on a long history.
+    pub tree_row_frames: u64,
+    pub tree_row_memo_clears: u64,
+    /// Roots whose tree filter rows could not be recomputed in history
+    /// order (a node below is gone or damaged), so their rows were left to
+    /// the key-order scan: what explains fewer rows `in_history_order`.
+    pub tree_roots_left_to_key_order: u64,
     pub blobs_checked: u64,
     pub blobs_rehashed: u64,
     pub bytes_rehashed: u64,
     pub reflog_entries: u64,
     pub reflog_refs_without_entries: u64,
+    /// Wall time per phase, in the order the progress lines name them.
+    pub phase_millis: BTreeMap<&'static str, u64>,
+    /// Blame rows recomputed, of those whose lines and credits checked
+    /// out, starting at `blame_offset` (modulo their number).
+    pub blame_rows_recomputed: u64,
+    pub blame_rows_to_recompute: u64,
+    pub blame_offset: u64,
+    /// Rows chosen for recomputation that were gone when their turn came
+    /// (dropped by a repair or gc meanwhile): not counted as recomputed.
+    pub blame_rows_vanished: u64,
+    /// Under `--full`, blame rows whose key is no ref tip's key for the path
+    /// they name, so they were not checked: rows of changesets no ref points
+    /// at any more (blames of earlier tips), and tip rows whose path field
+    /// is damaged. A blame row missing for a tip's file is not counted under
+    /// `--full`: rows derive on demand, so a missing one costs a blame its
+    /// recomputation, never a wrong answer.
+    pub blame_rows_of_no_tip: u64,
 }
 
 /// What was found for one derived kind.
@@ -148,6 +205,12 @@ pub struct KindStats {
     /// stored (ADR 0109): counted in `mismatched` too when the tree is in
     /// the search window, else left alone (readers take them as no filter).
     pub stale_patches: u64,
+    /// Tree filter rows compared in history order, root by root, before
+    /// the key-order scan.
+    pub in_history_order: u64,
+    /// Wall time spent checking this kind's rows, to tell which kind a
+    /// slow verify spends it on.
+    pub millis: u64,
     /// Of `skipped`, rows keyed by a tree whose node could not be read with
     /// no changeset to derive it under (ADR 0069 section 5): a rise means
     /// verify checked fewer rows.
@@ -352,13 +415,19 @@ pub async fn verify(
         live: super::LazyLive::default(),
         current_ref: None,
         visited_trees: HashSet::new(),
+        walk_roots: Vec::new(),
+        visits: Vec::new(),
+        blame_credits: HashSet::new(),
+        blame_todo: Vec::new(),
         visited_blobs: HashSet::new(),
         visited_hnodes: HashSet::new(),
         damaged_hnodes: HashSet::new(),
+        history_parts: HashMap::new(),
         damaged_blobs: HashSet::new(),
         pending: Vec::new(),
         ticker: Ticker::new(Duration::from_secs(5)),
         phase: "starting",
+        phase_started: Instant::now(),
     };
     let refs = v.run().await?;
     let relaxed = std::sync::atomic::Ordering::Relaxed;
@@ -414,15 +483,31 @@ struct Verifier<'a> {
     live: super::LazyLive,
     current_ref: Option<String>,
     visited_trees: HashSet<Hash>,
+    /// Each changeset whose root tree the walk reached first, in walk
+    /// order, newest first along each line: tree rows are checked in this
+    /// order, where the next root shares most of its rows with the last.
+    walk_roots: Vec<(ChangesetId, Hash)>,
+    /// Changesets the walk visited and [`Verifier::flush_visits`] has not
+    /// checked yet.
+    visits: Vec<(ChangesetId, Changeset, bool)>,
+    /// Changesets a blame row credits that were read and found readable.
+    blame_credits: HashSet<ChangesetId>,
+    /// Blame rows whose lines and credits checked out, in the order they
+    /// were checked: the recomputation picks from these.
+    blame_todo: Vec<(ChangesetId, RepoPath, Hash)>,
     visited_blobs: HashSet<Hash>,
     visited_hnodes: HashSet<NodeRef>,
     damaged_hnodes: HashSet<NodeRef>,
+    /// Decoded history parts, a few at a time: a changeset's new nodes
+    /// share a few parts, each read and decompressed once per node before.
+    history_parts: HashMap<(ChangesetId, u32), Arc<Vec<RawNode>>>,
     /// Blobs already reported unreadable, so a trigram row naming one does
     /// not report it again.
     damaged_blobs: HashSet<Hash>,
     pending: Vec<BlobRef>,
     ticker: Ticker,
     phase: &'static str,
+    phase_started: Instant,
 }
 
 impl Verifier<'_> {
@@ -443,6 +528,9 @@ impl Verifier<'_> {
     }
 
     fn phase(&mut self, name: &'static str) {
+        let took = self.phase_started.elapsed().as_millis() as u64;
+        *self.stats.phase_millis.entry(self.phase).or_default() += took;
+        self.phase_started = Instant::now();
         self.phase = name;
         self.progress.info(&format!("verify: {name}"));
     }
@@ -493,6 +581,8 @@ impl Verifier<'_> {
         for (name, tip) in &selected {
             self.current_ref = Some(name.clone());
             walk.run_from(&*meta, *tip, self).await?;
+            // Problems found checking them name this ref.
+            self.flush_visits().await?;
         }
         self.current_ref = None;
         // Named refs scope the run; without any, --full also covers the
@@ -510,6 +600,7 @@ impl Verifier<'_> {
                     walk.run_from(&*meta, id, self).await?;
                 }
             }
+            self.flush_visits().await?;
         }
         self.flush_blobs().await?;
         drop(walk);
@@ -521,32 +612,46 @@ impl Verifier<'_> {
         self.phase("derived rows keyed by content");
         // Keyframes first: a patch is checked against its keyframe.
         if self.has(BLOB_KEYFRAMES) {
+            let t = Instant::now();
             self.scan_blob_trigrams(BLOB_KEYFRAMES).await?;
+            self.kstats(BLOB_KEYFRAMES).millis += t.elapsed().as_millis() as u64;
         }
         if self.has(BLOB_TRIGRAMS) {
+            let t = Instant::now();
             self.scan_blob_trigrams(BLOB_TRIGRAMS).await?;
+            self.kstats(BLOB_TRIGRAMS).millis += t.elapsed().as_millis() as u64;
             // Searches still read the rows an older server wrote where a
             // blob has no v2 row: whole rows, checked byte for byte.
+            let t = Instant::now();
             self.scan_blob_trigrams(RETIRED_BLOB_KIND).await?;
+            self.kstats(RETIRED_BLOB_KIND).millis += t.elapsed().as_millis() as u64;
         }
-        // Keyframes first: a patch is checked against its keyframe.
-        if self.has(TREE_KEYFRAMES) {
-            self.scan_tree_trigrams(TREE_KEYFRAMES).await?;
-        }
-        if self.has(TREE_TRIGRAMS) {
-            self.scan_tree_trigrams(TREE_TRIGRAMS).await?;
+        let tree_kinds: Vec<&'static str> = [TREE_KEYFRAMES, TREE_TRIGRAMS]
+            .into_iter()
+            .filter(|k| self.has(k))
+            .collect();
+        if !tree_kinds.is_empty() {
+            self.scan_tree_trigrams(&tree_kinds).await?;
         }
         if self.has(kinds::HISTORY_NODE) {
+            let t = Instant::now();
             self.scan_history_nodes().await?;
+            self.kstats(kinds::HISTORY_NODE).millis += t.elapsed().as_millis() as u64;
         }
         if self.has(GIT_BLOB_KIND) {
+            let t = Instant::now();
             self.scan_git_blobs().await?;
+            self.kstats(GIT_BLOB_KIND).millis += t.elapsed().as_millis() as u64;
         }
         if self.has(GIT_TREE_KIND) {
+            let t = Instant::now();
             self.scan_git_trees().await?;
+            self.kstats(GIT_TREE_KIND).millis += t.elapsed().as_millis() as u64;
         }
         if self.has(GIT_OID_KIND) {
+            let t = Instant::now();
             self.scan_git_oids().await?;
+            self.kstats(GIT_OID_KIND).millis += t.elapsed().as_millis() as u64;
         }
         self.phase("attestations and bookkeeping rows");
         self.scan_attestations().await?;
@@ -563,10 +668,14 @@ impl Verifier<'_> {
         }
         if self.has(BLAME_KIND) {
             self.phase("blame");
+            let t = Instant::now();
             self.check_blame(&selected).await?;
+            self.recompute_blame().await?;
+            self.kstats(BLAME_KIND).millis += t.elapsed().as_millis() as u64;
         }
         self.phase("ref log");
         self.check_reflog(&all_refs).await?;
+        self.phase("done");
         if sampling {
             self.notes.push(format!(
                 "sample mode: about {} changesets and {} rows per kind were recomputed; \
@@ -652,6 +761,70 @@ impl Verifier<'_> {
         Ok(())
     }
 
+    /// Check the changesets the walk has visited since the last call, in
+    /// the walk's order, with each per-changeset kind's stored rows for
+    /// all of them read in one round trip: those rows are only compared,
+    /// never read by a recomputation.
+    async fn flush_visits(&mut self) -> Result<()> {
+        let window = std::mem::take(&mut self.visits);
+        if window.is_empty() {
+            return Ok(());
+        }
+        let kinds = self.per_changeset_kinds();
+        let checked: Vec<bool> = (window.iter())
+            .map(|(id, cs, _)| !kinds.is_empty() && self.sampled(id, cs))
+            .collect();
+        let ids: Vec<Hash> = (window.iter().zip(&checked))
+            .filter(|(_, c)| **c)
+            .map(|((id, _, _), _)| id.0)
+            .collect();
+        let mut stored: HashMap<(&'static str, Hash), Bytes> = HashMap::new();
+        if !ids.is_empty() {
+            for &kind in &kinds {
+                let rows = self.repo.meta().get_derived_many(kind, &ids).await?;
+                for (key, row) in ids.iter().zip(rows) {
+                    if let Some(row) = row {
+                        stored.insert((kind, *key), row);
+                    }
+                }
+            }
+        }
+        for ((id, cs, parent_broken), check) in window.into_iter().zip(checked) {
+            if self.in_ref_phase {
+                self.stats.changesets_reachable += 1;
+            } else {
+                self.stats.changesets_other += 1;
+            }
+            for (path, change) in &cs.changes {
+                if let FileChange::Modify { content, size, .. } = change {
+                    self.blob_ref(*content, *size, id, path.as_str());
+                }
+            }
+            // A full walk of `id`'s tree: a node of an unstored tree it
+            // misses is looked for in `id`'s, never reported missing for
+            // the caches' sake.
+            Repo::reading_under(&[id], Box::pin(self.check_tree(id))).await?;
+            if check {
+                for &kind in &kinds {
+                    if parent_broken {
+                        self.kstats(kind).skipped += 1;
+                    } else {
+                        let t = Instant::now();
+                        let row = stored.remove(&(kind, id.0));
+                        self.check_changeset_kind(kind, id, &cs, row).await?;
+                        self.kstats(kind).millis += t.elapsed().as_millis() as u64;
+                    }
+                }
+            }
+            if self.pending.len() >= BLOB_BATCH {
+                self.flush_blobs().await?;
+            }
+            self.shadow_blobs.clear();
+            self.tick();
+        }
+        Ok(())
+    }
+
     async fn check_tree(&mut self, id: ChangesetId) -> Result<()> {
         let root = match self.shadow.root_tree(id).await {
             Ok(h) => h,
@@ -668,6 +841,9 @@ impl Verifier<'_> {
             }
             Err(e) => return Err(e),
         };
+        if !self.visited_trees.contains(&root) {
+            self.walk_roots.push((id, root));
+        }
         let mut stack = vec![(root, String::new())];
         while let Some((tree, dir)) = stack.pop() {
             if !self.visited_trees.insert(tree) {
@@ -785,8 +961,9 @@ impl Verifier<'_> {
         kind: &'static str,
         id: ChangesetId,
         cs: &Changeset,
+        stored: Option<Bytes>,
     ) -> Result<()> {
-        let Some(stored) = self.repo.meta().get_derived(kind, &id.0).await? else {
+        let Some(stored) = stored else {
             self.kstats(kind).missing += 1;
             return Ok(());
         };
@@ -910,9 +1087,8 @@ impl Verifier<'_> {
         id: ChangesetId,
         node: NodeRef,
     ) -> Result<Option<StoredHistoryNode>> {
-        let meta = self.repo.meta().clone();
-        let row = match load_history_row(&*meta, node).await {
-            Ok((row, _)) => row,
+        let row = match self.history_row(node).await {
+            Ok(row) => row,
             Err(e) => {
                 self.history_damage(id, node, e)?;
                 return Ok(None);
@@ -920,8 +1096,8 @@ impl Verifier<'_> {
         };
         let key = match row.base() {
             None => None,
-            Some(base) => match load_history_row(&*meta, base).await {
-                Ok((RawNode::Ready(key), _)) => Some(key),
+            Some(base) => match self.history_row(base).await {
+                Ok(RawNode::Ready(key)) => Some(key),
                 Ok(_) => {
                     let e = Error::Storage(format!(
                         "corrupt history node {node}: its base is not a keyframe"
@@ -942,6 +1118,36 @@ impl Verifier<'_> {
                 Ok(None)
             }
         }
+    }
+
+    /// [`load_history_row`], through [`Verifier::history_parts`].
+    async fn history_row(&mut self, r: NodeRef) -> Result<RawNode> {
+        if r == NodeRef::EMPTY {
+            return Ok(load_history_row(&**self.repo.meta(), r).await?.0);
+        }
+        let part = (r.cs, r.part);
+        let nodes = match self.history_parts.get(&part) {
+            Some(nodes) => nodes.clone(),
+            None => {
+                let (kind, key) = part_row(r.cs, r.part);
+                let Some(bytes) = self.repo.meta().get_derived(kind, &key).await? else {
+                    return Err(Error::Storage(format!("history node {r} missing")));
+                };
+                let nodes: Vec<RawNode> = decode_part(&bytes, r.cs, r.part)?
+                    .nodes
+                    .into_iter()
+                    .map(|(n, _)| n)
+                    .collect();
+                let nodes = Arc::new(nodes);
+                if self.history_parts.len() >= HISTORY_PARTS_KEPT {
+                    self.history_parts.clear();
+                }
+                self.history_parts.insert(part, nodes.clone());
+                nodes
+            }
+        };
+        (nodes.get(r.idx as usize).cloned())
+            .ok_or_else(|| Error::Storage(format!("history node {r} missing")))
     }
 
     /// Report a damaged history node or chunk, or pass on an error that is
@@ -1043,54 +1249,153 @@ impl Verifier<'_> {
     }
 
     /// A filter row is checked for the filter it stands for, not its
-    /// bytes: a patch depends on the predecessor it was derived after (ADR
-    /// 0094). A keyframe must be whole.
-    async fn scan_tree_trigrams(&mut self, kind: &'static str) -> Result<()> {
+    /// bytes: a patch against the keyframe stored for it (ADR 0094), read
+    /// from the store, so no check depends on another's outcome. A keyframe
+    /// must be whole.
+    ///
+    /// Recomputing a row recomputes the rows below it that the memo lacks.
+    /// In key order the next row is of an unrelated tree, so each row cost
+    /// most of a tree. With `--full` the rows of the trees the walk
+    /// reached are checked first, root by root in walk order, each node
+    /// once for all `kinds` and under its changeset
+    /// ([`OrderedTreeRows`]); the key-order scan of each kind after it
+    /// checks only the rest (trees no changeset reaches, nodes whose tree
+    /// could not be recomputed).
+    async fn scan_tree_trigrams(&mut self, kinds: &[&'static str]) -> Result<()> {
         let meta = self.repo.meta().clone();
-        let mut scan = RowScan::of(self.repo, kind, self.opts.full, self.opts.sample).await?;
-        let mut memo = TreeRowMemo::new();
-        while let Some(page) = scan.next(&*meta).await? {
-            for (key, value) in page {
-                // Keyed by a tree, not a changeset: a node whose origin the
-                // caches lost is derived only if the climb through them
-                // finds a holder; else the row is counted as skipped.
-                let recompute = self.shadow.recompute_tree_row(key, &mut memo);
-                let expected = match Repo::under_no_changeset(recompute).await {
-                    Ok(v) => v,
-                    Err(e) if recoverable(&e) => {
-                        // The node may have been collected, or is damaged and
-                        // reported by the tree check if any changeset reaches it.
-                        self.kstats(kind).skipped += 1;
-                        self.kstats(kind).unreachable += 1;
+        let mut ordered = OrderedTreeRows::new(self.repo);
+        let mut rows_ticker = Ticker::new(Duration::from_secs(30));
+        if self.opts.full && super::tree_rows::passes().0 {
+            self.phase("tree filter rows in history order");
+            let roots = std::mem::take(&mut self.walk_roots);
+            for chunk in roots.chunks(PAGE) {
+                // Rows derive from a root down: a root with no row of
+                // either kind has none below it worth a walk.
+                let hashes: Vec<Hash> = chunk.iter().map(|(_, root)| *root).collect();
+                let keyframes = meta.get_derived_many(TREE_KEYFRAMES, &hashes).await?;
+                let patches = meta.get_derived_many(TREE_TRIGRAMS, &hashes).await?;
+                for (i, &(id, root)) in chunk.iter().enumerate() {
+                    if keyframes[i].is_none() && patches[i].is_none() {
                         continue;
                     }
-                    Err(e) => return Err(e),
-                };
-                self.shadow_blobs.clear();
-                let same = if kind == TREE_KEYFRAMES {
-                    same_keyframe(&value, &expected)
-                } else {
-                    match self.repo.same_filter_unless_gone(&value, &expected).await? {
-                        Some(same) => same,
-                        // A patch on a keyframe no longer stored: readers
-                        // take it as no filter. Wrong where a search may
-                        // still want it; else what keyframe expiry left.
-                        None => {
-                            self.kstats(kind).stale_patches += 1;
-                            if !self.live.live(self.repo, &key).await? {
-                                continue;
+                    let fresh = match ordered.below(&self.shadow, id, root).await {
+                        Ok(fresh) => fresh,
+                        // Left to the key-order scan, which says why.
+                        Err(e) if recoverable(&e) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    self.shadow_blobs.clear();
+                    let keys: Vec<Hash> = fresh.iter().map(|(key, _)| *key).collect();
+                    for &kind in kinds {
+                        let t = Instant::now();
+                        let values = meta.get_derived_many(kind, &keys).await?;
+                        for ((key, expected), value) in fresh.iter().zip(values) {
+                            if let Some(value) = value {
+                                ordered.compared(kind, *key);
+                                self.check_tree_row(kind, *key, value, expected.clone())
+                                    .await?;
                             }
-                            false
                         }
+                        self.kstats(kind).millis += t.elapsed().as_millis() as u64;
                     }
-                };
-                self.kstats(kind).checked += 1;
-                if !same {
-                    self.row_mismatch(kind, &key, &value, &expected);
-                    self.shadow_meta.set(kind, &key, expected);
+                    self.tick();
+                    if rows_ticker.due() {
+                        self.tree_row_progress(&ordered.memo);
+                    }
                 }
             }
-            self.tick();
+            self.walk_roots = roots;
+            self.phase("derived rows keyed by content");
+        }
+        for &kind in kinds {
+            if !super::tree_rows::passes().1 {
+                break;
+            }
+            let t = Instant::now();
+            let mut scan = RowScan::of(self.repo, kind, self.opts.full, self.opts.sample).await?;
+            while let Some(page) = scan.next(&*meta).await? {
+                for (key, value) in page {
+                    if ordered.was_compared(kind, &key) {
+                        continue;
+                    }
+                    // Keyed by a tree, not a changeset: a node whose origin
+                    // the caches lost is derived only if the climb through
+                    // them finds a holder; else the row is counted as
+                    // skipped.
+                    let recompute = self.shadow.recompute_tree_row(key, &mut ordered.memo);
+                    let expected = match Repo::under_no_changeset(recompute).await {
+                        Ok(v) => v,
+                        Err(e) if recoverable(&e) => {
+                            // The node may have been collected, or is damaged
+                            // and reported by the tree check if any changeset
+                            // reaches it.
+                            self.kstats(kind).skipped += 1;
+                            self.kstats(kind).unreachable += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    self.shadow_blobs.clear();
+                    self.check_tree_row(kind, key, value, expected).await?;
+                }
+                self.tick();
+                if rows_ticker.due() {
+                    self.tree_row_progress(&ordered.memo);
+                }
+            }
+            self.kstats(kind).millis += t.elapsed().as_millis() as u64;
+        }
+        for &kind in kinds {
+            self.kstats(kind).in_history_order += ordered.compared_len(kind) as u64;
+        }
+        self.stats.tree_row_frames += ordered.memo.frames;
+        self.stats.tree_row_memo_clears += ordered.memo.clears();
+        self.stats.tree_roots_left_to_key_order += ordered.roots_left;
+        Ok(())
+    }
+
+    fn tree_row_progress(&mut self, memo: &TreeRowMemo) {
+        let checked: u64 = [TREE_KEYFRAMES, TREE_TRIGRAMS]
+            .iter()
+            .map(|k| self.kstats(k).checked)
+            .sum();
+        self.progress.info(&format!(
+            "verify: tree filter rows: {checked} checked, {} tree nodes read, {} memo clears",
+            memo.frames,
+            memo.clears(),
+        ));
+    }
+
+    /// The tree filter row `value` of `key` against `expected`, the whole
+    /// row recomputed.
+    async fn check_tree_row(
+        &mut self,
+        kind: &'static str,
+        key: Hash,
+        value: Bytes,
+        expected: Bytes,
+    ) -> Result<()> {
+        let same = if kind == TREE_KEYFRAMES {
+            same_keyframe(&value, &expected)
+        } else {
+            match self.repo.same_filter_unless_gone(&value, &expected).await? {
+                Some(same) => same,
+                // A patch on a keyframe no longer stored: readers
+                // take it as no filter. Wrong where a search may
+                // still want it; else what keyframe expiry left.
+                None => {
+                    self.kstats(kind).stale_patches += 1;
+                    if !self.live.live(self.repo, &key).await? {
+                        return Ok(());
+                    }
+                    false
+                }
+            }
+        };
+        self.kstats(kind).checked += 1;
+        if !same {
+            self.row_mismatch(kind, &key, &value, &expected);
+            self.shadow_meta.set(kind, &key, expected);
         }
         Ok(())
     }
@@ -2186,10 +2491,55 @@ impl Verifier<'_> {
 
     // --- blame --------------------------------------------------------------
 
+    /// The blame rows of the refs' tips. A row names its path, not its
+    /// changeset; its key is of both, so a row is matched to a tip by
+    /// hashing each tip with its path. Scanning the rows, not every file of
+    /// every tip, keeps the phase about the rows: listing 3,000 files of
+    /// 173 tips for 62 rows took most of three minutes.
     async fn check_blame(&mut self, refs: &BTreeMap<String, ChangesetId>) -> Result<()> {
+        let kind = BLAME_KIND;
         let tips: HashSet<ChangesetId> = refs.values().copied().collect();
         let mut tips: Vec<_> = tips.into_iter().collect();
         tips.sort();
+        if !self.opts.full {
+            return self.sample_blame(tips).await;
+        }
+        let meta = self.repo.meta().clone();
+        let mut scan = RowScan::of(self.repo, kind, true, 0).await?;
+        while let Some(page) = scan.next(&*meta).await? {
+            for (key, stored) in page {
+                let path = match postcard::from_bytes::<CachedBlame>(&stored) {
+                    Ok((path, _)) => path,
+                    Err(e) => {
+                        self.kstats(kind).mismatched += 1;
+                        self.log.push(
+                            Problem::new(
+                                "derived",
+                                "derived_mismatch",
+                                format!("the blame row {key} does not decode: {e}"),
+                            )
+                            .kind(kind)
+                            .key(&key),
+                        );
+                        continue;
+                    }
+                };
+                // A row of a changeset no ref points at is not checked.
+                let Some(tip) = tips.iter().copied().find(|t| cache_key(*t, &path) == key) else {
+                    self.stats.blame_rows_of_no_tip += 1;
+                    continue;
+                };
+                self.check_blame_row(tip, &path, key, stored).await?;
+                self.shadow_blobs.clear();
+            }
+            self.tick();
+        }
+        Ok(())
+    }
+
+    /// A sample of each tip's files, looked up a page per round trip:
+    /// rows of tips are too few among all blame rows to sample those.
+    async fn sample_blame(&mut self, tips: Vec<ChangesetId>) -> Result<()> {
         let budget = (self.opts.sample / 8).max(1);
         for tip in tips {
             let files = match self.shadow.list_files(tip, "").await {
@@ -2200,30 +2550,39 @@ impl Verifier<'_> {
                 }
                 Err(e) => return Err(e),
             };
-            let cut = if self.opts.full || files.len() <= budget {
+            let cut = if files.len() <= budget {
                 u64::MAX
             } else {
                 ((budget as u128 * u64::MAX as u128) / files.len() as u128) as u64
             };
-            for f in files {
-                if id_prefix(&Hash::of_blob(f.path.as_str().as_bytes())) > cut {
-                    continue;
+            let paths: Vec<RepoPath> = (files.into_iter())
+                .filter(|f| id_prefix(&Hash::of_blob(f.path.as_str().as_bytes())) <= cut)
+                .map(|f| f.path)
+                .collect();
+            for chunk in paths.chunks(PAGE) {
+                let keys: Vec<Hash> = chunk.iter().map(|p| cache_key(tip, p)).collect();
+                let rows = self.repo.meta().get_derived_many(BLAME_KIND, &keys).await?;
+                for ((path, key), stored) in chunk.iter().zip(keys).zip(rows) {
+                    match stored {
+                        Some(stored) => self.check_blame_row(tip, path, key, stored).await?,
+                        None => self.kstats(BLAME_KIND).missing += 1,
+                    }
                 }
-                self.check_blame_row(tip, &f.path).await?;
+                self.tick();
             }
             self.shadow_blobs.clear();
-            self.tick();
         }
         Ok(())
     }
 
-    async fn check_blame_row(&mut self, tip: ChangesetId, path: &RepoPath) -> Result<()> {
+    async fn check_blame_row(
+        &mut self,
+        tip: ChangesetId,
+        path: &RepoPath,
+        key: Hash,
+        stored: Bytes,
+    ) -> Result<()> {
         let kind = BLAME_KIND;
-        let key = cache_key(tip, path);
-        let Some(stored) = self.repo.meta().get_derived(kind, &key).await? else {
-            self.kstats(kind).missing += 1;
-            return Ok(());
-        };
         self.kstats(kind).checked += 1;
         let problem = |why: String| {
             Problem::new(
@@ -2268,24 +2627,24 @@ impl Verifier<'_> {
             }
         }
         if why.is_none() {
-            let mut seen = HashSet::new();
             for l in &cached.1 {
-                if seen.insert(l.changeset)
-                    && self
-                        .repo
-                        .meta()
-                        .get_changeset(&l.changeset)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_none()
-                {
+                // Rows of many tips credit the same changesets: each found
+                // readable is read once a run.
+                if self.blame_credits.contains(&l.changeset) {
+                    continue;
+                }
+                let readable = (self.repo.meta().get_changeset(&l.changeset).await)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !readable {
                     why = Some(format!(
                         "it credits {}, which is not a readable changeset",
                         l.changeset
                     ));
                     break;
                 }
+                self.blame_credits.insert(l.changeset);
             }
         }
         if let Some(why) = why {
@@ -2293,21 +2652,84 @@ impl Verifier<'_> {
             self.log.push(problem(why));
             return Ok(());
         }
-        // Blame diffs under a time limit, so a recomputation of a huge file
-        // may legitimately credit lines differently; note it, do not fail.
-        match self.shadow.blame_walk(tip, path, false, false).await {
-            Ok((fresh, _)) => {
-                let fresh = postcard::to_stdvec(&fresh)?;
-                if fresh != stored.as_ref() {
-                    self.notes.push(format!(
-                        "blame row for {path} at {tip} differs from a recomputation but is \
-                         consistent with the file; blame diffs are time-limited, and \
-                         `repair drop --kind blame-v2` refreshes the cache"
-                    ));
+        self.blame_todo.push((tip, path.clone(), key));
+        Ok(())
+    }
+
+    /// Recompute the blame rows whose lines and credits checked out: all,
+    /// or from the run's offset for the budget's time, at least one. Blame
+    /// diffs under a time limit, so a recomputation of a huge file may
+    /// legitimately credit lines differently: a difference is a note, not
+    /// a problem.
+    async fn recompute_blame(&mut self) -> Result<()> {
+        let todo = std::mem::take(&mut self.blame_todo);
+        let offset = self.opts.blame_offset.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64)
+        });
+        self.stats.blame_rows_to_recompute = todo.len() as u64;
+        if todo.is_empty() {
+            return Ok(());
+        }
+        // Reported as the row it starts at, which repeats the same choice
+        // as long as the rows are the same.
+        let start = (offset % todo.len() as u64) as usize;
+        self.stats.blame_offset = start as u64;
+        let t0 = Instant::now();
+        for k in 0..todo.len() {
+            if let BlameRecompute::Budget(budget) = self.opts.blame_recompute {
+                if k > 0 && t0.elapsed() >= budget {
+                    break;
                 }
             }
-            Err(e) if recoverable(&e) => self.kstats(kind).unverifiable += 1,
-            Err(e) => return Err(e),
+            let (tip, path, key) = &todo[(start + k) % todo.len()];
+            let Some(stored) = self.repo.meta().get_derived(BLAME_KIND, key).await? else {
+                self.stats.blame_rows_vanished += 1;
+                continue;
+            };
+            self.stats.blame_rows_recomputed += 1;
+            match self.shadow.blame_walk(*tip, path, false, false).await {
+                Ok((fresh, _)) => {
+                    let fresh = postcard::to_stdvec(&fresh)?;
+                    if fresh != stored.as_ref() {
+                        self.notes.push(format!(
+                            "blame row for {path} at {tip} differs from a recomputation but is \
+                             consistent with the file; blame diffs are time-limited, and \
+                             `repair drop --kind blame-v2` refreshes the cache"
+                        ));
+                    }
+                }
+                Err(e) if recoverable(&e) => self.kstats(BLAME_KIND).unverifiable += 1,
+                Err(e) => return Err(e),
+            }
+            self.shadow_blobs.clear();
+            self.tick();
+        }
+        let (done, of, vanished) = (
+            self.stats.blame_rows_recomputed,
+            self.stats.blame_rows_to_recompute,
+            self.stats.blame_rows_vanished,
+        );
+        let gone = if vanished > 0 {
+            format!(" ({vanished} were gone when their turn came)")
+        } else {
+            String::new()
+        };
+        // First: repair prints only the first notes, and the row notes
+        // above can be many.
+        if done + vanished < of {
+            self.notes.insert(
+                0,
+                format!(
+                    "blame rows recomputed: {done} of {of}{gone}, from offset {start}; \
+                     `--blame-offset {start}` repeats this choice, `--blame-recompute all` \
+                     recomputes every row"
+                ),
+            );
+        } else if vanished > 0 {
+            self.notes
+                .insert(0, format!("blame rows recomputed: {done} of {of}{gone}"));
         }
         Ok(())
     }
@@ -2418,35 +2840,10 @@ fn show(id: Option<ChangesetId>) -> String {
 #[async_trait]
 impl Visitor for Verifier<'_> {
     async fn visit(&mut self, id: ChangesetId, cs: &Changeset, parent_broken: bool) -> Result<()> {
-        if self.in_ref_phase {
-            self.stats.changesets_reachable += 1;
-        } else {
-            self.stats.changesets_other += 1;
+        self.visits.push((id, cs.clone(), parent_broken));
+        if self.visits.len() >= VISIT_WINDOW {
+            self.flush_visits().await?;
         }
-        for (path, change) in &cs.changes {
-            if let FileChange::Modify { content, size, .. } = change {
-                self.blob_ref(*content, *size, id, path.as_str());
-            }
-        }
-        // A full walk of `id`'s tree: a node of an unstored tree it misses
-        // is looked for in `id`'s, never reported missing for the caches'
-        // sake.
-        Repo::reading_under(&[id], Box::pin(self.check_tree(id))).await?;
-        let per_changeset = self.per_changeset_kinds();
-        if !per_changeset.is_empty() && self.sampled(&id, cs) {
-            for kind in per_changeset {
-                if parent_broken {
-                    self.kstats(kind).skipped += 1;
-                } else {
-                    self.check_changeset_kind(kind, id, cs).await?;
-                }
-            }
-        }
-        if self.pending.len() >= BLOB_BATCH {
-            self.flush_blobs().await?;
-        }
-        self.shadow_blobs.clear();
-        self.tick();
         Ok(())
     }
 }

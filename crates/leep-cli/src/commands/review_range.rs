@@ -124,13 +124,7 @@ pub fn landing_range(r: &Remote, tip: ChangesetId, target_ref: &str) -> Result<R
 fn entry(id: ChangesetId, info: &leep_core::api::ChangesetInfo) -> RangeEntry {
     RangeEntry {
         id,
-        subject: info
-            .changeset
-            .message
-            .lines()
-            .next()
-            .unwrap_or_default()
-            .to_string(),
+        subject: super::history::subject(&info.changeset.message).to_string(),
         merge: info.changeset.parents.len() > 1,
         generation: info.generation,
     }

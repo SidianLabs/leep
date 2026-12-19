@@ -233,3 +233,83 @@ fn merge_base_prints_the_newest_common_changeset() {
     ok(&run(&["checkout", "main~2"]));
     assert_eq!(ok(&run(&["merge-base", "@", "main"])), format!("{c1}\n"));
 }
+
+/// `leep diff A...B` shows what B changed since it forked from A: from
+/// their merge base, so what A took since is left out. An empty side is
+/// `@`, and a second revision after the range is refused.
+#[test]
+fn diff_with_three_dots_shows_what_a_ref_changed_since_it_forked() {
+    let mock = Mock::start();
+    let base = mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", FileKind::Regular),
+            ("b.txt", "b\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    mock.seed_on(
+        "feature",
+        Some(base),
+        &[("a.txt", "feature\n", FileKind::Regular)],
+        &[],
+    );
+    mock.seed(Some(base), &[("b.txt", "trunk\n", FileKind::Regular)], &[]);
+    let (cache, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let run = |args: &[&str]| leep(cache.path(), dir.path(), &mock.url, args);
+    ok(&run(&["init"]));
+
+    let out = run(&["diff", "main...feature"]);
+    let diff = ok(&out);
+    assert!(diff.contains("+feature"), "{diff}");
+    assert!(
+        !diff.contains("b.txt"),
+        "main's own change is left out: {diff}"
+    );
+    let note = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        note.contains("since it forked from main") && note.contains(&base.to_string()[..12]),
+        "{note}"
+    );
+    // Two revisions compare the trees, main's change included.
+    assert!(ok(&run(&["diff", "main", "feature"])).contains("b.txt"));
+
+    let v: serde_json::Value =
+        serde_json::from_str(&ok(&run(&["--json", "diff", "main...feature"]))).unwrap();
+    let paths: Vec<&str> = v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["a.txt"]);
+
+    // The working copy's base is main's head: `feature...` is what main
+    // did since feature forked.
+    let back = ok(&run(&["diff", "feature..."]));
+    assert!(back.contains("+trunk") && !back.contains("a.txt"), "{back}");
+    let stat = ok(&run(&["diff", "--stat", "main...feature"]));
+    assert!(stat.contains("a.txt") && !stat.contains("b.txt"), "{stat}");
+
+    let out = run(&["diff", "main...feature", "main"]);
+    assert!(!out.status.success());
+    let out = run(&["diff", "main", "main...feature"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("must be the only revision"), "{err}");
+}
+
+/// Histories that share nothing have no fork point.
+#[test]
+fn diff_with_three_dots_refuses_unrelated_histories() {
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    mock.seed_on("other", None, &[("o.txt", "o\n", FileKind::Regular)], &[]);
+    let (cache, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let run = |args: &[&str]| leep(cache.path(), dir.path(), &mock.url, args);
+    ok(&run(&["init"]));
+    let out = run(&["diff", "main...other"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("share no history"), "{err}");
+}

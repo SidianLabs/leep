@@ -446,6 +446,29 @@ derived row, which costs about what deriving them did (the warm-up above took
 44 s). The files here are small, so `--rehash` adds little; it is bound by
 reading the blob store.
 
+### A soak store, with lazily created trees
+
+`leep-server verify --full --rehash` over a soak store of 13,148 changesets
+(`leep-soak`, lazily created trees, Postgres metadata, a filesystem blob store,
+search derived on its heads, 62 blame rows on the tips). 8 vCPUs, 8 GB RAM,
+release build, run alone.
+
+| Build | Time | Per changeset |
+|---|---|---|
+| before the history-order tree row pass | 1,805 s | 137 ms |
+| history-order pass, every blame row recomputed | 509 s | 38.7 ms |
+| the same, with the blame budget (30 s) | 332 s | 25.3 ms |
+
+Where the 332 s went: history, trees and blobs 151 s; tree filter rows in
+history order 117 s; blame 37 s (15 of 62 rows, about 2.5 s a row, the budget
+stopping after the row that crosses 30 s); rows keyed by content 24 s; the
+rest under 4 s. Recomputing a blame row walks the file's history, so its cost
+grows with the history: `--blame-recompute all` paid 189 s here for 62 rows.
+
+Memory grows with the history and is not bounded: about 2-3 MiB more per
+10,000 changesets, the sets of rows and nodes compared. Peak RSS was not
+measured.
+
 ## Backup and restore
 
 `leep-server backup`, `backup-verify` and `restore` (ADR 0026,

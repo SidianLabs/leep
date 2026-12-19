@@ -239,7 +239,7 @@ fn log_hides_git_headers_and_message_bodies_unless_verbose() {
     );
     assert!(full.len() > quiet.len() + 4000);
 
-    // `--json` is the raw response either way.
+    // `--json` is the server's response either way, with `subject` added.
     let json: serde_json::Value =
         serde_json::from_str(&leep.ok(wc.path(), &["--json", "log", "-n", "1"])).unwrap();
     assert_eq!(json["entries"][0]["id"], imported.to_string());
@@ -247,6 +247,8 @@ fn log_hides_git_headers_and_message_bodies_unless_verbose() {
         json["entries"][0]["changeset"]["extra"]["git.extra_headers"],
         signature
     );
+    // Plus `subject`, the message's first line, added by the CLI.
+    assert_eq!(json["entries"][0]["subject"], "subject line");
     // `show` prints everything.
     assert!(leep
         .ok(wc.path(), &["show", "main"])

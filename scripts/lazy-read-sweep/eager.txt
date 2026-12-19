@@ -46,6 +46,10 @@ path_page_tests::a_page_reads_only_the_trees_it_needs
 search::tests::a_gap_of_many_lands_costs_round_trips_per_level
 tests::create_rows::created_rows_match_derivation_with_and_without_batches
 
+# Delete a stored tree node to make a recompute fail; a lazily created
+# node is not stored, so nothing fails.
+integrity::tests::rows_of_a_tree_whose_recompute_fails_are_left_to_the_key_order_scan
+
 # Count reads of a blame walk over stored trees (a lazy tree is derived
 # from changesets, which costs meta calls).
 blame_tests::a_blame_answered_by_a_changers_cached_blame_is_kept_at_the_head

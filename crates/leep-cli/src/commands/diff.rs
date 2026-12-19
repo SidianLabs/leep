@@ -13,7 +13,7 @@ use super::restore::{repo_spec, within};
 use super::{print_json, Ctx, Remote};
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{
-    file_diff, file_stat, rename_line, renamed_diff, renamed_patch, stat_text, stat_totals,
+    file_diff, file_stat, rename_line, renamed_diff, renamed_patch, short, stat_text, stat_totals,
     FileStat,
 };
 use crate::patch::mode_of_kind;
@@ -28,7 +28,9 @@ pub const STAT_WIDTH: usize = 80;
 #[derive(Args, Debug, Default)]
 pub struct DiffArgs {
     /// Nothing (working copy vs base), `REV` (that changeset's own change,
-    /// against its first parent) or `FROM TO` revisions. Files and
+    /// against its first parent), `FROM TO` revisions, or `A...B` (what B
+    /// changed since it forked from A: from their merge base to B; an
+    /// empty side is `@`). Files and
     /// directories may follow, or stand alone, when none of them is also
     /// the name of a revision.
     #[arg(value_name = "REV | FROM TO | PATH")]
@@ -207,6 +209,23 @@ fn revs_and_paths(ctx: &Ctx, args: &DiffArgs) -> Result<(Vec<String>, Vec<String
             paths.push(arg.clone());
             continue;
         }
+        if let Some((from, to)) = fork_range(arg) {
+            if revs.is_empty() {
+                if let Some(pair) = since_fork(ctx, &r, from, to, &is_path)? {
+                    revs.extend(pair);
+                    continue;
+                }
+            }
+            if is_path() {
+                paths.push(arg.clone());
+                continue;
+            }
+            return Err(
+                CliError::user(format!("{arg}: `A...B` must be the only revision")).with_hint(
+                    "`leep diff main...REF` shows what REF changed since it forked from main",
+                ),
+            );
+        }
         match r.resolve(arg) {
             Ok(id) => {
                 if arg != "@" && is_path() {
@@ -224,6 +243,54 @@ fn revs_and_paths(ctx: &Ctx, args: &DiffArgs) -> Result<(Vec<String>, Vec<String
         }
     }
     Ok((revs, paths))
+}
+
+/// `A...B` as git spells it: the two sides, an empty one meaning `@`. No
+/// ref name holds `..`, so the spelling is never a revision of its own.
+fn fork_range(arg: &str) -> Option<(&str, &str)> {
+    let (from, to) = arg.split_once("...")?;
+    (!from.contains("..") && !to.contains("..")).then_some((from, to))
+}
+
+/// The revisions of `A...B`: from the newest changeset both hold (the
+/// server's merge base) to `B`, so the diff is what `B` changed since it
+/// forked from `A`, whatever `A` took since. `None` when a side is not a
+/// revision and the whole argument names a path.
+fn since_fork(
+    ctx: &Ctx,
+    r: &Remote,
+    from: &str,
+    to: &str,
+    is_path: &dyn Fn() -> bool,
+) -> Result<Option<[String; 2]>> {
+    let or_base = |x: &str| {
+        if x.is_empty() {
+            "@".to_string()
+        } else {
+            x.to_string()
+        }
+    };
+    let (from, to) = (or_base(from), or_base(to));
+    let (a, b) = match (r.resolve(&from), r.resolve(&to)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::User) && is_path() {
+                return Ok(None);
+            }
+            return Err(e);
+        }
+    };
+    let base = r.client.merge_base(&a, &b)?.base.ok_or_else(|| {
+        CliError::user(format!("{from} and {to} share no history"))
+            .with_hint(format!("`leep diff {from} {to}` compares their trees"))
+    })?;
+    if !ctx.json {
+        eprintln!(
+            "note: what {to} changed since it forked from {from}, at {}",
+            short(base)
+        );
+    }
+    Ok(Some([base.to_string(), b.to_string()]))
 }
 
 /// git users read `diff main` as "my work against main". Said for names
