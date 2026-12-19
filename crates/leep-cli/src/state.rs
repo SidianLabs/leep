@@ -827,7 +827,10 @@ mod tests {
             land: Default::default(),
         };
         let shown = format!("{cfg:?}");
-        assert!(!shown.contains("SENTINEL") && !shown.contains("TOKENVALUE"), "{shown}");
+        assert!(
+            !shown.contains("SENTINEL") && !shown.contains("TOKENVALUE"),
+            "{shown}"
+        );
         assert!(shown.contains("https://***@leep.example/r"), "{shown}");
     }
 

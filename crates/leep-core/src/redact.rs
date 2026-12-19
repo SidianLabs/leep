@@ -10,8 +10,8 @@
 /// or space in the password, so the rules lean to redacting too much:
 ///
 /// - The scheme counts only at the front, and is whatever comes before the
-///   first `://` if that holds no `/`, `?`, `#` or `@` (`my_pg://` too), as
-///   in [`text`]. A scheme-less `//` starts an authority too.
+///   first `://` if that holds no `/`, `?`, `#`, `@` or `:` (`my_pg://`
+///   too), as in [`text`]. A scheme-less `//` starts an authority too.
 /// - The userinfo runs to the *last* `@` after the scheme, wherever it is.
 ///   Only a `/` straight after the scheme (`file:///...`, an empty
 ///   authority) means there is none. So `https://h/a@b` becomes
@@ -171,12 +171,13 @@ pub fn text(text: &str) -> String {
 }
 
 /// The length of `scheme://` at the front of `s`, or 0. The scheme is
-/// whatever comes before the first `://` if it holds no `/`, `?`, `#` or
-/// `@`, the rule [`text`] uses: a mistyped or made-up scheme (`my_pg://`,
+/// whatever comes before the first `://` if it holds no `/`, `?`, `#`, `@`
+/// or `:` (a `:` there is a userinfo whose password holds `://`), close to
+/// the rule [`text`] uses: a mistyped or made-up scheme (`my_pg://`,
 /// `1pg://`) still names a credential, so all three functions agree.
 fn scheme_len(s: &str) -> usize {
     match s.find("://") {
-        Some(colon) if !s[..colon].contains(['/', '?', '#', '@']) => colon + 3,
+        Some(colon) if !s[..colon].contains(['/', '?', '#', '@', ':']) => colon + 3,
         _ => 0,
     }
 }
@@ -263,9 +264,16 @@ mod tests {
             without_credentials("http://127.0.0.1:7070"),
             "http://127.0.0.1:7070"
         );
-        assert_eq!(without_credentials("my_pg://u:SENTINEL@h/db"), "my_pg://h/db");
+        assert_eq!(
+            without_credentials("my_pg://u:SENTINEL@h/db"),
+            "my_pg://h/db"
+        );
         // The three agree on a made-up scheme.
-        for s in ["my_pg://u:SENTINEL@h", "my_pg://u:SENTINEL", "x.y-z://u:SENTINEL@h"] {
+        for s in [
+            "my_pg://u:SENTINEL@h",
+            "my_pg://u:SENTINEL",
+            "x.y-z://u:SENTINEL@h",
+        ] {
             assert!(!url(s).contains("SENTINEL"), "{s}");
             assert!(!without_credentials(s).contains("SENTINEL"), "{s}");
             assert!(!text(&format!("at {s} now")).contains("SENTINEL"), "{s}");

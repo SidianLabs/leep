@@ -2304,7 +2304,10 @@ mod tests {
         assert!(again.contains("query values hidden"), "{again}");
         assert!(!again.contains("address is hidden"), "{again}");
         let (_, again) = hint_server("https://u:pw@leep.example/x?token=SECRET");
-        assert!(again.contains("credential") && again.contains("query"), "{again}");
+        assert!(
+            again.contains("credential") && again.contains("query"),
+            "{again}"
+        );
         // A password that lost its `@` hides the authority itself.
         let (shown, again) = hint_server("https://bot:hunter2x/repo");
         assert!(!shown.contains("hunter2"), "{shown}");
