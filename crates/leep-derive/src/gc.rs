@@ -22,7 +22,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::future::{join_all, try_join_all};
-use leep_core::{ChangesetId, DerivedRow, Error, FileChange, Hash, Result, TreeEntry, TreeNode};
+use leep_core::{
+    Changeset, ChangesetId, DerivedRow, Error, FileChange, Hash, Result, TreeEntry, TreeNode,
+};
 
 use crate::gc_segments::MarkRecord;
 use crate::Repo;
@@ -619,6 +621,11 @@ pub struct CondemnReport {
     /// fence passes) the mark could not find: blobs only they reach are not
     /// marked. Zero unless something deleted or damaged such a node.
     pub kept_tree_nodes_missing: u64,
+    /// Root trees the mark computed for changesets without a stored
+    /// `root_tree` row (ADR 0033): each costs an apply of the changeset's
+    /// changes, every run, until `repair rederive --kind root_tree
+    /// --missing` stores the rows.
+    pub roots_computed: u64,
     pub blobs_scanned: u64,
     /// Blobs newly condemned, or that would be in a dry run.
     pub condemned: u64,
@@ -662,6 +669,8 @@ pub struct CollectReport {
     pub marked: u64,
     /// As [`CondemnReport::kept_tree_nodes_missing`].
     pub kept_tree_nodes_missing: u64,
+    /// As [`CondemnReport::roots_computed`].
+    pub roots_computed: u64,
     pub blobs_scanned: u64,
     /// Condemnations at least a fence old that this run examined.
     pub condemned: u64,
@@ -799,6 +808,10 @@ struct MarkStats {
     /// backup fence passes) that were not found: what only they reach is
     /// not marked.
     kept_tree_nodes_missing: u64,
+    /// Roots computed for changesets without a stored `root_tree` row.
+    roots_computed: u64,
+    /// `root_tree` rows that did not decode; their roots were computed.
+    root_rows_undecodable: u64,
 }
 
 /// What a mark found: the objects this run walked, plus, when it trusted the
@@ -933,7 +946,7 @@ async fn mark(
     // A damaged manifest makes even an incremental run trust nothing.
     let trust = mode == Mark::Incremental && record.trusts_earlier();
     let mut walked: HashSet<Hash> = HashSet::new();
-    let mut derived_roots: HashMap<ChangesetId, Hash> = HashMap::new();
+    let mut derived_roots: HashMap<ChangesetId, ComputedRoot> = HashMap::new();
     let mut out = MarkWriter {
         repo,
         lease,
@@ -968,7 +981,7 @@ async fn mark(
         let check = trust && !covered.is_empty();
         stats.changesets_walked += todo.len() as u64;
         let changesets = repo.meta().get_changesets(&todo).await?;
-        let roots = mark_roots(repo, &todo, &mut derived_roots).await?;
+        let roots = mark_roots(repo, &todo, &mut derived_roots, stats).await?;
         let mut tops: Vec<Hash> = Vec::new();
         for cs in changesets.iter().flatten() {
             for change in cs.changes.values() {
@@ -977,7 +990,7 @@ async fn mark(
                 }
             }
         }
-        tops.extend(&roots);
+        tops.extend(roots.iter().map(|r| r.0));
         tops.retain(|h| !walked.contains(h));
         tops.sort_unstable();
         tops.dedup();
@@ -986,7 +999,7 @@ async fn mark(
         } else {
             HashSet::new()
         };
-        for ((id, cs), root) in todo.iter().zip(changesets).zip(roots) {
+        for ((id, cs), (root, scope)) in todo.iter().zip(changesets).zip(roots) {
             let cs = cs.ok_or_else(|| Error::NotFound(format!("changeset {id}")))?;
             for change in cs.changes.values() {
                 if let FileChange::Modify { content, .. } = change {
@@ -997,13 +1010,16 @@ async fn mark(
             }
             if !known.contains(&root) {
                 let walk = walk_tree(repo, root, trust, check, None, &mut walked, &mut out);
-                if derived_roots.contains_key(id) {
-                    // `mark_roots` stored this whole tree. Read under no
-                    // changeset, a miss fails the mark; under `id` it would
-                    // derive `id`'s root again and store its row.
-                    Repo::under_no_changeset(Box::pin(walk)).await?;
-                } else {
-                    Repo::under(&[*id], Box::pin(walk)).await?;
+                match scope {
+                    // A stored row, or a root computed above a changeset
+                    // with one: the nodes `mark_roots` did not store are
+                    // that changeset's, derived under it. Under `id` itself
+                    // a computed root would be derived again and its row
+                    // stored.
+                    RootScope::Under(c) => Repo::under(&[c], Box::pin(walk)).await?,
+                    // Computed from a root changeset's empty tree: every
+                    // node was stored by the apply, so a miss fails the mark.
+                    RootScope::Stored => Repo::under_no_changeset(Box::pin(walk)).await?,
                 }
             }
             out.push(id.0).await?;
@@ -1045,6 +1061,14 @@ async fn mark(
         );
         Repo::under_no_changeset(Box::pin(walk)).await?;
     }
+    if stats.roots_computed > ROOTS_COMPUTED_WARN {
+        tracing::warn!(
+            roots = stats.roots_computed,
+            "the mark computed many root trees with no stored root_tree row, at an apply \
+             each, every run; `leep-server repair rederive --kind root_tree --missing` \
+             stores them"
+        );
+    }
     if stats.kept_tree_nodes_missing > 0 {
         tracing::warn!(
             nodes = stats.kept_tree_nodes_missing,
@@ -1058,83 +1082,114 @@ async fn mark(
     })
 }
 
-/// The root trees of `ids` for the mark. A stored `root_tree` row is used
-/// as it is. For a changeset without one, its changes are applied to its
-/// first parent's root, found the same way down the first-parent chain to a
-/// changeset with a row or a root changeset. The tree's nodes are stored,
-/// as `apply_changes` stores them: they are content-addressed and rescued.
-/// No `root_tree` row is stored, so a root computed from a read that
-/// decoded but was wrong lives for this run only, instead of becoming a row
-/// that later runs, `land` and every reader trust. `memo` holds the roots
-/// this run computed.
+/// Above this many computed roots in one run, the mark warns: each is an
+/// apply, every run, until the rows are stored.
+const ROOTS_COMPUTED_WARN: u64 = 1000;
+
+/// Where the unstored nodes of a mark root are derived.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RootScope {
+    /// Under this changeset, which has a `root_tree` row: the root's own
+    /// changeset when that row is the root, else the nearest first-parent
+    /// ancestor with one, whose tree the computed root shares what its
+    /// changes did not touch.
+    Under(ChangesetId),
+    /// Nowhere: the root was computed up from a root changeset's empty tree
+    /// and the applies stored every node of it.
+    Stored,
+}
+
+/// A root this run computed, and where its unstored nodes are derived.
+type ComputedRoot = (Hash, RootScope);
+
+/// The root trees of `ids` for the mark, each with where the walk reads its
+/// unstored nodes. A stored `root_tree` row is used as it is. For a
+/// changeset without one, its changes are applied to its first parent's
+/// root, found the same way down the first-parent chain to a changeset
+/// with a row (the anchor) or a root changeset. The nodes an apply builds
+/// are stored, as `apply_changes` stores them: they are content-addressed
+/// and rescued. No `root_tree` row is stored, so a root computed from a
+/// read that decoded but was wrong lives for this run only, instead of
+/// becoming a row that later runs, `land` and every reader trust. `memo`
+/// holds the roots this run computed.
 ///
-/// A parent whose tree is not stored (ADR 0069) is read under that parent,
-/// which has a row.
+/// An apply stores only the nodes it builds: what the changes did not touch
+/// is the anchor's, and with no changes the root is the anchor's own tree,
+/// which ADR 0069 may not have stored. So every apply above an anchor, and
+/// the walk of its result, read under the anchor.
 async fn mark_roots(
     repo: &Repo,
     ids: &[ChangesetId],
-    memo: &mut HashMap<ChangesetId, Hash>,
-) -> Result<Vec<Hash>> {
+    memo: &mut HashMap<ChangesetId, ComputedRoot>,
+    stats: &mut MarkStats,
+) -> Result<Vec<ComputedRoot>> {
     use crate::derived::{decode_hash, DerivedKind, RootTree};
     let keys: Vec<Hash> = ids.iter().map(|id| id.0).collect();
     let rows = repo.meta().get_derived_many(RootTree::NAME, &keys).await?;
     let mut out = Vec::with_capacity(ids.len());
     for (id, row) in ids.iter().zip(rows) {
-        if let Some(Ok(h)) = row.as_deref().map(decode_hash) {
-            out.push(h);
-            continue;
+        match row.as_deref().map(decode_hash) {
+            Some(Ok(h)) => {
+                out.push((h, RootScope::Under(*id)));
+                continue;
+            }
+            Some(Err(e)) => undecodable_root_row(stats, id, &e),
+            None => {}
         }
-        if let Some(h) = memo.get(id) {
-            out.push(*h);
+        if let Some(r) = memo.get(id) {
+            out.push(*r);
             continue;
         }
         // Down the first parents to a known root, iteratively: a chain
-        // without rows may be long.
-        let mut chain = vec![*id];
-        let mut base = TreeNode::empty_hash();
-        let mut anchor = None;
-        loop {
-            let at = *chain.last().expect("not empty");
-            let parent = repo
+        // without rows may be long. Each changeset is read once.
+        let mut chain: Vec<(ChangesetId, Changeset)> = Vec::new();
+        let mut at = *id;
+        let (mut base, scope) = loop {
+            let cs = repo
                 .meta()
                 .get_changeset(&at)
                 .await?
-                .ok_or_else(|| Error::NotFound(format!("changeset {at}")))?
-                .parents
-                .first()
-                .copied();
-            let Some(p) = parent else { break };
-            if let Some(h) = memo.get(&p) {
-                base = *h;
-                break;
-            }
-            match repo.meta().get_derived(RootTree::NAME, &p.0).await? {
-                Some(v) if decode_hash(&v).is_ok() => {
-                    base = decode_hash(&v)?;
-                    anchor = Some(p);
-                    break;
-                }
-                _ => chain.push(p),
-            }
-        }
-        for cid in chain.into_iter().rev() {
-            let cs = repo
-                .meta()
-                .get_changeset(&cid)
-                .await?
-                .ok_or_else(|| Error::NotFound(format!("changeset {cid}")))?;
-            let apply = Box::pin(crate::tree_ops::apply_changes(repo, base, &cs.changes));
-            base = match anchor.take() {
-                Some(a) => Repo::under(&[a], apply).await?,
-                // A root changeset's empty tree, or a root this run stored
-                // whole: nothing to derive under.
-                None => Repo::under_no_changeset(apply).await?,
+                .ok_or_else(|| Error::NotFound(format!("changeset {at}")))?;
+            let parent = cs.parents.first().copied();
+            chain.push((at, cs));
+            let Some(p) = parent else {
+                break (TreeNode::empty_hash(), RootScope::Stored);
             };
-            memo.insert(cid, base);
+            if let Some(r) = memo.get(&p) {
+                break *r;
+            }
+            if let Some(v) = repo.meta().get_derived(RootTree::NAME, &p.0).await? {
+                match decode_hash(&v) {
+                    Ok(h) => break (h, RootScope::Under(p)),
+                    Err(e) => undecodable_root_row(stats, &p, &e),
+                }
+            }
+            at = p;
+        };
+        for (cid, cs) in chain.into_iter().rev() {
+            let apply = Box::pin(crate::tree_ops::apply_changes(repo, base, &cs.changes));
+            base = match scope {
+                RootScope::Under(a) => Repo::under(&[a], apply).await?,
+                RootScope::Stored => Repo::under_no_changeset(apply).await?,
+            };
+            memo.insert(cid, (base, scope));
+            stats.roots_computed += 1;
         }
-        out.push(base);
+        out.push((base, scope));
     }
     Ok(out)
+}
+
+/// A `root_tree` row that does not decode is not trusted: the mark
+/// computes that root instead, and says so once per row.
+fn undecodable_root_row(stats: &mut MarkStats, id: &ChangesetId, e: &Error) {
+    stats.root_rows_undecodable += 1;
+    tracing::warn!(
+        changeset = %id,
+        error = %e,
+        "a root_tree row does not decode; the mark computes the root instead \
+         (`leep-server verify` reports such rows)"
+    );
 }
 
 /// Root trees a full mark keeps besides those of stored changesets.
@@ -1425,6 +1480,7 @@ async fn condemn_leased(
     report.changesets_scanned = stats.changesets_scanned;
     report.changesets_walked = stats.changesets_walked;
     report.kept_tree_nodes_missing = stats.kept_tree_nodes_missing;
+    report.roots_computed = stats.roots_computed;
     report.marked = marked.walked.len() as u64;
     report.mark_segments = marked.record.live_count();
     // Live segments are the record itself; retired ones are collected like
@@ -1630,6 +1686,7 @@ async fn collect_leased(
     report.changesets_scanned = stats.changesets_scanned;
     report.changesets_walked = stats.changesets_walked;
     report.kept_tree_nodes_missing = stats.kept_tree_nodes_missing;
+    report.roots_computed = stats.roots_computed;
     report.marked = marked.walked.len() as u64;
     // Mark segments are tallied apart: a live one counts as referenced, a
     // retired one is collected like an orphan (ADR 0103).
@@ -2515,8 +2572,11 @@ mod tests {
         let r2 = Repo::new(blobs.clone(), meta.clone());
 
         let mut memo = HashMap::new();
-        let got = mark_roots(&r2, &ids, &mut memo).await.unwrap();
+        let mut stats = MarkStats::default();
+        let got = mark_roots(&r2, &ids, &mut memo, &mut stats).await.unwrap();
+        let got: Vec<Hash> = got.into_iter().map(|r| r.0).collect();
         assert_eq!(got, want);
+        assert_eq!(stats.roots_computed, memo.len() as u64);
         assert_eq!(memo.len(), ids.len() - 1, "every root but the stored one");
         assert!(!memo.contains_key(&mid));
 
@@ -2530,6 +2590,75 @@ mod tests {
         );
         assert!(rows(Generation::NAME).await.is_empty());
         assert_eq!(read_everything(&r2).await, before);
+    }
+
+    /// An empty changeset above a lazily created one (ADR 0069) has its
+    /// anchor's tree as its root, and nothing of that tree is stored: the
+    /// mark reads it under the anchor, whose row is kept. With every row
+    /// above the anchor gone and a fresh handle (no cached lazy roots), the
+    /// mark used to read it under no changeset and fail.
+    #[tokio::test]
+    async fn an_empty_changeset_above_a_lazy_anchor_is_marked() {
+        use crate::derived::{DerivedKind, RootTree};
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let meta = Arc::new(MemoryMetaStore::new());
+        let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(true);
+        let base = commit(&r, &[], &[("d/e/a.txt", Some("a\n"))]).await;
+        let anchor = commit(&r, &[base], &[("d/e/b.txt", Some("b\n"))]).await;
+        let empty = commit(&r, &[anchor], &[]).await;
+        let top = commit(&r, &[empty], &[]).await;
+        let after = commit(&r, &[top], &[("d/c.txt", Some("c\n"))]).await;
+        let anchor_root = r.root_tree(anchor).await.unwrap();
+        assert_eq!(r.root_tree(empty).await.unwrap(), anchor_root);
+        let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(true);
+        assert!(
+            blobs.get(&anchor_root).await.unwrap().is_none(),
+            "the anchor's root node is stored; the test needs it lazy"
+        );
+        let above: Vec<Hash> = [empty, top, after].iter().map(|id| id.0).collect();
+        meta.delete_derived_keys(&[RootTree::NAME], &above)
+            .await
+            .unwrap();
+        age_all(&blobs).await;
+        let report = gc(&r, 0, false).await;
+        assert_eq!(report.collect.deleted, 0);
+        assert_eq!(report.condemn.roots_computed, 3);
+        let mut stored = meta
+            .list_derived(RootTree::NAME, None, usize::MAX)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect::<Vec<_>>();
+        stored.sort();
+        let mut kept = vec![base.0, anchor.0];
+        kept.sort();
+        assert_eq!(stored, kept, "the mark stored a root_tree row");
+        for (id, name) in [(empty, "d/e/a.txt"), (top, "d/e/b.txt"), (after, "d/c.txt")] {
+            assert!(r.read_file(id, &rp(name)).await.unwrap().is_some());
+        }
+    }
+
+    /// The no-op `Modify` counter counts a client's changes once, as they
+    /// are created; gc's applies of the same changes do not count again.
+    #[tokio::test]
+    async fn gc_leaves_the_noop_modify_count_alone() {
+        use crate::derived::{DerivedKind, RootTree};
+        let (r, blobs) = setup();
+        let base = commit(&r, &[], &[("a.txt", Some("a\n"))]).await;
+        // A Modify that writes what the parent has: one no-op.
+        let same = commit(&r, &[base], &[("a.txt", Some("a\n"))]).await;
+        let created = crate::tree_ops::noop_modifies_noted();
+        assert_eq!(created, 1, "the create counted it");
+        r.meta()
+            .delete_derived_keys(&[RootTree::NAME], &[same.0])
+            .await
+            .unwrap();
+        let r2 = Repo::new(blobs.clone(), r.meta().clone());
+        age_all(&blobs).await;
+        let report = gc(&r2, 0, false).await;
+        assert_eq!(report.condemn.roots_computed, 1, "gc applied the changes");
+        assert_eq!(crate::tree_ops::noop_modifies_noted(), created);
     }
 
     #[tokio::test]
@@ -4369,6 +4498,8 @@ mod tests {
             changesets_scanned: 0,
             changesets_walked: walked,
             kept_tree_nodes_missing: 0,
+            roots_computed: 0,
+            root_rows_undecodable: 0,
         }
     }
 

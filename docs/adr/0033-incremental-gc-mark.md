@@ -82,10 +82,24 @@ still reports the bad value.
    read that decoded but was wrong then lives for one run, instead of
    becoming a row that later runs, `land` and every reader trust. A wrong
    root would make the mark walk the wrong tree and leave the right one's
-   blobs unmarked. The cost is that every run recomputes these roots.
-   Rows are written at create time, so there are seldom any to recompute.
-   The walk of such a tree reads under no changeset, so a miss fails the
-   mark instead of deriving the row.
+   blobs unmarked. The mark stores no `root_tree` row for the changesets
+   it computes; deriving a lazily created node may still store a missing
+   row of the node's holder, as elsewhere (ADR 0069).
+   An apply stores only the nodes it builds. What the changes did not
+   touch belongs to the tree of the changeset the chain started from (the
+   anchor, the nearest first parent with a row), and with no changes the
+   root is the anchor's tree itself, which a lazily created anchor did not
+   store. So the applies above an anchor and the walk of each computed
+   root read under the anchor. Only a chain computed up from a root
+   changeset's empty tree, every node of which the applies stored, reads
+   under no changeset, where a miss fails the mark.
+   The cost is per run: every run recomputes these roots, one apply of a
+   changeset's changes each (a few node reads and writes per changed
+   directory), and the report counts them (`roots_computed`). Rows are
+   written at create time, so there are seldom any to recompute; above
+   1,000 in one run the mark warns, naming `leep-server repair rederive
+   --kind root_tree --missing`, which stores them. A row that does not
+   decode is not trusted: the mark computes that root too and logs it.
 3. Walk with an explicit stack. Before descending into a node's entries, read
    their rows in one batch and skip the marked ones. A page with no covered
    changeset at all (a first run) skips these reads: they would find nothing.

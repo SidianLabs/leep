@@ -129,11 +129,14 @@ pub(crate) struct Built {
 /// Count `Modify` changes that set a file to exactly the entry the parent's
 /// tree already held. A client may send such a change, so it is not
 /// refused; but a parent root naming a later version of the same tree shows
-/// as one, so a rise is worth a look. Called where a changeset's tree is
-/// made or derived, not where one is rebuilt or previewed.
+/// as one, so a rise is worth a look. Called only where a client's
+/// changeset is created or its root first derived
+/// ([`apply_changes_noting`]), so the server's own applies do not count.
 pub(crate) fn note_noop_modifies(base: Hash, built: &Built) {
     if built.noop_modifies > 0 {
         metrics::counter!("leep_tree_noop_modifies_total").increment(built.noop_modifies);
+        #[cfg(test)]
+        NOOP_NOTED.with(|n| n.set(n.get() + built.noop_modifies));
         tracing::debug!(
             %base,
             root = %built.root,
@@ -141,6 +144,19 @@ pub(crate) fn note_noop_modifies(base: Hash, built: &Built) {
             "changes set files to the entries the parent tree already holds"
         );
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`note_noop_modifies`] counted on this thread: a test's own
+    /// count, which the global metric is not while tests run in parallel.
+    static NOOP_NOTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The no-op `Modify` changes counted on this thread so far.
+#[cfg(test)]
+pub(crate) fn noop_modifies_noted() -> u64 {
+    NOOP_NOTED.with(|n| n.get())
 }
 
 /// Apply `changes` to the tree `base`, rewriting only directories on changed
@@ -156,8 +172,30 @@ pub(crate) async fn apply_changes(
     base: Hash,
     changes: &BTreeMap<RepoPath, FileChange>,
 ) -> Result<Hash> {
+    apply_changes_with(repo, base, changes, false).await
+}
+
+/// [`apply_changes`], counting no-op `Modify` changes
+/// ([`note_noop_modifies`]): for a client's changeset as it is created, or
+/// its root as first derived. A server's own applies (gc's computed roots,
+/// merges, rebased copies, land retries) would count the same changes
+/// again.
+pub(crate) async fn apply_changes_noting(
+    repo: &Repo,
+    base: Hash,
+    changes: &BTreeMap<RepoPath, FileChange>,
+) -> Result<Hash> {
+    apply_changes_with(repo, base, changes, true).await
+}
+
+async fn apply_changes_with(
+    repo: &Repo,
+    base: Hash,
+    changes: &BTreeMap<RepoPath, FileChange>,
+    note: bool,
+) -> Result<Hash> {
     let started = std::time::Instant::now();
-    let tree = apply_changes_inner(repo, base, changes).await;
+    let tree = apply_changes_inner(repo, base, changes, note).await;
     if let Some(m) = &repo.node_memo {
         m.add_tree_time(started.elapsed());
     }
@@ -168,6 +206,7 @@ async fn apply_changes_inner(
     repo: &Repo,
     base: Hash,
     changes: &BTreeMap<RepoPath, FileChange>,
+    note: bool,
 ) -> Result<Hash> {
     if changes.is_empty() {
         if base == TreeNode::empty_hash() {
@@ -178,7 +217,9 @@ async fn apply_changes_inner(
         return Ok(base);
     }
     let built = build_tree(repo, Reads::Repo, base, changes).await?;
-    note_noop_modifies(base, &built);
+    if note {
+        note_noop_modifies(base, &built);
+    }
     // Store every rewritten node in one batch (the changeset that will
     // reference them is written after all of them), keeping them decoded
     // for the rest of a land batch attempt. On an unstored base (ADR 0069)

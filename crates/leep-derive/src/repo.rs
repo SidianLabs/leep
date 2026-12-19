@@ -1336,6 +1336,9 @@ impl Repo {
             &scope,
             Box::pin(async {
                 Ok::<_, Error>(match lazy_depth {
+                    None if client_blobs => {
+                        crate::tree_ops::apply_changes_noting(self, base, &cs.changes).await?
+                    }
                     None => apply_changes(self, base, &cs.changes).await?,
                     Some(_) => {
                         let built = build_tree(self, Reads::Repo, base, &cs.changes).await?;
@@ -1355,9 +1358,14 @@ impl Repo {
                             // tree below it, and this one may be left from
                             // an interrupted write: store the tree after all.
                             lazy_depth = None;
+                            if client_blobs {
+                                crate::tree_ops::note_noop_modifies(base, &built);
+                            }
                             apply_changes(self, base, &cs.changes).await?
                         } else {
-                            crate::tree_ops::note_noop_modifies(base, &built);
+                            if client_blobs {
+                                crate::tree_ops::note_noop_modifies(base, &built);
+                            }
                             let named = named_contents(&cs.changes);
                             if !named.is_empty() {
                                 self.blobs.flush_blobs(&named).await?;
