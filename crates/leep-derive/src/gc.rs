@@ -17,7 +17,6 @@
 //! they are retired.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -616,6 +615,10 @@ pub struct CondemnReport {
     /// Listed blobs found referenced through the record of an earlier run's
     /// mark rather than walked again.
     pub marked_earlier: u64,
+    /// Nodes of kept trees (deleted changesets' trees, kept until the backup
+    /// fence passes) the mark could not find: blobs only they reach are not
+    /// marked. Zero unless something deleted or damaged such a node.
+    pub kept_tree_nodes_missing: u64,
     pub blobs_scanned: u64,
     /// Blobs newly condemned, or that would be in a dry run.
     pub condemned: u64,
@@ -657,6 +660,8 @@ pub struct CollectReport {
     pub changesets_scanned: u64,
     pub changesets_walked: u64,
     pub marked: u64,
+    /// As [`CondemnReport::kept_tree_nodes_missing`].
+    pub kept_tree_nodes_missing: u64,
     pub blobs_scanned: u64,
     /// Condemnations at least a fence old that this run examined.
     pub condemned: u64,
@@ -790,6 +795,10 @@ pub fn decode_mark(v: &[u8]) -> Result<()> {
 struct MarkStats {
     changesets_scanned: u64,
     changesets_walked: u64,
+    /// Nodes of kept trees (deleted changesets' trees, kept until the
+    /// backup fence passes) that were not found: what only they reach is
+    /// not marked.
+    kept_tree_nodes_missing: u64,
 }
 
 /// What a mark found: the objects this run walked, plus, when it trusted the
@@ -987,14 +996,14 @@ async fn mark(
                 }
             }
             if !known.contains(&root) {
-                let walk = walk_tree(repo, root, trust, check, &mut walked, &mut out);
+                let walk = walk_tree(repo, root, trust, check, None, &mut walked, &mut out);
                 if derived_roots.contains_key(id) {
                     // `mark_roots` stored this whole tree. Read under no
-                    // changeset, a miss fails the mark; it never derives
-                    // `id`'s root again and stores its row.
-                    Repo::reading_under_scope(Arc::from([]), walk).await?;
+                    // changeset, a miss fails the mark; under `id` it would
+                    // derive `id`'s root again and store its row.
+                    Repo::under_no_changeset(Box::pin(walk)).await?;
                 } else {
-                    walk.await?;
+                    Repo::under(&[*id], Box::pin(walk)).await?;
                 }
             }
             out.push(id.0).await?;
@@ -1010,13 +1019,38 @@ async fn mark(
             continue;
         }
         // Stopping at marked nodes is safe: a marked node is kept anyway.
-        match walk_tree(repo, *root, trust, trust, &mut walked, &mut out).await {
-            Ok(()) => {}
-            // Already gone (an earlier full collect, before this tombstone's
-            // fence was set): nothing of it is left to keep.
-            Err(Error::NotFound(_)) => {}
-            Err(e) => return Err(e),
-        }
+        // The changeset is deleted: a node of its tree whose origin the
+        // caches lost is derived only if the climb through them finds a
+        // holder, else it is not found.
+        //
+        // Any NotFound (a transient one too) skips that node and the walk
+        // goes on with the rest of its stack, so one node an earlier full
+        // collect deleted (or damage) loses only what is below it; before,
+        // one ended the whole walk. It stays in `walked`,
+        // unmarked; that hides no live node. Every stored changeset's walk
+        // ran above and failed the whole mark on any error. These walks
+        // come last and record nothing (`out.write` is off), so `walked`
+        // ends with this run and no incremental run trusts it. And the
+        // changeset sweep stores a doomed changeset's unstored tree before
+        // it deletes the changeset (`store_unstored_trees`).
+        let missing = &mut stats.kept_tree_nodes_missing;
+        let walk = walk_tree(
+            repo,
+            *root,
+            trust,
+            trust,
+            Some(missing),
+            &mut walked,
+            &mut out,
+        );
+        Repo::under_no_changeset(Box::pin(walk)).await?;
+    }
+    if stats.kept_tree_nodes_missing > 0 {
+        tracing::warn!(
+            nodes = stats.kept_tree_nodes_missing,
+            "kept trees of deleted changesets have nodes that are gone; blobs only those \
+             nodes reach are not marked and may be collected before the backup fence passes"
+        );
     }
     Ok(Marked {
         walked,
@@ -1089,12 +1123,13 @@ async fn mark_roots(
                 .get_changeset(&cid)
                 .await?
                 .ok_or_else(|| Error::NotFound(format!("changeset {cid}")))?;
-            let scope: Arc<[ChangesetId]> = match anchor.take() {
-                Some(a) => Arc::from([a]),
-                None => Arc::from([]),
+            let apply = Box::pin(crate::tree_ops::apply_changes(repo, base, &cs.changes));
+            base = match anchor.take() {
+                Some(a) => Repo::under(&[a], apply).await?,
+                // A root changeset's empty tree, or a root this run stored
+                // whole: nothing to derive under.
+                None => Repo::under_no_changeset(apply).await?,
             };
-            let apply = crate::tree_ops::apply_changes(repo, base, &cs.changes);
-            base = Repo::reading_under_scope(scope, apply).await?;
             memo.insert(cid, base);
         }
         out.push(base);
@@ -1112,6 +1147,15 @@ async fn backup_roots(repo: &Repo, opts: &GcOptions, started_at: i64) -> Result<
         }
         None => Ok(Vec::new()),
     }
+}
+
+/// What a full mark walks: every node and content it keeps.
+#[cfg(test)]
+pub(crate) async fn full_mark_walked(r: &Repo) -> Result<HashSet<Hash>> {
+    let mut stats = MarkStats::default();
+    Ok(mark(r, Mark::Full, false, &mut stats, &[], &None)
+        .await?
+        .walked)
 }
 
 /// Test oracle: an incremental mark that records what it walks must agree
@@ -1277,11 +1321,16 @@ pub(crate) async fn check_mark_closure(r: &Repo) -> std::result::Result<(), Stri
 /// explicit stack. A node joins `walked` when it is expanded, so a node in
 /// `walked` but not yet written is on the current path, which content
 /// addressing makes impossible below itself.
+/// With `skip_missing`, a node that is not found is left out, counted there,
+/// and the walk goes on with the rest of the stack, its siblings included. It stays in
+/// `walked` unwritten without being on the path: only the extra roots'
+/// walks skip, and they run last with writes off.
 async fn walk_tree(
     repo: &Repo,
     root: Hash,
     trust: bool,
     check: bool,
+    mut skip_missing: Option<&mut u64>,
     walked: &mut HashSet<Hash>,
     out: &mut MarkWriter<'_>,
 ) -> Result<()> {
@@ -1296,7 +1345,17 @@ async fn walk_tree(
             continue;
         }
         stack.push((tree, true));
-        let entries = repo.read_tree(tree).await?.entries;
+        let entries = match repo.read_tree(tree).await {
+            Ok(node) => node.entries,
+            Err(Error::NotFound(_)) if skip_missing.is_some() => {
+                if let Some(n) = skip_missing.as_deref_mut() {
+                    *n += 1;
+                }
+                stack.pop();
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let fresh: Vec<Hash> = entries
             .values()
             .map(|e| match e {
@@ -1365,6 +1424,7 @@ async fn condemn_leased(
     let mut marked = mark(repo, mode, !opts.dry_run, &mut stats, &extra, lease).await?;
     report.changesets_scanned = stats.changesets_scanned;
     report.changesets_walked = stats.changesets_walked;
+    report.kept_tree_nodes_missing = stats.kept_tree_nodes_missing;
     report.marked = marked.walked.len() as u64;
     report.mark_segments = marked.record.live_count();
     // Live segments are the record itself; retired ones are collected like
@@ -1569,6 +1629,7 @@ async fn collect_leased(
     let mut marked = mark(repo, mode, !opts.dry_run, &mut stats, &extra, lease).await?;
     report.changesets_scanned = stats.changesets_scanned;
     report.changesets_walked = stats.changesets_walked;
+    report.kept_tree_nodes_missing = stats.kept_tree_nodes_missing;
     report.marked = marked.walked.len() as u64;
     // Mark segments are tallied apart: a live one counts as referenced, a
     // retired one is collected like an orphan (ADR 0103).
@@ -1965,6 +2026,116 @@ mod tests {
         let blobs = Arc::new(MemoryBlobStore::new());
         let repo = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new()));
         (repo, blobs)
+    }
+
+    /// The walk of a deleted changeset's tree, kept until the backup fence
+    /// passes, skips a node that is gone and marks the rest of the tree:
+    /// the gone node's sibling, and what is below it.
+    #[tokio::test]
+    async fn a_kept_tree_with_a_node_gone_still_marks_its_siblings() {
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let meta = Arc::new(MemoryMetaStore::new());
+        let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(false);
+        let c = commit(
+            &r,
+            &[],
+            &[("x/a.txt", Some("kept a\n")), ("y/b.txt", Some("lost b\n"))],
+        )
+        .await;
+        let root = r.root_tree(c).await.unwrap();
+        let node = r.read_tree(root).await.unwrap();
+        let dir = |name: &str| match node.entries.get(name) {
+            Some(TreeEntry::Dir { tree }) => *tree,
+            other => panic!("{name}: {other:?}"),
+        };
+        let (x, y) = (dir("x"), dir("y"));
+        assert!(meta.remove_changeset(&c));
+        // The stack takes the last entry first, so `y` is read before `x`:
+        // its NotFound used to end the walk with `x` unmarked.
+        blobs.delete(&y).await.unwrap();
+        let fresh = Repo::new(blobs.clone(), meta.clone());
+        let mut stats = MarkStats::default();
+        let walked = mark(&fresh, Mark::Full, false, &mut stats, &[root], &None)
+            .await
+            .unwrap()
+            .walked;
+        assert_eq!(stats.kept_tree_nodes_missing, 1, "the gone node, counted");
+        let a = Hash::of_blob(b"kept a\n");
+        assert!(walked.contains(&root), "the kept root");
+        assert!(walked.contains(&x), "the gone node's sibling");
+        assert!(walked.contains(&a), "the file below the sibling");
+        assert!(!walked.contains(&Hash::of_blob(b"lost b\n")));
+    }
+
+    /// A stored changeset's tree must be walked whole: a node of it that is
+    /// neither stored nor derivable (its parent's changeset is gone) fails
+    /// the mark rather than being skipped, as the kept trees' nodes are.
+    #[tokio::test]
+    async fn a_live_tree_with_a_node_gone_fails_the_mark() {
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let meta = Arc::new(MemoryMetaStore::new());
+        let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(false);
+        let c1 = commit(
+            &r,
+            &[],
+            &[("x/a.txt", Some("a1\n")), ("y/b.txt", Some("b\n"))],
+        )
+        .await;
+        let c2 = commit(&r, &[c1], &[("x/a.txt", Some("a2\n"))]).await;
+        let root = r.root_tree(c2).await.unwrap();
+        let y = match r.read_tree(root).await.unwrap().entries.get("y") {
+            Some(TreeEntry::Dir { tree }) => *tree,
+            other => panic!("y: {other:?}"),
+        };
+        // `y` is unchanged in c2: deriving it needs c1's tree.
+        assert!(meta.remove_changeset(&c1));
+        blobs.delete(&y).await.unwrap();
+        let fresh = Repo::new(blobs.clone(), meta.clone());
+        let mut stats = MarkStats::default();
+        let Err(e) = mark(&fresh, Mark::Full, false, &mut stats, &[], &None).await else {
+            panic!("a mark that could not read a live node succeeded");
+        };
+        assert!(matches!(e, Error::NotFound(_)), "{e}");
+    }
+
+    /// The kept trees of deleted changesets are walked after the record is
+    /// finished, and are not in it: an incremental run must not trust them.
+    #[tokio::test]
+    async fn kept_trees_are_walked_but_not_recorded() {
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let meta = Arc::new(MemoryMetaStore::new());
+        let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(false);
+        let live = commit(&r, &[], &[("k/a.txt", Some("live a\n"))]).await;
+        // More nodes than a test build's checkpoint, so a walk that
+        // recorded would publish some of them.
+        let names: Vec<(String, String)> = (0..10)
+            .map(|i| (format!("z/b{i}.txt"), format!("kept b{i}\n")))
+            .collect();
+        let files: Vec<(&str, Option<&str>)> = names
+            .iter()
+            .map(|(p, t)| (p.as_str(), Some(t.as_str())))
+            .collect();
+        let gone = commit(&r, &[], &files).await;
+        let (live_root, kept_root) = (
+            r.root_tree(live).await.unwrap(),
+            r.root_tree(gone).await.unwrap(),
+        );
+        assert!(meta.remove_changeset(&gone));
+        let fresh = Repo::new(blobs.clone(), meta.clone());
+        let mut stats = MarkStats::default();
+        let marked = mark(&fresh, Mark::Full, true, &mut stats, &[kept_root], &None)
+            .await
+            .unwrap();
+        let kept = names.iter().map(|(_, t)| Hash::of_blob(t.as_bytes()));
+        for h in std::iter::once(kept_root).chain(kept) {
+            assert!(marked.walked.contains(&h), "{h}");
+            assert!(!marked.record.contains(&h), "{h} recorded");
+        }
+        assert!(
+            marked.record.contains(&live_root),
+            "the live tree is recorded"
+        );
+        assert!(marked.record.contains(&Hash::of_blob(b"live a\n")));
     }
 
     /// One GC at a time (ADR 0059 section 6): blob condemn and collect
@@ -4197,6 +4368,7 @@ mod tests {
         MarkStats {
             changesets_scanned: 0,
             changesets_walked: walked,
+            kept_tree_nodes_missing: 0,
         }
     }
 

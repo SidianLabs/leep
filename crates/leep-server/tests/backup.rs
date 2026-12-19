@@ -40,6 +40,10 @@ struct Site {
 
 impl Site {
     async fn new(root: &Path, name: &str) -> Site {
+        Self::with_lazy_trees(root, name, false).await
+    }
+
+    async fn with_lazy_trees(root: &Path, name: &str, lazy: bool) -> Site {
         let dir = root.join(name);
         std::fs::create_dir_all(dir.join("blobs")).unwrap();
         let meta_url = leep_meta::snapshot::sqlite_file_url(&dir.join("meta.db"), true);
@@ -48,6 +52,11 @@ impl Site {
             leep_store::open_blob_store(&blobs_url).unwrap(),
             leep_meta::open_meta_store(&meta_url).await.unwrap(),
         );
+        let repo = if lazy {
+            repo.with_lazy_create_trees(true)
+        } else {
+            repo
+        };
         Site {
             dir,
             meta_url,
@@ -288,6 +297,105 @@ async fn gc_between_the_halves_cannot_break_a_backup() {
     // The source moved on; the restore is the snapshot, not the source.
     assert_ne!(site.repo.meta().get_ref("main").await.unwrap(), Some(tip));
     assert!(dest.dir.join("meta.db").exists());
+}
+
+/// Lazy trees (ADR 0069) through a backup GC runs in the middle of: a
+/// stack past `MAX_LAZY_DEPTH`, a merge, and an unreachable changeset, none
+/// of whose trees need be stored. A cold handle on the restored stores
+/// lists every file of every changeset and reads each content blob. The
+/// handle is a plain one; `LEEP_TEST_FORGET_LAZY_TREES=1` with
+/// `LEEP_TEST_REQUIRE_SCOPE=1` makes it empty its caches before every read
+/// and refuse unscoped reads, and `LEEP_TEST_LAZY_CREATE=1` makes every
+/// handle create lazily (ADR 0069 section 5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_of_lazy_trees_restores_every_file() {
+    let root = tempfile::tempdir().unwrap();
+    let site = Arc::new(Site::with_lazy_trees(root.path(), "src", true).await);
+    let base = site
+        .commit(&[], &[("src/a.rs", "fn a() {}\n"), ("README", "hi\n")], "a")
+        .await;
+    site.advance("main", base).await;
+    let mut tip = base;
+    for i in 0..(leep_derive::lazy_tree::MAX_LAZY_DEPTH as usize + 3) {
+        let path = format!("deep/{}/f{i}.txt", i % 3);
+        let text = format!("step {i}\n");
+        tip = site.commit(&[tip], &[(&path, &text)], "step").await;
+    }
+    let side = site
+        .commit(
+            &[base],
+            &[("side/s.txt", "side\n"), ("README", "side readme\n")],
+            "side",
+        )
+        .await;
+    tip = site
+        .commit(&[tip, side], &[("merged.txt", "both\n")], "merge")
+        .await;
+    site.advance("main", tip).await;
+    let lost = site
+        .commit(
+            &[tip],
+            &[("lost/only.txt", "unreachable and lazy\n")],
+            "lost",
+        )
+        .await;
+    for i in 0..5 {
+        site.repo
+            .put_blob(Bytes::from(format!("orphan {i}")))
+            .await
+            .unwrap();
+    }
+
+    let out = root.path().join("backup");
+    let outcome = backup::backup(
+        opts(&site, &out),
+        &GcBetween {
+            site: site.clone(),
+            tip,
+        },
+        quiet(),
+    )
+    .await;
+    let outcome = outcome.unwrap();
+    assert!(outcome.ok(), "{:?}", outcome.problems);
+
+    let dest = Site::new(root.path(), "restored").await;
+    let restored = backup::restore(restore_opts(&out, &dest), quiet())
+        .await
+        .unwrap();
+    assert!(
+        restored.report.as_ref().unwrap().ok(),
+        "{:?}",
+        restored.report.unwrap().problems
+    );
+    drop(dest);
+    let cold = Site::new(root.path(), "restored").await;
+    let mut ids = Vec::new();
+    let mut after = None;
+    loop {
+        let page = cold.repo.meta().list_changesets(after, 100).await.unwrap();
+        let Some(last) = page.last() else { break };
+        after = Some(*last);
+        ids.extend(page);
+    }
+    assert_eq!(ids.len(), outcome.manifest.counts.changesets as usize);
+    assert!(ids.contains(&lost) && ids.contains(&side) && ids.contains(&tip));
+    let mut unstored = 0;
+    for id in ids {
+        let root = cold.repo.root_tree(id).await.unwrap();
+        if !cold.repo.blobs().contains(&root).await.unwrap() {
+            unstored += 1;
+        }
+        let src = site.repo.list_files(id, "").await.unwrap();
+        let files = cold.repo.list_files(id, "").await.unwrap();
+        assert_eq!(files.len(), src.len(), "{id}");
+        for f in files {
+            let (_, data) = cold.repo.read_file(id, &f.path).await.unwrap().unwrap();
+            assert_eq!(Hash::of_blob(&data), f.content, "{id} {}", f.path);
+        }
+    }
+    // The restored trees are lazy too, or this tested nothing.
+    assert!(unstored >= 8, "{unstored} trees unstored");
 }
 
 /// Deletes a blob a changeset in the snapshot references, as a GC bug or an

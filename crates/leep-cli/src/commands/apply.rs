@@ -212,7 +212,11 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
             while let Some(i) = path[at..].find('/') {
                 let parent = &path[..at + i];
                 if let Some(file) = files.get(&key(parent, fold)) {
-                    problems.push(format!("{path}: {file} is a file, not a directory"));
+                    let what = match want.get(*file).map(|w| w.kind()) {
+                        Some(FileKind::Symlink) => "a symbolic link",
+                        _ => "a file",
+                    };
+                    problems.push(format!("{path}: {file} is {what}, not a directory"));
                     break;
                 }
                 at += i + 1;

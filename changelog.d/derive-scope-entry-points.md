@@ -25,9 +25,6 @@
   instead of failing, counts it in `leep_search_pred_unreadable_total` and
   logs the parent. Other read errors, such as a corrupt node, still fail
   it.
-- **Not fixed yet.** The same error can still come from gc's mark,
-  repacking, retention's content liveness and search backfill, verify's
-  git tree ids and trigram rows, and gc of unreachable data.
 - **Docs.** ADR 0069 states the rule, its exception for root tree rows,
   and the fallback.
 - **Tests.** One test per read, through a handle that did not make the
@@ -35,4 +32,4 @@
   and batched; each fails without its fix. In a test build,
   `LEEP_TEST_REQUIRE_SCOPE=1` makes a node answered from the lazy caches
   while the task reads under no changeset an error that names the read
-  (off by default until the land and maintenance reads are scoped).
+  (off by default, since test helpers still read with no scope).
