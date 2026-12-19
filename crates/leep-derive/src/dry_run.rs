@@ -326,6 +326,38 @@ impl MetaStore for DryRunMeta {
         Ok(true)
     }
 
+    /// Into the held rows, never forwarded: one read of the keys not held
+    /// yet, then every swap decided under the lock, as
+    /// [`cas_derived`](Self::cas_derived) decides one.
+    async fn cas_derived_many(&self, kind: &str, swaps: &[DerivedSwap]) -> Result<Vec<bool>> {
+        check_derived_swaps(swaps)?;
+        let unheld: Vec<Hash> = swaps
+            .iter()
+            .filter(|s| self.overlay(kind, &s.key).is_none())
+            .map(|s| s.key)
+            .collect();
+        let read = if unheld.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.get_derived_many(kind, &unheld).await?
+        };
+        let stored: HashMap<Hash, Option<Bytes>> = unheld.into_iter().zip(read).collect();
+        let mut rows = self.lock();
+        let mut won = Vec::with_capacity(swaps.len());
+        for s in swaps {
+            let now = match rows.get(kind).and_then(|m| m.get(&s.key)) {
+                Some(v) => Some(v.clone()),
+                None => stored.get(&s.key).cloned().flatten(),
+            };
+            let take = now == s.expected;
+            if take {
+                keep_in(&mut rows, kind, &s.key, s.new.clone());
+            }
+            won.push(take);
+        }
+        Ok(won)
+    }
+
     async fn put_derived_many(&self, rows: &[DerivedRow]) -> Result<()> {
         for r in rows {
             self.keep(&r.kind, &r.key, r.value.clone());
@@ -701,6 +733,67 @@ mod tests {
             Some(kept[0].clone())
         );
         budget.stop();
+    }
+
+    /// A batch of swaps lands in the held rows, each decided as
+    /// `cas_derived` decides one, and the store underneath is not written;
+    /// a key given twice is refused.
+    #[tokio::test]
+    async fn a_batch_of_swaps_is_held() {
+        let meta = Arc::new(MemoryMetaStore::new());
+        meta.put_derived("k", &key(1), Bytes::from_static(b"stored"))
+            .await
+            .unwrap();
+        let dry = DryRunMeta::new(meta.clone());
+        dry.put_derived("k", &key(2), Bytes::from_static(b"held"))
+            .await
+            .unwrap();
+        let swap = |k: u8, e: Option<&'static [u8]>, n: &'static [u8]| DerivedSwap {
+            key: key(k),
+            expected: e.map(Bytes::from_static),
+            new: Bytes::from_static(n),
+        };
+        let won = dry
+            .cas_derived_many(
+                "k",
+                &[
+                    swap(1, Some(b"stored"), b"1"),
+                    swap(2, Some(b"held"), b"2"),
+                    swap(3, None, b"3"),
+                    swap(4, Some(b"x"), b"4"),
+                    swap(5, None, b"5"),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(won, [true, true, true, false, true]);
+        // From the stored row or from a held one: a stale expectation loses.
+        let won = dry
+            .cas_derived_many("k", &[swap(1, Some(b"stored"), b"x"), swap(3, None, b"x")])
+            .await
+            .unwrap();
+        assert_eq!(won, [false, false]);
+        let keys: Vec<Hash> = (1..=5).map(key).collect();
+        assert_eq!(
+            dry.get_derived_many("k", &keys).await.unwrap(),
+            vec![
+                Some(Bytes::from_static(b"1")),
+                Some(Bytes::from_static(b"2")),
+                Some(Bytes::from_static(b"3")),
+                None,
+                Some(Bytes::from_static(b"5")),
+            ]
+        );
+        assert_eq!(
+            meta.get_derived_many("k", &keys).await.unwrap(),
+            vec![Some(Bytes::from_static(b"stored")), None, None, None, None]
+        );
+        let twice = [swap(6, None, b"a"), swap(6, None, b"b")];
+        assert!(matches!(
+            dry.cas_derived_many("k", &twice).await,
+            Err(Error::Invalid(_))
+        ));
+        assert!(dry.get_derived("k", &key(6)).await.unwrap().is_none());
     }
 
     /// A blob the store underneath holds is not held again; one it lacks is.

@@ -366,7 +366,11 @@ nodes like stored ones (ADR 0069 section 4). The `gc-unreachable` report
 runs on a dry-run handle (`Repo::dry_run`): the stores are read as usual,
 and a `root_tree` row or node a derivation writes on the way is held in
 memory and dropped with the handle, so the report, which opens the
-metadata store read-only, stores nothing.
+metadata store read-only, stores nothing. The row store under the view is
+held the same way, with the same rows, and a blob the store already holds
+is not held again. What the report counts as reclaimable (rows, node
+sizes) it reads from the stores themselves: what the handle derived was
+never stored and frees nothing.
 
 `root_tree`, `generation`, `skiplist` and `last_merge-v1` are computed
 eagerly when a changeset is created and written with it in one call (ADR
