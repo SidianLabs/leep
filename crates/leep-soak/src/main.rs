@@ -350,6 +350,15 @@ async fn run(args: Args) -> Result<bool> {
             request_timeout: args.request_timeout,
         }));
         s.start().await?;
+        // A server for evidence must start, or every capture would read as
+        // a failed read: try one now, with its flags, and stop it.
+        let probe = s.fresh(out.join("evidence-probe-server.log"));
+        probe
+            .start()
+            .await
+            .context("a server with the evidence flags (ops::QUIET_FLAGS) did not start")?;
+        probe.stop(true).await;
+        let _ = std::fs::remove_file(out.join("evidence-probe-server.log"));
         base_url = s.url();
         server = Some(s);
         stores = Some(st);
@@ -774,12 +783,21 @@ async fn drive(
     };
     sh.final_step("final check");
     let limit = args.final_step_timeout;
+    let before = sh.violation_count();
     let fin = {
         let mut c = checker.lock().await;
         tokio::time::timeout(limit, c.tick(true)).await
     };
     match fin {
         Ok(Ok(())) => {}
+        // A check that did not complete checked nothing, so the run cannot
+        // pass. A violation rather than "incomplete": the swarm ran and its
+        // numbers stand, only the end state went unchecked. When the check
+        // stopped on a violation of its own, that one says it.
+        Ok(Err(e)) if sh.violation_count() == before => sh.violate(
+            "final_check",
+            format!("the final check did not complete ({e:?}); the end state is unchecked"),
+        ),
         Ok(Err(e)) => eprintln!("final check did not complete: {e:?}"),
         Err(_) => {
             // The check runs in this process; what it waits on is the server.

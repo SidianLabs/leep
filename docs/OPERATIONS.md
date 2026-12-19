@@ -4229,7 +4229,7 @@ history's depth.
 | `--max-blob-store-ratio`, `--auto-repack-max-age` | 0.9, 2m | Most `leep_blob_store_size_ratio` (blob store bytes over the bytes they hold) in the second half, after the server's first automatic delta repack (not judged if none ran): the repack keeps up (ADR 0101). The second is passed to the server so the repack runs within a short soak |
 | `--baseline`, `--max-regression` | none, 1.5 | Compare p99 and throughput with an earlier `report.json` |
 | `--no-fail-fast` | off | Keep running after the first violation: the agents go on, and so do the invariant rounds, each checking again |
-| `--final-step-timeout` | 20m | Longest each final step may run: the last check, verify, the final backup and its restore. Past it the step is killed, after two stack dumps a minute apart (`eu-stack` or `gdb`, when installed) and `pg_stat_activity` (on Postgres) go to `final-<step>-*`; the run fails with `final_step_timeout` |
+| `--final-step-timeout` | 20m | Longest each final step may run: the last check, verify, the final backup and its restore. Past it the step is killed, after `pg_stat_activity` (on Postgres) and two stack dumps a minute apart (`eu-stack` or `gdb`, when installed) go to `final-<step>-*`, in at most 5 minutes; the run fails with `final_step_timeout` |
 
 **Size `--think` to the machine.** Lands to one ref are replayed one after
 another in the server (in batches, ADR 0032), so a ref takes only as many lands
@@ -4290,10 +4290,12 @@ the step and how long it has taken.
 
 The Soak workflow fits the hosted runners' six hours: a 355-minute job,
 the build bounded at 40 minutes, and a plan step that budgets five final
-steps of `--final-step-timeout` 20m, evidence 10 minutes, setup and a
-margin. That leaves the swarm at most 188 minutes; a longer `duration` is
-shortened to it with a warning, and one that is not of the form `2h`,
-`45m`, `90s` or `1h30m` is refused.
+steps of `--final-step-timeout` 20m plus up to 5 minutes each for the
+stack dumps and `pg_stat_activity` of one that runs out, evidence 10
+minutes, setup and a margin. That leaves the swarm at most 163 minutes; a
+longer `duration` is shortened to it with a warning, and one that is not
+of the form `2h`, `45m`, `90s` or `1h30m` (up to four digits a unit) is
+refused.
 
 `summary.txt` is printed at the end and has the lines to read first:
 throughput (lands per second), client land latency (p50, p95, p99, max),
@@ -4323,6 +4325,7 @@ What fails a run, and what to do:
 | `threshold_land_p99`, `threshold_rss_slope`, `threshold_held_growth`, `threshold_rss_ceiling`, `baseline_regression` | A bound on latency, memory growth, memory at the end or a baseline was exceeded |
 | `policy`, `land_rejected`, `release` | Signing and review did not behave: an unsigned or unreviewed land was accepted, or a good one refused |
 | `verify` | `leep-server verify --full --rehash` over the stores after the swarm stopped found a problem: the message names the first ones. Run it by hand on the kept data (see Verify and repair) |
+| `final_check` | The final check, with the swarm stopped, ended without completing and without a violation of its own: the end state is unchecked, so the run does not pass |
 | `final_step_timeout` | A final step ran past `--final-step-timeout` and was killed. Read the `final-*` stack dumps for where it waited (for the final check, which runs in the harness, they are of the server), and `final-*-pg_stat_activity.json` for what the database was doing |
 
 **A missing tree.** When a violation names `tree <hash>` (an answer the
@@ -4340,14 +4343,17 @@ Postgres, its lines in `gc.log`); and, from the changeset of the request
 back along first parents to one whose root tree is stored, whether a fresh
 server's listing of each directory on the file's path names the tree.
 
-The fresh servers run with every background worker off (`--indexing off`,
-`--warm-blame-paths 0`, `--background-repack off`,
+The fresh servers run with every background worker off (`--no-migrate`,
+`--indexing off`, `--warm-blame-paths 0`, `--background-repack off`,
 `--background-repack-fence 3650d`, `--auto-repack off`,
 `--auto-compact off`, `--search-retention off`, `--derived-segments off`),
-so they do not change the stores under the run. Two writes remain, as on
-any server start or read: the start's sweep of what a killed pack write
-left, under the store's repack lock (the fence keeps every retired pack),
-and an index row a read derives on demand, written only if new. They log
+so they do not change what the run tests. leep-soak starts one with these
+flags at setup and stops if it does not start. Three writes remain, which
+no flag turns off and which the run's own server makes as well: the
+start's sweep of what a killed pack write left, under the store's repack
+lock (the fence keeps every retired pack); an index row a read derives on
+demand, written only if new; and the session task's conditional sweeps of
+expired sessions, notes and events in the coordination tables. They log
 to `evidence-tree-<hash12>-server-<n>.log`.
 
 The capture's `facts` and `verdict`:
@@ -4355,9 +4361,9 @@ The capture's `facts` and `verdict`:
 | Verdict | Needs |
 |---|---|
 | read outside its scope, no data lost | a fresh server reads it, and the tree is stored or the walk found a stored root it derives below (a lazily created tree is never stored, so its absence alone is no loss) |
-| gc deleted live data | not stored, gc condemned or doomed it (`blob-condemned-v1`, `blob-doom-v1`, or a `gc.log` line saying so), and it is still needed: a fresh listing names it, or a fresh server fails the read too |
-| data missing, not by gc as far as the run shows | not stored, a fresh server fails the read, and gc has no row about it and no `gc.log` line naming it |
-| unclassified | anything else |
+| gc deleted live data | known not stored (the blob read answered 404), gc condemned or doomed it (a `blob-condemned-v1` or `blob-doom-v1` row: gc prints counts, never a hash, so no `gc.log` line can say it), and it is still needed: a fresh listing names it, or a fresh server fails the read too |
+| data missing, not by gc as far as the run shows | known not stored, a fresh server fails the read, and gc has no row about it and no `gc.log` line naming it other than to say it could not be read (one with "not found" or "missing") |
+| unclassified | anything else, including when a fresh server did not start or a read got no answer (the facts' `unknown` says which) |
 
 A seed replays the workload plan, not the interleaving of threads and
 processes, so a failure usually, but not always, reproduces. Server logs are

@@ -65,14 +65,17 @@ jobs:
           # Job budget, minutes: build 40 (the build step's own limit), then
           # the Soak step: setup 5, the swarm, --max-overrun 2, five final
           # steps (final check, verify, backup, restore, verify of the
-          # restore) of up to 20 each, evidence 10; margin 10. The swarm
-          # gets the rest; a longer request is shortened, with a warning.
-          job=355 build=40 margin=10 setup=5 overrun=2 final_step=20 steps=5 evidence=10
+          # restore) of up to 20 each plus up to 5 each for the stack dumps
+          # and pg_stat_activity of one that runs out (HUNG_EVIDENCE_LIMIT),
+          # evidence 10; margin 10. The swarm gets the rest; a longer
+          # request is shortened, with a warning.
+          job=355 build=40 margin=10 setup=5 overrun=2 final_step=20 dumps=5 steps=5 evidence=10
           soak=$(( job - build - margin ))
-          max=$(( soak - setup - overrun - steps * final_step - evidence ))
+          max=$(( soak - setup - overrun - steps * (final_step + dumps) - evidence ))
           d="$DURATION"
-          # 90s, 45m, 2h, 1h30m; nothing else.
-          if ! [[ "$d" =~ ^(([0-9]+)h)?(([0-9]+)m)?(([0-9]+)s)?$ ]] || [ -z "$d" ]; then
+          # 90s, 45m, 2h, 1h30m; nothing else, and at most four digits a
+          # unit, so the arithmetic cannot wrap.
+          if ! [[ "$d" =~ ^(([0-9]{1,4})h)?(([0-9]{1,4})m)?(([0-9]{1,4})s)?$ ]] || [ -z "$d" ]; then
             echo "::error::duration $d: use h, m and s, as in 2h, 45m or 1h30m"
             exit 1
           fi

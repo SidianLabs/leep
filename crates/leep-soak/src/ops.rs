@@ -100,7 +100,8 @@ pub struct ServerConfig {
 /// removes no retired pack; it still clears what a killed pack write left,
 /// under the store's repack lock, as any restart does. Reads still derive
 /// a missing index row on demand (written only if new, as any read does).
-pub const QUIET_FLAGS: [&str; 16] = [
+pub const QUIET_FLAGS: [&str; 17] = [
+    "--no-migrate",
     "--indexing",
     "off",
     "--warm-blame-paths",
@@ -714,20 +715,56 @@ pub async fn run_bounded(
     }
 }
 
+/// Most [`hung_evidence`] takes; the workflow's budget counts it per step.
+pub const HUNG_EVIDENCE_LIMIT: Duration = Duration::from_secs(300);
+
 /// Two stack dumps of `pid` a minute apart, and `pg_stat_activity`, into
-/// the out directory; the names of the files written.
+/// the out directory, within [`HUNG_EVIDENCE_LIMIT`]; the names of the
+/// files written (each is written as soon as it is taken).
 pub(crate) async fn hung_evidence(
     pid: Option<u32>,
     what: &str,
     stores: &Stores,
     out: &Path,
 ) -> Vec<String> {
+    let saved = std::sync::Mutex::new(Vec::new());
+    let all = hung_evidence_into(pid, what, stores, out, &saved);
+    if tokio::time::timeout(HUNG_EVIDENCE_LIMIT, all)
+        .await
+        .is_err()
+    {
+        eprintln!("saving what {what} is doing took over {HUNG_EVIDENCE_LIMIT:?}; going on");
+    }
+    saved.into_inner().unwrap()
+}
+
+async fn hung_evidence_into(
+    pid: Option<u32>,
+    what: &str,
+    stores: &Stores,
+    out: &Path,
+    saved: &std::sync::Mutex<Vec<String>>,
+) {
     let slug: String = what
         .trim_start_matches("final ")
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let mut saved = Vec::new();
+    // The database first: it is quick, and the bound may cut the dumps.
+    if stores.meta.starts_with("postgres") {
+        let name = format!("final-{slug}-pg_stat_activity.json");
+        let rows = crate::pg::activity(&stores.meta)
+            .await
+            .unwrap_or_else(|e| serde_json::json!({ "error": format!("{e:#}") }));
+        if std::fs::write(
+            out.join(&name),
+            serde_json::to_string_pretty(&rows).unwrap_or_default(),
+        )
+        .is_ok()
+        {
+            saved.lock().unwrap().push(name);
+        }
+    }
     let tool = ["eu-stack", "gdb"].into_iter().find(|t| on_path(t));
     for n in 1..=2 {
         if n == 2 {
@@ -756,27 +793,12 @@ pub(crate) async fn hung_evidence(
         };
         let name = format!("final-{slug}-stack-{n}.txt");
         if std::fs::write(out.join(&name), text).is_ok() {
-            saved.push(name);
+            saved.lock().unwrap().push(name);
         }
     }
     if tool.is_none() {
         eprintln!("neither eu-stack nor gdb is installed: no stack dumps of {what}");
     }
-    if stores.meta.starts_with("postgres") {
-        let name = format!("final-{slug}-pg_stat_activity.json");
-        let rows = crate::pg::activity(&stores.meta)
-            .await
-            .unwrap_or_else(|e| serde_json::json!({ "error": format!("{e:#}") }));
-        if std::fs::write(
-            out.join(&name),
-            serde_json::to_string_pretty(&rows).unwrap_or_default(),
-        )
-        .is_ok()
-        {
-            saved.push(name);
-        }
-    }
-    saved
 }
 
 fn on_path(tool: &str) -> bool {
