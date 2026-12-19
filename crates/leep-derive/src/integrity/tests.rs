@@ -1908,3 +1908,187 @@ async fn upgrade_plans_count_only_where_a_decision_needs_it() {
     assert!(filter.rows_estimated);
     assert_eq!(p.to_derive(), ["history-tree-v4", "log-filter-v1"]);
 }
+
+// --- tree filter rows in history order -----------------------------------
+
+const TREE_ROW_KINDS: [&str; 2] = ["tree-trigrams-keyframe-v2", "tree-trigrams-v2"];
+
+/// Run only the history-order pass, only the key-order scan, both, or
+/// neither, in this thread.
+fn tree_row_passes(history_order: bool, key_order: bool) {
+    super::tree_rows::PASSES.with(|p| p.set((history_order, key_order)));
+}
+
+/// The kind of `key`'s tree filter row, which must have one.
+async fn tree_row_kind(meta: &MemoryMetaStore, key: &Hash) -> &'static str {
+    for kind in TREE_ROW_KINDS {
+        if meta.get_derived(kind, key).await.unwrap().is_some() {
+            return kind;
+        }
+    }
+    panic!("{key} has no tree filter row")
+}
+
+async fn dir_of(r: &Repo, tree: Hash, name: &str) -> Hash {
+    let node = r.read_tree(tree).await.unwrap();
+    match node.entries.get(name) {
+        Some(leep_core::TreeEntry::Dir { tree }) => *tree,
+        other => panic!("{name} is not a directory: {other:?}"),
+    }
+}
+
+fn mismatch_of<'a>(r: &'a VerifyReport, key: &Hash) -> Vec<&'a Problem> {
+    let hex = key.to_hex();
+    (r.problems.iter())
+        .filter(|p| p.code == "derived_mismatch" && p.key.as_deref() == Some(hex.as_str()))
+        .collect()
+}
+
+/// A damaged row of a tree a changeset reaches is found by the
+/// history-order pass alone, reported once with both passes, and
+/// repaired by either repair pass; a dry run writes nothing.
+#[tokio::test]
+async fn a_damaged_tree_row_a_changeset_reaches_is_found_in_history_order() {
+    let w = world().await;
+    let root = w.repo.root_tree(w.tip()).await.unwrap();
+    let d = dir_of(&w.repo, root, "d").await;
+    let kind = tree_row_kind(&w.meta, &d).await;
+    put_row(&w, kind, &d, vec![2]).await;
+
+    tree_row_passes(false, false);
+    let r = run_verify(&w, &full()).await;
+    assert!(mismatch_of(&r, &d).is_empty(), "no pass, no finding");
+    tree_row_passes(true, false);
+    let r = run_verify(&w, &full()).await;
+    assert_eq!(mismatch_of(&r, &d).len(), 1, "{:#?}", r.problems);
+    assert!(r.derived[kind].in_history_order > 0);
+    tree_row_passes(true, true);
+    let r = run_verify(&w, &full()).await;
+    assert_eq!(mismatch_of(&r, &d).len(), 1, "{:#?}", r.problems);
+    assert_eq!(r.problems.len(), 1, "{:#?}", r.problems);
+
+    for (history_order, key_order) in [(true, false), (false, true)] {
+        tree_row_passes(history_order, key_order);
+        let before = snapshot(&w).await;
+        let dry = rederive_kinds(&w, &[kind], true).await;
+        assert_eq!(dry.kind_reports[kind].overwritten, 1, "{dry:?}");
+        assert_eq!(snapshot(&w).await, before, "a dry run writes nothing");
+        let fixed = rederive_kinds(&w, &[kind], false).await;
+        assert_eq!(fixed.kind_reports[kind].overwritten, 1, "{fixed:?}");
+        tree_row_passes(true, true);
+        assert_clean(&w).await;
+        put_row(&w, kind, &d, vec![2]).await;
+    }
+}
+
+/// A damaged row of a tree no changeset reaches (its changeset was
+/// removed) is not the history-order pass's: the key-order scan finds it,
+/// and repair rewrites it.
+#[tokio::test]
+async fn a_damaged_tree_row_no_changeset_reaches_is_found_in_key_order() {
+    let w = world().await;
+    let lost = commit(&w.repo, &[w.tip()], &[("u/only.txt", Some(b"unreached\n"))]).await;
+    w.repo.derive_search(lost).await.unwrap();
+    let u = dir_of(&w.repo, w.repo.root_tree(lost).await.unwrap(), "u").await;
+    assert!(w.meta.remove_changeset(&lost));
+    let kind = tree_row_kind(&w.meta, &u).await;
+    put_row(&w, kind, &u, vec![2]).await;
+
+    tree_row_passes(true, false);
+    let r = run_verify(&w, &full()).await;
+    assert!(mismatch_of(&r, &u).is_empty(), "{:#?}", r.problems);
+    tree_row_passes(true, true);
+    let r = run_verify(&w, &full()).await;
+    assert_eq!(mismatch_of(&r, &u).len(), 1, "{:#?}", r.problems);
+
+    let before = snapshot(&w).await;
+    let dry = rederive_kinds(&w, &[kind], true).await;
+    assert!(dry.kind_reports[kind].overwritten >= 1, "{dry:?}");
+    assert_eq!(snapshot(&w).await, before, "a dry run writes nothing");
+    let fixed = rederive_kinds(&w, &[kind], false).await;
+    assert!(fixed.kind_reports[kind].overwritten >= 1, "{fixed:?}");
+    assert_ne!(row(&w, kind, &u).await, Bytes::from(vec![2]));
+}
+
+/// A root whose recompute fails in the history-order pass (a node below
+/// it is gone) leaves its rows to the key-order scan: a damaged row the
+/// failed recompute had computed, and no other root compared, is still
+/// reported, and the gone node is reported by the tree check.
+#[tokio::test]
+async fn rows_of_a_tree_whose_recompute_fails_are_left_to_the_key_order_scan() {
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let meta = Arc::new(MemoryMetaStore::new());
+    let r = Repo::new(blobs.clone(), meta.clone());
+    let c1 = commit(
+        &r,
+        &[],
+        &[("a/f.txt", Some(b"one\n")), ("z/g.txt", Some(b"zed\n"))],
+    )
+    .await;
+    r.derive_search(c1).await.unwrap();
+    let c2 = commit(&r, &[c1], &[("a/f.txt", Some(b"two\n"))]).await;
+    r.derive_search(c2).await.unwrap();
+    assert!(meta.cas_ref("main", None, Some(c2)).await.unwrap());
+    let root1 = r.root_tree(c1).await.unwrap();
+    let a1 = dir_of(&r, root1, "a").await;
+    let z = dir_of(&r, root1, "z").await;
+    // `a` sorts before `z`: c1's `a` is computed, then its root fails.
+    blobs.delete(&z).await.unwrap();
+    let kind = tree_row_kind(&meta, &a1).await;
+    meta.put_derived(kind, &a1, Bytes::from(vec![2]))
+        .await
+        .unwrap();
+
+    let fresh = Repo::new(blobs.clone(), meta.clone());
+    tree_row_passes(true, false);
+    let report = verify(&fresh, &full(), &Quiet).await.unwrap();
+    assert!(
+        mismatch_of(&report, &a1).is_empty(),
+        "{:#?}",
+        report.problems
+    );
+    tree_row_passes(true, true);
+    let report = verify(&fresh, &full(), &Quiet).await.unwrap();
+    assert_eq!(mismatch_of(&report, &a1).len(), 1, "{:#?}", report.problems);
+    let z_hex = z.to_hex();
+    assert!(
+        (report.problems.iter())
+            .any(|p| p.code == "missing_tree" && p.key.as_deref() == Some(z_hex.as_str())),
+        "why the roots' rows were not checked: {:#?}",
+        report.problems
+    );
+    let skipped: u64 = TREE_ROW_KINDS
+        .iter()
+        .map(|k| report.derived[*k].skipped)
+        .sum();
+    assert!(
+        skipped >= 2,
+        "both roots' rows are skipped as unrecomputable: {report:#?}"
+    );
+}
+
+/// The history-order pass and the key-order scan together compare every
+/// tree filter row exactly once, per kind: the skip set holds exactly the
+/// keys the first pass compared, keyframes and patches apart.
+#[tokio::test]
+async fn every_tree_row_is_compared_once_per_kind() {
+    let w = world().await;
+    for (history_order, key_order) in [(true, true), (false, true)] {
+        tree_row_passes(history_order, key_order);
+        let r = run_verify(&w, &full()).await;
+        assert!(r.ok(), "{:#?}", r.problems);
+        for kind in TREE_ROW_KINDS {
+            let rows = rows_of(&w, kind).await.len() as u64;
+            let s = &r.derived[kind];
+            assert_eq!(s.checked, rows, "{kind}: {s:?}");
+            if history_order {
+                assert_eq!(
+                    s.in_history_order, rows,
+                    "every row is reachable: {kind}: {s:?}"
+                );
+            } else {
+                assert_eq!(s.in_history_order, 0, "{kind}: {s:?}");
+            }
+        }
+    }
+}

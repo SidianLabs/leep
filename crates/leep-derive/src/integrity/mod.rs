@@ -9,6 +9,7 @@ pub(crate) mod problems;
 pub mod repair;
 pub(crate) mod rows;
 mod shadow;
+mod tree_rows;
 pub mod upgrade;
 pub mod verify;
 mod walk;

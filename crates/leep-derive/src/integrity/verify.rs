@@ -39,6 +39,7 @@ use super::kinds::{self, KindClass, BLAME_KIND};
 use super::problems::{damage_of, recoverable, Damage, Problem, ProblemLog, Progress, Ticker};
 use super::rows::{describe, expected_blob_row, recompute, RowScan, PAGE};
 use super::shadow::{ShadowBlobs, ShadowMeta};
+use super::tree_rows::OrderedTreeRows;
 use super::walk::{HistoryWalk, Unreadable, Visitor};
 use crate::blame::{cache_key, CachedBlame};
 use crate::derived::history_pack::{
@@ -119,11 +120,17 @@ pub struct Stats {
     /// long lazy history costs.
     pub lazy_derivations: u64,
     pub lazy_climb_scanned: u64,
+    /// Tree nodes read to recompute tree filter rows, and times the row
+    /// memo was emptied: what `--full` costs on a long history.
+    pub tree_row_frames: u64,
+    pub tree_row_memo_clears: u64,
     pub blobs_checked: u64,
     pub blobs_rehashed: u64,
     pub bytes_rehashed: u64,
     pub reflog_entries: u64,
     pub reflog_refs_without_entries: u64,
+    /// Wall time per phase, in the order the progress lines name them.
+    pub phase_millis: BTreeMap<&'static str, u64>,
 }
 
 /// What was found for one derived kind.
@@ -145,6 +152,12 @@ pub struct KindStats {
     /// stored (ADR 0109): counted in `mismatched` too when the tree is in
     /// the search window, else left alone (readers take them as no filter).
     pub stale_patches: u64,
+    /// Tree filter rows compared in history order, root by root, before
+    /// the key-order scan.
+    pub in_history_order: u64,
+    /// Wall time spent checking this kind's rows, to tell which kind a
+    /// slow verify spends it on.
+    pub millis: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -345,6 +358,8 @@ pub async fn verify(
         live: super::LazyLive::default(),
         current_ref: None,
         visited_trees: HashSet::new(),
+        walk_roots: Vec::new(),
+        blame_credits: HashSet::new(),
         visited_blobs: HashSet::new(),
         visited_hnodes: HashSet::new(),
         damaged_hnodes: HashSet::new(),
@@ -352,6 +367,7 @@ pub async fn verify(
         pending: Vec::new(),
         ticker: Ticker::new(Duration::from_secs(5)),
         phase: "starting",
+        phase_started: Instant::now(),
     };
     let refs = v.run().await?;
     let relaxed = std::sync::atomic::Ordering::Relaxed;
@@ -407,6 +423,12 @@ struct Verifier<'a> {
     live: super::LazyLive,
     current_ref: Option<String>,
     visited_trees: HashSet<Hash>,
+    /// Each changeset whose root tree the walk reached first, in walk
+    /// order, newest first along each line: tree rows are checked in this
+    /// order, where the next root shares most of its rows with the last.
+    walk_roots: Vec<(ChangesetId, Hash)>,
+    /// Changesets a blame row credits that were read and found readable.
+    blame_credits: HashSet<ChangesetId>,
     visited_blobs: HashSet<Hash>,
     visited_hnodes: HashSet<NodeRef>,
     damaged_hnodes: HashSet<NodeRef>,
@@ -416,6 +438,7 @@ struct Verifier<'a> {
     pending: Vec<BlobRef>,
     ticker: Ticker,
     phase: &'static str,
+    phase_started: Instant,
 }
 
 impl Verifier<'_> {
@@ -436,6 +459,9 @@ impl Verifier<'_> {
     }
 
     fn phase(&mut self, name: &'static str) {
+        let took = self.phase_started.elapsed().as_millis() as u64;
+        *self.stats.phase_millis.entry(self.phase).or_default() += took;
+        self.phase_started = Instant::now();
         self.phase = name;
         self.progress.info(&format!("verify: {name}"));
     }
@@ -514,32 +540,46 @@ impl Verifier<'_> {
         self.phase("derived rows keyed by content");
         // Keyframes first: a patch is checked against its keyframe.
         if self.has(BLOB_KEYFRAMES) {
+            let t = Instant::now();
             self.scan_blob_trigrams(BLOB_KEYFRAMES).await?;
+            self.kstats(BLOB_KEYFRAMES).millis += t.elapsed().as_millis() as u64;
         }
         if self.has(BLOB_TRIGRAMS) {
+            let t = Instant::now();
             self.scan_blob_trigrams(BLOB_TRIGRAMS).await?;
+            self.kstats(BLOB_TRIGRAMS).millis += t.elapsed().as_millis() as u64;
             // Searches still read the rows an older server wrote where a
             // blob has no v2 row: whole rows, checked byte for byte.
+            let t = Instant::now();
             self.scan_blob_trigrams(RETIRED_BLOB_KIND).await?;
+            self.kstats(RETIRED_BLOB_KIND).millis += t.elapsed().as_millis() as u64;
         }
-        // Keyframes first: a patch is checked against its keyframe.
-        if self.has(TREE_KEYFRAMES) {
-            self.scan_tree_trigrams(TREE_KEYFRAMES).await?;
-        }
-        if self.has(TREE_TRIGRAMS) {
-            self.scan_tree_trigrams(TREE_TRIGRAMS).await?;
+        let tree_kinds: Vec<&'static str> = [TREE_KEYFRAMES, TREE_TRIGRAMS]
+            .into_iter()
+            .filter(|k| self.has(k))
+            .collect();
+        if !tree_kinds.is_empty() {
+            self.scan_tree_trigrams(&tree_kinds).await?;
         }
         if self.has(kinds::HISTORY_NODE) {
+            let t = Instant::now();
             self.scan_history_nodes().await?;
+            self.kstats(kinds::HISTORY_NODE).millis += t.elapsed().as_millis() as u64;
         }
         if self.has(GIT_BLOB_KIND) {
+            let t = Instant::now();
             self.scan_git_blobs().await?;
+            self.kstats(GIT_BLOB_KIND).millis += t.elapsed().as_millis() as u64;
         }
         if self.has(GIT_TREE_KIND) {
+            let t = Instant::now();
             self.scan_git_trees().await?;
+            self.kstats(GIT_TREE_KIND).millis += t.elapsed().as_millis() as u64;
         }
         if self.has(GIT_OID_KIND) {
+            let t = Instant::now();
             self.scan_git_oids().await?;
+            self.kstats(GIT_OID_KIND).millis += t.elapsed().as_millis() as u64;
         }
         self.phase("attestations and bookkeeping rows");
         self.scan_attestations().await?;
@@ -556,10 +596,13 @@ impl Verifier<'_> {
         }
         if self.has(BLAME_KIND) {
             self.phase("blame");
+            let t = Instant::now();
             self.check_blame(&selected).await?;
+            self.kstats(BLAME_KIND).millis += t.elapsed().as_millis() as u64;
         }
         self.phase("ref log");
         self.check_reflog(&all_refs).await?;
+        self.phase("done");
         if sampling {
             self.notes.push(format!(
                 "sample mode: about {} changesets and {} rows per kind were recomputed; \
@@ -661,6 +704,9 @@ impl Verifier<'_> {
             }
             Err(e) => return Err(e),
         };
+        if !self.visited_trees.contains(&root) {
+            self.walk_roots.push((id, root));
+        }
         let mut stack = vec![(root, String::new())];
         while let Some((tree, dir)) = stack.pop() {
             if !self.visited_trees.insert(tree) {
@@ -1036,52 +1082,150 @@ impl Verifier<'_> {
     }
 
     /// A filter row is checked for the filter it stands for, not its
-    /// bytes: a patch depends on the predecessor it was derived after (ADR
-    /// 0094). A keyframe must be whole.
-    async fn scan_tree_trigrams(&mut self, kind: &'static str) -> Result<()> {
+    /// bytes: a patch against the keyframe stored for it (ADR 0094), read
+    /// from the store, so no check depends on another's outcome. A keyframe
+    /// must be whole.
+    ///
+    /// Recomputing a row recomputes the rows below it that the memo lacks.
+    /// In key order the next row is of an unrelated tree, so each row cost
+    /// most of a tree. With `--full` the rows of the trees the walk
+    /// reached are checked first, root by root in walk order, each node
+    /// once for all `kinds` and under its changeset
+    /// ([`OrderedTreeRows`]); the key-order scan of each kind after it
+    /// checks only the rest (trees no changeset reaches, nodes whose tree
+    /// could not be recomputed).
+    async fn scan_tree_trigrams(&mut self, kinds: &[&'static str]) -> Result<()> {
         let meta = self.repo.meta().clone();
-        let mut scan = RowScan::of(self.repo, kind, self.opts.full, self.opts.sample).await?;
-        let mut memo = TreeRowMemo::new();
-        while let Some(page) = scan.next(&*meta).await? {
-            for (key, value) in page {
-                // Keyed by a tree, not a changeset: a node the caches lost
-                // is not derived again, and the row is skipped as gone.
-                let recompute = self.shadow.recompute_tree_row(key, &mut memo);
-                let expected = match Repo::under_no_changeset(recompute).await {
-                    Ok(v) => v,
-                    Err(e) if recoverable(&e) => {
-                        // The node may have been collected, or is damaged and
-                        // reported by the tree check if any changeset reaches it.
-                        self.kstats(kind).skipped += 1;
+        let mut ordered = OrderedTreeRows::new(self.repo);
+        let mut rows_ticker = Ticker::new(Duration::from_secs(30));
+        if self.opts.full && super::tree_rows::passes().0 {
+            self.phase("tree filter rows in history order");
+            let roots = std::mem::take(&mut self.walk_roots);
+            for chunk in roots.chunks(PAGE) {
+                // Rows derive from a root down: a root with no row of
+                // either kind has none below it worth a walk.
+                let hashes: Vec<Hash> = chunk.iter().map(|(_, root)| *root).collect();
+                let keyframes = meta.get_derived_many(TREE_KEYFRAMES, &hashes).await?;
+                let patches = meta.get_derived_many(TREE_TRIGRAMS, &hashes).await?;
+                for (i, &(id, root)) in chunk.iter().enumerate() {
+                    if keyframes[i].is_none() && patches[i].is_none() {
                         continue;
                     }
-                    Err(e) => return Err(e),
-                };
-                self.shadow_blobs.clear();
-                let same = if kind == TREE_KEYFRAMES {
-                    same_keyframe(&value, &expected)
-                } else {
-                    match self.repo.same_filter_unless_gone(&value, &expected).await? {
-                        Some(same) => same,
-                        // A patch on a keyframe no longer stored: readers
-                        // take it as no filter. Wrong where a search may
-                        // still want it; else what keyframe expiry left.
-                        None => {
-                            self.kstats(kind).stale_patches += 1;
-                            if !self.live.live(self.repo, &key).await? {
-                                continue;
+                    let fresh = match ordered.below(&self.shadow, id, root).await {
+                        Ok(fresh) => fresh,
+                        // Left to the key-order scan, which says why.
+                        Err(e) if recoverable(&e) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    self.shadow_blobs.clear();
+                    let keys: Vec<Hash> = fresh.iter().map(|(key, _)| *key).collect();
+                    for &kind in kinds {
+                        let t = Instant::now();
+                        let values = meta.get_derived_many(kind, &keys).await?;
+                        for ((key, expected), value) in fresh.iter().zip(values) {
+                            if let Some(value) = value {
+                                ordered.compared(kind, *key);
+                                self.check_tree_row(kind, *key, value, expected.clone())
+                                    .await?;
                             }
-                            false
                         }
+                        self.kstats(kind).millis += t.elapsed().as_millis() as u64;
                     }
-                };
-                self.kstats(kind).checked += 1;
-                if !same {
-                    self.row_mismatch(kind, &key, &value, &expected);
-                    self.shadow_meta.set(kind, &key, expected);
+                    self.tick();
+                    if rows_ticker.due() {
+                        self.tree_row_progress(&ordered.memo);
+                    }
                 }
             }
-            self.tick();
+            self.walk_roots = roots;
+            self.phase("derived rows keyed by content");
+        }
+        for &kind in kinds {
+            if !super::tree_rows::passes().1 {
+                break;
+            }
+            let t = Instant::now();
+            let mut scan = RowScan::of(self.repo, kind, self.opts.full, self.opts.sample).await?;
+            while let Some(page) = scan.next(&*meta).await? {
+                for (key, value) in page {
+                    if ordered.was_compared(kind, &key) {
+                        continue;
+                    }
+                    // Keyed by a tree, not a changeset: a node the caches
+                    // lost is not derived again, and the row is skipped as
+                    // gone.
+                    let recompute = self.shadow.recompute_tree_row(key, &mut ordered.memo);
+                    let expected = match Repo::under_no_changeset(recompute).await {
+                        Ok(v) => v,
+                        Err(e) if recoverable(&e) => {
+                            // The node may have been collected, or is damaged
+                            // and reported by the tree check if any changeset
+                            // reaches it.
+                            self.kstats(kind).skipped += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    self.shadow_blobs.clear();
+                    self.check_tree_row(kind, key, value, expected).await?;
+                }
+                self.tick();
+                if rows_ticker.due() {
+                    self.tree_row_progress(&ordered.memo);
+                }
+            }
+            self.kstats(kind).millis += t.elapsed().as_millis() as u64;
+        }
+        for &kind in kinds {
+            self.kstats(kind).in_history_order += ordered.compared_len(kind) as u64;
+        }
+        self.stats.tree_row_frames += ordered.memo.frames;
+        self.stats.tree_row_memo_clears += ordered.memo.clears();
+        Ok(())
+    }
+
+    fn tree_row_progress(&mut self, memo: &TreeRowMemo) {
+        let checked: u64 = [TREE_KEYFRAMES, TREE_TRIGRAMS]
+            .iter()
+            .map(|k| self.kstats(k).checked)
+            .sum();
+        self.progress.info(&format!(
+            "verify: tree filter rows: {checked} checked, {} tree nodes read, {} memo clears",
+            memo.frames,
+            memo.clears(),
+        ));
+    }
+
+    /// The tree filter row `value` of `key` against `expected`, the whole
+    /// row recomputed.
+    async fn check_tree_row(
+        &mut self,
+        kind: &'static str,
+        key: Hash,
+        value: Bytes,
+        expected: Bytes,
+    ) -> Result<()> {
+        let same = if kind == TREE_KEYFRAMES {
+            same_keyframe(&value, &expected)
+        } else {
+            match self.repo.same_filter_unless_gone(&value, &expected).await? {
+                Some(same) => same,
+                // A patch on a keyframe no longer stored: readers
+                // take it as no filter. Wrong where a search may
+                // still want it; else what keyframe expiry left.
+                None => {
+                    self.kstats(kind).stale_patches += 1;
+                    if !self.live.live(self.repo, &key).await? {
+                        return Ok(());
+                    }
+                    false
+                }
+            }
+        };
+        self.kstats(kind).checked += 1;
+        if !same {
+            self.row_mismatch(kind, &key, &value, &expected);
+            self.shadow_meta.set(kind, &key, expected);
         }
         Ok(())
     }
@@ -2062,10 +2206,54 @@ impl Verifier<'_> {
 
     // --- blame --------------------------------------------------------------
 
+    /// The blame rows of the refs' tips. A row names its path, not its
+    /// changeset; its key is of both, so a row is matched to a tip by
+    /// hashing each tip with its path. Scanning the rows, not every file of
+    /// every tip, keeps the phase about the rows: listing 3,000 files of
+    /// 173 tips for 62 rows took most of three minutes.
     async fn check_blame(&mut self, refs: &BTreeMap<String, ChangesetId>) -> Result<()> {
+        let kind = BLAME_KIND;
         let tips: HashSet<ChangesetId> = refs.values().copied().collect();
         let mut tips: Vec<_> = tips.into_iter().collect();
         tips.sort();
+        if !self.opts.full {
+            return self.sample_blame(tips).await;
+        }
+        let meta = self.repo.meta().clone();
+        let mut scan = RowScan::of(self.repo, kind, true, 0).await?;
+        while let Some(page) = scan.next(&*meta).await? {
+            for (key, stored) in page {
+                let path = match postcard::from_bytes::<CachedBlame>(&stored) {
+                    Ok((path, _)) => path,
+                    Err(e) => {
+                        self.kstats(kind).mismatched += 1;
+                        self.log.push(
+                            Problem::new(
+                                "derived",
+                                "derived_mismatch",
+                                format!("the blame row {key} does not decode: {e}"),
+                            )
+                            .kind(kind)
+                            .key(&key),
+                        );
+                        continue;
+                    }
+                };
+                // A row of a changeset no ref points at is not checked.
+                let Some(tip) = tips.iter().copied().find(|t| cache_key(*t, &path) == key) else {
+                    continue;
+                };
+                self.check_blame_row(tip, &path, key, stored).await?;
+                self.shadow_blobs.clear();
+            }
+            self.tick();
+        }
+        Ok(())
+    }
+
+    /// A sample of each tip's files, looked up a page per round trip:
+    /// rows of tips are too few among all blame rows to sample those.
+    async fn sample_blame(&mut self, tips: Vec<ChangesetId>) -> Result<()> {
         let budget = (self.opts.sample / 8).max(1);
         for tip in tips {
             let files = match self.shadow.list_files(tip, "").await {
@@ -2076,30 +2264,39 @@ impl Verifier<'_> {
                 }
                 Err(e) => return Err(e),
             };
-            let cut = if self.opts.full || files.len() <= budget {
+            let cut = if files.len() <= budget {
                 u64::MAX
             } else {
                 ((budget as u128 * u64::MAX as u128) / files.len() as u128) as u64
             };
-            for f in files {
-                if id_prefix(&Hash::of_blob(f.path.as_str().as_bytes())) > cut {
-                    continue;
+            let paths: Vec<RepoPath> = (files.into_iter())
+                .filter(|f| id_prefix(&Hash::of_blob(f.path.as_str().as_bytes())) <= cut)
+                .map(|f| f.path)
+                .collect();
+            for chunk in paths.chunks(PAGE) {
+                let keys: Vec<Hash> = chunk.iter().map(|p| cache_key(tip, p)).collect();
+                let rows = self.repo.meta().get_derived_many(BLAME_KIND, &keys).await?;
+                for ((path, key), stored) in chunk.iter().zip(keys).zip(rows) {
+                    match stored {
+                        Some(stored) => self.check_blame_row(tip, path, key, stored).await?,
+                        None => self.kstats(BLAME_KIND).missing += 1,
+                    }
                 }
-                self.check_blame_row(tip, &f.path).await?;
+                self.tick();
             }
             self.shadow_blobs.clear();
-            self.tick();
         }
         Ok(())
     }
 
-    async fn check_blame_row(&mut self, tip: ChangesetId, path: &RepoPath) -> Result<()> {
+    async fn check_blame_row(
+        &mut self,
+        tip: ChangesetId,
+        path: &RepoPath,
+        key: Hash,
+        stored: Bytes,
+    ) -> Result<()> {
         let kind = BLAME_KIND;
-        let key = cache_key(tip, path);
-        let Some(stored) = self.repo.meta().get_derived(kind, &key).await? else {
-            self.kstats(kind).missing += 1;
-            return Ok(());
-        };
         self.kstats(kind).checked += 1;
         let problem = |why: String| {
             Problem::new(
@@ -2144,24 +2341,24 @@ impl Verifier<'_> {
             }
         }
         if why.is_none() {
-            let mut seen = HashSet::new();
             for l in &cached.1 {
-                if seen.insert(l.changeset)
-                    && self
-                        .repo
-                        .meta()
-                        .get_changeset(&l.changeset)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_none()
-                {
+                // Rows of many tips credit the same changesets: each found
+                // readable is read once a run.
+                if self.blame_credits.contains(&l.changeset) {
+                    continue;
+                }
+                let readable = (self.repo.meta().get_changeset(&l.changeset).await)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if !readable {
                     why = Some(format!(
                         "it credits {}, which is not a readable changeset",
                         l.changeset
                     ));
                     break;
                 }
+                self.blame_credits.insert(l.changeset);
             }
         }
         if let Some(why) = why {
@@ -2314,7 +2511,9 @@ impl Visitor for Verifier<'_> {
                 if parent_broken {
                     self.kstats(kind).skipped += 1;
                 } else {
+                    let t = Instant::now();
                     self.check_changeset_kind(kind, id, cs).await?;
+                    self.kstats(kind).millis += t.elapsed().as_millis() as u64;
                 }
             }
         }
