@@ -66,11 +66,12 @@ const BUDGETS: &[Limit] = &[
     // Cold (a new process): the scan reads each copy's row, one call each as
     // no generation is cached, then one batched read of their originals'
     // rows. Warm, with 1,024 copies: the prefetch reads the window's rows in
-    // one call and the walk its originals' in one more (main: 19 calls, 2 of
-    // them rows); no changeset is read but those the land itself reads.
-    Limit::linear("land among copies", "cold meta calls", 38, 1),
+    // one call and the walk its originals' in one more (main before ADR 0129:
+    // 19 calls, 2 of them rows); no changeset is read but those the land
+    // itself reads. Both include the copy's squash-of-v1 read (ADR 0129).
+    Limit::linear("land among copies", "cold meta calls", 39, 1),
     Limit::linear("land among copies", "cold rebased-origin calls", 1, 1),
-    Limit::fixed("land among copies", "warm meta calls", 20),
+    Limit::fixed("land among copies", "warm meta calls", 21),
     Limit::fixed("land among copies", "warm rebased-origin calls", 3),
     Limit::fixed("land among copies", "warm changesets read", 4),
     // The first 100 entries of a log without a path (ADR 0030): changesets
