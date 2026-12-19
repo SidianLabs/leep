@@ -73,6 +73,11 @@ fn run(
     listing: BTreeMap<String, FileInfo>,
     force: bool,
 ) -> Result<Stats> {
+    // Only a forced checkout may clear a write that was cut off: anything
+    // else would take the mix of before and after for edits.
+    if !force {
+        ctx.refuse_overlaying()?;
+    }
     let resuming = ctx.wc.state.materializing == Some(target);
     let dirty: HashSet<String> = if force || resuming {
         let entries = status::status(&ctx.wc)?.entries;
@@ -203,6 +208,7 @@ fn run(
     ctx.wc.state.pick_in_progress = None;
     ctx.wc.state.resolving = None;
     ctx.wc.state.materializing = None;
+    ctx.wc.state.overlaying = None;
     ctx.wc.state.base = Some(target);
     Ok(stats)
 }

@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::path::Path;
 
 use leep_core::api::{Conflict, FileInfo, RebaseRequest, RebaseResponse};
 use leep_core::{ChangesetId, FileChange, FileKind, Hash, RepoPath};
@@ -17,7 +18,9 @@ use crate::commands::Ctx;
 use crate::error::{CliError, Result};
 use crate::markers::{relabel, Labels};
 use crate::materialize::{check_not_in_the_way, list_files, remove_file, write_file, Stats};
-use crate::state::{ConflictSide, ConflictSides, FileState, MergeState, PickState, SideFile};
+use crate::state::{
+    ConflictSide, ConflictSides, FileState, MergeState, Overlaying, PickState, SideFile,
+};
 use crate::status::{self, mtime_ns, read_content, scan_file, Change};
 
 /// What a path should contain once the overlay is applied.
@@ -239,9 +242,46 @@ struct Undo {
     prev: Option<(Vec<u8>, FileKind)>,
 }
 
-/// Make the disk match `plan.want`, and record `plan.new_base` and its files
-/// as the state, so the difference shows up as local changes.
-pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
+/// What stays in the directory `abs` (walked without following links):
+/// the first file this change does not remove, or an empty directory,
+/// which no removal prunes. Said as the end of a sentence.
+fn first_file_left(abs: &Path, path: &str, todo: &[&String], plan: &Plan) -> Option<String> {
+    let removed: HashSet<&str> = todo
+        .iter()
+        .filter(|p| !plan.want.contains_key(**p))
+        .map(|p| p.as_str())
+        .collect();
+    let mut stack = vec![(abs.to_path_buf(), path.to_string())];
+    while let Some((dir, rel)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return Some(format!("{rel} in it stays"));
+        };
+        let mut entries = entries.flatten().peekable();
+        if entries.peek().is_none() {
+            return Some(if rel == path {
+                "it is empty; leep does not remove a directory it did not empty".into()
+            } else {
+                format!("the empty directory {rel} in it stays")
+            });
+        }
+        for e in entries {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let child = format!("{rel}/{name}");
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push((e.path(), child)),
+                _ if removed.contains(child.as_str()) => {}
+                _ => return Some(format!("{child} in it stays")),
+            }
+        }
+    }
+    None
+}
+
+/// What is on disk now: the recorded files, except where status saw an
+/// edit; and the paths status saw edited.
+type Disk = BTreeMap<String, Option<(Hash, FileKind)>>;
+
+fn disk_now(ctx: &Ctx) -> Result<(Disk, HashSet<String>)> {
     let st = status::status(&ctx.wc)?;
     // What is on disk now: the recorded files, except where status saw an edit.
     let mut disk: BTreeMap<String, Option<(Hash, FileKind)>> = ctx
@@ -260,7 +300,13 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
             (_, None) => None,
         };
     }
+    Ok((disk, dirty))
+}
 
+/// The paths whose file must change, removals first: a file may take the
+/// place of a directory the same change empties (`dir/a` goes, `dir`
+/// comes).
+fn todo_of<'a>(plan: &'a Plan, disk: &'a Disk) -> Vec<&'a String> {
     let mut todo: BTreeSet<&String> = BTreeSet::new();
     for p in plan.want.keys().chain(disk.keys()) {
         let now = disk.get(p).copied().flatten();
@@ -274,21 +320,91 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
         }
     }
 
-    // Everything that can fail without touching the disk happens first.
-    for p in &todo {
+    let (gone, made): (Vec<&String>, Vec<&String>) =
+        todo.into_iter().partition(|p| !plan.want.contains_key(*p));
+    gone.into_iter().chain(made).collect()
+}
+
+/// Every check [`apply`] makes before it writes, writing nothing: for
+/// `leep apply --check`, whose new contents are not in the cache.
+pub fn check(ctx: &Ctx, plan: &Plan) -> Result<()> {
+    let (disk, _) = disk_now(ctx)?;
+    let todo = todo_of(plan, &disk);
+    precheck(ctx, plan, &disk, &todo, false)
+}
+
+/// Everything that can fail without touching the disk; with `fetch`, the
+/// contents to write are fetched into the cache.
+fn precheck(ctx: &Ctx, plan: &Plan, disk: &Disk, todo: &[&String], fetch: bool) -> Result<()> {
+    for p in todo {
         let abs = ctx.wc.abs_for_write(p)?;
+        // A directory this change empties is not in the way.
+        let emptied =
+            plan.want.contains_key(*p) && fs::symlink_metadata(&abs).is_ok_and(|md| md.is_dir());
+        if emptied {
+            if let Some(left) = first_file_left(&abs, p, todo, plan) {
+                return Err(CliError::user(format!("{p} is a directory, and {left}")));
+            }
+        }
+        // A file this change keeps (an ignored one, say) where a directory
+        // must be: the write would fail on it.
+        if plan.want.contains_key(*p) {
+            let removed =
+                |a: &str| todo.iter().any(|t| t.as_str() == a) && !plan.want.contains_key(a);
+            let mut at = 0;
+            while let Some(i) = p[at..].find('/') {
+                let anc = &p[..at + i];
+                let md = fs::symlink_metadata(ctx.wc.root.join(anc));
+                if md.is_ok_and(|m| !m.is_dir()) && !removed(anc) {
+                    return Err(CliError::user(format!(
+                        "{p}: {anc} is a file, not a directory"
+                    )));
+                }
+                at += i + 1;
+            }
+        }
+        let free = !emptied && disk.get(*p).copied().flatten().is_none();
         match plan.want.get(*p) {
             Some(Want::File { content, .. }) => {
-                ctx.cache.fetch(&ctx.client, content)?;
-                if disk.get(*p).copied().flatten().is_none() {
+                if fetch {
+                    ctx.cache.fetch(&ctx.client, content)?;
+                }
+                if free {
                     check_not_in_the_way(&abs, p, content)?;
                 }
             }
-            Some(w @ Want::Text { .. }) if disk.get(*p).copied().flatten().is_none() => {
+            Some(w @ Want::Text { .. }) if free => {
                 check_not_in_the_way(&abs, p, &w.hash())?;
             }
             Some(Want::Text { .. }) => {}
             None => {}
+        }
+    }
+    Ok(())
+}
+
+/// Make the disk match `plan.want`, and record `plan.new_base` and its files
+/// as the state, so the difference shows up as local changes.
+pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
+    let (disk, dirty) = disk_now(ctx)?;
+    let todo = todo_of(plan, &disk);
+    precheck(ctx, plan, &disk, &todo, true)?;
+
+    let before = ctx.wc.state.clone();
+    // The journal lives in memory, so a process killed while writing
+    // cannot roll back, and until the final save a merge or pick is not
+    // recorded as in progress (a commit would drop its other parent) and
+    // markers would pass for plain edits. So the files about to be written
+    // are recorded first; while they are, commands refuse
+    // (`Ctx::refuse_interrupted`) until a checkout puts them back.
+    if !todo.is_empty() {
+        ctx.wc.state.overlaying = Some(Overlaying {
+            base: before.base,
+            paths: todo.iter().map(|p| p.to_string()).collect(),
+        });
+        if let Err(e) = ctx.wc.save_state() {
+            ctx.wc.state = before;
+            return Err(e);
         }
     }
 
@@ -332,7 +448,6 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
         }
         Ok(())
     })();
-    let before = ctx.wc.state.clone();
     let outcome = outcome.and_then(|()| {
         let mut files = BTreeMap::new();
         for (p, nb) in &plan.base_files {
@@ -367,6 +482,7 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
         ctx.wc.state.conflicts = plan.conflicts.clone();
         ctx.wc.state.unresolved = plan.unmerged.clone();
         ctx.wc.state.sides = plan.sides.clone();
+        ctx.wc.state.overlaying = None;
         match &plan.pending {
             Some(Pending::Merge(m)) => ctx.wc.state.merge_in_progress = Some(m.clone()),
             Some(Pending::Pick(p)) => ctx.wc.state.pick_in_progress = Some(p.clone()),
@@ -377,11 +493,23 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
     if let Err(e) = outcome {
         ctx.wc.state = before;
         let failed = rollback(ctx, journal);
+        if !todo.is_empty() {
+            // Clear the record of the write, unless a file could not be put
+            // back: then it stays a mix, and commands keep refusing.
+            if !failed.is_empty() {
+                ctx.wc.state.overlaying = Some(Overlaying {
+                    base: ctx.wc.state.base,
+                    paths: failed.clone(),
+                });
+            }
+            let _ = ctx.wc.save_state();
+        }
         return Err(if failed.is_empty() {
             e
         } else {
             CliError::user(format!(
-                "{e}; could not put back: {} (their content is in the snapshot)",
+                "{e}; could not put back: {} (commands refuse until `leep checkout \
+                 --force` puts them back)",
                 failed.join(", ")
             ))
         });
@@ -396,6 +524,9 @@ fn rollback(ctx: &Ctx, journal: Vec<Undo>) -> Vec<String> {
         let ok = match (ctx.wc.abs_for_write(&u.path), &u.prev) {
             (Err(_), _) => false,
             (Ok(abs), Some((data, kind))) => write_file(&abs, data, *kind).is_ok(),
+            // Never written (the write itself failed): leave its directories,
+            // which may be the user's, alone.
+            (Ok(abs), None) if fs::symlink_metadata(&abs).is_err() => true,
             (Ok(abs), None) => remove_file(&ctx.wc.root, &abs).is_ok(),
         };
         if !ok {
