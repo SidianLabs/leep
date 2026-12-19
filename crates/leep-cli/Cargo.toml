@@ -28,6 +28,7 @@ serde.workspace = true
 serde_json.workspace = true
 similar = "3"
 sha2 = "0.10"
+sha1dc = "0.1"
 flate2 = "1"
 tar = "0.4"
 
