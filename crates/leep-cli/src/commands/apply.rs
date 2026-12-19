@@ -151,37 +151,13 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
         problems.extend(case_twins(&patches, &want));
     }
     let mut work = Compares::default();
-    // A path one block frees and another makes again: the freeing block is
-    // worked out first, and the making one finds the path free.
-    let frees = |p: &FilePatch| {
-        p.old_path
-            .as_ref()
-            .is_some_and(|o| remade.contains(o) && p.new_path.as_ref() != Some(o))
-    };
-    let order: Vec<&FilePatch> = patches
-        .iter()
-        .filter(|p| frees(p))
-        .chain(patches.iter().filter(|p| !frees(p)))
-        .collect();
-    for p in order {
-        match plan_file(
-            ctx,
-            p,
-            &mut want,
-            &mut blobs,
-            &mut budget,
-            &mut work,
-            &remade,
-        ) {
-            Ok(o) => {
-                if o.conflicts > 0 {
-                    conflicts.push(o.path.clone());
-                }
-                if o.kept.is_some() {
-                    unresolved.push(o.path.clone());
-                }
-                outcomes.push(o);
-            }
+    // Every block is worked out from the files on disk, so the order does
+    // not matter: a swap (`a -> b`, `b -> a`) reads both before either moves.
+    let have: BTreeSet<String> = want.keys().cloned().collect();
+    let mut planned = Vec::new();
+    for p in &patches {
+        match plan_file(ctx, p, &have, &mut blobs, &mut budget, &mut work, &remade) {
+            Ok(pl) => planned.push(pl),
             Err(e) => problems.push(e.to_string()),
         }
         if budget.exceeded() {
@@ -191,6 +167,28 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
                 budget.limit_mib()
             )));
         }
+    }
+    keep_unfreed(&mut planned, &remade);
+    // Removals before additions: a path one block frees another makes.
+    for pl in &planned {
+        if let Some(f) = &pl.frees {
+            want.remove(f);
+        }
+    }
+    for pl in &mut planned {
+        if let Some((path, w)) = pl.makes.take() {
+            want.insert(path, w);
+        }
+    }
+    for pl in planned {
+        let o = pl.out;
+        if o.conflicts > 0 {
+            conflicts.push(o.path.clone());
+        }
+        if o.kept.is_some() {
+            unresolved.push(o.path.clone());
+        }
+        outcomes.push(o);
     }
     // A file the patch makes where a directory is must leave that directory
     // empty: every file in it deleted or renamed away by the patch.
@@ -235,11 +233,16 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
             patch::MAX_COMPARES
         );
     }
+    if cfg!(windows) && patches.iter().any(windows_loses) {
+        eprintln!(
+            "note: on Windows leep apply writes a symbolic link as a plain file holding its \
+             target, and cannot set or clear the executable bit; `leep commit` records \
+             such a link as a regular file, and a file as executable only when the base \
+             has it so"
+        );
+    }
 
-    if !args.check {
-        for (h, data) in &blobs {
-            ctx.cache.put(h, data)?;
-        }
+    {
         let base_files = ctx
             .wc
             .state
@@ -266,7 +269,14 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
             pending: None,
             sides: BTreeMap::new(),
         };
-        overlay::apply(ctx, &plan)?;
+        if args.check {
+            overlay::check(ctx, &plan)?;
+        } else {
+            for (h, data) in &blobs {
+                ctx.cache.put(h, data)?;
+            }
+            overlay::apply(ctx, &plan)?;
+        }
     }
 
     let code = if conflicts.is_empty() && unresolved.is_empty() {
@@ -377,6 +387,15 @@ fn read_patch(file: &str, max_mib: usize) -> Result<String> {
             "{file} is not UTF-8 text; binary files travel inside a patch as `GIT binary patch` blocks"
         ))
     })
+}
+
+/// Whether a block makes a symbolic link or sets or clears an executable
+/// bit, which Windows working files cannot hold.
+fn windows_loses(p: &FilePatch) -> bool {
+    let makes_special = matches!(p.new_kind, Some(FileKind::Symlink | FileKind::Executable));
+    let clears_exec =
+        p.old_kind == Some(FileKind::Executable) && p.new_kind == Some(FileKind::Regular);
+    p.new_path.is_some() && (makes_special || clears_exec)
 }
 
 /// How a path is compared: as the file system does, so two paths with one
@@ -528,7 +547,10 @@ fn on_disk_or_dir(ctx: &Ctx, path: &str, dir_is_none: bool) -> Result<Option<(Ve
     let md = match fs::symlink_metadata(&abs) {
         Ok(md) => md,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+        // A file on the way (`d` for `d/x`): nothing is at the path. If `d`
+        // stays, `run` refuses a path under a file.
+        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => return Ok(None),
+        Err(e) => return Err(CliError::user(format!("cannot read {path}: {e}"))),
     };
     if md.is_dir() {
         if dir_is_none {
@@ -575,17 +597,56 @@ fn check_path(ctx: &Ctx, p: &FilePatch, path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Work out one file's result into `want`; new binary contents go to
-/// `blobs` for the cache. Errors are problems that stop the whole apply.
+/// A block that makes a path another block frees is kept as it is when
+/// that block did not free it (it was kept: the file there differs from
+/// what the patch deletes): writing it would replace the file the patch
+/// left alone. A rename so kept frees nothing either, so this repeats.
+fn keep_unfreed(planned: &mut [Planned], remade: &BTreeSet<String>) {
+    loop {
+        let freed: BTreeSet<String> = planned.iter().filter_map(|p| p.frees.clone()).collect();
+        let mut changed = false;
+        for pl in planned.iter_mut() {
+            let Some((path, _)) = &pl.makes else { continue };
+            if !remade.contains(path) || freed.contains(path) {
+                continue;
+            }
+            pl.out.kept = Some(format!(
+                "the patch's block that frees {path} kept the file there as it is"
+            ));
+            pl.out.conflicts = 0;
+            pl.out.moved.clear();
+            pl.makes = None;
+            pl.frees = None;
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+/// One block worked out: what it reports, the path it frees (a deletion,
+/// or a rename's old path) and the file it makes. A block kept as it is
+/// frees and makes nothing.
+struct Planned {
+    out: FileOutcome,
+    frees: Option<String>,
+    makes: Option<(String, Want)>,
+}
+
+/// Work out one file's result from the files on disk; new binary contents
+/// go to `blobs` for the cache. `have` is the working copy's files: a path
+/// outside it (ignored) is not the patch's to change. Errors are problems
+/// that stop the whole apply.
 fn plan_file(
     ctx: &Ctx,
     p: &FilePatch,
-    want: &mut BTreeMap<String, Want>,
+    have: &BTreeSet<String>,
     blobs: &mut Vec<(Hash, Vec<u8>)>,
     budget: &mut Budget,
     work: &mut Compares,
     remade: &BTreeSet<String>,
-) -> Result<FileOutcome> {
+) -> Result<Planned> {
     let name = p.path().to_string();
     if p.binary_without_content {
         return Err(CliError::user(format!(
@@ -597,19 +658,32 @@ fn plan_file(
         check_path(ctx, p, path)?;
         inside(ctx, path)?;
     }
-    let mut out = FileOutcome {
-        path: name.clone(),
-        from: None,
-        change: "modified",
-        moved: Vec::new(),
-        conflicts: 0,
-        hunks: p.hunks.len(),
-        kept: None,
+    let mut planned = Planned {
+        out: FileOutcome {
+            path: name.clone(),
+            from: None,
+            change: "modified",
+            moved: Vec::new(),
+            conflicts: 0,
+            hunks: p.hunks.len(),
+            kept: None,
+        },
+        frees: None,
+        makes: None,
     };
+    let out = &mut planned.out;
     let old = match &p.old_path {
-        Some(o) => match on_disk(ctx, o)? {
-            Some(f) => Some(f),
-            None => {
+        Some(o) => match (have.contains(o), on_disk(ctx, o)?) {
+            (true, Some(f)) => Some(f),
+            // status leaves an ignored file out: it is not one of the
+            // working copy's files, and a rename would copy it and leave it.
+            (false, Some(_)) => {
+                return Err(CliError::user(format!(
+                    "{o} is ignored, not one of the working copy's files, and the patch \
+                     changes it"
+                )))
+            }
+            (_, None) => {
                 return Err(CliError::user(format!(
                     "{o} is not in the working copy, and the patch changes it"
                 )))
@@ -620,6 +694,7 @@ fn plan_file(
     let Some(new_path) = &p.new_path else {
         // A deletion: only of the content the patch says.
         out.change = "deleted";
+        let from = p.old_path.clone().expect("a deletion has an old path");
         let (data, now) = old.expect("a deletion has an old path");
         if let Some(said) = p.old_kind.filter(|k| *k != now) {
             out.kept = Some(format!(
@@ -627,7 +702,7 @@ fn plan_file(
                 patch::mode_of_kind(now),
                 patch::mode_of_kind(said)
             ));
-            return Ok(out);
+            return Ok(planned);
         }
         let expected: Option<Vec<u8>> = match &p.binary {
             Some(b) => match &b.reverse {
@@ -638,13 +713,11 @@ fn plan_file(
             None => Some(patch::whole(&p.hunks).0.into_bytes()),
         };
         match expected {
-            Some(e) if e == data => {
-                want.remove(&name);
-            }
+            Some(e) if e == data => planned.frees = Some(from),
             Some(_) => out.kept = Some("it differs from what the patch deletes".into()),
             None => out.kept = Some("the patch does not say what it deletes".into()),
         }
-        return Ok(out);
+        return Ok(planned);
     };
     if p.old_path.is_none() {
         out.change = "added";
@@ -674,35 +747,14 @@ fn plan_file(
                 patch::mode_of_kind(*now),
                 patch::mode_of_kind(said)
             ));
-            return Ok(out);
+            return Ok(planned);
         }
     }
     let base: &[u8] = old.as_ref().map_or(&[][..], |(d, _)| d);
 
     // The new content, or why the file is kept.
     let result: std::result::Result<Vec<u8>, String> = match &p.binary {
-        Some(b) => {
-            let matches_old = match &b.reverse {
-                Some(BinaryHunk::Literal(d)) => Some(d.as_slice() == base),
-                _ => None,
-            };
-            match (&b.forward, matches_old) {
-                (_, Some(false)) => Err("it differs from what the patch changes".into()),
-                (BinaryHunk::Literal(d), _) => {
-                    // A reverse delta, when given, must give back the file.
-                    match &b.reverse {
-                        Some(BinaryHunk::Delta(r))
-                            if apply_delta(d, r, budget).ok().as_deref() != Some(base) =>
-                        {
-                            Err("it differs from what the patch changes".into())
-                        }
-                        _ => Ok(d.clone()),
-                    }
-                }
-                (BinaryHunk::Delta(d), _) => apply_delta(base, d, budget)
-                    .map_err(|e| format!("the patch's delta does not fit it ({e})")),
-            }
-        }
+        Some(b) => binary_result(base, old.is_some(), b, p.old_blob.as_deref(), budget),
         None if p.hunks.is_empty() => Ok(base.to_vec()),
         None => {
             let text = std::str::from_utf8(base).map_err(|_| {
@@ -710,6 +762,18 @@ fn plan_file(
                     "{name}: not text in the working copy, and the patch has a text change for it"
                 ))
             })?;
+            // A hunk with no old lines (`diff -U0`) has nothing to check
+            // where it goes against; only an empty file has one place.
+            if let Some(k) = p.hunks.iter().position(|h| h.old.is_empty()) {
+                if !text.is_empty() {
+                    return Err(CliError::user(format!(
+                        "{name}: hunk {} has no context and removes no line (as `diff -U0` \
+                         writes), so nothing shows where it goes; leep apply takes such a \
+                         hunk only into an empty or new file",
+                        k + 1
+                    )));
+                }
+            }
             let (t, fits) = apply_text(text, &p.hunks, work);
             for f in &fits {
                 match f {
@@ -725,12 +789,12 @@ fn plan_file(
         Ok(d) => d,
         Err(why) => {
             out.kept = Some(why);
-            return Ok(out);
+            return Ok(planned);
         }
     };
 
     // Where it goes must be free, unless it already holds the result, or
-    // another block frees it.
+    // another block frees it (`run` checks that block did).
     let free = remade.contains(new_path);
     if let Some(from) = p.old_path.as_ref().filter(|o| *o != new_path) {
         if let Some((now, _)) = on_disk_or_dir(ctx, new_path, true)?.filter(|_| !free) {
@@ -740,12 +804,12 @@ fn plan_file(
                 )));
             }
         }
-        want.remove(from);
+        planned.frees = Some(from.clone());
     } else if p.old_path.is_none() {
         if let Some((now, k)) = on_disk_or_dir(ctx, new_path, true)?.filter(|_| !free) {
             if now == data && k == kind {
                 out.change = "unchanged";
-                return Ok(out);
+                return Ok(planned);
             }
             return Err(CliError::user(format!(
                 "{new_path} already exists; the patch adds it"
@@ -762,8 +826,68 @@ fn plan_file(
         }
         Err(e) => binary_want(e.into_bytes(), kind, blobs),
     };
-    want.insert(new_path.clone(), w);
-    Ok(out)
+    planned.makes = Some((new_path.clone(), w));
+    Ok(planned)
+}
+
+/// A binary part's new content over `base`, or why the file is kept. The
+/// reverse part must give back the file on disk, whether a literal or a
+/// delta applied to the result. A delta copies ranges of the file it is
+/// applied to, so an edit inside a copied range passes both deltas: with
+/// a delta the block's full `index` id (`old_blob`) must be the file's
+/// git blob id, as git apply checks, and without one the file is kept.
+/// With no reverse part an existing file cannot be checked, and is kept.
+fn binary_result(
+    base: &[u8],
+    exists: bool,
+    b: &patch::Binary,
+    old_blob: Option<&str>,
+    budget: &mut Budget,
+) -> std::result::Result<Vec<u8>, String> {
+    let differs = || "it differs from what the patch changes".to_string();
+    if exists {
+        let delta = matches!(b.forward, BinaryHunk::Delta(_))
+            || matches!(b.reverse, Some(BinaryHunk::Delta(_)));
+        match old_blob {
+            Some(id) if patch::git_blob_id(base).as_deref() != Some(id) => return Err(differs()),
+            Some(_) => {}
+            None if delta => {
+                return Err(
+                    "the patch's binary delta cannot be checked against the file: \
+                            its block has no full `index` line (git diff --binary writes one)"
+                        .into(),
+                )
+            }
+            None => {}
+        }
+    }
+    if let Some(BinaryHunk::Literal(r)) = &b.reverse {
+        if r.as_slice() != base {
+            return Err(differs());
+        }
+    }
+    let new = match &b.forward {
+        BinaryHunk::Literal(d) => d.clone(),
+        BinaryHunk::Delta(d) => apply_delta(base, d, budget)
+            .map_err(|e| format!("the patch's delta does not fit it ({e})"))?,
+    };
+    match &b.reverse {
+        Some(BinaryHunk::Literal(_)) => {}
+        Some(BinaryHunk::Delta(r)) => {
+            if apply_delta(&new, r, budget).ok().as_deref() != Some(base) {
+                return Err(differs());
+            }
+        }
+        None if exists => {
+            return Err(
+                "the patch does not say what it changes: its binary part has no \
+                        reverse block to check the file against"
+                    .into(),
+            )
+        }
+        None => {}
+    }
+    Ok(new)
 }
 
 fn binary_want(data: Vec<u8>, kind: FileKind, blobs: &mut Vec<(Hash, Vec<u8>)>) -> Want {
@@ -783,6 +907,109 @@ mod tests {
 
     fn block(old: Option<&str>, new: Option<&str>, line: usize) -> FilePatch {
         FilePatch::named(old, new, line)
+    }
+
+    /// A git delta that inserts `dst` whole, checking only the source's
+    /// length, as a delta of unrelated content does.
+    fn insert_delta(src_len: usize, dst: &[u8]) -> Vec<u8> {
+        let varint = |mut n: usize, out: &mut Vec<u8>| loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(b);
+                return;
+            }
+            out.push(b | 0x80);
+        };
+        let mut d = Vec::new();
+        varint(src_len, &mut d);
+        varint(dst.len(), &mut d);
+        for c in dst.chunks(127) {
+            d.push(c.len() as u8);
+            d.extend_from_slice(c);
+        }
+        d
+    }
+
+    fn bin(forward: BinaryHunk, reverse: Option<BinaryHunk>) -> patch::Binary {
+        patch::Binary { forward, reverse }
+    }
+
+    #[test]
+    fn a_binary_part_is_checked_against_the_file_both_ways() {
+        let budget = &mut Budget::mib(1);
+        let (made, edited) = (b"AAAA".as_slice(), b"BBBB".as_slice());
+        // Forward and reverse deltas, as git writes them when smaller: the
+        // forward one fits any file of the length, so the reverse one must
+        // give back the file on disk.
+        let deltas = bin(
+            BinaryHunk::Delta(insert_delta(4, b"NEW!")),
+            Some(BinaryHunk::Delta(insert_delta(4, made))),
+        );
+        let id = patch::git_blob_id(made).unwrap();
+        let id = Some(id.as_str());
+        assert_eq!(
+            binary_result(made, true, &deltas, id, budget).unwrap(),
+            b"NEW!"
+        );
+        let e = binary_result(edited, true, &deltas, id, budget).unwrap_err();
+        assert!(e.contains("differs"), "{e}");
+        // A forward literal with a reverse delta, likewise.
+        let lit = bin(
+            BinaryHunk::Literal(b"NEW!".to_vec()),
+            Some(BinaryHunk::Delta(insert_delta(4, made))),
+        );
+        assert!(binary_result(made, true, &lit, id, budget).is_ok());
+        assert!(binary_result(edited, true, &lit, id, budget).is_err());
+        // With no reverse part an existing file cannot be checked: kept.
+        for forward in [
+            BinaryHunk::Literal(b"NEW!".to_vec()),
+            BinaryHunk::Delta(insert_delta(4, b"NEW!")),
+        ] {
+            let e = binary_result(made, true, &bin(forward, None), id, budget).unwrap_err();
+            assert!(e.contains("no reverse block"), "{e}");
+        }
+        // A new file has nothing to check.
+        let new = bin(BinaryHunk::Literal(b"NEW!".to_vec()), None);
+        assert_eq!(
+            binary_result(b"", false, &new, None, budget).unwrap(),
+            b"NEW!"
+        );
+        // Deltas that copy the file and add to it pass both ways over a
+        // file edited inside the copied range; the block's blob id does not.
+        let copy_add = |len: usize, add: &[u8]| {
+            let mut d = insert_delta(len, b"");
+            d.truncate(2);
+            d[1] = (len + add.len()) as u8;
+            d.extend([0x90, len as u8]);
+            d.push(add.len() as u8);
+            d.extend_from_slice(add);
+            d
+        };
+        let copy_back = |len: usize, from: usize| {
+            let mut d = vec![from as u8, len as u8];
+            d.extend([0x90, len as u8]);
+            d
+        };
+        let grows = bin(
+            BinaryHunk::Delta(copy_add(4, b"++")),
+            Some(BinaryHunk::Delta(copy_back(4, 6))),
+        );
+        assert_eq!(
+            binary_result(made, true, &grows, id, budget).unwrap(),
+            b"AAAA++"
+        );
+        let e = binary_result(edited, true, &grows, id, budget).unwrap_err();
+        assert!(e.contains("differs"), "{e}");
+        let e = binary_result(edited, true, &grows, None, budget).unwrap_err();
+        assert!(e.contains("no full `index` line"), "{e}");
+        // A reverse literal is compared as it is.
+        let both = bin(
+            BinaryHunk::Literal(b"NEW!".to_vec()),
+            Some(BinaryHunk::Literal(made.to_vec())),
+        );
+        assert!(binary_result(made, true, &both, None, budget).is_ok());
+        assert!(binary_result(edited, true, &both, None, budget).is_err());
     }
 
     #[test]

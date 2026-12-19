@@ -14,7 +14,11 @@
   and the lines of a block that name its paths, modes and whether a side
   exists must agree (docs/CLI.md, "Applying a patch", lists the cases); a
   hunk whose text is at more than one place other than its own line is a
-  conflict, not moved; at most 8,000,000 lines are read.
+  conflict, not moved; at most 8,000,000 lines are read. A binary part's
+  reverse block must give back the file on disk, a binary delta is checked
+  against the file's git blob id from the `index` line, renames that swap or
+  cycle files apply, and a deletion kept as it is keeps the file another
+  block would add in its place.
 - **Changed.** A command that writes files (apply, merge, rebase,
   cherry-pick, revert, stash apply, sync, land) and is killed while writing
   now leaves the working copy refusing status, commit, a checkout without

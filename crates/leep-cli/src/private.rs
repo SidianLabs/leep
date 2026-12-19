@@ -226,6 +226,7 @@ pub fn writes(cmd: &Command) -> Option<&'static str> {
         Command::CherryPick(a) if !a.abort => Some("cherry-pick"),
         Command::Revert(a) if !a.abort => Some("revert"),
         Command::Merge(_) | Command::CherryPick(_) | Command::Revert(_) => None,
+        // Reads a patch into the working files; it sends nothing.
         Command::Apply(_) => None,
         Command::Land(_) => Some("land"),
         Command::Sync(a) if !a.no_rebase => Some("sync"),

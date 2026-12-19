@@ -242,8 +242,6 @@ struct Undo {
     prev: Option<(Vec<u8>, FileKind)>,
 }
 
-/// Make the disk match `plan.want`, and record `plan.new_base` and its files
-/// as the state, so the difference shows up as local changes.
 /// The first file in the directory `abs` (walked without following links)
 /// that this change does not remove.
 fn first_file_left(abs: &Path, path: &str, todo: &[&String], plan: &Plan) -> Option<String> {
@@ -270,7 +268,11 @@ fn first_file_left(abs: &Path, path: &str, todo: &[&String], plan: &Plan) -> Opt
     None
 }
 
-pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
+/// What is on disk now: the recorded files, except where status saw an
+/// edit; and the paths status saw edited.
+type Disk = BTreeMap<String, Option<(Hash, FileKind)>>;
+
+fn disk_now(ctx: &Ctx) -> Result<(Disk, HashSet<String>)> {
     let st = status::status(&ctx.wc)?;
     // What is on disk now: the recorded files, except where status saw an edit.
     let mut disk: BTreeMap<String, Option<(Hash, FileKind)>> = ctx
@@ -289,7 +291,13 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
             (_, None) => None,
         };
     }
+    Ok((disk, dirty))
+}
 
+/// The paths whose file must change, removals first: a file may take the
+/// place of a directory the same change empties (`dir/a` goes, `dir`
+/// comes).
+fn todo_of<'a>(plan: &'a Plan, disk: &'a Disk) -> Vec<&'a String> {
     let mut todo: BTreeSet<&String> = BTreeSet::new();
     for p in plan.want.keys().chain(disk.keys()) {
         let now = disk.get(p).copied().flatten();
@@ -303,22 +311,29 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
         }
     }
 
-    // Removals first: a file may take the place of a directory the same
-    // change empties (`dir/a` goes, `dir` comes).
-    let todo: Vec<&String> = {
-        let (gone, made): (Vec<&String>, Vec<&String>) =
-            todo.into_iter().partition(|p| !plan.want.contains_key(*p));
-        gone.into_iter().chain(made).collect()
-    };
+    let (gone, made): (Vec<&String>, Vec<&String>) =
+        todo.into_iter().partition(|p| !plan.want.contains_key(*p));
+    gone.into_iter().chain(made).collect()
+}
 
-    // Everything that can fail without touching the disk happens first.
-    for p in &todo {
+/// Every check [`apply`] makes before it writes, writing nothing: for
+/// `leep apply --check`, whose new contents are not in the cache.
+pub fn check(ctx: &Ctx, plan: &Plan) -> Result<()> {
+    let (disk, _) = disk_now(ctx)?;
+    let todo = todo_of(plan, &disk);
+    precheck(ctx, plan, &disk, &todo, false)
+}
+
+/// Everything that can fail without touching the disk; with `fetch`, the
+/// contents to write are fetched into the cache.
+fn precheck(ctx: &Ctx, plan: &Plan, disk: &Disk, todo: &[&String], fetch: bool) -> Result<()> {
+    for p in todo {
         let abs = ctx.wc.abs_for_write(p)?;
         // A directory this change empties is not in the way.
         let emptied =
             plan.want.contains_key(*p) && fs::symlink_metadata(&abs).is_ok_and(|md| md.is_dir());
         if emptied {
-            if let Some(left) = first_file_left(&abs, p, &todo, plan) {
+            if let Some(left) = first_file_left(&abs, p, todo, plan) {
                 return Err(CliError::user(format!(
                     "{p} is a directory, and {left} in it stays"
                 )));
@@ -327,7 +342,9 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
         let free = !emptied && disk.get(*p).copied().flatten().is_none();
         match plan.want.get(*p) {
             Some(Want::File { content, .. }) => {
-                ctx.cache.fetch(&ctx.client, content)?;
+                if fetch {
+                    ctx.cache.fetch(&ctx.client, content)?;
+                }
                 if free {
                     check_not_in_the_way(&abs, p, content)?;
                 }
@@ -339,6 +356,15 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
             None => {}
         }
     }
+    Ok(())
+}
+
+/// Make the disk match `plan.want`, and record `plan.new_base` and its files
+/// as the state, so the difference shows up as local changes.
+pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
+    let (disk, dirty) = disk_now(ctx)?;
+    let todo = todo_of(plan, &disk);
+    precheck(ctx, plan, &disk, &todo, true)?;
 
     let before = ctx.wc.state.clone();
     // The journal lives in memory, so a process killed while writing

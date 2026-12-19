@@ -134,6 +134,12 @@ fn body(rng: &mut Rng) -> String {
     if rng.chance(15) {
         s.pop();
         s.push_str("end");
+    } else if rng.chance(10) {
+        // A bare `\r` ends the file: no `\n` after it.
+        s.pop();
+        if !s.ends_with('\r') {
+            s.push('\r');
+        }
     }
     s
 }
@@ -192,6 +198,35 @@ fn tree_b(rng: &mut Rng, a: &Tree) -> Tree {
         }
         let to = free.remove(rng.below(free.len()));
         b.insert(to.to_string(), file(rng));
+    }
+    // Contents swapped between two files, or rotated among three, as
+    // `git diff -B -M` writes with renames.
+    let plain: Vec<String> = b
+        .iter()
+        .filter(|(_, f)| !f.link)
+        .map(|(k, _)| k.clone())
+        .collect();
+    let n = if rng.chance(15) {
+        2
+    } else if rng.chance(10) {
+        3
+    } else {
+        0
+    };
+    if n > 0 && plain.len() >= n {
+        let mut picked: Vec<String> = Vec::new();
+        while picked.len() < n {
+            let k = plain[rng.below(plain.len())].clone();
+            if !picked.contains(&k) {
+                picked.push(k);
+            }
+        }
+        let first = b[&picked[0]].clone();
+        for i in 0..n - 1 {
+            let next = b[&picked[i + 1]].clone();
+            b.insert(picked[i].clone(), next);
+        }
+        b.insert(picked[n - 1].clone(), first);
     }
     // A file where a directory was.
     if rng.chance(15) && b.keys().any(|k| k.starts_with("dir/")) {
@@ -365,6 +400,10 @@ fn git_patches(a: &Tree, b: &Tree) -> Vec<(&'static str, Vec<u8>)> {
         ),
         ("git diff", &["diff", "--cached", "-M"]),
         (
+            "git diff --binary -B -M",
+            &["diff", "--cached", "-B", "-M", "--binary"],
+        ),
+        (
             "git diff --binary, diff.mnemonicPrefix",
             &[
                 "-c",
@@ -481,6 +520,13 @@ fn case(mock: &Mock, seed: u64, with_git: bool, tally: &mut Tally) {
                 t.refused(&out);
             }
         }
+        // A local edit of a file the patch changes, over git's patch with
+        // deltas both ways and swaps written as renames.
+        let (_, broken) = patches
+            .iter()
+            .find(|(w, _)| *w == "git diff --binary -B -M")
+            .unwrap();
+        local_edit(mock, &id, seed, &mut rng, &a, &b, broken, tally);
         // One header line of git's patch changed or added: refused, or
         // what git apply makes of it.
         let (_, good) = &patches[0];
@@ -509,6 +555,76 @@ fn case(mock: &Mock, seed: u64, with_git: bool, tally: &mut Tally) {
                 t.refused(&out);
             }
         }
+    }
+}
+
+/// `patch` applied over A with one file the patch changes edited first.
+/// The edit is never lost without a word: the apply refuses and changes
+/// nothing, or the edited content is still in the working copy (the file
+/// kept, between conflict markers, or moved by a rename).
+#[allow(clippy::too_many_arguments)]
+fn local_edit(
+    mock: &Mock,
+    id: &str,
+    seed: u64,
+    rng: &mut Rng,
+    a: &Tree,
+    b: &Tree,
+    patch: &[u8],
+    tally: &mut Tally,
+) {
+    let changed: Vec<&String> = a
+        .iter()
+        .filter(|(k, f)| !f.link && b.get(*k) != Some(f))
+        .map(|(k, _)| k)
+        .collect();
+    if changed.is_empty() {
+        return;
+    }
+    let path = changed[rng.below(changed.len())].clone();
+    let old = &a[&path];
+    let binary = old.body.contains('\0');
+    // A binary file keeps its length, so a delta's length check passes.
+    let edited = if binary {
+        let n = old.body.len();
+        old.body
+            .bytes()
+            .enumerate()
+            .map(|(i, c)| char::from(if i + 1 == n { c } else { c ^ 1 }))
+            .collect()
+    } else {
+        "local edit\n".to_string()
+    };
+    let mut a2 = a.clone();
+    a2.insert(path.clone(), File::new(edited.clone(), old.exec));
+    let wc = Wc::at(mock, id);
+    write_tree(wc.dir.path(), &a2);
+    let out = wc.apply(patch);
+    let now = wc.tree();
+    let msg = format!(
+        "seed {seed}, local edit of {path} to {edited:?}\nA: {a:?}\nB: {b:?}\npatch:\n{}\n\
+         leep apply: {out:?}\nafter: {now:?}",
+        String::from_utf8_lossy(patch)
+    );
+    let t = tally.entry("local edit").or_default();
+    match out.status.code() {
+        Some(1) => {
+            assert_eq!(now, a2, "{msg}");
+            t.refused(&out);
+        }
+        Some(0 | 5) => {
+            let kept = now.values().any(|f| {
+                !f.link
+                    && if binary {
+                        f.body == edited
+                    } else {
+                        f.body.contains("local edit")
+                    }
+            });
+            assert!(kept, "the local edit was lost: {msg}");
+            t.ok += 1;
+        }
+        _ => panic!("{msg}"),
     }
 }
 

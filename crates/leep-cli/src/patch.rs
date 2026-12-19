@@ -48,6 +48,11 @@ pub struct FilePatch {
     pub binary: Option<Binary>,
     /// A `Binary files ... differ` line with no content after it.
     pub binary_without_content: bool,
+    /// The old side's git blob id from the block's `index <old>..<new>`
+    /// line, when it is written in full (40 hex digits): a binary delta
+    /// copies ranges of the file it applies to, so only this id checks the
+    /// file it is applied to, as git checks it.
+    pub old_blob: Option<String>,
     /// Where the block starts in the patch (1-based line), for errors.
     pub line: usize,
     /// Seen `---`/`+++` or a hunk: later headers start a new file.
@@ -667,6 +672,9 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
     // Inside a mail's headers and message, before its `---`: the line its
     // `From` was on.
     let mut in_message: Option<usize> = None;
+    // A block ended by a line leep does not read, at that line: a hunk line
+    // after it is a cut or edited patch, not text between patches.
+    let mut ended_by_text: Option<usize> = None;
     let mut i = 0;
     let start = |out: &mut Vec<FilePatch>, line: usize| {
         out.push(FilePatch {
@@ -678,7 +686,11 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
         let raw = lines[i];
         let line = raw.trim_end_matches('\n').trim_end_matches('\r');
         let n = i + 1;
+        if open {
+            ended_by_text = None;
+        }
         if is_mail_start(line) {
+            ended_by_text = None;
             if let Some(from) = in_message {
                 return Err(bad(
                     n,
@@ -904,10 +916,17 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
                 "copies are not supported; make the patch without copy detection",
             ));
         }
-        if header("similarity index ").is_some()
-            || header("dissimilarity index ").is_some()
-            || header("index ").is_some()
-        {
+        if let Some(ids) = header("index ") {
+            let old = ids.split("..").next().unwrap_or("");
+            if old.len() == 40 && old.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Some(p) = out.last_mut() {
+                    p.old_blob = Some(old.to_ascii_lowercase());
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if header("similarity index ").is_some() || header("dissimilarity index ").is_some() {
             i += 1;
             continue;
         }
@@ -1042,9 +1061,24 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             i += 1;
             // Which side the last line went to, for `\ No newline`.
             let mut last: (bool, bool) = (false, false);
+            // The sides a `\ No newline` ended: the file ends there, so no
+            // line of that side may follow (git would join the next one on).
+            let mut ended: (bool, bool) = (false, false);
             while i < lines.len() && (left_old > 0 || left_new > 0) {
                 let l = lines[i];
                 let body = l.get(1..).unwrap_or("");
+                let sides = match l.as_bytes().first() {
+                    Some(b' ' | b'\n' | b'\r') => (true, true),
+                    Some(b'-') => (true, false),
+                    Some(b'+') => (false, true),
+                    _ => (false, false),
+                };
+                if (sides.0 && ended.0) || (sides.1 && ended.1) {
+                    return Err(bad(
+                        i + 1,
+                        "a hunk line after `\\ No newline at end of file` ended its side",
+                    ));
+                }
                 match l.as_bytes().first() {
                     Some(b' ') => {
                         hunk.old.push(body.to_string());
@@ -1072,7 +1106,15 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
                         last = (false, true);
                     }
                     Some(b'\\') => {
+                        if last == (false, false) {
+                            return Err(bad(
+                                i + 1,
+                                "a `\\ No newline at end of file` with no hunk line before it",
+                            ));
+                        }
                         no_newline(&mut hunk, last);
+                        ended = (ended.0 || last.0, ended.1 || last.1);
+                        last = (false, false);
                     }
                     _ => return Err(bad(i + 1, format!("the hunk at line {n} ends early"))),
                 }
@@ -1092,8 +1134,20 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             }
             // A `\ No newline` right after the last line of the hunk.
             if lines.get(i).is_some_and(|l| l.starts_with('\\')) {
+                if last == (false, false) {
+                    return Err(bad(
+                        i + 1,
+                        "a `\\ No newline at end of file` with no hunk line before it",
+                    ));
+                }
                 no_newline(&mut hunk, last);
                 i += 1;
+                if lines.get(i).is_some_and(|l| l.starts_with('\\')) {
+                    return Err(bad(
+                        i + 1,
+                        "a `\\ No newline at end of file` with no hunk line before it",
+                    ));
+                }
             }
             // More hunk lines than the header counts: the patch was cut or
             // edited by hand, and applying part of a hunk would be wrong.
@@ -1200,14 +1254,28 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
         // `-- ` signature, the next commit's message). In its header part
         // it may be a header leep does not know, or the end of the block:
         // refused rather than guessed.
+        let signature = line == "-- " || line == "--";
         if !line.is_empty() && open {
             // A mail's `-- ` signature ends the patch, after a block with
             // only a header (a pure rename) too.
-            if line == "-- " || line == "--" || out.last().is_some_and(|p| p.has_body) {
+            if signature {
                 open = false;
+            } else if out.last().is_some_and(|p| p.has_body) {
+                open = false;
+                ended_by_text = Some(n);
             } else {
                 return Err(bad(n, "a line leep does not read in a file block's header"));
             }
+        } else if signature {
+            ended_by_text = None;
+        } else if let Some(at) = ended_by_text.filter(|_| line.starts_with(['+', '-', '\\'])) {
+            return Err(bad(
+                n,
+                format!(
+                    "a hunk line after line {at} ended its file block; the patch may be cut \
+                     or edited by hand"
+                ),
+            ));
         }
         i += 1;
     }
@@ -1248,6 +1316,7 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
                 ),
             ));
         }
+        check_hunk_order(p)?;
         // git writes a new or deleted file with its mode line; a `diff
         // --git` block whose `/dev/null` has none is read two ways (git
         // apply takes `/dev/null` as the path `dev/null`).
@@ -1360,12 +1429,10 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
 /// Strip the line ending of the side(s) the last hunk line went to.
 fn no_newline(hunk: &mut Hunk, last: (bool, bool)) {
     let strip = |v: &mut Vec<String>| {
+        // Only the `\n`: a `\r` before it is the line's own last byte.
         if let Some(l) = v.last_mut() {
             if l.ends_with('\n') {
                 l.pop();
-                if l.ends_with('\r') {
-                    l.pop();
-                }
             }
         }
     };
@@ -1375,6 +1442,61 @@ fn no_newline(hunk: &mut Hunk, last: (bool, bool)) {
     if last.1 {
         strip(&mut hunk.new);
     }
+}
+
+/// The git blob id of `data` (SHA-1 of `blob <len>\0` and the bytes), in
+/// lowercase hex; `None` for content built to collide.
+pub fn git_blob_id(data: &[u8]) -> Option<String> {
+    let mut h = sha1dc::Hasher::new();
+    h.update(format!("blob {}\0", data.len()).as_bytes());
+    h.update(data);
+    h.finalize().ok().map(|d| format!("{d:x}"))
+}
+
+/// A block's hunks must come in file order without overlapping, as diff
+/// tools write them: hunks out of order would each be placed against text
+/// the other already changed. None may follow a hunk whose side ends the
+/// file (`\ No newline at end of file`).
+fn check_hunk_order(p: &FilePatch) -> Result<()> {
+    // The old lines a hunk covers, 0-based and end-exclusive; an insertion
+    // (no old lines) sits after line `old_start`.
+    let span = |h: &Hunk| {
+        let from = if h.old.is_empty() {
+            h.old_start
+        } else {
+            h.old_start.saturating_sub(1)
+        };
+        (from, from + h.old.len())
+    };
+    let open_end = |side: &[String]| side.last().is_some_and(|l| !l.ends_with('\n'));
+    for (k, w) in p.hunks.windows(2).enumerate() {
+        if open_end(&w[0].old) || open_end(&w[0].new) {
+            return Err(bad(
+                p.line,
+                format!(
+                    "the block for {} has a hunk after hunk {}, which ends the file \
+                     (`\\ No newline at end of file`)",
+                    p.path(),
+                    k + 1
+                ),
+            ));
+        }
+        let ((_, end), (start, _)) = (span(&w[0]), span(&w[1]));
+        if start < end {
+            return Err(bad(
+                p.line,
+                format!(
+                    "the block for {}: hunk {} starts at old line {}, inside or before hunk \
+                     {}; hunks must come in file order without overlapping",
+                    p.path(),
+                    k + 2,
+                    w[1].old_start,
+                    k + 1
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A `literal N` or `delta N` block from line `i`: base85 lines up to a
@@ -1680,6 +1802,10 @@ pub fn apply_text(text: &str, hunks: &[Hunk], work: &mut Compares) -> (String, V
             let want = (h.old_start.max(1) as i64 - 1 + drift).max(cursor as i64) as usize;
             (want, find(&lines, &h.old, cursor, want, work))
         };
+        // A new side that ends with no newline ends the file: placed before
+        // other lines it would join the next one onto its last.
+        let ends_file = h.new.last().is_some_and(|l| !l.ends_with('\n'));
+        let found = found.filter(|at| !ends_file || at + h.old.len() == lines.len());
         match found {
             Some(at) => {
                 for l in &lines[cursor..at] {
@@ -1885,6 +2011,82 @@ diff --git a/x y b/z\nsimilarity index 100%\nrename from x y\nrename to z\n-- \n
         assert_eq!(p.hunks[0].new, ["a\n"]);
         let (t, fits) = apply_text("a", &p.hunks, &mut Compares::default());
         assert_eq!((t.as_str(), fits), ("a\n", vec![Fit::Exact]));
+    }
+
+    #[test]
+    fn a_carriage_return_before_a_missing_newline_is_kept() {
+        // `leep diff` of a file ending `x\r` with no newline.
+        let p = one("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+x\r\n\\ No newline at end of file\n");
+        assert_eq!(p.hunks[0].new, ["x\r"]);
+        let (t, fits) = apply_text("a\n", &p.hunks, &mut Compares::default());
+        assert_eq!((t.as_str(), fits), ("x\r", vec![Fit::Exact]));
+        // On the old side it matches the file as it is.
+        let p = one("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-x\r\n\\ No newline at end of file\n+y\n");
+        assert_eq!(p.hunks[0].old, ["x\r"]);
+        let (t, fits) = apply_text("x\r", &p.hunks, &mut Compares::default());
+        assert_eq!((t.as_str(), fits), ("y\n", vec![Fit::Exact]));
+    }
+
+    #[test]
+    fn no_line_of_a_side_follows_its_no_newline_marker() {
+        // The marker ends the new side; ` c` after it would be joined on.
+        let e =
+            err("--- a/f\n+++ b/f\n@@ -1,2 +1,3 @@\n a\n+x\n\\ No newline at end of file\n c\n");
+        assert!(
+            e.contains("after `\\ No newline at end of file` ended its side"),
+            "{e}"
+        );
+        // A line of the other side may follow, as git writes a last line
+        // changed from no newline to one.
+        let p = one("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n\\ No newline at end of file\n+a\n");
+        assert_eq!(p.hunks[0].old, ["a"]);
+        // A marker with no line before it, or twice.
+        let e = err("--- a/f\n+++ b/f\n@@ -1 +1 @@\n\\ No newline at end of file\n-a\n+b\n");
+        assert!(e.contains("with no hunk line before it"), "{e}");
+        let e = err("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n\\ No newline at end of file\n");
+        assert!(e.contains("with no hunk line before it"), "{e}");
+        // Nor may a hunk follow one that ends the file.
+        let e = err("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n@@ -3 +3 @@\n-c\n+d\n");
+        assert!(e.contains("which ends the file"), "{e}");
+    }
+
+    #[test]
+    fn a_new_side_with_no_newline_fits_only_at_the_end_of_the_file() {
+        let p = one("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+x\n\\ No newline at end of file\n");
+        // Not at the end: `x` would join `c` (git writes `xc`).
+        let (t, fits) = apply_text("a\nc\n", &p.hunks, &mut Compares::default());
+        assert_eq!(fits, vec![Fit::Conflict]);
+        assert!(!t.contains("xc"), "{t}");
+        let (t, fits) = apply_text("a\n", &p.hunks, &mut Compares::default());
+        assert_eq!((t.as_str(), fits), ("x", vec![Fit::Exact]));
+    }
+
+    #[test]
+    fn hunks_out_of_order_or_overlapping_are_refused() {
+        let e = err("--- a/f\n+++ b/f\n@@ -5 +5 @@\n-e\n+E\n@@ -1 +1 @@\n-a\n+A\n");
+        assert!(e.contains("hunk 2 starts at old line 1"), "{e}");
+        let e =
+            err("--- a/f\n+++ b/f\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n@@ -3,2 +3,2 @@\n c\n-d\n+D\n");
+        assert!(e.contains("without overlapping"), "{e}");
+        // Adjacent hunks, as `diff -U0` writes them, are in order.
+        let p = one("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+A\n@@ -2 +2 @@\n-b\n+B\n");
+        assert_eq!(p.hunks.len(), 2);
+    }
+
+    #[test]
+    fn a_hunk_line_after_a_block_ended_by_text_is_refused() {
+        // A hunk cut short by a line leep does not read: the rest is not
+        // skipped as text between patches.
+        let e = err("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\nsome text\n+c\n-d\n");
+        assert!(e.contains("after line 6 ended its file block"), "{e}");
+        let e =
+            err("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\nsome text\n\\ No newline at end of file\n");
+        assert!(e.contains("ended its file block"), "{e}");
+        // A signature, a new block or a new mail ends that.
+        let v = parse_t("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\nsome text\n-- \n2.43.0\n").unwrap();
+        assert_eq!(v.len(), 1);
+        let v = parse_t("--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b\nsome text\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-a\n+b\n").unwrap();
+        assert_eq!(v.len(), 2);
     }
 
     #[test]

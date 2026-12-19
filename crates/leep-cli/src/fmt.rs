@@ -125,13 +125,29 @@ pub fn renamed_patch(from: &str, to: &str, old: Side, new: Side, binary: bool) -
             let diff = TextDiff::configure()
                 .newline_terminated(true)
                 .diff_slices(&ol, &nl);
-            out.push_str(
-                &diff
-                    .unified_diff()
-                    .context_radius(3)
-                    .header(&a, &b)
-                    .to_string(),
-            );
+            // Written here rather than by `similar`, which takes a last
+            // line ending in a bare `\r` for one that ends: it would write
+            // neither the `\n` nor the `\ No newline` marker.
+            let mut udiff = diff.unified_diff();
+            udiff.context_radius(3);
+            for (k, hunk) in udiff.iter_hunks().enumerate() {
+                if k == 0 {
+                    out.push_str(&format!("--- {a}\n+++ {b}\n"));
+                }
+                out.push_str(&format!("{}\n", hunk.header()));
+                for change in hunk.iter_changes() {
+                    out.push(match change.tag() {
+                        similar::ChangeTag::Delete => '-',
+                        similar::ChangeTag::Insert => '+',
+                        similar::ChangeTag::Equal => ' ',
+                    });
+                    let line = change.value();
+                    out.push_str(line);
+                    if !line.ends_with('\n') {
+                        out.push_str("\n\\ No newline at end of file\n");
+                    }
+                }
+            }
         }
         _ => {
             out.push_str(&format!("Binary files {a} and {b} differ\n"));
@@ -455,6 +471,26 @@ mod tests {
         assert!(b.contains("Binary files"));
         let add = file_diff("n", None, Some((b"x\n", FileKind::Regular)));
         assert!(add.contains("--- /dev/null") && add.contains("+x"));
+    }
+
+    #[test]
+    fn a_last_line_ending_in_a_bare_carriage_return_has_the_marker() {
+        let p = renamed_patch(
+            "f",
+            "f",
+            Some((&b"a\nx\r"[..], FileKind::Regular)),
+            Some((&b"a\n"[..], FileKind::Regular)),
+            false,
+        );
+        assert!(p.ends_with("-x\r\n\\ No newline at end of file\n"), "{p:?}");
+        let p = renamed_patch(
+            "f",
+            "f",
+            Some((&b"a\n"[..], FileKind::Regular)),
+            Some((&b"a\ny\r"[..], FileKind::Regular)),
+            false,
+        );
+        assert!(p.ends_with("+y\r\n\\ No newline at end of file\n"), "{p:?}");
     }
 
     #[test]

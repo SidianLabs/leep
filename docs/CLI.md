@@ -1155,6 +1155,36 @@ b/x` being the file `b/x`. A rename in such a block takes its paths from
 its `rename from`/`rename to` lines, which the `---`/`+++` lines must agree
 with.
 
+A `\ No newline at end of file` line ends its side of the file: a line of
+that side after it, a second one, one with no line before it, and a hunk
+after a hunk that so ends are refused. A hunk whose new side ends with no
+newline fits only where its old lines reach the end of the file (git would
+join the next line onto it); elsewhere it is a conflict. A block's hunks
+must come in file order without overlapping. After a block ends at a line
+leep does not read, a line starting with `+`, `-` or `\` is refused until
+the next block, a `-- ` signature or the next mail: a cut or edited hunk is
+not skipped as text. A hunk with no context and no removed line (`diff
+-U0` output) has nothing to place it by, and goes only into an empty or new
+file; leep has no `--unidiff-zero`. A binary part's reverse block must give
+back the file on disk, a reverse delta applied to the result to check it;
+with no reverse block an existing file is kept as it is. A delta copies
+ranges of the file it is applied to, so an edit inside a copied range would
+pass both: a block with a delta must also have git's full `index` line
+(`git diff --binary` writes it), whose old id must be the file's git blob
+id, as git apply checks; without it the file is kept as it is.
+
+Every block is worked out from the files on disk, so renames that swap two
+files or go round in a cycle apply. A path that one block frees and
+another makes counts as free only when the freeing block freed it: when
+the deletion or rename is kept (the file differs from what the patch
+expects), the block making the path is kept too, and says so. A file the
+working copy ignores is not the patch's to delete or rename. `--check` runs
+every check the write would, short of writing. On Windows a symbolic link
+is written as a plain file holding its target and the executable bit is
+not set or cleared; `leep apply` says so once, and `leep commit` records
+such a link as a regular file, and a file as executable only when the base
+has it so.
+
 A patch is untrusted input. Its paths stay inside the working copy: an
 absolute path, `..`, `.leep` or `.git` is refused, and so is a path with a
 symbolic link for any of its directories on disk, at any depth, before

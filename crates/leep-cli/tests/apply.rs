@@ -830,3 +830,156 @@ fn a_mode_line_does_not_turn_a_symlink_into_a_file() {
     assert!(err.contains("between a symbolic link and a file"), "{err}");
     assert_eq!(b.tree(), before);
 }
+
+/// A git block renaming `from` to `to` whole.
+fn renames(from: &str, to: &str) -> String {
+    format!(
+        "diff --git a/{from} b/{to}\nsimilarity index 100%\nrename from {from}\nrename to {to}\n"
+    )
+}
+
+#[test]
+fn a_rename_swap_or_cycle_moves_every_file() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    let before = b.tree();
+    let (a, c) = (&before["a.txt"].0, &before["c.txt"].0);
+    // git diff -B -M writes a swap as two renames.
+    ok(&b.apply(
+        &format!("{}{}", renames("a.txt", "c.txt"), renames("c.txt", "a.txt")),
+        &[],
+    ));
+    let after = b.tree();
+    assert_eq!(&after["a.txt"].0, c);
+    assert_eq!(&after["c.txt"].0, a);
+    assert_eq!(after.len(), before.len());
+
+    // A cycle of three.
+    let b = Wc::new(&mock);
+    let text = format!(
+        "{}{}{}",
+        renames("a.txt", "b.txt"),
+        renames("b.txt", "c.txt"),
+        renames("c.txt", "a.txt")
+    );
+    ok(&b.apply(&text, &[]));
+    let after = b.tree();
+    assert_eq!(after["b.txt"].0, before["a.txt"].0);
+    assert_eq!(after["c.txt"].0, before["b.txt"].0);
+    assert_eq!(after["a.txt"].0, before["c.txt"].0);
+    assert_eq!(after.len(), before.len());
+}
+
+#[test]
+fn an_add_does_not_replace_a_deletion_that_was_kept() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    b.write("b.txt", b"local edit\n");
+    let before = b.tree();
+    let text = "diff --git a/b.txt b/b.txt\ndeleted file mode 100644\n--- a/b.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-to be deleted\ndiff --git a/b.txt b/b.txt\nnew file mode 100644\n--- /dev/null\n+++ b/b.txt\n@@ -0,0 +1 @@\n+new\n";
+    let out = b.apply(text, &[]);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("it differs from what the patch deletes"),
+        "{said}"
+    );
+    assert!(said.contains("frees b.txt kept the file there"), "{said}");
+    assert_eq!(b.tree(), before);
+
+    // A rename whose source is kept, and an add of that source.
+    let b = Wc::new(&mock);
+    let before = b.tree();
+    let text = "diff --git a/c.txt b/d.txt\nold mode 100755\nnew mode 100755\nsimilarity index 100%\nrename from c.txt\nrename to d.txt\ndiff --git a/c.txt b/c.txt\nnew file mode 100644\n--- /dev/null\n+++ b/c.txt\n@@ -0,0 +1 @@\n+new\n";
+    let out = b.apply(text, &[]);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    assert_eq!(b.tree(), before);
+}
+
+#[test]
+fn an_ignored_file_is_not_the_patchs_to_rename_or_delete() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    b.write(".leepignore", b"*.log\n");
+    b.write("x.log", b"kept out\n");
+    let before = b.tree();
+    let err = refused(&b.apply(&renames("x.log", "y.log"), &[]));
+    assert!(err.contains("x.log is ignored"), "{err}");
+    let del = "--- a/x.log\n+++ /dev/null\n@@ -1 +0,0 @@\n-kept out\n";
+    let err = refused(&b.apply(del, &[]));
+    assert!(err.contains("x.log is ignored"), "{err}");
+    assert_eq!(b.tree(), before);
+}
+
+#[test]
+fn a_hunk_ending_the_file_is_not_joined_to_the_next_line() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    // The patch says `one` is the last line and ends with no newline.
+    let text = "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+ONE\n\\ No newline at end of file\n";
+    let out = b.apply(text, &[]);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let now = String::from_utf8(b.tree()["a.txt"].0.clone()).unwrap();
+    assert!(!now.contains("ONEtwo"), "{now}");
+}
+
+#[test]
+fn a_hunk_with_nothing_to_place_it_by_goes_only_into_an_empty_file() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    let before = b.tree();
+    // diff -U0: an insertion after line 2, with no context.
+    let err = refused(&b.apply("--- a/a.txt\n+++ b/a.txt\n@@ -2,0 +3 @@\n+new\n", &[]));
+    assert!(err.contains("no context and removes no line"), "{err}");
+    assert_eq!(b.tree(), before);
+    // Into a new file, or an empty one, it has one place.
+    ok(&b.apply(&adds("n.txt"), &[]));
+    b.write("e.txt", b"");
+    ok(&b.apply("--- a/e.txt\n+++ b/e.txt\n@@ -0,0 +1 @@\n+x\n", &[]));
+    assert_eq!(b.tree()["e.txt"].0, b"x\n");
+}
+
+#[test]
+fn check_refuses_what_the_real_run_refuses() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    // A file where a directory is that keeps an ignored file, which only
+    // the write sees: --check must refuse as it does.
+    b.write(".leepignore", b"*.log\n");
+    b.write("src/x.log", b"ignored\n");
+    let text = format!(
+        "--- a/src/keep.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-fn main() {{}}\n{}",
+        adds("src")
+    );
+    let before = b.tree();
+    let checked = b.apply(&text, &["--check"]);
+    let real = b.apply(&text, &[]);
+    assert_ne!(real.status.code(), Some(0), "{real:?}");
+    assert!(
+        String::from_utf8_lossy(&real.stderr).contains("src/x.log in it stays"),
+        "{real:?}"
+    );
+    assert_eq!(checked.status.code(), real.status.code(), "{checked:?}");
+    assert!(
+        String::from_utf8_lossy(&checked.stderr).contains("src/x.log in it stays"),
+        "{checked:?}"
+    );
+    assert_eq!(b.tree(), before);
+}
+
+#[test]
+fn a_file_under_a_path_the_patch_deletes_gets_a_sentence() {
+    let mock = seeded();
+    let b = Wc::new(&mock);
+    // b.txt is a file; b.txt/x under it, while b.txt stays.
+    let err = refused(&b.apply(&adds("b.txt/x"), &[]));
+    assert!(!err.contains("os error"), "{err}");
+    assert!(err.contains("b.txt is a file, not a directory"), "{err}");
+    // Deleting it and adding a file under it applies.
+    let text = format!(
+        "--- a/b.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-to be deleted\n{}",
+        adds("b.txt/x")
+    );
+    ok(&b.apply(&text, &[]));
+    assert_eq!(b.tree()["b.txt/x"].0, b"x\n");
+}
