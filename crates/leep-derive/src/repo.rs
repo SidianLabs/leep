@@ -745,6 +745,10 @@ impl Default for CacheScale {
 }
 
 impl CacheScale {
+    pub(crate) fn new(total: usize) -> Self {
+        CacheScale { total }
+    }
+
     pub(crate) fn of(self, default: usize) -> usize {
         (default as u128 * self.total as u128 / DEFAULT_CACHE_BYTES as u128) as usize
     }

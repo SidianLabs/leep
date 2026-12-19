@@ -102,6 +102,30 @@ fn sql(stores: &Stores, statement: &str) {
     });
 }
 
+/// Until every changeset in `ids` has its `history-tree-v4` row stored.
+fn wait_for_history_rows(stores: &Stores, ids: &[String]) {
+    let ids: Vec<Hash> = ids.iter().map(|id| id.parse().unwrap()).collect();
+    rt().block_on(async {
+        let meta = leep_meta::open_meta_store(&stores.meta).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let rows = meta
+                .get_derived_many("history-tree-v4", &ids)
+                .await
+                .unwrap();
+            if rows.iter().all(Option::is_some) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "history-tree-v4 rows still missing after 60 s: {:?}",
+                rows.iter().map(Option::is_some).collect::<Vec<_>>()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    });
+}
+
 struct Populated {
     /// Changeset ids, oldest first.
     ids: Vec<String>,
@@ -151,6 +175,10 @@ fn populate(stores: &Stores, root: &Path) -> Populated {
         .collect();
     ids.reverse();
     let tip_tree = entries[0]["root_tree"].as_str().unwrap().parse().unwrap();
+    // A query may answer from history rows a derivation has staged but not
+    // stored yet, and the server is killed below: wait for the rows, which
+    // the test expects verify to check.
+    wait_for_history_rows(stores, &ids);
     drop(server);
     Populated { ids, tip_tree }
 }
