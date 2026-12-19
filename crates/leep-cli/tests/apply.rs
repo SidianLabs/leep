@@ -441,7 +441,10 @@ fn a_symlink_the_patch_makes_is_not_written_through() {
         format!("{}{link}", adds("link/x")),
     ] {
         let err = refused(&b.apply(&text, &[]));
-        assert!(err.contains("link is a file, not a directory"), "{err}");
+        assert!(
+            err.contains("link is a symbolic link, not a directory"),
+            "{err}"
+        );
     }
     assert_eq!(b.tree(), before);
     assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);

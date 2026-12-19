@@ -231,10 +231,20 @@ fn print_condemn(r: &SweepCondemnReport) {
         );
     }
     outln!("reachability rows written: {}", r.reach_rows_written);
+    print_bad_origin_rows(r.bad_origin_rows);
+}
+
+/// Only when there are any: each ends what its chain keeps, and `verify`
+/// names them.
+fn print_bad_origin_rows(n: u64) {
+    if n > 0 {
+        outln!("rebased-origin rows that do not decode (each ends its chain; see verify): {n}");
+    }
 }
 
 fn print_collect(r: &SweepCollectReport) {
     outln!("collect: unreachable: {}", r.unreachable);
+    print_bad_origin_rows(r.bad_origin_rows);
     outln!("collect: newer than fence, left alone: {}", r.fence_pending);
     outln!("collect: rescued by reference: {}", r.rescued_by_reference);
     outln!(

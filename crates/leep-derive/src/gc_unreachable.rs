@@ -1,8 +1,10 @@
 //! What garbage collection of unreachable changesets would reclaim, counted
 //! without changing anything (ADR 0059, experiment E4).
 //!
-//! Read-only by construction: it lists and reads changesets, refs, the ref
-//! log, derived rows and tree nodes, and never derives a missing row. The
+//! It lists and reads changesets, refs, the ref log, derived rows and tree
+//! nodes, and writes nothing of its own; but a tree node it reads that was
+//! never stored (ADR 0069) is derived, and that can store a missing
+//! `root_tree` row of the chain it is built from. The
 //! roots are ADR 0059's (refs, every ref log entry, scan windows,
 //! attestations, mirror maps, grace; land ids are not roots), and a second
 //! policy keeps the ref log only for a retention, to size the follow-up ADR
@@ -116,6 +118,9 @@ pub struct UnreachableReport {
     /// Ref log entries with operation `land`.
     pub lands: u64,
     pub rebased_links: u64,
+    /// `rebased-origin-v1` rows whose value does not decode, each counted
+    /// once. The sweep's mark ends a chain at such a row.
+    pub bad_origin_rows: u64,
     /// Originals whose copy is in some head's scan window.
     pub window_originals: u64,
     pub attested: u64,
@@ -350,10 +355,11 @@ pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<Unreachabl
     let mut origin_of: HashMap<u32, u32> = HashMap::new();
     let mut copy_of: HashMap<u32, u32> = HashMap::new();
     for (key, value) in all_rows(repo, REBASED_ORIGIN_KIND).await? {
-        let (Some(copy), Some(orig)) = (
-            g.idx(&ChangesetId(key)),
-            decode_id(&value).and_then(|o| g.idx(&o)),
-        ) else {
+        let Some(orig) = decode_id(&value) else {
+            r.bad_origin_rows += 1;
+            continue;
+        };
+        let (Some(copy), Some(orig)) = (g.idx(&ChangesetId(key)), g.idx(&orig)) else {
             continue;
         };
         origin_of.insert(copy, orig);
@@ -437,14 +443,12 @@ pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<Unreachabl
     // The landed-copy scan window of every head (root 3): the scan's stack
     // walk visits at most LANDED_COPY_SCAN changesets, each within
     // LANDED_COPY_SCAN - 1 parent hops of the head, which this covers.
-    let mut window: HashSet<u32> = HashSet::new();
+    let mut first: Vec<u32> = Vec::new();
     for &h in &heads {
         let mut depth: HashMap<u32, usize> = HashMap::from([(h, 0)]);
         let mut queue = VecDeque::from([h]);
         while let Some(i) = queue.pop_front() {
-            if let Some(o) = origin_of.get(&i) {
-                window.insert(*o);
-            }
+            first.extend(origin_of.get(&i).copied());
             let d = depth[&i];
             if d + 1 >= crate::land::LANDED_COPY_SCAN {
                 continue;
@@ -458,6 +462,17 @@ pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<Unreachabl
         }
     }
 
+    // Their chains, by the sweep's own walk.
+    let window: HashSet<u32> = crate::changeset_reach::chain_closure(first, |level| {
+        let next: Vec<u32> = level
+            .iter()
+            .filter_map(|i| origin_of.get(i).copied())
+            .collect();
+        std::future::ready(Ok(next))
+    })
+    .await?
+    .into_iter()
+    .collect();
     let base: Vec<u32> = heads.iter().chain(&window).copied().collect();
 
     // Attestations and mirror maps, asked only about changesets the fewest
@@ -676,6 +691,9 @@ async fn tree_candidates(
         want.sort_unstable();
         want.dedup();
         let keys: Vec<Hash> = want.iter().map(|&i| g.ids[i as usize].0).collect();
+        // The nodes walked below are in the trees of the chunk, its first
+        // parents and its copies: read under them (ADR 0069).
+        let scope: Vec<ChangesetId> = want.iter().map(|&i| g.ids[i as usize]).collect();
         let rows = repo.meta().get_derived_many("root_tree", &keys).await?;
         let roots: HashMap<u32, Hash> = want
             .iter()
@@ -709,7 +727,7 @@ async fn tree_candidates(
             }
             read.sort_unstable();
             read.dedup();
-            let nodes = read_nodes(repo, &read, r).await?;
+            let nodes = Repo::under(&scope, read_nodes(repo, &read, r)).await?;
             for (a, refs, kept) in level {
                 if a == empty || refs.contains(&Some(a)) {
                     continue;
@@ -827,6 +845,7 @@ impl Live {
         let mut stack: Vec<Hash> = Vec::new();
         for chunk in changesets.chunks(PAGE) {
             let keys: Vec<Hash> = chunk.iter().map(|&i| g.ids[i as usize].0).collect();
+            let scope: Vec<ChangesetId> = chunk.iter().map(|&i| g.ids[i as usize]).collect();
             let rows = repo.meta().get_derived_many("root_tree", &keys).await?;
             for (&i, v) in chunk.iter().zip(rows) {
                 let Some(v) = v else { continue };
@@ -840,7 +859,8 @@ impl Live {
             while !stack.is_empty() {
                 let take = stack.len().min(NODE_BATCH);
                 let level: Vec<Hash> = stack.split_off(stack.len() - take);
-                for (node, size) in read_nodes(repo, &level, r).await?.into_values() {
+                let read = Repo::under(&scope, read_nodes(repo, &level, r));
+                for (node, size) in read.await?.into_values() {
                     if let Some(size) = size {
                         self.tally.tree_nodes += 1;
                         self.tally.tree_node_bytes += size;
@@ -919,7 +939,11 @@ mod tests {
         let before = snapshot(&r).await;
 
         let rep = report(&r, &opts()).await.unwrap();
-        assert_eq!(snapshot(&r).await, before, "the report must write nothing");
+        assert_eq!(
+            snapshot(&r).await,
+            before,
+            "the report writes nothing while every root_tree row is stored"
+        );
         assert_eq!(rep.changesets, 5); // base, one, two, two's copy, wip
         assert_eq!(rep.lands, 2);
         assert_eq!(rep.rebased_links, 1);
