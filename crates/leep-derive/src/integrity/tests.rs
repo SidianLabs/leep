@@ -2250,3 +2250,31 @@ async fn blame_rows_of_no_tip_are_counted() {
         before.derived[BLAME_KIND].checked
     );
 }
+
+/// Under `--full`, the per-changeset rows are read a visit window at a time:
+/// across several windows every stored row is found and compared, none is
+/// reported missing, history-tree-v4 included.
+#[tokio::test]
+async fn per_changeset_rows_are_found_across_visit_windows() {
+    let meta = Arc::new(MemoryMetaStore::new());
+    let r = Repo::new(Arc::new(MemoryBlobStore::new()), meta.clone());
+    let n = 2 * super::verify::VISIT_WINDOW + 7;
+    let mut head = commit(&r, &[], &[("a.txt", Some(&b"0\n"[..]))]).await;
+    for i in 1..n {
+        let path = format!("d{}/f.txt", i % 5);
+        let text = format!("{i}\n");
+        head = commit(&r, &[head], &[(&path, Some(text.as_bytes()))]).await;
+    }
+    assert!(meta.cas_ref("main", None, Some(head)).await.unwrap());
+    derived::derive::<HistoryTree>(&r, head).await.unwrap();
+    derived::derive::<LastMerge>(&r, head).await.unwrap();
+    let rep = verify(&Repo::new(r.blobs().clone(), meta), &full(), &Quiet)
+        .await
+        .unwrap();
+    assert!(rep.ok(), "{:#?}", rep.problems);
+    for kind in ["history-tree-v4", "last_merge-v1"] {
+        let s = &rep.derived[kind];
+        assert_eq!(s.missing, 0, "{kind}: {s:?}");
+        assert_eq!(s.checked, n as u64, "{kind}: {s:?}");
+    }
+}

@@ -109,7 +109,7 @@ pub enum BlameRecompute {
 
 /// Changesets checked together, their stored rows read in one round trip
 /// per kind.
-const VISIT_WINDOW: usize = 64;
+pub(crate) const VISIT_WINDOW: usize = 64;
 
 /// Decoded history parts [`Verifier::history_row`] keeps. Bounded by
 /// count, not bytes: a part of a hot path is larger than most.
