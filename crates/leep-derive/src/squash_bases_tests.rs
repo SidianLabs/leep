@@ -296,3 +296,16 @@ async fn a_common_squash_hides_what_it_holds() {
         assert!(text(r, m2, f).await.is_some(), "{f}");
     }
 }
+
+/// A valid claim whose holds the other side does not have changes nothing:
+/// a branch on the squash's own parent merges against that parent.
+#[tokio::test]
+async fn a_claim_the_other_side_does_not_hold_is_ignored() {
+    let w = world().await;
+    let r = &w.r;
+    let s = squash(r, w.base, w.t2).await;
+    let on_base = commit(r, &[w.base], &[("n", Some("n\n"))], "on base").await;
+    assert_eq!(r.merge_bases(on_base, s).await.unwrap(), vec![w.base]);
+    assert_eq!(r.merge_bases(s, on_base).await.unwrap(), vec![w.base]);
+    merged(r, on_base, s).await.unwrap();
+}
