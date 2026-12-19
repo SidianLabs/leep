@@ -1811,7 +1811,16 @@ async fn run_unreachable_report(
     outln!("refs: {}", r.refs);
     outln!("ref log entries: {} ({} lands)", r.ref_log_entries, r.lands);
     outln!("rebased-origin links: {}", r.rebased_links);
-    outln!("originals in a scan window: {}", r.window_originals);
+    if r.bad_origin_rows > 0 {
+        outln!(
+            "rebased-origin rows that do not decode (each ends its chain; see verify): {}",
+            r.bad_origin_rows
+        );
+    }
+    outln!(
+        "originals kept by a scan window, chains included: {}",
+        r.window_originals
+    );
     outln!("unreachable but attested: {}", r.attested);
     outln!("unreachable but mirrored: {}", r.mirrored);
     outln!(
