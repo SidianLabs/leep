@@ -1286,9 +1286,10 @@ impl MetaStore for SqliteMetaStore {
         Ok(done.rows_affected() == 1)
     }
 
-    /// One `BEGIN IMMEDIATE` transaction, a statement per swap: the write
-    /// lock is taken first, so the batch is one commit and atomic here,
-    /// which the trait does not promise.
+    /// One `BEGIN IMMEDIATE` transaction, a statement per swap: the
+    /// database's write lock is taken first and held for the whole batch,
+    /// so the batch is one commit and atomic here, which the trait does not
+    /// promise. Other writers wait for it, up to the busy timeout.
     async fn cas_derived_many(&self, kind: &str, swaps: &[DerivedSwap]) -> Result<Vec<bool>> {
         check_derived_swaps(swaps)?;
         if swaps.is_empty() {

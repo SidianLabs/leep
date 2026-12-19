@@ -991,6 +991,13 @@ pub trait MetaStore: Send + Sync + 'static {
     /// after an error any of them may have been made. At most
     /// [`CAS_DERIVED_BATCH`] swaps, no key twice ([`check_derived_swaps`]).
     ///
+    /// A swap may answer false without a concurrent change being visible
+    /// afterwards (a backend that aborted the batch, having written nothing,
+    /// answers every swap lost): a caller reads the row again, as after any
+    /// lost swap. A kind written this way should not also be written by
+    /// [`put_derived_many`](Self::put_derived_many), whose batches lock rows
+    /// in another order.
+    ///
     /// The default makes one `cas_derived` call per swap, which keeps the
     /// guarantee; the database backends make one statement or transaction,
     /// and a wrapper store forwards to the store it wraps.

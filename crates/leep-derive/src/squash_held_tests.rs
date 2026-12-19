@@ -314,6 +314,37 @@ async fn a_batch_retries_only_the_rows_that_lost() {
     }
 }
 
+/// Past one batch: of 300 rows, swapped in two calls of 256 and 44, one in
+/// the second call lost; only it is swapped again, and every row ends with
+/// the squash.
+#[tokio::test]
+async fn a_row_that_lost_in_a_later_batch_is_retried_alone() {
+    let w = world().await;
+    let s = ChangesetId(leep_core::Hash([6; 32]));
+    let other = ChangesetId(leep_core::Hash([1; 32]));
+    let ids: Vec<ChangesetId> = (0..300u32)
+        .map(|i| ChangesetId(leep_core::Hash::of_blob(&i.to_be_bytes())))
+        .collect();
+    let late = ids[280];
+    let row = SquashHeld {
+        squashes: vec![other],
+    };
+    w.r.meta()
+        .put_derived(SQUASH_HELD_KIND, &late.0, Bytes::from(row.encode()))
+        .await
+        .unwrap();
+    let todo = ids.iter().map(|id| (*id, None)).collect();
+    assert_eq!(w.r.append_rows(s, todo).await.unwrap(), 301);
+    for id in &ids {
+        let want = if *id == late {
+            sorted(vec![other, s])
+        } else {
+            vec![s]
+        };
+        assert_eq!(held(&w.r, *id).await, want);
+    }
+}
+
 /// Squashes stored before the kind existed: `n` changesets on `base`, each
 /// with a row naming it and no entry.
 async fn old_squashes(w: &World, n: usize) -> Vec<(ChangesetId, ChangesetId)> {

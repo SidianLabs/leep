@@ -1941,11 +1941,17 @@ impl MetaStore for PostgresMetaStore {
     }
 
     /// One statement. The rows swapped from a value are locked first in key
-    /// order (the `ORDER BY` under `FOR UPDATE`) and the rows swapped from
-    /// none are inserted in key order, as batched writes take them
-    /// (`put_derived_many`), so two batches sharing keys wait for each other
-    /// instead of deadlocking. An update re-checks the value on the row it
-    /// locked, as `cas_derived`'s does.
+    /// order (the `ORDER BY` under `FOR UPDATE`), then the rows swapped from
+    /// none are inserted in key order, so two batches of swaps sharing keys
+    /// wait for each other instead of deadlocking. A row another writer
+    /// changed after the statement began is locked in its new version, which
+    /// the update, reading the statement's snapshot, does not see: that swap
+    /// answers false without a write, and the caller reads the row again.
+    ///
+    /// Against another kind of batched write of the same rows (which locks
+    /// them in one pass) Postgres may still find a deadlock and abort this
+    /// statement, which then wrote nothing: that is answered as every swap
+    /// lost, so the caller reads the rows again and retries.
     async fn cas_derived_many(&self, kind: &str, swaps: &[DerivedSwap]) -> Result<Vec<bool>> {
         check_derived_swaps(swaps)?;
         if swaps.is_empty() {
@@ -1958,7 +1964,7 @@ impl MetaStore for PostgresMetaStore {
             .map(|s| s.expected.as_deref().unwrap_or_default())
             .collect();
         let new: Vec<&[u8]> = swaps.iter().map(|s| s.new.as_ref()).collect();
-        let won: Vec<i64> = sqlx::query_scalar(
+        let won: std::result::Result<Vec<i64>, sqlx::Error> = sqlx::query_scalar(
             "WITH input AS (\
                SELECT * FROM UNNEST($2::bytea[], $3::bool[], $4::bytea[], $5::bytea[]) \
                  WITH ORDINALITY AS t(key, from_value, expected, new, ord)), \
@@ -1985,8 +1991,14 @@ impl MetaStore for PostgresMetaStore {
         .bind(&expected)
         .bind(&new)
         .fetch_all(self.db_for("cas_derived_many"))
-        .await
-        .map_err(storage)?;
+        .await;
+        let won = match won {
+            Err(e) if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("40P01") => {
+                tracing::debug!("cas_derived_many aborted as a deadlock; every swap lost");
+                return Ok(vec![false; swaps.len()]);
+            }
+            r => r.map_err(storage)?,
+        };
         let mut out = vec![false; swaps.len()];
         for ord in won {
             let slot = usize::try_from(ord - 1)

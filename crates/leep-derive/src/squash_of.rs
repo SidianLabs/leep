@@ -335,23 +335,31 @@ impl Repo {
     ) -> Result<usize> {
         let mut tried = 0;
         for _ in 0..HELD_APPEND_TRIES {
-            let swaps: Vec<DerivedSwap> = todo
+            // Each swap with the error of the row it replaces, if that row
+            // did not decode: reported only once the replacement is made.
+            let (swaps, undecodable): (Vec<DerivedSwap>, Vec<Option<String>>) = todo
                 .iter()
                 .filter_map(|(id, now)| {
-                    let next = held_with(squash, *id, now.as_deref());
-                    (now.as_deref() != Some(&next[..])).then(|| DerivedSwap {
-                        key: id.0,
-                        expected: now.clone(),
-                        new: next.into(),
+                    let (next, bad) = held_with(squash, now.as_deref());
+                    (now.as_deref() != Some(&next[..])).then(|| {
+                        let swap = DerivedSwap {
+                            key: id.0,
+                            expected: now.clone(),
+                            new: next.into(),
+                        };
+                        (swap, bad)
                     })
                 })
-                .collect();
+                .unzip();
             if swaps.is_empty() {
                 return Ok(tried);
             }
             tried += swaps.len();
             let mut lost = Vec::new();
-            for part in swaps.chunks(CAS_DERIVED_BATCH) {
+            for (part, bad) in swaps
+                .chunks(CAS_DERIVED_BATCH)
+                .zip(undecodable.chunks(CAS_DERIVED_BATCH))
+            {
                 let won = self.meta().cas_derived_many(SQUASH_HELD_KIND, part).await?;
                 if won.len() != part.len() {
                     return Err(Error::Storage(format!(
@@ -360,12 +368,23 @@ impl Repo {
                         part.len()
                     )));
                 }
-                lost.extend(
-                    part.iter()
-                        .zip(won)
-                        .filter(|(_, w)| !w)
-                        .map(|(s, _)| ChangesetId(s.key)),
-                );
+                for ((s, w), bad) in part.iter().zip(won).zip(bad) {
+                    let id = ChangesetId(s.key);
+                    if !w {
+                        lost.push(id);
+                    } else if let Some(e) = bad {
+                        // What it named is lost until the backfill runs
+                        // again; verify --full reports each entry missing
+                        // meanwhile.
+                        metrics::counter!("leep_squash_held_undecodable_total").increment(1);
+                        tracing::warn!(
+                            changeset = %id,
+                            error = %e,
+                            "replaced a squash-held-v1 row that did not decode; \
+                             run `leep-server index-squash-holds` to restore its other entries"
+                        );
+                    }
+                }
             }
             if lost.is_empty() {
                 return Ok(tried);
@@ -383,37 +402,27 @@ impl Repo {
         }
         let id = todo.first().map(|(id, _)| *id).unwrap_or(squash);
         Err(Error::Conflict(format!(
-            "the squash-held-v1 row of {id} changed under {HELD_APPEND_TRIES} \
-             appends of squash {squash} in a row; the squash was not stored, try again"
+            "{} squash-held-v1 rows, {id} among them, changed under {HELD_APPEND_TRIES} \
+             appends of squash {squash} in a row; the squash was not stored, try again",
+            todo.len()
         )))
     }
 }
 
-/// The bytes of the `squash-held-v1` row of `id` with `squash` added to
-/// `now`, its bytes as last read: a row that does not decode is replaced as
-/// if empty, one out of order is put in order.
-fn held_with(squash: ChangesetId, id: ChangesetId, now: Option<&[u8]>) -> Vec<u8> {
-    let mut held = match now.map(SquashHeld::decode) {
-        None => SquashHeld::default(),
-        Some(Ok(h)) => h,
-        Some(Err(e)) => {
-            // What it named is lost until the backfill runs again;
-            // verify --full reports each entry missing meanwhile.
-            metrics::counter!("leep_squash_held_undecodable_total").increment(1);
-            tracing::warn!(
-                changeset = %id,
-                error = %e,
-                "replacing a squash-held-v1 row that does not decode; \
-                 run `leep-server index-squash-holds` to restore its other entries"
-            );
-            SquashHeld::default()
-        }
+/// The bytes of a `squash-held-v1` row with `squash` added to `now`, its
+/// bytes as last read, and, for a row that does not decode, why: it is
+/// replaced as if empty. A row out of order is put in order.
+fn held_with(squash: ChangesetId, now: Option<&[u8]>) -> (Vec<u8>, Option<String>) {
+    let (mut held, bad) = match now.map(SquashHeld::decode) {
+        None => (SquashHeld::default(), None),
+        Some(Ok(h)) => (h, None),
+        Some(Err(e)) => (SquashHeld::default(), Some(e.to_string())),
     };
     if !held.is_ordered() {
         held.squashes.sort();
         held.squashes.dedup();
     }
-    held.with(squash).unwrap_or(held).encode()
+    (held.with(squash).unwrap_or(held).encode(), bad)
 }
 
 /// The `squash-of-v1` row of squash `id`.

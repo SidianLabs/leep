@@ -343,10 +343,12 @@ the same in a land batch's flush, on the land lane, against the 2 of a
 squash of a short review ref. Before the batched swap it made one swap per
 held id, 4 at a time: about 250 round trips more for such a land on
 Postgres. On Postgres a batch is one statement: the rows swapped from a
-value are locked in key order first, and the rows swapped from none are
-inserted in key order, as every batched write of `derived` takes them, so
-two batches sharing rows wait for each other instead of deadlocking. On
-SQLite it is one `BEGIN IMMEDIATE` transaction.
+value are locked in key order first, then the rows swapped from none are
+inserted in key order, so two batches of swaps sharing rows wait for each
+other instead of deadlocking. No other batched write takes `squash-held-v1`
+rows; were one to deadlock with a batch, the batch wrote nothing and
+answers every swap lost, and the round is tried again. On SQLite it is one
+`BEGIN IMMEDIATE` transaction.
 
 **A row that does not decode** is replaced, by the next append to it, with
 a row naming only the squash appended. Its other entries are lost until
