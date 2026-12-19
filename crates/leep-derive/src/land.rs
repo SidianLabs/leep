@@ -1280,7 +1280,8 @@ impl Repo {
                 // so the swap from `start` cannot repeat it.
                 self.recorded_lands(target_ref, &lands),
                 async {
-                    // A lone land reads no more than the prefetch would.
+                    // A lone land reads what it uses itself; the prefetch pays
+                    // only across a batch.
                     if ids.len() > 1 {
                         staging.prefetch(self, &ids).await;
                     }
@@ -1293,6 +1294,19 @@ impl Repo {
                     origins
                 }
             );
+            // The lands' own rebased-origin rows: a later land's scan meets an
+            // earlier one's copy and follows it back past its original
+            // (`copy_of_a_copy`), which would otherwise read once per land.
+            // After the reads above and before the skiplist plan, so it never
+            // competes with them for the land lane's connections.
+            if ids.len() > 1 {
+                let want = ids
+                    .iter()
+                    .filter(|id| !origins.contains_key(id))
+                    .copied()
+                    .collect();
+                let _ = staged.read_origins(want, &mut origins).await;
+            }
             // The rows the copies' skiplists are built from, read a level at
             // a time for the whole batch beside its replays, which wait for
             // them only to build a copy (ADR 0079). Started after the reads
@@ -1977,29 +1991,40 @@ impl Repo {
                 next.extend(parents.iter().copied().filter(|p| seen.insert(*p)));
             }
         }
+        let _ = self.read_origins(want, origins).await;
+    }
+
+    /// Read the rebased-origin rows of `want` into `origins`, in one batched
+    /// read. A row that does not decode is not recorded and comes back in
+    /// the answer, for the caller to judge.
+    async fn read_origins(
+        &self,
+        want: Vec<ChangesetId>,
+        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+    ) -> Result<HashSet<ChangesetId>> {
+        let mut bad = HashSet::new();
         if want.is_empty() {
-            return;
+            return Ok(bad);
         }
         let keys: Vec<_> = want.iter().map(|id| id.0).collect();
-        let Ok(rows) = self
+        let rows = self
             .meta()
             .get_derived_many(crate::REBASED_ORIGIN_KIND, &keys)
-            .await
-        else {
-            return;
-        };
+            .await?;
         for (id, row) in want.into_iter().zip(rows) {
-            match row {
+            match row.map(|v| <[u8; 32]>::try_from(v.as_ref())) {
                 None => {
                     origins.insert(id, None);
                 }
-                Some(v) => {
-                    if let Ok(arr) = <[u8; 32]>::try_from(v.as_ref()) {
-                        origins.insert(id, Some(ChangesetId(leep_core::Hash(arr))));
-                    }
+                Some(Ok(arr)) => {
+                    origins.insert(id, Some(ChangesetId(leep_core::Hash(arr))));
+                }
+                Some(Err(_)) => {
+                    bad.insert(id);
                 }
             }
         }
+        Ok(bad)
     }
 
     /// The server's rebased copy of `cs` among `head`'s ancestors, if an
@@ -2025,6 +2050,8 @@ impl Repo {
         let mut seen = HashSet::from([head]);
         let mut next = VecDeque::from([head]);
         let mut scanned = 0;
+        // Each scanned copy's origin, and the copy it leads back to.
+        let mut lead: HashMap<ChangesetId, ChangesetId> = HashMap::new();
         while let Some(id) = next.pop_front() {
             let origin = match origins.get(&id) {
                 Some(o) => *o,
@@ -2037,6 +2064,9 @@ impl Repo {
             if origin == Some(cs) {
                 return Ok(Some(id));
             }
+            if let Some(o) = origin {
+                lead.entry(o).or_insert(id);
+            }
             scanned += 1;
             if scanned >= LANDED_COPY_SCAN {
                 break;
@@ -2047,7 +2077,121 @@ impl Repo {
                 }
             }
         }
+        self.copy_of_a_copy(cs, lead, origins).await
+    }
+
+    /// A copy of a copy of `cs`: the git mirror replays a ref's unpushed
+    /// lands each time git moves first (ADR 0062), so a land may sit on the
+    /// ref as a copy of its server copy, whose row names only that copy.
+    /// `lead` maps each origin the scan found to its copy on the ref; their
+    /// origins are followed, one batched read a level, through chains of up
+    /// to `MAX_REBASE_CHAIN` copies (the cap of `rebase_chain`). Past the
+    /// first level only copies that look like `cs` are followed; a longer
+    /// chain of those is refused (400) rather than guessed, and a damaged
+    /// row on one fails the land (500). Run only when the scan found no
+    /// direct copy: a land among copies of other changes costs one batched
+    /// read of small rows, nearly always absent.
+    ///
+    /// A chain is only as long as its middle copies are kept. The sweep keeps
+    /// the original of every copy in a head's scan window (ADR 0059 root 3)
+    /// with its row, so a change copied twice is found while its copy is in
+    /// the window. The middle copy of a longer chain can be swept once the
+    /// retention has passed, and the walk then stops there, as before this.
+    async fn copy_of_a_copy(
+        &self,
+        cs: ChangesetId,
+        mut lead: HashMap<ChangesetId, ChangesetId>,
+        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+    ) -> Result<Option<ChangesetId>> {
+        let mut done: HashSet<ChangesetId> = HashSet::new();
+        // Whether the leads left are known to look like `cs`.
+        let mut alike = false;
+        // The copy on the ref is the first of the chain's copies.
+        for _ in 1..crate::signatures::MAX_REBASE_CHAIN {
+            lead.retain(|id, _| done.insert(*id));
+            if lead.is_empty() {
+                break;
+            }
+            let want: Vec<ChangesetId> = lead
+                .keys()
+                .filter(|id| !origins.contains_key(id))
+                .copied()
+                .collect();
+            let bad = self.read_origins(want, origins).await?;
+            let mut deeper = HashMap::new();
+            // Leads whose row does not decode, by copy.
+            let mut damaged = Vec::new();
+            for (id, copy) in lead {
+                if bad.contains(&id) {
+                    damaged.push(copy);
+                    continue;
+                }
+                match origins.get(&id).copied().flatten() {
+                    Some(o) if o == cs => return Ok(Some(copy)),
+                    Some(o) => {
+                        deeper.entry(o).or_insert(copy);
+                    }
+                    None => {}
+                }
+            }
+            // Only a lead that goes on (a copy of a copy, rare) or whose row
+            // is damaged is compared with `cs`: every copy keeps its
+            // original's author, timestamp and message (`rebased_copy`), so
+            // one that does not look like `cs` cannot lead back to it. A
+            // land among copies of other changes reads no changeset here,
+            // and an unrelated long chain never meets the bound.
+            if !alike && (!deeper.is_empty() || !damaged.is_empty()) {
+                let mut copies: Vec<ChangesetId> = deeper.values().copied().collect();
+                copies.extend(&damaged);
+                let like = self.looks_like(cs, copies).await?;
+                deeper.retain(|_, c| like.contains(c));
+                damaged.retain(|c| like.contains(c));
+                alike = true;
+            }
+            if let Some(copy) = damaged.first() {
+                return Err(Error::Encoding(format!(
+                    "bad rebased-origin value on the rebase chain of {copy}, a copy that may \
+                     be of {cs}"
+                )));
+            }
+            lead = deeper;
+        }
+        lead.retain(|id, _| !done.contains(id));
+        if !lead.is_empty() {
+            // Landing it could add it a second time; not landing it could
+            // drop it. Neither is safe to guess. Not a conflict: the same
+            // request fails again, so a client must not resend it.
+            return Err(Error::Invalid(format!(
+                "cannot tell whether {cs} is already on the ref: a change there was rebased \
+                 from it more than {} times; rebase {cs} onto the ref's head and land again",
+                crate::signatures::MAX_REBASE_CHAIN
+            )));
+        }
         Ok(None)
+    }
+
+    /// Those of `copies` with `cs`'s author, timestamp and message, read in
+    /// one batch with `cs`.
+    async fn looks_like(
+        &self,
+        cs: ChangesetId,
+        mut copies: Vec<ChangesetId>,
+    ) -> Result<HashSet<ChangesetId>> {
+        copies.push(cs);
+        let found = self.meta().get_changesets(&copies).await?;
+        let Some(Some(me)) = found.last() else {
+            return Err(Error::NotFound(format!("changeset {cs}")));
+        };
+        Ok(copies
+            .iter()
+            .zip(&found)
+            .filter(|(_, c)| {
+                c.as_ref().is_some_and(|c| {
+                    c.author == me.author && c.timestamp == me.timestamp && c.message == me.message
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect())
     }
 
     /// `MetaStore::cas_ref` for callers outside `land`, with the ref rules and

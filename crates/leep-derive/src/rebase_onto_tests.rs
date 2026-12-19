@@ -451,3 +451,60 @@ impl<A: Send> LandForward<A> for Never {
         panic!("nothing is forwarded from here")
     }
 }
+
+/// How many changesets on `head`'s first-parent history carry `message`.
+async fn on_main(r: &Repo, head: ChangesetId, message: &str) -> usize {
+    let mut n = 0;
+    let mut cur = Some(head);
+    while let Some(id) = cur {
+        let c = r.get_changeset(id).await.unwrap();
+        n += usize::from(c.message == message);
+        cur = c.parents.first().copied();
+    }
+    n
+}
+
+/// A change the mirror replayed twice, because the push of its first
+/// replay lost to a person's push and git moved on, still counts as landed
+/// for a stack built on the original: its copy's copy names only the first
+/// copy as its origin, and the land must follow that chain, not land the
+/// change again.
+#[tokio::test]
+async fn a_change_replayed_twice_is_not_landed_again() {
+    let r = repo();
+    let s = split(&r).await;
+    // git gained t1; the mirror replays a and b onto it.
+    let RebaseOntoResponse::Moved { head: once, .. } = r
+        .rebase_onto("main", s.t1, s.base, Some("mirror"), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a move")
+    };
+    // Its push lost to git's t: replayed again, onto t.
+    let RebaseOntoResponse::Moved { head: twice, .. } = r
+        .rebase_onto("main", s.t, s.t1, Some("mirror"), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a move")
+    };
+    assert_ne!(once, twice);
+    // b landed again (an answer lost) is found, through two copies.
+    let LandResponse::Landed {
+        landed, rebased, ..
+    } = r.land(s.b, "main").await.unwrap()
+    else {
+        panic!("expected a land")
+    };
+    assert_eq!((landed, rebased), (twice, true));
+    assert_eq!(r.resolve("main").await.unwrap(), twice);
+    // The agent that landed b goes on from it.
+    let c = commit(&r, &[s.b], &[("c", Some("c\n"))], "c").await;
+    let LandResponse::Landed { landed, .. } = r.land(c, "main").await.unwrap() else {
+        panic!("expected a land")
+    };
+    for m in ["a", "b", "c"] {
+        assert_eq!(on_main(&r, landed, m).await, 1, "{m} on main once");
+    }
+}

@@ -787,7 +787,7 @@ what lands. Before anything is made, it refuses:
 | The branch has commits this copy lacks | 1 | `leep sync`, look at them |
 | With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
 | The target has moved, and the two have merged each other, or the branch has more than 64 changesets | 5 | the same; the branch's own changes cannot be told from the target's |
-| The branch changes no file | 6 | nothing to land |
+| The branch changes no file, and its head is not in the target's history | 6 | nothing to land (a head in it, as with no commits of its own or a branch behind the target, exits 0: below) |
 
 Then it compares the new changeset with the branch's head, and lands it only
 if no file differs.
@@ -808,6 +808,31 @@ if no file differs.
 - **Running it again** is safe. After a lost answer it sends the same land
   again, which cannot land twice; after a refusal for review it uses the same
   changeset, as long as the branch, the target and the message are the same.
+- **Already landed.** Nothing is made or moved, and it exits 0, in two
+  cases, also with `--exact`:
+  - The branch's head is in the target's history: it landed as itself, or
+    the branch has no commits of its own, or is behind the target.
+    `nothing to land: BRANCH's head ID is already in TARGET's history`.
+    Whatever the target did since stands, a revert included; to apply the
+    change again, commit it again (revert the revert) and land that.
+  - The target has every file the branch changes (content, kind, or its
+    absence) as the branch's head has it: the squash landed, or the branch
+    landed commit by commit as copies.
+    `nothing to land: TARGET already has BRANCH's files (landed as ID)`,
+    where `ID` is the changeset that put them there, looked for among the
+    target's last 200 changesets; without the parenthesis when it is not
+    found. If the target has since changed one of those files back, the
+    test fails and the squash lands again: that is how to apply it again
+    on purpose.
+
+  A branch only part of which is on the target lands the rest. The working
+  copy stays on the branch, and a squash left waiting for a review is
+  dropped. `--json` keeps the land answer's shape, with `landed` the
+  target's head and `attempts` 0, and adds
+  `nothing_to_land: {reason, landed_as}` (`reason` is `in_history` or
+  `has_files`; `landed_as` the id or `null`); `squashed.changeset` is
+  `null`. A consumer must look at `nothing_to_land` first: `status` is
+  `landed` though nothing landed.
 - **Reviews do not carry over.** The changeset is new, and it does not name
   the ones it replaces. On a ref that requires reviews, have the squash
   itself approved; the refusal prints its id.

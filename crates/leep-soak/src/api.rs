@@ -112,6 +112,10 @@ impl Api {
         }
     }
 
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
     /// One exchange, measured. `Err` is a transport failure.
     async fn raw(
         &self,
