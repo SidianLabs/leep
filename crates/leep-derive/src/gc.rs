@@ -1044,7 +1044,9 @@ async fn backup_roots(repo: &Repo, opts: &GcOptions, started_at: i64) -> Result<
 #[cfg(test)]
 pub(crate) async fn full_mark_walked(r: &Repo) -> Result<HashSet<Hash>> {
     let mut stats = MarkStats::default();
-    Ok(mark(r, Mark::Full, false, &mut stats, &[], &None).await?.walked)
+    Ok(mark(r, Mark::Full, false, &mut stats, &[], &None)
+        .await?
+        .walked)
 }
 
 /// Test oracle: an incremental mark that records what it walks must agree

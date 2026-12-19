@@ -85,7 +85,10 @@ async fn content_liveness_walks_unstored_heads_past_the_caches() {
         .await
         .unwrap();
     assert!(live.live(&n()), "the head's own file");
-    assert!(live.live(&f()), "the file the head inherits from its parent");
+    assert!(
+        live.live(&f()),
+        "the file the head inherits from its parent"
+    );
     assert!(!live.live(&w()), "the file of a changeset no ref reaches");
 }
 
@@ -163,7 +166,11 @@ fn under_no_changeset_call_sites_are_pinned() {
             if path.extension().is_none_or(|e| e != "rs") {
                 continue;
             }
-            let rel = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+            let rel = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
             if rel == "scope_maint_tests.rs" {
                 continue;
             }

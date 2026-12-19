@@ -349,6 +349,7 @@ pub async fn verify(
         live: super::LazyLive::default(),
         current_ref: None,
         visited_trees: HashSet::new(),
+        walk_roots: Vec::new(),
         visited_blobs: HashSet::new(),
         visited_hnodes: HashSet::new(),
         damaged_hnodes: HashSet::new(),
@@ -411,6 +412,10 @@ struct Verifier<'a> {
     live: super::LazyLive,
     current_ref: Option<String>,
     visited_trees: HashSet<Hash>,
+    /// Each changeset whose root tree the walk reached first, in walk
+    /// order, newest first along each line: tree rows are checked in this
+    /// order, where the next root shares most of its rows with the last.
+    walk_roots: Vec<(ChangesetId, Hash)>,
     visited_blobs: HashSet<Hash>,
     visited_hnodes: HashSet<NodeRef>,
     damaged_hnodes: HashSet<NodeRef>,
@@ -665,6 +670,9 @@ impl Verifier<'_> {
             }
             Err(e) => return Err(e),
         };
+        if !self.visited_trees.contains(&root) {
+            self.walk_roots.push((id, root));
+        }
         let mut stack = vec![(root, String::new())];
         while let Some((tree, dir)) = stack.pop() {
             if !self.visited_trees.insert(tree) {
@@ -693,24 +701,21 @@ impl Verifier<'_> {
                 // Under `id`: the node is in its tree, so a node whose
                 // origin the caches lost derives from `id`'s chain rather
                 // than by a climb through the caches (ADR 0069 section 5).
-                Err(("missing_tree", why)) => match Repo::under(
-                    &[id],
-                    Box::pin(self.shadow.lazy_node(tree)),
-                )
-                .await
-                {
-                    Ok(Some(n)) => {
-                        self.stats.lazy_tree_nodes += 1;
-                        self.walk_node(id, Arc::unwrap_or_clone(n), &dir, &mut stack);
-                        continue;
+                Err(("missing_tree", why)) => {
+                    match Repo::under(&[id], Box::pin(self.shadow.lazy_node(tree))).await {
+                        Ok(Some(n)) => {
+                            self.stats.lazy_tree_nodes += 1;
+                            self.walk_node(id, Arc::unwrap_or_clone(n), &dir, &mut stack);
+                            continue;
+                        }
+                        Ok(None) => Err(("missing_tree", why)),
+                        Err(e) if recoverable(&e) => Err((
+                            "missing_tree",
+                            format!("is missing and its tree does not derive: {e}"),
+                        )),
+                        Err(e) => return Err(e),
                     }
-                    Ok(None) => Err(("missing_tree", why)),
-                    Err(e) if recoverable(&e) => Err((
-                        "missing_tree",
-                        format!("is missing and its tree does not derive: {e}"),
-                    )),
-                    Err(e) => return Err(e),
-                },
+                }
                 r => r,
             };
             let bytes = match read {
@@ -1045,13 +1050,68 @@ impl Verifier<'_> {
     /// A filter row is checked for the filter it stands for, not its
     /// bytes: a patch depends on the predecessor it was derived after (ADR
     /// 0094). A keyframe must be whole.
+    ///
+    /// Recomputing a row recomputes the rows below it that the memo lacks.
+    /// In key order the next row is of an unrelated tree, so each row cost
+    /// most of a tree. With `--full` the rows of the trees the walk
+    /// reached are checked first, root by root in walk order, each node
+    /// once and under its changeset; the key-order scan after it checks
+    /// only the rest (trees no changeset reaches, nodes whose tree could
+    /// not be recomputed).
     async fn scan_tree_trigrams(&mut self, kind: &'static str) -> Result<()> {
         let meta = self.repo.meta().clone();
-        let mut scan = RowScan::of(self.repo, kind, self.opts.full, self.opts.sample).await?;
-        let mut memo = TreeRowMemo::new();
+        let mut memo = TreeRowMemo::for_repo(self.repo);
+        let mut checked: HashSet<Hash> = HashSet::new();
         let mut rows_ticker = Ticker::new(Duration::from_secs(30));
+        if self.opts.full {
+            let roots = std::mem::take(&mut self.walk_roots);
+            let mut fresh = Vec::new();
+            for chunk in roots.chunks(PAGE) {
+                // A root with no row of either kind has none below it of
+                // this one worth a walk: rows derive from the root down.
+                let hashes: Vec<Hash> = chunk.iter().map(|(_, root)| *root).collect();
+                let keyframes = meta.get_derived_many(TREE_KEYFRAMES, &hashes).await?;
+                let patches = meta.get_derived_many(TREE_TRIGRAMS, &hashes).await?;
+                for (i, &(id, root)) in chunk.iter().enumerate() {
+                    if checked.contains(&root) || (keyframes[i].is_none() && patches[i].is_none()) {
+                        continue;
+                    }
+                    fresh.clear();
+                    let recompute = self.shadow.recompute_tree_rows(root, &mut memo, &mut fresh);
+                    match Repo::under(&[id], Box::pin(recompute)).await {
+                        Ok(_) => {}
+                        // Left to the key-order scan, which says why.
+                        Err(e) if recoverable(&e) => continue,
+                        Err(e) => return Err(e),
+                    }
+                    self.shadow_blobs.clear();
+                    let keys: Vec<Hash> = (fresh.iter())
+                        .map(|(key, _)| *key)
+                        .filter(|key| !checked.contains(key))
+                        .collect();
+                    let values = meta.get_derived_many(kind, &keys).await?;
+                    let expected: HashMap<Hash, Bytes> = fresh.drain(..).collect();
+                    for (key, value) in keys.into_iter().zip(values) {
+                        checked.insert(key);
+                        if let Some(value) = value {
+                            self.check_tree_row(kind, key, value, expected[&key].clone())
+                                .await?;
+                        }
+                    }
+                    self.tick();
+                    if rows_ticker.due() {
+                        self.tree_row_progress(kind, &memo);
+                    }
+                }
+            }
+            self.walk_roots = roots;
+        }
+        let mut scan = RowScan::of(self.repo, kind, self.opts.full, self.opts.sample).await?;
         while let Some(page) = scan.next(&*meta).await? {
             for (key, value) in page {
+                if checked.contains(&key) {
+                    continue;
+                }
                 // Keyed by a tree, not a changeset: a node the caches lost
                 // is not derived again, and the row is skipped as gone.
                 let recompute = self.shadow.recompute_tree_row(key, &mut memo);
@@ -1066,41 +1126,58 @@ impl Verifier<'_> {
                     Err(e) => return Err(e),
                 };
                 self.shadow_blobs.clear();
-                let same = if kind == TREE_KEYFRAMES {
-                    same_keyframe(&value, &expected)
-                } else {
-                    match self.repo.same_filter_unless_gone(&value, &expected).await? {
-                        Some(same) => same,
-                        // A patch on a keyframe no longer stored: readers
-                        // take it as no filter. Wrong where a search may
-                        // still want it; else what keyframe expiry left.
-                        None => {
-                            self.kstats(kind).stale_patches += 1;
-                            if !self.live.live(self.repo, &key).await? {
-                                continue;
-                            }
-                            false
-                        }
-                    }
-                };
-                self.kstats(kind).checked += 1;
-                if !same {
-                    self.row_mismatch(kind, &key, &value, &expected);
-                    self.shadow_meta.set(kind, &key, expected);
-                }
+                self.check_tree_row(kind, key, value, expected).await?;
             }
             self.tick();
             if rows_ticker.due() {
-                self.progress.info(&format!(
-                    "verify: {kind}: {} rows checked, {} tree nodes read, {} memo clears",
-                    self.kstats(kind).checked,
-                    memo.frames,
-                    memo.clears(),
-                ));
+                self.tree_row_progress(kind, &memo);
             }
         }
         self.stats.tree_row_frames += memo.frames;
         self.stats.tree_row_memo_clears += memo.clears();
+        Ok(())
+    }
+
+    fn tree_row_progress(&mut self, kind: &'static str, memo: &TreeRowMemo) {
+        self.progress.info(&format!(
+            "verify: {kind}: {} rows checked, {} tree nodes read, {} memo clears",
+            self.kstats(kind).checked,
+            memo.frames,
+            memo.clears(),
+        ));
+    }
+
+    /// The tree filter row `value` of `key` against `expected`, the whole
+    /// row recomputed.
+    async fn check_tree_row(
+        &mut self,
+        kind: &'static str,
+        key: Hash,
+        value: Bytes,
+        expected: Bytes,
+    ) -> Result<()> {
+        let same = if kind == TREE_KEYFRAMES {
+            same_keyframe(&value, &expected)
+        } else {
+            match self.repo.same_filter_unless_gone(&value, &expected).await? {
+                Some(same) => same,
+                // A patch on a keyframe no longer stored: readers
+                // take it as no filter. Wrong where a search may
+                // still want it; else what keyframe expiry left.
+                None => {
+                    self.kstats(kind).stale_patches += 1;
+                    if !self.live.live(self.repo, &key).await? {
+                        return Ok(());
+                    }
+                    false
+                }
+            }
+        };
+        self.kstats(kind).checked += 1;
+        if !same {
+            self.row_mismatch(kind, &key, &value, &expected);
+            self.shadow_meta.set(kind, &key, expected);
+        }
         Ok(())
     }
 
