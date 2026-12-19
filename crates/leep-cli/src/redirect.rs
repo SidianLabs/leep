@@ -42,7 +42,9 @@ pub fn same_address_only() -> Policy {
     })
 }
 
-/// `url` without its query, which at a login page may hold a one-time code.
+/// `url` without its query, which at a login page may hold a one-time code,
+/// its fragment or its userinfo. The path stays: a server address names its
+/// repository there, and the refusal must say where the redirect pointed.
 pub(crate) fn shown(url: &Url) -> String {
     let mut u = url.clone();
     u.set_query(None);

@@ -119,11 +119,15 @@ pub fn manifest_url(base: &str, version: Option<&str>) -> String {
 
 /// An artifact URL made absolute against its manifest's URL.
 pub fn resolve_url(manifest_url: &str, url: &str) -> Result<String, String> {
-    let base = reqwest::Url::parse(manifest_url)
-        .map_err(|e| format!("bad release URL {manifest_url}: {e}"))?;
+    let base = reqwest::Url::parse(manifest_url).map_err(|e| {
+        format!(
+            "bad release URL {}: {e}",
+            leep_core::redact::url(manifest_url)
+        )
+    })?;
     base.join(url)
         .map(|u| u.to_string())
-        .map_err(|e| format!("bad archive URL {url}: {e}"))
+        .map_err(|e| format!("bad archive URL {}: {e}", leep_core::redact::url(url)))
 }
 
 /// This machine's targets, most fitting first. The build's own target

@@ -263,7 +263,12 @@ pub fn whoami(r: &Remote, local: &Local) -> Result<i32> {
 /// The local half of `leep whoami`, one fact per line.
 pub fn local_lines(l: &Local) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(s) = l.server_shown.as_ref().or(l.server.as_ref()) {
+    // Redacted even where no caller filled `server_shown`.
+    let shown = l
+        .server_shown
+        .clone()
+        .or_else(|| l.server.as_deref().map(leep_core::redact::url));
+    if let Some(s) = shown {
         out.push(match &l.server_source {
             Some(src) => format!("    server: {s} (from {src})"),
             None => format!("    server: {s}"),

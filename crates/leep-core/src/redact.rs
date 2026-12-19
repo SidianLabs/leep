@@ -28,9 +28,10 @@ pub fn url(s: &str) -> String {
 }
 
 /// `s` with its userinfo removed (not masked) and query values and
-/// fragment masked as in [`url`]: for output a caller may pass back as a
-/// server address, which still works wherever the credential is not in the
-/// URL.
+/// fragment masked as in [`url`]: for output that reads as an address.
+/// It is not the same address: passed back, it reaches the server only
+/// where the credential was not in the URL, and it names a different
+/// token store entry when the userinfo was part of the key.
 pub fn without_credentials(s: &str) -> String {
     scrub(s, "")
 }

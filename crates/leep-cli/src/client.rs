@@ -600,6 +600,8 @@ impl Client {
         }
     }
 
+    /// The server's address as configured, credential and all: for
+    /// requests and the token store. Print it through `redact::url`.
     pub fn server(&self) -> &str {
         &self.base
     }
@@ -732,7 +734,8 @@ impl Client {
     fn send_once(&self, req: RequestBuilder) -> Result<Response> {
         self.usable()?;
         let (http, built) = req.build_split();
-        let built = built.map_err(|e| CliError::user(format!("bad request: {e}")))?;
+        let built = built
+            .map_err(|e| CliError::user(leep_core::redact::text(&format!("bad request: {e}"))))?;
         self.guard(&built)?;
         http.execute(built).map_err(|e| self.unreachable(e))
     }
@@ -740,7 +743,8 @@ impl Client {
     fn send(&self, req: RequestBuilder) -> Result<Response> {
         self.usable()?;
         let (http, built) = self.named(req).build_split();
-        let built = built.map_err(|e| CliError::user(format!("bad request: {e}")))?;
+        let built = built
+            .map_err(|e| CliError::user(leep_core::redact::text(&format!("bad request: {e}"))))?;
         // `POST /v1/context` is a query (ADR 0097): sent again on a shed
         // or a rate limit like a search.
         let idempotent = built.method() == reqwest::Method::GET
@@ -1975,6 +1979,27 @@ fn proxy_refusal(e: &(dyn std::error::Error + 'static)) -> Option<bool> {
     None
 }
 
+/// `server` as a hint's command shows it: without userinfo, which a pasted
+/// command would carry into shell history, plus a note to add after the
+/// hint when the address had a credential that must be given again.
+pub(crate) fn hint_server(server: &str) -> (String, &'static str) {
+    let bare = leep_core::redact::without_credentials(server);
+    if bare.contains("***") {
+        // The authority itself is hidden: no command could be pasted.
+        (
+            bare,
+            " (the server's address is hidden here: give it in full)",
+        )
+    } else if bare != leep_core::redact::url(server) {
+        (
+            bare,
+            " (shown without the credential in the server's address: give it again)",
+        )
+    } else {
+        (bare, "")
+    }
+}
+
 /// The next command to run, for a failed request whose error names none:
 /// how to get a token the server takes, what the token may do, and when
 /// running the command again is the answer.
@@ -1982,7 +2007,7 @@ fn next_step(e: CliError, server: &str) -> CliError {
     if e.hint().is_some() {
         return e;
     }
-    let server = leep_core::redact::url(server);
+    let (server, again) = hint_server(server);
     let hint = match e.kind() {
         ErrorKind::Auth
             if e.message().contains("token lacks")
@@ -1996,12 +2021,12 @@ fn next_step(e: CliError, server: &str) -> CliError {
                 .to_string()
         }
         ErrorKind::Auth if e.message().contains("no token") => format!(
-            "log in once with `leep auth login --server {server}` (or set LEEP_TOKEN); \
-             `leep whoami` shows where commands look for a token"
+            "log in once with `leep auth login --server {server}`{again} (or set \
+             LEEP_TOKEN); `leep whoami` shows where commands look for a token"
         ),
         ErrorKind::Auth => format!(
             "`leep whoami` shows which token was sent and where it comes from; log in \
-             again with `leep auth login --server {server}`"
+             again with `leep auth login --server {server}`{again}"
         ),
         ErrorKind::Server => "the server failed; run the command again, and if it keeps \
                               failing, report it with the request id below"
@@ -2227,6 +2252,28 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// A login hint never pastes a credential, and says when one must be
+    /// given again.
+    #[test]
+    fn a_hint_names_the_server_without_its_credential() {
+        let (shown, again) = hint_server("https://bot:hunter2@leep.example/repo");
+        assert_eq!(shown, "https://leep.example/repo");
+        assert!(again.contains("give it again"), "{again}");
+        let (shown, again) = hint_server("https://leep.example/repo");
+        assert_eq!((shown.as_str(), again), ("https://leep.example/repo", ""));
+        // A password that lost its `@` hides the authority itself.
+        let (shown, again) = hint_server("https://bot:hunter2x/repo");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(again.contains("hidden"), "{again}");
+        let e = next_step(
+            CliError::new(ErrorKind::Auth, "no token was sent"),
+            "https://bot:hunter2@leep.example",
+        );
+        let hint = e.hint().unwrap();
+        assert!(!hint.contains("hunter2") && !hint.contains("***"), "{hint}");
+        assert!(hint.contains("--server https://leep.example`"), "{hint}");
+    }
 
     /// A server URL with a password in it never reaches a message: not
     /// the client's own text, not reqwest's, not the hint.

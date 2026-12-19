@@ -329,7 +329,10 @@ fn read_token(with_token: bool) -> Result<String> {
 
 #[derive(Serialize)]
 struct LoginOut {
+    /// The server, without userinfo.
     server: String,
+    /// The token store's entry, without userinfo: it names the entry, but
+    /// is not the key when the key held a credential.
     stored_for: String,
     name: Option<String>,
     role: Option<String>,
@@ -378,7 +381,10 @@ fn agent(a: &AgentArgs, ctx: &AuthCtx) -> Result<i32> {
                 crate::error::ErrorKind::Auth,
                 format!("no token for {shown}, so there is nothing to derive an agent token from"),
             )
-            .with_hint(format!("log in first: leep auth login --server {shown}"))
+            .with_hint({
+                let (server, again) = crate::client::hint_server(&server);
+                format!("log in first: leep auth login --server {server}{again}")
+            })
         })?;
     let issued = super::auth_device::delegate(
         &server,
@@ -444,8 +450,9 @@ fn login(a: &LoginArgs, ctx: &AuthCtx) -> Result<i32> {
     );
     hosts.save(&path)?;
     if ctx.json {
-        // JSON goes to CI logs too: the address without its userinfo, which
-        // still works as --server wherever the credential is not in it.
+        // JSON goes to CI logs too, so both addresses lose their userinfo.
+        // They are for reading, not a key: a server whose address carries
+        // the credential needs it given again to be reached.
         print_json(&LoginOut {
             server: leep_core::redact::without_credentials(&server),
             stored_for: leep_core::redact::without_credentials(&key),

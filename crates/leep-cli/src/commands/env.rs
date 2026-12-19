@@ -348,7 +348,9 @@ fn export(wc: Option<&WorkCopy>) -> Result<i32> {
 }
 
 /// The `export` lines: values, never the token itself, which the shell
-/// reads from its file.
+/// reads from its file. The server goes out whole, userinfo included, on
+/// purpose: these lines are for `eval`, and a redacted address would not
+/// reach the server. Its output belongs in a shell, not in a log.
 pub fn export_lines(
     session: Option<&str>,
     model: Option<&str>,

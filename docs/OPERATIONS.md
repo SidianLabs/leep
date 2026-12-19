@@ -16,11 +16,16 @@ it when it is true of your deployment, and redo the list after an upgrade.
   reads but never prints their values. That covers clap options only:
   `leep-mcp` has no `--help`, and `LEEP_EXTRA_HEADERS` and
   `LEEP_GITHUB_TOKEN` are read without one. Errors about a store URL, the
-  CLI's errors and its `auth` messages print URLs with the userinfo and
-  query values replaced (`leep auth ... --json` removes the userinfo).
-  Query keys are kept, so a secret put where a key goes is not hidden,
-  and a URL inside other messages and logs may still be printed whole:
-  keep credentials out of URLs where a variable or a file can hold them.
+  CLI's errors, its `auth` messages and `leep whoami` print URLs with the
+  userinfo and query values replaced (`leep auth ... --json` and
+  `whoami --json` remove the userinfo, and that address does not reach a
+  server whose credential was in it). Query keys are kept, so a secret put
+  where a key goes is not hidden. In free text a credential is found only
+  after a `scheme://`, and a password of digits alone that lost its `@`
+  reads as a port and is shown. `leep env export` prints the server in
+  full by design, for `eval`. A URL inside other messages and logs may
+  still be printed whole: keep credentials out of URLs where a variable or
+  a file can hold them.
 - [ ] **TLS and the proxy.** A TLS-terminating reverse proxy sits in front;
   `leep-server` never terminates TLS ([DEPLOY.md](DEPLOY.md)). The metrics
   port is private and not published through it ([Metrics](#metrics)). Probes
