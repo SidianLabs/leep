@@ -1257,6 +1257,11 @@ impl Repo {
                 return Err(Error::Invalid(format!("unknown parent {p}")));
             }
         }
+        // Before the contents are checked and the tree is built: a create
+        // on a parent whose generation row breaks its rule cannot succeed.
+        if let Some(e) = pre.generation_refused.take() {
+            return Err(e);
+        }
         if !client_blobs {
             // A server-built changeset (a merge, a rebased copy) names
             // contents of stored changesets, whose sizes their creates
@@ -1385,9 +1390,6 @@ impl Repo {
         )
         .await?;
 
-        if let Some(e) = pre.generation_refused.take() {
-            return Err(e);
-        }
         let started = std::time::Instant::now();
         let mut parent_generations = Vec::with_capacity(cs.parents.len());
         for (p, g) in cs.parents.iter().zip(&pre.parent_generations) {

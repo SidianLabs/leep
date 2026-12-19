@@ -373,8 +373,9 @@ parent's own parents) and where a derived range reads the row below it,
 a value that does not equal one more than its parents' is refused with an
 error naming `leep-server repair rederive --kind generation`, since every
 generation, skiplist and ancestry answer after it would be wrong without a
-word. A parent whose own parents' values are not at hand (cached or read
-there) is not checked.
+word. A parent whose generation this process already holds in its cache
+is not checked at create (the value was read or computed before), nor is
+one whose own parents' values are not at hand (cached or read there).
 Other kinds are derived on first read (the search kinds on the first search
 that needs them; see "Code search"), and every server also warms them in the
 background for each ref head that moved (ADR 0028), so queries on an imported

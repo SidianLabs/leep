@@ -20,34 +20,37 @@ impl DerivedKind for Generation {
         Ok(Bytes::copy_from_slice(&(max + 1).to_be_bytes()))
     }
 
-    /// A parent's row against its own parents' rows: one changeset read
-    /// and one batched row read, for a parent at the bottom edge of a
-    /// range (inside it, values were just computed). A read that fails
-    /// leaves the check out: the derivation reads what it needs itself,
-    /// and reports a failure there.
+    /// A parent's row against its own parents' rows, for a parent at the
+    /// bottom edge of a range (inside it, values were just computed): its
+    /// parents from the ancestry cache or one changeset read, and their
+    /// generations from the cache or one batched row read, made only for
+    /// those the cache lacks. A read that fails leaves the check out: the
+    /// derivation reads what it needs itself, and reports a failure there.
     async fn check_input(repo: &Repo, parent: ChangesetId, value: &Bytes) -> Result<()> {
         let value = decode_u64(value)?;
-        let Ok(Some(cs)) = repo.meta().get_changeset(&parent).await else {
-            return Ok(());
+        let parents: Vec<ChangesetId> = match repo.cached_parents(parent) {
+            Some(p) => p.to_vec(),
+            None => match repo.meta().get_changeset(&parent).await {
+                Ok(Some(cs)) => cs.parents,
+                _ => return Ok(()),
+            },
         };
-        let keys: Vec<_> = cs.parents.iter().map(|p| p.0).collect();
-        let rows = if keys.is_empty() {
-            Vec::new()
-        } else {
-            match repo.meta().get_derived_many(Self::NAME, &keys).await {
-                Ok(rows) => rows,
-                Err(_) => return Ok(()),
-            }
-        };
-        let gens: Vec<Option<u64>> = cs
-            .parents
+        let mut gens: Vec<Option<u64>> = parents.iter().map(|p| repo.cached_generation(*p)).collect();
+        let unknown: Vec<_> = parents
             .iter()
-            .zip(rows)
-            .map(|(p, row)| {
-                repo.cached_generation(*p)
-                    .or_else(|| row.and_then(|v| decode_u64(&v).ok()))
-            })
+            .zip(&gens)
+            .filter(|(_, g)| g.is_none())
+            .map(|(p, _)| p.0)
             .collect();
+        if !unknown.is_empty() {
+            let Ok(rows) = repo.meta().get_derived_many(Self::NAME, &unknown).await else {
+                return Ok(());
+            };
+            let mut rows = rows.into_iter();
+            for g in gens.iter_mut().filter(|g| g.is_none()) {
+                *g = rows.next().flatten().and_then(|v| decode_u64(&v).ok());
+            }
+        }
         check_parent(parent, value, &gens)
     }
 }

@@ -97,3 +97,44 @@ async fn a_derived_range_checks_the_row_below_it() {
     let r = Repo::new(blobs, meta);
     assert_eq!(r.generation(c4).await.unwrap(), 4);
 }
+
+/// A right parent row whose own parent's row is gone is not checked, and
+/// the create goes through.
+#[tokio::test]
+async fn a_missing_grandparent_row_leaves_the_check_out() {
+    let (blobs, meta) = stores();
+    let r = Repo::new(blobs.clone(), meta.clone());
+    let c1 = commit(&r, &[], &[("a", Some("1"))], "c1").await;
+    let c2 = commit(&r, &[c1], &[("a", Some("2"))], "c2").await;
+    meta.delete_derived_keys(&[Generation::NAME], &[c1.0])
+        .await
+        .unwrap();
+    let r = Repo::new(blobs, meta);
+    let c3 = commit(&r, &[c2], &[("a", Some("3"))], "c3").await;
+    assert_eq!(r.generation(c3).await.unwrap(), 3);
+}
+
+/// A grandparent this process holds in its cache checks an uncached
+/// parent's row as a stored one would.
+#[tokio::test]
+async fn a_cached_grandparent_checks_an_uncached_parent() {
+    let (blobs, meta) = stores();
+    let r = Repo::new(blobs.clone(), meta.clone());
+    let c1 = commit(&r, &[], &[("a", Some("1"))], "c1").await;
+    let c2 = commit(&r, &[c1], &[("a", Some("2"))], "c2").await;
+    let r = Repo::new(blobs.clone(), meta.clone());
+    // c1's generation cached; c2's not.
+    assert_eq!(r.generation(c1).await.unwrap(), 1);
+    assert!(r.cached_generation(c2).is_none());
+    let c3 = commit(&r, &[c2], &[("a", Some("3"))], "c3").await;
+    assert_eq!(r.generation(c3).await.unwrap(), 3);
+    // And refuses a wrong one the same way.
+    set_generation(&meta, c2, 5).await;
+    let r = Repo::new(blobs, meta);
+    assert_eq!(r.generation(c1).await.unwrap(), 1);
+    let e = crate::tests::try_commit(&r, &[c2], &[("a", Some("4"))], "c4")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains(&c2.to_string()), "{e}");
+}
