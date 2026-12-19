@@ -940,6 +940,25 @@ impl MetaStore for Budget {
         Ok(won)
     }
 
+    async fn cas_derived_many(
+        &self,
+        kind: &str,
+        swaps: &[leep_core::DerivedSwap],
+    ) -> Result<Vec<bool>> {
+        let len: u64 = swaps.iter().map(|s| n(s.new.len())).sum();
+        let won = self
+            .meta(
+                "meta.cas_derived_many",
+                n(swaps.len()),
+                len,
+                self.meta.cas_derived_many(kind, swaps),
+                none,
+            )
+            .await?;
+        self.kind(kind, n(swaps.len()), len);
+        Ok(won)
+    }
+
     async fn set_write_guard(&self, kind: &str, on: bool) -> Result<leep_core::WriteGuard> {
         self.meta(
             "meta.set_write_guard",

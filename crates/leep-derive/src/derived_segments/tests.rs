@@ -1388,6 +1388,24 @@ async fn verify_checks_the_manifest_and_segments() {
         .any(|p| p.code == "bad_derived_manifest"));
 }
 
+/// A batched swap through the view sees the store's rows only, so a kind
+/// segments may hold is refused, not swapped against part of its rows.
+#[tokio::test]
+async fn the_view_refuses_a_batched_swap_of_a_segmented_kind() {
+    let meta = repo().meta().clone();
+    let swap = leep_core::DerivedSwap {
+        key: Hash([1; 32]),
+        expected: None,
+        new: Bytes::from_static(b"x"),
+    };
+    let e = meta
+        .cas_derived_many(Skiplist::NAME, std::slice::from_ref(&swap))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, leep_core::Error::Invalid(_)), "{e}");
+    assert!(meta.cas_derived_many("plain", &[swap]).await.unwrap()[0]);
+}
+
 /// The view keeps every `MetaStore` contract of the store under it, and a
 /// second handle wraps the store under a view once.
 #[tokio::test]

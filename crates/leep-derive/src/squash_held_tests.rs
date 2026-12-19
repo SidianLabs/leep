@@ -282,6 +282,69 @@ async fn an_append_that_loses_its_swap_reads_again_and_keeps_both() {
     assert_eq!(w.r.append_one(s1, w.t1, now).await.unwrap(), 0);
 }
 
+/// A batch of appends where one row changed after it was read: the batch
+/// is one swap call, and only the row that lost is read and swapped again;
+/// the others are not touched twice.
+#[tokio::test]
+async fn a_batch_retries_only_the_rows_that_lost() {
+    let w = world().await;
+    let s = ChangesetId(leep_core::Hash([6; 32]));
+    let other = ChangesetId(leep_core::Hash([1; 32]));
+    let ids: Vec<ChangesetId> = (0..5u8)
+        .map(|i| ChangesetId(leep_core::Hash([0x40 + i; 32])))
+        .collect();
+    // Row 2 gained another squash after the batch read it as empty.
+    let row = SquashHeld {
+        squashes: vec![other],
+    };
+    w.r.meta()
+        .put_derived(SQUASH_HELD_KIND, &ids[2].0, Bytes::from(row.encode()))
+        .await
+        .unwrap();
+    let todo = ids.iter().map(|id| (*id, None)).collect();
+    let tried = w.r.append_rows(s, todo).await.unwrap();
+    assert_eq!(tried, 6, "five swaps in one batch, then the one that lost");
+    for (i, id) in ids.iter().enumerate() {
+        let want = if i == 2 {
+            sorted(vec![other, s])
+        } else {
+            vec![s]
+        };
+        assert_eq!(held(&w.r, *id).await, want, "row {i}");
+    }
+}
+
+/// Past one batch: of 300 rows, swapped in two calls of 256 and 44, one in
+/// the second call lost; only it is swapped again, and every row ends with
+/// the squash.
+#[tokio::test]
+async fn a_row_that_lost_in_a_later_batch_is_retried_alone() {
+    let w = world().await;
+    let s = ChangesetId(leep_core::Hash([6; 32]));
+    let other = ChangesetId(leep_core::Hash([1; 32]));
+    let ids: Vec<ChangesetId> = (0..300u32)
+        .map(|i| ChangesetId(leep_core::Hash::of_blob(&i.to_be_bytes())))
+        .collect();
+    let late = ids[280];
+    let row = SquashHeld {
+        squashes: vec![other],
+    };
+    w.r.meta()
+        .put_derived(SQUASH_HELD_KIND, &late.0, Bytes::from(row.encode()))
+        .await
+        .unwrap();
+    let todo = ids.iter().map(|id| (*id, None)).collect();
+    assert_eq!(w.r.append_rows(s, todo).await.unwrap(), 301);
+    for id in &ids {
+        let want = if *id == late {
+            sorted(vec![other, s])
+        } else {
+            vec![s]
+        };
+        assert_eq!(held(&w.r, *id).await, want);
+    }
+}
+
 /// Squashes stored before the kind existed: `n` changesets on `base`, each
 /// with a row naming it and no entry.
 async fn old_squashes(w: &World, n: usize) -> Vec<(ChangesetId, ChangesetId)> {

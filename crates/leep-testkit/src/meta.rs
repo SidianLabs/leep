@@ -474,4 +474,18 @@ impl MetaStore for FaultyMetaStore {
             )
             .await
     }
+
+    async fn cas_derived_many(
+        &self,
+        kind: &str,
+        swaps: &[leep_core::DerivedSwap],
+    ) -> Result<Vec<bool>> {
+        self.plan
+            .run(
+                Op::PutDerived,
+                self.inner.cas_derived_many(kind, swaps),
+                |_, v| v,
+            )
+            .await
+    }
 }

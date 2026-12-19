@@ -1016,6 +1016,14 @@ impl MetaStore for Tamper {
     ) -> Result<bool> {
         self.inner.cas_derived(kind, key, expected, new).await
     }
+
+    async fn cas_derived_many(
+        &self,
+        kind: &str,
+        swaps: &[leep_core::DerivedSwap],
+    ) -> Result<Vec<bool>> {
+        self.inner.cas_derived_many(kind, swaps).await
+    }
 }
 
 /// A branching history with a merge, deletes and nested directories, built
