@@ -369,7 +369,7 @@ fn print_items(json: bool, items: &[Item], view: &View) -> Result<i32> {
         }
         return Ok(0);
     }
-    let text: String = patch_text(&items, view.binary);
+    let text: String = patch_text(items, view.binary);
     term::page(&term::diff(&text), false)?;
     Ok(0)
 }

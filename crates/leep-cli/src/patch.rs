@@ -66,6 +66,8 @@ pub struct FilePatch {
     no_prefix: bool,
     /// The block has a `diff --git` line.
     git: bool,
+    /// A leep `renamed:` line under 100% similar: its hunk must follow.
+    partial_rename: bool,
     /// The `diff --git` line's two paths as written, and its line: where
     /// other lines name both sides, it is checked against them as a whole
     /// rather than split on its own ([`git_line_names`]).
@@ -759,7 +761,8 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
         }
         if let Some(rest) = line.strip_prefix("renamed: ") {
             // leep: `renamed: A -> B (N%)`.
-            let body = rest.rsplit_once(" (").map_or(rest, |(b, _)| b);
+            let (body, similar) = rest.rsplit_once(" (").unwrap_or((rest, ""));
+            let partial = similar.trim_end_matches(')') != "100%";
             // leep quotes a path holding ` -> `; unquoted, the arrow must be
             // the only one.
             let (a, b) = match split_quoted(body) {
@@ -799,6 +802,7 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             p.old_path = Some(a.to_string());
             p.new_path = Some(b.to_string());
             p.named = true;
+            p.partial_rename = partial;
             p.claim(true, Said::Path(a.to_string()), n, "renamed:");
             p.claim(false, Said::Path(b.to_string()), n, "renamed:");
             i += 1;
@@ -935,11 +939,15 @@ pub fn parse(text: &str, budget: &mut Budget) -> Result<Vec<FilePatch>> {
             let mut reuse = open && out.last().is_some_and(|p| !p.has_body);
             let mut old = header_path(&line[4..], "").map_err(|e| bad(n, e))?;
             let mut new = header_path(&next[4..], "").map_err(|e| bad(n + 1, e))?;
-            // leep's own `renamed:` or `mode change` lines with no hunk
-            // after them (a pure rename, a mode flip) are followed by the
-            // next file's `---`: other paths, read with or without the
-            // prefixes, start a block. After `diff --git` they are an error.
-            if let Some(p) = out.last().filter(|p| reuse && p.named && !p.git) {
+            // leep's own `renamed: ... (100%)` or `mode change` lines with
+            // no hunk after them (a pure rename, a mode flip) are followed
+            // by the next file's `---`: other paths, read with or without
+            // the prefixes, start a block. After `diff --git`, or a rename
+            // that changes content, they are an error.
+            if let Some(p) = out
+                .last()
+                .filter(|p| reuse && p.named && !p.git && !p.partial_rename)
+            {
                 let fits = |said: &Option<String>, named: &Option<String>, pre: &str| {
                     said.is_none()
                         || said == named

@@ -482,11 +482,18 @@ fn a_path_in_two_blocks_is_refused() {
     );
     let err = refused(&b.apply(&text, &[]));
     assert!(err.contains("2 file blocks"), "{err}");
-    // And a `---`/`+++` pair naming other paths than its `renamed:` line.
-    let text = "renamed: c.txt -> d.txt (100%)\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+1\n";
+    // And a `---`/`+++` pair naming other paths than its `renamed:` line,
+    // when the rename changes content and so needs its hunk.
+    let text = "renamed: c.txt -> d.txt (80%)\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+1\n";
     let err = refused(&b.apply(text, &[]));
     assert!(err.contains("other paths"), "{err}");
     assert_eq!(b.tree(), before);
+    // A pure rename has no hunk: as `leep diff` writes it, the next file's
+    // `---` starts its own block.
+    let text = "renamed: c.txt -> d.txt (100%)\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-one\n+1\n";
+    ok(&b.apply(text, &[]));
+    assert_eq!(b.tree()["d.txt"].0, before["c.txt"].0);
+    assert!(b.tree()["a.txt"].0.starts_with(b"1\n"));
 }
 
 #[test]

@@ -1135,10 +1135,11 @@ Every line of a block that names a side (`diff --git`, `---`/`+++`,
 the others: a side one line says has no file and another names, two names
 for one side, or two paths with no rename line are refused. So are paths
 with prefixes other than `a/` and `b/` (`diff.mnemonicPrefix`,
-`--src-prefix`) outside `--no-prefix`. A `renamed:` or `mode change` line
-with no hunk of its own (a pure rename, a mode flip) is followed by the
-next file's `---` line: other paths there start a block, as `leep diff`
-writes it; after a `diff --git` line they are refused. Where the other lines name both
+`--src-prefix`) outside `--no-prefix`. A `renamed: ... (100%)` or `mode
+change` line with no hunk of its own (a pure rename, a mode flip) is
+followed by the next file's `---` line: other paths there start a block, as
+`leep diff` writes it; after a `diff --git` line or a rename under 100% they
+are refused. Where the other lines name both
 sides, the `diff --git` line must split into exactly those two paths. In a
 git block a `/dev/null` side needs its `new file mode` or
 `deleted file mode` line, `old mode` and `new mode` come as a pair, and so
