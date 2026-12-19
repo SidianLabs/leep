@@ -7,7 +7,10 @@
 # before every read from the blob store (LEEP_TEST_FORGET_LAZY_TREES=log).
 # A read that then finds nothing records its site once, as its walk scope
 # size and its leep stack frames, and goes on with the node, so one run
-# finds every site. It fails when no line of scripts/lazy-read-sweep/allow.txt
+# finds every site. So does a read under no walk scope that the caches
+# answer: emptying them does not forget who built a tree in this process,
+# so such a read never misses here, and would on a server that did not
+# build it. It fails when no line of scripts/lazy-read-sweep/allow.txt
 # allows a site (scripts/lazy-read-sweep/unlisted.awk), or when a test fails.
 #
 # The tests in scripts/lazy-read-sweep/eager.txt assume stored trees; they
@@ -25,7 +28,7 @@ while [ $# -gt 0 ]; do
     --keep)
       [ $# -ge 2 ] || { echo "--keep needs a directory" >&2; exit 2; }
       keep=$(mkdir -p "$2" && cd "$2" && pwd); shift 2 ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
