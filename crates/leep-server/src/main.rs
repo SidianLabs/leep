@@ -1804,7 +1804,7 @@ async fn run_unreachable_report(
     outln!("rebased-origin links: {}", r.rebased_links);
     if r.bad_origin_rows > 0 {
         outln!(
-            "rebased-origin rows that do not decode (each ends its chain; see verify): {}",
+            "rebased-origin rows in the store that do not decode (see verify): {}",
             r.bad_origin_rows
         );
     }

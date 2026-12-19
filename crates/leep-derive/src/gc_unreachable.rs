@@ -118,8 +118,10 @@ pub struct UnreachableReport {
     /// Ref log entries with operation `land`.
     pub lands: u64,
     pub rebased_links: u64,
-    /// `rebased-origin-v1` rows whose value does not decode, each counted
-    /// once. The sweep's mark ends a chain at such a row.
+    /// `rebased-origin-v1` rows in the store whose value does not decode,
+    /// each counted once, on a chain or not. The sweep's mark counts only
+    /// those it meets on the scan windows' chains, where each ends what
+    /// its chain keeps.
     pub bad_origin_rows: u64,
     /// Originals whose copy is in some head's scan window.
     pub window_originals: u64,
