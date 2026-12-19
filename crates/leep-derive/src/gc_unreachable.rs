@@ -1,8 +1,10 @@
 //! What garbage collection of unreachable changesets would reclaim, counted
 //! without changing anything (ADR 0059, experiment E4).
 //!
-//! Read-only by construction: it lists and reads changesets, refs, the ref
-//! log, derived rows and tree nodes, and never derives a missing row. The
+//! It lists and reads changesets, refs, the ref log, derived rows and tree
+//! nodes, and writes nothing of its own; but a tree node it reads that was
+//! never stored (ADR 0069) is derived, and that can store a missing
+//! `root_tree` row of the chain it is built from. The
 //! roots are ADR 0059's (refs, every ref log entry, scan windows,
 //! attestations, mirror maps, grace; land ids are not roots), and a second
 //! policy keeps the ref log only for a retention, to size the follow-up ADR
@@ -919,7 +921,11 @@ mod tests {
         let before = snapshot(&r).await;
 
         let rep = report(&r, &opts()).await.unwrap();
-        assert_eq!(snapshot(&r).await, before, "the report must write nothing");
+        assert_eq!(
+            snapshot(&r).await,
+            before,
+            "the report writes nothing while every root_tree row is stored"
+        );
         assert_eq!(rep.changesets, 5); // base, one, two, two's copy, wip
         assert_eq!(rep.lands, 2);
         assert_eq!(rep.rebased_links, 1);
