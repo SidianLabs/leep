@@ -121,6 +121,42 @@ async fn ensure_dir(
 pub(crate) struct Built {
     pub(crate) root: Hash,
     pub(crate) nodes: Vec<(Hash, Bytes, Arc<TreeNode>)>,
+    /// `Modify` changes that set a file to the entry `base` already held
+    /// ([`note_noop_modifies`]).
+    pub(crate) noop_modifies: u64,
+}
+
+/// Count `Modify` changes that set a file to exactly the entry the parent's
+/// tree already held. A client may send such a change, so it is not
+/// refused; but a parent root naming a later version of the same tree shows
+/// as one, so a rise is worth a look. Called only where a client's
+/// changeset is created or its root first derived
+/// ([`apply_changes_noting`]), so the server's own applies do not count.
+pub(crate) fn note_noop_modifies(base: Hash, built: &Built) {
+    if built.noop_modifies > 0 {
+        metrics::counter!("leep_tree_noop_modifies_total").increment(built.noop_modifies);
+        #[cfg(test)]
+        NOOP_NOTED.with(|n| n.set(n.get() + built.noop_modifies));
+        tracing::debug!(
+            %base,
+            root = %built.root,
+            count = built.noop_modifies,
+            "changes set files to the entries the parent tree already holds"
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`note_noop_modifies`] counted on this thread: a test's own
+    /// count, which the global metric is not while tests run in parallel.
+    static NOOP_NOTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The no-op `Modify` changes counted on this thread so far.
+#[cfg(test)]
+pub(crate) fn noop_modifies_noted() -> u64 {
+    NOOP_NOTED.with(|n| n.get())
 }
 
 /// Apply `changes` to the tree `base`, rewriting only directories on changed
@@ -136,8 +172,30 @@ pub(crate) async fn apply_changes(
     base: Hash,
     changes: &BTreeMap<RepoPath, FileChange>,
 ) -> Result<Hash> {
+    apply_changes_with(repo, base, changes, false).await
+}
+
+/// [`apply_changes`], counting no-op `Modify` changes
+/// ([`note_noop_modifies`]): for a client's changeset as it is created, or
+/// its root as first derived. A server's own applies (gc's computed roots,
+/// merges, rebased copies, land retries) would count the same changes
+/// again.
+pub(crate) async fn apply_changes_noting(
+    repo: &Repo,
+    base: Hash,
+    changes: &BTreeMap<RepoPath, FileChange>,
+) -> Result<Hash> {
+    apply_changes_with(repo, base, changes, true).await
+}
+
+async fn apply_changes_with(
+    repo: &Repo,
+    base: Hash,
+    changes: &BTreeMap<RepoPath, FileChange>,
+    note: bool,
+) -> Result<Hash> {
     let started = std::time::Instant::now();
-    let tree = apply_changes_inner(repo, base, changes).await;
+    let tree = apply_changes_inner(repo, base, changes, note).await;
     if let Some(m) = &repo.node_memo {
         m.add_tree_time(started.elapsed());
     }
@@ -148,6 +206,7 @@ async fn apply_changes_inner(
     repo: &Repo,
     base: Hash,
     changes: &BTreeMap<RepoPath, FileChange>,
+    note: bool,
 ) -> Result<Hash> {
     if changes.is_empty() {
         if base == TreeNode::empty_hash() {
@@ -158,6 +217,9 @@ async fn apply_changes_inner(
         return Ok(base);
     }
     let built = build_tree(repo, Reads::Repo, base, changes).await?;
+    if note {
+        note_noop_modifies(base, &built);
+    }
     // Store every rewritten node in one batch (the changeset that will
     // reference them is written after all of them), keeping them decoded
     // for the rest of a land batch attempt. On an unstored base (ADR 0069)
@@ -202,6 +264,7 @@ pub(crate) async fn build_tree(
         return Ok(Built {
             root: base,
             nodes: Vec::new(),
+            noop_modifies: 0,
         });
     }
     // Shared with the caches until changed: only the directories on the
@@ -230,6 +293,7 @@ pub(crate) async fn build_tree(
     if deleted {
         prune(&mut nodes);
     }
+    let mut noop_modifies = 0;
     for (path, change) in changes {
         let FileChange::Modify {
             content,
@@ -242,17 +306,21 @@ pub(crate) async fn build_tree(
         let dir = parent_dir(path.as_str());
         ensure_dir(repo, reads, &mut nodes, dir, true).await?;
         let node = nodes.get_mut(dir).expect("loaded");
-        if let Some(TreeEntry::Dir { .. }) = node.entries.get(path.file_name()) {
-            return Err(Error::Invalid(format!("{path} is a directory")));
+        let entry = TreeEntry::File {
+            content: *content,
+            kind: *kind,
+            size: *size,
+        };
+        match node.entries.get(path.file_name()) {
+            Some(TreeEntry::Dir { .. }) => {
+                return Err(Error::Invalid(format!("{path} is a directory")))
+            }
+            Some(held) if *held == entry => noop_modifies += 1,
+            _ => {}
         }
-        Arc::make_mut(node).entries.insert(
-            path.file_name().to_string(),
-            TreeEntry::File {
-                content: *content,
-                kind: *kind,
-                size: *size,
-            },
-        );
+        Arc::make_mut(node)
+            .entries
+            .insert(path.file_name().to_string(), entry);
     }
 
     // Rebuild bottom-up.
@@ -277,6 +345,7 @@ pub(crate) async fn build_tree(
     Ok(Built {
         root,
         nodes: rewritten,
+        noop_modifies,
     })
 }
 
@@ -1006,6 +1075,45 @@ fn varint(b: &[u8], pos: &mut usize) -> Option<usize> {
 mod tests {
     use super::*;
     use leep_core::FileKind;
+
+    /// A `Modify` that sets a file to the entry the parent tree already
+    /// holds is counted, not refused; one that changes anything is not
+    /// counted.
+    #[tokio::test]
+    async fn a_modify_to_the_held_entry_is_counted() {
+        use crate::tests::{commit, repo, rp};
+        let r = repo();
+        let base = commit(&r, &[], &[("a", Some("1\n")), ("d/b", Some("2\n"))], "base").await;
+        let root = r.root_tree(base).await.unwrap();
+        let Some(TreeEntry::File {
+            content,
+            kind,
+            size,
+        }) = r.entry_at(root, "d/b").await.unwrap()
+        else {
+            panic!("d/b is a file");
+        };
+        let same = FileChange::Modify {
+            content,
+            kind,
+            size,
+        };
+        let other = FileChange::Modify {
+            content,
+            kind: FileKind::Executable,
+            size,
+        };
+        let changes = BTreeMap::from([(rp("d/b"), same.clone())]);
+        let built = build_tree(&r, Reads::Repo, root, &changes).await.unwrap();
+        assert_eq!((built.noop_modifies, built.root), (1, root));
+        let changes = BTreeMap::from([(rp("d/b"), other), (rp("a"), FileChange::Delete)]);
+        let built = build_tree(&r, Reads::Repo, root, &changes).await.unwrap();
+        assert_eq!(built.noop_modifies, 0);
+        // A new path is never one.
+        let changes = BTreeMap::from([(rp("c"), same)]);
+        let built = build_tree(&r, Reads::Repo, root, &changes).await.unwrap();
+        assert_eq!(built.noop_modifies, 0);
+    }
 
     fn node(n: usize) -> TreeNode {
         TreeNode {
