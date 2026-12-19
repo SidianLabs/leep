@@ -257,6 +257,9 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_query_index_wait_refused_total` | counter | none | Requests that found every waiter's place taken and did not wait. |
 | `leep_query_rows_vanished_total` | counter | `kind` | Bounded queries that met index rows deleted under them (a `repair drop` racing them) and answered 503. |
 | `leep_create_last_merge_skipped_total` | counter | none | Changesets stored without their `last_merge-v1` row because the parent's was missing; `upgrade-index` backfills them. |
+| `leep_squash_held_appends_total` | counter | none | `squash-held-v1` rows a squash's write or the backfill added a squash to (ADR 0129): one compare-and-swap each. |
+| `leep_squash_held_append_retries_total` | counter | none | Those swaps lost to another writer of the same row and tried again. Steady growth means many squashes of one review ref at once. |
+| `leep_squash_held_undecodable_total` | counter | none | `squash-held-v1` rows that did not decode and were replaced, losing their other entries; run `leep-server index-squash-holds`. Should stay 0. |
 | `leep_search_total` | counter | `indexed` = `true`, `false` | Searches served; `false` means the query had no required trigram and scanned files directly. |
 | `leep_search_duration_seconds` | histogram | none | Whole search call, including any index rows it derived. |
 | `leep_blob_cache_hits_total` | counter | none | Blob reads served from the in-memory cache. |
@@ -1655,7 +1658,7 @@ are made by `index-reviews`, not by a migration.
 6. Once every server runs a version that writes `squash-held-v1` (ADR 0129),
    run `leep-server index-squash-holds` once, when the maintainer says so. It
    lists every `squash-of-v1` row in pages, adds the squash to the
-   `squash-held-v1` row of each changeset it holds (reads batched, 16
+   `squash-held-v1` row of each changeset it holds (reads batched, 4
    compare-and-swaps at a time), then sets the `squash-held-complete-v1`
    marker and prints how many squashes and held ids it went through. The
    marker is what turns the feature on: until it is set, merges count no

@@ -202,6 +202,11 @@ impl<'a> StackSquashes<'a> {
 /// so a land batch's flush never asks its lane for more than it has.
 const HELD_APPENDS_AT_ONCE: usize = 4;
 
+/// Swaps one `squash-held-v1` append tries before it gives up. A swap
+/// loses only to another writer of the same row, so this many losses in a
+/// row means a store that never takes the swap, not contention.
+const HELD_APPEND_TRIES: usize = 64;
+
 impl Repo {
     /// Add each squash among `rows` (its `squash-of-v1` row, paired with its
     /// id) to the `squash-held-v1` row of every changeset the row names
@@ -310,35 +315,53 @@ impl Repo {
         Ok(())
     }
 
-    async fn append_one(
+    /// One append to the row of `id`, `now` being its bytes as last read.
+    /// Answers the swaps it tried (0 when `squash` was there already).
+    pub(crate) async fn append_one(
         &self,
         squash: ChangesetId,
         id: ChangesetId,
         mut now: Option<Bytes>,
-    ) -> Result<()> {
-        loop {
-            let mut held = now
-                .as_deref()
-                .and_then(|b| SquashHeld::decode(b).ok())
-                .unwrap_or_default();
+    ) -> Result<usize> {
+        for tries in 0..HELD_APPEND_TRIES {
+            let mut held = match now.as_deref().map(SquashHeld::decode) {
+                None => SquashHeld::default(),
+                Some(Ok(h)) => h,
+                Some(Err(e)) => {
+                    // What it named is lost until the backfill runs again;
+                    // verify --full reports each entry missing meanwhile.
+                    metrics::counter!("leep_squash_held_undecodable_total").increment(1);
+                    tracing::warn!(
+                        changeset = %id,
+                        error = %e,
+                        "replacing a squash-held-v1 row that does not decode; \
+                         run `leep-server index-squash-holds` to restore its other entries"
+                    );
+                    SquashHeld::default()
+                }
+            };
             if !held.is_ordered() {
                 held.squashes.sort();
                 held.squashes.dedup();
             }
             let next = held.with(squash).unwrap_or(held).encode();
             if now.as_deref() == Some(&next[..]) {
-                return Ok(());
+                return Ok(tries);
             }
             let swapped = self
                 .meta()
                 .cas_derived(SQUASH_HELD_KIND, &id.0, now.as_deref(), next.into())
                 .await?;
             if swapped {
-                return Ok(());
+                return Ok(tries + 1);
             }
             metrics::counter!("leep_squash_held_append_retries_total").increment(1);
             now = self.meta().get_derived(SQUASH_HELD_KIND, &id.0).await?;
         }
+        Err(Error::Conflict(format!(
+            "the squash-held-v1 row of {id} changed under {HELD_APPEND_TRIES} \
+             appends of squash {squash} in a row; the squash was not stored, try again"
+        )))
     }
 }
 

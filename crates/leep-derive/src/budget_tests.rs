@@ -92,6 +92,14 @@ const BUDGETS: &[Limit] = &[
     // squash-held-v1 rows. The trunk is not walked.
     Limit::fixed("merge far behind", "meta calls", 25),
     Limit::fixed("merge far behind", "meta calls over the unmarked store", 2),
+    // merge_bases of a branch stacked on the tip of a review ref of h
+    // changesets and the squash of that ref (ADR 0129): every one of the h
+    // ids the squash's row names is an extra base, until all but the tip
+    // are dropped as behind it. Five batched reads per 256 ids (whether
+    // they are stored, their generations, skiplists and squash-held-v1
+    // rows); the ancestry tests then ride skiplists already read (h = 999:
+    // 37 calls, 9,896 before the skiplists were read once and in batches).
+    Limit::linear("merge over a squash", "meta calls", 17, 5),
     // The first 100 entries of a log without a path (ADR 0030): changesets
     // and their summary rows a page at a time.
     Limit::fixed("log 100", "meta calls", 26),
@@ -511,6 +519,47 @@ async fn merge_far_behind_budget() {
         ],
         &format!("without the marker:\n{before}with it:\n{after}"),
     );
+}
+
+/// `merge_bases` of a branch stacked on the tip of a review ref of `h`
+/// changesets and the trunk that took the ref's squash, on a new process
+/// of a marked store: the squash's row names `h` changesets that only the
+/// branch holds, all of them bases until all but the tip are dropped.
+async fn merge_over_squash(h: usize) -> Usage {
+    let (r, blobs, meta) = plain();
+    build(&r, &[]).await;
+    r.index_squash_holds().await.unwrap();
+    let base = long_history(&r, 64, 0).await;
+    let mut tip = base;
+    let mut files = BTreeMap::new();
+    for i in 0..h {
+        let (path, body) = (format!("s/{i}"), format!("{i}\n"));
+        let content = r.put_blob(Bytes::from(body.clone())).await.unwrap();
+        files.extend(one_file(&path, content, body.len()));
+        tip = make(&r, &[tip], &[(path, Some(body))], &format!("t{i}")).await;
+    }
+    let (s, _) = r
+        .create_squash(changeset(base, files), tip, None)
+        .await
+        .unwrap();
+    let stacked = make(&r, &[tip], &[("x".into(), Some("x\n".into()))], "x").await;
+    let (fresh, b) = counted(blobs, meta);
+    b.start();
+    assert_eq!(fresh.merge_bases(stacked, s).await.unwrap(), vec![tip]);
+    b.stop()
+}
+
+#[tokio::test]
+async fn merge_over_squash_budget() {
+    let mut measured = Vec::new();
+    let mut usages = String::new();
+    for h in [10u64, 999] {
+        let u = merge_over_squash(h as usize).await;
+        // Counted per batch of 256 ids, the size of every batched read.
+        measured.push(("meta calls", h.div_ceil(256), u.meta_calls()));
+        usages.push_str(&format!("h = {h}:\n{u}"));
+    }
+    budget_check("merge over a squash", &measured, &usages);
 }
 
 #[tokio::test]

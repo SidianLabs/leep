@@ -261,3 +261,93 @@ async fn a_row_that_does_not_decode_or_is_out_of_order_is_reported() {
     assert_eq!(held(&w.r, w.t2).await, vec![lo, hi]);
     assert!(full_verify(&w.r).await.ok());
 }
+
+/// An append that read the row before another squash's append landed
+/// loses its swap, reads again and keeps both.
+#[tokio::test]
+async fn an_append_that_loses_its_swap_reads_again_and_keeps_both() {
+    let w = world().await;
+    let s1 = squash(&w, w.base, "one").await;
+    // Read before `s1` was appended: the row was empty then.
+    let s2 = ChangesetId(leep_core::Hash([5; 32]));
+    let tries = w.r.append_one(s2, w.t1, None).await.unwrap();
+    assert_eq!(tries, 2, "one swap lost, the second taken");
+    assert_eq!(held(&w.r, w.t1).await, sorted(vec![s1, s2]));
+    // Read fresh, an append that is there already swaps nothing.
+    let now =
+        w.r.meta()
+            .get_derived(SQUASH_HELD_KIND, &w.t1.0)
+            .await
+            .unwrap();
+    assert_eq!(w.r.append_one(s1, w.t1, now).await.unwrap(), 0);
+}
+
+/// Squashes stored before the kind existed: `n` changesets on `base`, each
+/// with a row naming it and no entry.
+async fn old_squashes(w: &World, n: usize) -> Vec<(ChangesetId, ChangesetId)> {
+    let mut out = Vec::new();
+    for i in 0..n {
+        let held = commit(&w.r, &[w.base], &[("o", &format!("{i}\n"))]).await;
+        let cs = changeset(&w.r, &[w.base], &[("o", &format!("{i}\n"))], "old").await;
+        let s = w.r.create_changeset(cs).await.unwrap();
+        let row = SquashOf {
+            tip: held,
+            holds: vec![held],
+        };
+        w.r.meta()
+            .put_derived(SQUASH_OF_KIND, &s.0, Bytes::from(row.encode()))
+            .await
+            .unwrap();
+        out.push((s, held));
+    }
+    out
+}
+
+/// A backfill that stopped partway (here, through more than one page,
+/// half the rows done) sets no marker; run again, it finishes and sets it.
+#[tokio::test]
+async fn a_backfill_stopped_partway_finishes_when_run_again() {
+    let w = world().await;
+    let old = old_squashes(&w, 300).await;
+    for &(s, h) in &old[..150] {
+        w.r.append_one(s, h, None).await.unwrap();
+    }
+    assert!(!w.r.squash_held_complete().await.unwrap());
+    let before = full_verify(&w.r).await;
+    assert!(before.ok(), "{:#?}", before.problems);
+    assert_eq!(before.derived[SQUASH_HELD_KIND].missing, 150);
+    assert_eq!(w.r.index_squash_holds().await.unwrap(), (300, 300));
+    for &(s, h) in &old {
+        assert_eq!(held(&w.r, h).await, vec![s]);
+    }
+    let after = full_verify(&w.r).await;
+    assert!(after.ok(), "{:#?}", after.problems);
+    assert_eq!(after.derived[SQUASH_HELD_KIND].missing, 0);
+}
+
+/// Squashes made while the backfill pages are named, whether its pages
+/// reach their rows or not: each squash appends its own entries before it
+/// is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn squashes_made_while_the_backfill_pages_are_named() {
+    let w = world().await;
+    old_squashes(&w, 600).await;
+    let backfill = {
+        let r = w.r.clone();
+        tokio::spawn(async move { r.index_squash_holds().await.unwrap() })
+    };
+    let mut made = Vec::new();
+    for i in 0..20 {
+        made.push(squash(&w, w.base, &format!("during {i}")).await);
+        tokio::task::yield_now().await;
+    }
+    backfill.await.unwrap();
+    assert!(w.r.squash_held_complete().await.unwrap());
+    for s in made {
+        assert!(held(&w.r, w.t1).await.contains(&s));
+        assert!(held(&w.r, w.t2).await.contains(&s));
+    }
+    let r = full_verify(&w.r).await;
+    assert!(r.ok(), "{:#?}", r.problems);
+    assert_eq!(r.derived[SQUASH_HELD_KIND].missing, 0);
+}

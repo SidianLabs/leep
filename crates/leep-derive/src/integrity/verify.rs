@@ -1417,11 +1417,21 @@ impl Verifier<'_> {
                 self.tick();
             }
         }
-        // The squash rows that pass, for the `squash-held-v1` check.
-        let mut squashes: Vec<(ChangesetId, Vec<ChangesetId>)> = Vec::new();
+        // In full mode, each page's squash rows that pass are checked
+        // against the `squash-held-v1` rows of what they hold, then let go.
+        let held_marker = if full && self.has(SQUASH_HELD_KIND) {
+            Some(
+                meta.get_derived(SQUASH_HELD_COMPLETE_KIND, &squash_held_complete_key())
+                    .await?
+                    .is_some(),
+            )
+        } else {
+            None
+        };
         if self.has(SQUASH_OF_KIND) {
             let mut scan = RowScan::new(SQUASH_OF_KIND, full, self.opts.sample);
             while let Some(page) = scan.next(&*meta).await? {
+                let mut squashes: Vec<(ChangesetId, Vec<ChangesetId>)> = Vec::new();
                 for (key, value) in page {
                     self.kstats(SQUASH_OF_KIND).checked += 1;
                     let bad = match SquashOf::decode(&value) {
@@ -1448,13 +1458,18 @@ impl Verifier<'_> {
                             format!("squash-of row {key} {why}"),
                         );
                     } else if let Ok(row) = SquashOf::decode(&value) {
-                        squashes.push((ChangesetId(key), row.holds));
+                        if held_marker.is_some() {
+                            squashes.push((ChangesetId(key), row.holds));
+                        }
                     }
+                }
+                if let Some(complete) = held_marker {
+                    self.check_squash_held_entries(complete, squashes).await?;
                 }
                 self.tick();
             }
         }
-        self.scan_squash_held(squashes).await?;
+        self.scan_squash_held().await?;
         if !full || (sig_rows.is_empty() && review_rows.is_empty() && check_rows.is_empty()) {
             return Ok(());
         }
@@ -1682,13 +1697,8 @@ impl Verifier<'_> {
     /// entry naming a squash whose `squash-of-v1` row is gone or does not
     /// name the key is stale (a deleted squash, or a write that failed
     /// after its entries): readers skip it, so it is counted as skipped,
-    /// not reported. In a full run, once the backfill marker is there,
-    /// every id a squash row names must list that squash; before it, a
-    /// missing entry is only counted.
-    async fn scan_squash_held(
-        &mut self,
-        squashes: Vec<(ChangesetId, Vec<ChangesetId>)>,
-    ) -> Result<()> {
+    /// not reported. Missing entries are [`Self::check_squash_held_entries`]'s.
+    async fn scan_squash_held(&mut self) -> Result<()> {
         let kind = SQUASH_HELD_KIND;
         if !self.has(kind) {
             return Ok(());
@@ -1728,13 +1738,19 @@ impl Verifier<'_> {
             }
             self.tick();
         }
-        if !self.opts.full {
-            return Ok(());
-        }
-        let complete = meta
-            .get_derived(SQUASH_HELD_COMPLETE_KIND, &squash_held_complete_key())
-            .await?
-            .is_some();
+        Ok(())
+    }
+
+    /// Full mode: every id the squash rows of one page name must have a
+    /// `squash-held-v1` row naming the squash. Reported once `complete`
+    /// (the marker) is set; before, only counted.
+    async fn check_squash_held_entries(
+        &mut self,
+        complete: bool,
+        squashes: Vec<(ChangesetId, Vec<ChangesetId>)>,
+    ) -> Result<()> {
+        let kind = SQUASH_HELD_KIND;
+        let meta = self.repo.meta().clone();
         for (squash, holds) in squashes {
             for part in holds.chunks(crate::prefetch::MAX_BATCH) {
                 let keys: Vec<Hash> = part.iter().map(|c| c.0).collect();

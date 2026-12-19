@@ -24,6 +24,18 @@ tokio::task_local! {
 tokio::task_local! {
     /// Calls of [`Repo::merge_bases`] in the scope, for tests that bound them.
     pub(crate) static MERGE_BASES_CALLS: std::cell::Cell<usize>;
+    /// A side budget for [`Repo::merge_bases`] in the scope, so a test can
+    /// make it walk both sides.
+    pub(crate) static MERGE_BASES_SIDE_BUDGET_FOR_TEST: usize;
+}
+
+/// [`MERGE_BASES_SIDE_BUDGET`], unless a test scope sets another.
+fn side_budget() -> usize {
+    #[cfg(test)]
+    if let Ok(b) = MERGE_BASES_SIDE_BUDGET_FOR_TEST.try_with(|b| *b) {
+        return b;
+    }
+    MERGE_BASES_SIDE_BUDGET
 }
 
 /// What a derivation scopes [`SKIPLIST_READS`] to: the enclosing
@@ -148,14 +160,21 @@ impl Repo {
             [(a, b), (b, a)]
         };
         for (tip, other) in sides {
-            let Some(walked) = self.clear_side(tip, key, MERGE_BASES_SIDE_BUDGET).await? else {
+            let Some(walked) = self.clear_side(tip, key, side_budget()).await? else {
                 continue;
             };
             if !squashes {
                 return Ok(vec![best]);
             }
-            let extra = self.one_side_extras(tip, other, walked).await?;
-            return self.drop_behind(vec![best], extra).await;
+            // The ancestry tests below ride the same first-parent chains
+            // many times: read each skiplist row once.
+            let reads = skiplist_reads_for(true);
+            return SKIPLIST_READS
+                .scope(reads, async {
+                    let extra = self.one_side_extras(other, key, walked).await?;
+                    self.drop_behind(vec![best], extra).await
+                })
+                .await;
         }
         let walk = self.paint_down(a, b).await?;
         let mut heads = walk.heads;
@@ -165,27 +184,48 @@ impl Repo {
             return Ok(heads);
         }
         let extra = self.squash_bases(&walk.only).await?;
-        self.drop_behind(heads, extra).await
+        SKIPLIST_READS
+            .scope(skiplist_reads_for(true), self.drop_behind(heads, extra))
+            .await
     }
 
-    /// With `only` all that `tip` holds and `other` does not, the
-    /// changesets a squash row makes common: those that only one side holds
-    /// and the row of a squash only the other side holds names. A pair has
-    /// the squash or the changeset in `only`, so the forward rows of `only`
-    /// find the first kind and its reverse rows the second.
+    /// With `only` all that one side holds and `other` does not (its walk
+    /// down to `best`, the merge base), the changesets a squash row makes
+    /// common: those that only one side holds and the row of a squash only
+    /// the other side holds names. A pair has the squash or the changeset
+    /// in `only`, so the forward rows of `only` find the first kind and its
+    /// reverse rows the second. The ids the rows name are checked for being
+    /// stored and their generations read in batches; then each distinct
+    /// one costs one ancestry test against `other`, and a second against
+    /// `best` only if it does not rank above `best`.
     async fn one_side_extras(
         &self,
-        tip: ChangesetId,
         other: ChangesetId,
+        best: (u64, ChangesetId),
         only: Vec<ChangesetId>,
     ) -> Result<HashSet<ChangesetId, ByKey>> {
         let mine: HashSet<ChangesetId, ByKey> = only.iter().copied().collect();
         let mut extra: HashSet<ChangesetId, ByKey> = HashSet::default();
         // Held by the other side alone, named by a squash on this side.
         let mut asked: HashSet<ChangesetId, ByKey> = HashSet::default();
+        let mut named: Vec<ChangesetId> = Vec::new();
         for (_, holds) in self.squash_rows_of(&only).await? {
-            for x in holds {
-                if !mine.contains(&x) && asked.insert(x) && self.only_in(x, other, tip).await? {
+            named.extend(
+                holds
+                    .into_iter()
+                    .filter(|x| !mine.contains(x) && asked.insert(*x)),
+            );
+        }
+        let stored = self.stored_generations(&named).await?;
+        // Their ancestry tests ride chains through them: one batched read
+        // of their skiplists instead of one read each.
+        let rides: Vec<ChangesetId> = stored.keys().copied().collect();
+        for part in rides.chunks(MAX_BATCH) {
+            self.prefetch_skiplists(part).await;
+        }
+        for x in named {
+            if let Some(&g) = stored.get(&x) {
+                if self.only_theirs((g, x), other, best).await? {
                     extra.insert(x);
                 }
             }
@@ -200,7 +240,9 @@ impl Repo {
                 let theirs = match known.get(&s) {
                     Some(&v) => v,
                     None => {
-                        let v = self.only_in(s, other, tip).await?;
+                        let v = self
+                            .only_theirs((self.generation(s).await?, s), other, best)
+                            .await?;
                         known.insert(s, v);
                         v
                     }
@@ -214,15 +256,50 @@ impl Repo {
         Ok(extra)
     }
 
-    /// Whether `x` is in `yes`'s history and not in `no`'s.
-    async fn only_in(&self, x: ChangesetId, yes: ChangesetId, no: ChangesetId) -> Result<bool> {
-        Ok(self.is_ancestor(x, yes).await? && !self.is_ancestor(x, no).await?)
+    /// For `x` outside the walked side's `only`: whether only `other` holds
+    /// it. The walked side holds, besides `only`, just `best`'s history, so
+    /// that is the one to rule out, and nothing ranking above `best` is in
+    /// it.
+    async fn only_theirs(
+        &self,
+        x: (u64, ChangesetId),
+        other: ChangesetId,
+        best: (u64, ChangesetId),
+    ) -> Result<bool> {
+        if x <= best && self.is_ancestor(x.1, best.1).await? {
+            return Ok(false);
+        }
+        self.is_ancestor(x.1, other).await
+    }
+
+    /// Of `ids`, those stored, with their generations, read in batches. A
+    /// changeset a squash row names may have been swept: it is then in no
+    /// stored history (a history is kept whole), so the row adds nothing
+    /// through it, and it must not be asked for its generation.
+    async fn stored_generations(
+        &self,
+        ids: &[ChangesetId],
+    ) -> Result<HashMap<ChangesetId, u64, ByKey>> {
+        let mut stored = Vec::new();
+        for part in ids.chunks(MAX_BATCH) {
+            let got = self.meta().get_changesets(part).await?;
+            stored.extend(
+                part.iter()
+                    .zip(got)
+                    .filter(|(_, c)| c.is_some())
+                    .map(|(&id, _)| id),
+            );
+        }
+        let mut reader = Reader::default();
+        let gens = reader.generations(self, &stored, u64::MAX).await?;
+        Ok(stored.into_iter().zip(gens).collect())
     }
 
     /// For each of `ids` some squash holds, the squashes whose
     /// `squash-of-v1` row names it, from its `squash-held-v1` row. An entry
     /// whose squash's row is gone or does not name it is stale, and left
-    /// out.
+    /// out, as is a squash that is not stored. The squashes left have their
+    /// generations remembered.
     async fn squashes_naming(
         &self,
         ids: &[ChangesetId],
@@ -250,8 +327,15 @@ impl Repo {
         };
         let rows: HashMap<ChangesetId, HashSet<ChangesetId, ByKey>, ByKey> =
             self.squash_rows_of(&squashes).await?.into_iter().collect();
+        let with_rows: Vec<ChangesetId> = squashes
+            .into_iter()
+            .filter(|s| rows.contains_key(s))
+            .collect();
+        let stored = self.stored_generations(&with_rows).await?;
         for (x, squashes) in &mut named {
-            squashes.retain(|s| rows.get(s).is_some_and(|holds| holds.contains(x)));
+            squashes.retain(|s| {
+                stored.contains_key(s) && rows.get(s).is_some_and(|holds| holds.contains(x))
+            });
         }
         named.retain(|(_, s)| !s.is_empty());
         Ok(named)
@@ -259,58 +343,77 @@ impl Repo {
 
     /// `heads` and `extra` without any that is behind another: in its
     /// history, or in the row of a squash in its history. Newest first.
+    ///
+    /// "Behind" is transitive for true rows (a row holds what the rows of
+    /// the squashes it holds hold), so the candidates are taken newest
+    /// first, each tested only against those kept so far, and a kept one
+    /// behind a newcomer is let go. That is candidates times bases kept
+    /// tests, and the bases kept are few. Two candidates behind each other
+    /// would need each in a row of a squash in the other's history, which
+    /// true rows cannot give; then the newer is kept. The first candidate
+    /// is always kept, so the answer is never empty.
     async fn drop_behind(
         &self,
         heads: Vec<ChangesetId>,
         extra: HashSet<ChangesetId, ByKey>,
     ) -> Result<Vec<ChangesetId>> {
-        if extra.is_empty() {
+        if heads.len() < 2 && extra.is_empty() {
             return Ok(heads);
         }
-        let mut cands = heads;
-        let mut extra: Vec<ChangesetId> =
-            extra.into_iter().filter(|c| !cands.contains(c)).collect();
-        extra.sort_unstable();
-        cands.extend(extra);
-        let mut gens = Vec::with_capacity(cands.len());
-        for &c in &cands {
-            gens.push(self.generation(c).await?);
+        let mut cands: Vec<(u64, ChangesetId)> = Vec::with_capacity(heads.len() + extra.len());
+        let mut seen: HashSet<ChangesetId, ByKey> = HashSet::default();
+        for c in heads.into_iter().chain(extra) {
+            if seen.insert(c) {
+                cands.push((self.generation(c).await?, c));
+            }
         }
+        cands.sort_unstable_by(|x, y| y.cmp(x));
+        let ids: Vec<ChangesetId> = cands.iter().map(|&(_, c)| c).collect();
         let named: HashMap<ChangesetId, Vec<ChangesetId>, ByKey> =
-            self.squashes_naming(&cands).await?.into_iter().collect();
-        let n = cands.len();
-        let mut behind = vec![vec![false; n]; n];
-        for i in 0..n {
-            for j in 0..n {
-                if i == j {
-                    continue;
+            self.squashes_naming(&ids).await?.into_iter().collect();
+        let mut kept: Vec<(u64, ChangesetId)> = Vec::new();
+        for c in cands {
+            let mut behind = false;
+            for &d in &kept {
+                if self.behind(c, d, &named).await? {
+                    behind = true;
+                    break;
                 }
-                // Only a newer changeset can hold `c` in its history; a
-                // squash that names it can be older than it.
-                let mut b = gens[j] > gens[i] && self.is_ancestor(cands[i], cands[j]).await?;
-                if !b {
-                    for &s in named.get(&cands[i]).map_or(&[][..], |v| &v[..]) {
-                        if self.is_ancestor(s, cands[j]).await? {
-                            b = true;
-                            break;
-                        }
-                    }
+            }
+            if behind {
+                continue;
+            }
+            let mut stay = Vec::with_capacity(kept.len() + 1);
+            for d in kept {
+                if !self.behind(d, c, &named).await? {
+                    stay.push(d);
                 }
-                behind[i][j] = b;
+            }
+            stay.push(c);
+            kept = stay;
+        }
+        kept.sort_unstable_by(|x, y| y.cmp(x));
+        Ok(kept.into_iter().map(|(_, c)| c).collect())
+    }
+
+    /// Whether candidate `c` is behind `d` (each with its generation): in
+    /// its history, which only a newer one can hold, or named by a squash
+    /// in its history, which can be older than `c`.
+    async fn behind(
+        &self,
+        c: (u64, ChangesetId),
+        d: (u64, ChangesetId),
+        named: &HashMap<ChangesetId, Vec<ChangesetId>, ByKey>,
+    ) -> Result<bool> {
+        if d.0 > c.0 && self.is_ancestor(c.1, d.1).await? {
+            return Ok(true);
+        }
+        for &s in named.get(&c.1).map_or(&[][..], |v| &v[..]) {
+            if self.is_ancestor(s, d.1).await? {
+                return Ok(true);
             }
         }
-        let mut out = Vec::new();
-        for i in 0..n {
-            // Two candidates behind each other would need each in a row of
-            // a squash in the other's history; true rows cannot do that,
-            // since a squash is newer than its parent and holds nothing its
-            // parent has. A guard: keep both rather than lose a base.
-            if !(0..n).any(|j| behind[i][j] && !behind[j][i]) {
-                out.push((gens[i], cands[i]));
-            }
-        }
-        out.sort_unstable_by(|x, y| y.cmp(x));
-        Ok(out.into_iter().map(|(_, c)| c).collect())
+        Ok(false)
     }
 
     /// The changesets the `squash-of-v1` rows of each side's `only` name

@@ -83,6 +83,11 @@ struct World {
     t2: ChangesetId,
 }
 
+/// A new process over `r`'s stores: nothing cached, as after a restart.
+fn cold(r: &Repo) -> Repo {
+    Repo::new(r.blobs().clone(), r.meta().clone())
+}
+
 /// A store whose merges count squash rows.
 async fn counting() -> Repo {
     let r = repo();
@@ -164,17 +169,23 @@ async fn a_reverted_squash_is_taken_without_a_conflict() {
 
 /// The bases come from the rows alone: with the tip collected, and with
 /// another squash of it collected, which leaves its entry in `t1`'s
-/// `squash-held-v1` row, the merge reads, a branch on an earlier tip still
-/// merges against that one.
+/// `squash-held-v1` row (and, from a sweep older than the row's kind, its
+/// own `squash-of-v1` row), a branch on an earlier tip still merges against
+/// that one, on a new process too. The branch is newer than the tip, so the
+/// ancestry test of the collected tip gets past the generations.
 #[tokio::test]
 async fn a_collected_tip_changes_nothing() {
     let w = world().await;
     let s = squash(&w.r, w.base, w.t2).await;
     let mut cs = squash_cs(&w.r, w.base, w.t2).await;
     cs.message = "an abandoned squash".into();
-    let (gone, _) = w.r.create_squash(cs, w.t2, None).await.unwrap();
-    let early = commit(&w.r, &[w.t1], &[("h", Some("h\n"))], "early").await;
+    let (gone, gone_row) = w.r.create_squash(cs, w.t2, None).await.unwrap();
+    let mut early = w.t1;
+    for i in 0..3 {
+        early = commit(&w.r, &[early], &[("h", Some(&format!("{i}\n")))], "early").await;
+    }
     let before = w.r.merge_bases(early, s).await.unwrap();
+    assert_eq!(before, vec![w.t1]);
     w.r.meta()
         .delete_changesets(&[w.t2, gone], crate::gc_unreachable::PER_CHANGESET_KINDS)
         .await
@@ -189,9 +200,105 @@ async fn a_collected_tip_changes_nothing() {
             .unwrap();
     let held = leep_core::squash_of::SquashHeld::decode(&held).unwrap();
     assert!(held.squashes.contains(&gone), "the stale entry stays");
-    assert_eq!(w.r.merge_bases(early, s).await.unwrap(), before);
-    assert_eq!(before, vec![w.t1]);
-    merged(&w.r, early, s).await.unwrap();
+    for r in [&w.r, &cold(&w.r)] {
+        assert_eq!(r.merge_bases(early, s).await.unwrap(), before);
+        assert_eq!(r.merge_bases(s, early).await.unwrap(), before);
+    }
+    // As an old sweep leaves it: the row of the collected squash.
+    w.r.meta()
+        .put_derived(
+            leep_core::squash_of::SQUASH_OF_KIND,
+            &gone.0,
+            bytes::Bytes::from(gone_row.unwrap().encode()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cold(&w.r).merge_bases(early, s).await.unwrap(), before);
+    merged(&cold(&w.r), early, s).await.unwrap();
+}
+
+/// A squash that is not stored counts for nothing, though both its rows
+/// are there and name a changeset one side holds.
+#[tokio::test]
+async fn a_squash_that_is_not_stored_counts_for_nothing() {
+    let w = world().await;
+    let r = &w.r;
+    let on_t1 = commit(r, &[w.t1], &[("n", Some("n\n"))], "on t1").await;
+    let trunk = commit(r, &[w.base], &[("m", Some("m\n"))], "trunk").await;
+    let never = ChangesetId(leep_core::Hash([7; 32]));
+    let row = leep_core::squash_of::SquashOf {
+        tip: w.t1,
+        holds: vec![w.t1],
+    };
+    r.meta()
+        .put_derived(
+            leep_core::squash_of::SQUASH_OF_KIND,
+            &never.0,
+            bytes::Bytes::from(row.encode()),
+        )
+        .await
+        .unwrap();
+    r.append_one(never, w.t1, None).await.unwrap();
+    for r in [r, &cold(r)] {
+        assert_eq!(r.merge_bases(on_t1, trunk).await.unwrap(), vec![w.base]);
+        assert_eq!(r.merge_bases(trunk, on_t1).await.unwrap(), vec![w.base]);
+    }
+}
+
+/// Each side merged the other's starting point, and one side took the
+/// review ref's tip where the other took its squash: two bases, the tip
+/// and the other change, neither behind the other, and the merge holds
+/// both sides' work.
+#[tokio::test]
+async fn a_criss_cross_counts_the_squash() {
+    let w = world().await;
+    let r = &w.r;
+    let s = squash(r, w.base, w.t2).await;
+    let q = commit(r, &[w.base], &[("q", Some("q\n"))], "q").await;
+    // A merge's changes are against its first parent: each takes `q`.
+    let a = commit(r, &[w.t2, q], &[("q", Some("q\n"))], "a").await;
+    let b = commit(r, &[s, q], &[("q", Some("q\n"))], "b").await;
+    let a2 = commit(r, &[a], &[("x", Some("a\n"))], "a2").await;
+    let b2 = commit(r, &[b], &[("y", Some("b\n"))], "b2").await;
+    let mut want = vec![w.t2, q];
+    want.sort_by_key(|&c| std::cmp::Reverse(c));
+    let mut got = r.merge_bases(a2, b2).await.unwrap();
+    got.sort_by_key(|&c| std::cmp::Reverse(c));
+    assert_eq!(got, want);
+    let m = merged(r, a2, b2).await.unwrap();
+    for f in ["f", "g", "q", "x", "y"] {
+        assert!(text(r, m, f).await.is_some(), "{f}");
+    }
+    assert_eq!(text(r, m, "f").await.as_deref(), Some("2\n"));
+}
+
+/// When neither side is clear within the budget, the walk of both sides
+/// gives the same bases as the walk of one: here each side holds a squash
+/// of a tip only the other side holds.
+#[tokio::test]
+async fn the_walk_of_both_sides_agrees_with_the_walk_of_one() {
+    let w = world().await;
+    let r = &w.r;
+    let u1 = commit(r, &[w.base], &[("u", Some("1\n"))], "u1").await;
+    let u2 = commit(r, &[u1], &[("u", Some("2\n"))], "u2").await;
+    let s_t = squash(r, w.base, w.t2).await;
+    let s_u = squash(r, w.base, u2).await;
+    let x = commit(r, &[w.t2, s_u], &[], "x").await;
+    let y = commit(r, &[u2, s_t], &[], "y").await;
+    let want = vec![w.t2, u2];
+    for (a, b) in [(x, y), (y, x)] {
+        let one = r.merge_bases(a, b).await.unwrap();
+        let both = crate::ancestry::MERGE_BASES_SIDE_BUDGET_FOR_TEST
+            .scope(0, r.merge_bases(a, b))
+            .await
+            .unwrap();
+        assert_eq!(one, both);
+        let mut sorted = one.clone();
+        sorted.sort();
+        let mut w2 = want.clone();
+        w2.sort();
+        assert_eq!(sorted, w2);
+    }
 }
 
 /// A review ref that took a squash of its own (`s_in`, of `x2`) is

@@ -760,6 +760,14 @@ pub fn default_derive_jobs() -> usize {
 pub const MAX_DEFAULT_DERIVE_JOBS: usize = 8;
 
 impl Repo {
+    /// Whether this is a land batch's staged handle (`Staging::repo`),
+    /// whose writes reach the store only at the batch's flush. Only such a
+    /// handle has a node memo; `Staging::flush` makes the `squash-held-v1`
+    /// appends that a direct store makes in `store_changeset`.
+    pub(crate) fn is_staged(&self) -> bool {
+        self.node_memo.is_some()
+    }
+
     pub fn new(blobs: Arc<dyn BlobStore>, meta: Arc<dyn MetaStore>) -> Self {
         let coord = meta.coord_store();
         // A view of its own on the store under any view, so handles never
@@ -1435,7 +1443,7 @@ impl Repo {
         } else {
             // A land batch's staged handle appends at its flush, against
             // the store; staged, the swap could not be atomic.
-            if self.node_memo.is_none() {
+            if !self.is_staged() {
                 let squashes = if_new.iter().map(|r| (id, r.clone())).collect();
                 self.append_squash_held(squashes).await?;
             }

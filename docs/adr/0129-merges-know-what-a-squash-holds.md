@@ -151,7 +151,8 @@ unchanged.
    dropped: in its history (asked only of a newer one), or named by a
    squash in its history. The squashes that name a candidate come from its
    `squash-held-v1` row, so a squash anywhere behind another base is seen,
-   not only one among the bases.
+   not only one among the bases. This applies to the common heads of step
+   4 too, with or without extras. At least one base is always kept.
 
 **Why one side is enough.** An extra is a pair: a squash S that one side
 alone holds, and an x in S's row that the other side alone holds. In step
@@ -166,8 +167,22 @@ skipped by the check of S's own row.
 **What it costs.** A merge of a short branch far behind the trunk reads
 what it read before, the marker, and one batched read each of the branch's
 `squash-of-v1` and `squash-held-v1` rows (`merge_far_behind_budget`: 22 calls
-before, 25 now). The trunk is never walked for the rows. Each row that
-applies adds a few ancestry tests.
+before, 25 now). The trunk is never walked for the rows. The ids the rows
+name are checked for being stored, and their generations and skiplists
+read, in batches of 256; each then costs one ancestry test against the
+other side, and one against B if it does not rank above B. Step 5 tests
+each candidate only against the bases kept so far, which are few, and
+"behind" is transitive for true rows, so that is enough. Its ancestry tests
+ride skiplists already read. A branch stacked on the tip of a review ref of
+999 changesets, merging the trunk that took its squash, has 999 extras and
+makes 37 metadata calls (`merge_over_squash_budget`; 9,896 when every test
+read its own skiplists).
+
+**Collected changesets.** An id a row names, or a squash a reverse row
+names, that is no longer stored is in no stored history, since a history is
+kept whole, so it adds nothing and is never asked for its generation. The
+answer is the same on a new process as on one that remembers the
+generations of collected changesets.
 
 ## Alternatives
 - **The row written at land.** The first version of this ADR. A merge of S
@@ -314,15 +329,32 @@ x, sorted by id, without repeats (`docs/FORMATS.md`).
 **When it is written.** Before S's own store write, for a claim and for a
 land's copy of S (in a land batch, in the staging flush, before the batch's
 one store write), one compare-and-swap per held id that lacks S: one batched
-read of the rows first, then the swaps, 16 at a time. A write that fails
+read of the rows first, then the swaps, 4 at a time. A write that fails
 after its appends leaves entries naming a squash that is not stored; a land
 retried makes the same copy, so the entry becomes true. An entry is never
-removed.
+removed. A swap lost 64 times in a row fails the write with a conflict
+rather than spin. The cost is on the write path: a squash of the most a
+row holds, 1,000 changesets, makes about 250 rounds of 4 swaps in its
+create, and the same in a land batch's flush, holding the land lane. On
+Postgres that is about 250 round trips more for such a land, against the 2
+or 3 of a squash of a short review ref. A batched swap would cut it; it is
+a follow-up.
+
+**A row that does not decode** is replaced, by the next append to it, with
+a row naming only the squash appended. Its other entries are lost until
+`index-squash-holds` runs again, which rebuilds them from the
+`squash-of-v1` rows; the server logs a warning and counts
+`leep_squash_held_undecodable_total` when it replaces one, and `verify
+--full` reports each lost entry as `missing_squash_held`.
 
 **Stale entries.** An entry naming a squash whose `squash-of-v1` row is
 missing, or does not name the key, is stale. A reader checks the squash's
 row before it counts the entry, so a stale entry costs a read and changes no
-answer. `verify` counts it as skipped, never as damage.
+answer. `verify` counts it as skipped, never as damage. That includes an
+entry naming a live squash whose row does not name the key: no writer makes
+one, readers ignore it, and nothing rewrites entries one by one, so it is
+counted rather than reported. Rows decode as every postcard row of the
+store does, ignoring bytes after the value.
 
 **GC.** The sweep does not delete `squash-held-v1` rows, neither with S nor
 with x. Deleting the row with S would need a read-modify-write of every row
