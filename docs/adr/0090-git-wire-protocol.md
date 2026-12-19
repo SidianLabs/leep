@@ -1,5 +1,5 @@
 # 0090. Git wire protocol on the server, starting with derived git ids
-Status: Proposed (phase 0 accepted)
+Status: Proposed; phase 0 accepted and built (the `leep-gitobj` codec, derived git ids, and `GET`/`POST /v1/git/style`; see OPERATIONS.md "The store's git commit style"); later phases proposed
 Date: 2026-11-04
 
 Supersedes, for the server, the "bridge, not wire protocol" part of
