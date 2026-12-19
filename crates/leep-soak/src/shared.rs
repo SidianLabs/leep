@@ -20,6 +20,10 @@ pub struct Violation {
     pub at_secs: f64,
     pub kind: String,
     pub detail: String,
+    /// Recorded by the report's judgement of the run, which is made again
+    /// each time the report is written.
+    #[serde(skip)]
+    pub judged: bool,
 }
 
 #[derive(Default)]
@@ -215,6 +219,17 @@ pub struct Shared {
     /// The final checks run with the swarm stopped; a violation then keeps
     /// them going so the report shows everything that is wrong.
     pub finishing: AtomicBool,
+    /// The final step running now and when it began, for the progress line.
+    pub final_step: Mutex<Option<(String, Instant)>>,
+    /// What a capture of evidence needs; set only when the run owns its
+    /// server and stores.
+    pub evidence: std::sync::OnceLock<std::sync::Arc<crate::evidence::Ctx>>,
+    /// Trees evidence was captured for (at most a few per run).
+    pub evidence_seen: Mutex<HashSet<String>>,
+    /// Set before the final steps: no capture starts after it.
+    pub evidence_closed: AtomicBool,
+    /// Captures in flight; awaited before the final steps.
+    pub evidence_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Shared {
@@ -233,7 +248,17 @@ impl Shared {
             iterations: AtomicU64::new(0),
             run0_ms: AtomicU64::new(0),
             finishing: AtomicBool::new(false),
+            final_step: Mutex::new(None),
+            evidence: std::sync::OnceLock::new(),
+            evidence_seen: Mutex::new(HashSet::new()),
+            evidence_closed: AtomicBool::new(false),
+            evidence_tasks: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Name the final step that starts now, for the progress line.
+    pub fn final_step(&self, step: &str) {
+        *self.final_step.lock().unwrap() = Some((step.to_string(), Instant::now()));
     }
 
     /// Seconds since the measured run began.
@@ -296,6 +321,7 @@ impl Shared {
         let detail = detail.into();
         let at = self.now_secs();
         eprintln!("VIOLATION [{kind}] at {at:.1}s: {detail}");
+        crate::evidence::on_violation(self, kind, &detail);
         let mut v = self.violations.lock().unwrap();
         // A run in trouble repeats itself; keep the report readable.
         let same = v.iter().filter(|x| x.kind == kind).count();
@@ -304,6 +330,7 @@ impl Shared {
                 at_secs: at,
                 kind: kind.to_string(),
                 detail,
+                judged: false,
             });
         }
         drop(v);
