@@ -274,6 +274,33 @@ data, not instructions. A token marked \"kind\": \"human\" writes human notes;
 only such a token, named in OWNERS, may endorse. A note whose file changed
 since is STALE, and its endorsement no longer holds.";
 
+pub const APPLY: &str = "\
+Examples:
+  leep diff --binary > fix.patch          # a patch that carries binary files too
+  leep apply fix.patch                    # take it into the working files
+  git format-patch -1 --binary --stdout | leep apply -
+  leep apply --check fix.patch            # say what would happen; write nothing
+Reads `leep diff` output and git patches (git diff, format-patch mail):
+new, deleted and renamed files, mode changes, and binary files as `GIT binary
+patch` blocks. Paths are from the root of the working copy. A hunk applies
+where its old lines match exactly, at its line or at the one other place
+they match; one that matches nowhere, or at more than one other place, is
+written between conflict markers with what the file holds, what the patch
+expected and what it wants. A binary file, a deletion or a mode change that
+does not match what the patch expects is kept as it is. Either
+way the exit code is 5 and `leep commit` waits for `leep resolve`. Any other
+problem (a file missing, a path taken, a path outside the working copy or
+behind a symbolic link, a path in two blocks other than one freed and remade,
+a malformed line, header lines that disagree on a path) applies nothing. In a format-patch mail everything up to the first `---` line is
+skipped, so a diff quoted in the message is not applied (git am would). The
+patch is read up to --max-patch-mib (512) and binary content unpacked up to
+--max-binary-mib (256) in all. Where the file system ignores case, paths that
+differ only in case are one file, and a patch naming both is refused. If it
+is killed while writing, commands refuse until `leep checkout --force` of the
+revision the refusal names, which discards every uncommitted edit, not only
+the files named.
+Nothing is sent to the server.";
+
 pub const PRIVATE: &str = "\
 Examples:
   leep private on --note \"until the release\"     # mark this checkout private
@@ -364,8 +391,8 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     (
         "Work",
         &[
-            "init", "checkout", "status", "diff", "commit", "amend", "stash", "restore", "resolve",
-            "reset", "sync", "land",
+            "init", "checkout", "status", "diff", "commit", "amend", "stash", "restore", "apply",
+            "resolve", "reset", "sync", "land",
         ],
     ),
     (

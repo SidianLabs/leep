@@ -245,6 +245,13 @@ pub struct State {
     /// local edits: commands refuse until it is run again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub materializing: Option<ChangesetId>,
+    /// Set while a merge, rebase, cherry-pick, revert, stash apply, sync,
+    /// land or apply writes its files, and saved before the first write: a
+    /// process killed part-way leaves files that are a mix of before and
+    /// after, and a merge not yet recorded as in progress, so commands
+    /// refuse until a `leep checkout --force` puts the files back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlaying: Option<Overlaying>,
     /// A land that stopped on conflicts and was rebased onto the ref here.
     /// Cleared by a later land that lands and by any checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,6 +271,15 @@ pub struct State {
     /// Newest first, for `leep branch --left`; at most [`MAX_LEFT_BEHIND`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_behind: Vec<LeftBehind>,
+}
+
+/// The files an interrupted overlay was writing (`overlaying`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Overlaying {
+    /// The base the working copy was on before it.
+    pub base: Option<ChangesetId>,
+    /// The paths it writes or removes.
+    pub paths: Vec<String>,
 }
 
 /// Commits left behind that are remembered.
