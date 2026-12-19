@@ -617,4 +617,44 @@ mod tests {
         assert_eq!(index_row(&r, a, "ann").await, None);
         assert!(r.get_review(a, "ann").await.unwrap().is_some());
     }
+
+    /// The marker goes in a walk of its own, before the rows: a drop that
+    /// fails between the two leaves rows without a marker, never a marker
+    /// over rows that are gone, and running it again finishes.
+    #[tokio::test]
+    async fn a_drop_cut_short_leaves_no_marker_over_missing_rows() {
+        use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
+        assert_eq!(
+            crate::integrity::repair::drop_phases(&[REVIEW_INDEX_KIND]).unwrap(),
+            (vec![REVIEW_INDEX_COMPLETE_KIND], vec![REVIEW_INDEX_KIND])
+        );
+        // The first step of each walk fails: before the marker goes, and
+        // after it went, before any row.
+        for nth in [1, 2] {
+            let base = repo();
+            let a = changeset(&base, "a").await;
+            let v = review("ann", Verdict::Approve);
+            base.put_review(a, &v, Posted::Listed).await.unwrap();
+            assert!(base.review_index_complete().await.unwrap().is_some());
+            let plan = FaultPlan::new(nth);
+            plan.script(Op::DeleteDerivedKind, nth, Fault::Fail);
+            let faulty = Repo::new(
+                base.blobs().clone(),
+                Arc::new(FaultyMetaStore::new(base.meta().clone(), plan.clone())),
+            );
+            assert!(drop_kinds(&faulty, &[REVIEW_INDEX_KIND], false, &Quiet)
+                .await
+                .is_err());
+            assert_eq!(plan.calls(Op::DeleteDerivedKind), nth);
+            let marked = base.review_index_complete().await.unwrap().is_some();
+            assert_eq!(marked, nth == 1, "the marker goes first, in its own walk");
+            assert!(index_row(&base, a, "ann").await.is_some(), "no row went");
+
+            drop_kinds(&base, &[REVIEW_INDEX_KIND], false, &Quiet)
+                .await
+                .unwrap();
+            assert_eq!(base.review_index_complete().await.unwrap(), None);
+            assert_eq!(index_row(&base, a, "ann").await, None);
+        }
+    }
 }
