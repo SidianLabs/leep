@@ -13,8 +13,8 @@
 # with it. Tests of damage, where a tree really is gone, are in skip.txt.
 #
 # Classes:
-#   7-16  a read site still to be scoped; the number groups the sites one
-#         fix closes, under the headings below (1 to 6 and 15 are closed)
+#   9-16  a read site still to be scoped; the number groups the sites one
+#         fix closes, under the headings below (1 to 8, 11 and 15 are closed)
 #   0     not a hole: the miss is caught and derived again
 #   P     read machinery that only passes a read on; never a site itself
 #   T     a test helper that reads on its own (its own read only)
@@ -54,12 +54,6 @@ P  leep_derive::tree_ops::apply_changes_inner
 P  <leep_derive::derived::history_tree::Cursor>::load
 P  <leep_derive::derived::history_tree::Cursor>::preload
 
-# 7: land staging.
-7  <leep_derive::land_stage::Staging>::stage_tree
-
-# 8: land replay.
-8  <leep_derive::repo::Repo>::effective_changes
-
 # 9: the restricted merge.
 9  <leep_derive::repo::Repo>::resolve_merge
 9  <leep_derive::repo::Repo>::merge_trees_as
@@ -69,9 +63,6 @@ P  <leep_derive::derived::history_tree::Cursor>::preload
 
 # 10: gc mark.
 10 leep_derive::gc::walk_tree
-
-# 11: the changeset sweep.
-11 leep_derive::changeset_sweep::store_unstored_trees
 
 # 12: background repack's pack-order walk.
 12 <leep_derive::pack_order::Walk>::view

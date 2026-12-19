@@ -13,12 +13,13 @@ use std::path::PathBuf;
 
 use clap::Args;
 use leep_core::api::LandResponse;
-use leep_core::{outln, Changeset, ChangesetId, FileChange};
+use leep_core::{outln, Changeset, ChangesetId, FileChange, RepoPath};
 
 use super::commit::{self, with_trailers, CommitArgs};
 use super::land::{land_creating, land_json, review_guidance, session_line};
 use super::review_range::{landing_range, RANGE_CAP};
 use super::{print_json, Ctx};
+use crate::client::LogQuery;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{plural, short};
 use crate::materialize::materialize;
@@ -138,7 +139,12 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
             );
             id
         }
-        None => prepare(ctx, &branch, tip, target, &given, args)?,
+        None => match prepare(ctx, &branch, tip, target, &given, args)? {
+            Prepared::Squash(id) => id,
+            Prepared::Already { head, why } => {
+                return already_there(ctx, &branch, tip, target, head, why)
+            }
+        },
     };
     // A changeset made by an earlier try is signed too: that try may have been
     // refused for want of a signature.
@@ -207,6 +213,57 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
     }
 }
 
+/// Whether `at` has every path in `changed` as `tip` has it: content, kind
+/// and absence. One whole diff of `at` against `tip`, every page of it;
+/// a squash pays it once when its target has moved.
+fn holds(
+    ctx: &Ctx,
+    at: ChangesetId,
+    tip: ChangesetId,
+    changed: &BTreeSet<RepoPath>,
+) -> Result<bool> {
+    let diff = ctx.client.diff(Some(&at), &tip, None)?;
+    Ok(!diff.entries.iter().any(|e| changed.contains(&e.path)))
+}
+
+/// Changesets of the target looked at to name the one that landed a branch.
+const NAME_WALK: usize = 200;
+/// Of those, the ones that touch the branch's paths that are checked.
+const NAME_CHECKS: usize = 8;
+
+/// The changeset on the target that made `changed` what `tip` has: in the
+/// log's order from `head` (newest generation first, up to `base` or
+/// [`NAME_WALK`] entries), the first that touches them, holds them, and
+/// whose first parent does not. A squash landed once, or the copy of the
+/// branch's head when it landed commit by commit. `None` when the walk
+/// does not find it within its bounds; the caller then names none, never
+/// a wrong one. Up to two diffs per changeset checked.
+fn landed_as(
+    ctx: &Ctx,
+    head: ChangesetId,
+    base: ChangesetId,
+    tip: ChangesetId,
+    changed: &BTreeSet<RepoPath>,
+) -> Result<Option<ChangesetId>> {
+    let log = ctx.client.log_all(&head, &LogQuery::default(), NAME_WALK)?;
+    let touching = log
+        .entries
+        .iter()
+        .take_while(|e| e.id != base)
+        .filter(|e| e.changeset.changes.keys().any(|p| changed.contains(p)))
+        .take(NAME_CHECKS);
+    for e in touching {
+        if !holds(ctx, e.id, tip, changed)? {
+            continue;
+        }
+        match e.changeset.parents.first() {
+            Some(p) if holds(ctx, *p, tip, changed)? => continue,
+            _ => return Ok(Some(e.id)),
+        }
+    }
+    Ok(None)
+}
+
 /// The squash of `tip` a lost answer left open. Its land is sent again as it
 /// was: `target` may hold it already, and a new changeset would land twice.
 fn unanswered(ctx: &Ctx, tip: ChangesetId, target: &str) -> Option<ChangesetId> {
@@ -218,6 +275,73 @@ fn unanswered(ctx: &Ctx, tip: ChangesetId, target: &str) -> Option<ChangesetId> 
         .then_some(s.changeset)
 }
 
+/// What [`prepare`] found to land.
+enum Prepared {
+    Squash(ChangesetId),
+    /// A squash would land a changeset that changes nothing.
+    Already {
+        head: ChangesetId,
+        why: Already,
+    },
+}
+
+/// Why there is nothing to land. The two differ when the target has since
+/// changed the branch's files back: then only the second lands again.
+enum Already {
+    /// The branch's head is in the target's history. What the target did
+    /// after it, a revert included, stands: a land must not undo it.
+    InHistory,
+    /// The target has every file the branch changes as its head has it;
+    /// the changeset that put them there, when it is found.
+    HasFiles(Option<ChangesetId>),
+}
+
+/// Nothing is made or moved, so this is a success (exit 0); typically a
+/// land run twice. A squash left waiting for a review is settled with it.
+/// The working copy stays on the branch.
+fn already_there(
+    ctx: &mut Ctx,
+    branch: &str,
+    tip: ChangesetId,
+    target: &str,
+    head: ChangesetId,
+    why: Already,
+) -> Result<i32> {
+    if ctx.wc.state.pending_squash.is_some() {
+        ctx.wc.state.pending_squash = None;
+        ctx.wc.save_state()?;
+    }
+    let (reason, landed_as) = match why {
+        Already::InHistory => ("in_history", None),
+        Already::HasFiles(id) => ("has_files", id),
+    };
+    if ctx.json {
+        // The land answer's shape, so decoders keep working; `squashed`
+        // names no changeset, since none was made. `nothing_to_land` is
+        // what says that nothing landed.
+        print_json(&serde_json::json!({
+            "status": "landed",
+            "landed": head,
+            "rebased": false,
+            "attempts": 0,
+            "target_ref": target,
+            "squashed": { "ref": branch, "head": tip, "changeset": null },
+            "nothing_to_land": { "reason": reason, "landed_as": landed_as },
+        }))?;
+        return Ok(0);
+    }
+    match (reason, landed_as) {
+        ("in_history", _) => {
+            outln!("nothing to land: {branch}'s head {tip} is already in {target}'s history")
+        }
+        (_, Some(id)) => {
+            outln!("nothing to land: {target} already has {branch}'s files (landed as {id})")
+        }
+        _ => outln!("nothing to land: {target} already has {branch}'s files"),
+    }
+    Ok(0)
+}
+
 /// Make the one changeset: every check comes first, so a refusal leaves
 /// nothing behind.
 fn prepare(
@@ -227,15 +351,32 @@ fn prepare(
     target: &str,
     message: &str,
     args: &SquashArgs,
-) -> Result<ChangesetId> {
+) -> Result<Prepared> {
     let cargs = &args.as_commit();
     check_at_branch_head(ctx, branch, tip)?;
     let head = ctx.client.get_ref(target)?.target.ok_or_else(|| {
         CliError::not_found(format!("ref {target} does not exist"))
             .with_hint("`leep refs` lists the refs there are")
     })?;
-    let base = fork(ctx, branch, tip, target, head, args.exact)?;
+    let base = ctx.client.merge_base(&tip, &head)?.base.ok_or_else(|| {
+        CliError::user(format!("{branch} shares no history with {target}"))
+            .with_hint("`leep land` takes only work that started from the ref it lands on")
+    })?;
+    // Before --exact can refuse: a target that moved by landing this very
+    // branch has nothing to take from it.
+    if base == tip {
+        return Ok(Prepared::Already {
+            head,
+            why: Already::InHistory,
+        });
+    }
     let diff = ctx.client.diff(Some(&base), &tip, None)?;
+    let changed: BTreeSet<RepoPath> = diff.entries.iter().map(|e| e.path.clone()).collect();
+    if base != head && !changed.is_empty() && holds(ctx, head, tip, &changed)? {
+        let why = Already::HasFiles(landed_as(ctx, head, base, tip, &changed)?);
+        return Ok(Prepared::Already { head, why });
+    }
+    let base = fork(ctx, branch, tip, target, head, base, args.exact)?;
     if diff.entries.is_empty() {
         return Err(CliError::nothing_to_do(format!(
             "nothing to land: {branch} changes no file"
@@ -251,7 +392,7 @@ fn prepare(
         if s.tip == tip && s.target_ref == target && s.onto == base {
             let old = ctx.client.get_changeset(&s.changeset);
             if old.is_ok_and(|i| i.changeset.message == message) {
-                return Ok(s.changeset);
+                return Ok(Prepared::Squash(s.changeset));
             }
         }
     }
@@ -305,7 +446,7 @@ fn prepare(
             short(id)
         );
     }
-    Ok(id)
+    Ok(Prepared::Squash(id))
 }
 
 /// Store the squash with the claim that it holds `tip` (ADR 0129), so a
@@ -393,12 +534,9 @@ fn fork(
     tip: ChangesetId,
     target: &str,
     head: ChangesetId,
+    base: ChangesetId,
     exact: bool,
 ) -> Result<ChangesetId> {
-    let base = ctx.client.merge_base(&tip, &head)?.base.ok_or_else(|| {
-        CliError::user(format!("{branch} shares no history with {target}"))
-            .with_hint("`leep land` takes only work that started from the ref it lands on")
-    })?;
     if base == head {
         return Ok(base);
     }
