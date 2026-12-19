@@ -27,7 +27,10 @@ use leep_core::review_index::{
 };
 use leep_core::review_request::{CreatedBy, CREATED_BY_KIND};
 use leep_core::signature::{key_id as signature_key_id, Signature, SIGNATURE_KIND};
-use leep_core::squash_of::{SquashOf, MAX_SQUASH_HOLDS, SQUASH_OF_KIND};
+use leep_core::squash_of::{
+    squash_held_complete_key, SquashHeld, SquashOf, MAX_SQUASH_HOLDS, SQUASH_HELD_COMPLETE_KIND,
+    SQUASH_HELD_KIND, SQUASH_OF_KIND,
+};
 use leep_core::store::WriteGuard;
 use leep_core::{
     BlobStore, Changeset, ChangesetId, Error, FileChange, Hash, MetaStore, RepoPath, Result,
@@ -1719,9 +1722,21 @@ impl Verifier<'_> {
                 self.tick();
             }
         }
+        // In full mode, each page's squash rows that pass are checked
+        // against the `squash-held-v1` rows of what they hold, then let go.
+        let held_marker = if full && self.has(SQUASH_HELD_KIND) {
+            Some(
+                meta.get_derived(SQUASH_HELD_COMPLETE_KIND, &squash_held_complete_key())
+                    .await?
+                    .is_some(),
+            )
+        } else {
+            None
+        };
         if self.has(SQUASH_OF_KIND) {
             let mut scan = RowScan::new(SQUASH_OF_KIND, full, self.opts.sample);
             while let Some(page) = scan.next(&*meta).await? {
+                let mut squashes: Vec<(ChangesetId, Vec<ChangesetId>)> = Vec::new();
                 for (key, value) in page {
                     self.kstats(SQUASH_OF_KIND).checked += 1;
                     let bad = match SquashOf::decode(&value) {
@@ -1747,11 +1762,19 @@ impl Verifier<'_> {
                             &key,
                             format!("squash-of row {key} {why}"),
                         );
+                    } else if let Ok(row) = SquashOf::decode(&value) {
+                        if held_marker.is_some() {
+                            squashes.push((ChangesetId(key), row.holds));
+                        }
                     }
+                }
+                if let Some(complete) = held_marker {
+                    self.check_squash_held_entries(complete, squashes).await?;
                 }
                 self.tick();
             }
         }
+        self.scan_squash_held().await?;
         if !full || (sig_rows.is_empty() && review_rows.is_empty() && check_rows.is_empty()) {
             return Ok(());
         }
@@ -1966,6 +1989,100 @@ impl Verifier<'_> {
                             )
                             .kind(kind)
                             .key(key)
+                            .changeset(*id),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `squash-held-v1` (ADR 0129): each row decodes and is in order. An
+    /// entry naming a squash whose `squash-of-v1` row is gone or does not
+    /// name the key is stale (a deleted squash, or a write that failed
+    /// after its entries): readers skip it, so it is counted as skipped,
+    /// not reported. Missing entries are [`Self::check_squash_held_entries`]'s.
+    async fn scan_squash_held(&mut self) -> Result<()> {
+        let kind = SQUASH_HELD_KIND;
+        if !self.has(kind) {
+            return Ok(());
+        }
+        let meta = self.repo.meta().clone();
+        let fix = "run `leep-server index-squash-holds`, which rewrites it";
+        let mut scan = RowScan::new(kind, self.opts.full, self.opts.sample);
+        while let Some(page) = scan.next(&*meta).await? {
+            let mut entries: Vec<(Hash, ChangesetId)> = Vec::new();
+            for (key, value) in page {
+                self.kstats(kind).checked += 1;
+                match SquashHeld::decode(&value) {
+                    Err(e) => self.attestation_problem(
+                        kind,
+                        &key,
+                        format!("{kind} row {key} does not decode: {e}; {fix}"),
+                    ),
+                    Ok(h) if !h.is_ordered() => self.attestation_problem(
+                        kind,
+                        &key,
+                        format!("{kind} row {key} is not sorted without repeats; {fix}"),
+                    ),
+                    Ok(h) => entries.extend(h.squashes.into_iter().map(|s| (key, s))),
+                }
+            }
+            for part in entries.chunks(crate::prefetch::MAX_BATCH) {
+                let keys: Vec<Hash> = part.iter().map(|(_, s)| s.0).collect();
+                let rows = meta.get_derived_many(SQUASH_OF_KIND, &keys).await?;
+                for ((key, _), row) in part.iter().zip(rows) {
+                    let names = row
+                        .and_then(|b| SquashOf::decode(&b).ok())
+                        .is_some_and(|r| r.holds.contains(&ChangesetId(*key)));
+                    if !names {
+                        self.kstats(kind).skipped += 1;
+                    }
+                }
+            }
+            self.tick();
+        }
+        Ok(())
+    }
+
+    /// Full mode: every id the squash rows of one page name must have a
+    /// `squash-held-v1` row naming the squash. Reported once `complete`
+    /// (the marker) is set; before, only counted.
+    async fn check_squash_held_entries(
+        &mut self,
+        complete: bool,
+        squashes: Vec<(ChangesetId, Vec<ChangesetId>)>,
+    ) -> Result<()> {
+        let kind = SQUASH_HELD_KIND;
+        let meta = self.repo.meta().clone();
+        for (squash, holds) in squashes {
+            for part in holds.chunks(crate::prefetch::MAX_BATCH) {
+                let keys: Vec<Hash> = part.iter().map(|c| c.0).collect();
+                let rows = meta.get_derived_many(kind, &keys).await?;
+                for (id, row) in part.iter().zip(rows) {
+                    let listed = row
+                        .and_then(|b| SquashHeld::decode(&b).ok())
+                        .is_some_and(|h| h.squashes.binary_search(&squash).is_ok());
+                    if listed {
+                        continue;
+                    }
+                    self.kstats(kind).missing += 1;
+                    if complete {
+                        self.kstats(kind).mismatched += 1;
+                        self.log.push(
+                            Problem::new(
+                                "attestation",
+                                "missing_squash_held",
+                                format!(
+                                    "squash {squash} holds {id}, but the {kind} row of {id} \
+                                     does not name it: a merge of a branch on {id} with a \
+                                     side holding {squash} misses the squash; run \
+                                     `leep-server index-squash-holds`"
+                                ),
+                            )
+                            .kind(kind)
+                            .key(&id.0)
                             .changeset(*id),
                         );
                     }

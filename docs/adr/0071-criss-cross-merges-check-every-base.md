@@ -33,13 +33,15 @@ Options:
 ## Decision
 Option 3.
 
-- `Repo::merge_bases(a, b)` returns every best common ancestor,
-  `merge_base`'s answer first. It costs nothing extra in the common case:
-  if one side has no ancestor below `merge_base` that `merge_base` lacks
-  (`side_is_clear`, up to 10,000 changesets per side), that base is the
-  only one. Otherwise git's paint-down walk finds the candidates
-  iteratively with batched reads and drops those behind another.
-- The merge is made against the first base exactly as before. Then every
+- `Repo::merge_bases(a, b)` returns every best common ancestor, counting
+  what squashes hold ([ADR 0129](0129-merges-know-what-a-squash-holds.md)),
+  newest first. Where no squash row applies, `merge_base`'s answer is
+  first. (Amended by ADR 0129: the shortcut that skipped the walk when one
+  side was clear is gone, because the rows of the changesets only one side
+  holds are read first. Git's paint-down walk lists them while it finds the
+  candidates, iteratively with batched reads, and drops those behind
+  another; past 100,000 such changesets the merge is refused.)
+- The merge is made against the first base. Then every
   path where some other base differs from the first is resolved against
   each base with the same per-path rules. Where the answers differ, or any
   is a conflict, the path is a conflict (`base` reports the first base's
@@ -71,6 +73,9 @@ Option 3.
   base. The cost is bounded by one resolved merge, and it is the price of
   never picking a side silently.
 - The API shape is unchanged; `GET /v1/merge-base` still answers one base.
+  It answers the newest common ancestor in the recorded history. For a
+  branch stacked on a squashed tip that is P, and not the base
+  `POST /v1/merge` uses (ADR 0129).
 - A criss-cross merge where the shortcut fails pays a paint-down walk and
   one tree diff per extra base, plus reads at the disputed paths.
 

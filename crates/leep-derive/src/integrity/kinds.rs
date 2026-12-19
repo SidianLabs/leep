@@ -9,7 +9,7 @@ use leep_core::review::{
 use leep_core::review_index::{REVIEW_INDEX_COMPLETE_KIND, REVIEW_INDEX_KIND};
 use leep_core::review_request::CREATED_BY_KIND;
 use leep_core::signature::SIGNATURE_KIND;
-use leep_core::squash_of::SQUASH_OF_KIND;
+use leep_core::squash_of::{SQUASH_HELD_COMPLETE_KIND, SQUASH_HELD_KIND, SQUASH_OF_KIND};
 use leep_core::Error;
 
 use crate::changeset_gc::{CS_CONDEMNED, CS_DOOM, CS_RESCUE, GC_FENCE_ACTIVE};
@@ -340,6 +340,26 @@ static KINDS: &[KindInfo] = &[
             "what a squash holds is recorded once, when it is stored, from a claim the \
              server checked; it is not computed from history, so a dropped row is gone \
              for good and merges of branches stacked on the squash conflict again",
+        ),
+    },
+    KindInfo {
+        name: SQUASH_HELD_KIND,
+        class: KindClass::Bookkeeping,
+        summary: "the squashes that hold a changeset, from their squash-of-v1 rows (ADR 0129)",
+        rederive: Rederive::No("built from squash-of-v1 rows by `leep-server index-squash-holds`"),
+        drop: DropPolicy::Refused(
+            "merges read it to find a squash from the side that holds what it squashed; \
+             after a drop, run `leep-server index-squash-holds` to build it again",
+        ),
+    },
+    KindInfo {
+        name: SQUASH_HELD_COMPLETE_KIND,
+        class: KindClass::Bookkeeping,
+        summary: "the marker that every squash-of-v1 row has its squash-held-v1 entries",
+        rederive: Rederive::No("set by `leep-server index-squash-holds`"),
+        drop: DropPolicy::Refused(
+            "without it no squash row counts in a merge; `leep-server \
+             index-squash-holds` sets it again",
         ),
     },
     KindInfo {
