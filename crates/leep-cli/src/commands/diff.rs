@@ -13,8 +13,10 @@ use super::restore::{repo_spec, within};
 use super::{print_json, Ctx, Remote};
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{
-    file_diff, file_stat, rename_line, renamed_diff, stat_text, stat_totals, FileStat,
+    file_diff, file_stat, rename_line, renamed_diff, renamed_patch, stat_text, stat_totals,
+    FileStat,
 };
+use crate::patch::mode_of_kind;
 use crate::state::normalize_prefix;
 use crate::status::{read_content, status, working_renames, Change};
 use crate::term;
@@ -49,6 +51,10 @@ pub struct DiffArgs {
     /// --stat` does, instead of the patch.
     #[arg(long)]
     pub stat: bool,
+    /// Carry binary files whole (git's `GIT binary patch`) and say each
+    /// file's mode, so `leep apply` can take the patch.
+    #[arg(long, conflicts_with = "stat")]
+    pub binary: bool,
     /// Only this file or directory (relative to the current directory);
     /// repeat for more. Same as paths after `--`.
     #[arg(long = "path", value_name = "PATH")]
@@ -74,6 +80,8 @@ impl DiffArgs {
 pub struct View {
     pub threshold: Option<u8>,
     pub stat: bool,
+    /// `--binary`: see [`Item::patch`].
+    pub binary: bool,
     pub filter: PathFilter,
 }
 
@@ -148,6 +156,7 @@ impl View {
         Ok(Self {
             threshold: args.threshold(),
             stat: args.stat,
+            binary: args.binary,
             filter: PathFilter::from_args(ctx, &raw)?,
         })
     }
@@ -273,6 +282,50 @@ impl Item {
         }
     }
 
+    /// With `binary`, the block `leep apply` takes whole: a `diff --git`
+    /// line, the new or deleted file's mode, and binary content. With
+    /// `headed` alone, the same header and binary files as `Binary files
+    /// ... differ`.
+    pub fn patch(&self, binary: bool, headed: bool) -> String {
+        if !binary && !headed {
+            return self.text();
+        }
+        let from = self.from.as_ref().map_or(self.path.as_str(), |(f, _)| f);
+        // A rename's paths holding ` b/` cannot be split apart unquoted.
+        let split = from != self.path && (from.contains(" b/") || self.path.contains(" b/"));
+        let mut out = format!(
+            "diff --git {} {}\n",
+            crate::fmt::quote_if("a/", from, split),
+            crate::fmt::quote_if("b/", &self.path, split)
+        );
+        if let Some((from, similarity)) = &self.from {
+            out.push_str(&rename_line(from, &self.path, *similarity));
+            out.push('\n');
+        }
+        match (&self.old, &self.new) {
+            (None, Some((_, k))) => out.push_str(&format!("new file mode {}\n", mode_of_kind(*k))),
+            (Some((_, k)), None) => {
+                out.push_str(&format!("deleted file mode {}\n", mode_of_kind(*k)))
+            }
+            _ => {}
+        }
+        out.push_str(&renamed_patch(
+            from,
+            &self.path,
+            side(&self.old),
+            side(&self.new),
+            binary,
+            true,
+        ));
+        out
+    }
+
+    /// Whether the plain block cannot say this file's mode
+    /// ([`crate::fmt::needs_header`]).
+    fn needs_header(&self) -> bool {
+        crate::fmt::needs_header(side(&self.old), side(&self.new))
+    }
+
     pub fn stat(&self) -> FileStat {
         file_stat(
             &self.path,
@@ -316,15 +369,23 @@ fn print_items(json: bool, items: &[Item], view: &View) -> Result<i32> {
         }
         return Ok(0);
     }
-    let text: String = items.iter().map(Item::text).collect();
+    let text: String = patch_text(items, view.binary);
     term::page(&term::diff(&text), false)?;
     Ok(0)
+}
+
+/// The patch of `items`: when one block needs git's header to say a mode
+/// (an empty, executable or linked file added or deleted), every block has
+/// one, so a block with no hunk does not take the next file's `---`.
+fn patch_text(items: &[Item], binary: bool) -> String {
+    let headed = binary || items.iter().any(Item::needs_header);
+    items.iter().map(|i| i.patch(binary, headed)).collect()
 }
 
 fn working_copy(ctx: &Ctx, view: &View) -> Result<i32> {
     let (items, renames) = working_items(ctx, view.threshold, &view.filter)?;
     if ctx.json && !view.stat {
-        let text: String = items.iter().map(Item::text).collect();
+        let text: String = patch_text(&items, view.binary);
         print_json(&serde_json::json!({ "diff": text, "renames": renames }))?;
         return Ok(0);
     }
