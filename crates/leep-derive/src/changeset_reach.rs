@@ -23,7 +23,7 @@ use leep_core::review::{Review, REVIEW_KIND};
 use leep_core::signature::{Signature, SIGNATURE_KIND};
 use leep_core::{ChangesetId, DerivedRow, Error, Hash, Result};
 
-use crate::derived::{decode_u64, DerivedKind, Generation};
+use crate::derived::decode_u64;
 use crate::signatures::REBASED_ORIGIN_KIND;
 use crate::Repo;
 
@@ -587,6 +587,7 @@ pub(crate) async fn unreachable_oracle(repo: &Repo, opts: &ReachOptions) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::derived::{DerivedKind, Generation};
     use crate::tests::{commit, repo};
     use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
     use leep_core::{MetaStore, RefUpdateContext};
