@@ -118,6 +118,9 @@ pub struct UnreachableReport {
     /// Ref log entries with operation `land`.
     pub lands: u64,
     pub rebased_links: u64,
+    /// `rebased-origin-v1` rows whose value does not decode, each counted
+    /// once. The sweep's mark ends a chain at such a row.
+    pub bad_origin_rows: u64,
     /// Originals whose copy is in some head's scan window.
     pub window_originals: u64,
     pub attested: u64,
@@ -352,10 +355,11 @@ pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<Unreachabl
     let mut origin_of: HashMap<u32, u32> = HashMap::new();
     let mut copy_of: HashMap<u32, u32> = HashMap::new();
     for (key, value) in all_rows(repo, REBASED_ORIGIN_KIND).await? {
-        let (Some(copy), Some(orig)) = (
-            g.idx(&ChangesetId(key)),
-            decode_id(&value).and_then(|o| g.idx(&o)),
-        ) else {
+        let Some(orig) = decode_id(&value) else {
+            r.bad_origin_rows += 1;
+            continue;
+        };
+        let (Some(copy), Some(orig)) = (g.idx(&ChangesetId(key)), g.idx(&orig)) else {
             continue;
         };
         origin_of.insert(copy, orig);
@@ -439,14 +443,12 @@ pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<Unreachabl
     // The landed-copy scan window of every head (root 3): the scan's stack
     // walk visits at most LANDED_COPY_SCAN changesets, each within
     // LANDED_COPY_SCAN - 1 parent hops of the head, which this covers.
-    let mut window: HashSet<u32> = HashSet::new();
+    let mut first: Vec<u32> = Vec::new();
     for &h in &heads {
         let mut depth: HashMap<u32, usize> = HashMap::from([(h, 0)]);
         let mut queue = VecDeque::from([h]);
         while let Some(i) = queue.pop_front() {
-            if let Some(o) = origin_of.get(&i) {
-                window.insert(*o);
-            }
+            first.extend(origin_of.get(&i).copied());
             let d = depth[&i];
             if d + 1 >= crate::land::LANDED_COPY_SCAN {
                 continue;
@@ -460,6 +462,17 @@ pub async fn report(repo: &Repo, opts: &UnreachableOptions) -> Result<Unreachabl
         }
     }
 
+    // Their chains, by the sweep's own walk.
+    let window: HashSet<u32> = crate::changeset_reach::chain_closure(first, |level| {
+        let next: Vec<u32> = level
+            .iter()
+            .filter_map(|i| origin_of.get(i).copied())
+            .collect();
+        std::future::ready(Ok(next))
+    })
+    .await?
+    .into_iter()
+    .collect();
     let base: Vec<u32> = heads.iter().chain(&window).copied().collect();
 
     // Attestations and mirror maps, asked only about changesets the fewest
