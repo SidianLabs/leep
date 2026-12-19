@@ -366,17 +366,19 @@ A run does three things:
 `gc --unreachable --reach-full`.
 
 **The mark derives nothing.** *Amended 2026-12-19.* The mark writes its own
-kind (`cs-reach-v1`) and no row of a history kind. The band of the scan window needs
-generations: the mark reads them (from rows or segments), computes a
-missing one in memory as one more than its parents' when all of those are
-read, and otherwise counts the changeset as inside the band, so what it
-cannot know it keeps. A head whose generation does not follow from its
-parents' stops the mark, as the band hangs on it. Before this, a missing
-generation was derived and stored through the sweep's handle, so a damaged
-read there became a permanent wrong row under every ancestry answer that
-uses it. A wrong value read only once could still narrow the band, which
-is why the head's is checked. The mark walks heads and attestation names in
-order, so a fault test's seed fixes its reads.
+kind (`cs-reach-v1`) and no row of a history kind. It used to find the scan
+window by generation and derive a missing generation through the sweep's
+handle, so a damaged read there became a permanent wrong row under every
+ancestry answer that uses it, and a wrong generation read only once could
+narrow the band. The window now goes by parent hops from each head, up to
+`LANDED_COPY_SCAN - 1`, as `landed_copy` itself walks: it reads changesets
+and `rebased-origin-v1` rows, never a generation. That is a superset of the
+band (each hop lowers the generation by at least one), and it also covers a
+merge whose other parent is far below in generation but one hop away
+(root 3's corrected case). Heads and attestation names are walked in
+order, so a fault test's seed fixes the mark's reads. The `gc --unreachable`
+report can still store a `root_tree` row, when it builds a lazy tree node
+whose chain lacks one; making it read-only is a follow-up.
 
 ### 5. Land ids answer without the original
 **The change.** In `land_enqueue`, `self.get_changeset(cs)` comes before
