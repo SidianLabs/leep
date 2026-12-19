@@ -2,9 +2,9 @@
 //! without changing anything (ADR 0059, experiment E4).
 //!
 //! It lists and reads changesets, refs, the ref log, derived rows and tree
-//! nodes, and writes nothing of its own; but a tree node it reads that was
-//! never stored (ADR 0069) is derived, and that can store a missing
-//! `root_tree` row of the chain it is built from. The
+//! nodes, and writes nothing: it runs on a dry-run handle, so a tree node
+//! it reads that was never stored (ADR 0069) is derived, with any missing
+//! `root_tree` row of the chain it is built from, in memory only. The
 //! roots are ADR 0059's (refs, every ref log entry, scan windows,
 //! attestations, mirror maps, grace; land ids are not roots), and a second
 //! policy keeps the ref log only for a retention, to size the follow-up ADR
@@ -948,7 +948,7 @@ mod tests {
         assert_eq!(
             snapshot(&r).await,
             before,
-            "the report writes nothing while every root_tree row is stored"
+            "the report writes nothing"
         );
         assert_eq!(rep.changesets, 5); // base, one, two, two's copy, wip
         assert_eq!(rep.lands, 2);
@@ -966,6 +966,41 @@ mod tests {
             assert_eq!(p.reclaimable.tree_nodes, 2);
             assert_eq!(p.reclaimable.contents, 1);
         }
+    }
+
+    /// The report stores nothing even where it derives: trees created
+    /// without their nodes (ADR 0069) whose chain has lost its `root_tree`
+    /// rows are derived, with those rows, on a dry-run handle, and the
+    /// rows and nodes are dropped with it.
+    #[tokio::test]
+    async fn the_report_stores_nothing_where_it_derives() {
+        use crate::derived::{DerivedKind, RootTree};
+        use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+        use leep_core::BlobStore;
+        let blobs = std::sync::Arc::new(MemoryBlobStore::new());
+        let meta = std::sync::Arc::new(MemoryMetaStore::new());
+        let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(true);
+        let c1 = commit(&r, &[], &[("d/e/a", Some("1"))], "c1").await;
+        let c2 = commit(&r, &[c1], &[("d/e/b", Some("2"))], "c2").await;
+        let c3 = commit(&r, &[c2], &[("d/c", Some("3"))], "c3").await;
+        r.meta()
+            .cas_ref_logged("main", None, Some(c3), &RefUpdateContext::new("cas"))
+            .await
+            .unwrap();
+        meta.delete_derived_keys(&[RootTree::NAME], &[c1.0, c2.0])
+            .await
+            .unwrap();
+        let r = Repo::new(blobs.clone(), meta.clone()).with_lazy_create_trees(true);
+        let before = snapshot(&r).await;
+        let nodes = blobs.list_page(None, usize::MAX).await.unwrap().len();
+
+        report(&r, &opts()).await.unwrap();
+        assert_eq!(snapshot(&r).await, before, "the report stored a row");
+        assert_eq!(
+            blobs.list_page(None, usize::MAX).await.unwrap().len(),
+            nodes,
+            "the report stored a blob"
+        );
     }
 
     /// Past the scan window an original is reclaimable, keyed or not: its

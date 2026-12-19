@@ -532,3 +532,84 @@ impl BlobStore for DryRunBlobs {
         Err(refused("delete a blob"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
+
+    fn key(n: u8) -> Hash {
+        Hash([n; 32])
+    }
+
+    #[tokio::test]
+    async fn derived_rows_and_blobs_are_read_back_and_never_stored() {
+        let meta = Arc::new(MemoryMetaStore::new());
+        meta.put_derived("k", &key(1), Bytes::from_static(b"stored"))
+            .await
+            .unwrap();
+        let dry = DryRunMeta::new(meta.clone());
+        dry.put_derived("k", &key(2), Bytes::from_static(b"held"))
+            .await
+            .unwrap();
+        assert!(dry
+            .cas_derived("k", &key(1), Some(b"stored"), Bytes::from_static(b"new"))
+            .await
+            .unwrap());
+        assert!(!dry
+            .cas_derived("k", &key(3), Some(b"x"), Bytes::from_static(b"y"))
+            .await
+            .unwrap());
+        let got = dry
+            .get_derived_many("k", &[key(1), key(2), key(3)])
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                Some(Bytes::from_static(b"new")),
+                Some(Bytes::from_static(b"held")),
+                None
+            ]
+        );
+        assert_eq!(
+            dry.derived_present("k", &[key(2), key(3)]).await.unwrap(),
+            vec![true, false]
+        );
+        assert_eq!(dry.held(), 2);
+        // The store underneath is as it was.
+        assert_eq!(
+            meta.get_derived_many("k", &[key(1), key(2)]).await.unwrap(),
+            vec![Some(Bytes::from_static(b"stored")), None]
+        );
+
+        let blobs = Arc::new(MemoryBlobStore::new());
+        let dry = DryRunBlobs::new(blobs.clone());
+        let h = dry.put(Bytes::from_static(b"node")).await.unwrap();
+        assert_eq!(dry.get(&h).await.unwrap().as_deref(), Some(&b"node"[..]));
+        assert_eq!(dry.contains_many(&[h]).await.unwrap(), vec![true]);
+        assert_eq!(dry.count(), 1);
+        assert!(blobs.get(&h).await.unwrap().is_none());
+        assert!(dry.delete(&h).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_write_of_history_is_refused() {
+        let meta = Arc::new(MemoryMetaStore::new());
+        let dry = DryRunMeta::new(meta.clone());
+        let cs = Changeset {
+            parents: vec![],
+            author: "t".into(),
+            timestamp: 1,
+            message: "m".into(),
+            changes: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        };
+        let e = dry.put_changeset(&cs).await.unwrap_err().to_string();
+        assert!(e.contains("a dry run writes nothing"), "{e}");
+        assert!(dry.cas_ref("main", None, Some(cs.id())).await.is_err());
+        assert!(dry.delete_derived_keys(&["k"], &[key(1)]).await.is_err());
+        assert!(meta.list_changesets(None, 10).await.unwrap().is_empty());
+        assert!(meta.get_ref("main").await.unwrap().is_none());
+    }
+}
