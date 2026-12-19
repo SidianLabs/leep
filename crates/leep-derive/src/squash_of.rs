@@ -9,7 +9,9 @@ use leep_core::squash_of::{
     squash_held_complete_key, SquashHeld, SquashOf, MAX_SQUASH_HOLDS, SQUASH_HELD_COMPLETE_KIND,
     SQUASH_HELD_KIND, SQUASH_OF_KIND,
 };
-use leep_core::{Changeset, ChangesetId, DerivedRow, Error, Result};
+use leep_core::{
+    Changeset, ChangesetId, DerivedRow, DerivedSwap, Error, Result, CAS_DERIVED_BATCH,
+};
 
 use crate::changeset_gc::RescueBy;
 use crate::repo::Repo;
@@ -196,15 +198,9 @@ impl<'a> StackSquashes<'a> {
     }
 }
 
-/// How many `squash-held-v1` swaps one squash's write runs at once: each
-/// is a round trip on its own key, and a squash holds up to
-/// [`MAX_SQUASH_HOLDS`]. Four is the land pool's default size (ADR 0067),
-/// so a land batch's flush never asks its lane for more than it has.
-const HELD_APPENDS_AT_ONCE: usize = 4;
-
-/// Swaps one `squash-held-v1` append tries before it gives up. A swap
-/// loses only to another writer of the same row, so this many losses in a
-/// row means a store that never takes the swap, not contention.
+/// Rounds of swaps a `squash-held-v1` append tries before it gives up. A
+/// swap loses only to another writer of the same row, so this many losses
+/// in a row means a store that never takes the swap, not contention.
 const HELD_APPEND_TRIES: usize = 64;
 
 impl Repo {
@@ -231,10 +227,14 @@ impl Repo {
     }
 
     /// Add `squash` to the `squash-held-v1` rows of `holds`: one batched
-    /// read, then a compare-and-swap per row that lacks it, several at once.
-    /// A row that does not decode is replaced, as if empty, and one out of
-    /// order is put in order, so the backfill run again mends both.
+    /// read per [`MAX_BATCH`](crate::prefetch::MAX_BATCH) ids, then one
+    /// batched compare-and-swap per [`CAS_DERIVED_BATCH`] rows that lack it
+    /// ([`Self::append_rows`]). A row that does not decode is replaced, as
+    /// if empty, and one out of order is put in order, so the backfill run
+    /// again mends both.
     async fn append_held_by(&self, squash: ChangesetId, holds: Vec<ChangesetId>) -> Result<()> {
+        let mut seen = HashSet::with_capacity(holds.len());
+        let holds: Vec<ChangesetId> = holds.into_iter().filter(|h| seen.insert(*h)).collect();
         let mut todo: Vec<(ChangesetId, Option<Bytes>)> = Vec::new();
         for ids in holds.chunks(crate::prefetch::MAX_BATCH) {
             let keys: Vec<_> = ids.iter().map(|c| c.0).collect();
@@ -253,12 +253,7 @@ impl Repo {
             }
         }
         metrics::counter!("leep_squash_held_appends_total").increment(todo.len() as u64);
-        for part in todo.chunks(HELD_APPENDS_AT_ONCE) {
-            let swaps = part
-                .iter()
-                .map(|(id, now)| Box::pin(self.append_one(squash, *id, now.clone())));
-            futures_util::future::try_join_all(swaps).await?;
-        }
+        self.append_rows(squash, todo).await?;
         Ok(())
     }
 
@@ -317,52 +312,108 @@ impl Repo {
 
     /// One append to the row of `id`, `now` being its bytes as last read.
     /// Answers the swaps it tried (0 when `squash` was there already).
+    #[cfg(test)]
     pub(crate) async fn append_one(
         &self,
         squash: ChangesetId,
         id: ChangesetId,
-        mut now: Option<Bytes>,
+        now: Option<Bytes>,
     ) -> Result<usize> {
-        for tries in 0..HELD_APPEND_TRIES {
-            let mut held = match now.as_deref().map(SquashHeld::decode) {
-                None => SquashHeld::default(),
-                Some(Ok(h)) => h,
-                Some(Err(e)) => {
-                    // What it named is lost until the backfill runs again;
-                    // verify --full reports each entry missing meanwhile.
-                    metrics::counter!("leep_squash_held_undecodable_total").increment(1);
-                    tracing::warn!(
-                        changeset = %id,
-                        error = %e,
-                        "replacing a squash-held-v1 row that does not decode; \
-                         run `leep-server index-squash-holds` to restore its other entries"
-                    );
-                    SquashHeld::default()
+        self.append_rows(squash, vec![(id, now)]).await
+    }
+
+    /// Append `squash` to the rows of `todo` (distinct ids, each with its
+    /// bytes as last read), in rounds: the swaps of a round in batches of
+    /// [`CAS_DERIVED_BATCH`], one call each, then one batched read of the
+    /// rows that lost, which the next round swaps again. Each swap is atomic
+    /// on its row, so a lost one only re-reads that row. Answers the swaps
+    /// it tried.
+    pub(crate) async fn append_rows(
+        &self,
+        squash: ChangesetId,
+        mut todo: Vec<(ChangesetId, Option<Bytes>)>,
+    ) -> Result<usize> {
+        let mut tried = 0;
+        for _ in 0..HELD_APPEND_TRIES {
+            let swaps: Vec<DerivedSwap> = todo
+                .iter()
+                .filter_map(|(id, now)| {
+                    let next = held_with(squash, *id, now.as_deref());
+                    (now.as_deref() != Some(&next[..])).then(|| DerivedSwap {
+                        key: id.0,
+                        expected: now.clone(),
+                        new: next.into(),
+                    })
+                })
+                .collect();
+            if swaps.is_empty() {
+                return Ok(tried);
+            }
+            tried += swaps.len();
+            let mut lost = Vec::new();
+            for part in swaps.chunks(CAS_DERIVED_BATCH) {
+                let won = self.meta().cas_derived_many(SQUASH_HELD_KIND, part).await?;
+                if won.len() != part.len() {
+                    return Err(Error::Storage(format!(
+                        "cas_derived_many answered {} of {} swaps",
+                        won.len(),
+                        part.len()
+                    )));
                 }
-            };
-            if !held.is_ordered() {
-                held.squashes.sort();
-                held.squashes.dedup();
+                lost.extend(
+                    part.iter()
+                        .zip(won)
+                        .filter(|(_, w)| !w)
+                        .map(|(s, _)| ChangesetId(s.key)),
+                );
             }
-            let next = held.with(squash).unwrap_or(held).encode();
-            if now.as_deref() == Some(&next[..]) {
-                return Ok(tries);
+            if lost.is_empty() {
+                return Ok(tried);
             }
-            let swapped = self
-                .meta()
-                .cas_derived(SQUASH_HELD_KIND, &id.0, now.as_deref(), next.into())
-                .await?;
-            if swapped {
-                return Ok(tries + 1);
+            metrics::counter!("leep_squash_held_append_retries_total").increment(lost.len() as u64);
+            todo = Vec::with_capacity(lost.len());
+            for ids in lost.chunks(crate::prefetch::MAX_BATCH) {
+                let keys: Vec<_> = ids.iter().map(|c| c.0).collect();
+                let got = self
+                    .meta()
+                    .get_derived_many(SQUASH_HELD_KIND, &keys)
+                    .await?;
+                todo.extend(ids.iter().copied().zip(got));
             }
-            metrics::counter!("leep_squash_held_append_retries_total").increment(1);
-            now = self.meta().get_derived(SQUASH_HELD_KIND, &id.0).await?;
         }
+        let id = todo.first().map(|(id, _)| *id).unwrap_or(squash);
         Err(Error::Conflict(format!(
             "the squash-held-v1 row of {id} changed under {HELD_APPEND_TRIES} \
              appends of squash {squash} in a row; the squash was not stored, try again"
         )))
     }
+}
+
+/// The bytes of the `squash-held-v1` row of `id` with `squash` added to
+/// `now`, its bytes as last read: a row that does not decode is replaced as
+/// if empty, one out of order is put in order.
+fn held_with(squash: ChangesetId, id: ChangesetId, now: Option<&[u8]>) -> Vec<u8> {
+    let mut held = match now.map(SquashHeld::decode) {
+        None => SquashHeld::default(),
+        Some(Ok(h)) => h,
+        Some(Err(e)) => {
+            // What it named is lost until the backfill runs again;
+            // verify --full reports each entry missing meanwhile.
+            metrics::counter!("leep_squash_held_undecodable_total").increment(1);
+            tracing::warn!(
+                changeset = %id,
+                error = %e,
+                "replacing a squash-held-v1 row that does not decode; \
+                 run `leep-server index-squash-holds` to restore its other entries"
+            );
+            SquashHeld::default()
+        }
+    };
+    if !held.is_ordered() {
+        held.squashes.sort();
+        held.squashes.dedup();
+    }
+    held.with(squash).unwrap_or(held).encode()
 }
 
 /// The `squash-of-v1` row of squash `id`.

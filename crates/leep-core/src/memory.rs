@@ -757,6 +757,28 @@ impl MetaStore for MemoryMetaStore {
         Ok(true)
     }
 
+    /// Under one lock, so the batch is atomic here, which the trait does
+    /// not promise.
+    async fn cas_derived_many(
+        &self,
+        kind: &str,
+        swaps: &[crate::store::DerivedSwap],
+    ) -> Result<Vec<bool>> {
+        crate::store::check_derived_swaps(swaps)?;
+        let mut all = self.derived.lock().unwrap();
+        Ok(swaps
+            .iter()
+            .map(|s| {
+                let k = (kind.to_string(), s.key);
+                if all.get(&k).map(|v| v.as_ref()) != s.expected.as_deref() {
+                    return false;
+                }
+                all.insert(k, s.new.clone());
+                true
+            })
+            .collect())
+    }
+
     async fn put_derived_many(&self, rows: &[DerivedRow]) -> Result<()> {
         let mut all = self.derived.lock().unwrap();
         for r in rows {
@@ -1749,6 +1771,127 @@ pub async fn check_cas_derived_contract(store: &dyn MetaStore) {
     assert_eq!(stored, Bytes::from(vec![winner]));
 }
 
+/// `cas_derived_many` answers each swap as `cas_derived` would, in order;
+/// refuses more than [`crate::CAS_DERIVED_BATCH`] swaps or a key given
+/// twice, writing nothing; and of concurrent batches swapping one key from
+/// one value, or from no row, exactly one wins that key.
+pub async fn check_cas_derived_many_contract(store: &dyn MetaStore) {
+    use crate::store::DerivedSwap;
+    let kind = "casm";
+    let key = |i: u8| Hash([0xE0 ^ i; 32]);
+    let swap = |k: Hash, e: Option<&'static [u8]>, n: &'static [u8]| DerivedSwap {
+        key: k,
+        expected: e.map(Bytes::from_static),
+        new: Bytes::from_static(n),
+    };
+    assert!(store.cas_derived_many(kind, &[]).await.unwrap().is_empty());
+    for (i, v) in [(1u8, &b"b"[..]), (2, b"c"), (4, b"e")] {
+        store
+            .put_derived(kind, &key(i), Bytes::from_static(v))
+            .await
+            .unwrap();
+    }
+    let won = store
+        .cas_derived_many(
+            kind,
+            &[
+                swap(key(0), None, b"a1"),
+                swap(key(1), Some(b"b"), b"b1"),
+                swap(key(2), Some(b"x"), b"c1"),
+                swap(key(3), Some(b"y"), b"d1"),
+                swap(key(4), None, b"e1"),
+                swap(key(5), Some(b"b"), b"f1"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(won, [true, true, false, false, false, false]);
+    let rows = store
+        .get_derived_many(kind, &(0..6).map(key).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    let rows: Vec<Option<&[u8]>> = rows.iter().map(|r| r.as_deref()).collect();
+    assert_eq!(
+        rows,
+        [
+            Some(&b"a1"[..]),
+            Some(b"b1"),
+            Some(b"c"),
+            None,
+            Some(b"e"),
+            None
+        ]
+    );
+    // Another kind's row under the same key is neither read nor written.
+    assert!(store.get_derived("other", &key(0)).await.unwrap().is_none());
+
+    // Refused whole: a key given twice, and one swap too many.
+    let twice = [swap(key(6), None, b"1"), swap(key(6), None, b"2")];
+    let e = store.cas_derived_many(kind, &twice).await.unwrap_err();
+    assert!(matches!(e, crate::Error::Invalid(_)), "{e}");
+    let many: Vec<DerivedSwap> = (0..=crate::CAS_DERIVED_BATCH as u32)
+        .map(|i| DerivedSwap {
+            key: Hash::of_blob(&i.to_be_bytes()),
+            expected: None,
+            new: Bytes::from_static(b"n"),
+        })
+        .collect();
+    let e = store.cas_derived_many(kind, &many).await.unwrap_err();
+    assert!(matches!(e, crate::Error::Invalid(_)), "{e}");
+    assert!(store.get_derived(kind, &key(6)).await.unwrap().is_none());
+    assert!(store
+        .get_derived(kind, &many[0].key)
+        .await
+        .unwrap()
+        .is_none());
+    // The most a call takes is taken.
+    let full = &many[..crate::CAS_DERIVED_BATCH];
+    let won = store.cas_derived_many(kind, full).await.unwrap();
+    assert!(won.iter().all(|w| *w));
+
+    // Racing batches over the same keys, half of them from a stored row and
+    // half from none, every other batch in reverse order (a backend that
+    // locks rows in the order given would deadlock): each key has exactly
+    // one winner, whose value it holds.
+    let raced: Vec<Hash> = (0..8u8).map(|i| Hash([0xA0 + i; 32])).collect();
+    for k in &raced[..4] {
+        store
+            .put_derived(kind, k, Bytes::from_static(b"start"))
+            .await
+            .unwrap();
+    }
+    let batches: Vec<Vec<DerivedSwap>> = (0..16u8)
+        .map(|r| {
+            let mut b: Vec<DerivedSwap> = raced
+                .iter()
+                .enumerate()
+                .map(|(i, k)| DerivedSwap {
+                    key: *k,
+                    expected: (i < 4).then(|| Bytes::from_static(b"start")),
+                    new: Bytes::from(vec![r]),
+                })
+                .collect();
+            if r % 2 == 1 {
+                b.reverse();
+            }
+            b
+        })
+        .collect();
+    let racers = batches.iter().map(|b| store.cas_derived_many(kind, b));
+    let won: Vec<Vec<bool>> = futures_util::future::join_all(racers)
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+    for (i, k) in raced.iter().enumerate() {
+        let at = |r: u8| if r % 2 == 1 { raced.len() - 1 - i } else { i };
+        let winners: Vec<u8> = (0..16u8).filter(|&r| won[r as usize][at(r)]).collect();
+        assert_eq!(winners.len(), 1, "key {i}: {won:?}");
+        let stored = store.get_derived(kind, k).await.unwrap().unwrap();
+        assert_eq!(stored, Bytes::from(vec![winners[0]]), "key {i}");
+    }
+}
+
 /// Conformance checks every `MetaStore` implementation should pass. Backend
 /// crates call this from their own tests.
 /// `put_derived_if_absent` keeps the first row and gives every caller,
@@ -1859,6 +2002,7 @@ pub async fn check_meta_store_contract(store: &dyn MetaStore) {
 
     check_put_derived_if_absent(store).await;
     check_cas_derived_contract(store).await;
+    check_cas_derived_many_contract(store).await;
     check_insert_once_contract(store).await;
     // A store may have no guards (the operator then keeps older servers
     // away), but one that says it has them is held to them.

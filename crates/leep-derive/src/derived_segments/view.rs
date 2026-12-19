@@ -1171,6 +1171,14 @@ impl MetaStore for SegmentedMeta {
         self.inner.cas_derived(kind, key, expected, new).await
     }
 
+    async fn cas_derived_many(
+        &self,
+        kind: &str,
+        swaps: &[leep_core::DerivedSwap],
+    ) -> Result<Vec<bool>> {
+        self.inner.cas_derived_many(kind, swaps).await
+    }
+
     async fn set_write_guard(&self, kind: &str, on: bool) -> Result<leep_core::WriteGuard> {
         self.inner.set_write_guard(kind, on).await
     }

@@ -9,7 +9,7 @@ use leep_core::prefix::IdPrefix;
 use leep_core::review_request::{
     NewReviewRequest, ReviewRequest, ReviewRequestFilter, ReviewRequestState,
 };
-use leep_core::store::{guard_name, unix_now};
+use leep_core::store::{check_derived_swaps, guard_name, unix_now, DerivedSwap};
 use leep_core::{
     check_land_key, check_ref_chain, Changeset, ChangesetId, DeleteStep, DerivedRow, Hash, LandId,
     LandRecord, MetaStore, RefLogEntry, RefStep, RefUpdateContext, Result, RowCount, WriteGuard,
@@ -1938,6 +1938,66 @@ impl MetaStore for PostgresMetaStore {
                 .map_err(storage)?,
         };
         Ok(done.rows_affected() == 1)
+    }
+
+    /// One statement. The rows swapped from a value are locked first in key
+    /// order (the `ORDER BY` under `FOR UPDATE`) and the rows swapped from
+    /// none are inserted in key order, as batched writes take them
+    /// (`put_derived_many`), so two batches sharing keys wait for each other
+    /// instead of deadlocking. An update re-checks the value on the row it
+    /// locked, as `cas_derived`'s does.
+    async fn cas_derived_many(&self, kind: &str, swaps: &[DerivedSwap]) -> Result<Vec<bool>> {
+        check_derived_swaps(swaps)?;
+        if swaps.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys: Vec<&[u8]> = swaps.iter().map(|s| s.key.as_bytes().as_slice()).collect();
+        let from: Vec<bool> = swaps.iter().map(|s| s.expected.is_some()).collect();
+        let expected: Vec<&[u8]> = swaps
+            .iter()
+            .map(|s| s.expected.as_deref().unwrap_or_default())
+            .collect();
+        let new: Vec<&[u8]> = swaps.iter().map(|s| s.new.as_ref()).collect();
+        let won: Vec<i64> = sqlx::query_scalar(
+            "WITH input AS (\
+               SELECT * FROM UNNEST($2::bytea[], $3::bool[], $4::bytea[], $5::bytea[]) \
+                 WITH ORDINALITY AS t(key, from_value, expected, new, ord)), \
+             updated AS (\
+               UPDATE derived d SET value = i.new FROM input i \
+               WHERE d.ctid IN (\
+                   SELECT ctid FROM derived \
+                   WHERE kind = $1 AND key IN (SELECT key FROM input WHERE from_value) \
+                   ORDER BY key FOR UPDATE) \
+                 AND d.kind = $1 AND d.key = i.key AND i.from_value AND d.value = i.expected \
+               RETURNING i.ord), \
+             inserted AS (\
+               INSERT INTO derived (kind, key, value) \
+               SELECT $1, key, new FROM input WHERE NOT from_value ORDER BY key \
+               ON CONFLICT (kind, key) DO NOTHING \
+               RETURNING key) \
+             SELECT ord FROM updated \
+             UNION ALL \
+             SELECT i.ord FROM inserted JOIN input i ON i.key = inserted.key AND NOT i.from_value",
+        )
+        .bind(kind)
+        .bind(&keys)
+        .bind(&from)
+        .bind(&expected)
+        .bind(&new)
+        .fetch_all(self.db_for("cas_derived_many"))
+        .await
+        .map_err(storage)?;
+        let mut out = vec![false; swaps.len()];
+        for ord in won {
+            let slot = usize::try_from(ord - 1)
+                .ok()
+                .and_then(|i| out.get_mut(i))
+                .ok_or_else(|| {
+                    leep_core::Error::Storage(format!("cas_derived_many answered row {ord}"))
+                })?;
+            *slot = true;
+        }
+        Ok(out)
     }
 
     /// One transaction of two statements, whatever the number of ids.

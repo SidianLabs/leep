@@ -175,10 +175,12 @@ review ref holding h changesets on a 1,000-file store: its create (the claim's
 check and the `squash-held-v1` appends, ADR 0129) and its land onto a head
 that moved, which makes a copy with the same rows. Each iteration starts with
 no `squash-held-v1` rows. In-memory stores, so a swap costs no round trip;
-the budget test `squash_budget` counts them: one batched read per 256 held
-ids and one compare-and-swap per held id, four at a time, in the create and
-again in the land. On Postgres that is about h / 4 round trips more for
-each.
+the budget test `squash_budget` counts them: one batched read and one
+batched compare-and-swap (`cas_derived_many`) per 256 held ids, in the
+create and again in the land, so on Postgres 2 round trips more for a
+squash of up to 256 changesets and 8 for one of 1,000 (about h / 4 before
+the batched swap). The times below were measured with one swap per held id,
+four at a time, before the batched swap.
 
 | h | create, without / with the appends | land, without / with |
 |---|---|---|

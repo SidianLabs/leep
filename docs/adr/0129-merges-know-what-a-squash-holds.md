@@ -328,17 +328,25 @@ x, sorted by id, without repeats (`docs/FORMATS.md`).
 
 **When it is written.** Before S's own store write, for a claim and for a
 land's copy of S (in a land batch, in the staging flush, before the batch's
-one store write), one compare-and-swap per held id that lacks S: one batched
-read of the rows first, then the swaps, 4 at a time. A write that fails
-after its appends leaves entries naming a squash that is not stored; a land
-retried makes the same copy, so the entry becomes true. An entry is never
-removed. A swap lost 64 times in a row fails the write with a conflict
-rather than spin. The cost is on the write path: a squash of the most a
-row holds, 1,000 changesets, makes about 250 rounds of 4 swaps in its
-create, and the same in a land batch's flush, holding the land lane. On
-Postgres that is about 250 round trips more for such a land, against the 2
-or 3 of a squash of a short review ref. A batched swap would cut it; it is
-a follow-up.
+one store write), a compare-and-swap of each held id's row that lacks S:
+one batched read of the rows first, then the swaps in batches of 256, one
+`MetaStore::cas_derived_many` call each, one at a time. Each swap in a
+batch is atomic on its own row, and the call says which ones took, so only
+the rows that lost are read again, in one batched read, and swapped again
+in the next round. A write that fails after its appends leaves entries
+naming a squash that is not stored; a land retried makes the same copy, so
+the entry becomes true. An entry is never removed. A row whose swap lost
+in 64 rounds in a row fails the write with a conflict rather than spin.
+The cost is on the write path: a squash of the most a row holds, 1,000
+changesets, makes 4 batched reads and 4 batched swaps in its create, and
+the same in a land batch's flush, on the land lane, against the 2 of a
+squash of a short review ref. Before the batched swap it made one swap per
+held id, 4 at a time: about 250 round trips more for such a land on
+Postgres. On Postgres a batch is one statement: the rows swapped from a
+value are locked in key order first, and the rows swapped from none are
+inserted in key order, as every batched write of `derived` takes them, so
+two batches sharing rows wait for each other instead of deadlocking. On
+SQLite it is one `BEGIN IMMEDIATE` transaction.
 
 **A row that does not decode** is replaced, by the next append to it, with
 a row naming only the squash appended. Its other entries are lost until
