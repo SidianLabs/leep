@@ -2306,12 +2306,25 @@ impl MetaStore for PostgresMetaStore {
             .collect();
         let data: Vec<&[u8]> = encoded.iter().map(|(_, d)| d.as_slice()).collect();
         let (kinds, keys, values) = derived_columns(rows);
-        let new_ids: Vec<&[u8]> = if_new
+        // Columns of one length: `derived_columns` would drop a repeated
+        // row from the values but not from the ids, and UNNEST pads the
+        // short arrays with NULLs, and DO UPDATE may not touch one row
+        // twice in a statement. The first of a repeated row stands.
+        let mut seen = std::collections::HashSet::new();
+        let first: Vec<&(ChangesetId, DerivedRow)> = if_new
+            .iter()
+            .filter(|(id, r)| seen.insert((*id, r.kind.as_str(), r.key)))
+            .collect();
+        let new_ids: Vec<&[u8]> = first
             .iter()
             .map(|(id, _)| id.0.as_bytes().as_slice())
             .collect();
-        let new_rows: Vec<DerivedRow> = if_new.iter().map(|(_, r)| r.clone()).collect();
-        let (new_kinds, new_keys, new_values) = derived_columns(&new_rows);
+        let new_kinds: Vec<&str> = first.iter().map(|(_, r)| r.kind.as_str()).collect();
+        let new_keys: Vec<&[u8]> = first
+            .iter()
+            .map(|(_, r)| r.key.as_bytes().as_slice())
+            .collect();
+        let new_values: Vec<&[u8]> = first.iter().map(|(_, r)| r.value.as_ref()).collect();
         let insert = if self.has_stored_at {
             "INSERT INTO changesets (id, data, stored_at) \
              SELECT i, d, $10 FROM UNNEST($1::bytea[], $2::bytea[]) AS u (i, d) ORDER BY 1"

@@ -447,7 +447,7 @@ impl DerivedKind for HistoryTree {
         parents: &[Bytes],
     ) -> Result<Bytes> {
         let mut pack = PackBuilder::new(id);
-        let root = Self::derive_into(repo, id, cs, parents, &mut pack).await?;
+        let root = Self::derive_under(repo, id, cs, parents, &mut pack).await?;
         repo.write_history_pack(pack.finish(root)).await
     }
 
@@ -463,7 +463,7 @@ impl DerivedKind for HistoryTree {
         rows: &mut Vec<DerivedRow>,
     ) -> Result<Bytes> {
         let mut pack = PackBuilder::new(id);
-        let root = Self::derive_into(repo, id, cs, parents, &mut pack).await?;
+        let root = Self::derive_under(repo, id, cs, parents, &mut pack).await?;
         Ok(repo.stage_history_pack(pack.finish(root), rows))
     }
 
@@ -500,6 +500,26 @@ impl DerivedKind for HistoryTree {
 }
 
 impl HistoryTree {
+    /// [`HistoryTree::derive_into`] under `id` and its parents, whose trees
+    /// it compares (ADR 0069): a wave may run it for a head whose parent's
+    /// tree is not stored, with no walk of its caller around it.
+    async fn derive_under(
+        repo: &Repo,
+        id: ChangesetId,
+        cs: &Changeset,
+        parents: &[Bytes],
+        pending: &mut PackBuilder,
+    ) -> Result<NodeRef> {
+        let scope: Vec<ChangesetId> = std::iter::once(id)
+            .chain(cs.parents.iter().copied())
+            .collect();
+        Repo::under(
+            &scope,
+            Box::pin(Self::derive_into(repo, id, cs, parents, pending)),
+        )
+        .await
+    }
+
     /// The history root of `id`, adding the nodes it stores to `pending`.
     async fn derive_into(
         repo: &Repo,

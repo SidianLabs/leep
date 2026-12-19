@@ -418,11 +418,10 @@ macro_rules! list_notes {
         let mut q = QueryBuilder::<$db>::new(format!(
             "SELECT {NOTE_COLUMNS} FROM notes WHERE repo_id = 1"
         ));
-        if let Some(p) = &f.path {
+        if !f.paths.is_empty() {
             q.push(" AND anchor_type IN ('path', 'planned') AND anchor IN (");
             let mut sep = q.separated(", ");
-            sep.push_bind(p.clone());
-            for a in ancestors(p) {
+            for a in f.path_anchors() {
                 sep.push_bind(a.to_string());
             }
             q.push(")");
@@ -617,9 +616,10 @@ const EVENTS_LOCK_TIMEOUT: &str = "2s";
 
 /// Take the events lock (`func`: exclusive for an append, shared for a
 /// bounds read) for the rest of `tx`, waiting at most
-/// [`EVENTS_LOCK_TIMEOUT`]: a stuck appender then costs the others an
-/// error (an append is counted as dropped, a read answers 500), never a
-/// data-pool connection held behind it until the statement timeout.
+/// [`EVENTS_LOCK_TIMEOUT`]: a stuck appender then costs the others a
+/// refusal that is safe to retry (an append is counted as dropped, a read
+/// answers 503 `events-lock`), never a data-pool connection held behind it
+/// until the statement timeout.
 async fn events_lock(tx: &mut sqlx::Transaction<'_, Postgres>, func: &str) -> Result<()> {
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET LOCAL lock_timeout = '{EVENTS_LOCK_TIMEOUT}'"
@@ -631,8 +631,29 @@ async fn events_lock(tx: &mut sqlx::Transaction<'_, Postgres>, func: &str) -> Re
         .bind(EVENTS_LOCK)
         .execute(&mut **tx)
         .await
-        .map_err(storage)?;
+        .map_err(|e| events_err(e, "another events append is in progress"))?;
     Ok(())
+}
+
+/// An error of a statement under [`events_lock`]'s `lock_timeout`: a lock
+/// timeout (on the lock itself, `why`, or on a table behind it) is a
+/// refusal that is safe to retry, as nothing was written or read; anything
+/// else a storage error.
+fn events_err(e: sqlx::Error, why: &str) -> Error {
+    if lock_timed_out(&e) {
+        Error::Refused {
+            refused: leep_core::api::REFUSED_EVENTS_LOCK,
+            retry_after_ms: 1000,
+            message: format!("{why}; nothing was written or read, try again"),
+        }
+    } else {
+        storage(e)
+    }
+}
+
+/// [`events_err`] for a statement after the lock was taken.
+fn events_busy(e: sqlx::Error) -> Error {
+    events_err(e, "the events table is busy")
 }
 
 async fn pg_paths(conn: &mut sqlx::PgConnection, sessions: Vec<Session>) -> Result<Vec<Session>> {
@@ -1294,10 +1315,10 @@ impl CoordStore for PgCoordStore {
                 .build_query_scalar()
                 .fetch_all(&mut *tx)
                 .await
-                .map_err(storage)?;
+                .map_err(events_busy)?;
             top = top.max(seqs.into_iter().max().unwrap_or(0));
         }
-        tx.commit().await.map_err(storage)?;
+        tx.commit().await.map_err(events_busy)?;
         to_u64(top)
     }
 
@@ -1331,8 +1352,8 @@ impl CoordStore for PgCoordStore {
         )
         .fetch_one(&mut *tx)
         .await
-        .map_err(storage)?;
-        tx.commit().await.map_err(storage)?;
+        .map_err(events_busy)?;
+        tx.commit().await.map_err(events_busy)?;
         Ok(EventBounds {
             oldest: oldest.map(to_u64).transpose()?,
             newest: to_u64(newest)?,

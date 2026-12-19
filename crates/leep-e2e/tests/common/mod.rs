@@ -214,6 +214,9 @@ impl Server {
         let child = Command::new(bin("leep-server"))
             .args(["--listen", &addr.to_string()])
             .args(["--meta", &stores.meta, "--blobs", &stores.blobs])
+            // A loaded machine must not drop the session update a test reads
+            // right after a commit (the default bound is 250ms).
+            .args(["--debug-session-create-bound", "10s"])
             .args(extra)
             .env("RUST_LOG", rust_log)
             .stdin(Stdio::null())
@@ -288,7 +291,33 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.kill();
+        // A failing test shows the server's side in CI, where the log file
+        // is gone with the runner.
+        // Not eprintln!: a failed write would panic, and a panic in a drop
+        // during unwinding aborts the process.
+        if std::thread::panicking() {
+            let _ = writeln!(std::io::stderr(), "{}", log_tail(&self.log, LOG_TAIL_LINES));
+        }
     }
+}
+
+/// Lines of a server's log a failing test prints.
+pub const LOG_TAIL_LINES: usize = 60;
+
+/// The last `n` lines of the log at `path`, under a line naming it.
+pub fn log_tail(path: &Path, n: usize) -> String {
+    let text = fs::read(path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_else(|e| format!("(cannot read it: {e})"));
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = &lines[lines.len().saturating_sub(n)..];
+    format!(
+        "--- last {} of {} lines of {} ---\n{}",
+        tail.len(),
+        lines.len(),
+        path.display(),
+        tail.join("\n")
+    )
 }
 
 fn health_ok(addr: SocketAddr) -> bool {

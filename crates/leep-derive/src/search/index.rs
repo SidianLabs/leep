@@ -126,6 +126,17 @@ pub(crate) struct Pred {
     /// The first parent, whose ancestors stand in when its tree has no
     /// row; `None` to not look for them.
     pub parent: Option<ChangesetId>,
+    /// The changeset whose tree `tree` is (or is in): what a derivation
+    /// that reads `tree` reads under ([`Repo::reading_under`]).
+    pub of: Option<ChangesetId>,
+}
+
+/// What a derivation of `id`'s filters reads under
+/// ([`Repo::reading_under`]): `id`, whose tree it indexes, and its first
+/// parent, whose tree it reads for the predecessors. A stand-in ancestor's
+/// tree is read under that ancestor ([`Repo::tree_row_unstored`]).
+pub(crate) fn pred_scope(id: ChangesetId, parent: Option<ChangesetId>) -> Arc<[ChangesetId]> {
+    std::iter::once(id).chain(parent).collect()
 }
 
 /// Bytes a cached filter costs beyond its own: the map entry (key, `Arc`,
@@ -473,34 +484,81 @@ impl Repo {
         }
         let trees = self.root_trees(&ids).await?;
         let rows = self.meta().get_derived_many(TREE_KIND, &trees).await?;
-        Ok(trees
+        Ok(ids
             .into_iter()
+            .zip(trees)
             .zip(rows)
             .find(|(_, r)| r.is_some())
-            .filter(|(t, _)| *t != root)
-            .map(|(tree, _)| Pred { tree, parent: None }))
+            .filter(|((_, t), _)| *t != root)
+            .map(|((of, tree), _)| Pred {
+                tree,
+                parent: None,
+                of: Some(of),
+            }))
     }
 
-    /// The predecessor of the tree of `id` for deriving its filters: its
-    /// first parent's tree. `None` for a root changeset.
-    pub(crate) async fn search_pred(&self, id: ChangesetId) -> Result<Option<Pred>> {
-        let Some(&parent) = self.parents(id).await?.first() else {
+    /// The first parent of `id`, read if this process does not hold it:
+    /// the one read both a derivation's scope and its predecessor come
+    /// from, so they name the same changeset.
+    pub(crate) async fn search_parent(&self, id: ChangesetId) -> Result<Option<ChangesetId>> {
+        Ok(self.parents(id).await?.first().copied())
+    }
+
+    /// The predecessor for deriving the filters of a tree whose first
+    /// parent is `parent`: that parent's tree. `None` for a root changeset.
+    pub(crate) async fn search_pred(&self, parent: Option<ChangesetId>) -> Result<Option<Pred>> {
+        let Some(parent) = parent else {
             return Ok(None);
         };
         Ok(Some(Pred {
             tree: self.root_tree(parent).await?,
             parent: Some(parent),
+            of: Some(parent),
         }))
     }
 
-    /// [`Repo::search_pred`] if this process holds the first parent and its
-    /// tree, else `None`: for a search, which must not pay reads for it.
-    pub(crate) fn search_pred_cached(&self, id: ChangesetId) -> Option<Pred> {
-        let parent = *self.cached_parents(id)?.first()?;
+    /// [`Repo::search_pred`] if this process holds `parent`'s tree, else
+    /// `None`: for a search, which must not pay a read for it.
+    pub(crate) fn search_pred_cached(&self, parent: Option<ChangesetId>) -> Option<Pred> {
+        let parent = parent?;
         Some(Pred {
             tree: self.cached_root(parent)?,
             parent: None,
+            of: Some(parent),
         })
+    }
+
+    /// A predecessor's tree that did not read, for a derivation that only
+    /// patches on it: a server derives the rows whole, which is always
+    /// valid, rather than fail on a healthy changeset (ADR 0069 section 5).
+    /// With the scope check on, a test build fails instead, so that a
+    /// predecessor read under the wrong changesets is not hidden.
+    /// Logged once per searched tree (`root`), naming the predecessor's
+    /// changeset (`of`), so that a burst of searches of one tree logs once;
+    /// the remembered trees are forgotten all at once at 4096, after which
+    /// one may log again.
+    fn pred_unreadable(&self, e: Error, root: Hash, of: Option<ChangesetId>) -> Result<()> {
+        if self.scope_required() {
+            return Err(e);
+        }
+        metrics::counter!("leep_search_pred_unreadable_total").increment(1);
+        static LOGGED: std::sync::Mutex<Option<HashSet<Hash>>> = std::sync::Mutex::new(None);
+        let first = {
+            let mut l = LOGGED.lock().unwrap();
+            let l = l.get_or_insert_with(HashSet::new);
+            if l.len() >= 4096 {
+                l.clear();
+            }
+            l.insert(root)
+        };
+        if first {
+            let of = of.map(|id| id.to_string()).unwrap_or_default();
+            tracing::warn!(
+                error = %e, %root, predecessor = %of,
+                "search: the predecessor's tree does not derive; deriving whole rows"
+            );
+        }
+        Ok(())
     }
 
     /// The filter of `tree` for a search that found it missing from the
@@ -661,6 +719,27 @@ impl Repo {
         c: &Counters,
         pool: &mut PoolSlot<'_>,
     ) -> Result<Bytes> {
+        // The predecessor's tree is read under the changeset it is of,
+        // which a stand-in ancestor's is not in the caller's scope.
+        match pred.and_then(|p| p.of) {
+            Some(of) => {
+                Repo::reading_under(
+                    &[of],
+                    Box::pin(self.tree_row_unstored_in(root, pred, c, pool)),
+                )
+                .await
+            }
+            None => self.tree_row_unstored_in(root, pred, c, pool).await,
+        }
+    }
+
+    async fn tree_row_unstored_in(
+        &self,
+        root: Hash,
+        pred: Option<Pred>,
+        c: &Counters,
+        pool: &mut PoolSlot<'_>,
+    ) -> Result<Bytes> {
         if let Some(v) = c.scan.as_ref().and_then(|s| s.get(true, &root)) {
             return Ok(v);
         }
@@ -751,7 +830,24 @@ impl Repo {
                         }
                     }
                 }
-                let mut nodes = self.read_trees_shared(&keys).await?;
+                let mut nodes = match self.read_trees_shared(&keys).await {
+                    Ok(nodes) => nodes,
+                    // A predecessor is only a base to patch on. A tree that
+                    // does not derive is answered with whole rows if the
+                    // level reads without the predecessors (else the error
+                    // is the level's own); any other error, such as a
+                    // corrupt node or a failing store, is not absorbed.
+                    Err(e) if keys.len() > chunk.len() && underivable(&e) => {
+                        keys.truncate(chunk.len());
+                        let nodes = self.read_trees_shared(&keys).await?;
+                        self.pred_unreadable(e, root, pred.and_then(|p| p.of))?;
+                        for h in chunk {
+                            preds.of.remove(h);
+                        }
+                        nodes
+                    }
+                    Err(e) => return Err(e),
+                };
                 let pred_nodes: HashMap<Hash, Arc<TreeNode>> = keys[chunk.len()..]
                     .iter()
                     .copied()
@@ -1804,6 +1900,13 @@ pub(crate) fn same_keyframe(row: &[u8], expected: &[u8]) -> bool {
             (Bloom::of_row(row, None), Bloom::of_row(expected, None)),
             (Ok(Some(a)), Ok(Some(b))) if a == b
         )
+}
+
+/// Whether `e` says a tree does not derive (a node gone, no stored tree
+/// within the chain limit, or a parent's row this process does not see
+/// yet, which may clear on a later try), rather than that a read failed.
+fn underivable(e: &Error) -> bool {
+    e.is_internal_missing() || e.is_underivable()
 }
 
 #[cfg(test)]

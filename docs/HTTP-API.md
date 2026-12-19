@@ -19,7 +19,7 @@ Blobs, changesets, and reads of the history they make.
 | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
 | POST | `/v1/blobs/missing` | [`MissingBlobsRequest`](#missingblobsrequest) | [`MissingBlobsResponse`](#missingblobsresponse); 400 if over `100000` hashes |
 | POST | `/v1/blobs/batch` | [`BlobBatchRequest`](#blobbatchrequest) | many blobs in one `application/octet-stream` answer, framed as docs/FORMATS.md, "Batched blob download", says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap `8388608`) unless it is the first; 400 if over `1024` hashes; advertised as `blob-batch`; a query, so a read token may call it (ADR 0111) |
-| POST | `/v1/changesets?squash_of=T` | [`Changeset`](#changeset) | [`CreateChangesetResponse`](#createchangesetresponse) (with `notices` for the creator's session, ADR 0096). `squash_of` (optional) claims the changeset is a squash of `T`: one parent P, `T`'s tree, P in `T`'s history. A claim that fails, or whose list of held changesets would pass `1000`, is 400 and stores nothing; one that holds is kept in a `squash-of-v1` row written only if this write inserts the changeset, and named in `squash_of` (ADR 0129) |
+| POST | `/v1/changesets?squash_of=T` | [`Changeset`](#changeset) | [`CreateChangesetResponse`](#createchangesetresponse) (with `notices` for the creator's session, ADR 0096). `squash_of` (optional, [`CreateChangesetQuery`](#createchangesetquery)) claims the changeset is a squash of `T`: one parent P, `T`'s tree, P in `T`'s history. A claim that fails, or whose list of held changesets would pass `1000`, is 400 and stores nothing; one that holds is kept in a `squash-of-v1` row written only if this write inserts the changeset, and named in `squash_of` (ADR 0129) |
 | GET  | `/v1/changesets/{id}` | – | [`ChangesetInfo`](#changesetinfo) (`id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`; the answer then carries `leep-resolved`; ADR 0082) |
 | GET  | `/v1/resolve/{rev}` | – | [`ResolveResponse`](#resolveresponse) (`rev` = ref name, full 64-hex id or short tag name, optionally followed by `~N` / `^N` steps; 404 if a step walks past a root, 400 if the suffix is malformed or uses `@{...}`; ADR 0064) |
 | GET  | `/v1/resolve-prefix/{prefix}` | – | [`ResolvePrefixResponse`](#resolveprefixresponse) (the one changeset whose id starts with `prefix`, 4 to 64 hex digits in any case; 404 if none; 400 [`AmbiguousPrefixResponse`](#ambiguousprefixresponse) listing up to 10 `candidates` if several; 400 if the prefix is shorter than 4 digits, longer than 64 or not hex; ADR 0035) |
@@ -84,7 +84,7 @@ What agents are working on, and what they leave for each other.
 | GET  | `/v1/notices` | – | [`NoticesResponse`](#noticesresponse) (notices for the caller's session named by `Leep-Session`, at most 3, each said once; empty without the header; ADR 0096) |
 | POST | `/v1/context` | [`ContextRequest`](#contextrequest) | [`ContextPack`](#contextpack) (what the server knows that bears on a task, assembled without a model: files (the request's paths, files where the task's identifiers occur, files that changed with the paths), owners and `carry` directives, the newest change to each file and who made it, live work overlapping them, the ref's known-good state and suspects touching them, possible duplicates of the task, notes on the files and the directories above them (ADR 0098: endorsed, then human, then agent; stale agent notes left out; agent notes as titles only); deterministic; cut to `budget_bytes` by per-section quotas, `cut` saying what was left out; a part that fails or runs out of time is listed in `omitted` and the rest still comes; a read: a read token may call it, and it marks no notice said; 404 if `ref` does not exist; ADR 0097) |
 | POST | `/v1/notes` | [`AddNoteRequest`](#addnoterequest) | [`NoteEntry`](#noteentry) (a note on a path or changeset, written by the caller's token: `trust` is `human` for a `"kind": "human"` token, else `agent`; a path anchor is resolved at `at` (default the caller's session's target ref, else the default ref) and must exist there; 400 `too_many_notes` past 200 open notes of the principal, 429 `rate_limited` past 30 in an hour or 100 in a day; `supersedes` replaces an open note of the caller's (403 another's, 409 one not open); needs a write token; 404 if notes are off; ADR 0098) |
-| GET  | `/v1/notes?path=p&changeset=id&anchor_ref=r&review=n&principal=n&mine=bool&state=s&all=bool&before=id&limit=n&ref=r` | – | [`NotesResponse`](#notesresponse) (newest first; `path` matches notes on `p` and on directories above it, planned ones (`anchor_type: planned`, ADR 0115) included; `anchor_ref` notes on a ref, `review` notes on a review request; `state` one state, default `open`; `all=true` every state; `limit` 50, at most 100; title, body and anchor only under `untrusted`; `stale` and `endorsed` judged at `ref`'s head, or at the revision `ref` names when it is no ref (a working copy sends its base's id; ADR 0115) (default the server's default ref; 404 if `ref` names nothing); a planned note is never stale, a ref note is stale once its ref is gone and a review note once its request closed, by the same function as the context pack's notes; ADR 0098) |
+| GET  | `/v1/notes?path=p&changeset=id&anchor_ref=r&review=n&principal=n&mine=bool&state=s&all=bool&before=id&limit=n&ref=r` | – | [`NotesResponse`](#notesresponse) (newest first; `path` matches notes on `p` and on directories above it, planned ones (`anchor_type: planned`, ADR 0115) included; `path` may be given up to 100 times, matching notes on any of them, each note once, with at most 384 paths and directories above them in all (400 past either cap) (a server from before this refuses a repeated `path` with 400), every other parameter at most once (400); `anchor_ref` notes on a ref, `review` notes on a review request; `state` one state, default `open`; `all=true` every state; `limit` 50, at most 100; title, body and anchor only under `untrusted`; `stale` and `endorsed` judged at `ref`'s head, or at the revision `ref` names when it is no ref (a working copy sends its base's id; ADR 0115) (default the server's default ref; 404 if `ref` names nothing); a planned note is never stale, a ref note is stale once its ref is gone and a review note once its request closed, by the same function as the context pack's notes; ADR 0098) |
 | GET  | `/v1/notes/{id}?ref=r` | – | [`NoteEntry`](#noteentry) (404 if unknown; `stale` judged at `ref`'s head as for the listing; the answers of `POST /v1/notes` and `DELETE /v1/notes/{id}` carry no `stale`) |
 | DELETE | `/v1/notes/{id}` | – | [`NoteEntry`](#noteentry) (retracts it; only its principal may, 403 otherwise; a closed note is answered as it is) |
 | POST | `/v1/notes/{id}/report` | `{}` | [`ReportNoteResponse`](#reportnoteresponse) (an open agent note nobody endorsed is hidden at once; a human or endorsed note is hidden only when the reporter is a human owner of its path (as for endorsing), otherwise only counted) |
@@ -96,7 +96,7 @@ Coordination events, to follow without polling.
 
 | Method | Path | Request | Response |
 |---|---|---|---|
-| GET  | `/v1/events?after=cursor&session=k&paths=p&kinds=k&wait=s` | – | [`EventsResponse`](#eventsresponse) (coordination events after `after` (`ref.landed` for every land), oldest first: ids, states and paths, never agent-written text, paths under `untrusted`; without `after` the current tail and no events; `kinds` (repeated or comma-separated) and `paths` (repeated, at most 16) filter; `session` names the caller's own session and keeps the events of other sessions on its paths or task; `wait` (0 to 30 seconds) holds the answer until something matches; at most 500 events or 256 KiB, `more` when there is more now; with `Accept: text/event-stream` the same events as a stream, `id:` the cursor, resumed by `Last-Event-ID`, a comment every 15 s, closed after 10 minutes or with `event: reset` when the reader falls behind; 410 [`CursorExpiredResponse`](#cursorexpiredresponse) for a cursor older than the 24 h kept; 503 `Leep-Refused: events` past 10,000 waiting per server or 64 per principal; 404 if events are off; ADR 0099) |
+| GET  | `/v1/events?after=cursor&session=k&paths=p&kinds=k&wait=s` | – | [`EventsResponse`](#eventsresponse) (coordination events after `after` (`ref.landed` for every land), oldest first: ids, states and paths, never agent-written text, paths under `untrusted`; without `after` the current tail and no events; `kinds` (repeated or comma-separated) and `paths` (repeated, at most 16) filter; `session` names the caller's own session and keeps the events of other sessions on its paths or task; `wait` (0 to 30 seconds) holds the answer until something matches; at most 500 events or 256 KiB, `more` when there is more now; with `Accept: text/event-stream` the same events as a stream, `id:` the cursor, resumed by `Last-Event-ID`, a comment every 15 s, closed after 10 minutes or with `event: reset` when the reader falls behind; 410 [`CursorExpiredResponse`](#cursorexpiredresponse) for a cursor older than the 24 h kept; 503 `Leep-Refused: events` past 10,000 waiting per server or 64 per principal; 503 `Leep-Refused: events-lock` when the store's events lock stayed held for 2 s, safe to send again (a stream already open ends instead, and its reader resumes from `Last-Event-ID`); 404 if events are off; ADR 0099) |
 
 ### Auth
 
@@ -143,7 +143,10 @@ an `Origin` header or whose host is not `localhost`, an IP address or a
 name the server allows (`--allow-host`); the probes are exempt.
 
 Errors are `{"error": "...", "code": "..."}` ([`ErrorResponse`](#errorresponse)):
-`Error::Invalid` → 400, `Error::Policy` → 422, `Error::NotFound` → 404, CAS loss and
+`Error::Invalid` → 400, `Error::Policy` → 422, `Error::NotFound` → 404 (but a
+tree node missing below a changeset that exists → 500 `internal`, logged as a
+WARN under the `request_id`: damage or a lost read, not a missing changeset
+or path), CAS loss and
 `Error::Conflict` (e.g. a land that kept losing to concurrent lands) →
 409, `Error::Indexing` → 503 with `Retry-After` and [`IndexingInfo`](#indexinginfo)
 (ADR 0058), anything else → 500, whose `error` is a generic message:
@@ -1068,6 +1071,18 @@ pub struct ContextWork {
     pub bytes: u64,
     #[serde(flatten)]
     pub notice: Notice,
+}
+```
+
+### CreateChangesetQuery
+
+Query of `POST /v1/changesets`.
+
+```rust
+pub struct CreateChangesetQuery {
+    /// Claims the changeset is a squash of this tip (ADR 0129).
+    #[serde(default)]
+    pub squash_of: Option<ChangesetId>,
 }
 ```
 

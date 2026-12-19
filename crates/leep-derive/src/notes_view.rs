@@ -321,7 +321,7 @@ impl Repo {
         let root = match head {
             Some(h) if Instant::now() < budget.until => {
                 match tokio::time::timeout_at(budget.until, self.root_tree(h)).await {
-                    Ok(r) => r.ok(),
+                    Ok(r) => r.ok().map(|r| (h, r)),
                     Err(_) => {
                         out.timed_out += todo.len();
                         return out;
@@ -381,13 +381,23 @@ impl Repo {
         }
     }
 
-    pub(crate) async fn stale_of(&self, root: Option<Hash>, n: &Note) -> Option<bool> {
+    /// `head` is the changeset `root` is the tree of, which the read of it
+    /// is under, as the read of the note's own revision is under that one
+    /// (ADR 0069).
+    pub(crate) async fn stale_of(
+        &self,
+        head: Option<(ChangesetId, Hash)>,
+        n: &Note,
+    ) -> Option<bool> {
         match n.anchor_type {
             AnchorType::Changeset | AnchorType::Planned => return Some(false),
             AnchorType::Ref | AnchorType::Review => return self.held_stale(n).await,
             AnchorType::Path => {}
         }
-        let now = self.entry_at(root?, &n.anchor).await.ok()?;
+        let (head, root) = head?;
+        let now = Repo::under(&[head], Box::pin(self.entry_at(root, &n.anchor)))
+            .await
+            .ok()?;
         if let Some(blob) = n.at_blob {
             return Some(!matches!(now, Some(TreeEntry::File { content, .. }) if content == blob));
         }
@@ -396,8 +406,17 @@ impl Repo {
         }
         // A directory gone (or now a file), or a file note whose content
         // was not recorded: what was there when it was written decides.
-        let then_root = self.root_tree(n.at_changeset?).await.ok()?;
-        match self.entry_at(then_root, &n.anchor).await.ok()? {
+        let then = n.at_changeset?;
+        let was = Repo::under(
+            &[then],
+            Box::pin(async {
+                let then_root = self.root_tree(then).await?;
+                self.entry_at(then_root, &n.anchor).await
+            }),
+        )
+        .await
+        .ok()?;
+        match was {
             Some(TreeEntry::Dir { .. }) => Some(!matches!(now, Some(TreeEntry::Dir { .. }))),
             Some(TreeEntry::File { content: was, .. }) => {
                 Some(!matches!(now, Some(TreeEntry::File { content, .. }) if content == was))

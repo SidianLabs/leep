@@ -109,6 +109,7 @@ impl NodeMemo {
     }
 
     pub(crate) fn insert_derived(&self, nodes: &HashMap<Hash, Arc<TreeNode>>) {
+        crate::lazy_tree::sweep_shadow(nodes);
         let mut d = self.derived.lock().unwrap_or_else(|e| e.into_inner());
         for (h, n) in nodes {
             d.entry(*h).or_insert_with(|| n.clone());
@@ -507,7 +508,16 @@ impl Staging {
                 .iter()
                 .map(|k| DerivedRow::new(k.0.clone(), k.1, s.rows[k].clone()))
                 .collect();
-            (blobs, late, changesets, rows, s.if_new.clone())
+            // The same copy staged twice in a batch stages its rows twice;
+            // the first one stands, as it would against the store.
+            let mut seen = HashSet::new();
+            let if_new: Vec<(ChangesetId, DerivedRow)> = s
+                .if_new
+                .iter()
+                .filter(|(id, r)| seen.insert((*id, r.kind.clone(), r.key)))
+                .cloned()
+                .collect();
+            (blobs, late, changesets, rows, if_new)
         };
         if !blobs.is_empty() {
             // Flushed there, before any changeset names them (ADR 0044). The

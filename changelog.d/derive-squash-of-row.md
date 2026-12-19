@@ -8,8 +8,10 @@
   optional `squash_of` field (ADR 0129, first part; merges do not read the
   rows yet).
 - **Added.** `leep land --squash` sends the claim, and says on stderr when
-  the server did not keep it.
+  the server did not keep it, also under `--json`.
 - **Added.** `MetaStore::put_changesets_with_derived_if_new`, for rows a
-  batch writes only with the changesets it inserts. `verify` checks
+  batch writes only with the changesets it inserts, under the rule of the
+  single write: a stored changeset's row never changes, and a row left by a
+  deleted changeset is replaced when it is stored again. `verify` checks
   `squash-of-v1` rows; `repair drop` refuses them; the changeset sweep
   deletes them with their changeset.

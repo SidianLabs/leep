@@ -234,7 +234,11 @@ async fn only_a_claimed_squash_changes_the_bases() {
             .put_derived(kind, &s.0, bytes::Bytes::from_static(b"\xff\xff"))
             .await
             .unwrap();
-        assert_eq!(w.r.merge_bases(stacked, s).await.unwrap(), vec![w.base], "{kind}");
+        assert_eq!(
+            w.r.merge_bases(stacked, s).await.unwrap(),
+            vec![w.base],
+            "{kind}"
+        );
     }
 }
 

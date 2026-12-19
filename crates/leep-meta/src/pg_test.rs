@@ -10,7 +10,6 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
 
 use sqlx::{AssertSqlSafe, Connection, PgConnection};
 
@@ -34,7 +33,123 @@ pub fn admin_url() -> Option<String> {
         );
         note_skipped();
     }
+    if let Some(u) = &url {
+        watch_lock_waits(u);
+    }
     url
+}
+
+/// Whether a panic message is a test failing on a lock wait: Postgres's
+/// lock timeout or deadlock, or a Leep refusal after one.
+pub fn is_lock_wait(message: &str) -> bool {
+    [
+        "lock timeout",
+        "55P03",
+        "deadlock detected",
+        "note-lock",
+        "events-lock",
+    ]
+    .iter()
+    .any(|m| message.contains(m))
+}
+
+/// Install, once per test binary, a panic hook that answers a test failing
+/// on a lock wait with the locks other backends hold, each with its
+/// database and `application_name` (a [`TestSchema`]'s is its name). The
+/// first such failure then names the other side; finding it used to take
+/// hundreds of runs.
+fn watch_lock_waits(admin: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let admin = admin.to_string();
+        let earlier = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            earlier(info);
+            let message = info
+                .payload()
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| info.payload().downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            if is_lock_wait(message) {
+                eprintln!("{}", lock_holders(&admin));
+            }
+        }));
+    });
+}
+
+/// The locks other backends hold or wait for on the server of `admin`, as
+/// lines for a failing test's output: every advisory lock, every lock not
+/// granted, and every lock of a backend that blocks one. Never panics (it
+/// runs inside a panic hook) and gives up after 5 s.
+pub fn lock_holders(admin: &str) -> String {
+    let admin = admin.to_string();
+    let read = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), read_locks(&admin))
+                .await
+                .map_err(|_| "no answer in 5 s".to_string())?
+                .map_err(|e| e.to_string())
+        })
+    })
+    .join();
+    match read {
+        Ok(Ok(rows)) if rows.is_empty() => {
+            "lock holders at this failure: none left (the holder has let go)".into()
+        }
+        Ok(Ok(rows)) => {
+            let mut out = String::from(
+                "lock holders at this failure (pid database application state lock mode \
+                 granted seconds-in-transaction):",
+            );
+            for r in rows {
+                out.push_str("\n  ");
+                out.push_str(&r);
+            }
+            out
+        }
+        Ok(Err(e)) => format!("lock holders at this failure: could not read them: {e}"),
+        Err(_) => "lock holders at this failure: could not read them".into(),
+    }
+}
+
+/// pid, database, application, state, lock, mode, granted, seconds in
+/// its transaction.
+type LockRow = (i32, String, String, String, String, String, bool, f64);
+
+async fn read_locks(admin: &str) -> Result<Vec<String>, sqlx::Error> {
+    let mut c = PgConnection::connect(admin).await?;
+    let rows: Vec<LockRow> = sqlx::query_as(
+        "WITH blockers AS ( \
+             SELECT DISTINCT unnest(pg_blocking_pids(pid)) AS pid \
+             FROM pg_locks WHERE NOT granted) \
+         SELECT l.pid, coalesce(a.datname::text, ''), coalesce(a.application_name, ''), \
+                coalesce(a.state, ''), \
+                CASE WHEN l.locktype = 'advisory' \
+                     THEN 'advisory ' || l.classid || '/' || l.objid \
+                     WHEN l.relation IS NOT NULL THEN l.locktype || ' ' || l.relation \
+                     ELSE l.locktype END, \
+                l.mode, l.granted, \
+                coalesce(extract(epoch FROM now() - a.xact_start)::float8, 0) \
+         FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid \
+         WHERE l.pid <> pg_backend_pid() \
+           AND (l.locktype = 'advisory' OR NOT l.granted \
+                OR l.pid IN (SELECT pid FROM blockers)) \
+         ORDER BY l.granted, l.pid LIMIT 40",
+    )
+    .fetch_all(&mut c)
+    .await?;
+    c.close().await.ok();
+    Ok(rows
+        .into_iter()
+        .map(|(pid, db, app, state, lock, mode, granted, secs)| {
+            format!("{pid} {db} {app} {state} {lock} {mode} {granted} {secs:.1}")
+        })
+        .collect())
 }
 
 /// Say once per test binary, on the real stderr, that its Postgres tests
@@ -62,23 +177,130 @@ pub fn note_skipped() {
     });
 }
 
-/// `{prefix}_{pid}_{n}`: unique among the guards of this process, so two
-/// tests never share one, and among live processes by the pid.
+/// Minutes since the epoch, as a name carries them.
+fn now_minute() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 60)
+}
+
+/// `{prefix}_{pid}_{n}_{minute}_{tag}`: unique among the guards of this
+/// process by `n`, and among processes, on this host or another sharing the
+/// server, by the pid and `tag` (four hex digits drawn once per process).
+/// `minute` is when it was made, so [`sweep_leftovers`] can tell its age
+/// without reading the server's files.
 fn unique(prefix: &str) -> String {
+    use std::hash::{BuildHasher, Hasher};
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    static TAG: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    // A `RandomState` is seeded from the system's randomness.
+    let tag = *TAG.get_or_init(|| {
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish() as u16
+    });
     let name = format!(
-        "{prefix}_{}_{}",
+        "{prefix}_{}_{}_{}_{tag:04x}",
         std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
+        NEXT.fetch_add(1, Ordering::Relaxed),
+        now_minute()
     );
+    assert!(plain(&name), "not a plain Postgres identifier: {name}");
     assert!(
-        name.len() <= 63
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
-        "not a plain Postgres identifier: {name}"
+        TEST_DB_PREFIXES.iter().any(|p| name.starts_with(p)),
+        "a test database prefix starts with one of {TEST_DB_PREFIXES:?}: {prefix}"
     );
     name
+}
+
+/// Leftover test databases older than this are dropped by the first guard
+/// of a later run: no test run lasts two days, and a database kept on
+/// purpose ([`TestDb::keep`]) has been looked at by then.
+pub const LEFTOVER_MINUTES: u64 = 2 * 24 * 60;
+
+/// The prefixes every test database name starts with: the sweep touches
+/// nothing else, and [`unique`] refuses a prefix outside them, so a new
+/// suite cannot make databases the sweep would never clear.
+pub const TEST_DB_PREFIXES: [&str; 3] = ["leep_test_", "leep_e2e_", "leep_measure_"];
+
+/// No test database was made before this minute (2026-01-01 UTC), so a
+/// smaller number in a name is not a minute: a date such as `20261218`
+/// would otherwise read as one long past.
+pub const FIRST_MINUTE: u64 = 29_453_760;
+
+/// Whether `name` is a plain identifier, as [`unique`] makes them.
+fn plain(name: &str) -> bool {
+    name.len() <= 63
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The minute a test database's name says it was made, if it is one of
+/// ours: a plain name with one of [`TEST_DB_PREFIXES`], ending in
+/// `_{pid}_{n}_{minute}_{tag}`, whose minute is between [`FIRST_MINUTE`]
+/// and now.
+pub fn made_minute(name: &str) -> Option<u64> {
+    if !plain(name) || !TEST_DB_PREFIXES.iter().any(|p| name.starts_with(p)) {
+        return None;
+    }
+    let mut parts = name.rsplit('_');
+    let tag = parts.next()?;
+    let minute = parts.next()?;
+    let n = parts.next()?;
+    let pid = parts.next()?;
+    let hex = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let digits = |s: &str| !s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_digit());
+    if !(hex(tag) && digits(n) && digits(pid) && digits(minute)) {
+        return None;
+    }
+    let m: u64 = minute.parse().ok()?;
+    (FIRST_MINUTE..=now_minute()).contains(&m).then_some(m)
+}
+
+/// Drop, once per process, the test databases killed runs left (see
+/// [`drop_leftovers`]).
+fn sweep_leftovers(admin: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if let Ok(n) = drop_leftovers(admin) {
+            if n > 0 {
+                eprintln!("dropped {n} test databases left by earlier runs");
+            }
+        }
+    });
+}
+
+/// Drop the test databases on the server of `admin` that are named as
+/// [`unique`] names them, older than [`LEFTOVER_MINUTES`] by their name,
+/// with nobody connected; answers how many. A database in use is never
+/// touched (no `FORCE`), and one that cannot be dropped is skipped.
+pub fn drop_leftovers(admin: &str) -> Result<u64, sqlx::Error> {
+    let a = admin.to_string();
+    blocking(async move {
+        let mut c = PgConnection::connect(&a).await?;
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT datname::text FROM pg_database d WHERE datname LIKE 'leep\\_%' \
+             AND NOT EXISTS (SELECT 1 FROM pg_stat_activity s WHERE s.datname = d.datname)",
+        )
+        .fetch_all(&mut c)
+        .await?;
+        let now = now_minute();
+        let mut dropped = 0;
+        for name in names {
+            let old = made_minute(&name).is_some_and(|m| now.saturating_sub(m) > LEFTOVER_MINUTES);
+            if old
+                && sqlx::query(AssertSqlSafe(format!("DROP DATABASE IF EXISTS \"{name}\"")))
+                    .execute(&mut c)
+                    .await
+                    .is_ok()
+            {
+                dropped += 1;
+            }
+        }
+        c.close().await.ok();
+        Ok(dropped)
+    })
 }
 
 /// Runs `f` to completion on a thread and runtime of its own.
@@ -144,79 +366,45 @@ pub fn replace_db(admin: &str, db: &str) -> String {
     out
 }
 
-/// A schema of its own in the admin URL's database, for a test that opens
-/// stores with `connect_with_schema*`. Dropped with everything in it.
+/// A schema of its own, for a test that opens stores with
+/// `connect_with_schema*`, in a database of its own: advisory locks (the
+/// events and note locks) are per database, so tests sharing one would
+/// wait on each other's keys and time out under a full run. Dropped with
+/// everything in it.
 pub struct TestSchema {
-    admin: String,
+    db: TestDb,
     pub name: String,
-    /// The admin URL with the schema's name as `application_name`, so the
-    /// drop can end the connections of stores the test left open: one idle
-    /// in a transaction would hold its locks and the drop would wait forever.
+    /// The database's URL with the schema's name as `application_name`, so
+    /// a test can tell its connections apart.
     pub url: String,
 }
 
 impl TestSchema {
-    /// A fresh `{prefix}_{pid}_{n}` schema, or `None` when
-    /// `LEEP_TEST_POSTGRES_URL` is unset.
+    /// A fresh `{prefix}_{pid}_{n}` schema in a database of the same name,
+    /// or `None` when `LEEP_TEST_POSTGRES_URL` is unset.
     pub fn create(prefix: &str) -> Option<TestSchema> {
         let admin = admin_url()?;
-        let name = unique(prefix);
-        // The name of a killed earlier process with this pid may be left.
-        let sql = vec![
-            format!("DROP SCHEMA IF EXISTS {name} CASCADE"),
-            format!("CREATE SCHEMA {name}"),
-        ];
-        let a = admin.clone();
-        blocking(async move { exec(&a, &sql).await })
+        let db = TestDb::create_in(&admin, prefix)
+            .unwrap_or_else(|e| panic!("creating a database for a schema: {e}"));
+        let name = db.name.clone();
+        let sql = vec![format!("CREATE SCHEMA {name}")];
+        let u = db.url.clone();
+        blocking(async move { exec(&u, &sql).await })
             .unwrap_or_else(|e| panic!("creating schema {name}: {e}"));
-        let sep = if admin.contains('?') { '&' } else { '?' };
-        let url = format!("{admin}{sep}application_name={name}");
-        Some(TestSchema { admin, name, url })
+        let sep = if db.url.contains('?') { '&' } else { '?' };
+        let url = format!("{}{sep}application_name={name}", db.url);
+        Some(TestSchema { db, name, url })
     }
 
-    fn drop_now(&self) -> Result<(), sqlx::Error> {
-        let (admin, name) = (self.admin.clone(), self.name.clone());
-        blocking(async move {
-            let mut c = PgConnection::connect(&admin).await?;
-            let mut tries = 0;
-            loop {
-                sqlx::query(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                     WHERE application_name = $1 AND pid <> pg_backend_pid()",
-                )
-                .bind(&name)
-                .execute(&mut c)
-                .await?;
-                sqlx::query("SET lock_timeout = '5s'")
-                    .execute(&mut c)
-                    .await?;
-                let dropped = sqlx::query(AssertSqlSafe(format!(
-                    "DROP SCHEMA IF EXISTS {name} CASCADE"
-                )))
-                .execute(&mut c)
-                .await;
-                match dropped {
-                    // A connection opened after the terminate, by a pool
-                    // still alive, may hold a lock; end it and try again.
-                    Err(sqlx::Error::Database(e))
-                        if e.code().as_deref() == Some("55P03") && tries < 5 =>
-                    {
-                        tries += 1;
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    r => break r.map(drop),
-                }
-            }?;
-            c.close().await
-        })
-    }
-}
-
-impl Drop for TestSchema {
-    fn drop(&mut self) {
-        if let Err(e) = self.drop_now() {
-            cleanup_failed(&format!("schema {}", self.name), e);
-        }
+    /// Another schema in this one's database, dropped with it, for a test
+    /// of two stores sharing a database.
+    pub fn sibling(&self, suffix: &str) -> String {
+        let name = format!("{}_{suffix}", self.name);
+        let sql = vec![format!("CREATE SCHEMA {name}")];
+        let u = self.db.url.clone();
+        blocking(async move { exec(&u, &sql).await })
+            .unwrap_or_else(|e| panic!("creating a sibling schema: {e}"));
+        name
     }
 }
 
@@ -239,12 +427,11 @@ impl TestDb {
 
     /// A fresh `{prefix}_{pid}_{n}` database on the server of `admin`.
     pub fn create_in(admin: &str, prefix: &str) -> Result<TestDb, sqlx::Error> {
+        sweep_leftovers(admin);
+        // No drop first: the name is new, and an existing one is another
+        // run's, live or kept.
         let name = unique(prefix);
-        // The name of a killed earlier process with this pid may be left.
-        let sql = vec![
-            format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
-            format!("CREATE DATABASE {name}"),
-        ];
+        let sql = vec![format!("CREATE DATABASE {name}")];
         let a = admin.to_string();
         blocking(async move { exec(&a, &sql).await })?;
         Ok(TestDb {
@@ -288,21 +475,6 @@ impl Drop for TestDb {
             cleanup_failed(&format!("database {}", self.name), e);
         }
     }
-}
-
-/// Whether a schema named `name` exists in the admin URL's database, for
-/// tests that the guards leave nothing behind.
-pub fn schema_exists(admin: &str, name: &str) -> bool {
-    let (admin, name) = (admin.to_string(), name.to_string());
-    blocking(async move {
-        let mut c = PgConnection::connect(&admin).await?;
-        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_namespace WHERE nspname = $1")
-            .bind(&name)
-            .fetch_one(&mut c)
-            .await?;
-        Ok::<_, sqlx::Error>(n > 0)
-    })
-    .unwrap()
 }
 
 /// Whether a database named `name` exists on the admin URL's server.

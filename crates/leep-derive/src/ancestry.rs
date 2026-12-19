@@ -196,7 +196,10 @@ impl Repo {
     async fn squash_bases(
         &self,
         only: &[Vec<ChangesetId>; 2],
-    ) -> Result<(Vec<ChangesetId>, Vec<(ChangesetId, HashSet<ChangesetId, ByKey>)>)> {
+    ) -> Result<(
+        Vec<ChangesetId>,
+        Vec<(ChangesetId, HashSet<ChangesetId, ByKey>)>,
+    )> {
         let mut extra = Vec::new();
         let mut rows = Vec::new();
         for side in 0..2 {

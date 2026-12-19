@@ -182,7 +182,13 @@ fn every_refusal_comes_before_anything_is_made() {
         assert_eq!(env.made(), before, "{args:?}");
         assert_eq!(env.head("main"), main);
     };
-    refuse(&SQUASH, 6, "nothing to land");
+    // A branch with no commits of its own is on main already.
+    let out = env.run(&SQUASH);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout).trim(),
+        format!("nothing to land: review/x's head {main} is already in main's history")
+    );
     env.write("a.txt", "a2\n");
     refuse(&SQUASH, 1, "uncommitted changes");
     env.ok(&["commit", "-m", "local"]);
@@ -432,26 +438,238 @@ fn a_squash_can_be_signed() {
     assert_eq!(env.head("main"), signed);
 }
 
+/// A squash that has landed already, run again: nothing is made or moved,
+/// it exits 0 and names the squash, even after the target moved on.
+#[test]
+fn a_branch_squashed_onto_the_target_already_lands_nothing() {
+    for json in [false, true] {
+        let env = Env::new();
+        env.write("a.txt", "a2\n");
+        env.write("new.txt", "n\n");
+        env.commit("one");
+        env.write("new.txt", "n2\n");
+        let tip = env.commit("two");
+        env.ok(&SQUASH);
+        let squash = env.head("main");
+        // Someone else lands after it.
+        let after = env
+            .mock
+            .seed(Some(squash), &[("theirs.txt", "t\n", REG)], &[]);
+        env.ok(&["switch", "review/x"]);
+        assert_eq!(env.head("review/x"), tip);
+
+        let made = env.made();
+        let args = if json {
+            [&["--json"][..], &SQUASH[..]].concat()
+        } else {
+            SQUASH.to_vec()
+        };
+        let out = env.run(&args);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert_eq!(env.made(), made, "no changeset made");
+        assert_eq!(env.head("main"), after, "main not moved");
+        if json {
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["nothing_to_land"]["landed_as"], serde_json::json!(squash));
+            assert_eq!(v["nothing_to_land"]["reason"], "has_files");
+            assert_eq!(v["squashed"]["changeset"], serde_json::Value::Null);
+            assert_eq!(v["landed"], serde_json::json!(after));
+            assert_eq!(v["target_ref"], "main");
+        } else {
+            assert_eq!(
+                text(&out.stdout).trim(),
+                format!("nothing to land: main already has review/x's files (landed as {squash})")
+            );
+        }
+        // --exact says the same: the target moved by landing this branch.
+        let out = env.run(&[&SQUASH[..], &["--exact"]].concat());
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert_eq!(env.head("main"), after);
+    }
+}
+
+/// A branch landed commit by commit: as itself (the target fast-forwarded)
+/// or as copies (the target had moved, so the land rebased them).
+#[test]
+fn a_branch_landed_commit_by_commit_lands_nothing_more() {
+    for moved in [false, true] {
+        let env = Env::new();
+        if moved {
+            env.mock
+                .seed(Some(env.head("main")), &[("theirs.txt", "t\n", REG)], &[]);
+        }
+        // Each commit lands on main as it is made.
+        env.write("a.txt", "a2\n");
+        env.commit("one");
+        env.ok(&["land", "--ref", "main"]);
+        env.ok(&["switch", "review/x"]);
+        env.write("new.txt", "n\n");
+        let tip = env.commit("two");
+        env.ok(&["land", "--ref", "main"]);
+        env.ok(&["switch", "review/x"]);
+        let main = env.head("main");
+        assert_eq!(env.head("review/x"), tip);
+        assert_eq!(main == tip, !moved, "a copy only when main had moved");
+
+        let made = env.made();
+        let out = env.run(&SQUASH);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert_eq!(env.made(), made, "moved {moved}");
+        assert_eq!(env.head("main"), main);
+        // As itself, the head is in main's history; as copies, main has
+        // its files, and the head's copy put the last one there.
+        let want = if moved {
+            format!("nothing to land: main already has review/x's files (landed as {main})")
+        } else {
+            format!("nothing to land: review/x's head {tip} is already in main's history")
+        };
+        assert_eq!(text(&out.stdout).trim(), want, "moved {moved}");
+    }
+}
+
+/// Part of the branch is on the target already (the same change landed
+/// another way): the rest still lands, as one changeset.
+#[test]
+fn a_branch_partly_on_the_target_lands_the_rest() {
+    let env = Env::new();
+    env.write("a.txt", "a2\n");
+    env.commit("one");
+    env.write("new.txt", "n\n");
+    let tip = env.commit("two");
+    let same = env
+        .mock
+        .seed(Some(env.head("main")), &[("a.txt", "a2\n", REG)], &[]);
+    let out = env.run(&SQUASH);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(!text(&out.stdout).contains("nothing to land"));
+    let landed = env.head("main");
+    assert_ne!(landed, same);
+    assert_eq!(env.changeset(landed).parents, vec![same]);
+    assert_eq!(env.files(landed), env.files(tip));
+}
+
+/// A branch whose commits undo each other is not on the target, and still
+/// changes no file: that stays a refusal (exit 6), with nothing made.
+#[test]
+fn a_branch_that_changes_no_file_is_still_refused() {
+    let env = Env::new();
+    env.write("a.txt", "a2\n");
+    env.commit("one");
+    env.write("a.txt", "a\n");
+    env.commit("back");
+    let (made, main) = (env.made(), env.head("main"));
+    let out = env.run(&SQUASH);
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("changes no file"));
+    assert_eq!((env.made(), env.head("main")), (made, main));
+}
+
+/// The target reverted the branch's change after it landed. Landed as
+/// itself, the head is in the target's history and the revert stands:
+/// nothing to land. Landed as a squash, the target lacks the files, so the
+/// squash lands again and the change comes back.
+#[test]
+fn a_revert_on_the_target_stands_or_is_undone_by_how_the_branch_landed() {
+    for squashed in [false, true] {
+        let env = Env::new();
+        env.write("a.txt", "a2\n");
+        let tip = env.commit("one");
+        if squashed {
+            env.ok(&SQUASH);
+        } else {
+            env.ok(&["land", "--ref", "main"]);
+            assert_eq!(env.head("main"), tip);
+        }
+        let reverted = env
+            .mock
+            .seed(Some(env.head("main")), &[("a.txt", "a\n", REG)], &[]);
+        env.ok(&["switch", "review/x"]);
+        let made = env.made();
+        let out = env.run(&SQUASH);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        if squashed {
+            assert!(!text(&out.stdout).contains("nothing to land"));
+            // The copy the land rebased the squash into, at least: the squash
+            // itself may be the first one again (same parent, message and
+            // second).
+            assert!(env.made() > made);
+            let landed = env.head("main");
+            assert_eq!(env.changeset(landed).parents, vec![reverted]);
+            assert_eq!(env.files(landed), env.files(tip), "the change is back");
+        } else {
+            assert_eq!(
+                text(&out.stdout).trim(),
+                format!("nothing to land: review/x's head {tip} is already in main's history")
+            );
+            assert_eq!((env.made(), env.head("main")), (made, reverted));
+        }
+    }
+}
+
+/// The file test compares absence and kind too: a deletion or a mode change
+/// the target lacks still lands, though the target has the rest.
+#[cfg(unix)]
+#[test]
+fn a_missing_deletion_or_mode_change_still_lands() {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in [false, true] {
+        let env = Env::new();
+        env.write("a.txt", "a2\n");
+        if mode {
+            let run = env.wc.path().join("run.sh");
+            std::fs::set_permissions(run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        } else {
+            std::fs::remove_file(env.wc.path().join("gone.txt")).unwrap();
+        }
+        let tip = env.commit("one");
+        // The target has the content change, not the other one.
+        let same = env
+            .mock
+            .seed(Some(env.head("main")), &[("a.txt", "a2\n", REG)], &[]);
+        let made = env.made();
+        let out = env.run(&SQUASH);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert!(
+            !text(&out.stdout).contains("nothing to land"),
+            "mode {mode}"
+        );
+        assert_eq!(env.made(), made + 2, "squash and its copy, mode {mode}");
+        let landed = env.head("main");
+        assert_eq!(env.changeset(landed).parents, vec![same]);
+        assert_eq!(env.files(landed), env.files(tip), "mode {mode}");
+    }
+}
+
 /// What a squash holds (ADR 0129): the squash claims the branch's tip, and
 /// whatever the server does with the claim, the branch lands; the user is
-/// told when the claim was not kept.
+/// told when the claim was not kept, on stderr under `--json` too.
 #[test]
 fn a_squash_claims_its_tip_and_lands_whatever_the_server_does_with_it() {
-    for (server, note) in [
+    let cases = [
         (Some(true), None),
         (None, Some("the server does not record what a squash holds")),
         (
             Some(false),
             Some("the server did not record what the squash holds"),
         ),
-    ] {
+    ];
+    for ((server, note), json) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
         let env = Env::new();
         env.mock.data.lock().unwrap().squash_claims = server;
         env.write("new.txt", "n\n");
         let tip = env.commit("one");
-        let out = env.run(&SQUASH);
+        let args = if json {
+            [&["--json"][..], &SQUASH[..]].concat()
+        } else {
+            SQUASH.to_vec()
+        };
+        let out = env.run(&args);
         let err = text(&out.stderr);
-        assert!(out.status.success(), "{server:?}: {err}");
+        assert!(out.status.success(), "{server:?} json {json}: {err}");
+        if json {
+            let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(v["squashed"]["head"], serde_json::json!(tip));
+        }
         let landed = env.head("main");
         assert_eq!(env.files(landed), env.files(tip), "{server:?}");
         let d = env.mock.data.lock().unwrap();

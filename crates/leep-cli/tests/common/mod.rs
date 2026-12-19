@@ -121,6 +121,13 @@ pub struct Data {
     /// Staleness by the `ref=` a listing sends: the ids stale there; a
     /// `ref` not named leaves every note's staleness unknown.
     pub notes_stale_at: HashMap<String, Vec<u64>>,
+    /// The parameters of every `GET /v1/notes`, in order, repeats kept.
+    pub note_query_pairs: Vec<Vec<(String, String)>>,
+    /// Refuse a repeated `path` with a 400, as a server from before they
+    /// could repeat does.
+    pub notes_one_path: bool,
+    /// Answer `GET /v1/notes` only after this long.
+    pub notes_delay: Option<std::time::Duration>,
     /// Advertise `blob-batch` in `GET /v1/ready` and answer `POST
     /// /v1/blobs/batch` (ADR 0111). Off, the mock is an older server.
     pub batch: bool,
@@ -1831,9 +1838,30 @@ async fn add_note(State(s): State<Shared>, Json(req): Json<AddNoteRequest>) -> R
 
 async fn list_notes(
     State(s): State<Shared>,
-    Query(q): Query<HashMap<String, String>>,
+    Query(pairs): Query<Vec<(String, String)>>,
 ) -> Resp<NotesResponse> {
+    // Counted on arrival, so a request the client gave up on still shows.
+    let delay = {
+        let mut d = s.lock().unwrap();
+        d.note_query_pairs.push(pairs.clone());
+        d.notes_delay
+    };
+    if let Some(d) = delay {
+        tokio::time::sleep(d).await;
+    }
     let mut d = s.lock().unwrap();
+    let paths: Vec<String> = pairs
+        .iter()
+        .filter(|(k, _)| k == "path")
+        .map(|(_, v)| v.clone())
+        .collect();
+    if d.notes_one_path && paths.len() > 1 {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "Failed to deserialize query string: duplicate field `path`",
+        ));
+    }
+    let q: HashMap<String, String> = pairs.into_iter().collect();
     d.note_queries.push(q.clone());
     if d.notes_refs_only
         && q.get("ref")
@@ -1849,6 +1877,14 @@ async fn list_notes(
         .filter(|(_, n)| {
             q.get("changeset")
                 .is_none_or(|c| n.anchor.kind == "changeset" && *c == n.anchor.value)
+        })
+        // On a path or a directory above it, as the server matches.
+        .filter(|(_, n)| {
+            paths.is_empty()
+                || n.anchor.kind == "path"
+                    && paths.iter().any(|p| {
+                        *p == n.anchor.value || p.starts_with(&format!("{}/", n.anchor.value))
+                    })
         })
         .map(|(i, n)| {
             let mut e = note_entry(i as u64 + 1, n);

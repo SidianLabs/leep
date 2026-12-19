@@ -229,8 +229,8 @@ way.
 | `review-source-v1` | which token posted a review for a named principal and the `source` it gave (`ReviewSource { via, source, timestamp }`), keyed as `review-v1` is; written by `put_review_source` beside the review (ADR 0063) | `source` and `via` in review listing, the audit trail |
 | `delegated-reviewer-v1` | a delegated identity that posted a review here (`DelegatedReviewer { name, expires, jti }`), keyed by a hash of its name; written by `note_delegated_reviewer` when its verdict is stored, keeping the later expiry, and removed after the token expired (ADR 0119) | the review service's list of delegated reviewers whose verdicts it reads |
 | `delegated-reviewer-ancestors-v1` | the ids of the tokens above a delegated reviewer's token (`DelegatedAncestors { jti, expires, ancestors }`), keyed by a hash of that token's id; written just before its `delegated-reviewer-v1` row, and removed after the token expired (ADR 0119) | the review service, so that revoking a token by id reaches verdicts held under a token below it |
-| `created-by-v1` | the token that first stored a changeset (`CreatedBy { principal, timestamp }`), keyed by changeset id; written in the changeset's own store write by an authenticated `POST /v1/changesets`, never replaced (ADR 0086) | `created_by` in `GET /v1/changesets/{id}`, `leep show` and review request listings |
-| `squash-of-v1` | what a squash holds (`SquashOf { tip, holds }`), keyed by the squash's id; written in the squash's own store write when `POST /v1/changesets?squash_of=T` carries a claim the server checked, and for the copy a land rebases it into, never replaced (ADR 0129) | `squash_of` in the create answer; merge bases (ADR 0129, second part) |
+| `created-by-v1` | the token that first stored a changeset (`CreatedBy { principal, timestamp }`), keyed by changeset id; written in the changeset's own store write by an authenticated `POST /v1/changesets`, never changed while the changeset is stored (ADR 0086) | `created_by` in `GET /v1/changesets/{id}`, `leep show` and review request listings |
+| `squash-of-v1` | what a squash holds (`SquashOf { tip, holds }`), keyed by the squash's id; written in the squash's own store write when `POST /v1/changesets?squash_of=T` carries a claim the server checked, and for the copy a land rebases it into, never changed while the changeset is stored (ADR 0129) | `squash_of` in the create answer; merge bases (ADR 0129, second part) |
 | `check-v1` | the newest result of one CI check on a changeset (`Check { check, outcome, by, url, summary, timestamp }`), keyed per (changeset, check name) (`Hash::of_object("check", id‖name)`); attestations written by `put_check`, last write wins, never carried across rebases, listed with one lookup per known check name (the checks policy's and every token's allow-list) (ADR 0091) | check listing, promotion of `green/<ref>`, red state and catch-up |
 | `last_merge-v1` | generation of the nearest merge on the first-parent chain (0 if none); a row, or a value in a derived segment (ADR 0105) | lets `merge_base` answer from skiplists when no merge sits above the first-parent common ancestor |
 | `blob-claim-v1` / `blob-condemned-v1` / `blob-rescue-v1` / `blob-doom-v1` / `blob-doom-seen-v1` | per blob hash, 8-byte big-endian unix seconds (doom adds a state byte; doom-seen is the condemnation time then when a collect first saw the doom say deleted); GC bookkeeping, not derived from changesets: claims by uploads and dedup checks, condemnation by `gc condemn`, rescue by uploads of a condemned blob, doom and doom-seen by `gc collect`, which also writes doom *deleted* where a dead run left *deleting*, for a blob that was rescued since and for one that is gone, with or without an upload of it, and prunes all four of these rows 30 days after it first saw that doom; `gc condemn` deletes claims older than its grace plus fence, which that run already ignores (ADR 0012) | blob garbage collection and the server's missing-blob checks |
@@ -354,7 +354,13 @@ parents iteratively to a stored (or cached) tree, rebuilds each tree up
 the chain in memory with the create's code, checks each against its
 `root_tree` row, and keeps the nodes in a bounded cache (a land batch
 attempt also keeps every node it derived, so a slow-path merge derives the
-land's tree once); reads never store them. GC marks, `gc-unreachable`, `verify` and the pack order walk derived
+land's tree once); reads never store them. Those maps are caches: every
+read of a tree runs under the changesets whose trees it reads
+(`Repo::under`, a task-local list set where a changeset is turned into its
+root and per step of a history walk), and a node whose origin the caches
+dropped is derived from a changeset on that list. A create builds under
+its first parent, and `RootTree` derives under its first parent alone (ADR
+0069 section 5). GC marks, `gc-unreachable`, `verify` and the pack order walk derived
 nodes like stored ones (ADR 0069 section 4).
 
 `root_tree`, `generation`, `skiplist` and `last_merge-v1` are computed

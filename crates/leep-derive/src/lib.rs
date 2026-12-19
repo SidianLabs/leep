@@ -59,9 +59,9 @@ mod revision;
 pub mod search;
 pub mod sessions;
 mod signatures;
-mod squash_of;
 #[cfg(test)]
 mod squash_bases_tests;
+mod squash_of;
 #[cfg(test)]
 mod squash_of_tests;
 mod text_merge;
@@ -106,6 +106,8 @@ mod land_pipeline_tests;
 #[cfg(test)]
 mod land_stack_tests;
 #[cfg(test)]
+mod landed_copy_tests;
+#[cfg(test)]
 mod lazy_tree_tests;
 #[cfg(test)]
 mod merge_limit_tests;
@@ -121,6 +123,8 @@ mod page_tests;
 mod path_page_tests;
 #[cfg(test)]
 mod rebase_onto_tests;
+#[cfg(test)]
+mod scope_tests;
 #[cfg(test)]
 mod sessions_equivalence_tests;
 #[cfg(test)]

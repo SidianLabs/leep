@@ -101,8 +101,38 @@ pub trait DerivedKind: Send + Sync + 'static {
 tokio::task_local! {
     /// Kinds whose derive lock this task holds, so a derivation that asks for
     /// its own kind again (a merge asking for its merge base) does not wait on
-    /// itself.
+    /// itself. A kind is listed once more for each derivation of it nested in
+    /// another ([`nested`]). A task spawned without `wavefront::scoped` loses
+    /// this, and would wait on the lock its own derivation holds.
     static HELD: std::cell::RefCell<Vec<&'static str>>;
+}
+
+/// How many derivations of `kind` this task is inside: 0 when it does not
+/// hold `kind`'s derive lock, 1 in the derivation that took it, one more
+/// for each [`nested`] in that one. Spawned wave tasks carry the count.
+pub(crate) fn depth(kind: &str) -> usize {
+    HELD.try_with(|h| h.borrow().iter().filter(|k| **k == kind).count())
+        .unwrap_or(0)
+}
+
+/// Run `work`, a derivation of `kind` started inside one that holds its
+/// lock, counted one deeper ([`depth`]).
+pub(crate) async fn nested<T>(kind: &'static str, work: impl std::future::Future<Output = T>) -> T {
+    let mut kinds = HELD.try_with(|h| h.borrow().clone()).unwrap_or_default();
+    kinds.push(kind);
+    HELD.scope(std::cell::RefCell::new(kinds), work).await
+}
+
+/// `K`'s value for `id` if it is staged or stored, deriving nothing: what
+/// [`derive`] answers before it derives.
+pub(crate) async fn existing<K: DerivedKind>(
+    repo: &Repo,
+    id: ChangesetId,
+) -> Result<Option<Bytes>> {
+    if let Some(v) = staged_value(repo, K::NAME, id) {
+        return Ok(Some(v));
+    }
+    crate::read_stats::round(1, repo.meta().get_derived(K::NAME, &id.0)).await
 }
 
 /// Get (deriving and caching if needed) kind `K` for `id`.
@@ -489,6 +519,28 @@ struct Derived {
     rows: Vec<DerivedRow>,
 }
 
+/// The error for a parent the range walk left outside as derived whose
+/// row is not there when its child is derived. It may not be damage: the
+/// row may sit in a segment this process's view has not loaded, and the
+/// finding may clear on a later try. It keeps the word "missing", which
+/// verify reads as a missing row; verify's recompute reaches this too.
+fn outside_parent_missing(kind: &str, parent: ChangesetId, child: ChangesetId) -> Error {
+    Error::row_not_loaded(
+        kind,
+        parent,
+        child,
+        format!(
+            "the store nor the derived segments this process has loaded. Another process may \
+             have moved it into a segment this one has not loaded yet (the view re-reads its \
+             segments on a miss, at most once every {secs}s), or a read of its segment may have \
+             failed and left that segment out of the view for {secs}s; a later try may then find \
+             it. If it stays missing, `leep-server verify` names the row and `leep-server repair \
+             rederive --kind {kind}` derives it again",
+            secs = crate::derived_segments::view::REFRESH.as_secs()
+        ),
+    )
+}
+
 #[async_trait]
 impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
     type Out = Derived;
@@ -533,7 +585,7 @@ impl<K: DerivedKind> wavefront::Wave for DeriveWave<K> {
                     None => meta
                         .get_derived(K::NAME, &p.0)
                         .await?
-                        .ok_or_else(|| Error::Storage(format!("{} missing for {p}", K::NAME)))?,
+                        .ok_or_else(|| outside_parent_missing(K::NAME, *p, id))?,
                 });
             }
             let started = std::time::Instant::now();

@@ -62,6 +62,18 @@ const BUDGETS: &[Limit] = &[
     Limit::linear("land batch", "meta calls", 37, 1),
     Limit::fixed("land batch", "blob calls", 6),
     Limit::fixed("land batch", "land lane in flight", 4),
+    // A land onto a head with k copies of other changes in its scan window.
+    // Cold (a new process): the scan reads each copy's row, one call each as
+    // no generation is cached, then one batched read of their originals'
+    // rows. Warm, with 1,024 copies: the prefetch reads the window's rows in
+    // one call and the walk its originals' in one more (main before ADR 0129:
+    // 19 calls, 2 of them rows); no changeset is read but those the land
+    // itself reads. Both include the copy's squash-of-v1 read (ADR 0129).
+    Limit::linear("land among copies", "cold meta calls", 39, 1),
+    Limit::linear("land among copies", "cold rebased-origin calls", 1, 1),
+    Limit::fixed("land among copies", "warm meta calls", 21),
+    Limit::fixed("land among copies", "warm rebased-origin calls", 3),
+    Limit::fixed("land among copies", "warm changesets read", 4),
     // The first 100 entries of a log without a path (ADR 0030): changesets
     // and their summary rows a page at a time.
     Limit::fixed("log 100", "meta calls", 26),
@@ -79,9 +91,15 @@ const BUDGETS: &[Limit] = &[
     // spares every later miss its fallback read (ADR 0102). And the first
     // miss of a search row reads every derived segment family's manifest
     // in one batched read, at most once a minute (ADR 0106: the search rows
-    // may be sealed in family `content-v1`).
-    Limit::fixed("search", "meta calls", 32),
+    // may be sealed in family `content-v1`). And the searched changeset's
+    // own row, read for its first parent when the process does not hold
+    // it: the walk's scope and the predecessor come from that read.
+    Limit::fixed("search", "meta calls", 33),
     Limit::fixed("search", "blob calls", 297),
+    // The same search on a new process once every row is stored: nothing
+    // is derived, and the searched changeset's own row is still read for
+    // its first parent (one call; 0 before the walk was scoped).
+    Limit::fixed("search warm", "meta calls", 22),
     // The warmer's search derivation of one land that changed one file
     // three directories deep, its parent indexed: per directory on the path
     // one batched row read on the way down and one write on the way up,
@@ -301,6 +319,74 @@ async fn land_batch_budget() {
     budget_check("land batch", &measured, &usages);
 }
 
+/// Lands onto a head whose last `k` changesets are the server's copies of
+/// other changes (lands that lost their race, as on a busy ref): the first
+/// in a new process (nothing cached), then a second in the same process.
+/// Neither is a copy of a copy, so the landed-copy walk reads their
+/// originals' rows once and no changeset.
+async fn land_among_copies(k: usize) -> (Usage, Usage) {
+    let (r, blobs, meta) = plain();
+    build(&r, &[]).await;
+    let old = long_history(&r, 64, 0).await;
+    for i in 0..k {
+        let file = format!("c/{i}");
+        let cs = make(
+            &r,
+            &[old],
+            &[(file, Some(format!("{i}\n")))],
+            &format!("c{i}"),
+        )
+        .await;
+        r.land(cs, "main").await.unwrap();
+    }
+    let e1 = make(&r, &[old], &[("e1".into(), Some("e\n".into()))], "e1").await;
+    let e2 = make(&r, &[old], &[("e2".into(), Some("e\n".into()))], "e2").await;
+    let (fresh, b) = counted(blobs, meta);
+    let mut usage = Vec::new();
+    for e in [e1, e2] {
+        b.start();
+        let answer = fresh.land(e, "main").await.unwrap();
+        usage.push(b.stop());
+        assert!(matches!(answer, LandResponse::Landed { rebased: true, .. }));
+    }
+    let warm = usage.pop().unwrap();
+    (usage.pop().unwrap(), warm)
+}
+
+#[tokio::test]
+async fn land_among_copies_budget() {
+    let mut measured = Vec::new();
+    let mut usages = String::new();
+    for k in [8u64, 32, 1024] {
+        let (cold, warm) = land_among_copies(k as usize).await;
+        if k < 1024 {
+            measured.push(("cold meta calls", k, cold.meta_calls()));
+            measured.push((
+                "cold rebased-origin calls",
+                k,
+                cold.kind_calls(crate::REBASED_ORIGIN_KIND),
+            ));
+        } else {
+            measured.push(("warm meta calls", 0, warm.meta_calls()));
+            measured.push((
+                "warm rebased-origin calls",
+                0,
+                warm.kind_calls(crate::REBASED_ORIGIN_KIND),
+            ));
+            measured.push((
+                "warm changesets read",
+                0,
+                ["meta.get_changesets", "meta.get_changeset"]
+                    .iter()
+                    .map(|op| warm.ops.get(op).map_or(0, |t| t.keys))
+                    .sum(),
+            ));
+        }
+        usages.push_str(&format!("k = {k}, cold:\n{cold}k = {k}, warm:\n{warm}"));
+    }
+    budget_check("land among copies", &measured, &usages);
+}
+
 #[tokio::test]
 async fn log_budget() {
     let (r, blobs, meta) = plain();
@@ -364,6 +450,34 @@ async fn search_budget() {
         ],
         &u,
     );
+}
+
+#[tokio::test]
+async fn search_warm_budget() {
+    let (r, blobs, meta) = plain();
+    build(&r, &[]).await;
+    let head = r.meta().get_ref("main").await.unwrap().unwrap();
+    let mut changes = BTreeMap::new();
+    for i in 0..256 {
+        let body = Bytes::from(format!("fn f{i}() {{ needle_{} }}\n", i % 7));
+        let h = r.put_blob(body.clone()).await.unwrap();
+        changes.extend(one_file(&format!("src/m{}/f{i}.rs", i % 16), h, body.len()));
+    }
+    let tip = r.create_changeset(changeset(head, changes)).await.unwrap();
+    r.derive_search(tip).await.unwrap();
+    let (fresh, b) = counted(blobs, meta);
+    b.start();
+    let found = fresh
+        .search(tip, &SearchQuery::new("needle_3"))
+        .await
+        .unwrap();
+    let u = b.stop();
+    assert!(!found.matches.is_empty());
+    assert_eq!(
+        found.stats.tree_rows_derived + found.stats.blob_rows_derived,
+        0
+    );
+    budget_check("search warm", &[("meta calls", 0, u.meta_calls())], &u);
 }
 
 /// One land's search derivation on a warm process, after a chain of lands
