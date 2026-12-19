@@ -1352,6 +1352,7 @@ impl Repo {
                             lazy_depth = None;
                             apply_changes(self, base, &cs.changes).await?
                         } else {
+                            crate::tree_ops::note_noop_modifies(base, &built);
                             let named = named_contents(&cs.changes);
                             if !named.is_empty() {
                                 self.blobs.flush_blobs(&named).await?;

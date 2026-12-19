@@ -1637,7 +1637,9 @@ misses and occupancy as Prometheus metrics (see [OPERATIONS.md](OPERATIONS.md)).
   ADR 0012. The mark is incremental (ADR 0033): each run records what it
   walked, written so a mark always vouches for everything below it, and the
   next run walks only changesets with no mark and stops at marked tree
-  nodes. The record is a few immutable segments of sorted 32-byte hashes in
+  nodes. A changeset with no `root_tree` row has its root computed in
+  memory for that run, and no row is stored, so a bad read cannot become a
+  stored root the next runs trust. The record is a few immutable segments of sorted 32-byte hashes in
   the blob store, each a post-order prefix of one run's marks published only
   once durable, merged geometrically up to a cap and named in order by one
   `gc-mark-segments-v1` row, which only a compare-and-swap rewrites (so a
