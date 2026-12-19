@@ -613,9 +613,20 @@ impl Repo {
     /// ([`Repo::under`]). Such a read works only while the caches still
     /// know the node or who built it, so a test that reaches it fails here
     /// at once, not when a busy server's caches have dropped the entry.
+    ///
+    /// Under the sweep's `LEEP_TEST_FORGET_LAZY_TREES=log` such a read is
+    /// logged as a site even when the caches answer it: emptying them does
+    /// not forget who built a tree in this process, so the read would never
+    /// miss here, and would on a server that did not build it.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn check_read_scope(&self, tree: Hash) -> Result<()> {
-        if self.scope_required() && Self::walk_scope().is_none() {
+        if Self::walk_scope().is_some() {
+            return Ok(());
+        }
+        if matches!(sweep_mode(), Sweep::Log) && !self.scope_required() {
+            log_sweep_site(tree, true);
+        }
+        if self.scope_required() {
             let trace = std::backtrace::Backtrace::force_capture().to_string();
             let frames: Vec<&str> = trace
                 .lines()
@@ -1122,7 +1133,9 @@ fn log_sweep_site(tree: Hash, recovered: bool) {
         .lines()
         .filter_map(|l| l.trim().split_once(": ").map(|(_, f)| f))
         .filter(|f| {
-            !f.ends_with("Repo>::missing_tree") && !f.ends_with("lazy_tree::log_sweep_site")
+            !f.ends_with("Repo>::missing_tree")
+                && !f.ends_with("Repo>::check_read_scope")
+                && !f.ends_with("lazy_tree::log_sweep_site")
         })
         .map(|f| f.replace("::{{closure}}", "").replace("::{closure#0}", ""))
         // The frames of leep and of the test itself (an integration test's

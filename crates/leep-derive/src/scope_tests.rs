@@ -77,6 +77,25 @@ async fn blaming_a_file_down_unstored_trees_past_the_caches() {
     assert_eq!(by, [base, c1, c2]);
 }
 
+/// A squash claim (ADR 0129) builds the squash's tree on its parent's,
+/// which may be unstored, to compare it with the tip's.
+#[tokio::test]
+async fn claiming_a_squash_on_an_unstored_parent_past_the_caches() {
+    let (blobs, r, base) = between_repo().await;
+    let parent = commit(&r, base, &[("a/b/c/f", Some("p\n"))]).await;
+    let t1 = commit(&r, parent, &[("a/b/c/g", Some("t1\n"))]).await;
+    let t2 = commit(&r, t1, &[("a/x", Some("t2\n"))]).await;
+    let files = [("a/b/c/g", Some("t1\n")), ("a/x", Some("t2\n"))];
+    let squash = cs(&[parent], changes(&r, &files).await, "squash");
+    let f = strict(&blobs, &r);
+    let (s, row) = f.create_squash(squash, t2, None).await.unwrap();
+    assert_eq!(row.unwrap().holds, [t2, t1]);
+    assert_eq!(
+        f.root_tree(s).await.unwrap(),
+        f.root_tree(t2).await.unwrap()
+    );
+}
+
 /// Site 15: the warmer derives the history tree of a head whose parent's
 /// tree is not stored; the wave reads both trees with no walk around it.
 #[tokio::test]
