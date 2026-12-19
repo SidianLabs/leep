@@ -25,6 +25,7 @@ The targets run three ways:
 | `blob_trigrams_row`, `tree_trigrams_row`, `trigram_codec` | code search rows (`blob-trigrams-v2` with its patch rows, `tree-trigrams-v2` with its saturated and patch rows): the decoders, the lazy `Probe`, and encoders against decoders |
 | `gc_rows` | `blob-claim`, `-condemned`, `-rescue` and `-doom` rows, the GC mark manifest and segments |
 | `skiplist_row` | the skiplist derived row |
+| `squash_rows` | `squash-of-v1` and `squash-held-v1` rows (ADR 0129): what decodes encodes back to itself, and adding a squash keeps a list ordered |
 | `derived_segment` | the derived segment manifest, and an index and data blob pair parsed past their address checks; what decodes re-encodes to the same values (ADR 0104) |
 | `blob_batch` | the framed answer of `POST /v1/blobs/batch` (ADR 0111): decode never panics, and what decodes re-encodes to the same bytes |
 | `api_json` | every `/v1` request body, and the response types clients parse, as JSON |

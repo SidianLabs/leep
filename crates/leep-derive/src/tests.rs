@@ -50,7 +50,7 @@ fn changeset(
 }
 
 /// `Some(text)` writes a file, `None` deletes it.
-async fn try_commit(
+pub(crate) async fn try_commit(
     r: &Repo,
     parents: &[ChangesetId],
     files: &[(&str, Option<&str>)],

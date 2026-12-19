@@ -1085,34 +1085,39 @@ mod tests {
         let r = repo();
         let base = commit(&r, &[], &[("a", Some("1\n")), ("d/b", Some("2\n"))], "base").await;
         let root = r.root_tree(base).await.unwrap();
-        let Some(TreeEntry::File {
-            content,
-            kind,
-            size,
-        }) = r.entry_at(root, "d/b").await.unwrap()
-        else {
-            panic!("d/b is a file");
+        // Under `base`, which derives its tree if it was created lazily.
+        let check = async {
+            let Some(TreeEntry::File {
+                content,
+                kind,
+                size,
+            }) = r.entry_at(root, "d/b").await.unwrap()
+            else {
+                panic!("d/b is a file");
+            };
+            let same = FileChange::Modify {
+                content,
+                kind,
+                size,
+            };
+            let other = FileChange::Modify {
+                content,
+                kind: FileKind::Executable,
+                size,
+            };
+            let changes = BTreeMap::from([(rp("d/b"), same.clone())]);
+            let built = build_tree(&r, Reads::Repo, root, &changes).await.unwrap();
+            assert_eq!((built.noop_modifies, built.root), (1, root));
+            let changes = BTreeMap::from([(rp("d/b"), other), (rp("a"), FileChange::Delete)]);
+            let built = build_tree(&r, Reads::Repo, root, &changes).await.unwrap();
+            assert_eq!(built.noop_modifies, 0);
+            // A new path is never one.
+            let changes = BTreeMap::from([(rp("c"), same)]);
+            let built = build_tree(&r, Reads::Repo, root, &changes).await.unwrap();
+            assert_eq!(built.noop_modifies, 0);
+            Ok::<(), leep_core::Error>(())
         };
-        let same = FileChange::Modify {
-            content,
-            kind,
-            size,
-        };
-        let other = FileChange::Modify {
-            content,
-            kind: FileKind::Executable,
-            size,
-        };
-        let changes = BTreeMap::from([(rp("d/b"), same.clone())]);
-        let built = build_tree(&r, Reads::Repo, root, &changes).await.unwrap();
-        assert_eq!((built.noop_modifies, built.root), (1, root));
-        let changes = BTreeMap::from([(rp("d/b"), other), (rp("a"), FileChange::Delete)]);
-        let built = build_tree(&r, Reads::Repo, root, &changes).await.unwrap();
-        assert_eq!(built.noop_modifies, 0);
-        // A new path is never one.
-        let changes = BTreeMap::from([(rp("c"), same)]);
-        let built = build_tree(&r, Reads::Repo, root, &changes).await.unwrap();
-        assert_eq!(built.noop_modifies, 0);
+        Repo::under(&[base], Box::pin(check)).await.unwrap();
     }
 
     fn node(n: usize) -> TreeNode {
