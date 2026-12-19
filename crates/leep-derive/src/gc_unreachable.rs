@@ -687,6 +687,9 @@ async fn tree_candidates(
         want.sort_unstable();
         want.dedup();
         let keys: Vec<Hash> = want.iter().map(|&i| g.ids[i as usize].0).collect();
+        // The nodes walked below are in the trees of the chunk, its first
+        // parents and its copies: read under them (ADR 0069).
+        let scope: Vec<ChangesetId> = want.iter().map(|&i| g.ids[i as usize]).collect();
         let rows = repo.meta().get_derived_many("root_tree", &keys).await?;
         let roots: HashMap<u32, Hash> = want
             .iter()
@@ -720,7 +723,7 @@ async fn tree_candidates(
             }
             read.sort_unstable();
             read.dedup();
-            let nodes = read_nodes(repo, &read, r).await?;
+            let nodes = Repo::under(&scope, read_nodes(repo, &read, r)).await?;
             for (a, refs, kept) in level {
                 if a == empty || refs.contains(&Some(a)) {
                     continue;
@@ -838,6 +841,7 @@ impl Live {
         let mut stack: Vec<Hash> = Vec::new();
         for chunk in changesets.chunks(PAGE) {
             let keys: Vec<Hash> = chunk.iter().map(|&i| g.ids[i as usize].0).collect();
+            let scope: Vec<ChangesetId> = chunk.iter().map(|&i| g.ids[i as usize]).collect();
             let rows = repo.meta().get_derived_many("root_tree", &keys).await?;
             for (&i, v) in chunk.iter().zip(rows) {
                 let Some(v) = v else { continue };
@@ -851,7 +855,8 @@ impl Live {
             while !stack.is_empty() {
                 let take = stack.len().min(NODE_BATCH);
                 let level: Vec<Hash> = stack.split_off(stack.len() - take);
-                for (node, size) in read_nodes(repo, &level, r).await?.into_values() {
+                let read = Repo::under(&scope, read_nodes(repo, &level, r));
+                for (node, size) in read.await?.into_values() {
                     if let Some(size) = size {
                         self.tally.tree_nodes += 1;
                         self.tally.tree_node_bytes += size;
