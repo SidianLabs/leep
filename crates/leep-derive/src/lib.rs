@@ -90,6 +90,8 @@ mod fault_tests;
 #[cfg(test)]
 mod flush_tests;
 #[cfg(test)]
+mod generation_check_tests;
+#[cfg(test)]
 mod git_map_tests;
 #[cfg(test)]
 mod index_lease_tests;
