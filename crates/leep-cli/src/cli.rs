@@ -679,6 +679,7 @@ fn run_with(
         let server = server_for(wc)?;
         let (token, source) = token_for(&cli, wc, &server);
         let client = Client::with_token(&server, token.as_deref())
+            .with_busy_notes(!cli.json)
             .with_notice_sink(sink.clone())
             .with_notice_focus(focus.clone());
         let target_ref = wc.map_or("main", |w| w.config.target_ref.as_str());
@@ -705,6 +706,7 @@ fn run_with(
         let server = server_for(wc.as_ref())?;
         let (token, _) = token_for(&cli, wc.as_ref(), &server);
         let client = Client::with_token(&server, token.as_deref())
+            .with_busy_notes(!cli.json)
             .with_session(session::session_key(None, wc.as_ref()).as_deref())
             .with_notice_sink(sink.clone())
             .with_notice_focus(focus.clone());
@@ -754,6 +756,7 @@ fn run_with(
         let server = server_for(None)?;
         let (token, _) = token_for(&cli, None, &server);
         let client = Client::with_token(&server, token.as_deref())
+            .with_busy_notes(!cli.json)
             .with_session(session::session_key(None, None).as_deref())
             .with_notice_sink(sink.clone())
             .with_notice_focus(focus.clone());
@@ -776,6 +779,7 @@ fn run_with(
     // a commit names where it is meant to land, so a session inferred from
     // it hears of lands there.
     let client = Client::with_token(&server, token.as_deref())
+        .with_busy_notes(!cli.json)
         .with_session(session::session_key(None, Some(&wc)).as_deref())
         .with_target_ref(Some(&wc.config.target_ref))
         .with_notice_sink(sink.clone())

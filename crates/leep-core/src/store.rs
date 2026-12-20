@@ -246,6 +246,10 @@ pub struct RefUpdateContext {
     pub message: Option<String>,
     /// The client land this move completes, if the client named it.
     pub land: Option<LandKey>,
+    /// A person's land (a `kind: human` token, ADR 0098): admitted to a
+    /// full land queue within a reserved headroom, so people are not
+    /// starved behind agents' batches. Not recorded in the ref log.
+    pub priority: bool,
 }
 
 impl RefUpdateContext {
@@ -255,7 +259,13 @@ impl RefUpdateContext {
             operation: operation.into(),
             message: None,
             land: None,
+            priority: false,
         }
+    }
+
+    pub fn priority(mut self, priority: bool) -> Self {
+        self.priority = priority;
+        self
     }
 
     pub fn land(mut self, land: Option<LandKey>) -> Self {

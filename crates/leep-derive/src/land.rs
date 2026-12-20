@@ -28,6 +28,18 @@ use crate::Repo;
 /// Lands within one process are batched per ref, so losses only come from
 /// other server instances sharing the store; this bounds those retries.
 const MAX_LAND_ATTEMPTS: u32 = 32;
+/// Batches a person's land may queue beyond the admission bound (ADR 0060):
+/// agents' lands never fill them, so a full queue still admits people.
+pub const PRIORITY_HEADROOM: usize = 1;
+
+/// `n` batches, in words.
+fn batches(n: usize) -> String {
+    if n == 1 {
+        "1 batch".into()
+    } else {
+        format!("{n} batches")
+    }
+}
 const BACKOFF_CAP_MS: u64 = 200;
 /// Consecutive failed commits tolerated before the error is returned. Each is
 /// re-driven from a fresh read, which resolves an ambiguous commit.
@@ -910,7 +922,8 @@ impl Repo {
         let ctx = RefUpdateContext::new("land")
             .actor(actor)
             .message(format!("landed {cs}"))
-            .land(land_id.map(|id| LandKey { id, changeset: cs }));
+            .land(land_id.map(|id| LandKey { id, changeset: cs }))
+            .priority(crate::land_priority::current());
         match self
             .land_inner(cs, target_ref, create, ctx, &mut stats, led, forwarded)
             .await
@@ -1040,12 +1053,18 @@ impl Repo {
             // Refused when it would wait behind more than `bound` batches,
             // its own included: a land that joins a batch still filling
             // waits no longer than the lands already in it.
+            // A person's land may take PRIORITY_HEADROOM batches more,
+            // which agents' lands never fill.
             let ahead = q.batches();
+            let headroom = if ctx.priority { PRIORITY_HEADROOM } else { 0 };
             match self.land_queue_bound.map(|b| (b, q.bound_batches(b))) {
-                Some((how, bound)) if q.batches_with(1) > bound => {
+                Some((how, bound)) if q.batches_with(1) > bound + headroom => {
                     Some((ahead, how, bound, q.refused_retry_after_secs(bound)))
                 }
-                _ => {
+                bounded => {
+                    if bounded.is_some_and(|(_, bound)| q.batches_with(1) > bound) {
+                        metrics::counter!("leep_land_admitted_priority_total").increment(1);
+                    }
                     q.reserved += 1;
                     self.land_queues.report(&mut q);
                     None
@@ -1091,14 +1110,17 @@ impl Repo {
             retry_after_ms: secs * 1000,
             message: match how {
                 LandQueueBound::Batches(_) => format!(
-                    "land not admitted: the land queue of {target_ref:?} holds {ahead} batches \
-                     (--land-queue-batches {bound}); nothing was done, send it again in {secs}s"
+                    "land not admitted: the land queue of {target_ref:?} holds {} \
+                     (--land-queue-batches {bound}); nothing was done, send it again in {secs}s",
+                    batches(ahead)
                 ),
                 LandQueueBound::Seconds(limit) => format!(
-                    "land not admitted: the land queue of {target_ref:?} holds {ahead} batches, \
-                     more than {} s of them (--land-queue-seconds, {bound} batches now); \
+                    "land not admitted: the land queue of {target_ref:?} holds {}, \
+                     more than {} s of them (--land-queue-seconds, {} now); \
                      nothing was done, send it again in {secs}s",
-                    limit.as_secs_f64()
+                    batches(ahead),
+                    limit.as_secs_f64(),
+                    batches(bound)
                 ),
             },
         })

@@ -315,6 +315,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_land_fast_map_resets_total` | counter | none | Times a write map started again from the current head: another server moved the ref, a swap was lost, a fast-forward was too long to follow, or the map outgrew its bound. |
 | `leep_land_batch_replay_seconds` | histogram | none | Time one batch attempt spent replaying its lands, before storing them and moving the ref. |
 | `leep_land_batch_tree_seconds` | histogram | none | The part of that time spent building the copies' trees. |
+| `leep_land_admitted_priority_total` | counter | none | Lands sent with a `human` token that were admitted past the queue bound, into the headroom kept for people ([Land admission](#land-admission)). Counted by the server that batches the ref. Not in `leep_land_admission_refused_total`. |
 | `leep_land_batch_seconds` | histogram | none | Time each batch added to its ref's queue: from its start, or the previous batch's end if later, to its end. Under `--land-queue-seconds` (ADR 0068) the queue's moving average of it sets how many lands are admitted, so rising batch times show up in `leep_land_admission_refused_total`. |
 | `leep_land_skip_plans_total` | counter | `outcome` = `started`, `skipped` | Batch attempts that read their copies' skiplist rows ahead (ADR 0079), and those that did not because two plans were already running in the process; a skipped batch's copies read their rows one after another as before. |
 | `leep_land_skip_plan_seconds` | histogram | none | Time one plan took to read its levels, one land-lane metadata call at a time. |
@@ -664,10 +665,16 @@ How a land is replayed onto a moved head (ADR 0066):
   itself. When a leader loses its lease, its queued lands are routed again
   and go through the new leader's admission, where they can be refused.
 - `leep land` waits the `Retry-After` plus up to 50% jitter and sends the
-  land again under the same land id, at most five times or 60 s of
-  waiting, then exits 3 and keeps the land pending for the next
-  `leep land`. The MCP server returns a retryable tool error with
+  land again under the same land id until the next wait would pass 60 s
+  of waiting in all, saying so in one stderr line per refusal, then exits 3
+  and keeps the land pending for the next `leep land`. The MCP server returns a retryable tool error with
   `retry_after`. Older clients report the 503 as an error.
+- A land sent with a `human` token may wait behind one batch more than
+  the bound (`PRIORITY_HEADROOM` in `leep-derive/src/land.rs`), so a
+  person's land still gets in while agents keep their ref's queue full.
+  Each one admitted past the bound counts in
+  `leep_land_admitted_priority_total`. Agent tokens and servers without
+  auth get the bound as before.
 - **Default.** `4`, from the E5c swarm (`docs/PERFORMANCE.md`): a land is
   refused only when more than four full batches (256 lands) are already
   queued for its ref, which is out of reach below about 200 concurrent

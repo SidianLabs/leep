@@ -45,11 +45,15 @@ const MAX_ATTEMPTS: u32 = 4;
 /// Times a land with a land id is sent again after an answer that may not
 /// have been the server's last word (ADR 0057).
 const LAND_RESENDS: u32 = 3;
-/// Times a land is sent again after the server refused to admit it (503
-/// with `Leep-Refused`, ADR 0060), and the most time spent waiting for
-/// those resends in all. A budget of its own beside [`LAND_RESENDS`].
-const ADMISSION_RESENDS: u32 = 5;
+/// The most time a land spends waiting to be sent again after the server
+/// refused to admit it (503 with `Leep-Refused`, ADR 0060): a budget of its
+/// own beside [`LAND_RESENDS`]. Time, not a count: a full queue answers
+/// `Retry-After: 1`, and five tries of that gave up after six seconds while
+/// clients that happened to send between batches kept landing.
 const ADMISSION_WAIT: Duration = Duration::from_secs(60);
+/// The shortest pause before a refused land is sent again, so a
+/// `Retry-After: 0` does not turn the budget into a busy loop.
+const ADMISSION_MIN_PAUSE: Duration = Duration::from_millis(100);
 /// Tries of a blob upload the server refused for being busy (503 with
 /// `Retry-After`, its in-flight body budget spent), and the most time spent
 /// waiting between them in all. The upload is content-addressed, so sending
@@ -80,6 +84,13 @@ pub struct Client {
     /// Whether a GET refused with `Leep-Refused` is retried here, sleeping
     /// between tries, or reported at once.
     refusal_retries: bool,
+    /// Whether a retried refusal is said on stderr (off unless the CLI
+    /// turns it on, and never for `--json`), and whether a read's was said
+    /// already this command; shared by clones, so a command says it once.
+    busy_notes: bool,
+    busy_noted: Arc<std::sync::atomic::AtomicBool>,
+    /// [`ADMISSION_WAIT`], shorter in tests.
+    admission_wait: Duration,
     /// The agent session sent as `Leep-Session` on every request (ADR
     /// 0095), so the server hears from the session; shared by clones.
     session: Arc<Mutex<Option<String>>>,
@@ -507,6 +518,9 @@ impl Client {
             stale_ok: false,
             index_retry: None,
             refusal_retries: true,
+            busy_notes: false,
+            busy_noted: Arc::default(),
+            admission_wait: ADMISSION_WAIT,
             session: Arc::default(),
             notices: Arc::default(),
             focus: Arc::default(),
@@ -548,6 +562,29 @@ impl Client {
     /// The key sent as `Leep-Session`, if any.
     pub fn session(&self) -> Option<String> {
         self.session.lock().unwrap().clone()
+    }
+
+    /// Whether retried refusals are said on stderr: a read's once per
+    /// command, each land resend. Off by default, so library callers stay
+    /// quiet; the CLI turns it on except under `--json`, whose callers read
+    /// the error object instead.
+    pub fn with_busy_notes(mut self, yes: bool) -> Self {
+        self.busy_notes = yes;
+        self
+    }
+
+    /// One stderr line, the first time a command's read is refused and
+    /// retried, so a busy read does not look hung.
+    fn note_busy_read(&self, resp: &Response, wait: Duration) {
+        use std::sync::atomic::Ordering;
+        if !self.busy_notes || self.busy_noted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let reason = match resp.headers().get(REFUSED_HEADER) {
+            Some(class) => format!("{} at its limit", class.to_str().unwrap_or("read")),
+            None => "rate limited".to_string(),
+        };
+        eprintln!("{}", busy_read_line(&reason, wait));
     }
 
     /// Report a GET the server refused before doing any work (`503` with
@@ -837,6 +874,7 @@ impl Client {
                         .filter(|w| *w <= MAX_RETRY_WAIT)
                         .map(|w| jittered(w).min(MAX_RETRY_WAIT)),
                 ) {
+                    self.note_busy_read(&resp, wait);
                     std::thread::sleep(wait);
                     attempt += 1;
                     current = next;
@@ -858,6 +896,7 @@ impl Client {
                         .filter(|w| *w <= MAX_RETRY_WAIT)
                         .map(|w| jittered(w).min(MAX_RETRY_WAIT)),
                 ) {
+                    self.note_busy_read(&resp, wait);
                     std::thread::sleep(wait);
                     attempt += 1;
                     current = next;
@@ -1942,32 +1981,40 @@ impl Client {
     ///
     /// A land the server refused to admit (503 `unavailable` with
     /// `Leep-Refused`, ADR 0060) is sent again, with or without an id,
-    /// after `Retry-After` plus up to 50% jitter: the header says nothing
-    /// was queued. At most [`ADMISSION_RESENDS`] times and
-    /// [`ADMISSION_WAIT`] of waiting; a client built without refusal
-    /// retries (the MCP server) reports it at once instead.
+    /// after `Retry-After` plus up to 50% jitter (at least
+    /// [`ADMISSION_MIN_PAUSE`]): the header says nothing was queued. For up
+    /// to [`ADMISSION_WAIT`] of waiting, one stderr line per resend; a
+    /// client built without refusal retries (the MCP server) reports it at
+    /// once instead.
     pub fn land_resending(&self, req: &LandRequest) -> Result<LandResponse> {
         let mut resends = 0;
-        let mut refusals = 0;
         let mut waited = Duration::ZERO;
         loop {
             match self.land(req) {
                 Err(e) if e.refused().is_some() => {
-                    let wait = jittered(Duration::from_millis(e.retry_after_ms().unwrap_or(1000)));
-                    if !self.refusal_retries
-                        || refusals >= ADMISSION_RESENDS
-                        || waited + wait > ADMISSION_WAIT
-                    {
-                        return Err(e);
+                    let wait = jittered(Duration::from_millis(e.retry_after_ms().unwrap_or(1000)))
+                        .max(ADMISSION_MIN_PAUSE);
+                    if !self.refusal_retries || waited + wait > self.admission_wait {
+                        return Err(if waited.is_zero() {
+                            e
+                        } else {
+                            let hint = format!(
+                                "{:?} refused the land for {:.1}s while busy and nothing landed; \
+                                 run `leep land` again later",
+                                req.target_ref,
+                                waited.as_secs_f64()
+                            );
+                            e.with_hint(hint)
+                        });
                     }
-                    eprintln!(
-                        "{}; sending the land again in {:.1}s",
-                        e.message().trim_start_matches("server: "),
-                        wait.as_secs_f64()
-                    );
+                    if self.busy_notes {
+                        eprintln!(
+                            "{}",
+                            land_refused_line(&req.target_ref, wait, waited, self.admission_wait)
+                        );
+                    }
                     std::thread::sleep(wait);
                     waited += wait;
-                    refusals += 1;
                 }
                 Err(e) if req.land_id.is_some() && resends < LAND_RESENDS && resend_land(&e) => {
                     std::thread::sleep(Duration::from_millis(500 << resends));
@@ -1977,6 +2024,25 @@ impl Client {
             }
         }
     }
+}
+
+/// The stderr line of a read the server refused and this client retries.
+fn busy_read_line(reason: &str, wait: Duration) -> String {
+    format!(
+        "server busy ({reason}); trying again in {:.1}s",
+        wait.as_secs_f64()
+    )
+}
+
+/// The stderr line of a land the server refused to admit, sent again.
+fn land_refused_line(target: &str, wait: Duration, waited: Duration, budget: Duration) -> String {
+    format!(
+        "{target:?} is busy, so the land was not admitted (nothing was done); \
+         trying again in {:.1}s ({:.1}s of {}s waited)",
+        wait.as_secs_f64(),
+        waited.as_secs_f64(),
+        budget.as_secs()
+    )
 }
 
 /// An error after which the land may or may not have happened, or may
@@ -2699,9 +2765,12 @@ mod tests {
     #[test]
     fn a_limited_get_is_retried_after_the_pause_the_server_asks_for() {
         let (url, seen) = stub(&[LIMITED_NOW, LIMITED_NOW, OK]);
-        let refs = Client::new(&url).refs().unwrap();
+        let client = Client::new(&url).with_busy_notes(true);
+        let refs = client.refs().unwrap();
         assert!(refs.refs.is_empty());
         assert_eq!(seen.load(Ordering::SeqCst), 3);
+        // Said once on stderr, like a refused read.
+        assert!(client.busy_noted.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -3166,6 +3235,39 @@ mod tests {
         assert!(took < Duration::from_millis(1500 + 500), "{took:?}");
     }
 
+    /// A command says once that it is retrying a refused read, and not
+    /// under `--json`.
+    #[test]
+    fn a_retried_shed_is_said_once_per_command() {
+        use std::sync::atomic::Ordering;
+        let (url, _) = recording_stub(vec![shed(0), shed(0), found(), shed(0), found()]);
+        let id = ChangesetId(Hash::of_blob(b"x"));
+        let client = Client::new(&url).with_busy_notes(true);
+        client.search(&id, &search_query()).unwrap();
+        assert!(client.busy_noted.load(Ordering::SeqCst));
+        let again = client.clone();
+        again.search(&id, &search_query()).unwrap();
+
+        let (url, _) = recording_stub(vec![shed(0), found()]);
+        let quiet = Client::new(&url);
+        quiet.search(&id, &search_query()).unwrap();
+        assert!(!quiet.busy_noted.load(Ordering::SeqCst));
+        assert_eq!(
+            busy_read_line("search at its limit", Duration::from_millis(1200)),
+            "server busy (search at its limit); trying again in 1.2s"
+        );
+        assert_eq!(
+            land_refused_line(
+                "main",
+                Duration::from_millis(1300),
+                Duration::from_millis(4500),
+                ADMISSION_WAIT
+            ),
+            "\"main\" is busy, so the land was not admitted (nothing was done); \
+             trying again in 1.3s (4.5s of 60s waited)"
+        );
+    }
+
     #[test]
     fn jitter_adds_up_to_half_the_wait() {
         let wait = Duration::from_secs(2);
@@ -3368,11 +3470,23 @@ mod tests {
     fn refused_lands_have_a_budget_of_their_own() {
         let req = land_request(true);
         let (url, seen) = body_stub(vec![not_admitted(0)]);
-        let e = Client::new(&url).land_resending(&req).unwrap_err();
-        assert_eq!(seen.lock().unwrap().len(), 1 + ADMISSION_RESENDS as usize);
+        let mut client = Client::new(&url);
+        client.admission_wait = Duration::from_millis(1000);
+        let started = std::time::Instant::now();
+        let e = client.land_resending(&req).unwrap_err();
+        // The budget is time: at ADMISSION_MIN_PAUSE to 1.5 times it a try,
+        // a second holds more than the five resends a count allowed.
+        let sent = seen.lock().unwrap().len();
+        assert!((7..=11).contains(&sent), "{sent} sends");
+        assert!(
+            started.elapsed() <= Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
         assert_eq!(e.refused(), Some("admission"));
         assert_eq!(e.server_code(), Some("unavailable"));
         assert!(e.is_retryable());
+        assert!(e.hint().unwrap().contains("nothing landed"), "{e:?}");
 
         // A wait past the budget is reported at once.
         let (url, seen) = body_stub(vec![not_admitted(61), landed(req.changeset)]);

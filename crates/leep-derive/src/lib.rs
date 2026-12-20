@@ -39,6 +39,7 @@ pub mod integrity;
 mod land;
 pub mod land_coord;
 mod land_fast;
+pub mod land_priority;
 mod land_stage;
 pub mod lazy_tree;
 mod merge;

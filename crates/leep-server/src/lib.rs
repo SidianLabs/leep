@@ -2034,13 +2034,20 @@ async fn land(
         return Ok(refused);
     }
     let actor = who.as_ref().map(|p| p.name.as_str());
+    // A person's land gets admission headroom in a full queue, on whichever
+    // server leads the ref: a forwarded land carries the client's token.
+    let person = who
+        .as_ref()
+        .is_some_and(|p| p.kind == auth::TokenKind::Human);
     // Old clients send no `create` and keep the original behaviour.
     let create = req.create.unwrap_or(true);
     let Some(Extension(coordination)) = coordination.filter(|_| repo.land_coordinator().is_some())
     else {
-        let resp = repo
-            .land_keyed(req.changeset, &req.target_ref, actor, create, req.land_id)
-            .await?;
+        let resp = leep_derive::land_priority::scope(
+            person,
+            repo.land_keyed(req.changeset, &req.target_ref, actor, create, req.land_id),
+        )
+        .await?;
         // Notices first: the hook below ends the landing session.
         let answer = sessions::land_answer(&repo, req.changeset, actor, &headers, resp).await;
         sessions::after_land(&repo, req.changeset, &req.target_ref, actor, &answer.answer);
@@ -2059,8 +2066,9 @@ async fn land(
     let forward = coord::HttpForward::new(coordination, &headers, body);
     use leep_derive::land_coord::Coordinated;
     Ok(
-        match repo
-            .land_coordinated(
+        match leep_derive::land_priority::scope(
+            person,
+            repo.land_coordinated(
                 req.changeset,
                 &req.target_ref,
                 actor,
@@ -2068,8 +2076,9 @@ async fn land(
                 req.land_id,
                 from_peer.is_some(),
                 &forward,
-            )
-            .await?
+            ),
+        )
+        .await?
         {
             Coordinated::Landed(r) => {
                 // Notices first: the hook below ends the landing session.
