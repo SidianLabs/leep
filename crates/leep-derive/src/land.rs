@@ -1941,7 +1941,13 @@ impl Repo {
                 )
                 .await?
             {
-                // The stack holds `cs` at least.
+                // Every member was a copy of a changeset `h` already has:
+                // nothing is new, and the ref stays.
+                Ok(pairs) if pairs.is_empty() => Ok(Step::Done(LandResponse::Landed {
+                    landed: h,
+                    rebased: true,
+                    attempts: attempt,
+                })),
                 Ok(pairs) => Ok(Step::Move(pairs.last().map_or(cs, |p| p.1))),
                 Err(resp) => Ok(Step::Done(resp)),
             },
@@ -2078,6 +2084,30 @@ impl Repo {
             }
         }
         self.copy_of_a_copy(cs, lead, origins).await
+    }
+
+    /// Whether `id` is the server's copy (a `rebased-origin-v1` row, which
+    /// only the server's rebase writes) of a changeset already in `head`'s
+    /// history. A server copy is a clean rebase, so its change is its
+    /// origin's, which `head` has.
+    async fn copy_of_landed(
+        &self,
+        id: ChangesetId,
+        head: ChangesetId,
+        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+    ) -> Result<bool> {
+        let origin = match origins.get(&id) {
+            Some(o) => *o,
+            None => {
+                let o = self.rebased_origin(id).await?;
+                origins.insert(id, o);
+                o
+            }
+        };
+        match origin {
+            Some(o) => Ok(o == head || self.is_ancestor(o, head).await?),
+            None => Ok(false),
+        }
     }
 
     /// A copy of a copy of `cs`: the git mirror replays a ref's unpushed
@@ -2306,9 +2336,17 @@ impl Repo {
     /// replaying a landed member again would add an empty duplicate of it, or
     /// a false conflict once the ref has changed its files since.
     ///
+    /// A member that is the server's own copy of a changeset already in
+    /// `head`'s history is skipped, as git skips a patch already upstream:
+    /// `leep rebase main` of a branch whose changes landed on it makes such
+    /// copies, and replaying them would clash with their originals. The
+    /// members below them (`main`'s changesets the rebase brought in) still
+    /// replay as their own copies, with their own messages and authors.
+    ///
     /// On conflict, returns the whole stack squashed into one three-way merge
     /// relative to `head`, so the client can resolve it in a single commit.
-    /// Otherwise each replayed changeset with its copy, oldest first.
+    /// Otherwise each replayed changeset with its copy, oldest first; empty
+    /// when every member was skipped.
     async fn replay_stack(
         &self,
         cs: ChangesetId,
@@ -2374,7 +2412,7 @@ impl Repo {
             }
         }
         let replayed = self
-            .replay_slow(cs, head, &stack, fork, policy, deadline)
+            .replay_slow(cs, head, &stack, origins, fork, policy, deadline)
             .await;
         metrics::counter!("leep_land_replays_total", "path" => "slow").increment(1);
         metrics::histogram!("leep_land_replay_seconds", "path" => "slow")
@@ -2452,12 +2490,18 @@ impl Repo {
     }
 
     /// The slow path: rebase each member of `stack` (newest first) onto the
-    /// head with a three-way merge, or answer the conflicts.
+    /// head with a three-way merge, or answer the conflicts. A member that
+    /// is the server's copy of a changeset `head` already has is skipped
+    /// ([`Repo::replay_stack`]); only here, where such a member clashes or
+    /// copies as an empty duplicate: the fast path never meets one whose
+    /// origin landed since its base, as the ref wrote those paths.
+    #[allow(clippy::too_many_arguments)]
     async fn replay_slow(
         &self,
         cs: ChangesetId,
         head: ChangesetId,
         stack: &[ChangesetId],
+        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
         fork: Option<ChangesetId>,
         policy: ConflictPolicy,
         deadline: ReplayDeadline<'_>,
@@ -2500,6 +2544,9 @@ impl Repo {
         let mut squashes = StackSquashes::new(stack);
         for &id in stack.iter().rev() {
             deadline.check()?;
+            if self.copy_of_landed(id, head, origins).await? {
+                continue;
+            }
             match self
                 .rebase_in(id, onto, policy, &work, &mut squashes)
                 .await?

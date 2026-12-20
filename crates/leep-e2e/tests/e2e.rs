@@ -3984,8 +3984,8 @@ fn run_two_agents_context(stores: &Stores, root: &Path) {
 /// `leep switch rb; leep rebase main; leep land` after `rb`'s own changes
 /// landed and `main` gained someone else's: the server used to land one
 /// copy of the top on `rb` holding `main`'s change under the top's message,
-/// and `leep land` called it unchanged. Now the stack's change comes back
-/// to commit under a message its author picks, and `rb` keeps each message.
+/// and `leep land` called it unchanged. Now the copies of `rb`'s own
+/// changesets are skipped and `main`'s land as their own changesets.
 #[test]
 fn a_branch_rebased_onto_main_is_not_folded_into_its_top() {
     let _g = serial();
@@ -4019,31 +4019,25 @@ fn a_branch_rebased_onto_main_is_not_folded_into_its_top() {
     let out = client.run(&w, &["land"]);
     assert_eq!(
         out.status.code(),
-        Some(5),
+        Some(0),
         "{}{}",
         stdout(&out),
         stderr(&out)
     );
     let text = stdout(&out);
-    assert!(text.contains("one changeset at a time"), "{text}");
+    assert!(text.contains("did not land again"), "{text}");
     assert!(!text.contains("unchanged"), "{text}");
-    assert_eq!(
-        client.json(root, &["log", "-n", "1", "rb"])["entries"][0]["id"],
-        rb_before,
-        "nothing landed under rb: r2's message"
-    );
-    assert_eq!(fs::read_to_string(w.join("z.txt")).unwrap(), "z\nzz\n");
-
-    client.ok(&w, &["commit", "-m", "rb: take main's z"]);
-    client.ok(&w, &["land"]);
     let log = client.json(root, &["log", "-n", "10", "rb"]);
-    let subjects: Vec<&str> = log["entries"]
-        .as_array()
-        .unwrap()
+    let entries = log["entries"].as_array().unwrap();
+    let subjects: Vec<&str> = entries
         .iter()
         .map(|e| e["subject"].as_str().unwrap())
         .collect();
-    assert_eq!(subjects, ["rb: take main's z", "rb: r2", "rb: r1", "base"]);
+    assert_eq!(subjects, ["bob: zz", "bob: z", "rb: r2", "rb: r1", "base"]);
+    assert_eq!(
+        entries[2]["id"], rb_before,
+        "rb's own changesets stay as they were"
+    );
     drop(server);
 }
 

@@ -1036,7 +1036,11 @@ Replaying the whole stack matters: rebasing only `cs` would silently drop the
 changes of unlanded changesets below it. The stack also stops at an entry
 whose rebased copy already landed: an agent that landed `a` (landed as `a'`)
 and built `b` on its own `a` lands only `b`, instead of a second, empty copy
-of `a`, or a false conflict when the ref changed `a`'s files since. When a
+of `a`, or a false conflict when the ref changed `a`'s files since. The slow
+replay skips a member that is the server's own copy of a changeset already
+in the head's history (git's "already upstream"), so `leep rebase main` of a
+branch whose changes landed on it lands only what the branch lacked, each as
+its own copy; when every member is skipped the land answers the head. When a
 member clashes with the head on its own but the stack merges as a whole, the
 land lands an empty copy of `cs` if the head already has everything the stack
 ends with, and otherwise answers the stack's change as a conflict with no

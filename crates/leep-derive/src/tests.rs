@@ -5660,13 +5660,13 @@ async fn a_stack_whose_squash_the_head_already_has_lands_without_a_conflict() {
 
 /// B1: `leep switch rb; leep rebase main; leep land`. `rb` holds `r1` and
 /// `r2`; `main` gained another author's `z` and `zz`. Rebased locally onto
-/// `main`, the stack under the new `r2` is `zz`, `r1'` and `r2'`, and `r1'`
-/// clashes with `rb` alone (both add `r.txt`) while the stack merges as a
-/// whole. The land must not put one copy of `r2'` on `rb` carrying `zz`'s
-/// change under `r2`'s message: it answers the whole stack's change for its
-/// author to commit, and `rb` does not move.
+/// `main`, the stack under the new `r2` is `z`, `zz`, `r1'` and `r2'`, and
+/// `r1'` clashes with `rb` alone (both add `r.txt`). `r1'` and `r2'` are
+/// the server's copies of changesets `rb` has, so they are skipped, as git
+/// skips a patch already upstream; `z` and `zz` land as their own copies,
+/// with their own messages and authors. Nothing lands under `r2`'s message.
 #[tokio::test]
-async fn a_stack_rebased_onto_another_ref_is_not_folded_into_its_top() {
+async fn a_stack_rebased_onto_another_ref_skips_its_landed_copies() {
     let r = repo();
     let c0 = commit(&r, &[], &[("a", Some("a\n"))], "base").await;
     r.land(c0, "main").await.unwrap();
@@ -5684,8 +5684,82 @@ async fn a_stack_rebased_onto_another_ref_is_not_folded_into_its_top() {
     let RebaseResponse::Rebased { id: r2b } = r.rebase(r2, r1b).await.unwrap() else {
         panic!("r2 rebases onto main");
     };
-    // `zz` stays where main has it; only rb's own history is the floor.
     let resp = r.land(r2b, "rb").await.unwrap();
+    let LandResponse::Landed {
+        landed, rebased, ..
+    } = resp
+    else {
+        panic!("expected a land, got {resp:?}")
+    };
+    assert!(rebased);
+    let mut subjects = Vec::new();
+    let mut cur = Some(landed);
+    while let Some(id) = cur {
+        let c = r.get_changeset(id).await.unwrap();
+        subjects.push(c.message.clone());
+        cur = c.parents.first().copied();
+    }
+    assert_eq!(subjects, ["bob: zz", "bob: z", "rb: r2", "rb: r1", "base"]);
+    let top = r.get_changeset(landed).await.unwrap();
+    assert_eq!(r.rebased_origin(landed).await.unwrap(), Some(zz));
+    assert_eq!(top.author, r.get_changeset(zz).await.unwrap().author);
+    assert_eq!(text(&r, landed, "z.txt").await.as_deref(), Some("z\nzz\n"));
+    assert_eq!(text(&r, landed, "r.txt").await.as_deref(), Some("r1\nr2\n"));
+}
+
+/// When every member is a copy of a changeset the ref has, nothing is new:
+/// the answer is the head, and the ref does not move.
+#[tokio::test]
+async fn a_stack_of_landed_copies_lands_nothing() {
+    let r = repo();
+    let c0 = commit(&r, &[], &[("a", Some("a\n"))], "base").await;
+    r.land(c0, "main").await.unwrap();
+    let r1 = commit(&r, &[c0], &[("r.txt", Some("r1\n"))], "rb: r1").await;
+    let r2 = commit(&r, &[r1], &[("r.txt", Some("r1\nr2\n"))], "rb: r2").await;
+    r.land(r2, "rb").await.unwrap();
+    let z = commit(&r, &[c0], &[("r.txt", Some("z\n"))], "bob: z").await;
+    r.land(z, "main").await.unwrap();
+    // `rb` takes `z` too (as a copy), after its own changes.
+    let z_on_rb = commit(&r, &[r2], &[("z.txt", Some("z\n"))], "rb: z").await;
+    r.land(z_on_rb, "rb").await.unwrap();
+    let RebaseResponse::Rebased { id: zb } = r.rebase(z_on_rb, c0).await.unwrap() else {
+        panic!("z rebases");
+    };
+    let RebaseResponse::Rebased { id: r1b } = r.rebase(r1, zb).await.unwrap() else {
+        panic!("r1 rebases");
+    };
+    let RebaseResponse::Rebased { id: r2b } = r.rebase(r2, r1b).await.unwrap() else {
+        panic!("r2 rebases");
+    };
+    let resp = r.land(r2b, "rb").await.unwrap();
+    let LandResponse::Landed { landed, .. } = resp else {
+        panic!("expected a land, got {resp:?}")
+    };
+    assert_eq!(landed, z_on_rb, "the head, unmoved");
+    assert_eq!(r.meta().get_ref("rb").await.unwrap(), Some(z_on_rb));
+}
+
+/// A stack that merges only as a whole, none of whose members is a copy
+/// of a landed changeset: `p1` clashes with the head alone, and `p2` ends
+/// where the head is on `r` but adds `q`. One copy of `p2` would drop `p1`'s
+/// message; the stack's change comes back for its author to commit, with
+/// no conflicting path, and the ref does not move.
+#[tokio::test]
+async fn a_stack_that_merges_only_as_a_whole_comes_back_to_commit() {
+    let r = repo();
+    let base = commit(&r, &[], &[("r", Some("old\n"))], "base").await;
+    r.land(base, "main").await.unwrap();
+    let h = commit(&r, &[base], &[("r", Some("x\n"))], "someone").await;
+    r.land(h, "main").await.unwrap();
+    let p1 = commit(&r, &[base], &[("r", Some("y\n"))], "first").await;
+    let p2 = commit(
+        &r,
+        &[p1],
+        &[("r", Some("x\n")), ("q", Some("q\n"))],
+        "second",
+    )
+    .await;
+    let resp = r.land(p2, "main").await.unwrap();
     let LandResponse::Conflicts {
         onto,
         conflicts,
@@ -5694,18 +5768,10 @@ async fn a_stack_rebased_onto_another_ref_is_not_folded_into_its_top() {
     else {
         panic!("expected the stack's change for its author, got {resp:?}")
     };
-    assert_eq!(onto, r2, "against rb's head");
+    assert_eq!(onto, h);
     assert!(conflicts.is_empty(), "{conflicts:?}");
-    assert_eq!(
-        clean.keys().map(|p| p.as_str()).collect::<Vec<_>>(),
-        ["z.txt"],
-        "the stack's whole change against rb"
-    );
-    assert_eq!(
-        r.meta().get_ref("rb").await.unwrap(),
-        Some(r2),
-        "nothing landed under r2's message"
-    );
+    assert_eq!(clean.keys().map(|p| p.as_str()).collect::<Vec<_>>(), ["q"]);
+    assert_eq!(r.meta().get_ref("main").await.unwrap(), Some(h));
 }
 
 /// A stack whose members replay one by one still lands each as its own

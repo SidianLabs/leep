@@ -3733,3 +3733,65 @@ fn review_requests_and_notes_reach_their_reader() {
         "{again}"
     );
 }
+
+/// A stack that merges only as a whole: `p1` (on another ref) clashes with
+/// main alone, and `p2` on top of it ends where main is on `r` but adds `q`.
+/// The land answers no conflicting path; `leep_resolve_and_land` with no
+/// resolutions lands the stack's change as one changeset.
+#[test]
+fn a_stack_that_merges_only_as_a_whole_lands_with_no_resolutions() {
+    let s = Server::new(config(&start_server()));
+    data(&commit(
+        &s,
+        json!({ "message": "base", "changes": [{ "path": "r", "content": "old\n" }] }),
+    ));
+    let base = data(&call(&s, "leep_refs", json!({})))["refs"]["main"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let head = data(&commit(
+        &s,
+        json!({ "base": base, "message": "someone", "changes": [{ "path": "r", "content": "x\n" }] }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let p1 = data(&commit(
+        &s,
+        json!({ "base": base, "message": "first", "target_ref": "side", "create_ref": true,
+                "changes": [{ "path": "r", "content": "y\n" }] }),
+    ))["landed"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = commit(
+        &s,
+        json!({ "base": p1, "message": "second", "changes": [
+            { "path": "r", "content": "x\n" }, { "path": "q", "content": "q\n" } ] }),
+    );
+    assert_eq!(r["isError"], true, "{}", text(&r));
+    let v = &r["structuredContent"];
+    assert_eq!(v["status"], "conflict");
+    assert_eq!(v["conflicts"], json!([]));
+    assert_eq!(v["whole_stack"], true);
+    assert_eq!(v["clean_paths"][0]["path"], "q");
+    assert!(v["guidance"].as_str().unwrap().contains("empty"));
+    let id = v["conflict_id"].clone();
+    let refs = data(&call(&s, "leep_refs", json!({})));
+    assert_eq!(refs["refs"]["main"], head);
+
+    let ok = data(&call(
+        &s,
+        "leep_resolve_and_land",
+        json!({ "conflict_id": id, "resolutions": [], "message": "first and second" }),
+    ));
+    assert_eq!(ok["status"], "landed");
+    assert_eq!(
+        text(&call(&s, "leep_read_file", json!({ "path": "q" }))),
+        "q\n"
+    );
+    assert_eq!(
+        text(&call(&s, "leep_read_file", json!({ "path": "r" }))),
+        "x\n"
+    );
+}

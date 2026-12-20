@@ -309,21 +309,48 @@ fn with_subjects(resp: &leep_core::api::LogResponse) -> Result<serde_json::Value
 
 pub fn log(r: &Remote, args: &LogArgs) -> Result<i32> {
     log_of(r, args).map_err(|e| match args.rev.as_deref() {
-        Some(rev) => path_not_revision(e, rev, std::path::Path::new(rev).exists()),
+        Some(rev) => path_not_revision(e, rev, repo_relative(rev).as_deref()),
         None => e,
     })
 }
 
+/// `arg`, a path from the current directory, as `--path` takes it: from
+/// the root of the working copy holding it, `/`-separated. `None` when it
+/// does not exist or is outside a working copy.
+fn repo_relative(arg: &str) -> Option<String> {
+    let cwd = crate::paths::canonical(&std::env::current_dir().ok()?).ok()?;
+    let abs = cwd.join(arg);
+    if !abs.exists() {
+        return None;
+    }
+    let root = abs
+        .ancestors()
+        .find(|d| d.join(crate::state::DIR).is_dir())?;
+    let mut parts = Vec::new();
+    for c in abs.strip_prefix(root).ok()?.components() {
+        match c {
+            std::path::Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            _ => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 /// git's `log PATH` habit: a revision that is not one but names a file or
-/// directory here gets the flags that do what was meant.
-fn path_not_revision(e: CliError, rev: &str, exists: bool) -> CliError {
-    if exists && e.kind() == ErrorKind::NotFound && e.message().contains("revision") {
-        e.with_hint(format!(
-            "`{rev}` is a path here, not a revision: `leep log --path {rev}` lists the \
-             changesets that touched it (`--follow {rev}` keeps going across renames)"
-        ))
-    } else {
-        e
+/// directory here (`path`, from the working copy's root) gets the flags
+/// that do what was meant.
+fn path_not_revision(e: CliError, rev: &str, path: Option<&str>) -> CliError {
+    match path {
+        Some(path) if e.kind() == ErrorKind::NotFound && e.message().contains("revision") => e
+            .with_hint(format!(
+                "`{rev}` is a path here, not a revision: `leep log --path {path}` lists the \
+                 changesets that touched it (`--follow {path}` keeps going across renames)"
+            )),
+        _ => e,
     }
 }
 
@@ -726,18 +753,20 @@ mod tests {
     #[test]
     fn a_path_given_as_the_revision_is_pointed_at_path() {
         let missing = || CliError::not_found("server: not found: revision \"docs/a.md\" (404)");
-        let e = super::path_not_revision(missing(), "docs/a.md", true);
+        // From `docs/`, `a.md` is `docs/a.md` from the root.
+        let e = super::path_not_revision(missing(), "a.md", Some("docs/a.md"));
         let hint = e.hint().unwrap();
+        assert!(hint.contains("`a.md` is a path here"), "{hint}");
         assert!(hint.contains("leep log --path docs/a.md"), "{hint}");
         assert!(hint.contains("--follow docs/a.md"), "{hint}");
         // Not a path here, or another error: left as it was.
         assert_eq!(
-            super::path_not_revision(missing(), "docs/a.md", false).hint(),
+            super::path_not_revision(missing(), "a.md", None).hint(),
             None
         );
         let other = CliError::user("bad --extra");
         assert_eq!(
-            super::path_not_revision(other, "docs/a.md", true).hint(),
+            super::path_not_revision(other, "a.md", Some("docs/a.md")).hint(),
             None
         );
     }

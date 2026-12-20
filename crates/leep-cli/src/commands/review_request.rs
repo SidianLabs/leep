@@ -158,22 +158,24 @@ pub fn request(r: &Remote, args: &RequestArgs) -> Result<i32> {
     }
 }
 
-/// What `leep review request` says: the request, then (unless it is about
-/// to wait) how to follow it up.
 /// A request made from a review ref asks, by default, about landing on that
 /// ref, which already holds the change. Say how to name the ref it is for.
 fn already_on_target(e: CliError, rev: &str, target: &str, defaulted: bool) -> CliError {
     if defaulted && e.kind() == ErrorKind::User && e.message().contains("is already on") {
+        // On `main` itself, `--ref main` would be the same refusal.
+        let example = if target == "main" { "REF" } else { "main" };
         e.with_hint(format!(
             "without --ref a request is about landing on this working copy's target, \
              {target}, which already holds it; name the ref it should land on, such as \
-             `leep review request {rev} --ref main`"
+             `leep review request {rev} --ref {example}`"
         ))
     } else {
         e
     }
 }
 
+/// What `leep review request` says: the request, then (unless it is about
+/// to wait) how to follow it up.
 pub fn requested_lines(e: &ReviewRequestEntry, existing: bool, waiting: bool) -> Vec<String> {
     let q = &e.request;
     let verb = if existing {
@@ -725,6 +727,17 @@ mod tests {
         let hint = e.hint().unwrap();
         assert!(hint.contains("--ref main"), "{hint}");
         assert!(hint.contains("review/x"), "{hint}");
+        let on_main = already_on_target(
+            CliError::user("server: invalid input: changeset abcd is already on main (400)"),
+            "@",
+            "main",
+            true,
+        );
+        let hint = on_main.hint().unwrap();
+        assert!(
+            hint.contains("--ref REF") && !hint.contains("--ref main"),
+            "{hint}"
+        );
         // An explicit --ref, or another refusal, keeps its own words.
         assert_eq!(
             already_on_target(refused(), "@", "main", false).hint(),

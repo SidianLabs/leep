@@ -1310,18 +1310,25 @@ a copy that changes nothing says the head already had the change, and one
 that changes more (from a server that landed a whole stack as one copy of
 its top) names the extra paths and asks for `leep show`.
 
-When one changeset of the stack clashes with the head on its own while the
-stack merges as a whole (for example after `leep rebase main` of a branch
-whose changes already landed on it), `leep land` exits 5 with
-`Cannot land your stack one changeset at a time`, puts the working copy on
-the head with the stack's combined change applied, and asks for one
-`leep commit` and `leep land`, as after a conflict. The server no longer
-lands such a stack as one copy of its top, which carried every member's
-change, other authors' included, under the top's message.
+After `leep rebase main` of a branch whose changes already landed on it,
+the server skips the stack's copies of changesets the branch has, as git
+skips a patch already upstream, and lands what the branch lacked (`main`'s
+changesets) as their own copies: `leep land` says ORIGINAL `was already on
+REF ... so it did not land again`. When a changeset of the stack still
+clashes with the head on its own while the stack merges as a whole,
+`leep land` exits 5 with `Cannot land your stack one changeset at a time`
+(`--json`: `"whole_stack": true`), puts the working copy on the head with
+the stack's combined change applied, and asks for one `leep commit` and
+`leep land`, as after a conflict. The server no longer lands such a stack as
+one copy of its top, which carried every member's change, other authors'
+included, under the top's message.
 
 `leep search` asked while the server sheds searches (503 with
 `Leep-Refused`) asks again up to 4 times within 30 s, saying so on stderr
-(`...; searching again in 1.3s`), before exiting 3.
+(`...; searching again in 1.3s`), before exiting 3. Only for a person at a
+terminal: with `--json`, `LEEP_AGENT_MODEL` set or stderr not a terminal it
+exits 3 after the client's quick tries, so a swarm does not multiply the
+load on a shedding server.
 
 `leep review status` of a changeset whose verdicts carried from an origin
 says the same under that origin's `replaces ...; carried` line:

@@ -8,7 +8,7 @@ use leep_core::api::{
     error_code, Conflict, LandId, LandRequest, LandResponse, ReviewStatusResponse, SessionEntry,
     FEATURE_LAND_ID,
 };
-use leep_core::changeset::EXTRA_AGENT_SESSION;
+use leep_core::changeset::{EXTRA_AGENT_SESSION, EXTRA_REBASED_FROM};
 use leep_core::outln;
 use leep_core::refname::MISSING_REF_MARKER;
 use leep_core::review::NEEDS_REVIEW_MARKER;
@@ -131,6 +131,10 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
     };
     if ctx.json {
         let mut v = land_json(&resp, &target_ref)?;
+        // No conflicting path: the stack lands only as one changeset.
+        if matches!(&resp, LandResponse::Conflicts { conflicts, .. } if conflicts.is_empty()) {
+            v["whole_stack"] = serde_json::Value::Bool(true);
+        }
         if dirty {
             v["uncommitted"] = uncommitted_json(&st, carried.as_ref());
         }
@@ -159,7 +163,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                     .and_then(|info| info.changeset.parents.first().copied());
                 let change = copy.as_ref().and_then(|c| {
                     let orig = ctx.cache.changeset(&ctx.client, &base).ok()?;
-                    Some(copy_change(&orig.changeset, &c.changeset))
+                    Some(copy_change(base, &orig.changeset, &c.changeset))
                 });
                 for line in landed_lines(landed, base, rebased, &target_ref, attempts, onto, change)
                 {
@@ -428,9 +432,21 @@ pub(crate) enum CopyChange {
     /// more than the original (an older server landed a whole stack as one
     /// copy of its top).
     More(Vec<String>),
+    /// The head is no copy of the original: the server skipped it, as its
+    /// own copy had landed before (`leep rebase` of a branch whose changes
+    /// were on it), and landed only what was below it.
+    Elsewhere,
 }
 
-pub(crate) fn copy_change(orig: &leep_core::Changeset, copy: &leep_core::Changeset) -> CopyChange {
+pub(crate) fn copy_change(
+    base: ChangesetId,
+    orig: &leep_core::Changeset,
+    copy: &leep_core::Changeset,
+) -> CopyChange {
+    let base_text = base.to_string();
+    if copy.extra.get(EXTRA_REBASED_FROM) != Some(&base_text) {
+        return CopyChange::Elsewhere;
+    }
     if copy.changes.is_empty() {
         return CopyChange::Empty;
     }
@@ -490,6 +506,11 @@ fn landed_lines(
                  (the server merged the changesets below {from} into it); check it with \
                  `leep show {landed_short}`",
                 named(paths.iter().map(String::as_str))
+            ),
+            Some(CopyChange::Elsewhere) => format!(
+                "{from} was already on {target_ref} (the server's copy of it landed before), so \
+                 it did not land again; what {target_ref} lacked from below it landed as its own \
+                 changesets, and {target_ref} is now at {landed_short}"
             ),
             None => format!(
                 "rebased from {from} onto {onto} by the server; the land policy judged {from}"
@@ -1245,7 +1266,8 @@ mod tests {
             "{more:?}"
         );
 
-        let cs = |paths: &[&str]| leep_core::Changeset {
+        // A copy names its original in `leep.rebased_from`.
+        let cs = |paths: &[&str], from: Option<ChangesetId>| leep_core::Changeset {
             parents: vec![],
             author: "t".into(),
             timestamp: 0,
@@ -1254,17 +1276,34 @@ mod tests {
                 .iter()
                 .map(|p| (RepoPath::new(*p).unwrap(), leep_core::FileChange::Delete))
                 .collect(),
-            extra: Default::default(),
+            extra: from
+                .map(|f| (EXTRA_REBASED_FROM.to_string(), f.to_string()))
+                .into_iter()
+                .collect(),
         };
+        let of_b = Some(b);
         assert_eq!(
-            copy_change(&cs(&["r.txt"]), &cs(&["r.txt"])),
+            copy_change(b, &cs(&["r.txt"], None), &cs(&["r.txt"], of_b)),
             CopyChange::Same
         );
-        assert_eq!(copy_change(&cs(&["r.txt"]), &cs(&[])), CopyChange::Empty);
         assert_eq!(
-            copy_change(&cs(&["r.txt"]), &cs(&["z.txt"])),
+            copy_change(b, &cs(&["r.txt"], None), &cs(&[], of_b)),
+            CopyChange::Empty
+        );
+        assert_eq!(
+            copy_change(b, &cs(&["r.txt"], None), &cs(&["z.txt"], of_b)),
             CopyChange::More(vec!["z.txt".into()])
         );
+        // The head is a copy of another changeset, or none: `b` was skipped.
+        for other in [Some(a), None] {
+            assert_eq!(
+                copy_change(b, &cs(&["r.txt"], None), &cs(&["z.txt"], other)),
+                CopyChange::Elsewhere
+            );
+        }
+        let lines = landed_lines(a, b, true, "rb", 1, Some(h), Some(CopyChange::Elsewhere));
+        assert!(lines[1].contains("did not land again"), "{lines:?}");
+        assert!(!lines[1].contains("unchanged"), "{lines:?}");
     }
 
     #[test]
