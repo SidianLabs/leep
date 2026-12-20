@@ -191,6 +191,17 @@ pub enum Head {
     },
 }
 
+/// The hint for a git-style `HEAD` revision, which Leep spells `@`:
+/// `suffix` is what followed it (`~1`, `^`, `~3`), kept in the example.
+pub(crate) fn head_hint(suffix: &str) -> String {
+    match suffix {
+        "" | "~1" | "^" => "Leep has no HEAD: `@` is the working copy's base, and `@~1` \
+                            (or `@^`) its parent"
+            .to_string(),
+        _ => format!("Leep has no HEAD: `@` is the working copy's base, so use `@{suffix}`"),
+    }
+}
+
 /// What read-only server queries need; works without a working copy.
 pub struct Remote<'a> {
     pub client: &'a Client,
@@ -222,6 +233,9 @@ impl Remote<'_> {
         }
         match self.client.resolve_rev(rev) {
             Ok((id, _)) => Ok(id),
+            Err(e) if e.kind() == ErrorKind::NotFound && base == "HEAD" => {
+                Err(e.with_hint(head_hint(suffix)))
+            }
             Err(e) if e.kind() == ErrorKind::NotFound && suffix.is_empty() => Err(e.with_hint(
                 "`leep refs` lists branches and tags, `leep log` shows changeset ids; \
                  a short id needs at least 4 hex digits",

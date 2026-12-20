@@ -62,11 +62,11 @@ fn leep_land_resends_a_land_not_admitted_and_lands_it_once() {
         });
         for (n, out) in outs.iter().enumerate() {
             let err = stderr(out);
-            if err.contains("sending the land again") {
-                assert!(err.contains("land not admitted"), "{err}");
+            if err.contains("so the land was not admitted (nothing was done); trying again") {
+                assert!(err.contains("s of 60s waited)"), "{err}");
                 resent += 1;
             }
-            // Out of resends (five, or 60 s): the land stays pending and
+            // Out of its 60 s of waiting: the land stays pending and
             // the next `leep land` sends it again under its id.
             let mut tries = 0;
             let mut last = out.status.success();

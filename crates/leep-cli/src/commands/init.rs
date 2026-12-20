@@ -40,7 +40,7 @@ pub fn run(
     cache: Cache,
     json: bool,
 ) -> Result<(Ctx, i32)> {
-    let client = Client::with_token(server, token.as_deref());
+    let client = Client::with_token(server, token.as_deref()).with_busy_notes(!json);
     // Ask first so an unreachable server does not leave a half-made `.leep`.
     let head = client.get_ref(&args.target_ref)?.target;
     if head.is_none() {
