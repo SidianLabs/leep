@@ -668,3 +668,51 @@ fn a_follower_relays_the_leaders_refusal_unchanged() {
         2.0
     );
 }
+
+/// A person's land (a `kind: human` token) is admitted to a queue full of
+/// agents' batches, within the reserved headroom, while an agent's land is
+/// still refused; the refusal counts one batch in the singular.
+#[tokio::test]
+async fn a_human_token_is_admitted_when_the_agent_queue_is_full() {
+    use leep_server::auth::{hash_token, Auth};
+    let r = rig(Some(1), 3).await;
+    let tokens = serde_json::json!({ "tokens": [
+        { "name": "agent", "role": "write", "hash": hash_token("tok-agent") },
+        { "name": "pat", "role": "write", "kind": "human", "hash": hash_token("tok-pat") },
+    ]});
+    let auth = Auth::parse(&tokens.to_string()).unwrap();
+    let app = leep_server::router_with_auth(r.repo.clone(), 1 << 20, Some(auth));
+    let as_who = |cs: ChangesetId, token: &str| {
+        let mut req = land_req(cs, None);
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        req
+    };
+    r.gate.armed.store(true, Ordering::SeqCst);
+    let app2 = app.clone();
+    let first = as_who(r.lands[0], "tok-agent");
+    let held = tokio::spawn(async move { send(&app2, first).await });
+    r.gate.until_held().await;
+
+    // The queue holds the replaying batch: full for an agent.
+    let refused = send(&app, as_who(r.lands[1], "tok-agent")).await;
+    assert_not_admitted(&refused);
+    let e = refused.error();
+    assert!(e.error.contains("holds 1 batch ("), "{}", e.error);
+
+    // A person gets in, and waits in the queue instead.
+    let app3 = app.clone();
+    let mine = as_who(r.lands[1], "tok-pat");
+    let person = tokio::spawn(async move { send(&app3, mine).await });
+    settle().await;
+    assert!(!person.is_finished(), "admitted and queued, not refused");
+    // The headroom is the person's: an agent is still refused.
+    assert_not_admitted(&send(&app, as_who(r.lands[2], "tok-agent")).await);
+
+    r.gate.open();
+    held.await.unwrap().landed();
+    person.await.unwrap().landed();
+    assert_eq!(land_moves(&r.meta).await, 2);
+}
