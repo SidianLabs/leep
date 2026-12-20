@@ -2032,7 +2032,11 @@ pub struct NoticeText {
 ### NoticesResponse
 
 `GET /v1/notices`: the notices for the caller's session named by
-`Leep-Session`, each said once (ADR 0096).
+`Leep-Session`, each said once (ADR 0096). On any request, the header
+`Leep-Notice-Stops: all` adds every notice that stops a land of the
+request's own files (a create's changed files), said before or not: for
+a client that decides a land on them, as `leep-mcp` does. Servers that
+do not know it ignore it.
 
 ```rust
 pub struct NoticesResponse {

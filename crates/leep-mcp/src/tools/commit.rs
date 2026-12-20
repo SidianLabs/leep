@@ -880,8 +880,8 @@ impl Stop<'_> {
         };
         let why = match self.again {
             None => format!(
-                "Changeset {id} was created but NOT landed, because the notices below, which \
-                 you had not been shown, say other agents' work meets this change."
+                "Changeset {id} was created but NOT landed, because the notices below say \
+                 other agents' work meets this change."
             ),
             Some(new) => format!(
                 "Changeset {id} was stopped before and lands only with force: true. The \
@@ -892,8 +892,8 @@ impl Stop<'_> {
             "Nothing was landed: {target_ref} is unchanged. {why} Read them; leep_overlaps \
              lists everything overlapping your work and leep_read_file shows {target_ref} now. \
              Then either land it as it is: {land_it}; that lands this changeset and makes no \
-             new one. Or change your work and {change_it}: different changes are stopped only \
-             by a notice you have not been shown. Calling again without force stops again."
+             new one. Or change your work and {change_it}: a new changeset is stopped again by \
+             every notice about the files it changes. Calling again without force stops again."
         );
         let v = json!({
             "status": "stopped",

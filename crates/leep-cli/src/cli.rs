@@ -520,14 +520,15 @@ pub fn run(cli: Cli) -> Result<i32> {
         focus.lock().unwrap().about([p.clone()]);
     }
     let out = run_with(cli, &sink, &focus, &used);
-    let dir = std::env::current_dir()
+    let wc = std::env::current_dir()
         .ok()
-        .and_then(|d| WorkCopy::discover(&d).ok())
-        .map(|w| w.root.join(state::DIR));
+        .and_then(|d| WorkCopy::discover(&d).ok());
+    let dir = wc.as_ref().map(|w| w.root.join(state::DIR));
     let mut memory = dir.as_deref().map(Memory::load).unwrap_or_default();
     let now = notices::now();
     let mut polled = false;
-    if let Some(client) = used.lock().unwrap().take().filter(|_| ask) {
+    let client = used.lock().unwrap().take().filter(|_| ask);
+    if let Some(client) = &client {
         if client.notices_asked() {
             memory.polled(now, true);
             polled = true;
@@ -537,9 +538,27 @@ pub fn run(cli: Cli) -> Result<i32> {
             polled = true;
         }
     }
-    let notices = std::mem::take(&mut *sink.lock().unwrap());
+    let mut notices = std::mem::take(&mut *sink.lock().unwrap());
+    // A `landed` notice about work the base already holds (a `sync` took
+    // it, or it was held from before one) says nothing: drop it.
+    let base = wc.as_ref().and_then(|w| w.state.base);
+    let mut stale_landed = false;
+    if let (Some(client), Some(base)) = (&client, base) {
+        let mut stale = notices::StaleLanded::new(base, |c, b| {
+            if client.refused_lately() {
+                return None;
+            }
+            let fork = client.merge_base(&c, &b).ok()?.base;
+            Some(fork == Some(c))
+        });
+        let fresh = notices.len();
+        notices.retain(|n| !stale.is_stale(n));
+        let held = memory.drop_held(|n| stale.is_stale(n));
+        stale_landed = held > 0 || notices.len() != fresh;
+    }
     let focus = std::mem::take(&mut *focus.lock().unwrap());
     let changes = polled
+        || stale_landed
         || !notices.is_empty()
         || !focus.listed.is_empty()
         || !focus.items.is_empty()

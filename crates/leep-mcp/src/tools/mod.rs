@@ -679,15 +679,17 @@ pub fn definitions() -> Vec<Value> {
              files only. If a call fails without an answer (timeout, lost connection), it may \
              have landed: call again with `changeset` set to the id the error names, or with \
              the same `request_id`; that never lands the change twice. PRE-FLIGHT: before \
-             landing, the tool checks the notices its commit got; when one you have not been \
-             shown says another agent claimed or edits one of the files you change, may have \
-             your task, or landed a change to one of them since your base, it stops: the result \
+             landing, the tool checks the notices its commit got; when one says another agent \
+             claimed or edits one of the files you change, or landed a change to one of them \
+             since your base (even if you saw it before, in a context pack or an earlier \
+             result), or may have your task, it stops: the result \
              has status `stopped`, NOTHING is landed, and it names the changeset it made, its \
              target_ref and every notice that stopped it. That changeset lands only with \
              force:true: call with `changeset` set to its id, the `target_ref` given, and \
              force:true (repeating the call with force:true also lands it, without making \
-             another). Calling again without force stops again. Different changes are stopped \
-             only by notices you have not been shown. Notices about nearby files (`near`), a \
+             another). Calling again without force stops again. A new changeset is stopped again \
+             by every notice about the files it changes; a possible duplicate of your task \
+             stops once. Notices about nearby files (`near`), a \
              directory someone scoped, or a file only related to your task never stop.",
             json!({
                 "type": "object",
@@ -738,7 +740,7 @@ pub fn definitions() -> Vec<Value> {
              new conflict_id if the ref moved again. If the conflict is not remembered (the MCP \
              server restarted), call leep_commit_and_land again with base set to `onto` and ALL \
              files you meant to change. Like leep_commit_and_land it may stop before landing \
-             (status `stopped`) for notices you have not been shown; call it again with the same \
+             (status `stopped`) for notices about the files it changes; call it again with the same \
              arguments and force:true to land the changeset it made (without force it stops \
              again).",
             json!({

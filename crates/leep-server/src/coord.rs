@@ -439,8 +439,8 @@ pub struct HttpForward {
     pub request_id: Option<HeaderValue>,
     /// Where on the holder: `v1/land`, or a ref's `rebase-onto`.
     pub path: String,
-    /// `Leep-Session` and `Leep-Notices`, so the holder answers the land's
-    /// notices for the caller's session (ADR 0096).
+    /// `Leep-Session`, `Leep-Notices` and `Leep-Notice-Stops`, so the
+    /// holder answers the land's notices for the caller's session (ADR 0096).
     pub session: Vec<(axum::http::HeaderName, HeaderValue)>,
 }
 
@@ -455,6 +455,7 @@ impl HttpForward {
             session: [
                 leep_core::api::SESSION_HEADER,
                 leep_core::api::NOTICES_HEADER,
+                leep_core::api::NOTICE_STOPS_HEADER,
             ]
             .into_iter()
             .filter_map(|h| {

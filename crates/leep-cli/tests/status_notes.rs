@@ -258,3 +258,26 @@ fn status_names_three_files_and_quotes_odd_names() {
         assert!(!wc.path().join("pwned").exists());
     }
 }
+
+/// A private checkout's status asks for no notes: the request would name
+/// its changed files to the server. Unmarked again, it asks.
+#[test]
+fn status_in_a_private_checkout_asks_for_no_notes() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let wc = setup(&leep, &mock);
+    std::fs::write(wc.path().join("src/a.rs"), "a2\n").unwrap();
+    leep.ok(wc.path(), &["private", "on", "--note", "embargo"]);
+    let out = leep.ok(wc.path(), &["status"]);
+    assert!(out.contains("M src/a.rs"), "{out}");
+    assert!(!out.contains("notes on changed files"), "{out}");
+    let st = leep.json(wc.path(), &["status"]);
+    assert!(st.get("notes").is_none(), "{st}");
+    assert!(st.get("private").is_some(), "{st}");
+    assert!(note_calls(&mock).is_empty(), "{:?}", note_calls(&mock));
+
+    leep.ok(wc.path(), &["private", "off"]);
+    let out = leep.ok(wc.path(), &["status"]);
+    assert!(out.contains("notes on changed files"), "{out}");
+    assert_eq!(note_calls(&mock).len(), 1);
+}

@@ -95,8 +95,13 @@ const NOTES_WITHIN: Duration = Duration::from_secs(2);
 /// The open notes on the changed files, in one request. Best effort, like
 /// [`relation`]: offline, slow, failing or older servers give none. A
 /// server from before repeated `path` parameters refuses two or more (400),
-/// so it never answers for the first path alone.
-fn changed_notes(ctx: &Ctx, st: &Status) -> AskedNotes {
+/// so it never answers for the first path alone. A private checkout
+/// (`marked`) asks nothing: the request would name its changed files to
+/// the server, which is what the mark keeps there.
+fn changed_notes(ctx: &Ctx, st: &Status, marked: bool) -> AskedNotes {
+    if marked {
+        return notes_paths(std::iter::empty());
+    }
     let asked = notes_paths(st.entries.iter().map(|e| e.path.as_str()));
     let notes = if asked.paths.is_empty() {
         Vec::new()
@@ -323,7 +328,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     let bisect = crate::bisect::BisectState::load(&ctx.wc.root)?;
     let marked = crate::private::marked_root(&ctx.wc.root);
     let private = marked.as_deref().and_then(crate::private::Private::load);
-    let notes = changed_notes(ctx, &st);
+    let notes = changed_notes(ctx, &st, marked.is_some());
     if ctx.json {
         print_json(&Report {
             base: ctx.wc.state.base.map(|b| b.to_string()),

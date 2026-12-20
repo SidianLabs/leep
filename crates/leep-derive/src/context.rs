@@ -1099,10 +1099,12 @@ fn cover(t: &mut ContextText, p: &str) {
     t.paths.push(p.to_string());
 }
 
-/// Each other session once: a session that is a possible duplicate and
-/// also works on the pack's files is listed under `duplicates` only,
-/// taking the paths its in-flight item named when it has none (as one
-/// notice is, ADR 0096), so it is never charged to the budget twice.
+/// Each other session once, mostly: a session that is a possible duplicate
+/// and also works on the pack's files is listed under `duplicates`, taking
+/// the paths its in-flight item named when it has none (as one notice is,
+/// ADR 0096). Its in-flight item stays too when it is `same_file` or
+/// `claimed`: that says the session holds one of these files, which the
+/// duplicate row does not, and it stops a land of the file.
 fn merge_duplicates(
     in_flight: Vec<ContextWork>,
     duplicates: Vec<ContextWork>,
@@ -1116,7 +1118,7 @@ fn merge_duplicates(
             Some(id) if dup_ids.contains(&id) && w.notice.changeset.is_none() => {
                 let t = &w.notice.untrusted;
                 paths.insert(id, (t.path.clone(), t.other_path.clone()));
-                false
+                matches!(w.notice.level.as_str(), "same_file" | "claimed")
             }
             _ => true,
         })
