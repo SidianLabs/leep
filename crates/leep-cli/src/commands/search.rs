@@ -68,10 +68,12 @@ pub fn search_lines(resp: &SearchResponse) -> Vec<String> {
 pub fn run(r: &Remote, args: &SearchArgs) -> Result<i32> {
     let id = r.resolve_default(args.rev.as_deref())?;
     let client = r.client.clone().with_stale_ok(args.stale_ok);
-    let resp = match args.limit {
-        Some(n) if n > SEARCH_PAGE => client.search_all(&id, &args.query(), n as usize)?,
-        _ => client.search(&id, &args.query())?,
-    };
+    // Next to many agents the server may shed searches for a moment; a
+    // person waits a little, told so, rather than getting exit 3.
+    let resp = client.read_resending("searching", || match args.limit {
+        Some(n) if n > SEARCH_PAGE => client.search_all(&id, &args.query(), n as usize),
+        _ => client.search(&id, &args.query()),
+    })?;
     super::history::note_stale(resp.answered_at, resp.behind);
     if r.json {
         print_json(&resp)?;

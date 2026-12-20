@@ -149,12 +149,20 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 ctx.wc.save_state()?;
             }
             if !ctx.json {
-                // The head it was replayed onto, best effort.
-                let onto = (rebased && landed != base)
+                // The head it was replayed onto, and what the copy changes,
+                // best effort.
+                let copy = (rebased && landed != base)
                     .then(|| ctx.cache.changeset(&ctx.client, &landed).ok())
-                    .flatten()
+                    .flatten();
+                let onto = copy
+                    .as_ref()
                     .and_then(|info| info.changeset.parents.first().copied());
-                for line in landed_lines(landed, base, rebased, &target_ref, attempts, onto) {
+                let change = copy.as_ref().and_then(|c| {
+                    let orig = ctx.cache.changeset(&ctx.client, &base).ok()?;
+                    Some(copy_change(&orig.changeset, &c.changeset))
+                });
+                for line in landed_lines(landed, base, rebased, &target_ref, attempts, onto, change)
+                {
                     outln!("{line}");
                 }
                 if let Some(Ok(plan)) = &carried {
@@ -195,6 +203,19 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 message,
             });
             ctx.wc.save_state()?;
+            if !ctx.json && conflicts.is_empty() {
+                let known = ctx
+                    .wc
+                    .state
+                    .resolving
+                    .as_ref()
+                    .is_some_and(|r| r.message.is_some());
+                outln!(
+                    "{}",
+                    whole_stack_text(&resolving_names(ctx), onto, &target_ref, clean.len(), known)
+                );
+                return Ok(exit::CONFLICT);
+            }
             if !ctx.json {
                 outln!(
                     "Cannot land cleanly: {} conflict{} against {} on {target_ref}",
@@ -257,6 +278,33 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
     }
 }
 
+/// A conflict answer with no conflicting path: a changeset of the stack
+/// clashes with the head alone while the stack merges as a whole. The server
+/// lands no single copy of the top that would carry every member's change
+/// under its message; the author commits the whole stack's change instead.
+fn whole_stack_text(
+    replaced: &str,
+    onto: ChangesetId,
+    target_ref: &str,
+    files: usize,
+    message_known: bool,
+) -> String {
+    let commit = if message_known {
+        "`leep commit` (its message by default)"
+    } else {
+        "`leep commit -m MESSAGE`"
+    };
+    format!(
+        "Cannot land your stack one changeset at a time on {target_ref}: one of them clashes \
+         with {onto} on its own, though together they merge cleanly.\n\
+         Your working copy is now on {onto} with the stack's combined change applied ({}).\n\
+         Check it with `leep diff`, then run {commit} and `leep land` to land it as one \
+         changeset. The commit records that it replaces {replaced} (`leep.rebased_from`).",
+        plural(files, "file"),
+        onto = short(onto),
+    )
+}
+
 /// Landing nothing while files are uncommitted means the commit was
 /// forgotten. "Landed" would then be true of the base and false of the work.
 fn refuse_if_only_uncommitted(ctx: &Ctx, base: ChangesetId, target_ref: &str) -> Result<()> {
@@ -312,10 +360,19 @@ fn not_landing_line(st: &Status) -> String {
 /// the commit that follows would take the uncommitted files along. Nothing
 /// has landed, so leave everything as it is.
 fn conflict_while_dirty(st: &Status, conflicts: &[Conflict], target_ref: &str) -> CliError {
+    let what = if conflicts.is_empty() {
+        "a changeset of your stack clashes with it on its own, so the stack lands only as one \
+         changeset you commit"
+            .to_string()
+    } else {
+        format!(
+            "conflicts in {}",
+            named(conflicts.iter().map(|c| c.path.as_str()))
+        )
+    };
     CliError::conflict(format!(
-        "cannot land cleanly on {target_ref}: conflicts in {}. Nothing landed and no file was \
+        "cannot land cleanly on {target_ref}: {what}. Nothing landed and no file was \
          changed, because resolving them here would mix in your uncommitted changes ({})",
-        named(conflicts.iter().map(|c| c.path.as_str())),
         named(st.entries.iter().map(|e| e.path.as_str()))
     ))
     .with_hint(
@@ -360,10 +417,42 @@ fn not_carried_text(e: &CliError, base: ChangesetId, landed: ChangesetId) -> Str
     )
 }
 
+/// What a server's copy changes, next to what the original changed itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyChange {
+    /// Only paths the original changed: the change replayed as it was.
+    Same,
+    /// Nothing: the head already had it.
+    Empty,
+    /// Also these paths, which the original did not change: the copy holds
+    /// more than the original (an older server landed a whole stack as one
+    /// copy of its top).
+    More(Vec<String>),
+}
+
+pub(crate) fn copy_change(orig: &leep_core::Changeset, copy: &leep_core::Changeset) -> CopyChange {
+    if copy.changes.is_empty() {
+        return CopyChange::Empty;
+    }
+    let more: Vec<String> = copy
+        .changes
+        .keys()
+        .filter(|p| !orig.changes.contains_key(*p))
+        .map(|p| p.to_string())
+        .collect();
+    if more.is_empty() {
+        CopyChange::Same
+    } else {
+        CopyChange::More(more)
+    }
+}
+
 /// What a successful land says. A server-side rebase gives the copy a new
 /// id, and a second line says what the rebase did: replayed the change
 /// cleanly onto `onto`, the head it found, so the change is the reviewed
-/// one and the original's reviews count (the land policy judged it).
+/// one and the original's reviews count (the land policy judged it). That
+/// the change is unchanged is said only when `change` shows it: a copy that
+/// also changes other paths holds more than this changeset.
 fn landed_lines(
     landed: ChangesetId,
     base: ChangesetId,
@@ -371,6 +460,7 @@ fn landed_lines(
     target_ref: &str,
     attempts: u32,
     onto: Option<ChangesetId>,
+    change: Option<CopyChange>,
 ) -> Vec<String> {
     // The full id: scripts and agents pass it on (review requests, checks,
     // notes), and a short one can become ambiguous later.
@@ -384,13 +474,27 @@ fn landed_lines(
         if attempts == 1 { "" } else { "s" },
     )];
     if rebased && landed != base {
-        out.push(format!(
-            "rebased from {} onto {}: your changes are unchanged (a clean rebase by the \
-             server), so reviews of {} count",
-            short(base),
-            onto.map_or_else(|| format!("the head of {target_ref}"), short),
-            short(base)
-        ));
+        let onto = onto.map_or_else(|| format!("the head of {target_ref}"), short);
+        let (from, landed_short) = (short(base), short(landed));
+        out.push(match change {
+            Some(CopyChange::Same) => format!(
+                "rebased from {from} onto {onto}: your changes are unchanged (a clean rebase by \
+                 the server), so reviews of {from} count"
+            ),
+            Some(CopyChange::Empty) => format!(
+                "rebased from {from} onto {onto}: {onto} already had your changes, so the copy \
+                 changes nothing"
+            ),
+            Some(CopyChange::More(paths)) => format!(
+                "rebased from {from} onto {onto}: the copy also changes {} that {from} does not \
+                 (the server merged the changesets below {from} into it); check it with \
+                 `leep show {landed_short}`",
+                named(paths.iter().map(String::as_str))
+            ),
+            None => format!(
+                "rebased from {from} onto {onto} by the server; the land policy judged {from}"
+            ),
+        });
     }
     out
 }
@@ -1089,7 +1193,7 @@ mod tests {
         );
         let h = ChangesetId(Hash::of_blob(b"h"));
         assert_eq!(
-            landed_lines(a, b, true, "main", 1, Some(h)),
+            landed_lines(a, b, true, "main", 1, Some(h), Some(CopyChange::Same)),
             [
                 format!("Landed {a} on main (1 attempt)"),
                 format!(
@@ -1101,10 +1205,65 @@ mod tests {
                 )
             ]
         );
-        assert!(landed_lines(a, b, true, "main", 1, None)[1].contains("onto the head of main:"));
+        assert!(
+            landed_lines(a, b, true, "main", 1, None, Some(CopyChange::Same))[1]
+                .contains("onto the head of main:")
+        );
         assert_eq!(
-            landed_lines(a, a, false, "main", 2, None),
+            landed_lines(a, a, false, "main", 2, None, None),
             [format!("Landed {a} on main (2 attempts)")]
+        );
+    }
+
+    /// A copy that holds more than the original (an older server folded the
+    /// stack below into it) is never called unchanged, nor one whose change
+    /// was already there, nor one that could not be read.
+    #[test]
+    fn a_rebased_land_says_unchanged_only_when_the_copy_is_the_change() {
+        let (a, b, h) = (
+            ChangesetId(Hash::of_blob(b"a")),
+            ChangesetId(Hash::of_blob(b"b")),
+            ChangesetId(Hash::of_blob(b"h")),
+        );
+        let more = CopyChange::More(vec!["z.txt".into()]);
+        for change in [Some(more), Some(CopyChange::Empty), None] {
+            let lines = landed_lines(a, b, true, "rb", 1, Some(h), change.clone());
+            assert!(!lines[1].contains("unchanged"), "{change:?}: {lines:?}");
+        }
+        let more = landed_lines(
+            a,
+            b,
+            true,
+            "rb",
+            1,
+            Some(h),
+            Some(CopyChange::More(vec!["z.txt".into()])),
+        );
+        assert!(more[1].contains("also changes z.txt"), "{more:?}");
+        assert!(
+            more[1].contains(&format!("leep show {}", short(a))),
+            "{more:?}"
+        );
+
+        let cs = |paths: &[&str]| leep_core::Changeset {
+            parents: vec![],
+            author: "t".into(),
+            timestamp: 0,
+            message: "m".into(),
+            changes: paths
+                .iter()
+                .map(|p| (RepoPath::new(*p).unwrap(), leep_core::FileChange::Delete))
+                .collect(),
+            extra: Default::default(),
+        };
+        assert_eq!(
+            copy_change(&cs(&["r.txt"]), &cs(&["r.txt"])),
+            CopyChange::Same
+        );
+        assert_eq!(copy_change(&cs(&["r.txt"]), &cs(&[])), CopyChange::Empty);
+        assert_eq!(
+            copy_change(&cs(&["r.txt"]), &cs(&["z.txt"])),
+            CopyChange::More(vec!["z.txt".into()])
         );
     }
 

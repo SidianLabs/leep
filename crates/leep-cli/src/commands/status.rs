@@ -466,10 +466,27 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
         outln!(
             "unresolved conflicts: fix the markers, or `leep resolve PATH` once you have \
              chosen, or take one side whole with `leep resolve --ours PATH` (the `<<<<<<<` \
-             side) or `--theirs PATH` (the `>>>>>>>` side); `leep cat @ PATH` shows the other side"
+             side) or `--theirs PATH` (the `>>>>>>>` side); `leep cat {} PATH` shows the other side",
+            other_side(&ctx.wc.state)
         );
     }
     Ok(0)
+}
+
+/// The revision `leep cat` reads the other side of a conflict from. After
+/// `sync`, `land` or `stash apply` the base is the other side; during a
+/// merge it is the merged revision, during a cherry-pick the picked one, and
+/// during a revert the reverted one's parent, whose text the revert brings
+/// back. The base is your own side then.
+fn other_side(state: &crate::state::State) -> String {
+    if let Some(m) = &state.merge_in_progress {
+        return short(m.other);
+    }
+    match &state.pick_in_progress {
+        Some(p) if p.revert => format!("{}^", short(p.from)),
+        Some(p) => short(p.from),
+        None => "@".to_string(),
+    }
 }
 
 /// One line per change; a detected rename takes the place of its delete and
@@ -504,6 +521,34 @@ fn paint_letter(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{MergeState, PickState, State};
+
+    /// After a merge `@` is your own side; the hint names what was merged.
+    #[test]
+    fn the_other_side_of_a_conflict_is_what_is_being_merged_in() {
+        let id = ChangesetId(leep_core::Hash::of_blob(b"other"));
+        assert_eq!(other_side(&State::default()), "@");
+        let merging = State {
+            merge_in_progress: Some(MergeState {
+                other: id,
+                message: String::new(),
+                added: vec![],
+            }),
+            ..State::default()
+        };
+        assert_eq!(other_side(&merging), short(id));
+        let pick = |revert| State {
+            pick_in_progress: Some(PickState {
+                from: id,
+                message: String::new(),
+                revert,
+                added: vec![],
+            }),
+            ..State::default()
+        };
+        assert_eq!(other_side(&pick(false)), short(id));
+        assert_eq!(other_side(&pick(true)), format!("{}^", short(id)));
+    }
 
     #[test]
     fn notes_paths_stay_under_both_caps() {

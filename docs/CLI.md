@@ -1299,6 +1299,23 @@ prints `Landed ID on REF (N attempts)` and then `rebased from ORIGINAL onto
 HEAD: your changes are unchanged (a clean rebase by the server), so reviews
 of ORIGINAL count`: the copy's `leep.rebased_from` names the original, and
 the land policy judged the original, so its reviews count for the copy.
+It says "unchanged" only when the copy changes no path the original did not:
+a copy that changes nothing says the head already had the change, and one
+that changes more (from a server that landed a whole stack as one copy of
+its top) names the extra paths and asks for `leep show`.
+
+When one changeset of the stack clashes with the head on its own while the
+stack merges as a whole (for example after `leep rebase main` of a branch
+whose changes already landed on it), `leep land` exits 5 with
+`Cannot land your stack one changeset at a time`, puts the working copy on
+the head with the stack's combined change applied, and asks for one
+`leep commit` and `leep land`, as after a conflict. The server no longer
+lands such a stack as one copy of its top, which carried every member's
+change, other authors' included, under the top's message.
+
+`leep search` asked while the server sheds searches (503 with
+`Leep-Refused`) asks again up to 4 times within 30 s, saying so on stderr
+(`...; searching again in 1.3s`), before exiting 3.
 
 `leep review status` of a changeset whose verdicts carried from an origin
 says the same under that origin's `replaces ...; carried` line:

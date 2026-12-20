@@ -2510,16 +2510,24 @@ impl Repo {
                 }
                 RebaseResponse::Conflicts { .. } => {
                     let m = whole().await?;
-                    if m.conflicts.is_empty() {
-                        // A member clashes with `head` alone, but the stack
-                        // as a whole merges cleanly (`head` already has what
-                        // the stack ends with). Land the stack as one copy of
-                        // `cs`; an empty change is a legitimate copy.
+                    if m.conflicts.is_empty() && m.changes.is_empty() {
+                        // A member clashes with `head` alone, but `head`
+                        // already has everything the stack ends with (it
+                        // landed squashed, say). An empty copy of `cs` carries
+                        // nobody's change, so no member's message or author
+                        // is lost by it.
                         let squash = squashes.get(self, cs).await?;
                         let copy = self.rebased_copy(cs, head, m.changes, squash).await?;
                         return Ok(Ok(vec![(cs, copy)]));
                     }
-                    debug_assert!(!m.conflicts.is_empty());
+                    // A member clashes with `head` alone while the stack as a
+                    // whole merges cleanly. One copy of `cs` would carry every
+                    // member's change under `cs`'s message and author, and
+                    // drop the others' (a stack rebased locally onto another
+                    // ref holds that ref's changesets too). Answer the whole
+                    // stack as one change for the client to commit, under a
+                    // message its author chooses, as for a real conflict;
+                    // `conflicts` may then be empty.
                     return Ok(Err(LandResponse::Conflicts {
                         onto: head,
                         conflicts: m.conflicts,

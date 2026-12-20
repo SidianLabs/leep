@@ -57,6 +57,13 @@ pub struct RevertArgs {
     /// the commit with `leep commit --sign`.
     #[arg(long, env = "LEEP_SIGNING_KEY", value_name = "KEYFILE")]
     pub sign: Option<PathBuf>,
+    /// Model that made the revert, recorded as `agent.model` (as for
+    /// `commit`).
+    #[arg(long, env = "LEEP_AGENT_MODEL")]
+    pub agent_model: Option<String>,
+    /// Agent session of the revert, as for `commit`.
+    #[arg(long, env = "LEEP_AGENT_SESSION")]
+    pub agent_session: Option<String>,
 }
 
 pub fn cherry_pick(ctx: &mut Ctx, args: &CherryPickArgs) -> Result<i32> {
@@ -162,7 +169,11 @@ pub fn revert(ctx: &mut Ctx, args: &RevertArgs) -> Result<i32> {
         timestamp: snapshot::now_secs(),
         message: message.clone(),
         changes,
-        extra: BTreeMap::from([(EXTRA_REVERT_OF.to_string(), rev.to_string())]),
+        extra: {
+            let mut extra = super::commit::made_by(ctx, &args.agent_model, &args.agent_session);
+            extra.insert(EXTRA_REVERT_OF.to_string(), rev.to_string());
+            extra
+        },
     })?;
     let resp = ctx.client.rebase(&RebaseRequest {
         changeset: inverse,

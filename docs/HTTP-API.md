@@ -1671,6 +1671,10 @@ pub enum LandResponse {
     /// replayed onto `onto`. `conflicts` and `clean` describe the whole stack
     /// squashed into one change relative to `onto`: a client resolves the
     /// conflicts on top of `onto`, commits once, and lands again.
+    /// `conflicts` is empty when a changeset of the stack clashes with
+    /// `onto` alone but the stack merges as a whole: the server lands no
+    /// single copy carrying every member's change under one message, so
+    /// the client commits `clean` itself.
     Conflicts {
         onto: ChangesetId,
         conflicts: Vec<Conflict>,

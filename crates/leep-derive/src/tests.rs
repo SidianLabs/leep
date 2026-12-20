@@ -5657,3 +5657,74 @@ async fn a_stack_whose_squash_the_head_already_has_lands_without_a_conflict() {
     assert!(r.is_ancestor(h, landed).await.unwrap());
     assert_eq!(text(&r, landed, "r").await.as_deref(), Some("x\n"));
 }
+
+/// B1: `leep switch rb; leep rebase main; leep land`. `rb` holds `r1` and
+/// `r2`; `main` gained another author's `z` and `zz`. Rebased locally onto
+/// `main`, the stack under the new `r2` is `zz`, `r1'` and `r2'`, and `r1'`
+/// clashes with `rb` alone (both add `r.txt`) while the stack merges as a
+/// whole. The land must not put one copy of `r2'` on `rb` carrying `zz`'s
+/// change under `r2`'s message: it answers the whole stack's change for its
+/// author to commit, and `rb` does not move.
+#[tokio::test]
+async fn a_stack_rebased_onto_another_ref_is_not_folded_into_its_top() {
+    let r = repo();
+    let c0 = commit(&r, &[], &[("a", Some("a\n"))], "base").await;
+    r.land(c0, "main").await.unwrap();
+    let r1 = commit(&r, &[c0], &[("r.txt", Some("r1\n"))], "rb: r1").await;
+    let r2 = commit(&r, &[r1], &[("r.txt", Some("r1\nr2\n"))], "rb: r2").await;
+    r.land(r2, "rb").await.unwrap();
+    let z = commit(&r, &[c0], &[("z.txt", Some("z\n"))], "bob: z").await;
+    r.land(z, "main").await.unwrap();
+    let zz = commit(&r, &[z], &[("z.txt", Some("z\nzz\n"))], "bob: zz").await;
+    r.land(zz, "main").await.unwrap();
+    // `leep rebase main`: the server's rebase, one member at a time.
+    let RebaseResponse::Rebased { id: r1b } = r.rebase(r1, zz).await.unwrap() else {
+        panic!("r1 rebases onto main");
+    };
+    let RebaseResponse::Rebased { id: r2b } = r.rebase(r2, r1b).await.unwrap() else {
+        panic!("r2 rebases onto main");
+    };
+    // `zz` stays where main has it; only rb's own history is the floor.
+    let resp = r.land(r2b, "rb").await.unwrap();
+    let LandResponse::Conflicts {
+        onto,
+        conflicts,
+        clean,
+    } = resp
+    else {
+        panic!("expected the stack's change for its author, got {resp:?}")
+    };
+    assert_eq!(onto, r2, "against rb's head");
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert_eq!(
+        clean.keys().map(|p| p.as_str()).collect::<Vec<_>>(),
+        ["z.txt"],
+        "the stack's whole change against rb"
+    );
+    assert_eq!(
+        r.meta().get_ref("rb").await.unwrap(),
+        Some(r2),
+        "nothing landed under r2's message"
+    );
+}
+
+/// A stack whose members replay one by one still lands each as its own
+/// copy, with its own message, after the change above.
+#[tokio::test]
+async fn a_stale_stack_still_lands_member_by_member() {
+    let r = repo();
+    let c0 = commit(&r, &[], &[("s", Some("base\n"))], "base").await;
+    r.land(c0, "stack").await.unwrap();
+    let a1 = commit(&r, &[c0], &[("a1", Some("a1\n"))], "alice: a1").await;
+    let a2 = commit(&r, &[a1], &[("a2", Some("a2\n"))], "alice: a2").await;
+    let b = commit(&r, &[c0], &[("b", Some("b\n"))], "bob: b").await;
+    r.land(b, "stack").await.unwrap();
+    let LandResponse::Landed { landed, .. } = r.land(a2, "stack").await.unwrap() else {
+        panic!("expected land");
+    };
+    let top = r.get_changeset(landed).await.unwrap();
+    assert_eq!(top.message, "alice: a2");
+    let below = r.get_changeset(top.parents[0]).await.unwrap();
+    assert_eq!(below.message, "alice: a1");
+    assert_eq!(below.parents, [b]);
+}
