@@ -96,6 +96,9 @@ pub struct Client {
     /// request then fails with it as a user error instead of being sent
     /// without the headers the server's gateway needs.
     bad_extra_headers: Option<Arc<str>>,
+    /// When a request last failed to connect, cleared by any answer;
+    /// shared by clones. See [`Client::refused_lately`].
+    refused_at: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 /// The environment variable a client sends as `Leep-Notices` (ADR 0096):
@@ -141,6 +144,10 @@ pub fn parse_extra_headers(text: &str) -> Result<HeaderMap> {
 /// How long asking for notices alone may take: they are advisory, so a
 /// slow server costs them, not the command.
 pub const NOTICE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long after a refused connect the best-effort requests skip the
+/// server instead of asking again.
+const REFUSED_FOR: Duration = Duration::from_secs(30);
 
 /// `wait` as `GET /v1/events` takes it: seconds, to the millisecond.
 pub fn wait_param(wait: Duration) -> String {
@@ -496,6 +503,7 @@ impl Client {
             notices: Arc::default(),
             focus: Arc::default(),
             notices_asked: Arc::default(),
+            refused_at: Arc::default(),
             notice_level: std::env::var(NOTICE_LEVEL_ENV)
                 .ok()
                 .map(|v| v.trim().to_string())
@@ -681,6 +689,39 @@ impl Client {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether a request failed to connect in the last [`REFUSED_FOR`],
+    /// with no answer since. Best-effort requests (notes and notices that
+    /// only decorate a command's output) are then not sent: on Windows a
+    /// connect to a closed port takes about 2 s, so an offline `status`
+    /// would pay that for each of them.
+    pub fn refused_lately(&self) -> bool {
+        self.refused_at
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() < REFUSED_FOR)
+    }
+
+    /// The error for a best-effort request skipped by [`Self::refused_lately`].
+    fn skip_if_refused(&self) -> Result<()> {
+        if self.refused_lately() {
+            return Err(CliError::new(
+                ErrorKind::Unreachable,
+                format!("cannot reach {}: it refused a moment ago", self.base),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Note how a request ended, for [`Self::refused_lately`].
+    fn heard<T>(&self, r: &std::result::Result<T, reqwest::Error>) {
+        let mut at = self.refused_at.lock().unwrap();
+        match r {
+            Ok(_) => *at = None,
+            Err(e) if e.is_connect() => *at = Some(std::time::Instant::now()),
+            Err(_) => {}
+        }
+    }
+
     /// Whether this client asks for no notices (`LEEP_NOTICE_LEVEL=off`).
     pub fn notices_off(&self) -> bool {
         self.notice_level.as_deref() == Some("off")
@@ -729,7 +770,9 @@ impl Client {
         let (http, built) = req.build_split();
         let built = built.map_err(|e| CliError::user(format!("bad request: {e}")))?;
         self.guard(&built)?;
-        http.execute(built).map_err(|e| self.unreachable(e))
+        let r = http.execute(built);
+        self.heard(&r);
+        r.map_err(|e| self.unreachable(e))
     }
 
     fn send(&self, req: RequestBuilder) -> Result<Response> {
@@ -754,7 +797,9 @@ impl Client {
             } else {
                 None
             };
-            let resp = http.execute(current).map_err(|e| self.unreachable(e))?;
+            let r = http.execute(current);
+            self.heard(&r);
+            let resp = r.map_err(|e| self.unreachable(e))?;
             // The server's version and features ride on every answer (ADR 0120).
             crate::skew::observe(resp.headers());
             let status = resp.status();
@@ -1219,6 +1264,7 @@ impl Client {
     pub fn notices_now(&self) -> Result<NoticesResponse> {
         self.notices_asked
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.skip_if_refused()?;
         let req = self
             .http
             .get(self.url("/v1/notices"))
@@ -1299,6 +1345,7 @@ impl Client {
         judged: Option<&str>,
         within: Duration,
     ) -> Result<NotesResponse> {
+        self.skip_if_refused()?;
         let mut query: Vec<(&str, &str)> = paths.iter().map(|p| ("path", p.as_str())).collect();
         query.push(("limit", "100"));
         if let Some(j) = judged {
@@ -2250,10 +2297,44 @@ mod tests {
         assert!(failed);
     }
 
+    /// After a refused connect the best-effort requests are not sent, so an
+    /// offline `leep status` pays for one connect, not three (about 2 s
+    /// each on Windows). Any answer ends that.
+    #[test]
+    fn best_effort_requests_skip_a_server_that_refused() {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let c = Client::new(&format!("http://{addr}"));
+        assert!(!c.refused_lately());
+        assert!(c.get_ref("main").is_err());
+        assert!(c.refused_lately());
+        let (_, seen) = stub_on(
+            TcpListener::bind(addr).unwrap(),
+            &["HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"],
+        );
+        let notes = c.notes_on(&["a.rs".to_string()], None, Duration::from_secs(2));
+        assert!(notes.is_err());
+        assert!(c.clone().notices_now().is_err());
+        assert_eq!(seen.load(Ordering::SeqCst), 0);
+        // A request the command needs is still sent, and its answer ends
+        // the skip.
+        assert!(c.get_ref("main").is_err());
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert!(!c.refused_lately());
+        assert!(c.notices_now().is_err());
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
     /// Answers each connection with the next canned response (the last one
     /// repeats) and counts the requests it saw.
     fn stub(responses: &[&'static str]) -> (String, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        stub_on(TcpListener::bind("127.0.0.1:0").unwrap(), responses)
+    }
+
+    /// [`stub`] on `listener`.
+    fn stub_on(listener: TcpListener, responses: &[&'static str]) -> (String, Arc<AtomicUsize>) {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let seen = Arc::new(AtomicUsize::new(0));
         let count = seen.clone();
