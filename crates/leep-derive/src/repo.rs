@@ -71,6 +71,9 @@ struct CreateInputs {
     /// The `last_merge-v1` values of the first parent and of its first
     /// parent, when stored.
     last_merges: [Option<u64>; 2],
+    /// A parent's generation row read here that its own parents' rows
+    /// contradict ([`derived::generation::check_parent`]).
+    generation_refused: Option<Error>,
 }
 
 /// A repository: content-addressed blobs plus changeset metadata.
@@ -742,6 +745,10 @@ impl Default for CacheScale {
 }
 
 impl CacheScale {
+    pub(crate) fn new(total: usize) -> Self {
+        CacheScale { total }
+    }
+
     pub(crate) fn of(self, default: usize) -> usize {
         (default as u128 * self.total as u128 / DEFAULT_CACHE_BYTES as u128) as usize
     }
@@ -760,6 +767,14 @@ pub fn default_derive_jobs() -> usize {
 pub const MAX_DEFAULT_DERIVE_JOBS: usize = 8;
 
 impl Repo {
+    /// Whether this is a land batch's staged handle (`Staging::repo`),
+    /// whose writes reach the store only at the batch's flush. Only such a
+    /// handle has a node memo; `Staging::flush` makes the `squash-held-v1`
+    /// appends that a direct store makes in `store_changeset`.
+    pub(crate) fn is_staged(&self) -> bool {
+        self.node_memo.is_some()
+    }
+
     pub fn new(blobs: Arc<dyn BlobStore>, meta: Arc<dyn MetaStore>) -> Self {
         let coord = meta.coord_store();
         // A view of its own on the store under any view, so handles never
@@ -1159,6 +1174,23 @@ impl Repo {
         }
     }
 
+    /// A handle on the same stores and caches whose writes are held in
+    /// memory and read back (`dry_run`): what an operator's report runs
+    /// on, so a row or node it derives on the way stores nothing. The row
+    /// store under the view ([`Repo::row_meta`]) holds its writes with the
+    /// view's, so neither path reaches a store.
+    pub(crate) fn dry_run(&self) -> Self {
+        use crate::dry_run::{DryRunBlobs, DryRunMeta};
+        let meta = Arc::new(DryRunMeta::new(Arc::clone(&self.meta)));
+        let rows = Arc::new(DryRunMeta::sharing(Arc::clone(&self.rows), &meta));
+        Repo {
+            blobs: Arc::new(DryRunBlobs::new(Arc::clone(&self.blobs))),
+            meta,
+            rows,
+            ..self.clone()
+        }
+    }
+
     pub fn blobs(&self) -> &Arc<dyn BlobStore> {
         &self.blobs
     }
@@ -1244,7 +1276,7 @@ impl Repo {
                 _ => None,
             })
             .collect();
-        let pre = self.read_create_inputs(&cs, &contents, client_blobs).await;
+        let mut pre = self.read_create_inputs(&cs, &contents, client_blobs).await;
         for (i, p) in cs.parents.iter().enumerate() {
             let stored = match &pre.parents_stored {
                 Some(s) => s[i],
@@ -1253,6 +1285,11 @@ impl Repo {
             if !stored {
                 return Err(Error::Invalid(format!("unknown parent {p}")));
             }
+        }
+        // Before the contents are checked and the tree is built: a create
+        // on a parent whose generation row breaks its rule cannot succeed.
+        if let Some(e) = pre.generation_refused.take() {
+            return Err(e);
         }
         if !client_blobs {
             // A server-built changeset (a merge, a rebased copy) names
@@ -1336,6 +1373,9 @@ impl Repo {
             &scope,
             Box::pin(async {
                 Ok::<_, Error>(match lazy_depth {
+                    None if client_blobs => {
+                        crate::tree_ops::apply_changes_noting(self, base, &cs.changes).await?
+                    }
                     None => apply_changes(self, base, &cs.changes).await?,
                     Some(_) => {
                         let built = build_tree(self, Reads::Repo, base, &cs.changes).await?;
@@ -1355,8 +1395,14 @@ impl Repo {
                             // tree below it, and this one may be left from
                             // an interrupted write: store the tree after all.
                             lazy_depth = None;
+                            if client_blobs {
+                                crate::tree_ops::note_noop_modifies(base, &built);
+                            }
                             apply_changes(self, base, &cs.changes).await?
                         } else {
+                            if client_blobs {
+                                crate::tree_ops::note_noop_modifies(base, &built);
+                            }
                             let named = named_contents(&cs.changes);
                             if !named.is_empty() {
                                 self.blobs.flush_blobs(&named).await?;
@@ -1433,6 +1479,12 @@ impl Repo {
         if if_new.is_empty() {
             self.meta.put_changeset_with_derived(&cs, &rows).await?;
         } else {
+            // A land batch's staged handle appends at its flush, against
+            // the store; staged, the swap could not be atomic.
+            if !self.is_staged() {
+                let squashes = if_new.iter().map(|r| (id, r.clone())).collect();
+                self.append_squash_held(squashes).await?;
+            }
             self.meta
                 .put_changeset_with_derived_if_new(&cs, &rows, &if_new)
                 .await?;
@@ -1533,12 +1585,34 @@ impl Repo {
         };
         let none: &[Hash] = &[];
         let first_key: Vec<Hash> = first.map(|p| p.0).into_iter().collect();
+        // The parents of each parent whose generation row is read, in the
+        // same round trip, to check that row against them: a wrong one
+        // would go into this changeset's generation and every one after.
+        let grand: Vec<ChangesetId> = match &stored {
+            Ok(s) => {
+                let mut seen = HashSet::new();
+                cached
+                    .iter()
+                    .zip(s)
+                    .filter(|(g, _)| g.is_none())
+                    .filter_map(|(_, c)| c.as_ref())
+                    .flat_map(|c| c.parents.iter().copied())
+                    .filter(|g| self.cached_generation(*g).is_none() && seen.insert(*g))
+                    .collect()
+            }
+            Err(_) => Vec::new(),
+        };
+        let gen_keys: Vec<Hash> = uncached
+            .iter()
+            .copied()
+            .chain(grand.iter().map(|g| g.0))
+            .collect();
         let reads: [(&str, &[Hash]); 5] = [
             (
                 crate::gc::BLOB_CONDEMNED,
                 if client_blobs { &content_keys } else { none },
             ),
-            (Generation::NAME, &uncached),
+            (Generation::NAME, &gen_keys),
             (RootTree::NAME_STR, &first_key),
             (
                 Skiplist::NAME,
@@ -1580,18 +1654,44 @@ impl Repo {
             .into_iter()
             .map(|v| v.and_then(|v| derived::decode_u64(&v).ok()));
         let last_merges = [merges.next().flatten(), merges.next().flatten()];
-        let mut gens = gens.into_iter().flatten();
-        let parent_generations = cached
+        let mut gens = gens
+            .filter(|g| g.len() == gen_keys.len())
+            .unwrap_or_default()
             .into_iter()
-            .map(|g| {
-                g.or_else(|| {
-                    gens.next()
-                        .flatten()
-                        .and_then(|v| derived::decode_u64(&v).ok())
-                })
-            })
+            .map(|v| v.and_then(|v| derived::decode_u64(&v).ok()));
+        let read: Vec<bool> = cached.iter().map(Option::is_none).collect();
+        let parent_generations: Vec<Option<u64>> = cached
+            .into_iter()
+            .map(|g| g.or_else(|| gens.next().flatten()))
+            .collect();
+        let grand_gens: HashMap<ChangesetId, u64> = grand
+            .iter()
+            .zip(gens)
+            .filter_map(|(g, v)| Some((*g, v?)))
             .collect();
         let stored = stored.ok();
+        let mut generation_refused = None;
+        if let Some(s) = &stored {
+            for (((p, g), was_read), c) in
+                cs.parents.iter().zip(&parent_generations).zip(&read).zip(s)
+            {
+                let (Some(g), true, Some(c)) = (g, was_read, c) else {
+                    continue;
+                };
+                let gps: Vec<Option<u64>> = c
+                    .parents
+                    .iter()
+                    .map(|q| {
+                        self.cached_generation(*q)
+                            .or_else(|| grand_gens.get(q).copied())
+                    })
+                    .collect();
+                if let Err(e) = derived::generation::check_parent(*p, *g, &gps) {
+                    generation_refused = Some(e);
+                    break;
+                }
+            }
+        }
         let first_parent = stored.as_ref().and_then(|s| s.first().cloned().flatten());
         CreateInputs {
             first_parent,
@@ -1605,6 +1705,7 @@ impl Repo {
                 list.and_then(|v| Skiplist::decode_of(p, &v).ok())
                     .map(Arc::from)
             }),
+            generation_refused,
         }
     }
 

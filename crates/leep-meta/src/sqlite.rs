@@ -7,7 +7,7 @@ use leep_core::prefix::IdPrefix;
 use leep_core::review_request::{
     NewReviewRequest, ReviewRequest, ReviewRequestFilter, ReviewRequestState,
 };
-use leep_core::store::{guard_name, unix_now, GUARDED_KINDS};
+use leep_core::store::{check_derived_swaps, guard_name, unix_now, DerivedSwap, GUARDED_KINDS};
 use leep_core::{
     check_land_key, check_ref_chain, Changeset, ChangesetId, DeleteStep, DerivedRow, Hash, LandId,
     LandRecord, MetaStore, RefLogEntry, RefStep, RefUpdateContext, Result, WriteGuard,
@@ -1284,6 +1284,45 @@ impl MetaStore for SqliteMetaStore {
                 .map_err(storage)?,
         };
         Ok(done.rows_affected() == 1)
+    }
+
+    /// One `BEGIN IMMEDIATE` transaction, a statement per swap: the
+    /// database's write lock is taken first and held for the whole batch,
+    /// so the batch is one commit and atomic here, which the trait does not
+    /// promise. Other writers wait for it, up to the busy timeout.
+    async fn cas_derived_many(&self, kind: &str, swaps: &[DerivedSwap]) -> Result<Vec<bool>> {
+        check_derived_swaps(swaps)?;
+        if swaps.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self
+            .db_for("cas_derived_many")
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let mut won = Vec::with_capacity(swaps.len());
+        for s in swaps {
+            let done = match &s.expected {
+                Some(old) => sqlx::query("UPDATE derived SET value = ? WHERE kind = ? AND key = ? AND value = ?")
+                    .bind(s.new.as_ref())
+                    .bind(kind)
+                    .bind(s.key.as_bytes().as_slice())
+                    .bind(old.as_ref())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?,
+                None => sqlx::query("INSERT INTO derived (kind, key, value) VALUES (?, ?, ?) ON CONFLICT (kind, key) DO NOTHING")
+                    .bind(kind)
+                    .bind(s.key.as_bytes().as_slice())
+                    .bind(s.new.as_ref())
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(storage)?,
+            };
+            won.push(done.rows_affected() == 1);
+        }
+        tx.commit().await.map_err(storage)?;
+        Ok(won)
     }
 
     /// One transaction: the rows of every listed kind, then the changesets,

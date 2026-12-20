@@ -21,6 +21,7 @@ use tracing_subscriber::EnvFilter;
 
 mod backup_cli;
 mod index_reviews_cli;
+mod index_squash_holds_cli;
 mod repack_cli;
 mod repair;
 mod sweep_cli;
@@ -1057,6 +1058,14 @@ enum Cmd {
     /// feature and guard as before this run); 2 could not run. After 1 or 2:
     /// run it again, or --undo.
     IndexReviews(index_reviews_cli::IndexReviewsArgs),
+    /// Give every stored squash its `squash-held-v1` entries, so merges
+    /// find a squash from the side that holds what it squashed (ADR 0129;
+    /// uses --meta and --blobs). Once, after every server is upgraded; safe
+    /// beside servers of this version, and safe to repeat. A squash an
+    /// older server stores later lacks its entries, which `verify` reports;
+    /// run it again then. Exit status 0 done; 2 could not run (run it
+    /// again). --undo stops merges reading the rows.
+    IndexSquashHolds(index_squash_holds_cli::IndexSquashHoldsArgs),
 }
 
 #[derive(Subcommand, Clone, Copy)]
@@ -1496,6 +1505,13 @@ async fn run_gc(
                 r.kept_tree_nodes_missing
             );
         }
+        if r.roots_computed > 0 {
+            outln!(
+                "root trees computed (no stored row): {} (`repair rederive --kind root_tree \
+                 --missing` stores them)",
+                r.roots_computed
+            );
+        }
         outln!("blobs scanned: {}", r.blobs_scanned);
         outln!("{verb}: {} blobs, {} bytes", r.condemned, r.condemned_bytes);
         outln!("already condemned: {}", r.already_condemned);
@@ -1522,6 +1538,12 @@ async fn run_gc(
     if let Some(r) = collect {
         let verb = if dry { "would delete" } else { "deleted" };
         outln!("collect: condemnations examined: {}", r.condemned);
+        if r.roots_computed > 0 {
+            outln!(
+                "collect: root trees computed (no stored row): {}",
+                r.roots_computed
+            );
+        }
         outln!("collect: newer than fence, left alone: {}", r.fence_pending);
         outln!("collect: rescued by upload claim: {}", r.rescued_by_claim);
         outln!("collect: rescued by reference: {}", r.rescued_by_reference);
@@ -1804,7 +1826,7 @@ async fn run_unreachable_report(
     outln!("rebased-origin links: {}", r.rebased_links);
     if r.bad_origin_rows > 0 {
         outln!(
-            "rebased-origin rows that do not decode (each ends its chain; see verify): {}",
+            "rebased-origin rows in the store that do not decode (see verify): {}",
             r.bad_origin_rows
         );
     }
@@ -2033,7 +2055,8 @@ fn run_command(cmd: Cmd) -> anyhow::Result<()> {
         | Cmd::Restore(_)
         | Cmd::BackupVerify(_)
         | Cmd::UpgradeIndex(_)
-        | Cmd::IndexReviews(_) => {
+        | Cmd::IndexReviews(_)
+        | Cmd::IndexSquashHolds(_) => {
             unreachable!("handled in main")
         }
         Cmd::GenSigningKey { file } => {
@@ -2296,7 +2319,8 @@ fn check_settings(args: &Args) -> anyhow::Result<()> {
             | Cmd::Repair(_)
             | Cmd::Backup(_)
             | Cmd::UpgradeIndex(_)
-            | Cmd::IndexReviews(_),
+            | Cmd::IndexReviews(_)
+            | Cmd::IndexSquashHolds(_),
         ) => true,
     };
     let meta = args.default_stores.meta && !std::path::Path::new("./leep-data/meta.db").exists();
@@ -2384,6 +2408,7 @@ async fn run() -> anyhow::Result<()> {
                 | Cmd::BackupVerify(_)
                 | Cmd::UpgradeIndex(_)
                 | Cmd::IndexReviews(_)
+                | Cmd::IndexSquashHolds(_)
         )
     ) {
         (
@@ -2442,6 +2467,7 @@ async fn run() -> anyhow::Result<()> {
                     | Cmd::Backup(_)
                     | Cmd::UpgradeIndex(_)
                     | Cmd::IndexReviews(_)
+                    | Cmd::IndexSquashHolds(_)
             )
         ) {
             eprintln!("error: {e:#}");
@@ -2677,6 +2703,9 @@ async fn run() -> anyhow::Result<()> {
         }
         Some(Cmd::IndexReviews(a)) => std::process::exit(
             index_reviews_cli::run_index_reviews(&args.meta, &args.blobs, a).await,
+        ),
+        Some(Cmd::IndexSquashHolds(a)) => std::process::exit(
+            index_squash_holds_cli::run_index_squash_holds(&args.meta, &args.blobs, a).await,
         ),
         Some(cmd) => return run_command(cmd),
         None => {}

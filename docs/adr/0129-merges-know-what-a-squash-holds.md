@@ -3,8 +3,9 @@ Status: Proposed
 Date: 2026-12-17
 
 Would amend [0071](0071-criss-cross-merges-check-every-base.md); the sentences
-that change are under "What changes in ADR 0071". The first part, the row and
-the claim, is built; merges do not read the rows yet ("What is built", below).
+that change are under "What changes in ADR 0071". Both parts are built
+("What is built", below); merges count the rows once a store's
+`squash-held-complete-v1` marker is set (the amendment of 2026-12-19).
 
 ## Context
 `leep land --squash` lands a review ref's tip T as one new changeset S. S has
@@ -78,7 +79,9 @@ stay what they were.
 
 - **No merge of S can exist before its row.** A merge names S as a parent, so S
   was stored first, and its row with it.
-- **No row comes later.** There is no backfill.
+- **No row comes later.** There is no backfill of `squash-of-v1`. Rows
+  count in merges from the moment the marker is set, once per store, as an
+  upgrade changes merges once.
 - **T may be gone.** The bases are worked out from the row alone, never from
   whether T still exists. An id in the row counts only if the other side's
   history holds it, and then it exists, because a history is kept whole. A
@@ -96,19 +99,17 @@ and restore carry it, and verify reports a row that does not decode. A missing
 row cannot be told from a squash that never had one.
 
 ## What is built
-The first part, on its own, changes no merge:
-- the `squash-of-v1` row, its encoding and the `squash_of=T` claim on
-  `POST /v1/changesets`, checked as above; the answer's `squash_of` field;
-- `leep land --squash` sending the claim, and saying on stderr when the
-  server did not keep it;
-- the copy's row in a land, in the single and the batch store write, on
-  SQLite, Postgres and the memory store;
-- the registrations under "Consequences", and `verify`'s checks of a row.
+- The first part: the `squash-of-v1` row, its encoding and the `squash_of=T`
+  claim on `POST /v1/changesets`, checked as above; the answer's
+  `squash_of` field; `leep land --squash` sending the claim, and saying on
+  stderr when the server did not keep it; the copy's row in a land, in the
+  single and the batch store write, on SQLite, Postgres and the memory
+  store; the registrations under "Consequences", and `verify`'s checks.
+- The second part: `merge_bases` counting the rows, as "How `merge_bases`
+  gets there" says; the `squash-held-v1` row, its marker and
+  `index-squash-holds` (the amendment of 2026-12-19).
 
-Not built: `merge_bases` reading the rows, the limit of its walk and the
-refusal past it, the amendment of ADR 0071, the measurement, the row keyed by
-the held changeset, and the mirror's use of the row. Until the second part,
-the rows are written and kept and nothing reads them but `verify`.
+Not built: the mirror's use of the row.
 
 ## What changes in ADR 0071
 - "`Repo::merge_bases(a, b)` returns every best common ancestor, `merge_base`'s
@@ -117,9 +118,9 @@ the rows are written and kept and nothing reads them but `verify`.
   squash row applies, `merge_base`'s answer is first."
 - "It costs nothing extra in the common case: if one side has no ancestor below
   `merge_base` that `merge_base` lacks (`side_is_clear`, up to 10,000
-  changesets per side), that base is the only one." gets in front: "The rows of
-  the changesets that only one side holds are read first. Only if none applies
-  is the shortcut tried:"
+  changesets per side), that base is the only one." gets the addition: "Then
+  the walk of that side is all it holds alone, and the rows of what it
+  walked, both ways, give the bases squashes add."
 - "The merge is made against the first base exactly as before." becomes: "The
   merge is made against the first base."
 - "The API shape is unchanged; `GET /v1/merge-base` still answers one base."
@@ -131,19 +132,57 @@ The amendment of 2026-12-13 (a virtual base) applies to the new bases
 unchanged.
 
 ## How `merge_bases` gets there
-- The shortcut answers P in exactly the stacked case. It tests the shorter
-  side, and the squash is on the other one. So the rows are read before it.
-- T does not become an extra start of the paint-down walk. The ids in the rows
-  are compared with the set that only the other side holds, so the walk's
-  order, which needs parents to rank below their children, is not touched. The
-  prototype (`review/derive-squash-link-prototype`) works this way.
-- The prototype drops a base only if it is behind another in the recorded
-  history. Squashes inside T's history need the second half of the rule, which
-  has not been tried.
-- **Open:** every merge now lists both one-sided sets, where the shortcut
-  walked only the shorter one. The prototype asks `is_ancestor` for each
-  changeset. What this costs on a long trunk is not known, and the real code
-  needs batched reads.
+1. `merge_base`'s answer B. If it is one of the sides, it is the only base.
+2. If the store's marker is not set, the merge is the one of before: the
+   shortcut, else the paint-down walk.
+3. The shortcut, shorter side first: if the walk of one side t (up to 10,000
+   changesets) shows nothing behind B that B lacks, the walked set W is all
+   that t holds and the other side o does not. B is then the only common
+   head, and the extras come from W alone:
+   - the `squash-of-v1` rows of W's ids: an id x such a row names counts if
+     o holds it and t does not (two ancestry tests);
+   - the `squash-held-v1` rows of W's ids: x in W counts if one of the
+     squashes its row names, whose own row does name x, is held by o and
+     not by t.
+4. Neither side clear: the paint-down walk of both, as before, with no
+   limit; its two one-sided sets are complete, and the `squash-of-v1` rows
+   of each, matched against the other set, give the extras.
+5. Of B, the other common heads and the extras, those behind another are
+   dropped: in its history (asked only of a newer one), or named by a
+   squash in its history. The squashes that name a candidate come from its
+   `squash-held-v1` row, so a squash anywhere behind another base is seen,
+   not only one among the bases. This applies to the common heads of step
+   4 too, with or without extras. At least one base is always kept.
+
+**Why one side is enough.** An extra is a pair: a squash S that one side
+alone holds, and an x in S's row that the other side alone holds. In step
+3, either S is on t's side, then S is in W and its row is read, or x is,
+then x is in W and its reverse row names S. A pair with neither in W would
+need both on o's side, which the rule excludes. The reverse row is
+complete for every squash stored after the marker (written before S) and
+for every one before it (`index-squash-holds` adds them before it sets the
+marker); an entry for a squash that was never stored or was swept is
+skipped by the check of S's own row.
+
+**What it costs.** A merge of a short branch far behind the trunk reads
+what it read before, the marker, and one batched read each of the branch's
+`squash-of-v1` and `squash-held-v1` rows (`merge_far_behind_budget`: 22 calls
+before, 25 now). The trunk is never walked for the rows. The ids the rows
+name are checked for being stored, and their generations and skiplists
+read, in batches of 256; each then costs one ancestry test against the
+other side, and one against B if it does not rank above B. Step 5 tests
+each candidate only against the bases kept so far, which are few, and
+"behind" is transitive for true rows, so that is enough. Its ancestry tests
+ride skiplists already read. A branch stacked on the tip of a review ref of
+999 changesets, merging the trunk that took its squash, has 999 extras and
+makes 37 metadata calls (`merge_over_squash_budget`; 9,896 when every test
+read its own skiplists).
+
+**Collected changesets.** An id a row names, or a squash a reverse row
+names, that is no longer stored is in no stored history, since a history is
+kept whole, so it adds nothing and is never asked for its generation. The
+answer is the same on a new process as on one that remembers the
+generations of collected changesets.
 
 ## Alternatives
 - **The row written at land.** The first version of this ADR. A merge of S
@@ -186,11 +225,11 @@ unchanged.
   T never left the server, unless the review branch was imported with it,
   and then the same checks apply.
 - **Finding the squash that holds a changeset** (a land that replays work
-  built on a squashed ref's commits) needs a row keyed by the held
-  changeset, not anything more on this one. That kind is a pure function of
-  the `squash-of-v1` rows, so it can be built for every existing row when it
-  is added and need not be written in S's store write: no merge base depends
-  on it, and building it later gives the same rows.
+  built on a squashed ref's commits, and merges, so that they need not walk
+  both sides) needs a row keyed by the held changeset, not anything more on
+  this one. That kind, `squash-held-v1`, is a pure function of the
+  `squash-of-v1` rows; the amendment of 2026-12-19 below says when it is
+  written and why no merge base depends on whether it is complete.
 - **A row left by a deleted changeset.** A sweep from before this kind
   existed deletes S and leaves its row. If S is stored again without a claim,
   nothing replaces the row, so S has a row although this write made no
@@ -217,9 +256,6 @@ unchanged.
 - Where the stacked branch merged the trunk before S landed, there can still be
   two bases. ADR 0071's rules apply then, and a file that both branches edited
   can still conflict.
-- A branch that is further behind the trunk than the limit has to merge in
-  steps, even if it holds no squash: the server cannot know that without the
-  walk.
 - The git mirror's `landed_elsewhere` could read the same row to see that a
   squashed review ref has landed. Today the mirror closes the pull request of
   such a ref as "deleted without landing".
@@ -227,7 +263,8 @@ unchanged.
   sweep takes the row with its changeset; a `KindInfo` in `integrity/kinds.rs`,
   an attestation like `created-by-v1`, neither rederived nor dropped
   (`Rederive::No`, `DropPolicy::Refused`); a row in `docs/FORMATS.md` beside
-  `rebased-origin-v1`.
+  `rebased-origin-v1`. `squash-held-v1` and its marker are registered the same
+  way, but not in `PER_CHANGESET_KINDS` (the amendment below).
 
 ## Compatibility
 - An old client sends no claim. An old server ignores the parameter and stores
@@ -272,10 +309,93 @@ on a long trunk.
   tip, a squash inside a squash, and three stacked branches landed in order.
 - Test that a changeset stored without a claim never gets a row, in a create
   and in a land batch.
-- Measure merges on a trunk of 10,000 squashes and set the limit of the walk.
-- Find out whether the refusal at the limit can be kept to merges where a
-  squash row could apply, so that a branch far behind with no squash in play
-  still merges as today.
+- Measure merges on a trunk of 10,000 squashes. A merge reads no row of the
+  trunk's squashes unless neither side is clear; then it reads the rows of
+  both one-sided sets, which the walk of before listed anyway.
+
+## Amendment (2026-12-19): the row keyed by the held changeset
+**Why.** With `squash-of-v1` rows alone, a merge has to know every
+changeset only one side holds, on both sides, where `merge_base`'s shortcut
+walked only the shorter side. A trunk far ahead of a branch then costs a
+walk of the trunk's whole one-sided set on every merge; the first version
+of the second part did that, and refused merges past 100,000 changesets.
+The reverse row lets a merge walk one side only, and also finds a squash
+behind a base, which the forward rows of the bases do not.
+
+**The row.** `squash-held-v1`, keyed by a changeset x that some squash holds,
+value `SquashHeld { squashes }`: every squash whose `squash-of-v1` row names
+x, sorted by id, without repeats (`docs/FORMATS.md`).
+
+**When it is written.** Before S's own store write, for a claim and for a
+land's copy of S (in a land batch, in the staging flush, before the batch's
+one store write), a compare-and-swap of each held id's row that lacks S:
+one batched read of the rows first, then the swaps in batches of 256, one
+`MetaStore::cas_derived_many` call each, one at a time. Each swap in a
+batch is atomic on its own row, and the call says which ones took, so only
+the rows that lost are read again, in one batched read, and swapped again
+in the next round. A write that fails after its appends leaves entries
+naming a squash that is not stored; a land retried makes the same copy, so
+the entry becomes true. An entry is never removed. A row whose swap lost
+in 64 rounds in a row fails the write with a conflict rather than spin.
+The cost is on the write path: a squash of the most a row holds, 1,000
+changesets, makes 4 batched reads and 4 batched swaps in its create, and
+the same in a land batch's flush, on the land lane, against the 2 of a
+squash of a short review ref. Before the batched swap it made one swap per
+held id, 4 at a time: about 250 round trips more for such a land on
+Postgres. On Postgres a batch is one statement: the rows swapped from a
+value are locked in key order first, then the rows swapped from none are
+inserted in key order, so two batches of swaps sharing rows wait for each
+other instead of deadlocking. No other batched write takes `squash-held-v1`
+rows; were one to deadlock with a batch, the batch wrote nothing and
+answers every swap lost, and the round is tried again. On SQLite it is one
+`BEGIN IMMEDIATE` transaction.
+
+**A row that does not decode** is replaced, by the next append to it, with
+a row naming only the squash appended. Its other entries are lost until
+`index-squash-holds` runs again, which rebuilds them from the
+`squash-of-v1` rows; the server logs a warning and counts
+`leep_squash_held_undecodable_total` when it replaces one, and `verify
+--full` reports each lost entry as `missing_squash_held`.
+
+**Stale entries.** An entry naming a squash whose `squash-of-v1` row is
+missing, or does not name the key, is stale. A reader checks the squash's
+row before it counts the entry, so a stale entry costs a read and changes no
+answer. `verify` counts it as skipped, never as damage. That includes an
+entry naming a live squash whose row does not name the key: no writer makes
+one, readers ignore it, and nothing rewrites entries one by one, so it is
+counted rather than reported. Rows decode as every postcard row of the
+store does, ignoring bytes after the value.
+
+**GC.** The sweep does not delete `squash-held-v1` rows, neither with S nor
+with x. Deleting the row with S would need a read-modify-write of every row
+S names inside the sweep, for no gain over the stale rule. Deleting it with
+x is wrong: S can outlive x (T may be gone, above), and if x is stored again
+later, by a push of the same content, its row must still name S, or merges
+would answer differently for the same history. What stays is at most one
+entry per id a swept squash held.
+
+**The marker.** `leep-server index-squash-holds` adds the entries for every
+existing `squash-of-v1` row, in pages, then sets `squash-held-complete-v1`.
+Running it again adds nothing and rewrites a row that does not decode or is
+out of order. `--undo` takes the marker away. The marker is the switch:
+until it is set no squash row counts in a merge, and merges are the merges
+of before, at the same cost; after it, both rows count. A merge made
+before the marker and judged after it is judged by the bases that count
+then, as after any upgrade that changes merges (Compatibility); making
+the merge again settles it.
+
+**Older servers.** A server of the first part alone writes `squash-of-v1`
+rows without entries, and one older still writes neither. Neither can do
+harm before the marker: no squash row counts then. After it, a squash
+stored by such a server has a row without entries: `verify --full` reports
+`missing_squash_held`, and `index-squash-holds` run again repairs it. That
+is why the marker waits until every server of the store writes the
+entries.
+
+**Land is unchanged.** `land` compares the review ref's base with
+`merge_base` only to check the base it expects; it reads no squash rows and
+no reverse rows. Only merges (`POST /v1/merge` and other server merges,
+review rules on merges and the path-scope check) use `merge_bases`.
 
 ## Related
 A private review ref, readable by named identities only, has been suggested. A

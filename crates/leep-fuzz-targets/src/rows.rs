@@ -1,4 +1,5 @@
-//! Derived-data row decoders: code search rows, GC rows and skiplists.
+//! Derived-data row decoders: code search rows, GC rows, skiplists and
+//! squash rows.
 
 use leep_derive::derived::{SkipEntry, Skiplist};
 use leep_derive::gc;
@@ -285,5 +286,39 @@ pub fn derived_segment(data: &[u8]) {
         assert!(values
             .iter()
             .any(|(k, c, w)| *k == key && *c == col && equal.sealed_as(w, &v)));
+    }
+}
+
+/// `squash-of-v1` and `squash-held-v1` rows (ADR 0129), by the first byte:
+/// a row that decodes encodes back to a row that decodes to itself, and an
+/// ordered `squash-held-v1` list stays ordered when a squash is added.
+pub fn squash_rows(data: &[u8]) {
+    use leep_core::squash_of::{SquashHeld, SquashOf};
+    let Some((&k, value)) = data.split_first() else {
+        return;
+    };
+    if k % 2 == 0 {
+        if let Ok(row) = SquashOf::decode(value) {
+            assert_eq!(SquashOf::decode(&row.encode()).unwrap(), row);
+        }
+        return;
+    }
+    let Ok(row) = SquashHeld::decode(value) else {
+        return;
+    };
+    assert_eq!(SquashHeld::decode(&row.encode()).unwrap(), row);
+    if !row.is_ordered() {
+        return;
+    }
+    for id in row.squashes.iter().take(4) {
+        assert!(
+            row.with(*id).is_none(),
+            "a listed squash is not added again"
+        );
+    }
+    let new = leep_core::ChangesetId(leep_core::Hash::of_blob(value));
+    if let Some(more) = row.with(new) {
+        assert!(more.is_ordered());
+        assert_eq!(more.squashes.len(), row.squashes.len() + 1);
     }
 }

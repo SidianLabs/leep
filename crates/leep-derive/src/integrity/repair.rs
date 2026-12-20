@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use leep_core::review_index::REVIEW_INDEX_KIND;
 use leep_core::{Changeset, ChangesetId, DeleteStep, Error, Hash, Result};
 use serde::Serialize;
 
@@ -20,11 +20,12 @@ use super::kinds::{self, DropPolicy, KindClass};
 use super::problems::{damage_of, recoverable, Damage, Problem, ProblemLog, Progress, Ticker};
 use super::rows::{derive_kind, expected_blob_row, prepare, recompute, RowScan, PAGE};
 use super::shadow::{ShadowBlobs, ShadowMeta};
+use super::tree_rows::{self, OrderedTreeRows};
 use super::walk::{plan, Unreadable};
 use crate::derived::history_pack::same_part;
 use crate::derived::wavefront::{self, Dag, Preparer, Wave, Window, OUTSIDE};
 use crate::derived::{DerivedKind, HistoryTree};
-use crate::search::index::{same_keyframe, TreeRowMemo};
+use crate::search::index::same_keyframe;
 use crate::search::trigram::SATURATED_ROW;
 use crate::search::{
     BLOB_KEYFRAME_KIND as BLOB_KEYFRAMES, BLOB_KIND as BLOB_TRIGRAMS,
@@ -79,6 +80,10 @@ pub struct RederiveKindReport {
     /// in the search window, else left alone, as `verify` does.
     #[serde(default)]
     pub stale_patches: u64,
+    /// Tree filter rows only: roots whose rows could not be recomputed in
+    /// history order, left to the key-order scan.
+    #[serde(default)]
+    pub roots_left_to_key_order: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -128,6 +133,9 @@ struct Rederive<'a> {
     unreadable: u64,
     /// The search window, for filter patches on a keyframe no longer stored.
     live: super::LazyLive,
+    /// Every readable changeset's root, parents first: the order tree
+    /// filter rows are checked in ([`OrderedTreeRows`]).
+    tree_roots: Option<Arc<Vec<(ChangesetId, Hash)>>>,
 }
 
 /// Recompute derived rows and write the ones that are missing or wrong.
@@ -193,6 +201,7 @@ async fn rederive_leased(
         visited: 0,
         unreadable: 0,
         live: super::LazyLive::default(),
+        tree_roots: None,
     };
     let mut notes = Vec::new();
     let verb = if opts.dry_run {
@@ -384,71 +393,171 @@ impl Rederive<'_> {
         Ok(())
     }
 
-    /// Rows are compared by the filter they stand for (ADR 0094); one that
-    /// differs is rewritten whole.
-    async fn tree_trigrams(&mut self, kind: &'static str) -> Result<()> {
+    /// Every readable changeset's root tree, parents first, read once for
+    /// both kinds of tree rows. A changeset whose root cannot be read is
+    /// left out: its nodes' rows are the key-order scan's.
+    async fn roots_in_history_order(&mut self) -> Result<Arc<Vec<(ChangesetId, Hash)>>> {
+        if let Some(roots) = &self.tree_roots {
+            return Ok(roots.clone());
+        }
+        /// Unreadable changesets are the per-changeset pass's to report.
+        struct Ignore;
+        #[async_trait]
+        impl Unreadable for Ignore {
+            async fn broken(
+                &mut self,
+                _: ChangesetId,
+                _: Option<ChangesetId>,
+                _: Damage,
+                _: String,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
         let meta = self.real.meta().clone();
-        let mut scan = RowScan::of(self.real, kind, true, 0).await?;
-        let mut memo = TreeRowMemo::new();
-        while let Some(page) = scan.next(&*meta).await? {
-            for (key, value) in page {
-                self.report(kind).examined += 1;
-                // Keyed by a tree, not a changeset: a node the caches lost
-                // is derived only if the climb through the caches finds a
-                // holder; else the row is counted as skipped.
-                let recompute = self.compute.recompute_tree_row(key, &mut memo);
-                let expected = match Repo::under_no_changeset(recompute).await {
-                    Ok(v) => v,
-                    Err(e) if recoverable(&e) => {
-                        self.report(kind).skipped += 1;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-                self.clear_shadow();
-                let same = if kind == TREE_KEYFRAMES {
-                    same_keyframe(&value, &expected)
-                } else {
-                    match self.real.same_filter_unless_gone(&value, &expected).await? {
-                        Some(same) => same,
-                        // As `verify`: wrong only where a search may still
-                        // want it.
-                        None => {
-                            self.report(kind).stale_patches += 1;
-                            if !self.live.live(self.real, &key).await? {
-                                self.report(kind).skipped += 1;
-                                continue;
-                            }
-                            false
-                        }
-                    }
-                };
-                if same {
-                    self.report(kind).matched += 1;
-                } else if kind == TREE_KEYFRAMES && expected[..] == [SATURATED_ROW] {
-                    // A keyframe is always whole, and this tree's filter is
-                    // saturated: no keyframe is right. The patches on it no
-                    // longer match their trees and are rewritten whole by
-                    // the tree-trigrams-v2 pass that follows.
-                    self.report(kind).failed += 1;
-                    self.log.push(
-                        Problem::new(
-                            "derived",
-                            "rederive_failed",
-                            format!(
-                                "the {kind} row of {key} is wrong, and its tree's filter is \
-                                 saturated, which a keyframe cannot hold; it was left as it is"
-                            ),
-                        )
-                        .kind(kind)
-                        .key(&key),
-                    );
-                } else {
-                    self.report(kind).overwritten += 1;
-                    self.write(kind, &key, expected).await?;
-                }
+        let mut starts = Vec::new();
+        let mut after = None;
+        loop {
+            let page = meta.list_changesets(after, PAGE).await?;
+            let Some(last) = page.last().copied() else {
+                break;
+            };
+            after = Some(last);
+            starts.extend(page);
+        }
+        let dag = plan(&*meta, &starts, &mut Ignore).await?;
+        let mut roots = Vec::with_capacity(dag.len());
+        for i in 0..dag.len() {
+            let id = dag.id(i);
+            match Repo::under(&[id], Box::pin(self.compute.root_tree(id))).await {
+                Ok(root) => roots.push((id, root)),
+                Err(e) if recoverable(&e) => {}
+                Err(e) => return Err(e),
             }
             self.tick();
+        }
+        let roots = Arc::new(roots);
+        self.tree_roots = Some(roots.clone());
+        Ok(roots)
+    }
+
+    /// Rows are compared by the filter they stand for (ADR 0094); one that
+    /// differs is rewritten whole. The rows of the trees changesets reach
+    /// are compared root by root in history order first, each node once
+    /// ([`OrderedTreeRows`]); the key-order scan does the rest.
+    async fn tree_trigrams(&mut self, kind: &'static str) -> Result<()> {
+        let meta = self.real.meta().clone();
+        let mut ordered = OrderedTreeRows::new(&self.compute);
+        if tree_rows::passes().0 {
+            let roots = self.roots_in_history_order().await?;
+            for chunk in roots.chunks(PAGE) {
+                // Rows derive from a root down: a root with no row of
+                // either kind has none below it worth a walk.
+                let hashes: Vec<Hash> = chunk.iter().map(|(_, root)| *root).collect();
+                let keyframes = meta.get_derived_many(TREE_KEYFRAMES, &hashes).await?;
+                let patches = meta.get_derived_many(TREE_TRIGRAMS, &hashes).await?;
+                for (i, &(id, root)) in chunk.iter().enumerate() {
+                    if keyframes[i].is_none() && patches[i].is_none() {
+                        continue;
+                    }
+                    let fresh = match ordered.below(&self.compute, id, root).await {
+                        Ok(fresh) => fresh,
+                        // Left to the key-order scan, which counts it.
+                        Err(e) if recoverable(&e) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    self.clear_shadow();
+                    let keys: Vec<Hash> = fresh.iter().map(|(key, _)| *key).collect();
+                    let values = meta.get_derived_many(kind, &keys).await?;
+                    for ((key, expected), value) in fresh.into_iter().zip(values) {
+                        if let Some(value) = value {
+                            ordered.compared(kind, key);
+                            self.report(kind).examined += 1;
+                            self.repair_tree_row(kind, key, value, expected).await?;
+                        }
+                    }
+                    self.tick();
+                }
+            }
+        }
+        self.report(kind).roots_left_to_key_order += ordered.roots_left;
+        if tree_rows::passes().1 {
+            let mut scan = RowScan::of(self.real, kind, true, 0).await?;
+            while let Some(page) = scan.next(&*meta).await? {
+                for (key, value) in page {
+                    if ordered.was_compared(kind, &key) {
+                        continue;
+                    }
+                    self.report(kind).examined += 1;
+                    // Keyed by a tree, not a changeset: a node the caches
+                    // lost is derived only if the climb through the caches
+                    // finds a holder; else the row is counted as skipped.
+                    let recompute = self.compute.recompute_tree_row(key, &mut ordered.memo);
+                    let expected = match Repo::under_no_changeset(recompute).await {
+                        Ok(v) => v,
+                        Err(e) if recoverable(&e) => {
+                            self.report(kind).skipped += 1;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    self.clear_shadow();
+                    self.repair_tree_row(kind, key, value, expected).await?;
+                }
+                self.tick();
+            }
+        }
+        Ok(())
+    }
+
+    /// The tree filter row `value` of `key` against `expected`, the whole
+    /// row recomputed: rewritten if it stands for another filter.
+    async fn repair_tree_row(
+        &mut self,
+        kind: &'static str,
+        key: Hash,
+        value: Bytes,
+        expected: Bytes,
+    ) -> Result<()> {
+        let same = if kind == TREE_KEYFRAMES {
+            same_keyframe(&value, &expected)
+        } else {
+            match self.real.same_filter_unless_gone(&value, &expected).await? {
+                Some(same) => same,
+                // As `verify`: wrong only where a search may still want it.
+                None => {
+                    self.report(kind).stale_patches += 1;
+                    if !self.live.live(self.real, &key).await? {
+                        self.report(kind).skipped += 1;
+                        return Ok(());
+                    }
+                    false
+                }
+            }
+        };
+        if same {
+            self.report(kind).matched += 1;
+        } else if kind == TREE_KEYFRAMES && expected[..] == [SATURATED_ROW] {
+            // A keyframe is always whole, and this tree's filter is
+            // saturated: no keyframe is right. The patches on it no longer
+            // match their trees and are rewritten whole by the
+            // tree-trigrams-v2 pass that follows.
+            self.report(kind).failed += 1;
+            self.log.push(
+                Problem::new(
+                    "derived",
+                    "rederive_failed",
+                    format!(
+                        "the {kind} row of {key} is wrong, and its tree's filter is \
+                         saturated, which a keyframe cannot hold; it was left as it is"
+                    ),
+                )
+                .kind(kind)
+                .key(&key),
+            );
+        } else {
+            self.report(kind).overwritten += 1;
+            self.write(kind, &key, expected).await?;
         }
         Ok(())
     }
@@ -694,10 +803,41 @@ pub struct DropReport {
     pub elapsed_secs: f64,
 }
 
+/// The kinds a drop of `names` deletes, in two phases: the kinds vouching
+/// for others ([`DropPolicy::Allowed`]'s `first`), then the named kinds and
+/// those that go with them. Every name is checked first.
+pub(crate) fn drop_phases(names: &[&str]) -> Result<(Vec<&'static str>, Vec<&'static str>)> {
+    let mut first: Vec<&'static str> = Vec::new();
+    let mut rest: Vec<&'static str> = Vec::new();
+    for name in names {
+        let info = kinds::check_droppable(name)?;
+        let DropPolicy::Allowed {
+            first: before,
+            also,
+        } = info.drop
+        else {
+            unreachable!("checked above")
+        };
+        for k in before.iter().copied() {
+            if !first.contains(&k) {
+                first.push(k);
+            }
+        }
+        for k in std::iter::once(info.name).chain(also.iter().copied()) {
+            if !rest.contains(&k) {
+                rest.push(k);
+            }
+        }
+    }
+    rest.retain(|k| !first.contains(k));
+    Ok((first, rest))
+}
+
 /// Delete every row of each named kind (and the kinds that only make sense
 /// with it), so they derive again on demand. All names are checked before
-/// anything is deleted; one refusal refuses the whole command. The kinds go
-/// in one [`MetaStore::delete_derived_step`] walk (ADR 0052), with a progress
+/// anything is deleted; one refusal refuses the whole command. The kinds that
+/// vouch for others go first, in a walk of their own; the rest go in one
+/// [`MetaStore::delete_derived_step`] walk (ADR 0052), with a progress
 /// line every ten seconds; a dry run counts them.
 pub async fn drop_kinds(
     repo: &Repo,
@@ -741,19 +881,9 @@ async fn drop_kinds_inner(
     progress: &dyn Progress,
     retention: &mut RetentionGuard,
 ) -> Result<DropReport> {
-    let mut order: Vec<&'static str> = Vec::new();
-    for name in names {
-        let info = kinds::check_droppable(name)?;
-        let also = match info.drop {
-            DropPolicy::Allowed { also } => also,
-            DropPolicy::Refused(_) => unreachable!("checked above"),
-        };
-        for k in std::iter::once(info.name).chain(also.iter().copied()) {
-            if !order.contains(&k) {
-                order.push(k);
-            }
-        }
-    }
+    let (first, rest) = drop_phases(names)?;
+    // Reported in the order they go.
+    let order: Vec<&'static str> = first.iter().chain(&rest).copied().collect();
     let meta = repo.meta();
     let started = Instant::now();
     let mut deleted = vec![0u64; order.len()];
@@ -816,43 +946,46 @@ async fn drop_kinds_inner(
             lease
         };
         let _lease = LeaseGuard(lease);
-        // Before any of its rows go, or a land would miss the reviews they
-        // name (ADR 0128).
-        if order.contains(&REVIEW_INDEX_KIND) {
-            repo.unmark_review_index().await?;
-        }
         progress.info(&format!("repair: dropping {}", order.join(" ")));
         let mut ticks = Ticker::new(Duration::from_secs(10));
-        let mut cursor: Option<Vec<u8>> = None;
-        loop {
-            // A pass sealing the rows not reached yet while the lease is
-            // lost would let a segment answer with what this drop purges.
-            crate::gc_lease::check(&_lease.0).map_err(|e| {
-                Error::Conflict(format!(
-                    "repair drop lost the derived-segments lease part way ({e}); run it again"
-                ))
-            })?;
-            if let Some(r) = &retention.0 {
-                r.check().map_err(|e| {
+        // The kinds vouching for others go first, to the last row: a land
+        // that trusted a review index marker over rows that are gone would
+        // miss the reviews they name (ADR 0128).
+        for (at, phase) in [(0, &first), (first.len(), &rest)] {
+            if phase.is_empty() {
+                continue;
+            }
+            let mut cursor: Option<Vec<u8>> = None;
+            loop {
+                // A pass sealing the rows not reached yet while the lease is
+                // lost would let a segment answer with what this drop purges.
+                crate::gc_lease::check(&_lease.0).map_err(|e| {
                     Error::Conflict(format!(
-                        "repair drop lost the search retention lease part way ({e}); run it again"
+                        "repair drop lost the derived-segments lease part way ({e}); run it again"
                     ))
                 })?;
-            }
-            let mut step = meta.delete_derived_step(&order, cursor.as_deref()).await?;
-            for (n, d) in deleted.iter_mut().zip(&step.deleted) {
-                *n += d;
-            }
-            let Some(next) = step.next.take() else {
-                break;
-            };
-            cursor = Some(next);
-            if ticks.due() {
-                progress.info(&drop_progress(
-                    deleted.iter().sum(),
-                    &step,
-                    started.elapsed(),
-                ));
+                if let Some(r) = &retention.0 {
+                    r.check().map_err(|e| {
+                        Error::Conflict(format!(
+                            "repair drop lost the search retention lease part way ({e}); run it again"
+                        ))
+                    })?;
+                }
+                let mut step = meta.delete_derived_step(phase, cursor.as_deref()).await?;
+                for (n, d) in deleted[at..].iter_mut().zip(&step.deleted) {
+                    *n += d;
+                }
+                let Some(next) = step.next.take() else {
+                    break;
+                };
+                cursor = Some(next);
+                if ticks.due() {
+                    progress.info(&drop_progress(
+                        deleted.iter().sum(),
+                        &step,
+                        started.elapsed(),
+                    ));
+                }
             }
         }
     }

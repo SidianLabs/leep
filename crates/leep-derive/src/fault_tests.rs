@@ -784,8 +784,86 @@ async fn a_rebased_squash_keeps_its_row_under_faults() {
             row,
             "seed {seed}: the landed copy holds what the squash holds"
         );
+        // The reverse entries are written before the copy is, so a fault
+        // between the two can leave only an extra, stale one.
+        for id in [t1, t2] {
+            let held = w
+                .meta
+                .get_derived(leep_core::squash_of::SQUASH_HELD_KIND, &id.0)
+                .await
+                .unwrap()
+                .map(|b| {
+                    leep_core::squash_of::SquashHeld::decode(&b)
+                        .unwrap()
+                        .squashes
+                })
+                .unwrap_or_default();
+            assert!(
+                held.contains(&s) && held.contains(&copy),
+                "seed {seed}: {id} names the squash and its copy: {held:?}"
+            );
+        }
         assert_ref_sound(seed, c, "main").await;
         assert_ref_log_replays(seed, &*w.meta).await;
+    }
+    assert!(faulted > 0, "no fault was injected");
+}
+
+/// A squash claim (ADR 0129) appends the squash to the `squash-held-v1`
+/// row of everything it holds, then stores the squash with its row. Faults
+/// anywhere in that, before or after a write applied, and retries of the
+/// create, end with the squash stored, its row, and every held changeset's
+/// entry naming it; an interrupted try leaves no other damage.
+#[tokio::test(start_paused = true)]
+async fn a_squash_claim_names_what_it_holds_under_faults() {
+    let mut faulted = 0;
+    for seed in seeds() {
+        let w = World::new(seed);
+        let c = &w.clean;
+        let base = commit_file(seed, c, None, "a.txt", "a\n", "base").await;
+        let t1 = commit_file(seed, c, Some(base), "b.txt", "b\n", "t1").await;
+        let t2 = commit_file(seed, c, Some(t1), "b.txt", "b2\n", "t2").await;
+        let mut squash = c.get_changeset(t2).await.unwrap();
+        squash.parents = vec![base];
+        squash.message = "squash".into();
+        let s = squash.id();
+
+        let fault = if seed % 2 == 0 {
+            Fault::FailAfter
+        } else {
+            Fault::Fail
+        };
+        w.plan.rate(&[Op::PutChangeset], 400, fault);
+        w.plan.rate(Op::META, 30, Fault::Fail);
+        let server = w.server();
+        let (id, _) = retry(seed, "squash", || {
+            server.create_squash(squash.clone(), t2, None)
+        })
+        .await;
+        let seen = w.plan.injected();
+        faulted += seen.fail + seen.fail_after;
+        w.plan.clear();
+        assert_eq!(id, s, "seed {seed}");
+        let row = c.squash_of(s).await.unwrap();
+        assert_eq!(
+            row.map(|r| r.holds),
+            Some(vec![t2, t1]),
+            "seed {seed}: the squash is stored with its row"
+        );
+        for held in [t1, t2] {
+            let entries = w
+                .meta
+                .get_derived(leep_core::squash_of::SQUASH_HELD_KIND, &held.0)
+                .await
+                .unwrap()
+                .map(|b| {
+                    leep_core::squash_of::SquashHeld::decode(&b)
+                        .unwrap()
+                        .squashes
+                })
+                .unwrap_or_default();
+            assert_eq!(entries, vec![s], "seed {seed}: {held}");
+        }
     }
     assert!(faulted > 0, "no fault was injected");
 }
@@ -937,6 +1015,14 @@ impl MetaStore for Tamper {
         new: Bytes,
     ) -> Result<bool> {
         self.inner.cas_derived(kind, key, expected, new).await
+    }
+
+    async fn cas_derived_many(
+        &self,
+        kind: &str,
+        swaps: &[leep_core::DerivedSwap],
+    ) -> Result<Vec<bool>> {
+        self.inner.cas_derived_many(kind, swaps).await
     }
 }
 

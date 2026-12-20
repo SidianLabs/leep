@@ -116,7 +116,7 @@ Rules:
 | `Changeset` | `Hash::of_object("changeset-v1", postcard)` | `MetaStore::put_changeset` |
 | Ref | name → `ChangesetId` | `MetaStore`, CAS only |
 | Ref log entry | `seq` → (ref, old, new, time, actor, operation, message) | `MetaStore`, appended by `cas_ref_logged` (or `cas_ref_logged_chain`, one entry per step) in the CAS's own transaction |
-| Derived value | `(kind, key)` → bytes | `MetaStore::put_derived`; `put_derived_declared` for a kind the store may guard against older servers (`set_write_guard`, ADR 0128); `cas_derived` for a row a holder may overwrite after losing its lease (the GC mark manifest, ADR 0103; the derived segment manifests, ADR 0104). `skiplist` and `history-tree-v4` (family `changeset-v1`, ADR 0104) and `generation`, `last_merge-v1`, `root_tree` and `log-filter-v1` values (family `changeset-v2`, ADR 0105) and the code search rows and keyframes (family `content-v1`, ADR 0106) may instead be held by derived segments in the blob store |
+| Derived value | `(kind, key)` → bytes | `MetaStore::put_derived`; `put_derived_declared` for a kind the store may guard against older servers (`set_write_guard`, ADR 0128); `cas_derived` for a row a holder may overwrite after losing its lease (the GC mark manifest, ADR 0103; the derived segment manifests, ADR 0104); `cas_derived_many` for up to 256 such swaps of one kind in one round trip, each atomic on its own row (the `squash-held-v1` appends, ADR 0129). `skiplist` and `history-tree-v4` (family `changeset-v1`, ADR 0104) and `generation`, `last_merge-v1`, `root_tree` and `log-filter-v1` values (family `changeset-v2`, ADR 0105) and the code search rows and keyframes (family `content-v1`, ADR 0106) may instead be held by derived segments in the blob store |
 
 `Changeset { parents, author, timestamp, message, changes, extra }`:
 - `changes: BTreeMap<RepoPath, FileChange>` is relative to `parents[0]`. A
@@ -231,6 +231,7 @@ way.
 | `delegated-reviewer-ancestors-v1` | the ids of the tokens above a delegated reviewer's token (`DelegatedAncestors { jti, expires, ancestors }`), keyed by a hash of that token's id; written just before its `delegated-reviewer-v1` row, and removed after the token expired (ADR 0119) | the review service, so that revoking a token by id reaches verdicts held under a token below it |
 | `created-by-v1` | the token that first stored a changeset (`CreatedBy { principal, timestamp }`), keyed by changeset id; written in the changeset's own store write by an authenticated `POST /v1/changesets`, never changed while the changeset is stored (ADR 0086) | `created_by` in `GET /v1/changesets/{id}`, `leep show` and review request listings |
 | `squash-of-v1` | what a squash holds (`SquashOf { tip, holds }`), keyed by the squash's id; written in the squash's own store write when `POST /v1/changesets?squash_of=T` carries a claim the server checked, and for the copy a land rebases it into, never changed while the changeset is stored (ADR 0129) | `squash_of` in the create answer; merge bases (ADR 0129, second part) |
+| `squash-held-v1` | the squashes that hold a changeset (`SquashHeld { squashes }`), keyed by the held changeset's id: the reverse of `squash-of-v1`, appended by compare-and-swap before the squash is stored, for a claim and for a land's copy; an entry naming a squash whose row does not name the key is stale and skipped; kept through gc; `leep-server index-squash-holds` builds it for older rows and sets `squash-held-complete-v1` (ADR 0129, amendment of 2026-12-19) | merge bases, once the marker is set |
 | `check-v1` | the newest result of one CI check on a changeset (`Check { check, outcome, by, url, summary, timestamp }`), keyed per (changeset, check name) (`Hash::of_object("check", id‖name)`); attestations written by `put_check`, last write wins, never carried across rebases, listed with one lookup per known check name (the checks policy's and every token's allow-list) (ADR 0091) | check listing, promotion of `green/<ref>`, red state and catch-up |
 | `last_merge-v1` | generation of the nearest merge on the first-parent chain (0 if none); a row, or a value in a derived segment (ADR 0105) | lets `merge_base` answer from skiplists when no merge sits above the first-parent common ancestor |
 | `blob-claim-v1` / `blob-condemned-v1` / `blob-rescue-v1` / `blob-doom-v1` / `blob-doom-seen-v1` | per blob hash, 8-byte big-endian unix seconds (doom adds a state byte; doom-seen is the condemnation time then when a collect first saw the doom say deleted); GC bookkeeping, not derived from changesets: claims by uploads and dedup checks, condemnation by `gc condemn`, rescue by uploads of a condemned blob, doom and doom-seen by `gc collect`, which also writes doom *deleted* where a dead run left *deleting*, for a blob that was rescued since and for one that is gone, with or without an upload of it, and prunes all four of these rows 30 days after it first saw that doom; `gc condemn` deletes claims older than its grace plus fence, which that run already ignores (ADR 0012) | blob garbage collection and the server's missing-blob checks |
@@ -361,12 +362,29 @@ root and per step of a history walk), and a node whose origin the caches
 dropped is derived from a changeset on that list. A create builds under
 its first parent, and `RootTree` derives under its first parent alone (ADR
 0069 section 5). GC marks, `gc-unreachable`, `verify` and the pack order walk derived
-nodes like stored ones (ADR 0069 section 4).
+nodes like stored ones (ADR 0069 section 4). The `gc-unreachable` report
+runs on a dry-run handle (`Repo::dry_run`): the stores are read as usual,
+and a `root_tree` row or node a derivation writes on the way is held in
+memory and dropped with the handle, so the report, which opens the
+metadata store read-only, stores nothing. The row store under the view is
+held the same way, with the same rows, and a blob the store already holds
+is not held again. What the report counts as reclaimable (rows, node
+sizes) it reads from the stores themselves: what the handle derived was
+never stored and frees nothing.
 
 `root_tree`, `generation`, `skiplist` and `last_merge-v1` are computed
 eagerly when a changeset is created and written with it in one call (ADR
 0031, see "Commit" below; `last_merge-v1` from the parents' rows only, never
 by deriving, and skipped when they lack one, ADR 0058).
+A parent's `generation` row is checked before anything is derived from it:
+where a create reads it (in the same round trip, with the rows of the
+parent's own parents) and where a derived range reads the row below it,
+a value that does not equal one more than its parents' is refused with an
+error naming `leep-server repair rederive --kind generation`, since every
+generation, skiplist and ancestry answer after it would be wrong without a
+word. A parent whose generation this process already holds in its cache
+is not checked at create (the value was read or computed before), nor is
+one whose own parents' values are not at hand (cached or read there).
 Other kinds are derived on first read (the search kinds on the first search
 that needs them; see "Code search"), and every server also warms them in the
 background for each ref head that moved (ADR 0028), so queries on an imported
@@ -1213,7 +1231,17 @@ might). `@` and short ids are expanded by the client, which then sends
 `<id><suffix>`; the MCP server shares that helper (`Client::resolve_rev`).
 Malformed suffixes and reflog syntax (`@{...}`) are 400, a walk past a root 404.
 
-**Merge**: three-way, per path, with base = `merge_base(ours, theirs)`.
+**Merge**: three-way, per path, against the first of `merge_bases(ours,
+theirs)`. That is `merge_base(ours, theirs)` unless a squash row applies
+(once the store's `squash-held-complete-v1` marker is set): a changeset
+that a `squash-of-v1` row of a squash only one side holds names, and that
+only the other side holds, counts as common, so a branch stacked on a
+squashed review tip merges against that tip, not against the squash's
+parent ([ADR 0129](adr/0129-merges-know-what-a-squash-holds.md)). When one
+side has nothing behind the merge base that the base lacks (`side_is_clear`,
+up to 10,000 changesets, shorter side first), its walk is all it alone
+holds, and the `squash-of-v1` and `squash-held-v1` rows of what it walked
+find every such pair; otherwise the paint-down walk lists both sides.
 Identical changes on both sides merge trivially. Text files merge by line
 (`diffy`). Binary files and delete-vs-modify cases are returned as conflicts.
 A text merge that would cost too much CPU is refused with an error, by a price
@@ -1637,8 +1665,12 @@ misses and occupancy as Prometheus metrics (see [OPERATIONS.md](OPERATIONS.md)).
   ADR 0012. The mark is incremental (ADR 0033): each run records what it
   walked, written so a mark always vouches for everything below it, and the
   next run walks only changesets with no mark and stops at marked tree
-  nodes. The record is a few immutable segments of sorted 32-byte hashes in
-  the blob store, each a post-order prefix of one run's marks published only
+  nodes. A changeset with no `root_tree` row has its root computed for
+  that run: the mark stores no `root_tree` row for the changesets it
+  computes, so a bad read cannot become a stored root the next runs trust;
+  deriving a lazily created node may still store a missing row of the
+  node's holder, as elsewhere (ADR 0069). The record is a few immutable
+  segments of sorted 32-byte hashes in the blob store, each a post-order prefix of one run's marks published only
   once durable, merged geometrically up to a cap and named in order by one
   `gc-mark-segments-v1` row, which only a compare-and-swap rewrites (so a
   run that outlived its lease cannot overwrite a newer record); a reader trusts the longest prefix of them it

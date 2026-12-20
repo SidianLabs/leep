@@ -1171,6 +1171,22 @@ impl MetaStore for SegmentedMeta {
         self.inner.cas_derived(kind, key, expected, new).await
     }
 
+    /// The store's rows only, as `cas_derived`: a value a segment holds is
+    /// not seen, so a kind segments may hold is refused rather than swapped
+    /// against what is only part of its rows.
+    async fn cas_derived_many(
+        &self,
+        kind: &str,
+        swaps: &[leep_core::DerivedSwap],
+    ) -> Result<Vec<bool>> {
+        if super::codec::kind_column(kind).is_some() {
+            return Err(Error::Invalid(format!(
+                "{kind} may be held by derived segments; cas_derived_many swaps the store's rows only"
+            )));
+        }
+        self.inner.cas_derived_many(kind, swaps).await
+    }
+
     async fn set_write_guard(&self, kind: &str, on: bool) -> Result<leep_core::WriteGuard> {
         self.inner.set_write_guard(kind, on).await
     }

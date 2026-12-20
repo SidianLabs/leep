@@ -9,6 +9,7 @@ pub(crate) mod problems;
 pub mod repair;
 pub(crate) mod rows;
 mod shadow;
+mod tree_rows;
 pub mod upgrade;
 pub mod verify;
 mod walk;
@@ -24,7 +25,10 @@ pub use upgrade::{
     plan_upgrade, plan_upgrade_with, run_upgrade, CurrentKind, IndexStatus, PlanOptions,
     RetiredKind, UpgradeOptions, UpgradePlan, UpgradeReport,
 };
-pub use verify::{verify, KindStats, SignatureCheck, Stats, VerifyOptions, VerifyReport};
+pub use verify::{
+    verify, BlameRecompute, KindStats, SignatureCheck, Stats, VerifyOptions, VerifyReport,
+    BLAME_RECOMPUTE_BUDGET,
+};
 
 /// The search window's live set (retention's default window and skew, at
 /// the clock), walked once when first asked: whether a directory filter

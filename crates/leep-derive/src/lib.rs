@@ -25,6 +25,7 @@ pub mod context;
 mod cursor;
 pub mod derived;
 pub mod derived_segments;
+mod dry_run;
 pub mod events;
 mod filter_log;
 pub mod gc;
@@ -59,6 +60,10 @@ mod revision;
 pub mod search;
 pub mod sessions;
 mod signatures;
+#[cfg(test)]
+mod squash_bases_tests;
+#[cfg(test)]
+mod squash_held_tests;
 mod squash_of;
 #[cfg(test)]
 mod squash_of_tests;
@@ -89,6 +94,8 @@ mod events_tests;
 mod fault_tests;
 #[cfg(test)]
 mod flush_tests;
+#[cfg(test)]
+mod generation_check_tests;
 #[cfg(test)]
 mod git_map_tests;
 #[cfg(test)]

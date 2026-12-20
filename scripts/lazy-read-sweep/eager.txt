@@ -33,6 +33,7 @@ gc::tests::pages_through_more_than_one_page_of_blobs
 gc_unreachable::tests::counts_originals_of_rebased_lands_and_abandoned_work
 gc_unreachable::tests::exact_trees_drop_objects_live_history_shares
 gc_unreachable::tests::originals_past_the_scan_window_are_reclaimable
+gc_unreachable::tests::only_stored_rows_and_nodes_are_counted
 land_batch_tests::a_batch_stores_its_replays_in_one_metadata_write
 land_batch_tests::a_batch_that_cannot_store_its_replays_moves_nothing
 land_batch_tests::staged_batches_store_what_unstaged_lands_store
@@ -45,6 +46,10 @@ lazy_tree_tests::verify_accepts_derivable_trees_and_reports_a_wrong_root
 path_page_tests::a_page_reads_only_the_trees_it_needs
 search::tests::a_gap_of_many_lands_costs_round_trips_per_level
 tests::create_rows::created_rows_match_derivation_with_and_without_batches
+
+# Delete a stored tree node to make a recompute fail; a lazily created
+# node is not stored, so nothing fails.
+integrity::tests::rows_of_a_tree_whose_recompute_fails_are_left_to_the_key_order_scan
 
 # Count reads of a blame walk over stored trees (a lazy tree is derived
 # from changesets, which costs meta calls).

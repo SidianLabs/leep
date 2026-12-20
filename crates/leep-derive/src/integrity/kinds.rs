@@ -9,7 +9,7 @@ use leep_core::review::{
 use leep_core::review_index::{REVIEW_INDEX_COMPLETE_KIND, REVIEW_INDEX_KIND};
 use leep_core::review_request::CREATED_BY_KIND;
 use leep_core::signature::SIGNATURE_KIND;
-use leep_core::squash_of::SQUASH_OF_KIND;
+use leep_core::squash_of::{SQUASH_HELD_COMPLETE_KIND, SQUASH_HELD_KIND, SQUASH_OF_KIND};
 use leep_core::Error;
 
 use crate::changeset_gc::{CS_CONDEMNED, CS_DOOM, CS_RESCUE, GC_FENCE_ACTIVE};
@@ -57,9 +57,15 @@ pub enum KindClass {
 /// What `repair drop` does with a kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DropPolicy {
-    /// Rows derive again from history on demand; the listed kinds go with it
-    /// because they only make sense together.
-    Allowed { also: &'static [&'static str] },
+    /// Rows derive again from history on demand. `also`: kinds that go with
+    /// it, in the same walk, because they only make sense together.
+    /// `first`: kinds that vouch for its rows (a marker saying they are
+    /// complete), deleted to the last row before any row they vouch for, so
+    /// a drop cut short never leaves a marker over rows that are gone.
+    Allowed {
+        first: &'static [&'static str],
+        also: &'static [&'static str],
+    },
     /// Refused, for this reason.
     Refused(&'static str),
 }
@@ -103,28 +109,40 @@ static KINDS: &[KindInfo] = &[
         class: KindClass::PerChangeset,
         summary: "1 + the largest parent generation",
         rederive: Rederive::Yes,
-        drop: DropPolicy::Allowed { also: &[] },
+        drop: DropPolicy::Allowed {
+            first: &[],
+            also: &[],
+        },
     },
     KindInfo {
         name: Skiplist::NAME,
         class: KindClass::PerChangeset,
         summary: "first-parent ancestors at power-of-two distances",
         rederive: Rederive::Yes,
-        drop: DropPolicy::Allowed { also: &[] },
+        drop: DropPolicy::Allowed {
+            first: &[],
+            also: &[],
+        },
     },
     KindInfo {
         name: LastMerge::NAME,
         class: KindClass::PerChangeset,
         summary: "generation of the nearest merge on the first-parent chain",
         rederive: Rederive::Yes,
-        drop: DropPolicy::Allowed { also: &[] },
+        drop: DropPolicy::Allowed {
+            first: &[],
+            also: &[],
+        },
     },
     KindInfo {
         name: RootTree::NAME,
         class: KindClass::PerChangeset,
         summary: "hash of the changeset's root tree (rewriting also restores tree nodes)",
         rederive: Rederive::Yes,
-        drop: DropPolicy::Allowed { also: &[] },
+        drop: DropPolicy::Allowed {
+            first: &[],
+            also: &[],
+        },
     },
     KindInfo {
         name: HistoryTree::NAME,
@@ -133,6 +151,7 @@ static KINDS: &[KindInfo] = &[
                   restores the pack's other parts)",
         rederive: Rederive::Yes,
         drop: DropPolicy::Allowed {
+            first: &[],
             also: &[HISTORY_NODE_KIND],
         },
     },
@@ -143,6 +162,7 @@ static KINDS: &[KindInfo] = &[
                   (rewriting also restores author names)",
         rederive: Rederive::Yes,
         drop: DropPolicy::Allowed {
+            first: &[],
             also: &[LOG_FILTER_NAME_KIND],
         },
     },
@@ -175,6 +195,7 @@ static KINDS: &[KindInfo] = &[
         summary: "git commit id of the changeset under the store's commit style (ADR 0090)",
         rederive: Rederive::No(GIT_REDERIVE),
         drop: DropPolicy::Allowed {
+            first: &[],
             also: &[GIT_TREE_KIND, GIT_BLOB_KIND, GIT_OID_KIND],
         },
     },
@@ -203,6 +224,7 @@ static KINDS: &[KindInfo] = &[
                   ADR 0102)",
         rederive: Rederive::Yes,
         drop: DropPolicy::Allowed {
+            first: &[],
             also: &[BLOB_KEYFRAMES],
         },
     },
@@ -224,6 +246,7 @@ static KINDS: &[KindInfo] = &[
                   patch on a keyframe (code search, ADR 0094)",
         rederive: Rederive::Yes,
         drop: DropPolicy::Allowed {
+            first: &[],
             also: &[TREE_KEYFRAMES],
         },
     },
@@ -244,7 +267,10 @@ static KINDS: &[KindInfo] = &[
             "rows are keyed by a hash of (changeset, path) and cannot be listed; \
              use `repair drop --kind blame-v2`, and they are recomputed when asked for",
         ),
-        drop: DropPolicy::Allowed { also: &[] },
+        drop: DropPolicy::Allowed {
+            first: &[],
+            also: &[],
+        },
     },
     KindInfo {
         name: SIGNATURE_KIND,
@@ -272,7 +298,8 @@ static KINDS: &[KindInfo] = &[
         summary: "which reviewers reviewed a changeset, for a land to look up",
         rederive: Rederive::No("written by `leep-server index-reviews`"),
         drop: DropPolicy::Allowed {
-            also: &[REVIEW_INDEX_COMPLETE_KIND],
+            first: &[REVIEW_INDEX_COMPLETE_KIND],
+            also: &[],
         },
     },
     KindInfo {
@@ -319,7 +346,10 @@ static KINDS: &[KindInfo] = &[
         rederive: Rederive::No("check results are not computed from history; rerun the check"),
         // CI reproduces a result by running the check again, so dropping
         // them is how an operator unpins changesets they keep from GC.
-        drop: DropPolicy::Allowed { also: &[] },
+        drop: DropPolicy::Allowed {
+            first: &[],
+            also: &[],
+        },
     },
     KindInfo {
         name: CREATED_BY_KIND,
@@ -343,6 +373,26 @@ static KINDS: &[KindInfo] = &[
         ),
     },
     KindInfo {
+        name: SQUASH_HELD_KIND,
+        class: KindClass::Bookkeeping,
+        summary: "the squashes that hold a changeset, from their squash-of-v1 rows (ADR 0129)",
+        rederive: Rederive::No("built from squash-of-v1 rows by `leep-server index-squash-holds`"),
+        drop: DropPolicy::Refused(
+            "merges read it to find a squash from the side that holds what it squashed; \
+             after a drop, run `leep-server index-squash-holds` to build it again",
+        ),
+    },
+    KindInfo {
+        name: SQUASH_HELD_COMPLETE_KIND,
+        class: KindClass::Bookkeeping,
+        summary: "the marker that every squash-of-v1 row has its squash-held-v1 entries",
+        rederive: Rederive::No("set by `leep-server index-squash-holds`"),
+        drop: DropPolicy::Refused(
+            "without it no squash row counts in a merge; `leep-server \
+             index-squash-holds` sets it again",
+        ),
+    },
+    KindInfo {
         name: REBASED_ORIGIN_KIND,
         class: KindClass::Bookkeeping,
         summary: "link from a server-made rebased copy to the changeset it came from",
@@ -360,6 +410,7 @@ static KINDS: &[KindInfo] = &[
         // The way out of a wrong choice: every id derived under the style
         // goes with it, so none survives under another.
         drop: DropPolicy::Allowed {
+            first: &[],
             also: &[GIT_COMMIT_KIND, GIT_TREE_KIND, GIT_BLOB_KIND, GIT_OID_KIND],
         },
     },
@@ -497,6 +548,7 @@ static RETIRED: &[KindInfo] = &[
                   (ADR 0027) and then history-tree-v3 (ADR 0037)",
         rederive: Rederive::No("retired; this version derives history-tree-v4 instead"),
         drop: DropPolicy::Allowed {
+            first: &[],
             also: &["history-node-v1"],
         },
     },
@@ -516,6 +568,7 @@ static RETIRED: &[KindInfo] = &[
                   history-tree-v3 (ADR 0037)",
         rederive: Rederive::No("retired; this version derives history-tree-v4 instead"),
         drop: DropPolicy::Allowed {
+            first: &[],
             also: &["history-node-v2"],
         },
     },
@@ -536,6 +589,7 @@ static RETIRED: &[KindInfo] = &[
                   replaced by history-tree-v4 packs (ADR 0045)",
         rederive: Rederive::No("retired; this version derives history-tree-v4 instead"),
         drop: DropPolicy::Allowed {
+            first: &[],
             also: &["history-node-v3"],
         },
     },
@@ -555,7 +609,10 @@ static RETIRED: &[KindInfo] = &[
         summary: "cached blames over first parents only, replaced by blame-v2, which follows \
                   renames and merged branches (ADR 0065)",
         rederive: Rederive::No("retired; this version caches blame-v2 instead"),
-        drop: DropPolicy::Allowed { also: &[] },
+        drop: DropPolicy::Allowed {
+            first: &[],
+            also: &[],
+        },
     },
     KindInfo {
         name: RETIRED_TREE_TRIGRAMS,
@@ -563,7 +620,10 @@ static RETIRED: &[KindInfo] = &[
         summary: "whole bloom filters over the trigrams below one directory, replaced by \
                   tree-trigrams-v2 patches on keyframes (ADR 0094)",
         rederive: Rederive::No("retired; this version derives tree-trigrams-v2 instead"),
-        drop: DropPolicy::Allowed { also: &[] },
+        drop: DropPolicy::Allowed {
+            first: &[],
+            also: &[],
+        },
     },
     KindInfo {
         name: RETIRED_BLOB_TRIGRAMS,
@@ -571,7 +631,10 @@ static RETIRED: &[KindInfo] = &[
         summary: "whole trigram sets of one blob, replaced by blob-trigrams-v2 patches on \
                   keyframes (ADR 0102); still read for a blob without a blob-trigrams-v2 row",
         rederive: Rederive::No("retired; this version derives blob-trigrams-v2 instead"),
-        drop: DropPolicy::Allowed { also: &[] },
+        drop: DropPolicy::Allowed {
+            first: &[],
+            also: &[],
+        },
     },
 ];
 
@@ -693,6 +756,30 @@ mod tests {
         assert_eq!(with_dependencies(&[BLAME_KIND]), [BLAME_KIND]);
     }
 
+    /// A kind that goes first vouches for the rows of the kind naming it:
+    /// it is a known kind, never also among the kinds that go with it, and
+    /// goes first of nothing itself, so two walks are always enough.
+    #[test]
+    fn kinds_that_go_first_are_markers_of_other_kinds() {
+        let mut seen = 0;
+        for k in KINDS.iter().chain(RETIRED) {
+            let DropPolicy::Allowed { first, also } = k.drop else {
+                continue;
+            };
+            for f in first {
+                seen += 1;
+                let info = lookup(f).unwrap_or_else(|| panic!("{f} is not a kind"));
+                assert_ne!(info.name, k.name);
+                assert!(!also.contains(f), "{f} both first and with {}", k.name);
+                assert!(
+                    !matches!(info.drop, DropPolicy::Allowed { first, .. } if !first.is_empty()),
+                    "{f} has kinds of its own to go first"
+                );
+            }
+        }
+        assert!(seen > 0, "the review index's marker goes first");
+    }
+
     #[test]
     fn only_rederivable_kinds_may_be_dropped() {
         for k in KINDS {
@@ -722,6 +809,7 @@ mod tests {
         assert_eq!(
             old.drop,
             DropPolicy::Allowed {
+                first: &[],
                 also: &["history-node-v1"]
             }
         );
@@ -732,6 +820,7 @@ mod tests {
         assert_eq!(
             v2.drop,
             DropPolicy::Allowed {
+                first: &[],
                 also: &["history-node-v2"]
             }
         );
@@ -742,6 +831,7 @@ mod tests {
         assert_eq!(
             v3.drop,
             DropPolicy::Allowed {
+                first: &[],
                 also: &["history-node-v3"]
             }
         );

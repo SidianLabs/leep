@@ -168,6 +168,26 @@ Similarity is quadratic in the candidates, which is why it stops at 1000 x 1000
 pairs; a followed `log` pays it once per changeset that created the file, over
 that changeset's own deleted and added files only.
 
+## Squashes
+
+`cargo bench -p leep-derive --bench repo_ops -- squash/` times a squash of a
+review ref holding h changesets on a 1,000-file store: its create (the claim's
+check and the `squash-held-v1` appends, ADR 0129) and its land onto a head
+that moved, which makes a copy with the same rows. Each iteration starts with
+no `squash-held-v1` rows. In-memory stores, so a swap costs no round trip;
+the budget test `squash_budget` counts them: one batched read and one
+batched compare-and-swap (`cas_derived_many`) per 256 held ids, in the
+create and again in the land, so on Postgres 2 round trips more for a
+squash of up to 256 changesets and 8 for one of 1,000 (about h / 4 before
+the batched swap). The times below were measured with one swap per held id,
+four at a time, before the batched swap.
+
+| h | create, without / with the appends | land, without / with |
+|---|---|---|
+| 1 | 258 us / 262 us | 442 us / 427 us |
+| 50 | 414 us / 446 us | 642 us / 720 us |
+| 500 | 1.56 ms / 2.00 ms | 2.68 ms / 3.36 ms |
+
 ## Code search
 
 `crates/leep-derive/benches/search.rs` compares an indexed search with a full
@@ -427,6 +447,29 @@ twice and every new tree node once. `--full` adds a recomputation of every
 derived row, which costs about what deriving them did (the warm-up above took
 44 s). The files here are small, so `--rehash` adds little; it is bound by
 reading the blob store.
+
+### A soak store, with lazily created trees
+
+`leep-server verify --full --rehash` over a soak store of 13,148 changesets
+(`leep-soak`, lazily created trees, Postgres metadata, a filesystem blob store,
+search derived on its heads, 62 blame rows on the tips). 8 vCPUs, 8 GB RAM,
+release build, run alone.
+
+| Build | Time | Per changeset |
+|---|---|---|
+| before the history-order tree row pass | 1,805 s | 137 ms |
+| history-order pass, every blame row recomputed | 509 s | 38.7 ms |
+| the same, with the blame budget (30 s) | 332 s | 25.3 ms |
+
+Where the 332 s went: history, trees and blobs 151 s; tree filter rows in
+history order 117 s; blame 37 s (15 of 62 rows, about 2.5 s a row, the budget
+stopping after the row that crosses 30 s); rows keyed by content 24 s; the
+rest under 4 s. Recomputing a blame row walks the file's history, so its cost
+grows with the history: `--blame-recompute all` paid 189 s here for 62 rows.
+
+Memory grows with the history and is not bounded: about 2-3 MiB more per
+10,000 changesets, the sets of rows and nodes compared. Peak RSS was not
+measured.
 
 ## Backup and restore
 

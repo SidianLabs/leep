@@ -327,6 +327,41 @@ impl DerivedRow {
     }
 }
 
+/// One compare-and-swap of [`MetaStore::cas_derived_many`]: set `key` to
+/// `new` iff its row is now exactly `expected` (`None` = no row).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedSwap {
+    pub key: Hash,
+    pub expected: Option<Bytes>,
+    pub new: Bytes,
+}
+
+/// The most swaps one [`MetaStore::cas_derived_many`] call takes, so one
+/// statement's parameters stay bounded; callers send more in parts.
+pub const CAS_DERIVED_BATCH: usize = 256;
+
+/// Why [`MetaStore::cas_derived_many`] refuses `swaps`, if it does: more
+/// than [`CAS_DERIVED_BATCH`], or a key given twice, which one atomic
+/// statement could not order. Backends call it first.
+pub fn check_derived_swaps(swaps: &[DerivedSwap]) -> Result<()> {
+    if swaps.len() > CAS_DERIVED_BATCH {
+        return Err(Error::Invalid(format!(
+            "{} derived swaps in one call; at most {CAS_DERIVED_BATCH}",
+            swaps.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(swaps.len());
+    for s in swaps {
+        if !seen.insert(s.key) {
+            return Err(Error::Invalid(format!(
+                "derived swap key {} given twice in one call",
+                s.key
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The kinds a store can guard against writers that do not declare that they
 /// know the kind's rules ([`MetaStore::set_write_guard`]), each with the name
 /// the database backends use for its guard. Append only: a name is part of
@@ -948,6 +983,35 @@ pub trait MetaStore: Send + Sync + 'static {
         expected: Option<&[u8]>,
         new: Bytes,
     ) -> Result<bool>;
+
+    /// [`cas_derived`](Self::cas_derived) of many keys of `kind` in one
+    /// round trip: whether each swapped, in order. Each swap is atomic on
+    /// its key, exactly as `cas_derived`, so a caller re-reads and retries
+    /// only the keys that lost; the swaps are not one transaction, and
+    /// after an error any of them may have been made. At most
+    /// [`CAS_DERIVED_BATCH`] swaps, no key twice ([`check_derived_swaps`]).
+    ///
+    /// A swap may answer false without a concurrent change being visible
+    /// afterwards (a backend that aborted the batch, having written nothing,
+    /// answers every swap lost): a caller reads the row again, as after any
+    /// lost swap. A kind written this way should not also be written by
+    /// [`put_derived_many`](Self::put_derived_many), whose batches lock rows
+    /// in another order.
+    ///
+    /// The default makes one `cas_derived` call per swap, which keeps the
+    /// guarantee; the database backends make one statement or transaction,
+    /// and a wrapper store forwards to the store it wraps.
+    async fn cas_derived_many(&self, kind: &str, swaps: &[DerivedSwap]) -> Result<Vec<bool>> {
+        check_derived_swaps(swaps)?;
+        let mut won = Vec::with_capacity(swaps.len());
+        for s in swaps {
+            won.push(
+                self.cas_derived(kind, &s.key, s.expected.as_deref(), s.new.clone())
+                    .await?,
+            );
+        }
+        Ok(won)
+    }
 
     /// [`put_derived`](Self::put_derived) for many rows in one round trip
     /// (ADR 0031). The result is that of putting the rows one by one in

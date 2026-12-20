@@ -600,7 +600,9 @@ history imported from git keeps each commit's raw headers there (`gpgsig`
 signatures, encodings), kilobytes per entry. On a repository imported from
 git, `leep log -n 5` printed 328,661 bytes before and prints 1,004 now.
 `leep log -v` prints every key and the whole message, as `leep show` does;
-`leep --json log` is unchanged.
+`leep --json log` prints the server's entries whole, each with a `subject`
+added: the message's first line, without a trailing carriage return, so a
+script need not split `changeset.message` itself.
 
 `leep log --oneline` prints one line per changeset, the short id and the
 message's first line. It asks the server for summary entries
@@ -629,6 +631,13 @@ parent (a root changeset against the empty tree), the same as
 `leep diff REV^ REV`. It is not git's comparison with the working copy:
 `leep diff main @` compares `main` with your base (uncommitted changes are
 in neither), and a note on stderr says so when `REV` is a name.
+`leep diff A...B` shows what `B` changed since it forked from `A`: the diff
+from their merge base to `B`, so what `A` took since is left out, as git's
+three dots do. `leep diff main...review/x` is what a review ref made; an
+empty side is `@`, so `leep diff main...` is your base's work since it left
+`main`. A note on stderr names the fork point; with no common history it is
+refused. Paths may follow, and `--stat` and `--json` work as with two
+revisions.
 `leep show REV` prints the header with a `Parent:` line
 per parent, the signers and the changed paths; `leep show -p REV` adds the
 patch, and with `--json` puts it in a `patch` field beside the changeset.

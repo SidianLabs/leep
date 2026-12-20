@@ -93,6 +93,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "squash_rows"
+path = "fuzz_targets/squash_rows.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "derived_segment"
 path = "fuzz_targets/derived_segment.rs"
 test = false
