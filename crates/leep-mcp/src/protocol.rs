@@ -85,7 +85,11 @@ impl Server {
         // Every request is a heartbeat of the agent's session (ADR 0095).
         let client = Client::with_token(&cfg.server, cfg.token.as_deref())
             .with_refusal_retries(false)
-            .with_session(cfg.agent_session.as_deref());
+            .with_session(cfg.agent_session.as_deref())
+            // The pre-flight check decides a land on the create's notices:
+            // every one that stops it comes, whatever an earlier answer or
+            // a context pack already listed (ADR 0096 amendment).
+            .with_notice_stops(true);
         Server {
             client,
             cfg,

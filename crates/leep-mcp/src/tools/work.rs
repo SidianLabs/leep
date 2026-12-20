@@ -20,7 +20,7 @@ use leep_core::api::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::session::{fence_rows, new_key, non_empty, sessions_off, word};
+use super::session::{fence_rows, new_key, non_empty, principal, sessions_off, word};
 use super::{describe, parse_args, short, ToolError, ToolOutput, ToolResult, DEFAULT_REF};
 use crate::Server;
 
@@ -191,7 +191,7 @@ fn work_line(w: &ContextWork) -> String {
         line.push_str(&format!(" {count} sessions"));
     }
     if let Some(p) = &n.principal {
-        line.push_str(&format!(" of {}", word(p)));
+        line.push_str(&format!(" of {}", principal(p)));
     }
     if let Some(by) = &n.by {
         line.push_str(&format!(" by {}", word(by)));
@@ -293,7 +293,7 @@ pub(crate) fn pack_text(p: &ContextPack) -> String {
     for h in &p.history {
         let mut line = format!("\n- {} changeset {}", name(&h.id), short(&h.changeset));
         if let Some(by) = &h.created_by {
-            line.push_str(&format!(" by {}", word(by)));
+            line.push_str(&format!(" by {}", principal(by)));
         }
         if h.concurrent > 0 {
             line.push_str(&format!(" (+{} concurrent)", h.concurrent));
@@ -347,7 +347,7 @@ pub(crate) fn pack_text(p: &ContextPack) -> String {
             let id = format!("suspect:{}", short(&s.changeset));
             let mut line = format!("\n- {id} changeset {} (#{})", short(&s.changeset), s.seq);
             if let Some(by) = &s.created_by {
-                line.push_str(&format!(" by {}", word(by)));
+                line.push_str(&format!(" by {}", principal(by)));
             }
             line.push_str(" touches these files");
             text.push_str(&line);
@@ -366,10 +366,10 @@ pub(crate) fn pack_text(p: &ContextPack) -> String {
             "\n- {} {} by {}",
             name(&n.id),
             word(&n.kind),
-            word(&n.principal)
+            principal(&n.principal)
         );
         match &n.endorsed_by {
-            Some(by) => line.push_str(&format!(", endorsed by owner {}", word(by))),
+            Some(by) => line.push_str(&format!(", endorsed by owner {}", principal(by))),
             None => line.push_str(&format!(" ({})", word(&n.trust))),
         }
         if n.stale == Some(true) {
@@ -612,7 +612,7 @@ impl Server {
             } else {
                 "resumed"
             },
-            word(&s.principal)
+            principal(&s.principal)
         );
         if fell_back {
             text.push_str(&new_ref_line(&target));
@@ -843,7 +843,7 @@ mod tests {
                     item: None,
                     level: "same_file".into(),
                     session: Some(4),
-                    principal: Some("cy".into()),
+                    principal: Some("orch/cy".into()),
                     changeset: None,
                     count: None,
                     by: None,
@@ -889,7 +889,11 @@ mod tests {
             assert!(!outside.contains(bad), "{bad:?} outside: {outside}");
         }
         assert!(outside.contains("- file:0123456789ab [seed, ?] 2 matching lines"));
-        assert!(outside.contains("- session:4 [same_file] of cy"));
+        // A delegated identity is named, not `?` (fleet test, 2026-12-20).
+        assert!(
+            outside.contains("- session:4 [same_file] of orch/cy"),
+            "{outside}"
+        );
         assert!(
             outside.contains(
                 "- note:12 gotcha by ada, endorsed by owner hugo, on a directory over 1 files \

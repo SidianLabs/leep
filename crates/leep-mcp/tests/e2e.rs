@@ -2149,8 +2149,9 @@ fn notices_ride_on_tool_results() {
         .iter()
         .map(|n| n["level"].as_str().unwrap().to_string())
         .collect();
-    // One notice for a's session, at its highest level.
-    assert_eq!(levels, ["possible_duplicate"]);
+    // a's session as a duplicate, and apart from that its work on the
+    // file, which the duplicate row does not say (2026-12-20 amendment).
+    assert_eq!(levels, ["possible_duplicate", "same_file"]);
 
     // a lands a change to the file; b's next tool result names it. a has
     // not been told of b, its duplicate: it lands knowingly (`force`).
@@ -2367,9 +2368,12 @@ fn task_start_answers_live_work_owners_and_history() {
     assert_eq!(ctx["session"], st["session"]["id"]);
     assert_eq!(ctx["files"][0]["untrusted"]["path"], "src/x/a.rs");
     assert_eq!(ctx["files"][0]["why"], json!(["seed", "search"]));
-    // ana has the same task and works on the file: listed once, as a
-    // possible duplicate, with the file.
-    assert_eq!(ctx["in_flight"], json!([]));
+    // ana has the same task and works on the file: listed as a possible
+    // duplicate, with the file, and in flight on the file too: the
+    // duplicate row does not say ana edits it (2026-12-20 amendment).
+    assert_eq!(ctx["in_flight"].as_array().unwrap().len(), 1, "{ctx}");
+    assert_eq!(ctx["in_flight"][0]["level"], "same_file");
+    assert_eq!(ctx["in_flight"][0]["principal"], "ana");
     assert_eq!(ctx["duplicates"][0]["principal"], "ana");
     assert_eq!(ctx["duplicates"][0]["by"], "task_key");
     assert_eq!(
@@ -2956,10 +2960,11 @@ fn stopped(r: &Value) -> String {
 /// overlapping, a commit is one create and one land; (2) a commit to a file
 /// another agent works on is stopped before it lands, naming the changeset
 /// and the notice, the ref unmoved; (3) the same call again is stopped
-/// again, reusing the changeset; (4) changed work lands in one call, since
-/// that notice was said.
+/// again, reusing the changeset; (4) changed work is stopped too while the
+/// other agent still works on the file, though the notice was said
+/// (2026-12-20 amendment), and (5) lands with force.
 #[test]
-fn preflight_stops_a_land_on_another_agents_file_once() {
+fn preflight_stops_each_land_on_another_agents_file() {
     let (url, counts) = counted_server();
     let a = agent_on(&url, "ana", "pf-a");
     let b = agent_on(&url, "ben", "pf-b");
@@ -3024,14 +3029,95 @@ fn preflight_stops_a_land_on_another_agents_file_once() {
     assert!(text(&r).contains("stopped before"), "{}", text(&r));
     assert_eq!(main_of(&a), head);
 
-    // (4) The agent read the notice and changed its work: the notice was
-    // said, so the new commit lands in one call.
-    let again = data(&commit(
+    // (4) The agent read the notice and changed its work: ben still works
+    // on the file, so the new changeset is stopped as well.
+    let before = counts.get();
+    let r = commit(
         &a,
         json!({ "message": "parser: fix, keeping ben's lines", "changes": [{ "path": "src/x/a.rs", "content": "c\n" }] }),
+    );
+    let other = stopped(&r);
+    assert_ne!(other, id);
+    assert_eq!(
+        r["structuredContent"]["stopped_by"][0]["level"], "same_file",
+        "{r}"
+    );
+    let after = counts.get();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (1, 0));
+    assert_eq!(main_of(&a), head);
+
+    // (5) Agreed with ben: force lands it.
+    let landed = data(&commit(
+        &a,
+        json!({ "changeset": other, "target_ref": "main", "force": true }),
     ));
-    assert_eq!(again["status"], "landed", "{again}");
-    assert_ne!(again["changeset"], id.as_str());
+    assert_eq!(landed["status"], "landed", "{landed}");
+}
+
+/// A context pack does not let a land go over a claim (fleet test,
+/// 2026-12-20). ben claims `src/c.txt` under task key K-1; ana starts the
+/// same task with `leep_task_start`, whose pack lists ben as a possible
+/// duplicate and, beside that, his claim. ana's commit to the file is
+/// stopped by the claim, though the pack listed ben; changed work is
+/// stopped again; force lands it.
+#[test]
+fn preflight_stops_over_a_claim_listed_by_task_start() {
+    let (url, _counts) = counted_server();
+    let a = agent_on(&url, "ana", "tc-a");
+    let b = agent_on(&url, "ben", "tc-b");
+    seed(&a, &["src/c.txt"]);
+    let head = main_of(&a);
+    let r = call(
+        &b,
+        "leep_session_start",
+        json!({ "title": "Rework config loading", "task_key": "K-1", "claims": ["src/c.txt"], "base": "main" }),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+
+    let r = call(
+        &a,
+        "leep_task_start",
+        json!({ "task": "Make config line 3 numeric", "task_key": "K-1", "paths": ["src/c.txt"] }),
+    );
+    assert_eq!(r["isError"], false, "{r}");
+    let t = text(&r);
+    let outside = t.split_once(leep_mcp::tools::UNTRUSTED_NOTE).unwrap().0;
+    assert!(outside.contains("[possible_duplicate] of ben"), "{t}");
+    assert!(
+        outside.contains("[claimed] of ben"),
+        "the duplicate row does not swallow the claim: {t}"
+    );
+
+    let levels = |r: &Value| -> Vec<String> {
+        r["structuredContent"]["stopped_by"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["level"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let r = commit(
+        &a,
+        json!({ "message": "config: numeric", "changes": [{ "path": "src/c.txt", "content": "3\n" }] }),
+    );
+    stopped(&r);
+    assert!(levels(&r).contains(&"claimed".to_string()), "{r}");
+    assert!(text(&r).contains("of ben"), "{}", text(&r));
+    assert_eq!(main_of(&a), head, "nothing landed over the claim");
+
+    let r = commit(
+        &a,
+        json!({ "message": "config: numeric, v2", "changes": [{ "path": "src/c.txt", "content": "33\n" }] }),
+    );
+    let id = stopped(&r);
+    assert!(levels(&r).contains(&"claimed".to_string()), "{r}");
+    assert_eq!(main_of(&a), head);
+
+    let landed = data(&commit(
+        &a,
+        json!({ "changeset": id, "target_ref": "main", "force": true }),
+    ));
+    assert_eq!(landed["status"], "landed", "{landed}");
 }
 
 /// Landing a stopped changeset with `force` makes no second changeset,

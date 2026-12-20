@@ -334,16 +334,22 @@ server for anything new (`GET /v1/notices`) and lists those notices with
 the earlier ones, saying how many are new. So an agent that retries
 blindly is never landed by it.
 
-**Different changes are stopped only by what is new.** The server says
-each notice once per session (30 minutes), so a commit with changed work
-is stopped only by a notice the agent has not been shown: changing the
-work after a stop lands it unless something new turned up. A notice is
-said again, and stops, when it comes to stop a land of a file it did not
-stop before: another session first heard of through a directory, or a
-land that changed other files, stops a later commit of a file it does
-touch. Every notice that stops comes in the one answer, past the cap of
-three. A call with nothing that stops it is the same one create and one
-land as before: the check costs no request.
+**Every change to a contested file is stopped.** The MCP server sends
+`Leep-Notice-Stops: all`, so a create's answer carries every notice that
+stops a land of the files it changes, whether the agent heard of it
+before or not: a context pack or `leep_task_start` listing a session does
+not let the next commit land over that session's claim or its edits of the
+same file. Changing the work after a stop is stopped again while another
+session still claims or edits one of the files; land it with `force: true`
+once you have agreed. A possible duplicate of the task (which stops
+whatever the files) is said once per session (30 minutes), so it stops
+once. A session that is a possible duplicate and also claims or edits one
+of the files is two notices, the duplicate and the claim (or `same_file`),
+and the claim is the one that stops each later land of that file. Every
+notice that stops comes in the one answer, past the cap of three. A call
+with nothing that stops it is the same one create and one land as
+before: the check costs no request. A server from before this ignores the
+header, and only what is new stops, as before.
 
 **Limits.** The check reads what the server said; when the notices of a
 create were left out (each part has 150 ms, ADR 0096) or a `GET

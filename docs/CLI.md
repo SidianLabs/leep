@@ -450,7 +450,9 @@ or a directory holding it),
 answer, a declared title and approach much like yours, `by similar`,
 or one sharing most of its telling words, `by words`; also `N% alike`
 and who to agree with before you go on) and `landed` (a change touching your paths
-landed on your target ref since your base: sync before you land; `by
+landed on your target ref since your base: sync before you land; one
+about a changeset your base already holds, as after a `sync` that took
+it, is dropped, not printed; `by
 task_key` when a session with your task key landed it, with a hint to
 check whether your work is still needed). A
 crowded path is one line with a count. `commit`, `land`, `session
@@ -918,7 +920,9 @@ start`, `update` and `end`, `work start`, note writes, `agent spawn` and
 `revoke`, and an `auth login` or `auth agent` that has the server issue a
 token. `leep status` prints the mark first, and `leep --json status` has it
 as `private`: `{"since": ..., "note": ...}`, or `{"unreadable": "..."}`
-for a mark this version cannot read, which still guards.
+for a mark this version cannot read, which still guards. Status there
+asks the server for no notes on the changed files (see "Notes on changed
+files"), since the request would name them.
 
 Behind that list, the client itself refuses any request that writes (any
 method but GET and HEAD, except the POSTs that only read, exactly as the
@@ -981,7 +985,9 @@ refuses, or is older than repeated `path` parameters (it refuses two or
 more with a 400, so status never counts the notes on one path as all of
 them). Status still lists the changes and exits as before. Its other
 server lookups (the base against the target ref, below) use the client's
-usual request timeout.
+usual request timeout. In a checkout marked private (`leep private on`,
+below) status asks for no notes at all: the request would name the changed
+files to the server.
 
 ## The base against the target ref
 
