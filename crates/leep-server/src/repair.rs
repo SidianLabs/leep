@@ -341,6 +341,17 @@ pub(crate) fn print_json<T: Serialize>(ok: bool, exit_code: i32, report: &T) -> 
     Ok(())
 }
 
+/// One kind's line of the human report. A changeset with no row is "not
+/// indexed", not "missing": rows derive on demand, and an absent row that is
+/// damage (a review index, a squash hold) is also counted as mismatched with
+/// a problem of its own. The JSON keeps the field `missing`.
+fn derived_line(kind: &str, s: &leep_derive::integrity::KindStats, unreachable: &str) -> String {
+    format!(
+        "{kind:<18} checked {}, not indexed {}, mismatched {}, unverifiable {}, skipped {}{unreachable}",
+        s.checked, s.missing, s.mismatched, s.unverifiable, s.skipped
+    )
+}
+
 fn print_verify(r: &VerifyReport) {
     outln!("verify: {} mode, {:.1}s", r.mode, r.elapsed_secs);
     outln!("refs checked: {} ({})", r.stats.refs, r.refs.join(", "));
@@ -369,14 +380,10 @@ fn print_verify(r: &VerifyReport) {
             } else {
                 String::new()
             };
-            outln!(
-                "  {kind:<18} checked {}, missing {}, mismatched {}, unverifiable {}, skipped {}{unreachable}",
-                s.checked,
-                s.missing,
-                s.mismatched,
-                s.unverifiable,
-                s.skipped
-            );
+            outln!("  {}", derived_line(kind, s, &unreachable));
+        }
+        if r.derived.values().any(|s| s.missing > 0) {
+            outln!("  (not indexed: no row stored yet, derived when a query needs it; not damage)");
         }
     }
     if r.stats.blame_rows_to_recompute > 0 {
@@ -666,6 +673,20 @@ mod tests {
     use leep_derive::gc_lease::GcLease;
     use leep_derive::search::TREE_KIND;
     use std::time::Duration;
+
+    /// A kind's absent rows read "not indexed", never "missing", which
+    /// operators took for store damage.
+    #[test]
+    fn absent_derived_rows_read_as_not_indexed() {
+        let s = leep_derive::integrity::KindStats {
+            checked: 2637,
+            missing: 1922,
+            ..Default::default()
+        };
+        let line = derived_line("history-tree-v4", &s, "");
+        assert!(line.contains("not indexed 1922"), "{line}");
+        assert!(!line.contains("missing"), "{line}");
+    }
 
     fn timing() -> LeaseTiming {
         LeaseTiming {

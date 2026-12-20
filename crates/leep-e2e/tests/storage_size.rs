@@ -398,7 +398,10 @@ fn dir_bytes(dir: &Path) -> u64 {
     };
     rd.flatten()
         .map(|e| {
-            let m = e.metadata().unwrap();
+            // A server's temp file can go between `read_dir` and here.
+            let Ok(m) = e.metadata() else {
+                return 0;
+            };
             if m.is_dir() {
                 dir_bytes(&e.path())
             } else {
