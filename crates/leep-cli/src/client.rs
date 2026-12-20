@@ -713,7 +713,7 @@ impl Client {
         if self.refused_lately() {
             return Err(CliError::new(
                 ErrorKind::Unreachable,
-                format!("cannot reach {}: it refused a moment ago", self.base),
+                format!("cannot reach {}: it refused a moment ago", self.shown),
             ));
         }
         Ok(())
@@ -2415,7 +2415,7 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let c = Client::new(&format!("http://{addr}"));
+        let c = Client::new(&format!("http://u:hunter2@{addr}"));
         assert!(!c.refused_lately());
         assert!(c.get_ref("main").is_err());
         assert!(c.refused_lately());
@@ -2424,7 +2424,9 @@ mod tests {
             &["HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"],
         );
         let notes = c.notes_on(&["a.rs".to_string()], None, Duration::from_secs(2));
-        assert!(notes.is_err());
+        let skipped = notes.unwrap_err().to_string();
+        assert!(skipped.contains("refused a moment ago"), "{skipped}");
+        assert!(!skipped.contains("hunter2"), "{skipped}");
         assert!(c.clone().notices_now().is_err());
         assert_eq!(seen.load(Ordering::SeqCst), 0);
         // A request the command needs is still sent, and its answer ends
