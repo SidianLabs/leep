@@ -93,6 +93,10 @@ struct Args {
     /// with its path-history and log-filter rows).
     #[arg(long)]
     database_url: Option<String>,
+    /// Bearer token sent to the servers (not to --metrics or the database),
+    /// for servers run with --tokens-file. Help never shows its value.
+    #[arg(long, env = "LEEP_TOKEN")]
+    token: Option<String>,
     /// Seconds between warmer-lag samples.
     #[arg(long, default_value_t = 2)]
     lag_every: u64,
@@ -282,6 +286,13 @@ enum ReadAnswer {
 }
 
 impl Shared {
+    /// Whether the measuring window is open now. Asked when an operation
+    /// ends, not when its cycle began: a cycle started in the ramp has its
+    /// operations and refusals in the window counted too.
+    fn in_window(&self) -> bool {
+        self.measuring.load(Ordering::Relaxed) && !self.stop.load(Ordering::Relaxed)
+    }
+
     async fn call<T: serde::de::DeserializeOwned>(
         &self,
         server: usize,
@@ -464,7 +475,6 @@ async fn agent(s: Arc<Shared>, who: usize, start_after: Duration) -> Tally {
     let mut last_base: Option<ChangesetId> = None;
     while !s.stop.load(Ordering::Relaxed) {
         seq += 1;
-        let measuring = s.measuring.load(Ordering::Relaxed);
         // Working-copy sync: the ref, then the agent's own files at it.
         let mut head = s.heads.newest();
         if s.args.sync {
@@ -487,7 +497,7 @@ async fn agent(s: Arc<Shared>, who: usize, start_after: Duration) -> Tally {
                 Answer::Refused(_) => t.error("sync refused"),
                 Answer::Lost(e) => t.error(format!("sync {e}")),
             }
-            t.time(measuring, "sync", t0);
+            t.time(s.in_window(), "sync", t0);
         }
         let Some(head) = head else {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -545,20 +555,20 @@ async fn agent(s: Arc<Shared>, who: usize, start_after: Duration) -> Tally {
             let t0 = Instant::now();
             match s.read(server, &path, indexed).await {
                 ReadAnswer::Ok { stale } => {
-                    t.time(measuring, op, t0);
-                    if stale && measuring {
+                    t.time(s.in_window(), op, t0);
+                    if stale && s.in_window() {
                         *t.stale.entry(op).or_default() += 1;
                     }
                 }
                 ReadAnswer::Indexing => {
-                    if measuring {
+                    if s.in_window() {
                         *t.indexing.entry(op).or_default() += 1;
                     }
                 }
                 // Not retried: the agent moves on, after the wait the server
                 // asked for, so shed agents do not spin on a full class.
                 ReadAnswer::Shed(wait) => {
-                    if measuring {
+                    if s.in_window() {
                         let class = read_class(kind, &path).unwrap_or(op);
                         *t.shed.entry(class).or_default() += 1;
                     }
@@ -589,7 +599,7 @@ async fn agent(s: Arc<Shared>, who: usize, start_after: Duration) -> Tally {
             }
             let t0 = Instant::now();
             match s.put_blob(server, body.clone().into_bytes()).await {
-                Answer::Ok(_) => t.time(measuring, "upload", t0),
+                Answer::Ok(_) => t.time(s.in_window(), "upload", t0),
                 Answer::Status(c) => {
                     t.error(format!("upload {c}"));
                     upload_failed = true;
@@ -650,7 +660,7 @@ async fn agent(s: Arc<Shared>, who: usize, start_after: Duration) -> Tally {
                 continue;
             }
         };
-        t.time(measuring, "create", t0);
+        t.time(s.in_window(), "create", t0);
 
         let land_id = s.args.land_id.then(|| {
             let h = blake3::hash(marker.as_bytes());
@@ -666,7 +676,7 @@ async fn agent(s: Arc<Shared>, who: usize, start_after: Duration) -> Tally {
             land_id,
         })
         .expect("encodes");
-        if s.measuring.load(Ordering::Relaxed) && !s.stop.load(Ordering::Relaxed) {
+        if s.in_window() {
             t.sent_in_window = true;
         }
         let t0 = Instant::now();
@@ -686,7 +696,9 @@ async fn agent(s: Arc<Shared>, who: usize, start_after: Duration) -> Tally {
                 // sent again, keyed or not, after the wait plus jitter, as
                 // `leep land` does. It does not use up the land's tries.
                 Answer::Refused(wait) => {
-                    t.admission += 1;
+                    if s.in_window() {
+                        t.admission += 1;
+                    }
                     tries -= 1;
                     sleep_unless_stopped(&s, wait.mul_f64(1.0 + rng.unit() / 2.0)).await;
                     if s.stop.load(Ordering::Relaxed) {
@@ -714,10 +726,8 @@ async fn agent(s: Arc<Shared>, who: usize, start_after: Duration) -> Tally {
                 break None;
             }
         };
-        let in_window = s.measuring.load(Ordering::Relaxed) && !s.stop.load(Ordering::Relaxed);
-        if measuring || in_window {
-            t.time(true, "land", t0);
-        }
+        let in_window = s.in_window();
+        t.time(in_window, "land", t0);
         match answer {
             Some(LandResponse::Landed {
                 landed, rebased, ..
@@ -1147,11 +1157,24 @@ fn lag_summary(v: &mut [u64]) -> Option<(u64, u64)> {
     Some((v[v.len() / 2], *v.last().unwrap()))
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args: Args = leep_core::help_env::parse();
-    let client = Client::builder()
+/// The servers' client, which sends `--token` on every request, and the
+/// metrics scraper, which sends no token: the token goes nowhere else.
+fn clients(args: &Args) -> Result<(Client, Client)> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = args.token.as_deref().filter(|t| !t.is_empty()) {
+        let mut v = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| anyhow::anyhow!("--token / LEEP_TOKEN is not a valid header value"))?;
+        v.set_sensitive(true);
+        headers.insert(reqwest::header::AUTHORIZATION, v);
+    }
+    let scraper = Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(args.request_timeout))
+        .build()?;
+    let servers = Client::builder()
+        .no_proxy()
+        .default_headers(headers)
         // The server's token goes nowhere else.
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(args.request_timeout))
@@ -1160,6 +1183,13 @@ async fn main() -> Result<()> {
         .pool_idle_timeout(Duration::from_secs(20))
         .pool_max_idle_per_host(args.agents.max(16))
         .build()?;
+    Ok((servers, scraper))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Args = leep_core::help_env::parse();
+    let (client, scraper) = clients(&args)?;
     let run = {
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -1206,7 +1236,7 @@ async fn main() -> Result<()> {
         .collect();
     tokio::time::sleep(ramp).await;
 
-    let before = scrape(&client, &args.metrics).await;
+    let before = scrape(&scraper, &args.metrics).await;
     let bytes_before = match &pool {
         Some(p) => Some((db_bytes(p).await?, logical_bytes(p).await?)),
         None => None,
@@ -1233,7 +1263,7 @@ async fn main() -> Result<()> {
         })
     });
     let pool_task = (!args.metrics.is_empty()).then(|| {
-        let (s, client) = (Arc::clone(&s), client.clone());
+        let (s, client) = (Arc::clone(&s), scraper.clone());
         tokio::spawn(async move {
             let mut max: BTreeMap<String, f64> = BTreeMap::new();
             while !s.stop.load(Ordering::Relaxed) {
@@ -1250,7 +1280,7 @@ async fn main() -> Result<()> {
     tokio::time::sleep(Duration::from_secs(args.duration)).await;
     s.stop.store(true, Ordering::Relaxed);
     let elapsed = started.elapsed().as_secs_f64();
-    let after = scrape(&client, &args.metrics).await;
+    let after = scrape(&scraper, &args.metrics).await;
     let max_pool_in_use = match pool_task {
         Some(t) => t.await?,
         None => BTreeMap::new(),
@@ -1518,6 +1548,68 @@ mod tests {
             }
         });
         format!("http://{addr}")
+    }
+
+    /// A server that answers 200 and keeps the head of every request.
+    async fn recording() -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let heads = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let heads = Arc::clone(&heads);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    heads
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// `--token` goes to the servers on every request and never to the
+    /// metrics endpoints; without one, no Authorization is sent.
+    #[tokio::test]
+    async fn the_token_goes_to_the_servers_only() {
+        let (url, seen) = recording().await;
+        let args = Args::parse_from(["leep-swarm", "--token", "sekret-for-test"]);
+        let (servers, scraper) = clients(&args).unwrap();
+        servers
+            .get(format!("{url}/v1/refs/main"))
+            .send()
+            .await
+            .unwrap();
+        scrape(&scraper, &[url.clone()]).await;
+        let heads = seen.lock().unwrap().clone();
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert!(
+            heads[0].contains("authorization: bearer sekret-for-test"),
+            "{}",
+            heads[0]
+        );
+        assert!(!heads[1].contains("authorization"), "{}", heads[1]);
+
+        let (url, seen) = recording().await;
+        // Whatever LEEP_TOKEN the test process has.
+        let mut none = Args::parse_from(["leep-swarm"]);
+        none.token = None;
+        let (servers, _) = clients(&none).unwrap();
+        servers
+            .get(format!("{url}/v1/refs/main"))
+            .send()
+            .await
+            .unwrap();
+        assert!(!seen.lock().unwrap()[0].contains("authorization"));
     }
 
     #[tokio::test]
