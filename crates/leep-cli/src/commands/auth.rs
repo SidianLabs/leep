@@ -329,7 +329,10 @@ fn read_token(with_token: bool) -> Result<String> {
 
 #[derive(Serialize)]
 struct LoginOut {
+    /// The server, without userinfo.
     server: String,
+    /// The token store's entry, without userinfo: it names the entry, but
+    /// is not the key when the key held a credential.
     stored_for: String,
     name: Option<String>,
     role: Option<String>,
@@ -339,6 +342,7 @@ struct LoginOut {
 /// Browser login when the server offers it and nothing asked for a token;
 /// otherwise read a token (stdin or a hidden prompt).
 fn obtain_token(a: &LoginArgs, server: &str, json: bool) -> Result<String> {
+    let shown = leep_core::redact::url(server);
     if !a.with_token && !a.paste {
         match super::auth_device::auth_config(server)? {
             Some(cfg) if cfg.github.is_some() => {
@@ -346,7 +350,7 @@ fn obtain_token(a: &LoginArgs, server: &str, json: bool) -> Result<String> {
                 // On stderr either way, so `--json` keeps stdout to the result.
                 let _ = json;
                 let mut say = |l: &str| eprintln!("{l}");
-                say(&format!("Logging in to {server} with GitHub."));
+                say(&format!("Logging in to {shown} with GitHub."));
                 let gh_token = super::auth_device::github_device_flow(
                     &super::auth_device::github_url(),
                     &gh.client_id,
@@ -358,10 +362,10 @@ fn obtain_token(a: &LoginArgs, server: &str, json: bool) -> Result<String> {
             _ => {
                 if !std::io::stdin().is_terminal() {
                     return Err(CliError::user(format!(
-                        "{server} does not offer browser login; pipe a token to `leep auth login --with-token`"
+                        "{shown} does not offer browser login; pipe a token to `leep auth login --with-token`"
                     )));
                 }
-                eprintln!("{server} does not offer browser login; paste a token instead.");
+                eprintln!("{shown} does not offer browser login; paste a token instead.");
             }
         }
     }
@@ -370,13 +374,17 @@ fn obtain_token(a: &LoginArgs, server: &str, json: bool) -> Result<String> {
 
 fn agent(a: &AgentArgs, ctx: &AuthCtx) -> Result<i32> {
     let server = need_server(ctx)?;
+    let shown = leep_core::redact::url(&server);
     let (parent, _) =
         pick_token(ctx.flag, ctx.env, ctx.working_copy, Some(&server)).ok_or_else(|| {
             CliError::new(
                 crate::error::ErrorKind::Auth,
-                format!("no token for {server}, so there is nothing to derive an agent token from"),
+                format!("no token for {shown}, so there is nothing to derive an agent token from"),
             )
-            .with_hint(format!("log in first: leep auth login --server {server}"))
+            .with_hint({
+                let (server, again) = crate::client::hint_server(&server);
+                format!("log in first: leep auth login --server {server}{again}")
+            })
         })?;
     let issued = super::auth_device::delegate(
         &server,
@@ -405,9 +413,10 @@ fn agent(a: &AgentArgs, ctx: &AuthCtx) -> Result<i32> {
 
 fn login(a: &LoginArgs, ctx: &AuthCtx) -> Result<i32> {
     let server = need_server(ctx)?;
+    let shown = leep_core::redact::url(&server);
     if in_clear(&server) {
         eprintln!(
-            "warning: {server} is not https, so anyone on the way to it can read the token \
+            "warning: {shown} is not https, so anyone on the way to it can read the token \
              this login sends"
         );
     }
@@ -416,12 +425,12 @@ fn login(a: &LoginArgs, ctx: &AuthCtx) -> Result<i32> {
         .whoami()
         .map_err(|e| {
             CliError::user(format!(
-                "{server} did not accept the token, so nothing was stored: {e}"
+                "{shown} did not accept the token, so nothing was stored: {e}"
             ))
         })?;
     if who.name.is_none() {
         return Err(CliError::user(format!(
-            "{server} does not check tokens (authentication is off); nothing to store"
+            "{shown} does not check tokens (authentication is off); nothing to store"
         )));
     }
     let key = if a.exact {
@@ -441,16 +450,20 @@ fn login(a: &LoginArgs, ctx: &AuthCtx) -> Result<i32> {
     );
     hosts.save(&path)?;
     if ctx.json {
+        // JSON goes to CI logs too, so both addresses lose their userinfo.
+        // They are for reading, not a key: a server whose address carries
+        // the credential needs it given again to be reached.
         print_json(&LoginOut {
-            server,
-            stored_for: key,
+            server: leep_core::redact::without_credentials(&server),
+            stored_for: leep_core::redact::without_credentials(&key),
             name: who.name,
             role: who.role,
             kind: who.kind,
         })?;
     } else {
         eprintln!(
-            "Logged in to {key} as {} ({}{}).",
+            "Logged in to {} as {} ({}{}).",
+            leep_core::redact::url(&key),
             who.name.as_deref().unwrap_or("?"),
             who.role.as_deref().unwrap_or("?"),
             who.kind
@@ -499,18 +512,18 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
             .whoami()
         {
             Ok(w) => HostStatus {
-                server: k.clone(),
+                server: leep_core::redact::without_credentials(k),
                 name: w.name,
                 role: w.role,
                 kind: w.kind,
                 state: "ok".into(),
             },
             Err(err) => HostStatus {
-                server: k.clone(),
+                server: leep_core::redact::without_credentials(k),
                 name: e.name.clone(),
                 role: None,
                 kind: None,
-                state: err.to_string(),
+                state: leep_core::redact::text(&err.to_string()),
             },
         };
         out.push(s);
@@ -527,7 +540,10 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
         print_json(&StatusOut {
             store: path.display().to_string(),
             hosts: out,
-            server: ctx.server.clone(),
+            server: ctx
+                .server
+                .as_deref()
+                .map(leep_core::redact::without_credentials),
             token_source,
         })?;
     } else {
@@ -538,7 +554,7 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
             if h.state == "ok" {
                 outln!(
                     "{}: logged in as {} ({}{})",
-                    h.server,
+                    leep_core::redact::url(&h.server),
                     h.name.as_deref().unwrap_or("?"),
                     h.role.as_deref().unwrap_or("?"),
                     h.kind
@@ -550,13 +566,13 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
                 failed = true;
                 outln!(
                     "{}: stored token for {} does not work: {}",
-                    h.server,
+                    leep_core::redact::url(&h.server),
                     h.name.as_deref().unwrap_or("?"),
                     h.state
                 );
             }
         }
-        if let Some(s) = &ctx.server {
+        if let Some(s) = ctx.server.as_deref().map(leep_core::redact::url) {
             match token_source {
                 Some(src) => eprintln!("Commands for {s} use the token from {}.", src.describe()),
                 None => eprintln!("Commands for {s} have no token."),
@@ -570,16 +586,20 @@ fn logout(ctx: &AuthCtx) -> Result<i32> {
     let path = store_path()?;
     let mut hosts = Hosts::load(&path)?;
     let server = server_or_only(ctx, &hosts)?;
+    let shown = leep_core::redact::url(&server);
     let Some(key) = hosts.key_for(&server).map(str::to_string) else {
-        return Err(CliError::user(format!("not logged in to {server}")));
+        return Err(CliError::user(format!("not logged in to {shown}")));
     };
     hosts.hosts.remove(&key);
     hosts.save(&path)?;
     if ctx.json {
-        print_json(&serde_json::json!({ "logged_out": key }))?;
+        print_json(&serde_json::json!({
+            "logged_out": leep_core::redact::without_credentials(&key)
+        }))?;
     } else {
         eprintln!(
-            "Logged out of {key}. The token itself still works until the operator revokes it."
+            "Logged out of {}. The token itself still works until the operator revokes it.",
+            leep_core::redact::url(&key)
         );
     }
     Ok(0)
@@ -589,13 +609,14 @@ fn token(ctx: &AuthCtx) -> Result<i32> {
     let path = store_path()?;
     let hosts = Hosts::load(&path)?;
     let server = server_or_only(ctx, &hosts)?;
+    let shown = leep_core::redact::url(&server);
     match hosts.token_for(&server) {
         Some(t) => {
             outln!("{t}");
             Ok(0)
         }
         None => Err(CliError::user(format!(
-            "not logged in to {server}; run `leep auth login`"
+            "not logged in to {shown}; run `leep auth login`"
         ))),
     }
 }

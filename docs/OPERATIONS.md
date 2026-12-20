@@ -11,7 +11,22 @@ it when it is true of your deployment, and redo the list after an upgrade.
   is practised: add, SIGHUP every server, roll out, remove, SIGHUP
   ([DEPLOY.md](DEPLOY.md#reloading-config)), and
   [LeepTokensExpiringSoon](RUNBOOKS.md#leeptokensexpiringsoon) reaches
-  someone who will rotate.
+  someone who will rotate. The `--help` of `leep`, `leep-server`,
+  `leep-git` and the soak tools names the environment variables an option
+  reads but never prints their values. That covers clap options only:
+  `leep-mcp` has no `--help`, and `LEEP_EXTRA_HEADERS` and
+  `LEEP_GITHUB_TOKEN` are read without one. Errors about a store URL, the
+  CLI's errors, its `auth` messages and `leep whoami` print URLs with the
+  userinfo and query values replaced (`leep auth ... --json` and
+  `whoami --json` remove the userinfo, and that address does not reach a
+  server whose credential was in it). Query keys are kept, so a secret put
+  where a key goes is not hidden. In free text a credential is found only
+  after a `scheme://`, a password of digits alone that lost its `@`
+  reads as a port and is shown, and a space in a userinfo with no `:`
+  before it (`postgres://SEC RET@h/db`) ends the URL there. `leep env export` prints the server in
+  full by design, for `eval`. A URL inside other messages and logs may
+  still be printed whole: keep credentials out of URLs where a variable or
+  a file can hold them.
 - [ ] **TLS and the proxy.** A TLS-terminating reverse proxy sits in front;
   `leep-server` never terminates TLS ([DEPLOY.md](DEPLOY.md)). The metrics
   port is private and not published through it ([Metrics](#metrics)). Probes

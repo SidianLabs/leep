@@ -24,7 +24,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::Parser;
 use ed25519_dalek::SigningKey;
 use leep_core::signature::format_public_key;
 
@@ -212,7 +211,7 @@ fn locate_bins(args: &Args) -> Result<PathBuf> {
 
 #[tokio::main]
 async fn main() {
-    let args = Args::parse();
+    let args: Args = leep_core::help_env::parse();
     match run(args).await {
         Ok(true) => {}
         Ok(false) => std::process::exit(1),
@@ -401,7 +400,11 @@ async fn run(args: Args) -> Result<bool> {
     if let Some(mut db) = pg {
         if args.keep_data || failed {
             db.keep();
-            eprintln!("kept database {} ({})", db.name, db.url);
+            eprintln!(
+                "kept database {} ({})",
+                db.name,
+                leep_core::redact::url(&db.url)
+            );
         } else {
             db.close().context("dropping the soak database")?;
         }

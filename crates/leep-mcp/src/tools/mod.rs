@@ -85,8 +85,10 @@ pub(crate) fn describe(e: &CliError) -> String {
 }
 
 impl From<leep_core::Error> for ToolError {
+    /// Through [`leep_core::redact::text`]: a store or server URL in the
+    /// error reaches the agent's transcript.
     fn from(e: leep_core::Error) -> Self {
-        ToolError(e.to_string())
+        ToolError(leep_core::redact::text(&e.to_string()))
     }
 }
 

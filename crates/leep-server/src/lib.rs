@@ -821,7 +821,11 @@ where
     let (result, failure) = match tokio::time::timeout(limit, probe).await {
         Ok(Ok(())) => ("ok", None),
         Ok(Err(e)) => {
-            tracing::warn!(store, error = %e, "readiness check failed");
+            tracing::warn!(
+                store,
+                error = %leep_core::redact::text(&e.to_string()),
+                "readiness check failed"
+            );
             ("error", Some("unavailable".to_string()))
         }
         Err(_) => {

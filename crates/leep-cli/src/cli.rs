@@ -219,7 +219,7 @@ pub enum Command {
 
 /// The command line definition with the help text of [`help`].
 pub fn command() -> clap::Command {
-    help::decorate(Cli::command())
+    leep_core::help_env::hide_env_values(help::decorate(Cli::command()))
 }
 
 /// `checkout` is the base of the checkout the binary was built in, if any.
@@ -478,7 +478,8 @@ fn whoami_local(
     source: Option<auth::TokenSource>,
 ) -> agent::Local {
     agent::Local {
-        server: Some(server.to_string()),
+        server: Some(leep_core::redact::without_credentials(server)),
+        server_shown: Some(leep_core::redact::url(server)),
         server_source: Some(server_source(cli).to_string()),
         token_source: source.map(|s| s.describe().to_string()),
         token_file: source

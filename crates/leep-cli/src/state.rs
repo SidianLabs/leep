@@ -69,11 +69,12 @@ impl CommitConfig {
     }
 }
 
-// Manual so the token can never reach logs through `{:?}`.
+// Manual so the token, or a credential in the server's address, can never
+// reach logs through `{:?}`.
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
-            .field("server", &self.server)
+            .field("server", &leep_core::redact::url(&self.server))
             .field("target_ref", &self.target_ref)
             .field("prefixes", &self.prefixes)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
@@ -811,6 +812,26 @@ mod tests {
         // Empty or blank values fall through.
         assert_eq!(r(Some(""), Some(" "), Some("c")).as_deref(), Some("c"));
         assert_eq!(r(Some(" f \n"), None, None).as_deref(), Some("f"));
+    }
+
+    /// `{:?}` shows neither the token nor a credential in the address.
+    #[test]
+    fn config_debug_hides_the_credential_in_the_server() {
+        let cfg = Config {
+            server: "https://bot:SENTINEL@leep.example/r".into(),
+            target_ref: "main".into(),
+            prefixes: vec![],
+            token: Some("TOKENVALUE".into()),
+            author: None,
+            commit: Default::default(),
+            land: Default::default(),
+        };
+        let shown = format!("{cfg:?}");
+        assert!(
+            !shown.contains("SENTINEL") && !shown.contains("TOKENVALUE"),
+            "{shown}"
+        );
+        assert!(shown.contains("https://***@leep.example/r"), "{shown}");
     }
 
     #[test]

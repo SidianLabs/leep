@@ -1149,7 +1149,7 @@ fn lag_summary(v: &mut [u64]) -> Option<(u64, u64)> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let args: Args = leep_core::help_env::parse();
     let client = Client::builder()
         .no_proxy()
         // The server's token goes nowhere else.

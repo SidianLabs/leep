@@ -2258,9 +2258,10 @@ const STORELESS_SUBCOMMANDS: [&str; 3] = ["hash-token", "gen-token", "backup-ver
 /// [`STORELESS_SUBCOMMANDS`]. They stay accepted there (in either position,
 /// and from the environment), so no existing invocation breaks: each
 /// subcommand gets its own hidden copy of every global flag, which clap
-/// then treats exactly like the copy it would have propagated.
+/// then treats exactly like the copy it would have propagated. No
+/// option's environment value shows in help (`leep_core::help_env`).
 fn cli() -> clap::Command {
-    let cmd = <Args as clap::CommandFactory>::command();
+    let cmd = leep_core::help_env::hide_env_values(<Args as clap::CommandFactory>::command());
     let globals: Vec<clap::Arg> = cmd
         .get_arguments()
         .filter(|a| a.is_global_set())

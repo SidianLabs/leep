@@ -36,9 +36,13 @@ fn http_with(redirects: reqwest::redirect::Policy) -> Result<reqwest::blocking::
 
 /// Without the address `e` names: a redirect's may hold a one-time code.
 fn unreachable(server: &str, e: reqwest::Error) -> CliError {
-    match redirect::refusal(server, &e) {
+    match redirect::refusal(&leep_core::redact::url(server), &e) {
         Some(refused) => refused.with_hint(redirect::ELSEWHERE_HINT),
-        None => CliError::user(format!("cannot reach {server}: {}", e.without_url())),
+        None => CliError::user(format!(
+            "cannot reach {}: {}",
+            leep_core::redact::url(server),
+            e.without_url()
+        )),
     }
 }
 
@@ -205,8 +209,12 @@ pub fn github_device_flow(
 /// it points, over http too, so none is followed.
 pub fn exchange(server: &str, access_token: &str) -> Result<IssuedToken> {
     // Its own HTTP client, not `Client`: checked here instead.
-    let url = reqwest::Url::parse(&server_url(server, "/v1/auth/github"))
-        .map_err(|e| CliError::user(format!("bad server URL {server}: {e}")))?;
+    let url = reqwest::Url::parse(&server_url(server, "/v1/auth/github")).map_err(|e| {
+        CliError::user(format!(
+            "bad server URL {}: {e}",
+            leep_core::redact::url(server)
+        ))
+    })?;
     crate::private::check_request(&reqwest::Method::POST, &url, "/v1/auth/github")?;
     let resp = http_with(reqwest::redirect::Policy::none())?
         .post(server_url(server, "/v1/auth/github"))
@@ -220,22 +228,31 @@ pub fn exchange(server: &str, access_token: &str) -> Result<IssuedToken> {
         let to = to.and_then(|v| resp.url().join(v.to_str().ok()?).ok());
         let to = to.map_or_else(|| "another address".into(), |u| redirect::shown(&u));
         return Err(CliError::user(format!(
-            "{server} redirects logins to {to}, and the login was not sent there; if you \
-             trust that address, log in with it as --server"
+            "{} redirects logins to {to}, and the login was not sent there; if you \
+             trust that address, log in with it as --server",
+            leep_core::redact::url(server)
         ))
         .with_hint(redirect::ELSEWHERE_HINT));
     }
     if !resp.status().is_success() {
         return Err(server_error(resp));
     }
-    resp.json()
-        .map_err(|e| CliError::user(format!("unexpected answer from {server}: {e}")))
+    resp.json().map_err(|e| {
+        CliError::user(format!(
+            "unexpected answer from {}: {e}",
+            leep_core::redact::url(server)
+        ))
+    })
 }
 
 /// `POST /v1/auth/agent` with the caller's token.
 pub fn delegate(server: &str, token: &str, req: &AgentTokenRequest) -> Result<IssuedToken> {
-    let url = reqwest::Url::parse(&server_url(server, "/v1/auth/agent"))
-        .map_err(|e| CliError::user(format!("bad server URL {server}: {e}")))?;
+    let url = reqwest::Url::parse(&server_url(server, "/v1/auth/agent")).map_err(|e| {
+        CliError::user(format!(
+            "bad server URL {}: {e}",
+            leep_core::redact::url(server)
+        ))
+    })?;
     crate::private::check_request(&reqwest::Method::POST, &url, "/v1/auth/agent")?;
     let resp = http_with(same_address_only())?
         .post(server_url(server, "/v1/auth/agent"))
@@ -246,8 +263,12 @@ pub fn delegate(server: &str, token: &str, req: &AgentTokenRequest) -> Result<Is
     if !resp.status().is_success() {
         return Err(server_error(resp));
     }
-    resp.json()
-        .map_err(|e| CliError::user(format!("unexpected answer from {server}: {e}")))
+    resp.json().map_err(|e| {
+        CliError::user(format!(
+            "unexpected answer from {}: {e}",
+            leep_core::redact::url(server)
+        ))
+    })
 }
 
 /// `30m`, `12h`, `7d` or plain seconds.

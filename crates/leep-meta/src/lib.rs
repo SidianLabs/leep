@@ -172,7 +172,10 @@ pub async fn open_meta_store_with_pools(
     } else if url.starts_with("mem://") {
         Ok(Arc::new(leep_core::memory::MemoryMetaStore::new()))
     } else {
-        Err(Error::Invalid(format!("unsupported meta store url: {url}")))
+        Err(Error::Invalid(format!(
+            "unsupported meta store url: {}",
+            leep_core::redact::url(url)
+        )))
     }
 }
 
@@ -186,7 +189,10 @@ pub async fn migrate_meta_store(url: &str, dry_run: bool) -> Result<MigrationRep
     } else if url.starts_with("mem://") {
         Err(Error::Invalid("mem:// has no schema to migrate".into()))
     } else {
-        Err(Error::Invalid(format!("unsupported meta store url: {url}")))
+        Err(Error::Invalid(format!(
+            "unsupported meta store url: {}",
+            leep_core::redact::url(url)
+        )))
     }
 }
 
@@ -203,7 +209,10 @@ pub async fn analyze_meta_store(url: &str) -> Result<bool> {
     } else if url.starts_with("sqlite:") || url.starts_with("mem://") {
         Ok(false)
     } else {
-        Err(Error::Invalid(format!("unsupported meta store url: {url}")))
+        Err(Error::Invalid(format!(
+            "unsupported meta store url: {}",
+            leep_core::redact::url(url)
+        )))
     }
 }
 

@@ -309,7 +309,7 @@ fn pct(sorted: &[u64], p: f64) -> f64 {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = Args::parse();
+    let args: Args = leep_core::help_env::parse();
     let client = Client::builder()
         .no_proxy()
         // The server's token goes nowhere else.

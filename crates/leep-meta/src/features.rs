@@ -78,7 +78,10 @@ pub async fn add_store_feature(url: &str, mode: crate::SchemaMode, name: &str) -
     } else if url.starts_with("mem://") {
         Ok(())
     } else {
-        Err(Error::Invalid(format!("unsupported meta store url: {url}")))
+        Err(Error::Invalid(format!(
+            "unsupported meta store url: {}",
+            leep_core::redact::url(url)
+        )))
     }
 }
 
@@ -103,7 +106,10 @@ pub async fn remove_store_feature(url: &str, mode: crate::SchemaMode, name: &str
     } else if url.starts_with("mem://") {
         Ok(())
     } else {
-        Err(Error::Invalid(format!("unsupported meta store url: {url}")))
+        Err(Error::Invalid(format!(
+            "unsupported meta store url: {}",
+            leep_core::redact::url(url)
+        )))
     }
 }
 
@@ -123,7 +129,10 @@ pub async fn has_store_feature(url: &str, mode: crate::SchemaMode, name: &str) -
     } else if url.starts_with("mem://") {
         Ok(false)
     } else {
-        Err(Error::Invalid(format!("unsupported meta store url: {url}")))
+        Err(Error::Invalid(format!(
+            "unsupported meta store url: {}",
+            leep_core::redact::url(url)
+        )))
     }
 }
 

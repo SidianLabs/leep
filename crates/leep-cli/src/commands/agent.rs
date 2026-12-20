@@ -207,7 +207,12 @@ fn unsupported(e: CliError) -> CliError {
 /// and token come from, the working copy, and the agent environment.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Local {
+    /// The server with any userinfo removed (`redact::without_credentials`):
+    /// for reading, not a credential to copy.
     pub server: Option<String>,
+    /// The server as text shows it, a credential masked (`redact::url`).
+    #[serde(skip)]
+    pub server_shown: Option<String>,
     /// `--server`, `LEEP_SERVER` or the working copy's config.
     pub server_source: Option<String>,
     /// Where the token comes from; none when no token is sent.
@@ -258,7 +263,12 @@ pub fn whoami(r: &Remote, local: &Local) -> Result<i32> {
 /// The local half of `leep whoami`, one fact per line.
 pub fn local_lines(l: &Local) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(s) = &l.server {
+    // Redacted even where no caller filled `server_shown`.
+    let shown = l
+        .server_shown
+        .clone()
+        .or_else(|| l.server.as_deref().map(leep_core::redact::url));
+    if let Some(s) = shown {
         out.push(match &l.server_source {
             Some(src) => format!("    server: {s} (from {src})"),
             None => format!("    server: {s}"),
