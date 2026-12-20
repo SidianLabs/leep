@@ -313,3 +313,33 @@ fn diff_with_three_dots_refuses_unrelated_histories() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("share no history"), "{err}");
 }
+
+/// A git-style `HEAD` is not a Leep revision: the miss says to use `@`,
+/// keeping the suffix the user typed.
+#[test]
+fn head_is_answered_with_a_hint_to_use_at() {
+    let mock = Mock::start();
+    let [_, c2, _] = seed_chain(&mock);
+    let client = Client::new(&mock.url);
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Cache::new(dir.path());
+    let r = Remote {
+        client: &client,
+        cache: &cache,
+        base: Some(c2),
+        target_ref: "main",
+        json: false,
+    };
+    for (rev, example) in [
+        ("HEAD", "`@~1`"),
+        ("HEAD~1", "`@~1`"),
+        ("HEAD^", "`@^`"),
+        ("HEAD~3", "use `@~3`"),
+    ] {
+        let e = r.resolve(rev).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NotFound, "{rev}: {e}");
+        let hint = e.hint().unwrap_or_default();
+        assert!(hint.contains("Leep has no HEAD"), "{rev}: {hint}");
+        assert!(hint.contains(example), "{rev}: {hint}");
+    }
+}

@@ -635,7 +635,7 @@ lost or landed twice.
 
 **Impact.** Lands take longer to get in. `leep land` waits the
 `Retry-After` plus jitter and sends the land again under the same land id,
-up to five times or 60 s, then exits 3 and keeps the land pending for the
+until it has waited 60 s, then exits 3 and keeps the land pending for the
 next `leep land`. MCP agents get a retryable tool error with
 `retry_after`. Clients older than #143 report the 503 as an error instead
 of resending.

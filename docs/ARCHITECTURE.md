@@ -1076,7 +1076,12 @@ holds a place in the queue while it reads its changeset, so concurrent
 arrivals cannot all pass the check. Queued lands are never dropped; lands a
 lost lease reroutes go through the new leader's admission. Forwarded lands
 count against the leader's bound, and the follower relays the refusal with
-its headers. The header, not the status, tells clients that nothing was
+its headers. A land sent with a `human` token may wait behind
+`PRIORITY_HEADROOM` (1) batch more than the bound, so a person still lands
+while agents keep the queue full: the server sets it per request through
+`leep_derive::land_priority::scope`, `RefUpdateContext::priority` carries it
+to `admit`, and a forwarded land gets it again from the client's token on
+the leader. The header, not the status, tells clients that nothing was
 done, so `leep land` resends even an unkeyed land after it, with jitter.
 Still proposed: `POST /v1/land/check`, which
 runs one land's step onto the current head in a staging layer that is never
