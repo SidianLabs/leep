@@ -11,7 +11,7 @@ name = "leep-git"
 path = "src/main.rs"
 
 [dependencies]
-leep-core.workspace = true
+leep-core = { workspace = true, features = ["clap"] }
 leep-derive.workspace = true
 leep-store.workspace = true
 leep-meta.workspace = true
@@ -30,6 +30,7 @@ clap = { version = "4", features = ["derive", "env"] }
 gix = { version = "0.89", default-features = false, features = ["sha1", "revision", "parallel"] }
 
 [dev-dependencies]
+leep-core = { workspace = true, features = ["test-support"] }
 async-trait.workspace = true
 # The review gate (ReviewService, RequireReview) lives in the server; the
 # mirror tests need it to show a GitHub approval lets a land through.

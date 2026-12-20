@@ -96,7 +96,10 @@ pub async fn compact_changesets(
             "mem:// keeps changesets in memory, uncompressed".into(),
         ))
     } else {
-        Err(Error::Invalid(format!("unsupported meta store url: {url}")))
+        Err(Error::Invalid(format!(
+            "unsupported meta store url: {}",
+            leep_core::redact::url(url)
+        )))
     }
 }
 

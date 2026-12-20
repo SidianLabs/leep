@@ -406,7 +406,7 @@ copy instead:
 | `leep env` (or `leep env show`) | The session key, model and token in force, and where each comes from. |
 | `leep env set [--session KEY \| --new-session] [--model NAME] [--token-stdin \| --token-file PATH]` | Keep these. `--new-session` makes a fresh key. `--token-stdin` reads one token line from stdin (for example `leep auth agent w1 \| leep env set --token-stdin`) and writes it to a new owner-only file under the user config directory (`~/.config/leep/agent-tokens/`, `%APPDATA%\leep\agent-tokens\` on Windows); `--token-file` names a file you keep yourself, which must be owner-only and outside the working copy (exit 1 otherwise, with the fix). Setting another token deletes a file `--token-stdin` made. |
 | `leep env unset [--session] [--model] [--token-file]` | Forget those values (all of them without flags); a token file `--token-stdin` made is deleted, and an empty environment removes the file. |
-| `leep env export` | `export` lines for a POSIX shell: `eval "$(leep env export)"` sets `LEEP_SERVER`, `LEEP_AGENT_SESSION`, `LEEP_AGENT_MODEL`, and `LEEP_TOKEN` read from its file with `$(cat ...)`. The token itself is never printed. |
+| `leep env export` | `export` lines for a POSIX shell: `eval "$(leep env export)"` sets `LEEP_SERVER`, `LEEP_AGENT_SESSION`, `LEEP_AGENT_MODEL`, and `LEEP_TOKEN` read from its file with `$(cat ...)`. The token itself is never printed, but `LEEP_SERVER` is the address in full, so a credential in its userinfo is printed: keep the output out of logs. |
 
 What is stored where:
 

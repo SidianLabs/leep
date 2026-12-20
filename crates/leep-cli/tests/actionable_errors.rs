@@ -435,3 +435,34 @@ fn a_login_over_plain_http_warns_before_it_sends_anything() {
     let quiet = stderr("https://leep.invalid");
     assert!(!quiet.contains("warning"), "{quiet}");
 }
+
+/// `leep whoami` names the server without the password a URL may carry, in
+/// text (masked) and in JSON (userinfo removed).
+#[test]
+fn whoami_never_prints_a_password_in_the_server_url() {
+    let server = Mock::start();
+    let leep = Leep::new();
+    let dir = tempfile::tempdir().unwrap();
+    let with_pw = server.url.replacen("http://", "http://leep:SENTINEL@", 1);
+    let text = leep
+        .cmd(dir.path(), &["whoami"])
+        .env("LEEP_SERVER", &with_pw)
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&text.stdout),
+        String::from_utf8_lossy(&text.stderr)
+    );
+    assert!(!all.contains("SENTINEL"), "{all}");
+    assert!(all.contains("http://***@"), "{all}");
+    let json = leep
+        .cmd(dir.path(), &["--json", "whoami"])
+        .env("LEEP_SERVER", &with_pw)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&json.stdout);
+    assert!(!out.contains("SENTINEL"), "{out}");
+    let v: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(v["local"]["server"], server.url.as_str(), "{out}");
+}

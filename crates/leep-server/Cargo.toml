@@ -12,7 +12,7 @@ name = "leep-server"
 path = "src/main.rs"
 
 [dependencies]
-leep-core.workspace = true
+leep-core = { workspace = true, features = ["clap"] }
 leep-derive.workspace = true
 leep-gitobj.workspace = true
 leep-meta.workspace = true
@@ -53,6 +53,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 libc = "0.2"
 
 [dev-dependencies]
+leep-core = { workspace = true, features = ["test-support"] }
 # A bucket a test can act in the middle of; what leep-store uses.
 object_store = "0.14"
 leep-derive = { workspace = true, features = ["test-hooks"] }

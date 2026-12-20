@@ -10,27 +10,12 @@ use std::time::{Duration, Instant};
 
 use gix::ObjectId;
 
-/// Remove `user:password@` from every URL in `text`, so a remote URL that
-/// carries a token never reaches a log line, the status file or a metric.
+/// `text` with every URL's credential masked, so a remote URL that carries
+/// a token never reaches a log line, the status file or a metric. The one
+/// redaction the CLI and the server use too ([`leep_core::redact::text`]),
+/// with its limits.
 pub fn redact(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(i) = rest.find("://") {
-        let (head, tail) = rest.split_at(i + 3);
-        out.push_str(head);
-        let end = tail
-            .find(|c: char| c.is_whitespace() || c == '/' || c == '\'' || c == '"')
-            .unwrap_or(tail.len());
-        match tail[..end].rfind('@') {
-            Some(at) => {
-                out.push_str("***@");
-                rest = &tail[at + 1..];
-            }
-            None => rest = tail,
-        }
-    }
-    out.push_str(rest);
-    out
+    leep_core::redact::text(text)
 }
 
 /// How a push ended. A rejection is the remote refusing the update (not a
@@ -314,6 +299,10 @@ mod tests {
         );
         assert_eq!(redact("file:///var/tmp/r.git"), "file:///var/tmp/r.git");
         assert_eq!(redact("no url here"), "no url here");
+        // A raw `/` in a password (malformed, but sent as typed) is still
+        // hidden: the one redaction reads to the last `@`.
+        let out = redact("push to https://u:PW/X@h/repo failed");
+        assert!(!out.contains("PW"), "{out}");
     }
 
     #[test]

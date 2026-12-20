@@ -63,6 +63,10 @@ const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
 #[derive(Clone)]
 pub struct Client {
     base: String,
+    /// `base` as messages show it: userinfo and query values replaced
+    /// (`leep_core::redact::url`), made once here so no message prints the
+    /// raw URL.
+    shown: String,
     http: Http,
     has_token: bool,
     /// Sent as `X-Request-Id` on every request; shared by clones, so
@@ -493,6 +497,7 @@ impl Client {
         Client {
             bad_extra_headers,
             base: server.trim_end_matches('/').to_string(),
+            shown: leep_core::redact::url(server.trim_end_matches('/')),
             http: builder.build().expect("http client builds"),
             has_token: token.is_some(),
             request_id: Arc::new(Mutex::new(invocation_request_id().to_string())),
@@ -603,6 +608,8 @@ impl Client {
         }
     }
 
+    /// The server's address as configured, credential and all: for
+    /// requests and the token store. Print it through `redact::url`.
     pub fn server(&self) -> &str {
         &self.base
     }
@@ -768,7 +775,8 @@ impl Client {
     fn send_once(&self, req: RequestBuilder) -> Result<Response> {
         self.usable()?;
         let (http, built) = req.build_split();
-        let built = built.map_err(|e| CliError::user(format!("bad request: {e}")))?;
+        let built = built
+            .map_err(|e| CliError::user(leep_core::redact::text(&format!("bad request: {e}"))))?;
         self.guard(&built)?;
         let r = http.execute(built);
         self.heard(&r);
@@ -778,7 +786,8 @@ impl Client {
     fn send(&self, req: RequestBuilder) -> Result<Response> {
         self.usable()?;
         let (http, built) = self.named(req).build_split();
-        let built = built.map_err(|e| CliError::user(format!("bad request: {e}")))?;
+        let built = built
+            .map_err(|e| CliError::user(leep_core::redact::text(&format!("bad request: {e}"))))?;
         // `POST /v1/context` is a query (ADR 0097): sent again on a shed
         // or a rate limit like a search.
         let idempotent = built.method() == reqwest::Method::GET
@@ -871,7 +880,7 @@ impl Client {
     /// A request that never got an answer. A timeout may have taken effect;
     /// a refused connection did not.
     fn unreachable(&self, e: reqwest::Error) -> CliError {
-        if let Some(refused) = crate::redirect::refusal(&self.base, &e) {
+        if let Some(refused) = crate::redirect::refusal(&self.shown, &e) {
             return refused.with_hint(crate::redirect::ELSEWHERE_HINT);
         }
         if let Some(auth) = proxy_refusal(&e) {
@@ -879,7 +888,7 @@ impl Client {
                 .url()
                 .and_then(|u| u.host_str())
                 .map(str::to_string)
-                .unwrap_or_else(|| self.base.clone());
+                .unwrap_or_else(|| self.shown.clone());
             // hyper-util keeps no status for a non-407 refusal: a 403 from an
             // allow-list is the common case, but a 502/503 from a proxy whose
             // upstream is down reads the same, so the hint names both.
@@ -906,7 +915,7 @@ impl Client {
             // No request id: the request never left the proxy.
             return CliError::user(format!(
                 "cannot reach {}: the HTTPS proxy {what}",
-                self.base
+                self.shown
             ))
             .with_hint(hint);
         }
@@ -924,9 +933,16 @@ impl Client {
              `leep whoami` shows which server is asked and where its URL comes from \
              (--server, LEEP_SERVER or .leep/config.json)"
         };
-        CliError::new(kind, format!("cannot reach {}: {e}", self.base))
-            .with_hint(hint)
-            .with_request_id(Some(self.request_id()))
+        CliError::new(
+            kind,
+            format!(
+                "cannot reach {}: {}",
+                self.shown,
+                leep_core::redact::text(&e.to_string())
+            ),
+        )
+        .with_hint(hint)
+        .with_request_id(Some(self.request_id()))
     }
 
     fn json<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T> {
@@ -987,7 +1003,13 @@ impl Client {
             } else {
                 ErrorKind::Server
             };
-            CliError::new(kind, format!("download of blob {hash} failed: {e}"))
+            CliError::new(
+                kind,
+                format!(
+                    "download of blob {hash} failed: {}",
+                    leep_core::redact::text(&e.to_string())
+                ),
+            )
         })
     }
 
@@ -1000,9 +1022,12 @@ impl Client {
             max_bytes,
         };
         let resp = self.send(self.http.post(self.url("/v1/blobs/batch")).json(&req))?;
-        resp.bytes()
-            .map(|b| b.to_vec())
-            .map_err(|e| CliError::server(format!("download of a blob batch failed: {e}")))
+        resp.bytes().map(|b| b.to_vec()).map_err(|e| {
+            CliError::server(format!(
+                "download of a blob batch failed: {}",
+                leep_core::redact::text(&e.to_string())
+            ))
+        })
     }
 
     /// Asks in requests of [`MISSING_BLOBS_CHUNK`] hashes, well under the
@@ -1603,9 +1628,12 @@ impl Client {
             .get("x-leep-kind")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| serde_json::from_value(serde_json::Value::String(s.to_string())).ok());
-        let bytes = resp
-            .bytes()
-            .map_err(|e| CliError::server(format!("download failed: {e}")))?;
+        let bytes = resp.bytes().map_err(|e| {
+            CliError::server(format!(
+                "download failed: {}",
+                leep_core::redact::text(&e.to_string())
+            ))
+        })?;
         Ok((bytes.to_vec(), kind))
     }
 
@@ -1996,7 +2024,11 @@ pub(crate) fn jittered(wait: Duration) -> Duration {
 /// An answer that does not decode: a version mismatch or a broken proxy, so
 /// running the command again will not help.
 fn bad_response(e: reqwest::Error) -> CliError {
-    CliError::server(format!("bad response from server: {e}")).retryable(false)
+    CliError::server(format!(
+        "bad response from server: {}",
+        leep_core::redact::text(&e.to_string())
+    ))
+    .retryable(false)
 }
 
 /// The error a non-success answer means, naming the request: by the id
@@ -2021,6 +2053,36 @@ fn proxy_refusal(e: &(dyn std::error::Error + 'static)) -> Option<bool> {
     None
 }
 
+/// `server` as a hint's command shows it: without userinfo, which a pasted
+/// command would carry into shell history, plus a note to add after the
+/// hint when the address had a credential that must be given again.
+pub(crate) fn hint_server(server: &str) -> (String, &'static str) {
+    let bare = leep_core::redact::without_credentials(server);
+    // Only the authority decides whether a command can be pasted at all; a
+    // masked query value leaves a usable address short of that value.
+    let start = bare.find("://").map_or(0, |i| i + 3);
+    let end = bare[start..]
+        .find(['/', '?', '#'])
+        .map_or(bare.len(), |j| start + j);
+    let lost_userinfo = bare != leep_core::redact::url(server);
+    let note = if bare[start..end].contains("***") {
+        " (the server's address is hidden here: give it in full)"
+    } else {
+        match (lost_userinfo, bare[end..].contains("***")) {
+            (false, false) => "",
+            (true, false) => {
+                " (shown without the credential in the server's address: give it again)"
+            }
+            (false, true) => " (shown with its query values hidden: give them again)",
+            (true, true) => {
+                " (shown without the credential and with its query values hidden: give \
+                 them again)"
+            }
+        }
+    };
+    (bare, note)
+}
+
 /// The next command to run, for a failed request whose error names none:
 /// how to get a token the server takes, what the token may do, and when
 /// running the command again is the answer.
@@ -2028,6 +2090,7 @@ fn next_step(e: CliError, server: &str) -> CliError {
     if e.hint().is_some() {
         return e;
     }
+    let (server, again) = hint_server(server);
     let hint = match e.kind() {
         ErrorKind::Auth
             if e.message().contains("token lacks")
@@ -2041,12 +2104,12 @@ fn next_step(e: CliError, server: &str) -> CliError {
                 .to_string()
         }
         ErrorKind::Auth if e.message().contains("no token") => format!(
-            "log in once with `leep auth login --server {server}` (or set LEEP_TOKEN); \
-             `leep whoami` shows where commands look for a token"
+            "log in once with `leep auth login --server {server}`{again} (or set \
+             LEEP_TOKEN); `leep whoami` shows where commands look for a token"
         ),
         ErrorKind::Auth => format!(
             "`leep whoami` shows which token was sent and where it comes from; log in \
-             again with `leep auth login --server {server}`"
+             again with `leep auth login --server {server}`{again}"
         ),
         ErrorKind::Server => "the server failed; run the command again, and if it keeps \
                               failing, report it with the request id below"
@@ -2272,6 +2335,52 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// A login hint never pastes a credential, and says when one must be
+    /// given again.
+    #[test]
+    fn a_hint_names_the_server_without_its_credential() {
+        let (shown, again) = hint_server("https://bot:hunter2@leep.example/repo");
+        assert_eq!(shown, "https://leep.example/repo");
+        assert!(again.contains("give it again"), "{again}");
+        let (shown, again) = hint_server("https://leep.example/repo");
+        assert_eq!((shown.as_str(), again), ("https://leep.example/repo", ""));
+        // A masked query value is not a hidden address.
+        let (shown, again) = hint_server("https://leep.example/x?token=SECRET");
+        assert_eq!(shown, "https://leep.example/x?token=***");
+        assert!(again.contains("query values hidden"), "{again}");
+        assert!(!again.contains("address is hidden"), "{again}");
+        let (_, again) = hint_server("https://u:pw@leep.example/x?token=SECRET");
+        assert!(
+            again.contains("credential") && again.contains("query"),
+            "{again}"
+        );
+        // A password that lost its `@` hides the authority itself.
+        let (shown, again) = hint_server("https://bot:hunter2x/repo");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(again.contains("hidden"), "{again}");
+        let e = next_step(
+            CliError::new(ErrorKind::Auth, "no token was sent"),
+            "https://bot:hunter2@leep.example",
+        );
+        let hint = e.hint().unwrap();
+        assert!(!hint.contains("hunter2") && !hint.contains("***"), "{hint}");
+        assert!(hint.contains("--server https://leep.example`"), "{hint}");
+    }
+
+    /// A server URL with a password in it never reaches a message: not
+    /// the client's own text, not reqwest's, not the hint.
+    #[test]
+    fn an_unreachable_server_is_named_without_its_password() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = closed.local_addr().unwrap();
+        drop(closed);
+        let c = Client::with_token(&format!("http://leep:SENTINEL@{addr}"), None);
+        let e = c.whoami().unwrap_err();
+        let all = format!("{e} {}", e.hint().unwrap_or(""));
+        assert!(!all.contains("SENTINEL"), "{all}");
+        assert!(all.contains(&format!("http://***@{addr}")), "{all}");
+    }
 
     /// Asking for notices, which are advisory, gives up after a few
     /// seconds on a server that does not answer, instead of holding the

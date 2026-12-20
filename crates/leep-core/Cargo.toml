@@ -6,9 +6,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# `help_env::hide_env_values`, for the binaries.
+clap = ["dep:clap"]
+# `help_env::help_leaks` and friends, which run processes; enable only
+# from dev-dependencies.
+test-support = ["clap"]
+
 [dependencies]
 async-trait.workspace = true
 blake3.workspace = true
+clap = { workspace = true, optional = true }
 bytes.workspace = true
 futures-util.workspace = true
 hex.workspace = true

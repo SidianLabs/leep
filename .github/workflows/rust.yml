@@ -72,6 +72,8 @@ jobs:
       - run: ./scripts/check-runbooks.sh
       # No two ADRs share a number (docs/adr/README.md).
       - run: ./scripts/check-adr-numbers.sh
+      # leep-core's test-support feature runs processes; only dev-dependencies may enable it (ADR 0131).
+      - run: ./scripts/check-test-support.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # For the completion tests, which skip a shell they do not find (bash
       # is on the image).

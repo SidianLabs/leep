@@ -2481,6 +2481,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
+ "clap",
  "futures-util",
  "hex",
  "postcard",

@@ -478,7 +478,7 @@ fn main() {
     limit_malloc_arenas();
     // An import opens every pack it writes (see leep_store::fdlimit).
     leep_store::raise_open_file_limit();
-    let cli = Cli::parse();
+    let cli: Cli = leep_core::help_env::parse();
     let result = (|| -> Result<()> {
         if let Cmd::Mirror { cmd } = cli.cmd {
             let code = run_mirror(cmd)?;

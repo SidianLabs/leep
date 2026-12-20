@@ -17,12 +17,15 @@ mod coord_memory;
 pub mod error;
 pub mod fsync;
 pub mod hash;
+#[cfg(feature = "clap")]
+pub mod help_env;
 pub mod intern;
 pub mod lane;
 pub mod lineage;
 pub mod memory;
 pub mod path;
 pub mod prefix;
+pub mod redact;
 pub mod refname;
 pub mod rename;
 pub mod review;

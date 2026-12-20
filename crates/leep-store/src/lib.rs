@@ -78,8 +78,10 @@ fn packed_while_deleted(hash: &Hash) -> Error {
     ))
 }
 
+/// An object store's error may name the request URL, built from an
+/// `endpoint` that can carry userinfo.
 fn storage_err(e: impl std::fmt::Display) -> Error {
-    Error::Storage(e.to_string())
+    Error::Storage(leep_core::redact::text(&e.to_string()))
 }
 
 /// The path a `file://` URL names, after the scheme. A Windows drive
@@ -107,11 +109,14 @@ pub fn open_object_blob_store(url: &str) -> Result<Option<ObjectBlobStore>> {
     if !url.starts_with("s3://") {
         return Ok(None);
     }
-    let u = url::Url::parse(url).map_err(|e| Error::Invalid(format!("bad url {url:?}: {e}")))?;
-    let bucket = u
-        .host_str()
-        .filter(|b| !b.is_empty())
-        .ok_or_else(|| Error::Invalid(format!("missing bucket in {url:?}")))?;
+    let u = url::Url::parse(url)
+        .map_err(|e| Error::Invalid(format!("bad url {:?}: {e}", leep_core::redact::url(url))))?;
+    let bucket = u.host_str().filter(|b| !b.is_empty()).ok_or_else(|| {
+        Error::Invalid(format!(
+            "missing bucket in {:?}",
+            leep_core::redact::url(url)
+        ))
+    })?;
     let mut cfg = S3Config {
         bucket: bucket.to_string(),
         ..S3Config::default()
@@ -142,7 +147,8 @@ pub fn open_blob_store(url: &str) -> Result<Arc<dyn BlobStore>> {
     }
     if url.contains("://") {
         return Err(Error::Invalid(format!(
-            "unsupported blob store url {url:?}"
+            "unsupported blob store url {:?}",
+            leep_core::redact::url(url)
         )));
     }
     Ok(Arc::new(FsBlobStore::new(PathBuf::from(url))))
@@ -161,7 +167,8 @@ pub fn open_pack_files(url: &str) -> Result<Option<Arc<dyn PackFiles>>> {
     match fs_blob_root(url) {
         Some(root) => Ok(Some(Arc::new(FsPackFiles::new(root)))),
         None => Err(Error::Invalid(format!(
-            "unsupported blob store url {url:?}"
+            "unsupported blob store url {:?}",
+            leep_core::redact::url(url)
         ))),
     }
 }
