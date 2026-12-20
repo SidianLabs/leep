@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use leep_core::api::{
     LandRefusal, LandResponse, RebaseOntoResponse, RebaseResponse, REFUSED_ADMISSION,
 };
+use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::refname::{self, MISSING_REF_MARKER, NOT_FORWARD_MARKER};
 use leep_core::{
     ChangesetId, Error, FileChange, Hash, LandId, LandKey, LandRecord, RefStep, RefUpdateContext,
@@ -2108,16 +2109,22 @@ impl Repo {
         self.copy_of_a_copy(cs, lead, origins).await
     }
 
-    /// Whether `id` is the server's copy (a `rebased-origin-v1` row, which
-    /// only the server's rebase writes) of a changeset already in `head`'s
-    /// history. A server copy is a clean rebase, so its change is its
-    /// origin's, which `head` has.
+    /// Whether `id` (whose changeset is `cs`) is the server's copy (a
+    /// `rebased-origin-v1` row, which only the server's rebase writes) of a
+    /// changeset already in `head`'s history. A server copy is a clean
+    /// rebase, so its change is its origin's, which `head` has. Every copy
+    /// names its origin in `leep.rebased_from`, so a changeset without one
+    /// is answered without reading the row; the claim alone proves nothing.
     async fn copy_of_landed(
         &self,
         id: ChangesetId,
+        cs: &leep_core::Changeset,
         head: ChangesetId,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
     ) -> Result<bool> {
+        if !cs.extra.contains_key(EXTRA_REBASED_FROM) {
+            return Ok(false);
+        }
         let origin = match origins.get(&id) {
             Some(o) => *o,
             None => {
@@ -2434,7 +2441,7 @@ impl Repo {
             }
         }
         let replayed = self
-            .replay_slow(cs, head, &stack, origins, fork, policy, deadline)
+            .replay_slow(cs, head, &stack, &members, origins, fork, policy, deadline)
             .await;
         metrics::counter!("leep_land_replays_total", "path" => "slow").increment(1);
         metrics::histogram!("leep_land_replay_seconds", "path" => "slow")
@@ -2523,6 +2530,7 @@ impl Repo {
         cs: ChangesetId,
         head: ChangesetId,
         stack: &[ChangesetId],
+        members: &[leep_core::Changeset],
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
         fork: Option<ChangesetId>,
         policy: ConflictPolicy,
@@ -2564,9 +2572,9 @@ impl Repo {
         let mut onto = head;
         let mut pairs = Vec::with_capacity(stack.len());
         let mut squashes = StackSquashes::new(stack);
-        for &id in stack.iter().rev() {
+        for (&id, member) in stack.iter().zip(members).rev() {
             deadline.check()?;
-            if self.copy_of_landed(id, head, origins).await? {
+            if self.copy_of_landed(id, member, head, origins).await? {
                 continue;
             }
             match self

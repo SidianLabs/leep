@@ -1980,8 +1980,9 @@ impl Client {
 
     /// `read`, asked again while the server refuses it for being busy (503
     /// with `Leep-Refused`, ADR 0060), after `Retry-After` plus up to 50%
-    /// jitter and a note on stderr naming `what`: a person searching next to
-    /// many agents waits a little instead of getting exit 3 after
+    /// jitter and a note on stderr naming `what` (with busy notes on): a
+    /// person searching next to many agents waits a little instead of
+    /// getting exit 3 after
     /// [`Client::send`]'s quick tries. At most [`READ_RESENDS`] times and
     /// [`READ_WAIT`] of waiting; a stated pause longer than
     /// [`MAX_RETRY_WAIT`] is reported, not waited out, and a client built
@@ -2000,11 +2001,13 @@ impl Client {
                     {
                         return Err(e);
                     }
-                    eprintln!(
-                        "{}; {what} again in {:.1}s",
-                        e.message().trim_start_matches("server: "),
-                        wait.as_secs_f64()
-                    );
+                    if self.busy_notes {
+                        eprintln!(
+                            "{}; {what} again in {:.1}s",
+                            e.message().trim_start_matches("server: "),
+                            wait.as_secs_f64()
+                        );
+                    }
                     std::thread::sleep(wait);
                     waited += wait;
                     refusals += 1;

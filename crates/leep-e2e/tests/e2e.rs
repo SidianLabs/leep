@@ -4080,6 +4080,15 @@ fn merge_and_revert_record_the_agent_and_hint_the_other_side() {
         "{}",
         stderr(&out)
     );
+    // From a subdirectory, the path the hint gives is from the root.
+    write(&w, "docs/x.md", "x\n");
+    let out = client.run(&w.join("docs"), &["log", "x.md"]);
+    assert!(
+        stderr(&out).contains("leep log --path docs/x.md"),
+        "{}",
+        stderr(&out)
+    );
+    fs::remove_dir_all(w.join("docs")).unwrap();
 
     // A conflicted merge: the other side is the merged revision, not `@`.
     client.ok(&w, &["switch", "-c", "feat"]);
