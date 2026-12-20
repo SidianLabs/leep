@@ -101,11 +101,26 @@ pub async fn serve_with(
     let (stop_tx, stop_rx) = watch::channel(false);
     let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
     let mut shutdown = std::pin::pin!(shutdown);
+    let mut at_cap = CapWarning::default();
     loop {
         let slot = match &slots {
-            Some(s) => tokio::select! {
-                p = s.clone().acquire_owned() => Some(p.expect("the semaphore is never closed")),
-                _ = &mut shutdown => break,
+            Some(s) => match s.clone().try_acquire_owned() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    metrics::counter!("leep_connections_at_cap_total").increment(1);
+                    if at_cap.due(Instant::now()) {
+                        tracing::warn!(
+                            max_connections = opts.max_connections.unwrap_or_default(),
+                            "every connection slot is in use, so new connections wait in the \
+                             listen backlog; raise --max-connections (and the open file limit) \
+                             or put more servers behind the load balancer"
+                        );
+                    }
+                    tokio::select! {
+                        p = s.clone().acquire_owned() => Some(p.expect("the semaphore is never closed")),
+                        _ = &mut shutdown => break,
+                    }
+                }
             },
             None => None,
         };
@@ -139,6 +154,28 @@ pub async fn serve_with(
     // Every connection task holds a sender; `None` once they have all ended.
     let _ = done_rx.recv().await;
     Ok(())
+}
+
+/// Rate limit for the full-cap warning: a fleet pinned at the cap would
+/// otherwise log once per accepted connection.
+#[derive(Default)]
+struct CapWarning {
+    last: Option<Instant>,
+}
+
+impl CapWarning {
+    const EVERY: Duration = Duration::from_secs(60);
+
+    fn due(&mut self, now: Instant) -> bool {
+        if self
+            .last
+            .is_some_and(|l| now.duration_since(l) < Self::EVERY)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
 }
 
 /// After a failed `accept`: errors about one connection are skipped; others
@@ -533,5 +570,22 @@ impl http_body::Body for ServeBody {
                 .as_ref()
                 .map_or_else(SizeHint::default, |b| b.size_hint()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server pinned at the cap warns once a minute, not per connection.
+    #[test]
+    fn the_cap_warning_is_said_once_a_minute() {
+        let mut w = CapWarning::default();
+        let t0 = Instant::now();
+        assert!(w.due(t0));
+        assert!(!w.due(t0 + Duration::from_secs(1)));
+        assert!(!w.due(t0 + Duration::from_secs(59)));
+        assert!(w.due(t0 + Duration::from_secs(60)));
+        assert!(!w.due(t0 + Duration::from_secs(61)));
     }
 }
