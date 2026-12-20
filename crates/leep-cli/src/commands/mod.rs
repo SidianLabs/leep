@@ -191,17 +191,18 @@ pub enum Head {
     },
 }
 
-/// What read-only server queries need; works without a working copy.
 /// The hint for a git-style `HEAD` revision, which Leep spells `@`:
-/// `suffix` is what followed it (`~1`, `^`), kept in the example.
+/// `suffix` is what followed it (`~1`, `^`, `~3`), kept in the example.
 pub(crate) fn head_hint(suffix: &str) -> String {
-    let parent = if suffix.is_empty() { "~1" } else { suffix };
-    format!(
-        "Leep has no HEAD: `@` is the working copy's base, `@{parent}` its parent \
-         (`@^` also works)"
-    )
+    match suffix {
+        "" | "~1" | "^" => "Leep has no HEAD: `@` is the working copy's base, and `@~1` \
+                            (or `@^`) its parent"
+            .to_string(),
+        _ => format!("Leep has no HEAD: `@` is the working copy's base, so use `@{suffix}`"),
+    }
 }
 
+/// What read-only server queries need; works without a working copy.
 pub struct Remote<'a> {
     pub client: &'a Client,
     pub cache: &'a Cache,

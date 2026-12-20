@@ -94,8 +94,10 @@ struct Args {
     #[arg(long)]
     database_url: Option<String>,
     /// Bearer token sent to the servers (not to --metrics or the database),
-    /// for servers run with --tokens-file. Help never shows its value.
-    #[arg(long, env = "LEEP_TOKEN")]
+    /// for servers run with --tokens-file. Help never shows its value. Its
+    /// own variable, not `LEEP_TOKEN`, so a swarm run from an agent's shell
+    /// never sends that shell's real token to a load test.
+    #[arg(long, env = "LEEP_SWARM_TOKEN", hide_env_values = true)]
     token: Option<String>,
     /// Seconds between warmer-lag samples.
     #[arg(long, default_value_t = 2)]
@@ -1102,6 +1104,8 @@ struct Report {
     double_lands: Option<usize>,
     lost_lands: Option<usize>,
     ops: BTreeMap<String, OpStats>,
+    /// Over the whole run, setup and drain included, unlike the window's
+    /// counts: an error is worth seeing whenever it happened.
     errors: BTreeMap<String, u64>,
     cas_losses: f64,
     batch_mean: Option<f64>,
@@ -1162,8 +1166,10 @@ fn lag_summary(v: &mut [u64]) -> Option<(u64, u64)> {
 fn clients(args: &Args) -> Result<(Client, Client)> {
     let mut headers = reqwest::header::HeaderMap::new();
     if let Some(token) = args.token.as_deref().filter(|t| !t.is_empty()) {
-        let mut v = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-            .map_err(|_| anyhow::anyhow!("--token / LEEP_TOKEN is not a valid header value"))?;
+        let mut v =
+            reqwest::header::HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                anyhow::anyhow!("--token / LEEP_SWARM_TOKEN is not a valid header value")
+            })?;
         v.set_sensitive(true);
         headers.insert(reqwest::header::AUTHORIZATION, v);
     }
@@ -1525,7 +1531,7 @@ fn print_report(r: &Report) {
         r.land_pool_statements_per_land.map_or("-".into(), |v| format!("{v:.1}")),
     );
     if !r.errors.is_empty() {
-        println!("errors: {:?}", r.errors);
+        println!("errors (whole run, not only the window): {:?}", r.errors);
     }
 }
 
@@ -1589,7 +1595,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        scrape(&scraper, &[url.clone()]).await;
+        scrape(&scraper, std::slice::from_ref(&url)).await;
         let heads = seen.lock().unwrap().clone();
         assert_eq!(heads.len(), 2, "{heads:?}");
         assert!(
@@ -1600,7 +1606,7 @@ mod tests {
         assert!(!heads[1].contains("authorization"), "{}", heads[1]);
 
         let (url, seen) = recording().await;
-        // Whatever LEEP_TOKEN the test process has.
+        // Whatever LEEP_SWARM_TOKEN the test process has.
         let mut none = Args::parse_from(["leep-swarm"]);
         none.token = None;
         let (servers, _) = clients(&none).unwrap();
