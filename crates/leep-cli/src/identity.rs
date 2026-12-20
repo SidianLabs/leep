@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CliError, Result};
 use crate::state::{atomic_write, LandConfig, WorkCopy};
 
-/// Where an author came from, in precedence order.
+/// Where an author came from, in precedence order, except that a commit
+/// asks the server for the token's author before taking the login name
+/// ([`crate::snapshot::author`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
@@ -42,7 +44,11 @@ impl Source {
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "the user config file".into()),
             Source::Git => "git config user.name and user.email".into(),
-            Source::Login => "the login name".into(),
+            Source::Login => {
+                "the login name (a commit takes the token's author or name from the server \
+                 first)"
+                    .into()
+            }
             Source::Server => "the server's name for the token".into(),
         }
     }

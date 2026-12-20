@@ -397,6 +397,55 @@ entries.
 no reverse rows. Only merges (`POST /v1/merge` and other server merges,
 review rules on merges and the path-scope check) use `merge_bases`.
 
+## Amendment (2026-12-20): a squash of a reviewed branch is approved by its reviews
+The flow the CLI documents is `leep review request`, `leep review approve`
+(which approves every changeset of the branch, ADR 0011), then
+`leep land --squash`. The squash S is a new changeset that no reviewer has
+named, and no carry of ADR 0085, 0089 or 0092 reaches it: it does not name
+the changesets it replaces, and a path two of them changed is not any one
+of their changes. So every reviewed branch needed a second round on S.
+
+**The rule.** On a ref that requires reviews, a path of S that its own
+reviews and carries leave pending is approved, as `squash` with
+`carried_from` the tip T, when all of these hold:
+
+- S has a `squash-of-v1` row. Only a checked claim writes one (above), so
+  the row cannot be forged or added later.
+- Checked again at judgement time: S has one parent P, P is in T's history
+  and is not T, and S's root tree is T's. Then S changes exactly what the
+  changesets landing T on P would add change together, nothing more: those
+  are T and its ancestors that P lacks, walked again from the history, not
+  read from `holds` (which also lists the contents of squashes among them).
+  A rebased copy of S passes only if its new parent is in T's history; a
+  copy onto a head that T lacks fails, because its tree would also undo
+  that head's changes.
+- There are at most 64 of those changesets, and each of them passes the
+  land policy for this ref: it has no bad `OWNERS` line, its origins can be
+  read, and it has no pending or rejected path, judged as a land of the
+  branch itself would judge it, with the same head's owners, carries,
+  identical-only rules and lineage rules (ADR 0113), for its own creator.
+- No path of S is rejected, and nobody has rejected or withdrawn on S
+  itself. A reviewer's verdict on S always wins over their verdicts on the
+  branch.
+
+The land check and `review-status?ref=` use the same rule, so a squash
+that the status calls approved lands. The status also names T among the
+origins, with `carried: true`.
+
+**Why this is no weaker than landing the branch.** Landing T as a stack
+needs the same changesets to pass the same judgement, and puts the same
+tree on the ref. S differs only in history: one changeset where the stack
+had several. Who made S does not matter, because the claim fixes S's
+content to T's tree. A squasher cannot add a byte that the branch's
+reviews did not cover. `OWNERS` changes in the branch are judged under the
+head's owners, as in any land.
+
+**What it does not do.** A squash sent without a claim (an older CLI, or a
+claim the server refused) is judged on its own reviews, as before. Review
+requests on T still close by the content rules of ADR 0087. They do not
+close because S landed, since S is not a carry of T. The CLI's squash
+stays one changeset with no `leep.rebased_from`.
+
 ## Related
 A private review ref, readable by named identities only, has been suggested. A
 squash of one could use the same row. But the row would then name changesets

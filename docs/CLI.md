@@ -156,9 +156,15 @@ with the first author they find:
 5. git's identity: `git config --get user.name` and `user.email`, run in the
    working copy root, as `Name <email>` (just the name without an email).
    A missing `git` or an unset name is skipped silently;
-6. the login name (`USER`, `LOGNAME`, `USERNAME`);
-7. the server's name for the token (its `author`, else its `name`; see
-   DEPLOY.md), else `unknown`.
+6. the server's name for the token (its `author`, else its `name`; see
+   DEPLOY.md). A spawned agent inherits its spawner's `author` (ADR 0112);
+   its own name is in the changeset's `Created-by`;
+7. the login name (`USER`, `LOGNAME`, `USERNAME`), when the server names no
+   author (no token, or no answer), else `unknown`.
+
+The token comes before the login name because the login name is only the
+machine's account: agents and people sharing one machine, or a container
+whose user is `user`, would all commit under it.
 
 Blank values count as unset. `amend` keeps the author unless given
 `--author`.
@@ -844,9 +850,16 @@ if no file differs.
   `has_files`; `landed_as` the id or `null`); `squashed.changeset` is
   `null`. A consumer must look at `nothing_to_land` first: `status` is
   `landed` though nothing landed.
-- **Reviews do not carry over.** The changeset is new, and it does not name
-  the ones it replaces. On a ref that requires reviews, have the squash
-  itself approved; the refusal prints its id.
+- **Reviews of the branch count.** On a ref that requires reviews, the
+  squash is approved when every changeset of the branch that it holds
+  would be, for that ref (`leep review approve` on the branch's head
+  approves them all): `review`, `approve`, `land --squash` needs no second
+  round (ADR 0129, amendment of 2026-12-20). The server checks this from
+  the squash claim below, so a squash sent without one, a branch of more
+  than 64 changesets, a branch only partly approved, or a reject or
+  withdrawal on the squash itself still needs the squash approved; the
+  refusal prints its id. `leep review status` of the squash says `squash`
+  on each path that the branch's reviews approve.
 - **What the squash holds is recorded.** The changeset is sent with the
   claim that it is a squash of the branch's head (ADR 0129). The server
   checks it (the same tree, its parent in the head's history, at most 1,000
