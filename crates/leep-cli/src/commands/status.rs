@@ -285,10 +285,16 @@ fn not_on_trunk(ctx: &Ctx, base: ChangesetId, ahead: u64) -> Option<u64> {
     Some(own.min(ahead))
 }
 
-/// Renames among the working copy's deleted and added files.
+/// Renames among the working copy's deleted and added files. A server that
+/// refused a moment ago is not asked for each deleted file's contents; the
+/// cached ones still count.
 pub fn renames(ctx: &Ctx, st: &Status) -> Vec<RenameEntry> {
     working_renames(&ctx.wc, st, RenameOptions::default(), |h| {
-        ctx.cache.fetch(&ctx.client, h).ok()
+        if ctx.client.refused_lately() {
+            ctx.cache.get(h)
+        } else {
+            ctx.cache.fetch(&ctx.client, h).ok()
+        }
     })
     .renames
 }
