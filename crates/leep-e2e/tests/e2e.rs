@@ -3560,8 +3560,9 @@ fn run_two_agents_notices(stores: &Stores, root: &Path) {
         .iter()
         .map(|n| n["level"].as_str().unwrap())
         .collect();
-    // One line for b's session, at its highest level.
-    assert_eq!(levels, ["possible_duplicate"], "{overlaps}");
+    // b's session as a duplicate, and its work on the file beside that,
+    // which the duplicate does not say (ADR 0096, 2026-12-20 amendment).
+    assert_eq!(levels, ["possible_duplicate", "same_file"], "{overlaps}");
     assert!(ada
         .ok(&a, &["who", "--overlaps"])
         .contains("[possible_duplicate]"));

@@ -98,6 +98,9 @@ pub struct Client {
     notices_asked: Arc<std::sync::atomic::AtomicBool>,
     /// Sent as `Leep-Notices` when set: the lowest level wanted, or `off`.
     notice_level: Option<String>,
+    /// Sends `Leep-Notice-Stops: all`: answers carry every notice that
+    /// stops a land of the request's files, said before or not.
+    notice_stops: bool,
     /// Sent as `Leep-Target-Ref` on changeset creates: the working copy's
     /// target ref.
     target_ref: Option<String>,
@@ -514,6 +517,7 @@ impl Client {
             focus: Arc::default(),
             notices_asked: Arc::default(),
             refused_at: Arc::default(),
+            notice_stops: false,
             notice_level: std::env::var(NOTICE_LEVEL_ENV)
                 .ok()
                 .map(|v| v.trim().to_string())
@@ -636,10 +640,21 @@ impl Client {
         if let Some(k) = self.session() {
             req = req.header(SESSION_HEADER, k);
         }
+        if self.notice_stops {
+            req = req.header(NOTICE_STOPS_HEADER, "all");
+        }
         match &self.notice_level {
             Some(l) => req.header(NOTICES_HEADER, l),
             None => req,
         }
+    }
+
+    /// Ask every answer for each notice that stops a land of the request's
+    /// files, said before or not (`Leep-Notice-Stops: all`): for a caller
+    /// that decides a land on them, as the MCP pre-flight check does.
+    pub fn with_notice_stops(mut self, yes: bool) -> Self {
+        self.notice_stops = yes;
+        self
     }
 
     /// Keep `notices` until [`Client::take_notices`].

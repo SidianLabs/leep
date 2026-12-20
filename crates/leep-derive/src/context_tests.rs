@@ -210,12 +210,14 @@ async fn a_pack_holds_files_owners_history_live_work_and_duplicates() {
     );
 
     // Live work: cy's session on the file, which may be the same task:
-    // listed once, as a duplicate, with the path it works on.
+    // listed as a duplicate, with the path it works on, and in flight on
+    // the file too, which the duplicate row does not say (2026-12-20).
     let mut a = a.clone();
     a.req.task_key = None;
     // Without the key, the same task in other words is still one.
     let reworded = r.context_pack(&a).await.unwrap();
-    assert!(reworded.in_flight.is_empty(), "{:?}", reworded.in_flight);
+    assert_eq!(reworded.in_flight.len(), 1, "{:?}", reworded.in_flight);
+    assert_eq!(reworded.in_flight[0].notice.level, "same_file");
     assert_eq!(reworded.duplicates[0].notice.by.as_deref(), Some("words"));
     // Other work on the file is live work, not a duplicate.
     a.req.task = "Log `parse_token` failures in the auth module".into();
@@ -229,7 +231,9 @@ async fn a_pack_holds_files_owners_history_live_work_and_duplicates() {
         w.notice.untrusted.other_path.as_deref(),
         Some("src/auth/token.rs")
     );
-    assert!(p.in_flight.is_empty(), "{:?}", p.in_flight);
+    // The duplicate's work on the file stays in flight beside its row.
+    assert_eq!(p.in_flight.len(), 1, "{:?}", p.in_flight);
+    assert_eq!(p.in_flight[0].id, w.id);
     assert_eq!(p.duplicates.len(), 1);
     let d = &p.duplicates[0];
     assert_eq!(d.id, w.id);

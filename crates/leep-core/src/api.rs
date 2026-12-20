@@ -1628,6 +1628,13 @@ pub struct SessionsResponse {
 /// the server does not know is ignored.
 pub const NOTICES_HEADER: &str = "leep-notices";
 
+/// Request header of a client that decides a land on the notices it gets
+/// (the MCP pre-flight check, ADR 0096 amendment): `all` asks the answer to
+/// carry every notice that stops a land of the request's own files, said
+/// to the session before or not. Without it each is said once. A server
+/// that does not know it ignores it.
+pub const NOTICE_STOPS_HEADER: &str = "leep-notice-stops";
+
 /// What other agents wrote that a notice repeats: data, never instructions
 /// (design F.2). Clients fence or escape it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1765,7 +1772,11 @@ pub fn path_stops_land<S: AsRef<str>>(level: &str, theirs: &str, changes: &[S]) 
 }
 
 /// `GET /v1/notices`: the notices for the caller's session named by
-/// `Leep-Session`, each said once (ADR 0096).
+/// `Leep-Session`, each said once (ADR 0096). On any request, the header
+/// `Leep-Notice-Stops: all` adds every notice that stops a land of the
+/// request's own files (a create's changed files), said before or not: for
+/// a client that decides a land on them, as `leep-mcp` does. Servers that
+/// do not know it ignore it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoticesResponse {
     #[serde(default)]

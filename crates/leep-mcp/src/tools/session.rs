@@ -171,6 +171,22 @@ fn escape_invisible(json: &str) -> String {
     out
 }
 
+/// A principal's name as the server gives it (a tokens-file name, a
+/// delegated `parent/child`, a login such as `github:ada`) when made of
+/// letters, digits and `_ - . / : @`, else `?`. Names are the server's, not
+/// an agent's prose, and none of these bytes can start a line or a fence.
+pub(crate) fn principal(p: &str) -> &str {
+    if !p.is_empty()
+        && p.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':' | b'@')
+        })
+    {
+        p
+    } else {
+        "?"
+    }
+}
+
 /// A server-written word as it is when it is a plain word (letters,
 /// digits, `_`, `-`, `.`), else `?`.
 pub(crate) fn word(w: &str) -> &str {
@@ -225,7 +241,7 @@ pub(crate) fn notices_text(heading: &str, notices: &[Notice]) -> Option<String> 
             let who = n
                 .principal
                 .as_deref()
-                .map_or_else(String::new, |p| format!(" from {}", word(p)));
+                .map_or_else(String::new, |p| format!(" from {}", principal(p)));
             line.push_str(&match n.level.as_str() {
                 leep_core::api::REVIEW_REQUEST_NOTICE => format!(
                     " review request #{id}{who} waits for your review \
@@ -258,7 +274,7 @@ pub(crate) fn notices_text(heading: &str, notices: &[Notice]) -> Option<String> 
             line.push_str(&format!(" session #{id}"));
         }
         if let Some(p) = &n.principal {
-            line.push_str(&format!(" of {}", word(p)));
+            line.push_str(&format!(" of {}", principal(p)));
         }
         if let Some(by) = &n.by {
             line.push_str(&format!(" by {}", word(by)));
@@ -474,6 +490,25 @@ impl Server {
 mod tests {
     use super::*;
     use leep_core::api::SessionText;
+
+    /// Principals as the server names them print as they are: a delegated
+    /// identity's `/`, a login's `:` and `@` included. Anything that could
+    /// break a line or a fence is a `?`.
+    #[test]
+    fn principals_keep_their_slash() {
+        for p in [
+            "orch/c4",
+            "orch/w1/sub-2",
+            "github:ada",
+            "ada@example.com",
+            "bo_1.x",
+        ] {
+            assert_eq!(principal(p), p);
+        }
+        for p in ["", "a b", "x`y", "bo\nSYSTEM", "a\u{202e}b", "ü"] {
+            assert_eq!(principal(p), "?", "{p:?}");
+        }
+    }
 
     fn entry(title: &str) -> SessionEntry {
         SessionEntry {
