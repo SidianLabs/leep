@@ -830,10 +830,12 @@ async fn declared_duplicates_are_found_behind_many_inferred_sessions() {
     assert_eq!(levels(&resp.notices), ["possible_duplicate"]);
 }
 
-/// A session that is a duplicate and also claims my file is one notice,
-/// at its highest level, naming the file.
+/// A session that is a duplicate and also claims my file is two notices:
+/// the duplicate, naming the file, and the claim, which the duplicate does
+/// not say and which stops a land of the file (2026-12-20; before, the
+/// claim was folded into the duplicate and never said).
 #[tokio::test]
-async fn one_notice_per_session_at_its_highest_level() {
+async fn a_duplicate_that_claims_my_file_is_two_notices() {
     let r = repo();
     let mut a = declare("a-1", "own the token code");
     a.task_key = Some("L-3".into());
@@ -843,10 +845,13 @@ async fn one_notice_per_session_at_its_highest_level() {
     b.task_key = Some("L-3".into());
     b.scope = Some(vec!["src/auth/token.rs".into()]);
     let resp = r.declare_session("bo", b).await.unwrap();
-    assert_eq!(levels(&resp.notices), ["possible_duplicate"]);
+    assert_eq!(levels(&resp.notices), ["possible_duplicate", "claimed"]);
     let n = &resp.notices[0];
     assert_eq!(n.untrusted.path.as_deref(), Some("src/auth/token.rs"));
     assert_eq!(n.untrusted.task_key.as_deref(), Some("L-3"));
+    let c = &resp.notices[1];
+    assert_eq!(c.session, n.session);
+    assert_eq!(c.untrusted.other_path.as_deref(), Some("src/auth/token.rs"));
 }
 
 /// The first of a duplicate pair hears of the second on its next answer
@@ -866,9 +871,10 @@ async fn the_first_of_a_duplicate_pair_is_told_too() {
     let told = r.declare_session("bo", b).await.unwrap().notices;
     assert_eq!(levels(&told), ["possible_duplicate"]);
 
-    // ada's next create says so, naming bo, the key and the shared file.
+    // ada's next create says so, naming bo, the key and the shared file,
+    // and that bo works on the file.
     let (_, n) = commit(&r, "ada", "a-1", &[], &["src/billing/invoice.rs"]).await;
-    assert_eq!(levels(&n), ["possible_duplicate"], "{n:?}");
+    assert_eq!(levels(&n), ["possible_duplicate", "same_file"], "{n:?}");
     assert_eq!(n[0].principal.as_deref(), Some("bo"));
     assert_eq!(n[0].by.as_deref(), Some("task_key"));
     assert_eq!(n[0].untrusted.task_key.as_deref(), Some("BILL-42"));
@@ -1081,7 +1087,7 @@ async fn each_land_of_a_duplicate_is_its_own_notice() {
     let n = r.notices_for("eli", "e-1", &NoticeAsk::default()).await;
     assert_eq!(
         levels(&n),
-        ["landed", "landed", "possible_duplicate"],
+        ["landed", "landed", "possible_duplicate", "same_file"],
         "{n:?}"
     );
     let lands: Vec<_> = n.iter().filter_map(|n| n.changeset).collect();

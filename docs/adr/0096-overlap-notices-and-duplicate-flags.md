@@ -556,3 +556,26 @@ so their keys differed. A notice whose other session, landed changeset or
 crowded path is the subject of a row the command listed is now taken as
 shown, at any level or path.
 
+### The pre-flight check reads every notice on its files (2026-12-20)
+
+A fleet test found an MCP agent landing over another session's claim. The
+agent called `leep_task_start` for the claimed file with the other
+session's task key. The pack listed that session as a possible duplicate,
+and `one_per_session` had folded its claim into the duplicate, so the
+claim was never said; the duplicate was said there, so the create's
+answer carried nothing new, and the commit landed. Its `same_file`
+sessions were listed in the pack too and did not stop it either.
+
+- A client deciding a land on notices sends `Leep-Notice-Stops: all`
+  (`leep-mcp` does). The answer then carries every notice that stops a
+  land of the request's own files, said before or not; what was said is
+  still remembered for every other answer. A possible duplicate (which
+  stops whatever the files) is not repeated: it stops once.
+- A possible duplicate that also works on one of my files at `same_file`
+  or `claimed` is two notices, in answers and in a context pack's
+  `in_flight`, not one: the duplicate row says nothing about the file.
+- Cost: none on the wire for a create with nothing contested. An agent
+  that edits a file another live session claims or edits is stopped on
+  each new changeset and lands with `force: true` once agreed, which is
+  the point of a claim.
+

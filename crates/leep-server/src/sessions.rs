@@ -27,7 +27,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use leep_core::api::{
     error_code, DeclareSessionRequest, LandAnswer, LandResponse, Notice, NoticesResponse,
-    OverlapsResponse, NOTICES_HEADER, SESSION_HEADER, TARGET_REF_HEADER,
+    OverlapsResponse, NOTICES_HEADER, NOTICE_STOPS_HEADER, SESSION_HEADER, TARGET_REF_HEADER,
 };
 use leep_core::coord::{SessionFilter, SessionState};
 use leep_core::store::unix_now;
@@ -80,9 +80,15 @@ pub(crate) fn principal(who: &Option<auth::Principal>) -> String {
         .map_or_else(|| ANONYMOUS.to_string(), |p| p.name.clone())
 }
 
-/// The notices a request asks for (`Leep-Notices`, ADR 0096).
+/// The notices a request asks for (`Leep-Notices`, ADR 0096), and with
+/// `Leep-Notice-Stops: all` every one that stops a land of its files.
 fn ask(headers: &HeaderMap) -> Option<NoticeAsk> {
+    let stops = headers
+        .get(NOTICE_STOPS_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim() == "all");
     ask_from_header(headers.get(NOTICES_HEADER).and_then(|v| v.to_str().ok()))
+        .map(|a| NoticeAsk { stops, ..a })
 }
 
 /// The caller's agent session key (`Leep-Session`), if any.

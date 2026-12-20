@@ -17,6 +17,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use leep_core::api::Notice;
+use leep_core::ChangesetId;
 use serde::{Deserialize, Serialize};
 
 use crate::state::atomic_write;
@@ -176,6 +177,13 @@ pub fn now() -> i64 {
 }
 
 impl Memory {
+    /// Forget the held notices `stale` picks, unshown; how many.
+    pub fn drop_held(&mut self, mut stale: impl FnMut(&Notice) -> bool) -> usize {
+        let before = self.held.len();
+        self.held.retain(|(_, n)| !stale(n));
+        before - self.held.len()
+    }
+
     /// Whether notices are held for a later command.
     pub fn holds(&self) -> bool {
         !self.held.is_empty()
@@ -291,10 +299,111 @@ impl Memory {
     }
 }
 
+/// Most changesets [`StaleLanded`] asks the server about per command.
+pub const MAX_LANDED_CHECKS: usize = 8;
+
+/// Which `landed` notices the working copy has already taken: their
+/// changeset is its base, or an ancestor of it (`ancestor(c, base)`, one
+/// merge-base each, at most [`MAX_LANDED_CHECKS`]). Such a notice says
+/// "sync before you land" about work the copy already holds, as after a
+/// `sync` that took it, so it is dropped instead of printed. A check that
+/// fails, or one past the cap, keeps the notice.
+pub struct StaleLanded<F> {
+    base: ChangesetId,
+    ancestor: F,
+    known: std::collections::HashMap<ChangesetId, bool>,
+}
+
+impl<F: FnMut(ChangesetId, ChangesetId) -> Option<bool>> StaleLanded<F> {
+    pub fn new(base: ChangesetId, ancestor: F) -> Self {
+        StaleLanded {
+            base,
+            ancestor,
+            known: Default::default(),
+        }
+    }
+
+    /// Whether `n` is a `landed` notice about a changeset the base holds.
+    pub fn is_stale(&mut self, n: &Notice) -> bool {
+        let Some(c) = n.changeset.filter(|_| n.level == "landed") else {
+            return false;
+        };
+        if c == self.base {
+            return true;
+        }
+        if let Some(&k) = self.known.get(&c) {
+            return k;
+        }
+        let k =
+            self.known.len() < MAX_LANDED_CHECKS && (self.ancestor)(c, self.base).unwrap_or(false);
+        self.known.insert(c, k);
+        k
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use leep_core::api::NoticeText;
+
+    fn landed(c: ChangesetId) -> Notice {
+        Notice {
+            changeset: Some(c),
+            session: None,
+            ..notice("landed", 0, "a.rs", "a.rs")
+        }
+    }
+
+    fn id(n: u8) -> ChangesetId {
+        ChangesetId(leep_core::Hash::of_blob(&[n]))
+    }
+
+    /// A `landed` notice about the base, or an ancestor of it, is stale;
+    /// other levels, and changesets the base lacks, are not. Each changeset
+    /// is asked about once, at most [`MAX_LANDED_CHECKS`] in all, and a
+    /// failed check keeps the notice.
+    #[test]
+    fn landed_notices_the_base_holds_are_stale() {
+        let base = id(0);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut st = StaleLanded::new(base, |c, b| {
+            assert_eq!(b, base);
+            asked.borrow_mut().push(c);
+            match c {
+                c if c == id(1) => Some(true),
+                c if c == id(2) => Some(false),
+                _ => None,
+            }
+        });
+        assert!(st.is_stale(&landed(base)));
+        assert!(st.is_stale(&landed(id(1))));
+        assert!(st.is_stale(&landed(id(1))));
+        assert!(!st.is_stale(&landed(id(2))));
+        assert!(!st.is_stale(&landed(id(3))), "a failed check keeps it");
+        assert!(!st.is_stale(&notice("same_file", 4, "a.rs", "a.rs")));
+        assert_eq!(*asked.borrow(), [id(1), id(2), id(3)], "base is local");
+        for n in 10..30 {
+            st.is_stale(&landed(id(n)));
+        }
+        assert_eq!(asked.borrow().len(), MAX_LANDED_CHECKS);
+    }
+
+    /// Dropped held notices are gone, the rest still held.
+    #[test]
+    fn held_notices_can_be_dropped() {
+        let mut m = Memory::default();
+        let focus = NoticeFocus {
+            paths: Some(vec!["b.rs".into()]),
+            ..Default::default()
+        };
+        assert!(m
+            .select(vec![landed(id(1)), landed(id(2))], &focus, 1000)
+            .is_empty());
+        assert_eq!(m.drop_held(|n| n.changeset == Some(id(1))), 1);
+        let shown = m.select(Vec::new(), &all(), 1001);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].changeset, Some(id(2)));
+    }
 
     fn notice(level: &str, session: u64, mine: &str, theirs: &str) -> Notice {
         Notice {

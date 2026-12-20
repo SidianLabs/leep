@@ -128,6 +128,8 @@ pub struct Data {
     pub notes_one_path: bool,
     /// Answer `GET /v1/notes` only after this long.
     pub notes_delay: Option<std::time::Duration>,
+    /// What `GET /v1/notices` answers, every time.
+    pub notices: Vec<Notice>,
     /// Advertise `blob-batch` in `GET /v1/ready` and answer `POST
     /// /v1/blobs/batch` (ADR 0111). Off, the mock is an older server.
     pub batch: bool,
@@ -335,6 +337,7 @@ impl Mock {
             .route("/v1/resolve/{*rev}", get(resolve))
             .route("/v1/resolve-prefix/{prefix}", get(resolve_prefix))
             .route("/v1/merge-base", get(merge_base))
+            .route("/v1/notices", get(notices_now))
             .route("/v1/files/{id}", get(files))
             .route("/v1/log/{id}", get(log))
             .route("/v1/diff", get(diff))
@@ -951,6 +954,13 @@ fn ancestors(d: &Data, from: ChangesetId) -> Vec<ChangesetId> {
 struct BaseQuery {
     a: ChangesetId,
     b: ChangesetId,
+}
+
+/// The notices the test put in [`Data::notices`].
+async fn notices_now(State(s): State<Shared>) -> Json<NoticesResponse> {
+    Json(NoticesResponse {
+        notices: s.lock().unwrap().notices.clone(),
+    })
 }
 
 /// The first of `a`'s ancestors (nearest first) that `b` also has.

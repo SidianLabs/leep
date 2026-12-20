@@ -236,6 +236,11 @@ pub struct NoticeAsk {
     pub min: NoticeLevel,
     pub focus: Vec<String>,
     pub duplicates: bool,
+    /// Also every notice that stops a land of a `focus` file, said before
+    /// or not (`Leep-Notice-Stops: all`): a client deciding a land on them
+    /// must not miss one because a context pack or an earlier answer
+    /// already listed its session.
+    pub stops: bool,
 }
 
 impl Default for NoticeAsk {
@@ -245,6 +250,7 @@ impl Default for NoticeAsk {
             min: NoticeLevel::SameFile,
             focus: Vec::new(),
             duplicates: false,
+            stops: false,
         }
     }
 }
@@ -548,34 +554,49 @@ pub(crate) fn tag_duplicate_lands(s: &Session, landed: &mut [Found], keyed: &[Se
 }
 
 /// Each other session once, at its highest level (`found` is ranked),
-/// taking the paths a lower level of it named when the highest has none:
-/// a duplicate that also claims my file is one notice, not two. A `landed`
+/// taking the paths a lower level of it named when the highest has none.
+/// A duplicate that also works on my file at `same_file` or `claimed` is two
+/// notices: the duplicate (with the path) and that one, which stops a land
+/// of the file; folded into the duplicate, the claim was never said. A `landed`
 /// notice is about its changeset, not the session that landed it: each
 /// one passes through, and none stands for that session's live work.
 pub(crate) fn one_per_session(found: Vec<Found>) -> Vec<Found> {
     let mut at: HashMap<u64, usize> = HashMap::new();
     let mut out: Vec<Found> = Vec::with_capacity(found.len());
+    // Per item of `out`: a duplicate whose path notice was kept apart.
+    let mut split: Vec<bool> = Vec::with_capacity(found.len());
     for f in found {
         if f.notice.changeset.is_some() {
             out.push(f);
+            split.push(false);
             continue;
         }
         let Some(id) = f.notice.session else {
             out.push(f);
+            split.push(false);
             continue;
         };
         match at.get(&id) {
             Some(&i) => {
                 let kept = &mut out[i];
+                let own = kept.level == NoticeLevel::PossibleDuplicate
+                    && f.level >= NoticeLevel::SameFile
+                    && f.level < NoticeLevel::PossibleDuplicate
+                    && !std::mem::replace(&mut split[i], true);
                 if kept.notice.untrusted.path.is_none() {
-                    kept.notice.untrusted.path = f.notice.untrusted.path;
-                    kept.notice.untrusted.other_path = f.notice.untrusted.other_path;
-                    kept.mine = kept.mine.take().or(f.mine);
+                    kept.notice.untrusted.path = f.notice.untrusted.path.clone();
+                    kept.notice.untrusted.other_path = f.notice.untrusted.other_path.clone();
+                    kept.mine = kept.mine.take().or_else(|| f.mine.clone());
+                }
+                if own {
+                    out.push(f);
+                    split.push(true);
                 }
             }
             None => {
                 at.insert(id, out.len());
                 out.push(f);
+                split.push(false);
             }
         }
     }
@@ -1577,7 +1598,21 @@ impl Repo {
             .find_overlaps(s, &ask.focus, ask.duplicates, NOTICE_BOUND)
             .await;
         let found: Vec<Found> = found.into_iter().filter(|f| f.level >= ask.min).collect();
-        let picked = self.notices.pick(s.id, found, MAX_NOTICES, unix_now());
+        let again: Vec<Found> = if ask.stops {
+            found
+                .iter()
+                .filter(|f| f.stops_on.iter().any(|p| ask.focus.contains(p)))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut picked = self.notices.pick(s.id, found, MAX_NOTICES, unix_now());
+        for f in again {
+            if !picked.iter().any(|p| p.key == f.key && p.level == f.level) {
+                picked.push(f);
+            }
+        }
         picked
             .into_iter()
             .map(|f| {

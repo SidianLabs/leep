@@ -13,7 +13,7 @@ use leep_core::api::{AddNoteRequest, NoteAnchor, NoteEntry, NotesResponse};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::session::{fence_rows, non_empty, word};
+use super::session::{fence_rows, non_empty, principal, word};
 use super::{describe, parse_args, ToolError, ToolOutput, ToolResult};
 use crate::Server;
 
@@ -85,13 +85,13 @@ fn summary(n: &NoteEntry) -> String {
         "#{} {} note by {} ({}), {}",
         n.id,
         word(&n.kind),
-        word(&n.principal),
+        principal(&n.principal),
         word(&n.trust),
         word(&n.state)
     );
     match (&n.endorsed_by, n.endorsed) {
-        (Some(by), true) => s.push_str(&format!(", endorsed by owner {}", word(by))),
-        (Some(by), false) => s.push_str(&format!(", endorsed by {} (not in force)", word(by))),
+        (Some(by), true) => s.push_str(&format!(", endorsed by owner {}", principal(by))),
+        (Some(by), false) => s.push_str(&format!(", endorsed by {} (not in force)", principal(by))),
         (None, _) => {}
     }
     match n.anchor_type.as_str() {
