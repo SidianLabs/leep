@@ -230,7 +230,7 @@ way.
 | `delegated-reviewer-v1` | a delegated identity that posted a review here (`DelegatedReviewer { name, expires, jti }`), keyed by a hash of its name; written by `note_delegated_reviewer` when its verdict is stored, keeping the later expiry, and removed after the token expired (ADR 0119) | the review service's list of delegated reviewers whose verdicts it reads |
 | `delegated-reviewer-ancestors-v1` | the ids of the tokens above a delegated reviewer's token (`DelegatedAncestors { jti, expires, ancestors }`), keyed by a hash of that token's id; written just before its `delegated-reviewer-v1` row, and removed after the token expired (ADR 0119) | the review service, so that revoking a token by id reaches verdicts held under a token below it |
 | `created-by-v1` | the token that first stored a changeset (`CreatedBy { principal, timestamp }`), keyed by changeset id; written in the changeset's own store write by an authenticated `POST /v1/changesets`, never changed while the changeset is stored (ADR 0086) | `created_by` in `GET /v1/changesets/{id}`, `leep show` and review request listings |
-| `squash-of-v1` | what a squash holds (`SquashOf { tip, holds }`), keyed by the squash's id; written in the squash's own store write when `POST /v1/changesets?squash_of=T` carries a claim the server checked, and for the copy a land rebases it into, never changed while the changeset is stored (ADR 0129) | `squash_of` in the create answer; merge bases (ADR 0129, second part) |
+| `squash-of-v1` | what a squash holds (`SquashOf { tip, holds }`), keyed by the squash's id; written in the squash's own store write when `POST /v1/changesets?squash_of=T` carries a claim the server checked, and for the copy a land rebases it into, never changed while the changeset is stored (ADR 0129) | `squash_of` in the create answer; merge bases (ADR 0129, second part); the review of a squash, which the branch's own reviews approve (ADR 0129, amendment of 2026-12-20) |
 | `squash-held-v1` | the squashes that hold a changeset (`SquashHeld { squashes }`), keyed by the held changeset's id: the reverse of `squash-of-v1`, appended by compare-and-swap before the squash is stored, for a claim and for a land's copy; an entry naming a squash whose row does not name the key is stale and skipped; kept through gc; `leep-server index-squash-holds` builds it for older rows and sets `squash-held-complete-v1` (ADR 0129, amendment of 2026-12-19) | merge bases, once the marker is set |
 | `check-v1` | the newest result of one CI check on a changeset (`Check { check, outcome, by, url, summary, timestamp }`), keyed per (changeset, check name) (`Hash::of_object("check", id‖name)`); attestations written by `put_check`, last write wins, never carried across rebases, listed with one lookup per known check name (the checks policy's and every token's allow-list) (ADR 0091) | check listing, promotion of `green/<ref>`, red state and catch-up |
 | `last_merge-v1` | generation of the nearest merge on the first-parent chain (0 if none); a row, or a value in a derived segment (ADR 0105) | lets `merge_base` answer from skiplists when no merge sits above the first-parent common ancestor |
@@ -1901,7 +1901,12 @@ and cached in process by content hash, and never on a strict land ref
 where an `OWNERS` file on its walk in the head says `carry identical`
 ([ADR 0092](adr/0092-identical-only-review-carry.md); each source can only
 make a path stricter, and `CarryScope` carries all three, so carrying and
-request closing judge alike; taking back ignores them). `review-status` names the
+request closing judge alike; taking back ignores them). A squash with a
+checked `squash-of-v1` row whose every held changeset passes the land
+policy itself is approved on its pending paths as `squash`, unless
+someone rejected or withdrew on the squash
+([ADR 0129](adr/0129-merges-know-what-a-squash-holds.md), amendment of
+2026-12-20; `ReviewService::squash_judged`). `review-status` names the
 source in `carried_from` and how in `carried_rule`, and lists the
 candidates it compared in `origins`, with why one did not carry, and each
 path's effective rule in `carry` (with its source in `carry_source`) and
