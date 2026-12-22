@@ -115,7 +115,8 @@ pub fn request(r: &Remote, args: &RequestArgs) -> Result<i32> {
         }
         other => other,
     }
-    .map_err(unsupported)?;
+    .map_err(unsupported)
+    .map_err(|e| already_on_target(e, &args.rev, target, args.target_ref.is_none()))?;
     let q = &resp.request.request;
     if r.json {
         // One JSON document per run: with --wait, the verdict's.
@@ -154,6 +155,22 @@ pub fn request(r: &Remote, args: &RequestArgs) -> Result<i32> {
             super::review::wait(r, id, &q.target_ref, &super::review::Backoff::waiting(secs))
         }
         None => Ok(0),
+    }
+}
+
+/// A request made from a review ref asks, by default, about landing on that
+/// ref, which already holds the change. Say how to name the ref it is for.
+fn already_on_target(e: CliError, rev: &str, target: &str, defaulted: bool) -> CliError {
+    if defaulted && e.kind() == ErrorKind::User && e.message().contains("is already on") {
+        // On `main` itself, `--ref main` would be the same refusal.
+        let example = if target == "main" { "REF" } else { "main" };
+        e.with_hint(format!(
+            "without --ref a request is about landing on this working copy's target, \
+             {target}, which already holds it; name the ref it should land on, such as \
+             `leep review request {rev} --ref {example}`"
+        ))
+    } else {
+        e
     }
 }
 
@@ -698,6 +715,37 @@ mod tests {
     use leep_core::{ChangesetId, Hash};
 
     use super::*;
+
+    #[test]
+    fn a_request_for_the_ref_that_holds_it_names_the_flag() {
+        let refused = || {
+            CliError::user(
+                "server: invalid input: changeset abcd is already on review/x (400 Bad Request)",
+            )
+        };
+        let e = already_on_target(refused(), "@", "review/x", true);
+        let hint = e.hint().unwrap();
+        assert!(hint.contains("--ref main"), "{hint}");
+        assert!(hint.contains("review/x"), "{hint}");
+        let on_main = already_on_target(
+            CliError::user("server: invalid input: changeset abcd is already on main (400)"),
+            "@",
+            "main",
+            true,
+        );
+        let hint = on_main.hint().unwrap();
+        assert!(
+            hint.contains("--ref REF") && !hint.contains("--ref main"),
+            "{hint}"
+        );
+        // An explicit --ref, or another refusal, keeps its own words.
+        assert_eq!(
+            already_on_target(refused(), "@", "main", false).hint(),
+            None
+        );
+        let other = CliError::user("server: no reviewers");
+        assert_eq!(already_on_target(other, "@", "review/x", true).hint(), None);
+    }
 
     fn args(mine: bool, all: bool, since: Option<u64>) -> InboxArgs {
         InboxArgs {

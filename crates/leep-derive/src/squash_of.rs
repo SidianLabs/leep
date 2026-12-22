@@ -94,6 +94,53 @@ impl Repo {
         Ok(SquashOf { tip, holds })
     }
 
+    /// The tip `id` squashes and the changesets landing that tip on `id`'s
+    /// parent would add, nearest the tip first, for judging `id` by their
+    /// reviews (ADR 0129, amendment of 2026-12-20). Read from the
+    /// `squash-of-v1` row, which only a checked claim writes, and checked
+    /// again here: `id` has one parent P, P is in the tip's history and `id`
+    /// has the tip's tree, so `id` changes exactly what those changesets
+    /// change together. A rebased copy of a squash fails that unless its new
+    /// parent is in the tip's history too. `None` when any of it fails, or
+    /// past `limit` changesets.
+    pub async fn squash_stack(
+        &self,
+        id: ChangesetId,
+        limit: usize,
+    ) -> Result<Option<(ChangesetId, Vec<ChangesetId>)>> {
+        let Some(row) = self.squash_of(id).await? else {
+            return Ok(None);
+        };
+        let tip = row.tip;
+        let [parent] = self.get_changeset(id).await?.parents[..] else {
+            return Ok(None);
+        };
+        if parent == tip
+            || !self.is_ancestor(parent, tip).await?
+            || self.root_tree(id).await? != self.root_tree(tip).await?
+        {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::from([tip]);
+        let mut queue = std::collections::VecDeque::from([tip]);
+        while let Some(c) = queue.pop_front() {
+            if c == parent || self.is_ancestor(c, parent).await? {
+                continue;
+            }
+            if out.len() == limit {
+                return Ok(None);
+            }
+            out.push(c);
+            for p in self.get_changeset(c).await?.parents {
+                if seen.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+        Ok(Some((tip, out)))
+    }
+
     /// `tip` and its ancestors that `parent` lacks, newest first, then the
     /// ids in the rows of squashes among them. More than
     /// [`MAX_SQUASH_HOLDS`] is refused, never shortened.

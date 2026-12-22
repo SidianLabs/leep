@@ -346,3 +346,26 @@ fn commit_warns_after_a_failed_switch() {
     home.ok(wc, &["land", "--ref", "main"]);
     assert!(!commit("3\n").contains("warning"));
 }
+
+/// A token names who is working; the login name is only the machine's
+/// account, which every agent sharing it would otherwise commit as. With
+/// nothing set on purpose a commit takes the token's name from the server
+/// (the mock's is `mock`), and `leep config author`, which asks no server,
+/// says the login name gives way to it. Anything set on purpose still wins.
+#[test]
+fn a_commit_takes_the_tokens_name_before_the_login_name() {
+    let home = Home::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "base\n", FileKind::Regular)], &[]);
+    let dir = home.init(&mock);
+    let wc = dir.path();
+    assert_eq!(home.effective(wc, &[]), pair("login", "login"));
+    let out = home.run_env(wc, &[], &["config", "author"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("the token's author or name"), "{err}");
+    assert_eq!(home.commit_author(wc, 1), "mock");
+    assert_eq!(
+        home.commit_author_env(wc, 2, &[("LEEP_AUTHOR", "Env")]),
+        "Env"
+    );
+}

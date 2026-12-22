@@ -201,6 +201,43 @@ impl Api {
             .unwrap()
     }
 
+    /// A squash of `tip` on `parent` holding `files`, with its claim
+    /// checked and recorded as `leep land --squash` sends it (ADR 0129).
+    async fn squash(
+        &self,
+        parent: ChangesetId,
+        tip: ChangesetId,
+        files: &[(&str, &str)],
+        message: &str,
+    ) -> ChangesetId {
+        let mut changes = BTreeMap::new();
+        for (path, text) in files {
+            let content = self
+                .repo
+                .blobs()
+                .put(Bytes::copy_from_slice(text.as_bytes()))
+                .await
+                .unwrap();
+            changes.insert(
+                RepoPath::new(*path).unwrap(),
+                FileChange::Modify {
+                    content,
+                    kind: FileKind::Regular,
+                    size: text.len() as u64,
+                },
+            );
+        }
+        let cs = Changeset {
+            parents: vec![parent],
+            author: "t".into(),
+            timestamp: 1,
+            message: message.into(),
+            changes,
+            extra: BTreeMap::new(),
+        };
+        self.repo.create_squash(cs, tip, None).await.unwrap().0
+    }
+
     /// Make `files` the head of `main` without going through any policy.
     async fn seed_main(&self, files: &[(&str, Option<&str>)]) -> ChangesetId {
         let head = self.commit(&[], files).await;
@@ -3111,6 +3148,33 @@ async fn a_misspelled_carry_line_is_refused_and_status_says_why() {
     assert_eq!(s.refused, None, "{s:?}");
 }
 
+/// A CODEOWNERS habit in an `OWNERS` file (`* alice bob`) would read as one
+/// owner name nobody has and leave the directory unapprovable: a land
+/// writing it is refused with a hint, approved or not; one name per line
+/// lands.
+#[tokio::test]
+async fn a_codeowners_rule_in_owners_is_refused_with_a_hint() {
+    let api = Api::with(POLICY);
+    let base = api.seed_main(&[("OWNERS", Some("alice\n"))]).await;
+    let rule = api
+        .commit(&[base], &[("src/OWNERS", Some("* alice bob\n"))])
+        .await;
+    api.approve(rule, "alice").await;
+    let s = api.status(rule).await;
+    assert!(!s.approved, "{s:?}");
+    let why = s.refused.expect("refused");
+    assert!(why.contains(r#"src/OWNERS: "* alice bob""#), "{why}");
+    assert!(why.contains("one owner name per line"), "{why}");
+    let r = api.land(rule, "bob").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(r.error(), why);
+    let fixed = api
+        .commit(&[base], &[("src/OWNERS", Some("alice\nbob\n"))])
+        .await;
+    api.approve(fixed, "alice").await;
+    assert_eq!(api.land(fixed, "bob").await.status, StatusCode::OK);
+}
+
 /// An oversized `OWNERS` file in a submitted changeset is a policy refusal
 /// (422) like the rest of the land check, not a malformed request (400).
 #[tokio::test]
@@ -3125,4 +3189,57 @@ async fn an_oversized_owners_file_is_refused_with_422() {
     let r = api.land(id, "bob").await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.error());
     assert!(r.error().contains("the limit is"), "{}", r.error());
+}
+
+/// `review -> approve -> land --squash` (ADR 0129, amendment of 2026-12-20):
+/// the squash of a branch whose every changeset is approved lands on those
+/// reviews. Approving only the tip is not enough, a reject on the squash
+/// stops it, and a squash claim on an unrelated changeset approves nothing.
+#[tokio::test]
+async fn a_squash_of_an_approved_branch_lands_without_a_second_review() {
+    let api = Api::with(POLICY);
+    let base = api
+        .seed_main(&[("OWNERS", Some("alice\n")), ("a", Some("0\n"))])
+        .await;
+    let t1 = api
+        .commit(&[base], &[("a", Some("1\n")), ("b", Some("b\n"))])
+        .await;
+    let t2 = api.commit(&[t1], &[("a", Some("2\n"))]).await;
+    let files = [("a", "2\n"), ("b", "b\n")];
+    let s = api.squash(base, t2, &files, "squash").await;
+    let rejected = api.squash(base, t2, &files, "squash, rejected").await;
+
+    // The tip alone approved: `b` and the first change to `a` are unseen.
+    api.approve(t2, "alice").await;
+    assert!(!api.status(s).await.approved);
+    let r = api.land(s, "bob").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.error());
+    assert!(r.error().contains(NEEDS_REVIEW_MARKER), "{}", r.error());
+
+    // Every changeset of the branch approved: the squash is too.
+    api.approve(t1, "alice").await;
+    let st = api.status(s).await;
+    assert!(st.approved, "{st:?}");
+    assert_eq!(rules(&st), [("a", "squash"), ("b", "squash")]);
+    assert!(st.paths.iter().all(|p| p.carried_from == Some(t2)));
+    assert!(
+        st.origins.iter().any(|o| o.from == t2 && o.carried),
+        "{st:?}"
+    );
+
+    // A reject on the squash itself is not overruled by the branch's
+    // approvals, nor is a withdrawal.
+    let r = api.review(rejected, "carol", Verdict::Reject).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!api.status(rejected).await.approved);
+    let r = api.land(rejected, "bob").await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.error());
+
+    let r = api.land(s, "bob").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+    assert_eq!(api.main_ref().await, Some(s));
+
+    // A changeset with no squash claim is judged on its own reviews.
+    let plain = api.commit(&[s], &[("c", Some("c\n"))]).await;
+    assert!(!api.status(plain).await.approved);
 }

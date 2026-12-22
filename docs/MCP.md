@@ -451,6 +451,13 @@ the ref moved again and the resolution conflicts, the result is a new
 conflict report with a new `conflict_id`. `onto` instead of `conflict_id`
 picks the one remembered conflict onto that id.
 
+A report with an empty `conflicts[]` and `"whole_stack": true` means no path
+conflicts, but a changeset of the stack under the agent's base clashes with
+the ref on its own while the stack merges as a whole, so it cannot land one
+changeset at a time. `leep_resolve_and_land` with an empty `resolutions`
+list (and a `message` for the whole change) lands `clean_paths` as one
+changeset.
+
 A server that does not list `land-clean-blobs` in `GET /v1/ready` `features`
 computes a conflict in a staged replay and stores the merged text of a path
 both sides changed only when a land moves the ref, so that text is missing

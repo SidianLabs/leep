@@ -23,20 +23,27 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// The author of a new changeset: what [`identity::resolve`] finds locally
-/// (`--author`, `LEEP_AUTHOR`, the configs, git, the login name), else what
-/// the server says for our token (its `author`, else its name). Containers
-/// and CI often set no login name, and the token is still a real identity
-/// there.
+/// The author of a new changeset: what [`identity::resolve`] finds set on
+/// purpose (`--author`, `LEEP_AUTHOR`, the configs, git), else what the
+/// server says for our token (its `author`, else its name), else the login
+/// name. The token names who is working; the login name is only the
+/// machine's account, which every agent and person sharing it would
+/// otherwise commit as (`user` in many containers).
 pub fn author(ctx: &Ctx, flag: Option<&str>) -> Result<String> {
-    if let Some((a, _)) = identity::resolve(flag, Some(&ctx.wc))? {
-        return Ok(a);
+    let local = identity::resolve(flag, Some(&ctx.wc))?;
+    if let Some((a, s)) = &local {
+        if *s != identity::Source::Login {
+            return Ok(a.clone());
+        }
     }
-    Ok(ctx
+    let token = ctx
         .client
         .whoami()
         .ok()
         .and_then(|w| w.author.or(w.name))
+        .filter(|a| !a.trim().is_empty());
+    Ok(token
+        .or(local.map(|(a, _)| a))
         .unwrap_or_else(|| "unknown".into()))
 }
 

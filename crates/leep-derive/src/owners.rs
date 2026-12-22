@@ -60,6 +60,39 @@ pub struct OwnersFile {
     /// the directory on the default rule while naming a principal nobody
     /// is.
     pub unknown: Vec<String>,
+    /// Lines shaped like CODEOWNERS rules (`* alice bob`, `/docs/ @team`,
+    /// a lone `*`), as written after trimming. They stay names, as they
+    /// always were, so reading a file never loosens who owns what; a land
+    /// that writes one is refused instead, since no principal has such a
+    /// name and the directory could never be approved.
+    pub patterns: Vec<String>,
+}
+
+/// Whether `line`, read as an owner name, is a CODEOWNERS-style rule: a
+/// path pattern followed by owners (`* alice bob`, `*.rs alice`,
+/// `/docs/ @team`), `@handles` beside other words, or a lone `*`. A
+/// name of several words (`ci bot`) is none of these.
+fn pattern_shaped(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    match words[..] {
+        ["*"] => true,
+        [first, _, ..] => {
+            first.contains(['*', '?', '['])
+                || first.starts_with('/')
+                || words.iter().any(|w| w.starts_with('@'))
+        }
+        _ => false,
+    }
+}
+
+/// An `OWNERS` line a land onto a review-protected ref refuses, each as
+/// `path: "line"`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BadOwnersLine {
+    /// Starts with `carry` but is no directive (ADR 0092).
+    Carry(String),
+    /// Shaped like a CODEOWNERS rule ([`OwnersFile::patterns`]).
+    Pattern(String),
 }
 
 /// Parse the text of one `OWNERS` file. Never fails: a line is a name unless
@@ -84,6 +117,9 @@ pub fn parse_owners(text: &str) -> OwnersFile {
                 f.unknown.push(line.to_string());
             }
             name => {
+                if pattern_shaped(name) {
+                    f.patterns.push(name.to_string());
+                }
                 f.owners.insert(name.to_string());
             }
         }
@@ -237,12 +273,15 @@ impl<'a> OwnersResolver<'a> {
 }
 
 impl Repo {
-    /// The first `OWNERS` line `id` writes that starts with `carry` but is
-    /// no directive, as `path: "line"`, so a land can refuse it (ADR 0092):
-    /// a misspelled `carry identical` would otherwise leave the directory
-    /// on the looser default unnoticed. Reads only the `OWNERS` files `id`
-    /// adds or modifies (not symlinks), each at most [`MAX_OWNERS_BYTES`].
-    pub async fn unknown_carry_line(&self, id: ChangesetId) -> Result<Option<String>> {
+    /// The first `OWNERS` line `id` writes that a land onto a
+    /// review-protected ref refuses, so the land can say which: a line that
+    /// starts with `carry` but is no directive (ADR 0092), since a
+    /// misspelled `carry identical` would otherwise leave the directory on
+    /// the looser default unnoticed, or a CODEOWNERS-style rule, which would
+    /// read as one owner name nobody has. A file's `carry` line is named
+    /// before its patterns. Reads only the `OWNERS` files `id` adds or
+    /// modifies (not symlinks), each at most [`MAX_OWNERS_BYTES`].
+    pub async fn bad_owners_line(&self, id: ChangesetId) -> Result<Option<BadOwnersLine>> {
         let cs = self.get_changeset(id).await?;
         for (path, change) in &cs.changes {
             let FileChange::Modify {
@@ -267,12 +306,12 @@ impl Repo {
                 .read_content(content)
                 .await?
                 .ok_or_else(|| Error::Storage(format!("blob {content} missing for {path}")))?;
-            if let Some(line) = parse_owners(&String::from_utf8_lossy(&data))
-                .unknown
-                .into_iter()
-                .next()
-            {
-                return Ok(Some(format!("{path}: {line:?}")));
+            let f = parse_owners(&String::from_utf8_lossy(&data));
+            if let Some(line) = f.unknown.into_iter().next() {
+                return Ok(Some(BadOwnersLine::Carry(format!("{path}: {line:?}"))));
+            }
+            if let Some(line) = f.patterns.into_iter().next() {
+                return Ok(Some(BadOwnersLine::Pattern(format!("{path}: {line:?}"))));
             }
         }
         Ok(None)
@@ -312,6 +351,29 @@ mod tests {
             names(&parse_owners("ci bot\nweird#name\n")),
             ["ci bot", "weird"]
         );
+    }
+
+    /// CODEOWNERS habits are kept as the names they always read as, so an
+    /// existing file never loosens, and listed so a land can refuse them.
+    #[test]
+    fn codeowners_rules_are_listed_but_names_with_spaces_are_not() {
+        let f = parse_owners(
+            "* alice bob\n*.rs carol\n/docs/ @team\nalice @bob\n*\nci bot\nalice\n\
+             orch/c4\nnoparent # * x\n",
+        );
+        assert_eq!(
+            f.patterns,
+            [
+                "* alice bob",
+                "*.rs carol",
+                "/docs/ @team",
+                "alice @bob",
+                "*"
+            ]
+        );
+        assert!(f.owners.contains("* alice bob") && f.owners.contains("ci bot"));
+        assert!(f.noparent);
+        assert!(parse_owners("ci bot\nalice\norch/c4\n").patterns.is_empty());
     }
 
     #[test]

@@ -157,9 +157,15 @@ with the first author they find:
 5. git's identity: `git config --get user.name` and `user.email`, run in the
    working copy root, as `Name <email>` (just the name without an email).
    A missing `git` or an unset name is skipped silently;
-6. the login name (`USER`, `LOGNAME`, `USERNAME`);
-7. the server's name for the token (its `author`, else its `name`; see
-   DEPLOY.md), else `unknown`.
+6. the server's name for the token (its `author`, else its `name`; see
+   DEPLOY.md). A spawned agent inherits its spawner's `author` (ADR 0112);
+   its own name is in the changeset's `Created-by`;
+7. the login name (`USER`, `LOGNAME`, `USERNAME`), when the server names no
+   author (no token, or no answer), else `unknown`.
+
+The token comes before the login name because the login name is only the
+machine's account: agents and people sharing one machine, or a container
+whose user is `user`, would all commit under it.
 
 Blank values count as unset. `amend` keeps the author unless given
 `--author`.
@@ -845,9 +851,16 @@ if no file differs.
   `has_files`; `landed_as` the id or `null`); `squashed.changeset` is
   `null`. A consumer must look at `nothing_to_land` first: `status` is
   `landed` though nothing landed.
-- **Reviews do not carry over.** The changeset is new, and it does not name
-  the ones it replaces. On a ref that requires reviews, have the squash
-  itself approved; the refusal prints its id.
+- **Reviews of the branch count.** On a ref that requires reviews, the
+  squash is approved when every changeset of the branch that it holds
+  would be, for that ref (`leep review approve` on the branch's head
+  approves them all): `review`, `approve`, `land --squash` needs no second
+  round (ADR 0129, amendment of 2026-12-20). The server checks this from
+  the squash claim below, so a squash sent without one, a branch of more
+  than 64 changesets, a branch only partly approved, or a reject or
+  withdrawal on the squash itself still needs the squash approved; the
+  refusal prints its id. `leep review status` of the squash says `squash`
+  on each path that the branch's reviews approve.
 - **What the squash holds is recorded.** The changeset is sent with the
   claim that it is a squash of the branch's head (ADR 0129). The server
   checks it (the same tree, its parent in the head's history, at most 1,000
@@ -1306,6 +1319,30 @@ prints `Landed ID on REF (N attempts)` and then `rebased from ORIGINAL onto
 HEAD: your changes are unchanged (a clean rebase by the server), so reviews
 of ORIGINAL count`: the copy's `leep.rebased_from` names the original, and
 the land policy judged the original, so its reviews count for the copy.
+It says "unchanged" only when the copy changes no path the original did not:
+a copy that changes nothing says the head already had the change, and one
+that changes more (from a server that landed a whole stack as one copy of
+its top) names the extra paths and asks for `leep show`.
+
+After `leep rebase main` of a branch whose changes already landed on it,
+the server skips the stack's copies of changesets the branch has, as git
+skips a patch already upstream, and lands what the branch lacked (`main`'s
+changesets) as their own copies: `leep land` says ORIGINAL `was already on
+REF ... so it did not land again`. When a changeset of the stack still
+clashes with the head on its own while the stack merges as a whole,
+`leep land` exits 5 with `Cannot land your stack one changeset at a time`
+(`--json`: `"whole_stack": true`), puts the working copy on the head with
+the stack's combined change applied, and asks for one `leep commit` and
+`leep land`, as after a conflict. The server no longer lands such a stack as
+one copy of its top, which carried every member's change, other authors'
+included, under the top's message.
+
+`leep search` asked while the server sheds searches (503 with
+`Leep-Refused`) asks again up to 4 times within 30 s, saying so on stderr
+(`...; searching again in 1.3s`), before exiting 3. Only for a person at a
+terminal: with `--json`, `LEEP_AGENT_MODEL` set or stderr not a terminal it
+exits 3 after the client's quick tries, so a swarm does not multiply the
+load on a shedding server.
 
 `leep review status` of a changeset whose verdicts carried from an origin
 says the same under that origin's `replaces ...; carried` line:
