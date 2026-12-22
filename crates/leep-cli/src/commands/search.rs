@@ -1,5 +1,7 @@
 //! `leep search`: grep a revision on the server, without checking it out.
 
+use std::io::IsTerminal;
+
 use clap::Args;
 use leep_core::api::SearchResponse;
 use leep_core::outln;
@@ -64,13 +66,29 @@ pub fn search_lines(resp: &SearchResponse) -> Vec<String> {
         .collect()
 }
 
+/// Whether a person is at the terminal: no `--json`, no agent model set,
+/// and stderr, where the waits are told, is a terminal.
+fn interactive(json: bool, agent: bool, stderr_tty: bool) -> bool {
+    !json && !agent && stderr_tty
+}
+
 /// Exits 1 when nothing matched (text mode), like grep.
 pub fn run(r: &Remote, args: &SearchArgs) -> Result<i32> {
     let id = r.resolve_default(args.rev.as_deref())?;
     let client = r.client.clone().with_stale_ok(args.stale_ok);
-    let resp = match args.limit {
-        Some(n) if n > SEARCH_PAGE => client.search_all(&id, &args.query(), n as usize)?,
-        _ => client.search(&id, &args.query())?,
+    let search = || match args.limit {
+        Some(n) if n > SEARCH_PAGE => client.search_all(&id, &args.query(), n as usize),
+        _ => client.search(&id, &args.query()),
+    };
+    // Next to many agents the server may shed searches for a moment; a
+    // person waits a little, told so, rather than getting exit 3. Agents and
+    // scripts get the refusal at once: a swarm asking again would multiply
+    // the load while the server sheds it.
+    let agent = std::env::var_os(crate::agent_env::MODEL_ENV).is_some_and(|v| !v.is_empty());
+    let resp = if interactive(r.json, agent, std::io::stderr().is_terminal()) {
+        client.read_resending("searching", search)?
+    } else {
+        search()?
     };
     super::history::note_stale(resp.answered_at, resp.behind);
     if r.json {
@@ -100,6 +118,14 @@ mod tests {
     use leep_core::RepoPath;
 
     use super::*;
+
+    #[test]
+    fn only_a_person_at_a_terminal_waits_out_a_busy_server() {
+        assert!(interactive(false, false, true));
+        assert!(!interactive(true, false, true), "--json");
+        assert!(!interactive(false, true, true), "an agent");
+        assert!(!interactive(false, false, false), "piped");
+    }
 
     #[test]
     fn rows_are_path_line_text() {

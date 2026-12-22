@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use leep_core::api::{
     LandRefusal, LandResponse, RebaseOntoResponse, RebaseResponse, REFUSED_ADMISSION,
 };
+use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::refname::{self, MISSING_REF_MARKER, NOT_FORWARD_MARKER};
 use leep_core::{
     ChangesetId, Error, FileChange, Hash, LandId, LandKey, LandRecord, RefStep, RefUpdateContext,
@@ -1963,7 +1964,13 @@ impl Repo {
                 )
                 .await?
             {
-                // The stack holds `cs` at least.
+                // Every member was a copy of a changeset `h` already has:
+                // nothing is new, and the ref stays.
+                Ok(pairs) if pairs.is_empty() => Ok(Step::Done(LandResponse::Landed {
+                    landed: h,
+                    rebased: true,
+                    attempts: attempt,
+                })),
                 Ok(pairs) => Ok(Step::Move(pairs.last().map_or(cs, |p| p.1))),
                 Err(resp) => Ok(Step::Done(resp)),
             },
@@ -2100,6 +2107,36 @@ impl Repo {
             }
         }
         self.copy_of_a_copy(cs, lead, origins).await
+    }
+
+    /// Whether `id` (whose changeset is `cs`) is the server's copy (a
+    /// `rebased-origin-v1` row, which only the server's rebase writes) of a
+    /// changeset already in `head`'s history. A server copy is a clean
+    /// rebase, so its change is its origin's, which `head` has. Every copy
+    /// names its origin in `leep.rebased_from`, so a changeset without one
+    /// is answered without reading the row; the claim alone proves nothing.
+    async fn copy_of_landed(
+        &self,
+        id: ChangesetId,
+        cs: &leep_core::Changeset,
+        head: ChangesetId,
+        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+    ) -> Result<bool> {
+        if !cs.extra.contains_key(EXTRA_REBASED_FROM) {
+            return Ok(false);
+        }
+        let origin = match origins.get(&id) {
+            Some(o) => *o,
+            None => {
+                let o = self.rebased_origin(id).await?;
+                origins.insert(id, o);
+                o
+            }
+        };
+        match origin {
+            Some(o) => Ok(o == head || self.is_ancestor(o, head).await?),
+            None => Ok(false),
+        }
     }
 
     /// A copy of a copy of `cs`: the git mirror replays a ref's unpushed
@@ -2328,9 +2365,17 @@ impl Repo {
     /// replaying a landed member again would add an empty duplicate of it, or
     /// a false conflict once the ref has changed its files since.
     ///
+    /// A member that is the server's own copy of a changeset already in
+    /// `head`'s history is skipped, as git skips a patch already upstream:
+    /// `leep rebase main` of a branch whose changes landed on it makes such
+    /// copies, and replaying them would clash with their originals. The
+    /// members below them (`main`'s changesets the rebase brought in) still
+    /// replay as their own copies, with their own messages and authors.
+    ///
     /// On conflict, returns the whole stack squashed into one three-way merge
     /// relative to `head`, so the client can resolve it in a single commit.
-    /// Otherwise each replayed changeset with its copy, oldest first.
+    /// Otherwise each replayed changeset with its copy, oldest first; empty
+    /// when every member was skipped.
     async fn replay_stack(
         &self,
         cs: ChangesetId,
@@ -2396,7 +2441,7 @@ impl Repo {
             }
         }
         let replayed = self
-            .replay_slow(cs, head, &stack, fork, policy, deadline)
+            .replay_slow(cs, head, &stack, &members, origins, fork, policy, deadline)
             .await;
         metrics::counter!("leep_land_replays_total", "path" => "slow").increment(1);
         metrics::histogram!("leep_land_replay_seconds", "path" => "slow")
@@ -2474,12 +2519,19 @@ impl Repo {
     }
 
     /// The slow path: rebase each member of `stack` (newest first) onto the
-    /// head with a three-way merge, or answer the conflicts.
+    /// head with a three-way merge, or answer the conflicts. A member that
+    /// is the server's copy of a changeset `head` already has is skipped
+    /// ([`Repo::replay_stack`]); only here, where such a member clashes or
+    /// copies as an empty duplicate: the fast path never meets one whose
+    /// origin landed since its base, as the ref wrote those paths.
+    #[allow(clippy::too_many_arguments)]
     async fn replay_slow(
         &self,
         cs: ChangesetId,
         head: ChangesetId,
         stack: &[ChangesetId],
+        members: &[leep_core::Changeset],
+        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
         fork: Option<ChangesetId>,
         policy: ConflictPolicy,
         deadline: ReplayDeadline<'_>,
@@ -2520,8 +2572,11 @@ impl Repo {
         let mut onto = head;
         let mut pairs = Vec::with_capacity(stack.len());
         let mut squashes = StackSquashes::new(stack);
-        for &id in stack.iter().rev() {
+        for (&id, member) in stack.iter().zip(members).rev() {
             deadline.check()?;
+            if self.copy_of_landed(id, member, head, origins).await? {
+                continue;
+            }
             match self
                 .rebase_in(id, onto, policy, &work, &mut squashes)
                 .await?
@@ -2532,16 +2587,24 @@ impl Repo {
                 }
                 RebaseResponse::Conflicts { .. } => {
                     let m = whole().await?;
-                    if m.conflicts.is_empty() {
-                        // A member clashes with `head` alone, but the stack
-                        // as a whole merges cleanly (`head` already has what
-                        // the stack ends with). Land the stack as one copy of
-                        // `cs`; an empty change is a legitimate copy.
+                    if m.conflicts.is_empty() && m.changes.is_empty() {
+                        // A member clashes with `head` alone, but `head`
+                        // already has everything the stack ends with (it
+                        // landed squashed, say). An empty copy of `cs` carries
+                        // nobody's change, so no member's message or author
+                        // is lost by it.
                         let squash = squashes.get(self, cs).await?;
                         let copy = self.rebased_copy(cs, head, m.changes, squash).await?;
                         return Ok(Ok(vec![(cs, copy)]));
                     }
-                    debug_assert!(!m.conflicts.is_empty());
+                    // A member clashes with `head` alone while the stack as a
+                    // whole merges cleanly. One copy of `cs` would carry every
+                    // member's change under `cs`'s message and author, and
+                    // drop the others' (a stack rebased locally onto another
+                    // ref holds that ref's changesets too). Answer the whole
+                    // stack as one change for the client to commit, under a
+                    // message its author chooses, as for a real conflict;
+                    // `conflicts` may then be empty.
                     return Ok(Err(LandResponse::Conflicts {
                         onto: head,
                         conflicts: m.conflicts,
