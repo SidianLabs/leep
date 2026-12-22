@@ -4,14 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{mpsc, Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use leep_core::changeset::EXTRA_SNAPSHOT;
 use leep_core::{Changeset, ChangesetId, FileChange, Hash, RepoPath};
 
 use crate::commands::Ctx;
-use crate::error::{CliError, Result};
+use crate::error::{CliError, ErrorKind, Result};
 use crate::identity;
 use crate::status::{read_content, Change, Status};
 
@@ -81,7 +81,9 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
         ctx.client.missing_blobs(hashes)?.into_iter().collect()
     };
     let work: Vec<(&Hash, &String)> = sources.iter().collect();
-    for_each_parallel(&work, upload_jobs(), |&(hash, path)| {
+    let jobs = upload_jobs();
+    let width = Width::new(jobs);
+    for_each_parallel(&work, jobs, |&(hash, path)| {
         let abs = ctx.wc.abs(path);
         let data = read_content(&abs, &fs::symlink_metadata(&abs)?)?;
         if Hash::of_blob(&data) != *hash {
@@ -91,7 +93,17 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
         }
         ctx.cache.put(hash, &data)?;
         if missing.contains(hash) {
-            ctx.client.put_blob(hash, data)?;
+            // Sent again after a 429 from the copy just cached.
+            let mut first = Some(data);
+            width.send(|| {
+                let data = match first.take() {
+                    Some(d) => d,
+                    None => ctx.cache.get(hash).ok_or_else(|| {
+                        CliError::user(format!("{path} left the cache while committing; retry"))
+                    })?,
+                };
+                ctx.client.put_blob(hash, data)
+            })?;
         }
         Ok(())
     })?;
@@ -100,8 +112,89 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
 
 /// Blob uploads in flight at once, unless `LEEP_UPLOAD_JOBS` says otherwise.
 /// Each upload is one small request, so a sequential commit of many files
-/// waits on round trips, not bandwidth.
-const UPLOAD_JOBS: usize = 8;
+/// waits on round trips, not bandwidth. 32, as for downloads (see
+/// "Checkout from a remote sandbox" in docs/PERFORMANCE.md): a server that
+/// caps a token's requests in flight lower gets [`Width`] narrowing instead.
+const UPLOAD_JOBS: usize = 32;
+
+/// Tries per blob while the server refuses uploads for being over the
+/// token's limits (429).
+const LIMITED_TRIES: u32 = 8;
+/// Pause after a 429 that states none, and the longest one waited: a longer
+/// `Retry-After` is a rate limit the caller should hear about.
+const LIMITED_PAUSE: Duration = Duration::from_secs(1);
+const MAX_LIMITED_PAUSE: Duration = Duration::from_secs(10);
+
+/// How many uploads may be in flight now. The server does not say how many
+/// requests a token may have in flight (`--max-concurrent-per-token`), so a
+/// 429 halves the width, and the blob is sent again after the pause: a
+/// capped server costs a few refusals, not the commit. Only a refusal of an
+/// upload sent at the current width narrows it: the rest of a burst says
+/// nothing new, and narrowing on each (or to what was in flight when each
+/// went, which the server sees in another order) took it down to one.
+struct Width {
+    now: Mutex<WidthNow>,
+    freed: Condvar,
+}
+
+struct WidthNow {
+    allowed: usize,
+    in_flight: usize,
+    /// Bumped by each narrowing.
+    round: u64,
+}
+
+impl Width {
+    fn new(jobs: usize) -> Width {
+        Width {
+            now: Mutex::new(WidthNow {
+                allowed: jobs.max(1),
+                in_flight: 0,
+                round: 0,
+            }),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn send<T>(&self, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut tries = 0;
+        loop {
+            let round = {
+                let mut now = self.now.lock().unwrap();
+                while now.in_flight >= now.allowed {
+                    now = self.freed.wait(now).unwrap();
+                }
+                now.in_flight += 1;
+                now.round
+            };
+            let r = f();
+            let limited = matches!(&r, Err(e) if e.kind() == ErrorKind::RateLimited);
+            {
+                let mut now = self.now.lock().unwrap();
+                now.in_flight -= 1;
+                if limited && round == now.round {
+                    now.allowed = (now.allowed / 2).max(1);
+                    now.round += 1;
+                }
+            }
+            self.freed.notify_all();
+            tries += 1;
+            let Err(e) = r else { return r };
+            let pause = e
+                .retry_after_ms()
+                .map_or(LIMITED_PAUSE, Duration::from_millis);
+            if !limited || tries >= LIMITED_TRIES || pause > MAX_LIMITED_PAUSE {
+                return Err(e);
+            }
+            std::thread::sleep(pause);
+        }
+    }
+
+    #[cfg(test)]
+    fn allowed(&self) -> usize {
+        self.now.lock().unwrap().allowed
+    }
+}
 
 fn upload_jobs() -> usize {
     jobs_from_env("LEEP_UPLOAD_JOBS", UPLOAD_JOBS)
@@ -209,6 +302,118 @@ mod tests {
         assert_eq!(parse_jobs(Some("100000"), 16), 256);
     }
 
+    /// Uploads go 32 at a time, as downloads do, unless the environment
+    /// says otherwise.
+    #[test]
+    fn uploads_default_to_as_many_jobs_as_downloads() {
+        assert_eq!(parse_jobs(None, UPLOAD_JOBS), 32);
+        assert_eq!(
+            UPLOAD_JOBS,
+            crate::materialize::DOWNLOAD_JOBS,
+            "uploads and downloads meet the same per-token cap"
+        );
+    }
+
+    fn limited(ms: u64) -> CliError {
+        CliError::new(ErrorKind::RateLimited, "too many concurrent requests")
+            .with_retry_after_ms(ms)
+    }
+
+    /// A 429 halves the width and sends the blob again; another error, a
+    /// long stated pause or too many refusals end it.
+    #[test]
+    fn a_refused_upload_narrows_the_width_and_is_sent_again() {
+        let width = Width::new(32);
+        let calls = AtomicUsize::new(0);
+        let e = width
+            .send(|| -> Result<()> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(CliError::server("boom"))
+            })
+            .unwrap_err();
+        assert_eq!(
+            (e.kind(), calls.load(Ordering::SeqCst)),
+            (ErrorKind::Server, 1)
+        );
+        assert_eq!(width.allowed(), 32, "only a 429 narrows it");
+
+        let calls = AtomicUsize::new(0);
+        let e = width
+            .send(|| -> Result<()> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(limited(60_000))
+            })
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::RateLimited);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "a minute's pause is reported"
+        );
+        assert_eq!(width.allowed(), 16);
+
+        let calls = AtomicUsize::new(0);
+        let r = width.send(|| match calls.fetch_add(1, Ordering::SeqCst) {
+            0 | 1 => Err(limited(0)),
+            _ => Ok(7),
+        });
+        assert_eq!(r.unwrap(), 7);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(width.allowed(), 4);
+
+        let calls = AtomicUsize::new(0);
+        width
+            .send(|| -> Result<()> {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err(limited(0))
+            })
+            .unwrap_err();
+        assert_eq!(calls.load(Ordering::SeqCst), LIMITED_TRIES as usize);
+        assert_eq!(width.allowed(), 1, "never below one");
+    }
+
+    /// A burst of refusals against a cap halves the width once per round,
+    /// so it settles at the cap's half or above, not at one.
+    #[test]
+    fn a_burst_of_refusals_settles_near_the_cap() {
+        const CAP: usize = 8;
+        let width = Width::new(32);
+        let now = AtomicUsize::new(0);
+        let items: Vec<usize> = (0..400).collect();
+        for_each_parallel(&items, 32, |_| {
+            width.send(|| {
+                let n = now.fetch_add(1, Ordering::SeqCst) + 1;
+                std::thread::sleep(Duration::from_millis(1));
+                now.fetch_sub(1, Ordering::SeqCst);
+                if n > CAP {
+                    return Err(limited(0));
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+        let allowed = width.allowed();
+        assert!((CAP / 2..=CAP).contains(&allowed), "{allowed}");
+    }
+
+    /// No more than the width is in flight at once.
+    #[test]
+    fn uploads_in_flight_stay_within_the_width() {
+        let width = Width::new(3);
+        let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let items: Vec<usize> = (0..100).collect();
+        for_each_parallel(&items, 8, |_| {
+            width.send(|| {
+                peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1));
+                now.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert!((1..=3).contains(&peak.load(Ordering::SeqCst)), "{peak:?}");
+    }
+
     #[test]
     fn every_item_runs_once_whatever_the_job_count() {
         for jobs in [0, 1, 3, 8, 500] {
@@ -233,6 +438,10 @@ mod tests {
             if i == 10 {
                 // A later item fails first; the earlier one still wins.
                 std::thread::sleep(std::time::Duration::from_millis(50));
+            } else {
+                // Not instant, or the other threads could finish all 1,000
+                // before item 11's thread is scheduled to set the stop flag.
+                std::thread::sleep(std::time::Duration::from_micros(500));
             }
             if [10, 11, 500].contains(&i) {
                 return Err(CliError::user(format!("item {i}")));
