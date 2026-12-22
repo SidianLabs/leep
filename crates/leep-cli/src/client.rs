@@ -65,6 +65,10 @@ const BLOB_BUSY_WAIT: Duration = Duration::from_secs(10);
 /// tries, and the most time spent waiting between them.
 const READ_RESENDS: u32 = 4;
 const READ_WAIT: Duration = Duration::from_secs(30);
+/// Times a request that is safe to repeat is sent again after its
+/// connection was lost, and the first pause before that (it doubles).
+const DROPPED_RESENDS: u32 = 2;
+const DROPPED_PAUSE: Duration = Duration::from_millis(200);
 /// Longest pause between tries. A longer `Retry-After` means the server wants
 /// the caller gone for a while, so fail with that advice instead of hanging.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
@@ -852,20 +856,38 @@ impl Client {
                 && built.url().path().ends_with("/v1/context"));
         let blob_upload =
             built.method() == reqwest::Method::PUT && built.url().path().starts_with("/v1/blobs/");
+        // Content-addressed, so a repeat stores what the first one did.
+        // Not with a query: a squash claim (ADR 0129) is sent once.
+        let repeatable = idempotent
+            || blob_upload
+            || (built.method() == reqwest::Method::POST
+                && built.url().query().is_none()
+                && ["/v1/blobs/missing", "/v1/changesets"]
+                    .iter()
+                    .any(|p| built.url().path().ends_with(p)));
         let mut current = built;
         let mut attempt = 1;
+        let mut drops = 0;
         let mut waited = Duration::ZERO;
         loop {
             // Each pass: a mark set during a back-off stops the resend.
             self.guard(&current)?;
-            let spare = if idempotent || blob_upload {
+            let spare = if repeatable {
                 current.try_clone()
             } else {
                 None
             };
             let r = http.execute(current);
             self.heard(&r);
-            let resp = r.map_err(|e| self.unreachable(e))?;
+            let resp = match (r, spare.as_ref()) {
+                (Err(e), Some(_)) if drops < DROPPED_RESENDS && dropped(&e) => {
+                    std::thread::sleep(jittered(DROPPED_PAUSE * 2u32.pow(drops)));
+                    drops += 1;
+                    current = spare.expect("matched above");
+                    continue;
+                }
+                (r, _) => r.map_err(|e| self.unreachable(e))?,
+            };
             // The server's version and features ride on every answer (ADR 0120).
             crate::skew::observe(resp.headers());
             let status = resp.status();
@@ -2070,6 +2092,13 @@ impl Client {
     }
 }
 
+/// Whether a request was lost with its connection: the server was there, so
+/// the next connection may well work. A refused connection or a timeout is
+/// reported at once: neither passes in a second.
+fn dropped(e: &reqwest::Error) -> bool {
+    e.is_request() && !e.is_connect() && !e.is_timeout() && !e.is_redirect()
+}
+
 /// The stderr line of a read the server refused and this client retries.
 fn busy_read_line(reason: &str, wait: Duration) -> String {
     format!(
@@ -2849,6 +2878,46 @@ mod tests {
         assert_eq!(seen.load(Ordering::SeqCst), 2);
         assert!(took >= Duration::from_secs(1), "{took:?}");
         assert!(took < Duration::from_millis(1500 + 500), "{took:?}");
+    }
+
+    /// A connection lost before the answer: what is safe to repeat is sent
+    /// again, at most twice, and a write that is not is sent once.
+    #[test]
+    fn a_request_lost_with_its_connection_is_resent_only_if_repeatable() {
+        const LOST: &str = "";
+        const STORED: &str = "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n";
+        const MISSING: &str = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+            content-length: 14\r\nconnection: close\r\n\r\n{\"missing\":[]}";
+        let (url, seen) = stub(&[LOST, LOST, OK]);
+        Client::new(&url).refs().unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+
+        let (url, seen) = stub(&[LOST, LOST, LOST, OK]);
+        let e = Client::new(&url).refs().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Unreachable, "{e}");
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+
+        let (url, seen) = stub(&[LOST, STORED]);
+        let hash = Hash::of_blob(b"x");
+        Client::new(&url).put_blob(&hash, b"x".to_vec()).unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+
+        let (url, seen) = stub(&[LOST, MISSING]);
+        assert!(Client::new(&url)
+            .missing_blobs(vec![hash])
+            .unwrap()
+            .is_empty());
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+
+        let (url, seen) = stub(&[LOST, OK]);
+        let land = LandRequest {
+            changeset: ChangesetId(Hash::of_blob(b"c")),
+            target_ref: "main".into(),
+            create: None,
+            land_id: None,
+        };
+        Client::new(&url).land(&land).unwrap_err();
+        assert_eq!(seen.load(Ordering::SeqCst), 1, "a land is sent once");
     }
 
     /// A server that reads each request, sends `head` (maybe nothing) and
