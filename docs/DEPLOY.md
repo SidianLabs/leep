@@ -606,7 +606,7 @@ metrics and the alert are in
 
 ### Land admission
 
-Off by default (ADR 0060, section 2):
+On by default, at 5 seconds (ADR 0060, section 2; ADR 0068):
 
 | Flag / variable | Default | Meaning |
 |---|---|---|
