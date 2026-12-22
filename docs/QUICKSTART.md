@@ -13,55 +13,49 @@ ask before landing.
 
 ## 1. Install
 
-Prebuilt `leep` and `leep-mcp` for macOS, Linux and Windows, checked
-against the release's SHA-256 and installed into your user directory (no
-`sudo`). The release site is private for now: every download needs your
-Leep token (from your operator, or `leep auth token` on a machine where
-you are logged in), sent as a header. Without it the site answers
-`404`.
-
-macOS and Linux (into `~/.local/bin`):
+Prebuilt `leep` and `leep-mcp` for macOS and Linux, checked against the
+release's SHA-256 and installed into `~/.local/bin` (no account, no token,
+no `sudo`):
 
 ```sh
-export LEEP_TOKEN=...            # your Leep token
-curl -fsSL -H "Authorization: Bearer $LEEP_TOKEN" \
-  https://leep.sidian.dev/dl/v1/releases/install.sh | sh
+curl -fsSL https://sidian.dev/leep/install.sh | sh
 ```
 
 ```console
-Downloading Leep 0.0.1 for x86_64-unknown-linux-gnu
-Installed leep and leep-mcp 0.0.1 into /home/alice/.local/bin
-leep 0.0.1 (source cfbfa69bc99a, built 2026-12-13)
+Downloading Leep 0.0.1 for aarch64-apple-darwin
+Installed leep and leep-mcp 0.0.1 into /Users/alice/.local/bin
+leep 0.0.1 (source 2ea97a88a411, built 2026-12-21)
 
-/home/alice/.local/bin is not on your PATH. Add it, for example:
-  echo 'export PATH="/home/alice/.local/bin:$PATH"' >> ~/.bashrc && . ~/.bashrc
-Upgrade later with `leep upgrade`.
+/Users/alice/.local/bin is not on your PATH. Add it, for example:
+  echo 'export PATH="/Users/alice/.local/bin:$PATH"' >> ~/.zshrc && exec zsh
+Upgrade later with `leep upgrade --from https://sidian.dev/leep/releases`.
 ```
 
-The `-H` header fetches the script; the script reads `LEEP_TOKEN` itself
-for the archives, and sends it to the release site and nowhere else.
 Do what the last lines say if `~/.local/bin` is not on your `PATH`.
+For this installer, `LEEP_INSTALL_DIR` picks another directory and
+`LEEP_VERSION` a given release.
 
-Windows (PowerShell, into `%LOCALAPPDATA%\Programs\leep\bin`):
+On Windows, or where no prebuilt exists, build them with
+[Rust](https://rustup.rs):
 
-```powershell
-$env:LEEP_TOKEN = '...'          # your Leep token
-irm https://leep.sidian.dev/dl/v1/releases/install.ps1 -Headers @{ Authorization = "Bearer $env:LEEP_TOKEN" } | iex
+```sh
+cargo install --locked --git https://github.com/SidianLabs/leep leep-cli leep-mcp
 ```
 
 Then, on any of them:
 
 ```sh
 leep --version
-leep upgrade --check     # is there a newer release? (`leep upgrade` installs it)
 ```
 
 `leep upgrade` replaces both `leep` and `leep-mcp` with the latest release
-(`--to 0.2.0` a given one) and uses the same token as your other `leep`
-commands, so after `leep auth login` below `LEEP_TOKEN` is no longer
-needed. `LEEP_INSTALL_DIR` installs elsewhere, `LEEP_VERSION` a given
-release. Where no prebuilt exists, the installer prints the `cargo install`
-command that builds from source instead.
+(`--to 0.2.0` a given one, `--check` only looks). Set the public release
+site once, for example in your shell profile, or pass it with `--from`:
+
+```sh
+export LEEP_RELEASES_URL=https://sidian.dev/leep/releases
+leep upgrade --check
+```
 
 You need the server's URL: `https://leep.sidian.dev/<repo>` for Sidian's
 server, or the one your operator gives you. Below it is `$SERVER`:
