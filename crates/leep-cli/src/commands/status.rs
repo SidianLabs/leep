@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::{print_json, Ctx};
 use crate::error::Result;
-use crate::fmt::{plural, rename_line, short};
+use crate::fmt::{one_line, plural, rename_line, short};
 use crate::status::{status, working_renames, Change, Status};
 
 #[derive(Serialize)]
@@ -201,10 +201,18 @@ fn notes_line(asked: &AskedNotes) -> Option<String> {
         "on changed files".to_string()
     };
     Some(match on.as_slice() {
-        [one] => format!("{count} {files}: leep note list {}", shell_word(one)),
+        // A name the shell word could not show as it is has no command to paste.
+        [one] if one_line(one) == **one => {
+            format!("{count} {files}: leep note list {}", shell_word(one))
+        }
         [] => format!("{count} {files}: leep note list PATH"),
         some => {
-            let shown = some.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+            let shown = some
+                .iter()
+                .take(3)
+                .map(|p| one_line(p))
+                .collect::<Vec<_>>()
+                .join(", ");
             let more = match some.len().saturating_sub(3) {
                 0 => String::new(),
                 n => format!(" and {n} more"),
@@ -375,7 +383,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     }
     let target = &ctx.wc.config.target_ref;
     if let (Some(p), Some(r)) = (&private, &marked) {
-        outln!("{}", crate::private::status_line(p, r));
+        outln!("{}", one_line(&crate::private::status_line(p, r)));
     }
     match ctx.wc.state.base {
         Some(b) => outln!("base {} (target {target})", short(b)),
@@ -457,7 +465,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     }
     for line in change_lines(&st, &renames) {
         let note = match line.strip_prefix("C ") {
-            Some(p) if ctx.wc.state.unresolved.iter().any(|u| u == p) => {
+            Some(p) if ctx.wc.state.unresolved.iter().any(|u| one_line(u) == p) => {
                 " (no text merge: kept your version)"
             }
             _ => "",
@@ -504,9 +512,10 @@ pub fn change_lines(st: &Status, renames: &[RenameEntry]) -> Vec<String> {
         match (e.change, moved_to.get(e.path.as_str())) {
             (Change::Deleted, _) if moved_from.contains(e.path.as_str()) => {}
             (Change::Added, Some(r)) => {
-                out.push(rename_line(r.from.as_str(), &e.path, r.similarity));
+                let line = rename_line(r.from.as_str(), &e.path, r.similarity);
+                out.push(one_line(&line));
             }
-            _ => out.push(format!("{} {}", e.change.letter(), e.path)),
+            _ => out.push(format!("{} {}", e.change.letter(), one_line(&e.path))),
         }
     }
     out
@@ -582,6 +591,33 @@ mod tests {
         let a = notes_paths([" a.rs", "a.rs", "./b/c/", ""].into_iter());
         assert_eq!(a.paths, ["a.rs", "b/c"]);
         assert_eq!(a.of, 2);
+    }
+
+    /// A conflicted file keeps its note whatever its name holds, and the
+    /// notes hint offers no command that would not name the file.
+    #[test]
+    fn odd_names_stay_on_their_line() {
+        let note = |anchor: &str| -> NoteEntry {
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "kind": "k", "trust": "agent", "state": "open",
+                "principal": "p", "anchor_type": "path", "created": 1,
+                "untrusted": {"anchor": anchor, "title": "t", "body": ""},
+            }))
+            .unwrap()
+        };
+        let line = |p: &str| {
+            notes_line(&AskedNotes {
+                paths: vec![p.to_string()],
+                of: 1,
+                notes: vec![note(p)],
+            })
+            .unwrap()
+        };
+        assert_eq!(line("a b"), "1 note on changed files: leep note list 'a b'");
+        assert_eq!(
+            line("a\u{1b}b"),
+            "1 note on changed files (a\\u{1b}b): leep note list PATH"
+        );
     }
 
     #[test]

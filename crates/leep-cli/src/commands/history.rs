@@ -13,7 +13,7 @@ use super::diff::{diff_text, parent_diff};
 use super::{print_json, Head, Remote};
 use crate::client::LogQuery;
 use crate::error::{CliError, ErrorKind, Result};
-use crate::fmt::{rename_line, short, utc_time};
+use crate::fmt::{one_line, prose_line, rename_line, short, utc_time};
 use crate::graph::{self, Graph};
 use crate::term::{self, Style};
 
@@ -220,15 +220,15 @@ fn header(info: &ChangesetInfo, d: Detail) -> String {
             out.push_str(&format!("Parent: {p}\n"));
         }
     }
-    out.push_str(&format!("Author: {}\n", info.changeset.author));
+    out.push_str(&format!("Author: {}\n", one_line(&info.changeset.author)));
     // Only `GET /v1/changesets/{id}` fills it, so in practice only `show`.
     if let Some(by) = &info.created_by {
-        out.push_str(&format!("Created-by: {}\n", by.principal));
+        out.push_str(&format!("Created-by: {}\n", one_line(&by.principal)));
     }
     out.push_str(&format!("Date:   {}\n", utc_time(info.changeset.timestamp)));
     for (k, v) in &info.changeset.extra {
         if d.full || !k.starts_with(QUIET_EXTRA_PREFIX) {
-            out.push_str(&format!("{k}: {v}\n"));
+            out.push_str(&extra_lines(k, v));
         }
     }
     for line in follow_lines(info) {
@@ -242,10 +242,21 @@ fn header(info: &ChangesetInfo, d: Detail) -> String {
         first_paragraph(message)
     };
     for line in shown.lines() {
-        out.push_str(&format!("    {line}\n"));
+        out.push_str(&format!("    {}\n", prose_line(line)));
     }
     if shown.len() < message.trim().len() {
         out.push_str("    [...]\n");
+    }
+    out
+}
+
+/// One metadata entry. The lines after a value's first are indented, so none
+/// of them reads as a header of its own.
+fn extra_lines(k: &str, v: &str) -> String {
+    let mut lines = v.lines().map(prose_line);
+    let mut out = format!("{}: {}\n", one_line(k), lines.next().unwrap_or_default());
+    for line in lines {
+        out.push_str(&format!("  {line}\n"));
     }
     out
 }
@@ -268,7 +279,7 @@ fn oneline(info: &LogSummaryEntry) -> String {
     format!(
         "{} {}\n",
         term::paint(&short(info.id), Style::Yellow),
-        info.message_first_line
+        prose_line(subject(&info.message_first_line))
     )
 }
 
@@ -277,10 +288,11 @@ fn oneline(info: &LogSummaryEntry) -> String {
 fn follow_lines(info: &ChangesetInfo) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(p) = &info.path_at {
-        out.push(format!("File:   {p}"));
+        out.push(format!("File:   {}", one_line(p.as_str())));
     }
     if let Some(r) = &info.renamed {
-        out.push(rename_line(r.from.as_str(), r.to.as_str(), r.similarity));
+        let line = rename_line(r.from.as_str(), r.to.as_str(), r.similarity);
+        out.push(one_line(&line));
     }
     out
 }
@@ -492,7 +504,11 @@ pub(crate) fn show_text(r: &Remote, info: &ChangesetInfo) -> Result<String> {
             (Some(_), None) => 'D',
             _ => 'M',
         };
-        out.push_str(&format!("{} {}\n", term::letter(letter), e.path));
+        out.push_str(&format!(
+            "{} {}\n",
+            term::letter(letter),
+            one_line(e.path.as_str())
+        ));
     }
     Ok(out)
 }
@@ -502,7 +518,13 @@ pub fn signature_lines(resp: &SignaturesResponse) -> Vec<String> {
     let mut out: Vec<String> = resp
         .signatures
         .iter()
-        .map(|s| format!("Signed-by: {} (key {})", s.name, s.key_id))
+        .map(|s| {
+            format!(
+                "Signed-by: {} (key {})",
+                one_line(&s.name),
+                one_line(&s.key_id)
+            )
+        })
         .collect();
     if let (Some(via), false) = (resp.via, out.is_empty()) {
         out.push(format!("Signed-via: rebased from {via}"));
