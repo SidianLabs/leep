@@ -16,9 +16,19 @@ pub fn short(id: impl std::fmt::Display) -> String {
 /// included. A backslash is kept too, so a literal `\n` typed in the text
 /// reads the same as an escaped newline: harmless, as neither breaks the line.
 pub fn one_line(s: &str) -> String {
+    escape_but(s, |_| false)
+}
+
+/// [`one_line`] for a line of prose (a commit message), where a tab is only
+/// spacing and is kept.
+pub fn prose_line(s: &str) -> String {
+    escape_but(s, |c| c == '\t')
+}
+
+fn escape_but(s: &str, keep: impl Fn(char) -> bool) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if c.is_control() || is_bidi_or_separator(c) {
+        if !keep(c) && (c.is_control() || is_bidi_or_separator(c)) {
             out.extend(c.escape_default());
         } else {
             out.push(c);
