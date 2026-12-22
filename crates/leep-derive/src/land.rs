@@ -153,11 +153,26 @@ struct Checked {
     ids: HashSet<ChangesetId>,
 }
 
-/// What one land call saw, for metrics only.
+/// What one land call saw: for metrics, and the facts its hooks reuse.
 #[derive(Default)]
 struct LandStats {
     attempts: u32,
     exhausted: bool,
+    facts: LandFacts,
+}
+
+/// What a land read or did that its answer does not say, for the hooks
+/// that run after it (sessions and events, ADR 0096 and 0099): they need
+/// not read it again.
+#[derive(Clone, Debug, Default)]
+pub struct LandFacts {
+    /// The submitted changeset, as the land read it before queueing.
+    pub submitted: Option<leep_core::Changeset>,
+    /// The ref's head just before this land's own move (`Some(None)`: the
+    /// land created the ref), when this server's batch moved the ref for
+    /// it. `None` for every other answer: already landed, answered from a
+    /// land id's record, conflicts, errors.
+    pub before: Option<Option<ChangesetId>>,
 }
 
 impl LandStats {
@@ -507,6 +522,9 @@ struct Queued {
 
 struct Answer {
     result: Result<LandResponse>,
+    /// The ref's head just before this land's own move, when the batch
+    /// that answered moved the ref for it.
+    before: Option<Option<ChangesetId>>,
     attempts: u32,
     exhausted: bool,
     /// This server stopped coordinating the ref before the land was
@@ -529,6 +547,9 @@ struct InFlight {
     /// The error of a move of this batch that may have applied, or still
     /// may. Kept for the rest of the batch.
     unsettled: Option<Error>,
+    /// The head this land's move of the current attempt starts from; `None`
+    /// unless its step moves the ref.
+    before: Option<Option<ChangesetId>>,
 }
 
 impl InFlight {
@@ -546,9 +567,14 @@ impl InFlight {
             (_, Some(unknown)) => Err(unknown),
             (result, None) => result,
         };
+        let before = match &result {
+            Ok(LandResponse::Landed { .. }) => self.before,
+            _ => None,
+        };
         // A caller that went away no longer wants the answer.
         let _ = self.q.reply.send(Answer {
             result,
+            before,
             attempts,
             exhausted,
             rerouted: false,
@@ -558,6 +584,7 @@ impl InFlight {
     fn reroute(self) {
         let _ = self.q.reply.send(Answer {
             result: Err(Error::Other("rerouted".into())),
+            before: None,
             attempts: 0,
             exhausted: false,
             rerouted: true,
@@ -881,12 +908,30 @@ impl Repo {
         create: bool,
         land_id: Option<LandId>,
     ) -> Result<LandResponse> {
+        self.land_keyed_facts(cs, target_ref, actor, create, land_id)
+            .await
+            .0
+    }
+
+    /// [`land_keyed`](Self::land_keyed), with what the land knew that the
+    /// answer does not carry.
+    pub async fn land_keyed_facts(
+        &self,
+        cs: ChangesetId,
+        target_ref: &str,
+        actor: Option<&str>,
+        create: bool,
+        land_id: Option<LandId>,
+    ) -> (Result<LandResponse>, LandFacts) {
         self.land_queued(cs, target_ref, actor, create, land_id, false, false)
             .await
             .unwrap_or_else(|| {
-                Err(Error::Other(
-                    "land was handed back unexpectedly; retry".into(),
-                ))
+                (
+                    Err(Error::Other(
+                        "land was handed back unexpectedly; retry".into(),
+                    )),
+                    LandFacts::default(),
+                )
             })
     }
 
@@ -905,6 +950,7 @@ impl Repo {
     ) -> Option<Result<LandResponse>> {
         self.land_queued(cs, target_ref, actor, create, land_id, true, forwarded)
             .await
+            .map(|(result, _)| result)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -917,7 +963,7 @@ impl Repo {
         land_id: Option<LandId>,
         led: bool,
         forwarded: bool,
-    ) -> Option<Result<LandResponse>> {
+    ) -> Option<(Result<LandResponse>, LandFacts)> {
         let started = Instant::now();
         let mut stats = LandStats::default();
         let ctx = RefUpdateContext::new("land")
@@ -930,10 +976,10 @@ impl Repo {
             .await
         {
             // Not admitted: counted by the admission metric alone.
-            Settled::Answered(result @ Err(Error::Refused { .. })) => Some(result),
+            Settled::Answered(result @ Err(Error::Refused { .. })) => Some((result, stats.facts)),
             Settled::Answered(result) => {
                 stats.record(&result, started.elapsed());
-                Some(result)
+                Some((result, stats.facts))
             }
             Settled::Rerouted => None,
         }
@@ -992,7 +1038,7 @@ impl Repo {
             Err(answer) => return Ok(Some(Ok(answer))),
         };
         match self.get_changeset(cs).await {
-            Ok(_) => {}
+            Ok(submitted) => stats.facts.submitted = Some(submitted),
             // A keyed retry whose original was garbage collected (ADR 0059
             // section 5): its record answers it. Present changesets, the
             // usual case, read nothing more.
@@ -1031,6 +1077,7 @@ impl Repo {
         }
         stats.attempts = answer.attempts;
         stats.exhausted = answer.exhausted;
+        stats.facts.before = answer.before;
         Ok(Some(answer.result))
     }
 
@@ -1219,6 +1266,7 @@ impl Repo {
                     q,
                     checked: Checked::default(),
                     unsettled: None,
+                    before: None,
                 }
             })
             .collect();
@@ -1422,6 +1470,7 @@ impl Repo {
                     continue;
                 }
                 taken.push(l.q.cs);
+                l.before = None;
                 // Recorded as taken, before any answer, so a test that has
                 // its answers finds the batch.
                 #[cfg(test)]
@@ -1515,6 +1564,7 @@ impl Repo {
                         if self.land_fast_path {
                             staged.follow_move(&mut writes, head, new).await;
                         }
+                        l.before = Some(head);
                         head = Some(new);
                         waiting.push((l, Ok(Step::Move(new))));
                     }

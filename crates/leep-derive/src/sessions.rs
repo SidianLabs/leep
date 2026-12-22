@@ -584,10 +584,29 @@ impl Repo {
         landed: ChangesetId,
         actor: Option<&str>,
     ) -> Result<bool> {
+        self.note_landed_with(submitted, landed, actor, None).await
+    }
+
+    /// [`note_landed`](Self::note_landed) given the submitted changeset
+    /// when the land already read it, so it is not read again.
+    pub async fn note_landed_with(
+        &self,
+        submitted: ChangesetId,
+        landed: ChangesetId,
+        actor: Option<&str>,
+        read: Option<&Changeset>,
+    ) -> Result<bool> {
         let Some(coord) = self.coord.as_ref() else {
             return Ok(false);
         };
-        let cs = self.get_changeset(submitted).await?;
+        let owned;
+        let cs = match read {
+            Some(cs) => cs,
+            None => {
+                owned = self.get_changeset(submitted).await?;
+                &owned
+            }
+        };
         let Some(key) = cs.extra.get(EXTRA_AGENT_SESSION) else {
             return Ok(false);
         };

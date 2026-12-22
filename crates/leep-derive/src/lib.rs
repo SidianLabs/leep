@@ -149,8 +149,8 @@ pub use comments::{strip_comments, strip_comments_unchecked};
 pub use cursor::MAX_CURSOR_CHARS;
 pub use history::{ExtraMatch, LogFilter, LogPage, LogParams};
 pub use land::{
-    LandQueueBound, GIT_MIRROR_OPERATION, MAX_BATCH, MAX_BATCH_LIFETIME, MAX_BATCH_REPLAY,
-    MAX_MOVE_TIME, MIN_QUEUE_BATCHES,
+    LandFacts, LandQueueBound, GIT_MIRROR_OPERATION, MAX_BATCH, MAX_BATCH_LIFETIME,
+    MAX_BATCH_REPLAY, MAX_MOVE_TIME, MIN_QUEUE_BATCHES,
 };
 pub use land_fast::{ConflictPolicy, LandConflicts};
 pub use repo::{
