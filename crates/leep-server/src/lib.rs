@@ -2043,14 +2043,24 @@ async fn land(
     let create = req.create.unwrap_or(true);
     let Some(Extension(coordination)) = coordination.filter(|_| repo.land_coordinator().is_some())
     else {
-        let resp = leep_derive::land_priority::scope(
+        let (resp, facts) = leep_derive::land_priority::scope(
             person,
-            repo.land_keyed(req.changeset, &req.target_ref, actor, create, req.land_id),
+            repo.land_keyed_facts(req.changeset, &req.target_ref, actor, create, req.land_id),
         )
-        .await?;
-        // Notices first: the hook below ends the landing session.
-        let answer = sessions::land_answer(&repo, req.changeset, actor, &headers, resp).await;
-        sessions::after_land(&repo, req.changeset, &req.target_ref, actor, &answer.answer);
+        .await;
+        let resp = resp?;
+        // Notices first: the hook below ends the landing session. Both
+        // reuse what the land read.
+        let answer =
+            sessions::land_answer(&repo, req.changeset, actor, &headers, resp, &facts).await;
+        sessions::after_land(
+            &repo,
+            req.changeset,
+            &req.target_ref,
+            actor,
+            &answer.answer,
+            facts,
+        );
         review_requests::after_land(
             repo.clone(),
             &config,
@@ -2082,8 +2092,18 @@ async fn land(
         {
             Coordinated::Landed(r) => {
                 // Notices first: the hook below ends the landing session.
-                let answer = sessions::land_answer(&repo, req.changeset, actor, &headers, r).await;
-                sessions::after_land(&repo, req.changeset, &req.target_ref, actor, &answer.answer);
+                // A land coordinated by another server: its facts stayed there.
+                let facts = leep_derive::LandFacts::default();
+                let answer =
+                    sessions::land_answer(&repo, req.changeset, actor, &headers, r, &facts).await;
+                sessions::after_land(
+                    &repo,
+                    req.changeset,
+                    &req.target_ref,
+                    actor,
+                    &answer.answer,
+                    facts,
+                );
                 review_requests::after_land(
                     repo.clone(),
                     &config,

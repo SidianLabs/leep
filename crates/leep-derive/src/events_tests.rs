@@ -597,3 +597,200 @@ async fn the_sweep_sets_the_oldest_age() {
     coord.append_events(&[old]).await.unwrap();
     assert_eq!(r.sweep_events(Duration::from_secs(1), 10).await.unwrap(), 0);
 }
+
+fn land_mk(
+    content: leep_core::Hash,
+    modify: &[&str],
+    delete: &[&str],
+    parents: Vec<leep_core::ChangesetId>,
+) -> Changeset {
+    let mut changes: BTreeMap<RepoPath, FileChange> = modify
+        .iter()
+        .map(|p| {
+            (
+                RepoPath::new(*p).unwrap(),
+                FileChange::Modify {
+                    content,
+                    kind: FileKind::Regular,
+                    size: 2,
+                },
+            )
+        })
+        .collect();
+    for p in delete {
+        changes.insert(RepoPath::new(*p).unwrap(), FileChange::Delete);
+    }
+    Changeset {
+        parents,
+        author: "human".into(),
+        timestamp: 1,
+        message: "m".into(),
+        changes,
+        extra: Default::default(),
+    }
+}
+
+/// A land answers with the head its own move started from and the
+/// changeset it read, for the hooks after it; an answer that moved
+/// nothing (already landed) names no head.
+#[tokio::test]
+async fn a_land_returns_the_head_it_moved_from_and_what_it_read() {
+    use leep_core::api::LandResponse;
+    let r = repo();
+    let content = r.put_blob(Bytes::from_static(b"x\n")).await.unwrap();
+    let one = r
+        .create_changeset(land_mk(content, &["a.txt"], &[], vec![]))
+        .await
+        .unwrap();
+    let (resp, f) = r.land_keyed_facts(one, "main", None, true, None).await;
+    assert!(
+        matches!(resp.unwrap(), LandResponse::Landed { landed, rebased: false, .. } if landed == one)
+    );
+    assert_eq!(f.before, Some(None), "the land created the ref");
+    assert_eq!(f.submitted.map(|c| c.id()), Some(one));
+
+    let two = r
+        .create_changeset(land_mk(content, &["b.txt"], &[], vec![one]))
+        .await
+        .unwrap();
+    let (resp, f) = r.land_keyed_facts(two, "main", None, true, None).await;
+    assert!(matches!(resp.unwrap(), LandResponse::Landed { landed, .. } if landed == two));
+    assert_eq!(f.before, Some(Some(one)));
+
+    // Already on the ref: answered without a move.
+    let (resp, f) = r.land_keyed_facts(one, "main", None, true, None).await;
+    assert!(matches!(resp.unwrap(), LandResponse::Landed { .. }));
+    assert_eq!(f.before, None);
+    assert_eq!(f.submitted.map(|c| c.id()), Some(one));
+
+    // A rebased copy moves from the head it was replayed onto.
+    let three = r
+        .create_changeset(land_mk(content, &["c.txt"], &[], vec![one]))
+        .await
+        .unwrap();
+    let (resp, f) = r.land_keyed_facts(three, "main", None, true, None).await;
+    assert!(matches!(
+        resp.unwrap(),
+        LandResponse::Landed { rebased: true, .. }
+    ));
+    assert_eq!(f.before, Some(Some(two)));
+}
+
+/// `ref.landed` from a land's facts (the head it moved from) is the event
+/// the ref log gives: for a created ref, a delete, a file "modified" to the
+/// same content (left out: nothing changed), a stack and a rebased copy.
+#[tokio::test]
+async fn a_land_event_from_the_lands_facts_is_the_event_from_a_diff() {
+    use leep_core::api::LandResponse;
+    let r = repo();
+    let content = r.put_blob(Bytes::from_static(b"x\n")).await.unwrap();
+    let mut lands = Vec::new();
+    let land = |cs: Changeset| {
+        let r = r.clone();
+        async move {
+            let id = r.create_changeset(cs).await.unwrap();
+            let (resp, facts) = r.land_keyed_facts(id, "main", Some("hu"), true, None).await;
+            let LandResponse::Landed { landed, .. } = resp.unwrap() else {
+                panic!("conflicts")
+            };
+            (id, landed, facts)
+        }
+    };
+    let (one, l, f) = land(land_mk(
+        content,
+        &["a.txt", "a/b.rs", "z/y.md", "old.md"],
+        &[],
+        vec![],
+    ))
+    .await;
+    assert_eq!(l, one);
+    lands.push((l, f));
+    let (two, l, f) = land(land_mk(
+        content,
+        &["a/c.rs", "a.txt"],
+        &["old.md"],
+        vec![one],
+    ))
+    .await;
+    assert_eq!(l, two);
+    lands.push((l, f));
+    // A stack of two, landed by its tip: the move covers both.
+    let low = r
+        .create_changeset(land_mk(content, &["s/1.rs"], &[], vec![two]))
+        .await
+        .unwrap();
+    let (_, l, f) = land(land_mk(content, &["s/2.rs"], &[], vec![low])).await;
+    lands.push((l, f));
+    // A copy rebased onto the stack.
+    let (_, l, f) = land(land_mk(content, &["r.rs"], &["z/y.md"], vec![two])).await;
+    lands.push((l, f));
+
+    for (landed, facts) in &lands {
+        assert!(facts.before.is_some());
+        assert!(r
+            .note_land_event("main", *landed, Some("hu"))
+            .await
+            .unwrap());
+        assert!(r
+            .note_land_event_with("main", *landed, Some("hu"), facts)
+            .await
+            .unwrap());
+    }
+    let got = all(&r).await;
+    assert_eq!(got.len(), 2 * lands.len());
+    for pair in got.chunks(2) {
+        assert_eq!(pair[0].untrusted.paths, pair[1].untrusted.paths);
+        assert_eq!(pair[0].subject, pair[1].subject);
+        assert_eq!(pair[0].facts.landed_as, pair[1].facts.landed_as);
+    }
+    assert_eq!(
+        got[0].untrusted.paths,
+        ["a.txt", "a/b.rs", "old.md", "z/y.md"]
+    );
+    assert_eq!(got[2].untrusted.paths, ["a/c.rs", "old.md"]);
+    assert_eq!(got[4].untrusted.paths, ["s/1.rs", "s/2.rs"]);
+    assert_eq!(got[6].untrusted.paths, ["r.rs", "z/y.md"]);
+}
+
+/// Given the changeset its land read, `note_landed` ends the same session
+/// as when it reads the changeset itself; a changeset with no
+/// `agent.session` ends none either way.
+#[tokio::test]
+async fn note_landed_with_the_lands_changeset_ends_the_same_session() {
+    let r = repo();
+    let seed = commit(&r, "bo", "s-9", "README", None).await;
+    let (resp, facts) = r
+        .land_keyed_facts(seed, "main", Some("bo"), true, None)
+        .await;
+    let leep_core::api::LandResponse::Landed { landed, .. } = resp.unwrap() else {
+        panic!("conflicts")
+    };
+    let read = facts.submitted.as_ref().unwrap();
+    assert_eq!(
+        read.extra.get(EXTRA_AGENT_SESSION).map(String::as_str),
+        Some("s-9")
+    );
+    assert!(r
+        .note_landed_with(seed, landed, Some("bo"), Some(read))
+        .await
+        .unwrap());
+    let got = all(&r).await;
+    assert_eq!(kinds(&got), ["session.started", "session.ended"], "{got:?}");
+    assert_eq!(got[1].facts.landed_as, Some(landed));
+    // Ended once: a second call finds no active session.
+    assert!(!r
+        .note_landed_with(seed, landed, Some("bo"), Some(read))
+        .await
+        .unwrap());
+
+    let content = r.put_blob(Bytes::from_static(b"x\n")).await.unwrap();
+    let plain = r
+        .create_changeset(land_mk(content, &["p.txt"], &[], vec![landed]))
+        .await
+        .unwrap();
+    let (_, facts) = r.land_keyed_facts(plain, "main", None, true, None).await;
+    assert!(!r
+        .note_landed_with(plain, plain, None, facts.submitted.as_ref())
+        .await
+        .unwrap());
+}

@@ -29,7 +29,7 @@ use leep_core::store::unix_now;
 use leep_core::{ChangesetId, Error, Hash, Result};
 use tokio::sync::watch;
 
-use crate::Repo;
+use crate::{LandFacts, Repo};
 
 /// Events held between flushes; past it new ones are dropped and counted
 /// (`leep_events_dropped_total{reason="full"}`).
@@ -769,13 +769,34 @@ impl Repo {
         landed: ChangesetId,
         actor: Option<&str>,
     ) -> Result<bool> {
+        self.note_land_event_with(target_ref, landed, actor, &LandFacts::default())
+            .await
+    }
+
+    /// [`note_land_event`](Self::note_land_event) given the head the land
+    /// moved from, so the ref log is not read for it. The paths still come
+    /// from a tree diff: a changeset's own `changes` may name a file it
+    /// "modified" to the same content, which changed nothing and which a
+    /// diff leaves out.
+    pub async fn note_land_event_with(
+        &self,
+        target_ref: &str,
+        landed: ChangesetId,
+        actor: Option<&str>,
+        facts: &LandFacts,
+    ) -> Result<bool> {
         if self.coord.is_none() {
             return Ok(false);
         }
-        let log = self.meta().ref_log(Some(target_ref), None, 64).await?;
-        let old = match log.iter().find(|e| e.new == Some(landed)) {
-            Some(e) => e.old,
-            None => self.get_changeset(landed).await?.parents.first().copied(),
+        let old = match facts.before {
+            Some(before) => before,
+            None => {
+                let log = self.meta().ref_log(Some(target_ref), None, 64).await?;
+                match log.iter().find(|e| e.new == Some(landed)) {
+                    Some(e) => e.old,
+                    None => self.get_changeset(landed).await?.parents.first().copied(),
+                }
+            }
         };
         let diff = self
             .diff_page(old, landed, "", None, Some(LAND_DIFF_PATHS), None)
@@ -797,6 +818,17 @@ impl Repo {
                 .cloned()
                 .collect()
         };
+        Ok(self.send_land_event(target_ref, landed, actor, paths))
+    }
+
+    /// Send `ref.landed` for `landed` with the paths it changed.
+    fn send_land_event(
+        &self,
+        target_ref: &str,
+        landed: ChangesetId,
+        actor: Option<&str>,
+        paths: Vec<String>,
+    ) -> bool {
         let facts = EventFacts {
             landed_as: Some(landed),
             ..Default::default()
@@ -810,7 +842,7 @@ impl Repo {
             &facts,
             Some(target_ref.to_string()),
         );
-        Ok(true)
+        true
     }
 
     /// A session was written (declared, inferred from a create): send

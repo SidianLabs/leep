@@ -438,6 +438,7 @@ pub(crate) async fn land_answer(
     actor: Option<&str>,
     headers: &HeaderMap,
     answer: LandResponse,
+    facts: &leep_derive::LandFacts,
 ) -> LandAnswer {
     let Some(ask) = ask(headers).filter(|_| repo.notices_on()) else {
         return LandAnswer {
@@ -449,11 +450,19 @@ pub(crate) async fn land_answer(
     let work = async {
         let key = match session_key(headers) {
             Some(k) => Some(k),
-            None => repo.get_changeset(submitted).await.ok().and_then(|cs| {
-                cs.extra
+            // The land read the changeset already; a land coordinated
+            // elsewhere did not, here.
+            None => match &facts.submitted {
+                Some(cs) => cs
+                    .extra
                     .get(leep_core::changeset::EXTRA_AGENT_SESSION)
-                    .cloned()
-            }),
+                    .cloned(),
+                None => repo.get_changeset(submitted).await.ok().and_then(|cs| {
+                    cs.extra
+                        .get(leep_core::changeset::EXTRA_AGENT_SESSION)
+                        .cloned()
+                }),
+            },
         };
         match key {
             Some(k) => repo.notices_for(&principal, &k, &ask).await,
@@ -478,6 +487,7 @@ pub(crate) fn after_land(
     target_ref: &str,
     actor: Option<&str>,
     resp: &LandResponse,
+    facts: leep_derive::LandFacts,
 ) {
     let LandResponse::Landed { landed, .. } = resp else {
         return;
@@ -488,12 +498,16 @@ pub(crate) fn after_land(
     let (r, landed) = (repo.clone(), *landed);
     let actor = actor.map(str::to_string);
     let who = actor.clone();
+    let facts = std::sync::Arc::new(facts);
+    let read = facts.clone();
     spawn_hook("landed", async move {
-        r.note_landed(submitted, landed, who.as_deref()).await
+        r.note_landed_with(submitted, landed, who.as_deref(), read.submitted.as_ref())
+            .await
     });
     let (r, target) = (repo.clone(), target_ref.to_string());
     spawn_hook("land_event", async move {
-        r.note_land_event(&target, landed, actor.as_deref()).await
+        r.note_land_event_with(&target, landed, actor.as_deref(), &facts)
+            .await
     });
 }
 
