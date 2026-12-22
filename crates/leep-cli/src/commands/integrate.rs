@@ -58,17 +58,20 @@ pub fn added_paths(plan: &Plan) -> Vec<String> {
 /// List the conflicts a plan wrote. `other` is the changeset whose side was
 /// not kept, so `leep cat` can show it.
 pub fn print_conflicts(plan: &Plan, other: ChangesetId, labels: &Labels) {
+    use super::checkout::{conflict_line, path_arg};
     for p in &plan.conflicts {
-        outln!("  C {p} (markers written)");
+        outln!("{}", conflict_line(p, "markers written"));
     }
     if !plan.conflicts.is_empty() {
         outln!("{}", explain(labels));
     }
     for p in &plan.unmerged {
-        outln!(
-            "  C {p} (no text merge: kept your version; `leep cat {other} {p}` shows the other side, \
-             `leep restore --source {other} {p}` takes it)"
+        let (arg, where_) = path_arg(p);
+        let note = format!(
+            "no text merge: kept your version; `leep cat {other} {arg}` shows the other side, \
+             `leep restore --source {other} {arg}` takes it{where_}"
         );
+        outln!("{}", conflict_line(p, &note));
     }
 }
 

@@ -252,11 +252,24 @@ pub(crate) fn conflict_line(path: &str, note: &str) -> String {
     format!("  C {} ({note})", one_line(path))
 }
 
+/// A conflicted name as a command argument: itself, or `PATH` when it prints
+/// escaped, since the escaped text is no file's name. The second part says
+/// where the real name is, to follow the command.
+pub(crate) fn path_arg(path: &str) -> (&str, &'static str) {
+    if one_line(path) == path {
+        (path, "")
+    } else {
+        ("PATH", "; `leep --json status` names PATH")
+    }
+}
+
 /// The note on a file kept as yours, with the command that shows the other
-/// side; `PATH` when the name prints escaped, since that is no file's name.
+/// side.
 pub(crate) fn other_side_note(onto: &str, path: &str) -> String {
-    let arg = if one_line(path) == path { path } else { "PATH" };
-    format!("no text merge: kept your version; `leep cat {onto} {arg}` shows the other side")
+    let (arg, where_) = path_arg(path);
+    format!(
+        "no text merge: kept your version; `leep cat {onto} {arg}` shows the other side{where_}"
+    )
 }
 
 /// Say which carried-over files need a decision, and how to make it. `sync`
@@ -327,8 +340,11 @@ mod tests {
         assert!(!line.chars().any(|c| c.is_control()), "{line:?}");
         assert_eq!(
             other_side_note("abc123", odd),
-            "no text merge: kept your version; `leep cat abc123 PATH` shows the other side"
+            "no text merge: kept your version; `leep cat abc123 PATH` shows the other side; \
+             `leep --json status` names PATH"
         );
+        // A tab is escaped in a name, unlike in a message (`prose_line`).
+        assert_eq!(conflict_line("a\tb", "x"), "  C a\\tb (x)");
         assert_eq!(
             conflict_line("src/a b.rs", &other_side_note("abc123", "src/a b.rs")),
             "  C src/a b.rs (no text merge: kept your version; `leep cat abc123 src/a b.rs` \

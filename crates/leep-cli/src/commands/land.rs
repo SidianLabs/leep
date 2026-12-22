@@ -936,13 +936,15 @@ fn needs_review_text(
     id: Option<ChangesetId>,
     st: Option<&ReviewStatusResponse>,
 ) -> String {
-    let waiting: Vec<(&'static str, String, &str)> = st
+    let waiting: Vec<(&'static str, String, String)> = st
         .map(|st| {
             st.paths
                 .iter()
                 .filter_map(|p| {
                     let (state, why) = super::review::path_state(p);
-                    (state != "ok").then(|| (state, why, p.path.as_str()))
+                    // The server's names, escaped, so a name cannot break a
+                    // row; the width is the escaped one.
+                    (state != "ok").then(|| (state, why, one_line(p.path.as_str())))
                 })
                 .collect()
         })
@@ -1003,6 +1005,7 @@ fn rebase_locally(
         .chain(conflicts.iter().map(|c| &c.path))
         .map(|p| p.to_string())
         .filter(|p| !ctx.wc.in_scope(p))
+        .map(|p| one_line(&p))
         .collect();
     if !outside.is_empty() {
         return Err(CliError::user(format!(
@@ -1129,6 +1132,8 @@ fn apply(ctx: &Ctx, path: &str, change: &FileChange) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use leep_core::api::FileInfo;
+    use leep_core::Hash;
 
     /// The files a message names print escaped, so an odd name stays one
     /// entry of the list.
@@ -1140,8 +1145,6 @@ mod tests {
             "ok.txt, a\\u{1b}]0;x\\u{7}\\nb, c\\u{202e}d"
         );
     }
-    use leep_core::api::FileInfo;
-    use leep_core::Hash;
 
     #[test]
     fn a_marker_file_takes_its_kind_from_the_conflict() {
@@ -1432,6 +1435,30 @@ mod tests {
                  PENDING  src/lib.rs  needs one of: rhea (from src/OWNERS, OWNERS)",
                 short(id)
             )
+        );
+        // A server's name with control characters stays on its row, escaped,
+        // and the columns line up on the escaped width.
+        let st = ReviewStatusResponse {
+            paths: vec![
+                p("a\u{1b}[2J\nb", "pending", &[]),
+                p("src/lib.rs", "pending", &[]),
+            ],
+            ..st
+        };
+        let text = needs_review_text(&raw, Some(id), Some(&st));
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(rows.len(), 2, "{text:?}");
+        assert!(
+            rows[0].starts_with("  PENDING  a\\u{1b}[2J\\nb  needs"),
+            "{text:?}"
+        );
+        assert!(
+            rows[1].starts_with("  PENDING  src/lib.rs     needs"),
+            "{text:?}"
+        );
+        assert!(
+            !text.chars().any(|c| c != '\n' && c.is_control()),
+            "{text:?}"
         );
     }
 
