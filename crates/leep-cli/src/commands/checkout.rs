@@ -4,7 +4,7 @@ use clap::Args;
 
 use super::{print_json, Ctx};
 use crate::error::{exit, CliError, Result};
-use crate::fmt::{plural, short};
+use crate::fmt::{one_line, plural, short};
 use crate::materialize::materialize;
 use crate::overlay::{self, rebase_stack};
 use crate::snapshot;
@@ -246,6 +246,19 @@ fn finish(
     Ok(code)
 }
 
+/// One conflicted file's line. The name is someone else's text: escaped, so
+/// a control character in it cannot forge or hide a line.
+pub(crate) fn conflict_line(path: &str, note: &str) -> String {
+    format!("  C {} ({note})", one_line(path))
+}
+
+/// The note on a file kept as yours, with the command that shows the other
+/// side; `PATH` when the name prints escaped, since that is no file's name.
+pub(crate) fn other_side_note(onto: &str, path: &str) -> String {
+    let arg = if one_line(path) == path { path } else { "PATH" };
+    format!("no text merge: kept your version; `leep cat {onto} {arg}` shows the other side")
+}
+
 /// Say which carried-over files need a decision, and how to make it. `sync`
 /// and `land` move uncommitted changes the same way, so they say it alike.
 pub fn report_conflicts(
@@ -258,7 +271,7 @@ pub fn report_conflicts(
         return;
     }
     for p in conflicts {
-        outln!("  C {p} (markers written)");
+        outln!("{}", conflict_line(p, "markers written"));
     }
     if !conflicts.is_empty() {
         let labels = crate::markers::Labels::landed(target_ref);
@@ -266,8 +279,8 @@ pub fn report_conflicts(
     }
     for p in unmerged {
         outln!(
-            "  C {p} (no text merge: kept your version; `leep cat {} {p}` shows the other side)",
-            short(new_base)
+            "{}",
+            conflict_line(p, &other_side_note(&short(new_base), p))
         );
     }
     outln!(
@@ -294,5 +307,32 @@ fn report(
             stats.removed
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Control, bidi and line-separator characters in a conflicted name
+    /// print escaped, on the file's one line.
+    #[test]
+    fn conflict_lines_escape_odd_names() {
+        let odd = "a\u{1b}[2J\nC b\u{202e}\u{2028}.txt";
+        let line = conflict_line(odd, "markers written");
+        assert_eq!(
+            line,
+            "  C a\\u{1b}[2J\\nC b\\u{202e}\\u{2028}.txt (markers written)"
+        );
+        assert!(!line.chars().any(|c| c.is_control()), "{line:?}");
+        assert_eq!(
+            other_side_note("abc123", odd),
+            "no text merge: kept your version; `leep cat abc123 PATH` shows the other side"
+        );
+        assert_eq!(
+            conflict_line("src/a b.rs", &other_side_note("abc123", "src/a b.rs")),
+            "  C src/a b.rs (no text merge: kept your version; `leep cat abc123 src/a b.rs` \
+             shows the other side)"
+        );
     }
 }
