@@ -613,6 +613,14 @@ git, `leep log -n 5` printed 328,661 bytes before and prints 1,004 now.
 added: the message's first line, without a trailing carriage return, so a
 script need not split `changeset.message` itself.
 
+`leep log`, `leep show` and `leep status` print file names, messages, authors
+and metadata with control characters and the Unicode direction and
+line-separator controls escaped (`\n`, `\u{1b}`, `\u{202e}`), so each entry
+stays on its own line. A tab in a message or a metadata value is kept, and
+the lines after a metadata value's first are indented. `--json` has every
+string as it was recorded; read names from there in a script. The patch
+of `leep show -p` holds the files' own bytes, so that `leep apply` reads it.
+
 `leep log --oneline` prints one line per changeset, the short id and the
 message's first line. It asks the server for summary entries
 (`fields=summary`: no changed paths, the message's first line, `agent.*`
