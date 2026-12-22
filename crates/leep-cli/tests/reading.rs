@@ -594,6 +594,66 @@ fn commit_warns_about_leftover_conflict_markers() {
     );
 }
 
+/// `leep commit` and `leep amend` warn, and go on, when they record a file
+/// named like a secret; the documented examples (`.env.example`) are not
+/// warned about, and `--allow-secrets` silences it.
+#[test]
+fn commit_warns_about_files_named_like_secrets() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "one\n", FileKind::Regular)], &[]);
+    let wc = init(&leep, &mock);
+    std::fs::write(wc.path().join(".env"), "API_KEY=x\n").unwrap();
+    std::fs::write(wc.path().join(".env.example"), "API_KEY=\n").unwrap();
+    std::fs::create_dir(wc.path().join("certs")).unwrap();
+    std::fs::write(wc.path().join("certs/server.pem"), "pem\n").unwrap();
+    let out = leep.run(wc.path(), &["commit", "-m", "x"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("warning: committing 2 files named like secrets: .env, certs/server.pem"),
+        "{err}"
+    );
+    assert!(err.contains(".leepignore"), "{err}");
+    assert!(err.contains("--allow-secrets"), "{err}");
+    assert!(!err.contains(".env.example"), "{err}");
+
+    std::fs::write(wc.path().join(".env"), "API_KEY=y\n").unwrap();
+    let out = leep.run(wc.path(), &["commit", "-m", "y", "--allow-secrets"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("warning"),
+        "{}",
+        text(&out.stderr)
+    );
+    // An edit to a file that is not secret-shaped says nothing.
+    std::fs::write(wc.path().join("a.txt"), "two\n").unwrap();
+    let out = leep.run(wc.path(), &["commit", "-m", "z"]);
+    assert!(
+        !text(&out.stderr).contains("secret"),
+        "{}",
+        text(&out.stderr)
+    );
+    // `leep amend` warns about what it folds in, whatever the case of the
+    // name; `--allow-secrets` silences it there too.
+    std::fs::write(wc.path().join("PROD.KEY"), "k\n").unwrap();
+    let out = leep.run(wc.path(), &["amend"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("warning: committing 1 file named like a secret: PROD.KEY"),
+        "{}",
+        text(&out.stderr)
+    );
+    std::fs::write(wc.path().join("PROD.KEY"), "k2\n").unwrap();
+    let out = leep.run(wc.path(), &["amend", "--allow-secrets"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("warning"),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
 /// `--trailer` and `commit.trailers` in `.leep/config.json` append trailers
 /// to the message, config first.
 #[test]

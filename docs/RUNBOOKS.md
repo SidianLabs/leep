@@ -87,9 +87,10 @@ Servers export only the changeset sweep's writer-side metrics
 
 - **Refs move only by compare-and-swap.** Never edit the `refs` or `ref_log`
   tables by hand. To put a ref back, use `leep undo REF` (a client-side CAS
-  against the ref log, ADR 0018). On a ref covered by `--require-signatures` or
-  review, `undo` of a land is refused with 400 and the CLI tells you to
-  `leep revert` the change and land the revert. `leep reflog REF -n 50` shows
+  against the ref log, ADR 0018). On a ref covered by `--protect-ref`,
+  `--require-signatures` or review, `undo` of a land is refused with 400 and
+  the CLI tells you to `leep revert` the change and land the revert; a
+  deployment from the examples in DEPLOY.md protects `main` this way. `leep reflog REF -n 50` shows
   who moved it, when and from what.
 - **Never run `leep-server gc --unsafe-no-fence` while any server is running**,
   and never give `gc` a `--fence` shorter than the servers' `--request-timeout`
