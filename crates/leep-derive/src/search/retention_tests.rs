@@ -1767,6 +1767,15 @@ pub(crate) async fn retention_fault_sweep(seed: u64) -> u64 {
             "seed {seed}: the head's blob {b} lost its row"
         );
     }
+    // The passes above retire rows at once, while `reader` may still hold
+    // a manifest from before them (seed 60324): fresh, as a reader is
+    // once a retired row's segment has been live for longer than
+    // `REFRESH`, which the passes' zero keep time skips.
+    reader
+        .segments()
+        .refresh(&**reader.row_meta())
+        .await
+        .unwrap();
     assert_closed(&reader, reader.root_tree(now_head).await.unwrap(), "sweep").await;
     failures
 }
