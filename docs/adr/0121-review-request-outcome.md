@@ -3,7 +3,7 @@ Status: Accepted
 Date: 2026-12-12
 
 Amends [0086](0086-review-requests-and-creators.md) and
-[0087](0087-review-requests-close-on-reviewed-land.md).
+[0087](0087-review-requests-close-by-content.md).
 
 ## Context
 A wave of twelve agents made 13 review requests on one server; 9 were

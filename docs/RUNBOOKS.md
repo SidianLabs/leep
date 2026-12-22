@@ -606,9 +606,9 @@ losses.
 ## LeepLandAdmissionRefusing
 
 **Meaning.** On one server, for 15 minutes, more than 10% of lands were
-refused because their ref's queue was at `--land-queue-batches` (default
-4; ADR 0060, section 2), **and** the lands it admitted took more than 15 s
-on average (`leep_land_duration_seconds`, the whole land call, queue
+refused because their ref's queue was at its bound (`--land-queue-seconds`,
+default 5 s, ADR 0068, or `--land-queue-batches` where that is set),
+**and** the lands it admitted took more than 15 s on average (`leep_land_duration_seconds`, the whole land call, queue
 included, from the histogram's `_sum` and `_count`). **Ticket.** 15 s is
 half of the 30 s land timeout the swarm's agents use; set it to half of
 your agents' land timeout, as for [LeepLandSlow](#leeplandslow). A

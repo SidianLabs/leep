@@ -692,7 +692,9 @@ How a land is replayed onto a moved head (ADR 0066):
   Each one admitted past the bound counts in
   `leep_land_admitted_priority_total`. Agent tokens and servers without
   auth get the bound as before.
-- **Default.** `4`, from the E5c swarm (`docs/PERFORMANCE.md`): a land is
+- **Default.** `--land-queue-seconds 5s` (ADR 0068). It was
+  `--land-queue-batches 4` before, from the E5c swarm
+  (`docs/PERFORMANCE.md`), whose numbers follow: a land is
   refused only when more than four full batches (256 lands) are already
   queued for its ref, which is out of reach below about 200 concurrent
   writers on one ref, so small deployments never see it. On a two-core VPS
