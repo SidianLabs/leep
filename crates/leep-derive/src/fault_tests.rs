@@ -3523,6 +3523,14 @@ async fn retention_keeps_every_head_row_under_faults() {
     assert!(failures > 0, "no fault hit a pass");
 }
 
+/// Seed 60324 of the retention sweep: its fault-free passes retire a head
+/// file's row into a segment after the checking reader loaded its manifest,
+/// so the closure check must read a fresh view, not report the row gone.
+#[tokio::test]
+async fn retention_sweep_seed_60324_reads_rows_retired_after_its_manifest() {
+    crate::search::retention_tests::retention_fault_sweep(60324).await;
+}
+
 /// A ref move that applies, with an answer that takes longer than a move
 /// may: the land says its outcome is unknown, not that nothing moved, and
 /// sent again under its id it gets the first result and moves nothing.
