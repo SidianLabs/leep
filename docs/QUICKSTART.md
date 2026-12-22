@@ -7,7 +7,7 @@ a fresh server; the output is abridged but real.
 
 Leep is a version control system built around a server: history, refs,
 reviews and notes live there, and your working copy is a checkout of one
-ref. You commit locally, then *land* a commit on a ref. There is no push
+ref. You commit, then *land* the commit on a ref. There is no push
 and no pull request: a land is the merge, and a review request is how you
 ask before landing.
 
@@ -140,8 +140,11 @@ committed 0c6c33594264 (1 file)
 ```
 
 Every file in the working copy is tracked, except what `.leepignore` (or
-`.gitignore`) excludes. `-m` may be repeated for more paragraphs. A commit is
-local until you land it; `leep log` shows history from the server.
+`.gitignore`) excludes. `-m` may be repeated for more paragraphs. A commit
+moves no ref until you land it, but it does send its files to the server
+(so it needs a connection), where anyone who may read the repository can
+read them. If you commit a secret by mistake, treat it as shared and replace
+it, landed or not. `leep log` shows history from the server.
 
 ## 5. Land
 

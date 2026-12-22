@@ -80,7 +80,8 @@ groups:
       summary: "More than one lost ref compare-and-swap per land: several writers contend for one ref."
       runbook_url: https://git.example.com/leep/blob/main/docs/RUNBOOKS.md#leeplandcaslosseshigh
   - alert: LeepLandAdmissionRefusing
-    # Land admission is on by default (--land-queue-batches 4, ADR 0060).
+    # Land admission is on by default (--land-queue-seconds 5s, ADR 0068;
+    # --land-queue-batches 4, ADR 0060, when these numbers were measured).
     # Refusing is the bound shedding load as designed: in the E5c swarm at
     # 500 agents, N = 4 refused 0.2k to 1.1k lands per 120 s run while
     # admitted ones waited 4 to 5 s and no client timed out. So refusals
