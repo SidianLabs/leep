@@ -241,3 +241,44 @@ fn status_on_a_branch_counts_what_main_lacks() {
         "{out}"
     );
 }
+
+/// The server rebased the land and then would not serve a file of the new
+/// head: the land is done, so it is reported as one, in one JSON document.
+#[test]
+fn a_land_the_working_copy_cannot_follow_is_still_a_land() {
+    for json in [false, true] {
+        // A cache of its own each time: the file must be asked for.
+        let (leep, mock) = (Leep::new(), Mock::start());
+        let (wc, local, head) = forked(&leep, &mock);
+        let w = wc.path();
+        let blob = leep_core::Hash::of_blob(b"3\n");
+        mock.data.lock().unwrap().fail_blobs.insert(blob);
+        let out = leep.run(w, if json { &["--json", "land"] } else { &["land"] });
+        mock.data.lock().unwrap().fail_blobs.clear();
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(out.status.code(), Some(0), "{stdout}{stderr}");
+        let landed = mock.data.lock().unwrap().refs["main"];
+        assert_ne!(landed, head, "it landed");
+        assert!(
+            stderr.contains("warning: it landed, but the working copy could not move"),
+            "{stderr}"
+        );
+        if json {
+            let v: serde_json::Value = serde_json::from_str(&stdout).expect("one document");
+            assert_eq!(v["landed"], landed.to_string(), "{v}");
+            assert!(v["working_copy_error"].is_string(), "{v}");
+        } else {
+            assert!(
+                stdout.contains(&format!("Landed {landed} on main")),
+                "{stdout}"
+            );
+        }
+        assert_eq!(
+            leep.json(w, &["status"])["base"],
+            local,
+            "still on its commit"
+        );
+        leep.ok(w, &["checkout", &landed.to_string()]);
+        assert_eq!(std::fs::read_to_string(w.join("a.txt")).unwrap(), "3\n");
+    }
+}

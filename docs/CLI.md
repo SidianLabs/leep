@@ -784,6 +784,11 @@ changes: a.txt, new.txt`.
 answer of a land that had some; `error` is null unless they could not be
 moved.
 
+A clean working copy moves to the landed copy too. If that fails, as when the
+connection drops after the land, the land still counts: the exit code is 0, a
+warning on stderr says how to move the working copy, and `--json` carries the
+reason in `working_copy_error`, which is absent otherwise.
+
 ### Landing a branch as one changeset
 
 ```sh

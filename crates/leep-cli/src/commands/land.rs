@@ -129,10 +129,22 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         } if dirty && *landed != base => Some(carry(ctx, &st, *landed, &target_ref)),
         _ => None,
     };
+    // Kept, not returned: the land is done whatever happens here.
+    let moved = match &resp {
+        LandResponse::Landed {
+            landed,
+            rebased: true,
+            ..
+        } if !dirty => materialize(ctx, *landed, false).map(|_| ()),
+        _ => Ok(()),
+    };
     if ctx.json {
         let mut v = land_json(&resp, &target_ref)?;
         if dirty {
             v["uncommitted"] = uncommitted_json(&st, carried.as_ref());
+        }
+        if let Err(e) = &moved {
+            v["working_copy_error"] = e.to_string().into();
         }
         print_json(&v)?;
     }
@@ -142,9 +154,6 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             rebased,
             attempts,
         } => {
-            if rebased && !dirty {
-                materialize(ctx, landed, false)?;
-            }
             if ctx.wc.state.resolving.take().is_some() {
                 ctx.wc.save_state()?;
             }
@@ -177,6 +186,9 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             // warning: a failure would read as "it did not land".
             if let Some(Err(e)) = &carried {
                 eprintln!("{}", not_carried_text(e, base, landed));
+            }
+            if let Err(e) = &moved {
+                eprintln!("{}", not_moved_text(e, base, landed));
             }
             Ok(0)
         }
@@ -355,6 +367,15 @@ fn not_carried_text(e: &CliError, base: ChangesetId, landed: ChangesetId) -> Str
         "warning: it landed, but your uncommitted changes could not be moved onto {}: {e}\n\
          The working copy is still on {} with your changes. To move it: `leep stash`, \
          `leep checkout {landed}`, `leep stash pop`",
+        short(landed),
+        short(base)
+    )
+}
+
+fn not_moved_text(e: &CliError, base: ChangesetId, landed: ChangesetId) -> String {
+    format!(
+        "warning: it landed, but the working copy could not move to {}: {e}\n\
+         The working copy is still on {}. To move it: `leep checkout {landed}`",
         short(landed),
         short(base)
     )
