@@ -30,10 +30,11 @@ Global options, accepted by every command and listed only in `leep --help`:
 
 ## Installing and upgrading
 
-Install with `install.sh` (macOS, Linux) or `install.ps1` (Windows) from the
-release site; see the README. Both put `leep` and `leep-mcp` in a user
-directory and check the download against the SHA-256 the release manifest
-names ([ADR 0120](adr/0120-releases-install-upgrade-and-version-handshake.md)).
+On macOS and Linux, install with `https://sidian.dev/leep/install.sh`; on
+Windows, build from source. The README has both commands. The installer puts
+`leep` and `leep-mcp` in a user directory and checks the download against the
+SHA-256 the release manifest names
+([ADR 0120](adr/0120-releases-install-upgrade-and-version-handshake.md)).
 
 `leep upgrade` replaces both binaries, in the directory of the running
 `leep`, with the latest release for this machine:
