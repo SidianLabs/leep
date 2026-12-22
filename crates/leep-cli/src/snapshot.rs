@@ -159,25 +159,22 @@ impl Width {
     fn send<T>(&self, mut f: impl FnMut() -> Result<T>) -> Result<T> {
         let mut tries = 0;
         loop {
-            let round = {
+            let mut slot = {
                 let mut now = self.now.lock().unwrap();
                 while now.in_flight >= now.allowed {
                     now = self.freed.wait(now).unwrap();
                 }
                 now.in_flight += 1;
-                now.round
+                Slot {
+                    width: self,
+                    round: now.round,
+                    limited: false,
+                }
             };
             let r = f();
             let limited = matches!(&r, Err(e) if e.kind() == ErrorKind::RateLimited);
-            {
-                let mut now = self.now.lock().unwrap();
-                now.in_flight -= 1;
-                if limited && round == now.round {
-                    now.allowed = (now.allowed / 2).max(1);
-                    now.round += 1;
-                }
-            }
-            self.freed.notify_all();
+            slot.limited = limited;
+            drop(slot);
             tries += 1;
             let Err(e) = r else { return r };
             let pause = e
@@ -186,13 +183,39 @@ impl Width {
             if !limited || tries >= LIMITED_TRIES || pause > MAX_LIMITED_PAUSE {
                 return Err(e);
             }
-            std::thread::sleep(pause);
+            // Refused in one burst, so not back in one.
+            std::thread::sleep(crate::client::jittered(pause));
         }
     }
 
     #[cfg(test)]
     fn allowed(&self) -> usize {
         self.now.lock().unwrap().allowed
+    }
+}
+
+/// One upload's place in a [`Width`], given back when dropped, also when
+/// the upload panics, so the uploads waiting for it do not wait forever.
+struct Slot<'a> {
+    width: &'a Width,
+    round: u64,
+    limited: bool,
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut now = self
+            .width
+            .now
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        now.in_flight -= 1;
+        if self.limited && self.round == now.round {
+            now.allowed = (now.allowed / 2).max(1);
+            now.round += 1;
+        }
+        drop(now);
+        self.width.freed.notify_all();
     }
 }
 
@@ -394,6 +417,18 @@ mod tests {
         .unwrap();
         let allowed = width.allowed();
         assert!((CAP / 2..=CAP).contains(&allowed), "{allowed}");
+    }
+
+    /// An upload that panics gives its place back: the next one does not
+    /// wait for it forever.
+    #[test]
+    fn a_panicking_upload_frees_its_place() {
+        let width = Width::new(1);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            width.send(|| -> Result<()> { panic!("upload panicked") })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(width.send(|| Ok(1)).unwrap(), 1);
     }
 
     /// No more than the width is in flight at once.

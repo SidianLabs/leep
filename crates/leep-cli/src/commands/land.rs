@@ -138,8 +138,9 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         } if !dirty => materialize(ctx, *landed, false).map(|_| ()),
         _ => Ok(()),
     };
-    // A conflict answer is printed once its local rebase is done: if that
-    // fails, the error is the one document.
+    // A conflict answer is printed only after its conflicts are written
+    // into the working copy (below): if writing them fails, `--json` prints
+    // just that error, not the answer and then the error.
     if ctx.json && matches!(resp, LandResponse::Landed { .. }) {
         let mut v = land_json(&resp, &target_ref)?;
         if dirty {
@@ -447,16 +448,17 @@ fn not_carried_text(e: &CliError, base: ChangesetId, landed: ChangesetId) -> Str
     )
 }
 
-/// A conflict answer whose local rebase failed. Its blobs are fetched
-/// before the first write, so a lost connection leaves the working copy as
-/// it was, and landing again asks the server again.
+/// A conflict answer whose local rebase failed. `rebase_locally` fetches
+/// every blob before its first write, so a retryable (network or server)
+/// failure leaves the working copy as it was, and landing again asks the
+/// server again. Other failures keep their own message.
 fn not_rebased(e: CliError, onto: ChangesetId, target_ref: &str) -> CliError {
     if !e.is_retryable() {
         return e;
     }
     let mine = format!(
-        "nothing landed: the stack conflicts with {} on {target_ref}, and the working copy, \
-         unchanged, could not be rebased onto it; `leep land` again",
+        "nothing landed: the stack conflicts with {} on {target_ref}, and the conflicts \
+         could not be written into the working copy, which is unchanged; run `leep land` again",
         short(onto)
     );
     let hint = match e.hint() {
