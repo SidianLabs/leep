@@ -115,9 +115,10 @@ keeps them in `.leep/config.json`, so later `switch`, `sync` and
 area.
 
 Newer CLIs download missing files in parallel, `LEEP_DOWNLOAD_JOBS` at a
-time (16 by default); older ones fetch one at a time and ignore the
-variable. `LEEP_UPLOAD_JOBS` (8) does the same for the files `commit` and
-`sync` send. Round trips, not bandwidth, are what a sandbox behind a proxy
+time (32 by default); older ones fetch one at a time and ignore the
+variable. `LEEP_UPLOAD_JOBS` (32) does the same for the files `commit` and
+`sync` send, and halves itself when the server refuses uploads over the
+token's cap. Round trips, not bandwidth, are what a sandbox behind a proxy
 waits on, so this matters more than the link speed. Measured from a cloud
 session through its HTTPS proxy, with an empty cache:
 

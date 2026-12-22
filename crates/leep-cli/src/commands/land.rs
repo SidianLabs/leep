@@ -21,7 +21,7 @@ use crate::client::LogQuery;
 use crate::error::{exit, CliError, ErrorKind, Result};
 use crate::fmt::{plural, short};
 use crate::markers::{explain, relabel, Labels};
-use crate::materialize::{materialize, write_file};
+use crate::materialize::{fetch_all, materialize, write_file};
 use crate::overlay;
 use crate::state::{PendingLand, ResolvingLand, WorkCopy, RACY_MTIME_NS};
 use crate::status::{status, Status};
@@ -138,12 +138,11 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         } if !dirty => materialize(ctx, *landed, false).map(|_| ()),
         _ => Ok(()),
     };
-    if ctx.json {
+    // A conflict answer is printed only after its conflicts are written
+    // into the working copy (below): if writing them fails, `--json` prints
+    // just that error, not the answer and then the error.
+    if ctx.json && matches!(resp, LandResponse::Landed { .. }) {
         let mut v = land_json(&resp, &target_ref)?;
-        // No conflicting path: the stack lands only as one changeset.
-        if matches!(&resp, LandResponse::Conflicts { conflicts, .. } if conflicts.is_empty()) {
-            v["whole_stack"] = serde_json::Value::Bool(true);
-        }
         if dirty {
             v["uncommitted"] = uncommitted_json(&st, carried.as_ref());
         }
@@ -211,7 +210,8 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         } => {
             let from = landed_stack(ctx, base, onto);
             let message = replaced_message(ctx, &from);
-            let unmerged = rebase_locally(ctx, &target_ref, onto, &conflicts, &clean)?;
+            let unmerged = rebase_locally(ctx, &target_ref, onto, &conflicts, &clean)
+                .map_err(|e| not_rebased(e, onto, &target_ref))?;
             ctx.wc.state.resolving = Some(ResolvingLand {
                 from,
                 target_ref: target_ref.clone(),
@@ -219,7 +219,22 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 message,
             });
             ctx.wc.save_state()?;
-            if !ctx.json && conflicts.is_empty() {
+            if ctx.json {
+                // No conflicting path: the stack lands only as one changeset.
+                let whole_stack = conflicts.is_empty();
+                let resp = LandResponse::Conflicts {
+                    onto,
+                    conflicts,
+                    clean,
+                };
+                let mut v = land_json(&resp, &target_ref)?;
+                if whole_stack {
+                    v["whole_stack"] = serde_json::Value::Bool(true);
+                }
+                print_json(&v)?;
+                return Ok(exit::CONFLICT);
+            }
+            if conflicts.is_empty() {
                 let known = ctx
                     .wc
                     .state
@@ -431,6 +446,26 @@ fn not_carried_text(e: &CliError, base: ChangesetId, landed: ChangesetId) -> Str
         short(landed),
         short(base)
     )
+}
+
+/// A conflict answer whose local rebase failed. `rebase_locally` fetches
+/// every blob before its first write, so a retryable (network or server)
+/// failure leaves the working copy as it was, and landing again asks the
+/// server again. Other failures keep their own message.
+fn not_rebased(e: CliError, onto: ChangesetId, target_ref: &str) -> CliError {
+    if !e.is_retryable() {
+        return e;
+    }
+    let mine = format!(
+        "nothing landed: the stack conflicts with {} on {target_ref}, and the conflicts \
+         could not be written into the working copy, which is unchanged; run `leep land` again",
+        short(onto)
+    );
+    let hint = match e.hint() {
+        Some(h) => format!("{mine}; {h}"),
+        None => mine,
+    };
+    e.with_hint(hint)
 }
 
 fn not_moved_text(e: &CliError, base: ChangesetId, landed: ChangesetId) -> String {
@@ -975,6 +1010,17 @@ fn rebase_locally(
         )));
     }
 
+    // Every blob first, as `materialize` does for its own: a connection
+    // lost while writing would leave the working copy half on `onto`.
+    let theirs = conflicts
+        .iter()
+        .filter(|c| c.merged_with_markers.is_none())
+        .filter_map(|c| c.theirs.as_ref().map(|i| (i.content, i.size)));
+    let wanted = clean.values().filter_map(|c| match c {
+        FileChange::Modify { content, size, .. } => Some((*content, *size)),
+        FileChange::Delete => None,
+    });
+    fetch_all(ctx, wanted.chain(theirs), &|| {})?;
     materialize(ctx, onto, false)?;
     for (path, change) in clean {
         apply(ctx, path.as_str(), change)?;

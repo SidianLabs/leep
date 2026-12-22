@@ -282,3 +282,45 @@ fn a_land_the_working_copy_cannot_follow_is_still_a_land() {
         assert_eq!(std::fs::read_to_string(w.join("a.txt")).unwrap(), "3\n");
     }
 }
+
+/// A conflict answer whose local rebase cannot fetch a file: nothing
+/// landed, the working copy is as it was, `--json` prints one document (the
+/// error), and landing again once the server serves the file gives the
+/// conflict.
+#[test]
+fn a_conflict_the_working_copy_cannot_take_is_one_error() {
+    for json in [false, true] {
+        let (leep, mock) = (Leep::new(), Mock::start());
+        let m1 = mock.seed(None, &file("1\n"), &[]);
+        let wc = tempfile::tempdir().unwrap();
+        let w = wc.path();
+        leep.ok(w, &["--server", &mock.url, "init", "."]);
+        std::fs::write(w.join("a.txt"), "mine\n").unwrap();
+        let local = leep.ok(w, &["commit", "-m", "local"]).trim().to_string();
+        let m2 = mock.seed(Some(m1), &file("2\n"), &[]);
+        let blob = leep_core::Hash::of_blob(b"2\n");
+        mock.data.lock().unwrap().fail_blobs.insert(blob);
+        let land: &[&str] = if json { &["--json", "land"] } else { &["land"] };
+        let out = leep.run(w, land);
+        mock.data.lock().unwrap().fail_blobs.clear();
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(out.status.code(), Some(3), "{stdout}{stderr}");
+        assert_eq!(mock.data.lock().unwrap().refs["main"], m2, "nothing landed");
+        if json {
+            let v: serde_json::Value = serde_json::from_str(&stdout).expect("one document");
+            let hint = v["error"]["hint"].as_str().unwrap_or_default();
+            assert!(hint.contains("nothing landed"), "{v}");
+        } else {
+            assert!(stderr.contains("nothing landed"), "{stderr}");
+        }
+        let st = leep.json(w, &["status"]);
+        assert_eq!(st["base"], local.as_str(), "{st}");
+        assert_eq!(st["changes"], serde_json::json!([]), "{st}");
+        assert_eq!(std::fs::read_to_string(w.join("a.txt")).unwrap(), "mine\n");
+
+        let out = leep.run(w, &["--json", "land"]);
+        assert_eq!(out.status.code(), Some(5), "{}", text(&out.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("one document");
+        assert_eq!(v["conflicts"].as_array().map(Vec::len), Some(1), "{v}");
+    }
+}
