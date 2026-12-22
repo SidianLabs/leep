@@ -1931,3 +1931,108 @@ async fn a_batch_on_a_deep_history_reads_skiplists_a_level_at_a_time() {
         "{reads} skiplist reads for {copies} copies"
     );
 }
+
+/// Queue `lands` behind a held head read, as [`queue_in_order`] does, each
+/// asking for the facts its hooks reuse.
+async fn queue_with_facts(
+    r: &Repo,
+    gate: &Gate,
+    base: ChangesetId,
+    lands: &[ChangesetId],
+) -> (
+    Pending,
+    Vec<tokio::task::JoinHandle<(Result<LandResponse>, crate::LandFacts)>>,
+) {
+    whole_batches(r);
+    wait_for(|| r.land_queues.idle("main")).await;
+    gate.reads.send_replace(false);
+    let blocker = {
+        let r = r.clone();
+        tokio::spawn(async move { r.land(base, "main").await })
+    };
+    wait_for(|| gate.waiting_reads.load(Ordering::SeqCst) == 1).await;
+    let mut tasks = Vec::new();
+    for (i, &cs) in lands.iter().enumerate() {
+        let r2 = r.clone();
+        tasks.push(tokio::spawn(async move {
+            r2.land_keyed_facts(cs, "main", None, true, None).await
+        }));
+        wait_for(|| r.land_queues.pending("main") == i + 1).await;
+    }
+    (blocker, tasks)
+}
+
+/// In one batch, each land's facts name the head its own move started
+/// from: the base for the first, the land before it for each later one. A
+/// land already on the ref moved nothing and names none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_land_of_a_batch_names_the_head_its_own_move_started_from() {
+    use Parent::*;
+    let script = vec![
+        spec(&[Base], &[("a", Some("a\n"))], "a"),
+        spec(&[Base], &[("b", Some("b\n"))], "b"),
+        spec(&[Base], &[("c", Some("c\n"))], "c"),
+    ];
+    let (r, gate) = gated_repo();
+    let (base, ids) = build(&r, &script).await;
+    let order = [ids[0], ids[1], ids[2], ids[0]];
+    let (blocker, tasks) = queue_with_facts(&r, &gate, base, &order).await;
+    release(&gate);
+    blocker.await.unwrap().unwrap();
+    let mut got = Vec::new();
+    for t in tasks {
+        let (resp, facts) = t.await.unwrap();
+        let LandResponse::Landed { landed, .. } = resp.unwrap() else {
+            panic!("conflicts")
+        };
+        got.push((landed, facts));
+    }
+    let batches = r.land_queues.batches.lock().unwrap().clone();
+    assert_eq!(batches, vec![vec![base], order.to_vec()], "one batch");
+    assert_eq!(got[0].1.before, Some(Some(base)));
+    assert_eq!(got[1].1.before, Some(Some(got[0].0)));
+    assert_eq!(got[2].1.before, Some(Some(got[1].0)));
+    assert_eq!(got[3].1.before, None, "already landed: no move");
+    for (i, (_, facts)) in got.iter().enumerate() {
+        assert_eq!(facts.submitted.as_ref().map(|c| c.id()), Some(order[i]));
+    }
+    // Each head named is where the ref log says that move started.
+    let log = r.meta().ref_log(Some("main"), None, 100).await.unwrap();
+    for (landed, facts) in &got[..3] {
+        let e = log.iter().find(|e| e.new == Some(*landed)).unwrap();
+        assert_eq!(Some(e.old), facts.before);
+    }
+}
+
+/// A batch that loses its swap to another server and is redone names the
+/// heads of the attempt that moved the ref, not of the one that lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redone_batch_names_the_heads_of_the_attempt_that_moved() {
+    use Parent::*;
+    let script = vec![
+        spec(&[Base], &[("a", Some("a\n"))], "a"),
+        spec(&[Base], &[("c", Some("c\n"))], "c"),
+        // Written by the other server.
+        spec(&[Base], &[("other", Some("o\n"))], "other"),
+    ];
+    let (r, gate) = gated_repo();
+    let (base, ids) = build(&r, &script).await;
+    let (blocker, tasks) = queue_with_facts(&r, &gate, base, &ids[..2]).await;
+    *gate.intruder.lock().unwrap() = Some((Some(base), ids[2]));
+    release(&gate);
+    blocker.await.unwrap().unwrap();
+    let mut got = Vec::new();
+    for t in tasks {
+        let (resp, facts) = t.await.unwrap();
+        let LandResponse::Landed {
+            landed, attempts, ..
+        } = resp.unwrap()
+        else {
+            panic!("conflicts")
+        };
+        assert_eq!(attempts, 2, "the batch was redone once");
+        got.push((landed, facts.before));
+    }
+    assert_eq!(got[0].1, Some(Some(ids[2])), "the other server's head");
+    assert_eq!(got[1].1, Some(Some(got[0].0)));
+}

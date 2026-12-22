@@ -163,8 +163,10 @@ struct LandStats {
 
 /// What a land read or did that its answer does not say, for the hooks
 /// that run after it (sessions and events, ADR 0096 and 0099): they need
-/// not read it again.
-#[derive(Clone, Debug, Default)]
+/// not read it again. It holds the submitted changeset from before the
+/// land queues until the hooks are done, so each queued land keeps one
+/// changeset in memory; the queue bound bounds how many there are.
+#[derive(Debug, Default)]
 pub struct LandFacts {
     /// The submitted changeset, as the land read it before queueing.
     pub submitted: Option<leep_core::Changeset>,
