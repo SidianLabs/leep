@@ -2289,7 +2289,18 @@ fn classify_auth(status: StatusCode, resp: Response, has_token: bool) -> CliErro
         Some(c) => c == error_code::TOKEN_EXPIRED,
         None => said.as_deref().is_some_and(|e| e.contains("token expired")),
     };
-    let e = if expired {
+    // A spawned identity (ADR 0112) cannot log itself in: `leep auth login`
+    // would sign in as a person. The server says so and names the spawner.
+    let spawned = said
+        .as_deref()
+        .is_some_and(|e| e.contains("spawned identity"));
+    let e = if spawned && (expired || code.as_deref() == Some(error_code::TOKEN_REVOKED)) {
+        CliError::new(ErrorKind::Auth, said.unwrap_or_default()).with_hint(
+            "the identity that spawned this one makes its tokens: ask it for a new one \
+             (`leep agent spawn`) and set LEEP_TOKEN to it; `leep auth login` would log in \
+             as someone else; `leep whoami` shows where the old token comes from",
+        )
+    } else if expired {
         CliError::new(
             ErrorKind::Auth,
             said.unwrap_or_else(|| "authentication required: token expired".into()),
@@ -3025,6 +3036,32 @@ mod tests {
         assert_eq!(e.kind(), ErrorKind::Auth);
         assert!(e.to_string().contains("this token was revoked"), "{e}");
         assert!(e.hint().unwrap().contains("leep whoami"), "{e:?}");
+    }
+
+    /// A spawned identity's expired or revoked token is renewed by its
+    /// spawner, not by `leep auth login`, which would log in as a person.
+    #[test]
+    fn a_spawned_identitys_dead_token_points_at_its_spawner() {
+        for (code, what) in [
+            ("token_expired", "token expired at 2020-01-01T00:00:00Z"),
+            ("token_revoked", "this token was revoked"),
+        ] {
+            let body = format!(
+                r#"{{"error":"authentication required: {what}; orch/c4 is a spawned identity: ask orch, which spawned it, for a new token (`leep agent spawn c4`)","code":"{code}"}}"#
+            );
+            let answer = format!(
+                "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let (url, _) = stub(&[answer.leak()]);
+            let e = Client::with_token(&url, Some("t")).refs().unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Auth);
+            assert!(e.to_string().contains("ask orch"), "{e}");
+            let hint = e.hint().unwrap();
+            assert!(hint.contains("leep agent spawn"), "{hint}");
+            assert!(!hint.contains("log in again"), "{hint}");
+        }
     }
 
     /// An edge proxy answers anonymous requests with an empty 404; that is

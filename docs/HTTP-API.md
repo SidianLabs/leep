@@ -175,8 +175,8 @@ none) by its HTTP status. `error` stays human-readable and may change.
 | 400 | `too_many_notes` | a note from a principal with as many open notes as the server allows (ADR 0098) |
 | 400 | `invalid` | any other bad request; also sent with other statuses (410, 415, 422) that no code here names |
 | 401 | `unauthorized` | no token, or an unknown one |
-| 401 | `token_expired` | a known token past its `expires` (ADR 0007): fetch a new one; retrying will not help |
-| 401 | `token_revoked` | a signed token the operator revoked, or whose root may no longer spawn (ADR 0117, 0119): ask for a new one |
+| 401 | `token_expired` | a known token past its `expires` (ADR 0007): fetch a new one; retrying will not help. For a spawned identity (`parent/name`, ADR 0112) the message names the spawner to ask and the `leep agent spawn` it runs |
+| 401 | `token_revoked` | a signed token the operator revoked, or whose root may no longer spawn (ADR 0117, 0119): ask for a new one; a spawned identity is told whom, as for `token_expired` |
 | 403 | `forbidden` | a `read` token on a write, a `"review": false` token posting a review, or a check result from a token whose `checks` does not name that check or that created the changeset (ADR 0091) |
 | 403 | `review_lineage` | a verdict from, or a review request to, the changeset's creator or its ancestor or descendant identity (ADR 0113) |
 | 403 | `out_of_scope` | the identity's ref patterns or path scopes do not cover what the request would land, move or attest (ADR 0112) |
@@ -2121,7 +2121,10 @@ pub struct OverlapsResponse {
 ### PathReview
 
 Review state of one changed path. `rule` is `auto:<rule>` (for example
-`auto:comment_only`), `owner`, `merge_parent`, `pending` or `rejected`.
+`auto:comment_only`), `owner`, `merge_parent`, `pending`, `rejected` or
+`squash`: the changeset is a squash (`leep land --squash`, ADR 0129) of
+the tip in `carried_from`, and every changeset that tip adds is approved,
+which approves the path though no reviewer named the squash itself.
 
 ```rust
 pub struct PathReview {
@@ -2634,8 +2637,12 @@ pub struct ReviewRequestEntry {
     pub approved_by: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejected_by: Vec<String>,
-    /// The first [`REQUEST_ENTRY_PATHS`] paths the changeset changes, in
-    /// path order (ADR 0089); `changed` counts them all.
+    /// The first [`REQUEST_ENTRY_PATHS`] paths the request covers, in path
+    /// order (ADR 0089); `changed` counts them all. For an open request
+    /// these are the paths of every changeset that landing it on its target
+    /// would add now (the stack `leep review approve` approves, at most 64
+    /// changesets); for a closed one, or a longer stack, the changeset's
+    /// own. Older servers list the changeset's own paths only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<RepoPath>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]

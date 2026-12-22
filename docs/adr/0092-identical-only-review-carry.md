@@ -178,3 +178,25 @@ already chooses which auto rules run.
 - **Per-file patterns in `OWNERS`.** More syntax in a format that older
   servers misread; revisit if the policy globs grow.
 - **`noauto` now.** Above; recorded as a future option.
+
+## Amendment (2026-12-20): CODEOWNERS rules are refused like misspellings
+People and agents used to GitHub write `* alice bob` or `/docs/ @team` in
+an `OWNERS` file. Leep read each such line as one owner name, `* alice
+bob`, which no principal has, so the directory could never be approved,
+and nothing said why. A line is now **pattern-shaped** when it is a lone
+`*`, or has two or more words and either its first word holds `*`, `?` or
+`[` or starts with `/`, or any of its words starts with `@`. A name of
+several plain words (`ci bot`) is not pattern-shaped.
+
+Such a line is refused as a misspelled `carry` line is. A land onto a
+review-protected ref of a changeset that adds or modifies an `OWNERS` file
+holding one is refused with 422, approved or not:
+`changeset X has an OWNERS line shaped like a CODEOWNERS rule:
+src/OWNERS: "* alice bob"; an OWNERS file takes one owner name per line
+and no patterns, ...`. `review-status` answers the same text in
+`refused`. A file's misspelled `carry` line is named before its patterns.
+
+Reading is unchanged. In a head, the line still counts as the name it
+always read as. Dropping it could leave a directory with no names, which
+anyone may approve, so a file written before this server would loosen. The
+lint only stops new lines from landing.

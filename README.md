@@ -25,36 +25,33 @@ Status: early development (v0.0.1).
 
 ## Install
 
-Prebuilt `leep` and `leep-mcp` for macOS, Linux and Windows, checked
-against the release's SHA-256 and installed into your user directory (no
-`sudo`):
+Prebuilt `leep` and `leep-mcp` for macOS and Linux, checked against the
+release's SHA-256 and installed into `~/.local/bin` (no account, no token,
+no `sudo`):
 
 ```sh
-# macOS, Linux: into ~/.local/bin
-export LEEP_TOKEN=...   # your Leep token, while the release site is private
-curl -fsSL -H "Authorization: Bearer $LEEP_TOKEN" \
-  https://leep.sidian.dev/dl/v1/releases/install.sh | sh
+curl -fsSL https://sidian.dev/leep/install.sh | sh
 ```
 
-```powershell
-# Windows (PowerShell): into %LOCALAPPDATA%\Programs\leep\bin
-$env:LEEP_TOKEN = '...'   # your Leep token, while the release site is private
-irm https://leep.sidian.dev/dl/v1/releases/install.ps1 -Headers @{ Authorization = "Bearer $env:LEEP_TOKEN" } | iex
-```
+For this installer, `LEEP_INSTALL_DIR` picks another directory and
+`LEEP_VERSION` a given release.
 
-While the release site is private, the script itself needs the token
-header (without it the site answers `404` and nothing is installed), and
-the installers read `LEEP_TOKEN` for the archives: they send it to the
-release site's own host and nowhere else. `LEEP_INSTALL_DIR`
-picks another directory, `LEEP_VERSION` a given release. Then
-`leep upgrade` keeps both binaries current (`leep upgrade --check` only
-looks), and `leep` says, at most once a day, when it is older than the
-server it talks to. Where no prebuilt exists, the installers print the
-build-from-source command:
+On Windows, or where no prebuilt exists, build them with
+[Rust](https://rustup.rs):
 
 ```sh
-cargo install --locked --git <leep repository URL> leep-cli leep-mcp
+cargo install --locked --git https://github.com/SidianLabs/leep leep-cli leep-mcp
 ```
+
+To upgrade both binaries later (add `--check` to only look):
+
+```sh
+export LEEP_RELEASES_URL=https://sidian.dev/leep/releases   # once, in your shell profile
+leep upgrade
+```
+
+`leep` says, at most once a day, when it is older than the server it talks
+to.
 
 How releases are built and published: [docs/RELEASING.md](docs/RELEASING.md).
 

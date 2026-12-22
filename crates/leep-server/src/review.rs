@@ -36,7 +36,7 @@ use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::review::{DelegatedReviewer, Review, ReviewSource, Verdict, NEEDS_REVIEW_MARKER};
 use leep_core::review_index::{Complete, Posted};
 use leep_core::{ChangesetId, Error, RepoPath, Result};
-use leep_derive::owners::OwnersResolver;
+use leep_derive::owners::{BadOwnersLine, OwnersResolver};
 use leep_derive::review::{
     AutoRule, Carried, CarryRefusal, CarryScope, ChangesetReview, PathRule, ReviewRules,
     MAX_CARRY_CANDIDATES,
@@ -77,6 +77,10 @@ pub const MAX_TAKE_BACK_ORIGINS: usize = 1024;
 /// Most set-aside approvals a land refusal names; the rest are counted.
 /// Each is a clause of one error line, and a stack can name many origins.
 pub const MAX_NOT_COUNTED_NAMED: usize = 8;
+
+/// Most changesets a squash may hold for their reviews to approve it, each
+/// judged as a land would; the squash of a longer branch is reviewed itself.
+pub const MAX_SQUASH_JUDGED: usize = 64;
 
 /// What a judgement found about each origin, for a status or a refusal.
 #[derive(Default)]
@@ -536,6 +540,47 @@ impl ReviewService {
         Ok((review, refused))
     }
 
+    /// The tip whose reviews approve `id` as its squash (ADR 0129,
+    /// amendment of 2026-12-20): `leep land --squash` lands a reviewed
+    /// branch as one new changeset, which no reviewer has seen. It counts as
+    /// approved on `target_ref` when [`Repo::squash_stack`] shows it changes
+    /// exactly what the branch's changesets change together, and each of
+    /// those would pass this land policy itself, judged by [`Self::judge`]
+    /// against the same head's owners: what landing the branch as it is
+    /// would need. A rejected path of `id`, any reject or withdrawal on `id`
+    /// itself, a bad `OWNERS` line in any of them and more than
+    /// [`MAX_SQUASH_JUDGED`] of them each stop it.
+    async fn squash_judged(
+        &self,
+        repo: &Repo,
+        id: ChangesetId,
+        target_ref: &str,
+        review: &ChangesetReview,
+        owners: &mut OwnersResolver<'_>,
+        seen: &mut CarryCache,
+    ) -> Result<Option<ChangesetId>> {
+        if review.paths.iter().any(|p| p.rule == PathRule::Rejected) {
+            return Ok(None);
+        }
+        let own = self.reviews_for(repo, id, seen).await?;
+        if own.iter().any(|r| r.verdict != Verdict::Approve) {
+            return Ok(None);
+        }
+        let Some((tip, held)) = repo.squash_stack(id, MAX_SQUASH_JUDGED).await? else {
+            return Ok(None);
+        };
+        for m in held {
+            if bad_owners_text(repo, m).await?.is_some() {
+                return Ok(None);
+            }
+            let (review, unread) = self.judge(repo, m, target_ref, owners, seen, None).await?;
+            if unread.is_some() || !review.approved() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(tip))
+    }
+
     /// The verdicts `id` takes from candidate origins. A reviewer with any
     /// review of `id` itself, a withdrawal included, has said what they
     /// think of `id`, so only reviewers without one carry, and an approval
@@ -856,6 +901,34 @@ impl ReviewService {
         } else {
             None
         };
+        // As the land judges it: a squash of a reviewed branch is approved
+        // by the branch's reviews.
+        let squash_of = if review.approved() || refused.is_some() {
+            None
+        } else {
+            self.squash_judged(
+                repo,
+                id,
+                target_ref,
+                &review,
+                &mut owners,
+                &mut CarryCache::default(),
+            )
+            .await?
+        };
+        if let Some(tip) = squash_of {
+            origins.list.push(OriginStatus {
+                from: tip,
+                reviews: Vec::new(),
+                carried: true,
+                differs: Vec::new(),
+                reason: Some(format!(
+                    "a squash of {tip}, and every changeset it holds is approved for \
+                     {target_ref}"
+                )),
+                not_counted: Vec::new(),
+            });
+        }
         // The carry rule of each path, so a reviewer sees where only an
         // identical change keeps their verdict (ADR 0092).
         // And which OWNERS files name each path's owners, so a refused
@@ -871,7 +944,7 @@ impl ReviewService {
         Ok(ReviewStatusResponse {
             changeset: id,
             target_ref: target_ref.to_string(),
-            approved: review.approved() && refused.is_none(),
+            approved: (review.approved() || squash_of.is_some()) && refused.is_none(),
             on_refs,
             paths: review
                 .paths
@@ -879,11 +952,17 @@ impl ReviewService {
                 .zip(carry)
                 .map(|(p, (source, owners_files))| PathReview {
                     path: p.path,
-                    rule: p.rule.label(),
+                    rule: match squash_of {
+                        Some(_) if p.rule == PathRule::Pending => "squash".to_string(),
+                        _ => p.rule.label(),
+                    },
                     owners: p.owners,
                     approved_by: p.approved_by,
                     rejected_by: p.rejected_by,
-                    carried_from: p.carried_from,
+                    carried_from: match squash_of {
+                        Some(tip) if p.rule == PathRule::Pending => Some(tip),
+                        _ => p.carried_from,
+                    },
                     carried_rule: p.carried_rule.map(|r| r.name().to_string()),
                     carry: Some(
                         if source.is_some() {
@@ -905,13 +984,21 @@ impl ReviewService {
 
 /// The refusal for an `OWNERS` line `id` writes that starts with `carry`
 /// but is no directive (ADR 0092): a misspelled `carry identical` must not
-/// land and leave the directory on the looser default unnoticed.
+/// land and leave the directory on the looser default unnoticed. Or for a
+/// CODEOWNERS-style rule such as `* alice bob`, read as one owner name that
+/// nobody has, which would leave the directory unapprovable.
 async fn bad_owners_text(repo: &Repo, id: ChangesetId) -> Result<Option<String>> {
-    Ok(repo.unknown_carry_line(id).await?.map(|line| {
-        format!(
+    Ok(repo.bad_owners_line(id).await?.map(|bad| match bad {
+        BadOwnersLine::Carry(line) => format!(
             "changeset {id} has an OWNERS line that is no directive: {line} \
              (write `carry identical` or `carry merged`)"
-        )
+        ),
+        BadOwnersLine::Pattern(line) => format!(
+            "changeset {id} has an OWNERS line shaped like a CODEOWNERS rule: {line}; \
+             an OWNERS file takes one owner name per line and no patterns, and owns \
+             its directory and everything below it (write each owner on a line of \
+             its own, in the OWNERS file of the directory they own)"
+        ),
     }))
 }
 
@@ -1021,6 +1108,14 @@ impl LandPolicy for RequireReview {
                 return Err(Error::Policy(why));
             }
             if let Some(p) = review.first_blocker() {
+                if let Some(tip) = self
+                    .service
+                    .squash_judged(repo, *id, target_ref, &review, &mut owners, &mut seen)
+                    .await?
+                {
+                    tracing::info!(%id, %tip, target_ref, "squash approved by its tip's reviews");
+                    continue;
+                }
                 tracing::info!(%id, target_ref, path = %p.path, "land refused: needs review");
                 return Err(Error::Policy(blocker_text(*id, p, &origins)));
             }

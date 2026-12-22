@@ -140,6 +140,7 @@ measured until the response head is ready, not until the body is streamed.
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
 | `leep_http_requests_total` | counter | `method`, `route`, `status` | Requests handled. `route` is the matched template or `unmatched`; unknown methods are `other`. |
+| `leep_connections_at_cap_total` | counter | | Times the server went to accept a connection and found all `--max-connections` slots in use, so the connection waited in the listen backlog ([Connections](#connections)). Also logged as a `WARN`, at most once a minute. |
 | `leep_http_response_body_idle_total` | counter | | Responses dropped because the client read nothing of them for `--body-idle-timeout` ([Connections](#connections)). |
 | `leep_http_request_duration_seconds` | histogram | `method`, `route` | Time to produce the response head. |
 | `leep_land_total` | counter | `outcome` = `landed`, `conflicts`, `exhausted`, `error` | Land calls by result. `conflicts` is a normal reply that needs client action; `exhausted` means the CAS lost every retry (HTTP 409). `error` is every other failure, including refused lands (422: unsigned, unreviewed; 400: bad ref) and unknown changesets (404), so it is not a server-health signal; count 5xx on `route="/v1/land"` for that. |
@@ -489,6 +490,22 @@ its own idle timeouts at or below these, and its upstream keep-alive
 timeout below `--header-read-timeout`, so it does not send a request on a
 connection the server is closing. A response cut off by
 `--body-idle-timeout` counts in `leep_http_response_body_idle_total`.
+
+**Sizing `--max-connections` for large fleets.** Each agent or `leep`
+process that keeps its connection alive holds one slot for as long as it
+sends a request at least every `--idle-timeout` (2 minutes), which an agent
+thinking for 30 s does. So a fleet needs about one slot per live agent, plus
+the other servers, metrics scrapers and a quarter again for reconnects. The
+default of 10,000 is enough for about 8,000 agents on one server. For 20,000
+agents, either run one server with `--max-connections 25000` and an open
+file limit above that plus its database pool (`ulimit -n 65536`, or
+`LimitNOFILE=65536` in the systemd unit), or put several servers behind a
+load balancer with their caps adding up to the same. At the cap, new
+connections wait in the kernel's listen backlog. Clients then see slow
+connects and timeouts, not errors. Each time the server finds every slot
+in use it counts `leep_connections_at_cap_total`, and it logs a `WARN`
+naming `--max-connections` at most once a minute. A counter that keeps
+rising means the cap, not the server's speed, is limiting the fleet.
 
 ## Request limits
 
@@ -3579,6 +3596,14 @@ it could not run (an unknown ref or kind, a database that does not exist, a
 store that could not be reached). Progress goes to stderr every few seconds
 and the report to stdout. `--rehash` is the flag that re-reads blob bytes;
 `--blobs` is the blob store URL.
+
+Under `derived rows`, `not indexed` counts changesets with no row of that
+kind yet (`missing` in the JSON). Most kinds (`history-tree-v4`,
+`log-filter-v1`, `git-commit-v1` and the like) are derived when a query first
+needs them, so a clean `--full` run on a store that was never warmed shows
+many, and that is not damage. An absent row that would change an answer (a
+review index or squash hold row) also counts as `mismatched` and is reported
+as a problem of its own.
 
 What each mode costs, for a store of N changesets and F distinct files:
 
