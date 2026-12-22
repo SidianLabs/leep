@@ -716,3 +716,29 @@ async fn a_human_token_is_admitted_when_the_agent_queue_is_full() {
     person.await.unwrap().landed();
     assert_eq!(land_moves(&r.meta).await, 2);
 }
+
+/// `--land-queue-seconds`, the default bound, admits the first lands of a
+/// ref whoever sends them: there is no batch time to judge them by yet.
+#[tokio::test]
+async fn a_time_bound_admits_the_first_land_of_every_token_kind() {
+    use leep_server::auth::{hash_token, Auth};
+    let tokens = serde_json::json!({ "tokens": [
+        { "name": "agent", "role": "write", "hash": hash_token("tok-agent") },
+        { "name": "pat", "role": "write", "kind": "human", "hash": hash_token("tok-pat") },
+    ]});
+    for token in ["tok-agent", "tok-pat"] {
+        let repo = Repo::new(
+            Arc::new(MemoryBlobStore::new()),
+            Arc::new(MemoryMetaStore::new()),
+        )
+        .with_land_queue_seconds(Some(Duration::from_secs(5)));
+        let auth = Auth::parse(&tokens.to_string()).unwrap();
+        let app = leep_server::router_with_auth(repo.clone(), 1 << 20, Some(auth));
+        let mut req = land_req(commit(&repo, &[], "a").await, None);
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        send(&app, req).await.landed();
+    }
+}

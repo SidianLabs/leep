@@ -1059,7 +1059,8 @@ impl Repo {
             let ahead = q.batches();
             let headroom = if ctx.priority { PRIORITY_HEADROOM } else { 0 };
             match self.land_queue_bound.map(|b| (b, q.bound_batches(b))) {
-                Some((how, bound)) if q.batches_with(1) > bound + headroom => {
+                // Saturating: seconds with no batch time yet are usize::MAX.
+                Some((how, bound)) if q.batches_with(1) > bound.saturating_add(headroom) => {
                     Some((ahead, how, bound, q.refused_retry_after_secs(bound)))
                 }
                 bounded => {
