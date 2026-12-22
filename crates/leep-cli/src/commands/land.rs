@@ -19,7 +19,7 @@ use super::{print_json, Ctx};
 use crate::client::new_land_id;
 use crate::client::LogQuery;
 use crate::error::{exit, CliError, ErrorKind, Result};
-use crate::fmt::{plural, short};
+use crate::fmt::{one_line, plural, short};
 use crate::markers::{explain, relabel, Labels};
 use crate::materialize::{fetch_all, materialize, write_file};
 use crate::overlay;
@@ -256,11 +256,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                 );
                 for c in &conflicts {
                     let note = if unmerged.contains(&c.path.to_string()) {
-                        format!(
-                            "no text merge: kept your version; `leep cat {} {}` shows the other side",
-                            short(onto),
-                            c.path
-                        )
+                        super::checkout::other_side_note(&short(onto), c.path.as_str())
                     } else if c
                         .merged_with_markers
                         .as_deref()
@@ -274,10 +270,11 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                     } else {
                         "markers written".to_string()
                     };
-                    match mode_conflict(c) {
-                        Some(m) => outln!("  C {} ({note}; {m})", c.path),
-                        None => outln!("  C {} ({note})", c.path),
-                    }
+                    let note = match mode_conflict(c) {
+                        Some(m) => format!("{note}; {m}"),
+                        None => note,
+                    };
+                    outln!("{}", super::checkout::conflict_line(c.path.as_str(), &note));
                 }
                 if conflicts.len() > unmerged.len() {
                     outln!("{}", explain(&Labels::landed(&target_ref)));
@@ -370,9 +367,14 @@ fn refuse_if_only_uncommitted(ctx: &Ctx, base: ChangesetId, target_ref: &str) ->
 /// Most uncommitted files a message names before it only counts them.
 const MAX_NAMED: usize = 5;
 
+/// Escaped: the names are other people's text, printed for a person.
 fn named<'a>(paths: impl ExactSizeIterator<Item = &'a str>) -> String {
     let n = paths.len();
-    let mut out = paths.take(MAX_NAMED).collect::<Vec<_>>().join(", ");
+    let mut out = paths
+        .take(MAX_NAMED)
+        .map(one_line)
+        .collect::<Vec<_>>()
+        .join(", ");
     if n > MAX_NAMED {
         out.push_str(&format!(" and {} more", n - MAX_NAMED));
     }
@@ -934,13 +936,15 @@ fn needs_review_text(
     id: Option<ChangesetId>,
     st: Option<&ReviewStatusResponse>,
 ) -> String {
-    let waiting: Vec<(&'static str, String, &str)> = st
+    let waiting: Vec<(&'static str, String, String)> = st
         .map(|st| {
             st.paths
                 .iter()
                 .filter_map(|p| {
                     let (state, why) = super::review::path_state(p);
-                    (state != "ok").then(|| (state, why, p.path.as_str()))
+                    // The server's names, escaped, so a name cannot break a
+                    // row; the width is the escaped one.
+                    (state != "ok").then(|| (state, why, one_line(p.path.as_str())))
                 })
                 .collect()
         })
@@ -1001,6 +1005,7 @@ fn rebase_locally(
         .chain(conflicts.iter().map(|c| &c.path))
         .map(|p| p.to_string())
         .filter(|p| !ctx.wc.in_scope(p))
+        .map(|p| one_line(&p))
         .collect();
     if !outside.is_empty() {
         return Err(CliError::user(format!(
@@ -1129,6 +1134,17 @@ mod tests {
     use super::*;
     use leep_core::api::FileInfo;
     use leep_core::Hash;
+
+    /// The files a message names print escaped, so an odd name stays one
+    /// entry of the list.
+    #[test]
+    fn named_files_are_escaped() {
+        let names = ["ok.txt", "a\u{1b}]0;x\u{7}\nb", "c\u{202e}d"];
+        assert_eq!(
+            named(names.iter().copied()),
+            "ok.txt, a\\u{1b}]0;x\\u{7}\\nb, c\\u{202e}d"
+        );
+    }
 
     #[test]
     fn a_marker_file_takes_its_kind_from_the_conflict() {
@@ -1419,6 +1435,30 @@ mod tests {
                  PENDING  src/lib.rs  needs one of: rhea (from src/OWNERS, OWNERS)",
                 short(id)
             )
+        );
+        // A server's name with control characters stays on its row, escaped,
+        // and the columns line up on the escaped width.
+        let st = ReviewStatusResponse {
+            paths: vec![
+                p("a\u{1b}[2J\nb", "pending", &[]),
+                p("src/lib.rs", "pending", &[]),
+            ],
+            ..st
+        };
+        let text = needs_review_text(&raw, Some(id), Some(&st));
+        let rows: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(rows.len(), 2, "{text:?}");
+        assert!(
+            rows[0].starts_with("  PENDING  a\\u{1b}[2J\\nb  needs"),
+            "{text:?}"
+        );
+        assert!(
+            rows[1].starts_with("  PENDING  src/lib.rs     needs"),
+            "{text:?}"
+        );
+        assert!(
+            !text.chars().any(|c| c != '\n' && c.is_control()),
+            "{text:?}"
         );
     }
 

@@ -235,16 +235,19 @@ fn apply(ctx: &mut Ctx, target: Option<&str>, pop: bool) -> Result<i32> {
         stats.written,
         stats.removed
     );
+    use super::checkout::{conflict_line, path_arg};
     for p in &plan.conflicts {
-        outln!("  C {p} (markers written)");
+        outln!("{}", conflict_line(p, "markers written"));
     }
     if !plan.conflicts.is_empty() {
         outln!("{}", crate::markers::explain(&labels));
     }
     for p in &plan.unmerged {
-        outln!(
-            "  C {p} (no text merge: kept the stashed version; `leep cat @ {p}` shows the other side)"
+        let (arg, where_) = path_arg(p);
+        let note = format!(
+            "no text merge: kept the stashed version; `leep cat @ {arg}` shows the other side{where_}"
         );
+        outln!("{}", conflict_line(p, &note));
     }
     if conflicted {
         outln!("Resolve the conflicts, then `leep commit`.");
