@@ -292,7 +292,7 @@ impl Drop for Progress {
 /// of many files waits on round trips, not bandwidth. 32 stays at or under a
 /// typical per-token concurrency cap; see "Checkout from a remote sandbox" in
 /// docs/PERFORMANCE.md.
-const DOWNLOAD_JOBS: usize = 32;
+pub(crate) const DOWNLOAD_JOBS: usize = 32;
 
 /// Tries per blob before a transient failure fails the checkout. One lost
 /// connection among thousands of downloads should not throw away the rest.
@@ -328,7 +328,7 @@ const MAX_BLOB_TIMEOUT: Duration = Duration::from_secs(300);
 /// starts after it, and downloads waiting to try again give up. The error
 /// is the earliest blob's among those that failed on their own, not one
 /// cut short by another's failure.
-fn fetch_all(
+pub(crate) fn fetch_all(
     ctx: &Ctx,
     blobs: impl IntoIterator<Item = (Hash, u64)>,
     downloaded: &(dyn Fn() + Sync),

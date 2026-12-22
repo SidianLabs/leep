@@ -5198,7 +5198,8 @@ dominates.
 and it is still in the range where requests do not queue. Higher is faster
 here, but a server may cap the requests one token has in flight
 (`--max-concurrent-per-token`, a token's `concurrency`; the example in
-[DEPLOY.md](DEPLOY.md#request-limits) is 32, and
+[DEPLOY.md](DEPLOY.md#request-limits) is 8 server-wide and 32 for one
+token, and
 [OPERATIONS.md](OPERATIONS.md#request-limits) suggests about the cores you
 give one token). A client over the cap gets `429`s, which it retries a few
 times and then fails the checkout, so the default stays at or under common
@@ -5210,6 +5211,35 @@ should tell agents to lower it.
 batched blob download (many hashes per request, the way
 `POST /v1/blobs/missing` already asks about many at once) would make a
 cold checkout a handful of round trips at any job count.
+
+## Commit uploads and a per-token cap
+
+A commit uploads each new file as one `PUT /v1/blobs/{hash}`,
+`LEEP_UPLOAD_JOBS` at a time. Like a checkout, it waits on round trips.
+Measured 2026-12-22 on one 8-vCPU sandbox: a release `leep-server` with
+SQLite and file blobs, reached through a local proxy that delays each
+chunk by 25 ms each way, and a commit of 500 new files of about 2.7 KB
+each (cold cache, three runs each):
+
+| Server cap (`--max-concurrent-per-token`) | 8 jobs | 32 jobs |
+|---|---|---|
+| none | 3.8 - 4.0 s | 1.17 - 1.19 s |
+| 16 | 3.8 s | 2.0 - 2.1 s |
+| 8 | 3.85 s | 2.5 - 3.85 s |
+| 4 | 7.4 - 7.6 s | 6.4 - 7.4 s |
+
+**Default.** 32, as for downloads: 3.3x faster than 8 without a cap. The
+server does not tell a client its cap, so the client finds it: a `429`
+halves how many uploads go at once, and the refused blob is sent again
+after the stated pause (up to 8 tries; a pause over 10 s is reported
+instead). Only a refusal of an upload sent at the current width narrows
+it, since a burst of refusals all say the same thing. Under a cap, 32
+jobs cost 16 - 40 refusals per commit and are never slower than 8. A
+first version narrowed to what was in flight when the refused upload
+went; the server sees a burst in another order than the client sent it,
+so it fell to one upload at a time (27 s under a cap of 8). Before this,
+a refused upload failed the commit, so 8 jobs against a cap of 4 (or a
+cap of 8 with other requests in flight) could fail it.
 
 ## Analysis
 

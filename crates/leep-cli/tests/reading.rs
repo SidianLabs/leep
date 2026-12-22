@@ -201,6 +201,75 @@ fn show_puts_the_parent_in_the_header_and_p_adds_the_patch() {
     assert!(plain.get("patch").is_none());
 }
 
+/// Names, messages and metadata are other people's text: `log`, `show` and
+/// `status` print their control characters escaped, a value's later lines
+/// indented, and a message's tabs as they are. `--json` has the text as it is.
+#[cfg(unix)]
+#[test]
+fn log_show_and_status_print_control_characters_escaped() {
+    let leep = Leep::new();
+    let mock = Mock::start();
+    let odd = "a\u{1b}[2J\nM b\u{9b}\u{202e}.txt";
+    let odd_shown = "a\\u{1b}[2J\\nM b\\u{9b}\\u{202e}.txt";
+    let message = "sub\u{1b}[31mject\ttab é\r\n\nbo\rdy\u{7}\n";
+    let author = "Eve\u{1b}]0;x\u{7} <e@x>\nDate:   never";
+    let root = mock.seed(None, &[(odd, "one\n", FileKind::Regular)], &[]);
+    {
+        let mut d = mock.data.lock().unwrap();
+        let mut cs = d.changesets[&root].clone();
+        cs.message = message.into();
+        cs.author = author.into();
+        cs.extra
+            .insert("agent.tests".into(), "ok\nAuthor: x\u{8}\n".into());
+        let id = d.insert(cs);
+        d.set_ref("main", Some(id), "cas", None);
+    }
+    let wc = init(&leep, &mock);
+    let raw = |s: &str| {
+        s.chars()
+            .any(|c| c != '\n' && c != '\t' && (c.is_control() || c == '\u{202e}'))
+    };
+
+    let shown = leep.ok(wc.path(), &["show", "main"]);
+    let verbose = leep.ok(wc.path(), &["log", "-v"]);
+    for out in [&shown, &verbose] {
+        assert!(!raw(out), "{out:?}");
+        for want in [
+            "Author: Eve\\u{1b}]0;x\\u{7} <e@x>\\nDate:   never\n",
+            "agent.tests: ok\n  Author: x\\u{8}\n",
+            "    sub\\u{1b}[31mject\ttab é\n    \n    bo\\rdy\\u{7}\n",
+        ] {
+            assert!(out.contains(want), "{want:?} not in {out:?}");
+        }
+    }
+    assert!(shown.contains(&format!("\nA {odd_shown}\n")), "{shown:?}");
+    for args in [&["log"][..], &["log", "--graph"]] {
+        let out = leep.ok(wc.path(), args);
+        assert!(!raw(&out) && out.contains("sub\\u{1b}[31mject"), "{out:?}");
+    }
+    for args in [&["log", "--oneline"][..], &["log", "--oneline", "--graph"]] {
+        let out = leep.ok(wc.path(), args);
+        assert!(!raw(&out), "{out:?}");
+        assert!(out.ends_with(" sub\\u{1b}[31mject\ttab é\n"), "{out:?}");
+        assert_eq!(out.lines().count(), 1, "{out:?}");
+    }
+
+    std::fs::write(wc.path().join(odd), "two\n").unwrap();
+    let status = leep.ok(wc.path(), &["status"]);
+    assert!(!raw(&status), "{status:?}");
+    assert!(status.contains(&format!("\nM {odd_shown}\n")), "{status:?}");
+
+    let json = |args: &[&str]| -> serde_json::Value {
+        serde_json::from_str(&leep.ok(wc.path(), args)).unwrap()
+    };
+    assert_eq!(json(&["--json", "status"])["changes"][0]["path"], odd);
+    let entry = &json(&["--json", "log"])["entries"][0];
+    assert_eq!(entry["changeset"]["message"], message);
+    assert_eq!(entry["changeset"]["author"], author);
+    let show = &json(&["--json", "show", "main"])["changeset"];
+    assert_eq!(show["message"], message);
+}
+
 #[test]
 fn log_hides_git_headers_and_message_bodies_unless_verbose() {
     let leep = Leep::new();
