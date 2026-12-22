@@ -108,9 +108,10 @@ fn a_client_in_a_marked_directory_sends_no_write() {
     assert!(before >= 3);
 
     std::fs::write(dir.path().join(".leep/private.json"), "{\"since\": 1}").unwrap();
-    // Marked, not under cargo: refused, and only the read connects.
+    // Marked, not under cargo: refused, and only the read connects, three
+    // times since the server drops it (a lost read is sent again twice).
     assert_eq!(helper(&deep, &url, false), "refused refused");
-    assert_eq!(connections.load(Ordering::SeqCst), before + 1);
+    assert_eq!(connections.load(Ordering::SeqCst), before + 3);
     // Under cargo, to a server on loopback: a test's own server, let through.
     assert_eq!(helper(&deep, &url, true), "sent sent");
     assert!(connections.load(Ordering::SeqCst) >= before + 4);
