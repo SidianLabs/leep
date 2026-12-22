@@ -215,10 +215,11 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
                 named.join(", "),
             );
             eprintln!(
-                "hint: once landed, everyone who reads the repository can read {it}, and \
-                 history keeps {it}; if {it} {holds} a secret, move {it} out of the working \
-                 copy, add {it} to .leepignore and run `leep amend` before you land \
-                 (`--allow-secrets` silences this)",
+                "hint: a commit sends {it} to the server, where anyone who may read the \
+                 repository can read {it}, landed or not; if {it} {holds} a secret, treat it \
+                 as shared and replace it, and keep {it} out of the land: move {it} out of the \
+                 working copy, add {it} to .leepignore, `leep amend` (`--allow-secrets` \
+                 silences this)",
                 it = if one { "it" } else { "them" },
                 holds = if one { "holds" } else { "hold" },
             );

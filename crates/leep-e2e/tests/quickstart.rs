@@ -56,6 +56,13 @@ fn server_bin(dir: &Path) -> Command {
     c
 }
 
+/// The server answers `/v1/health` (`http_get` panics on a refused
+/// connection, so connect first).
+fn healthy(addr: std::net::SocketAddr) -> bool {
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_ok()
+        && http_get(addr, "/v1/health", None).0 == 200
+}
+
 /// The quickstart's server: only the tokens file and a free port differ
 /// from `leep-server` with no arguments. Killed on drop.
 struct QuickServer {
@@ -89,7 +96,7 @@ impl QuickServer {
             if let Some(st) = s.child.try_wait().unwrap() {
                 panic!("leep-server exited ({st}):\n{}", s.log_text());
             }
-            if http_get(addr, "/v1/health", None).0 == 200 {
+            if healthy(addr) {
                 return s;
             }
             assert!(Instant::now() < deadline, "not healthy:\n{}", s.log_text());
@@ -142,16 +149,25 @@ impl Person {
     }
 
     fn run(&self, cwd: &Path, args: &[&str]) -> Output {
-        self.cmd(cwd, args).output().unwrap()
+        let t = Instant::now();
+        let out = self.cmd(cwd, args).output().unwrap();
+        // Shown with a failure: which step of the first hour is slow.
+        if t.elapsed() > Duration::from_secs(2) {
+            eprintln!("slow: leep {args:?} took {:?}", t.elapsed());
+        }
+        out
     }
 
+    /// Run `leep`, panicking unless it exits 0: its stdout, and everything
+    /// it said (stdout, then stderr).
     fn ok(&self, cwd: &Path, args: &[&str]) -> (String, String) {
         let out = self.run(cwd, args);
         assert_ok(&out, &format!("leep {args:?}"));
-        (stdout(&out), stderr(&out))
+        (stdout(&out), format!("{}{}", stdout(&out), stderr(&out)))
     }
 
     fn with_stdin(&self, cwd: &Path, args: &[&str], input: &str) -> Output {
+        let t = Instant::now();
         let mut child = self
             .cmd(cwd, args)
             .stdin(Stdio::piped())
@@ -165,7 +181,11 @@ impl Person {
             .unwrap()
             .write_all(input.as_bytes())
             .unwrap();
-        child.wait_with_output().unwrap()
+        let out = child.wait_with_output().unwrap();
+        if t.elapsed() > Duration::from_secs(2) {
+            eprintln!("slow: leep {args:?} took {:?}", t.elapsed());
+        }
+        out
     }
 }
 
@@ -234,7 +254,7 @@ fn the_quickstart_works_on_a_default_server() {
     assert!(err.contains("on main"), "{err}");
     let log = alice_json(&alice, &wc, &["log", "-n", "1", "main"]);
     assert_eq!(
-        log["entries"][0]["author"],
+        log["entries"][0]["changeset"]["author"],
         "Alice Example <alice@example.com>"
     );
 
@@ -263,8 +283,12 @@ fn the_quickstart_works_on_a_default_server() {
         ],
     );
     assert!(err.contains("from bob (#1)"), "{err}");
-    let (status, _) = alice.ok(&wc, &["review", "status", "@"]);
+    // Not approved yet: said, and exit 1 for a script.
+    let out = alice.run(&wc, &["review", "status", "@"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let status = stdout(&out);
     assert!(status.contains("not approved"), "{status}");
+    assert!(status.contains("PENDING  README.md"), "{status}");
 
     // 7. Bob reviews, from his own machine.
     let out = bob.with_stdin(
@@ -320,10 +344,7 @@ fn the_quickstart_works_on_a_default_server() {
     alice.ok(&wc, &["land"]);
     let log = alice_json(&alice, &wc, &["log", "-n", "1", "main"]);
     assert_eq!(
-        log["entries"][0]["message"]
-            .as_str()
-            .map(|m| m.lines().next()),
-        Some(Some("readme: greet agents")),
+        log["entries"][0]["subject"], "readme: greet agents",
         "{log}"
     );
 
@@ -416,7 +437,7 @@ fn a_protected_main_is_created_by_its_first_land_and_cannot_be_undone() {
     };
     let addr = format!("127.0.0.1:{port}").parse().unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
-    while http_get(addr, "/v1/health", None).0 != 200 {
+    while !healthy(addr) {
         assert!(Instant::now() < deadline, "{}", server.log_text());
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -443,11 +464,5 @@ fn a_protected_main_is_created_by_its_first_land_and_cannot_be_undone() {
     let out = alice.run(&wc, &["branch", "-D", "main"]);
     assert_ne!(out.status.code(), Some(0), "{}", stderr(&out));
     let log = alice_json(&alice, &wc, &["log", "-n", "1", "main"]);
-    assert_eq!(
-        log["entries"][0]["message"]
-            .as_str()
-            .map(|m| m.lines().next()),
-        Some(Some("a: two")),
-        "{log}"
-    );
+    assert_eq!(log["entries"][0]["subject"], "a: two", "{log}");
 }

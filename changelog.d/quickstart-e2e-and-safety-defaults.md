@@ -2,8 +2,9 @@
 - **Added.** `leep commit` warns on stderr, and commits anyway, when it
   records a file named like a secret: `.env` and `.env.*` (not
   `.env.example`, `.env.sample`, `.env.template` or `.env.dist`), `*.pem`,
-  `*.key`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`. The hint says how
-  to take it out before landing (move it out, `.leepignore`, `leep amend`);
+  `*.key`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`. The hint says the
+  server already has it (replace the secret) and how to keep it out of the
+  land (move it out, `.leepignore`, `leep amend`);
   `--allow-secrets` silences it.
 - **Changed.** `deploy/docker-compose.yml`, `deploy/leep-server.env.example`
   and the server examples in `docs/DEPLOY.md` set `LEEP_PROTECT_REFS=main`,

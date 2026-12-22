@@ -1080,10 +1080,11 @@ It warns the same way about files it
 records whose name is where secrets usually live: `.env` and `.env.*`
 (but not `.env.example`, `.env.sample`, `.env.template` or `.env.dist`),
 `*.pem`, `*.key`, and the SSH private keys `id_rsa`, `id_dsa`, `id_ecdsa`
-and `id_ed25519`. A landed file is readable by everyone who reads the
-repository, and history keeps it. The hint says how to take it back out
-before landing: move the file out of the working copy, name it in
-`.leepignore`, `leep amend`. `--allow-secrets` silences the warning, for
+and `id_ed25519`. A commit sends its files to the server, where anyone
+who may read the repository can read them, landed or not, so a secret
+committed by mistake is shared and should be replaced. The hint says that,
+and how to keep the file out of the land: move it out of the working copy,
+name it in `.leepignore`, `leep amend`. `--allow-secrets` silences the warning, for
 files that only look like secrets (a test fixture, a public certificate).
 
 A conflicted file counts as resolved once no line starts with `<<<<<<< `,
