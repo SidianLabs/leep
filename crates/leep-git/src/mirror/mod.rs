@@ -2354,6 +2354,14 @@ pub const MERGE_EXTRA: &str = "git-mirror.merged";
 /// `path` or `paths: a, b, c and N more`, for a detail line.
 fn list_paths(paths: &[String]) -> String {
     const SHOWN: usize = 5;
+    if paths.is_empty() {
+        // The server answers no path when a changeset of the stack clashes
+        // with the head alone while the stack merges as a whole: it lands no
+        // single copy that would carry every member's change.
+        return "paths: none, but a changeset of the stack clashes with the head on its own \
+                (the stack merges only as one change)"
+            .to_string();
+    }
     let mut s = if paths.len() == 1 {
         "path: ".to_string()
     } else {
@@ -2730,6 +2738,7 @@ mod tests {
         assert_eq!(list_paths(&["a".into()]), "path: a");
         let many: Vec<String> = (0..7).map(|i| format!("p{i}")).collect();
         assert_eq!(list_paths(&many), "paths: p0, p1, p2, p3, p4 and 2 more");
+        assert!(list_paths(&[]).contains("clashes with the head on its own"));
     }
 
     #[test]

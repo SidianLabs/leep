@@ -469,13 +469,19 @@ impl Signed {
                 .unwrap_or_default();
             return Err(Refusal(
                 error_code::TOKEN_EXPIRED,
-                format!("authentication required: token expired at {at}; run `leep auth login`"),
+                format!(
+                    "authentication required: token expired at {at}; {}",
+                    renew_hint(&claims.sub)
+                ),
             ));
         }
         if self.revoked(&claims) {
             return Err(Refusal(
                 error_code::TOKEN_REVOKED,
-                "authentication required: this token was revoked; run `leep auth login`".into(),
+                format!(
+                    "authentication required: this token was revoked; {}",
+                    renew_hint(&claims.sub)
+                ),
             ));
         }
         Ok(claims)
@@ -563,6 +569,19 @@ impl Signed {
     }
 }
 
+/// How the holder of `sub`'s token gets a new one. A spawned identity
+/// (`parent/name`, ADR 0112) cannot log itself in: `leep auth login` would
+/// sign in as a person, not as it, so it asks its spawner.
+pub fn renew_hint(sub: &str) -> String {
+    match sub.rsplit_once('/') {
+        Some((parent, name)) => format!(
+            "{sub} is a spawned identity: ask {parent}, which spawned it, for a new \
+             token (`leep agent spawn {name}`)"
+        ),
+        None => "run `leep auth login`".into(),
+    }
+}
+
 /// The principal a verified signed token stands for. `root` is the
 /// tokens-file entry its first name segment names, if any: a token that is
 /// not a file token's child may not take such a name, and one that is
@@ -570,9 +589,14 @@ impl Signed {
 pub fn principal(c: &Claims, root: Option<&FileRoot>) -> Result<Principal, Refusal> {
     let root_name = c.sub.split('/').next().unwrap_or_default();
     let revoked = |why: String| {
+        let next = if c.sub.contains('/') {
+            renew_hint(&c.sub)
+        } else {
+            "ask for a new token".into()
+        };
         Refusal(
             error_code::TOKEN_REVOKED,
-            format!("authentication required: {why}; ask for a new token"),
+            format!("authentication required: {why}; {next}"),
         )
     };
     let mut grants = c.grants();
@@ -1121,6 +1145,16 @@ mod tests {
         }
         // Another login of the same name is another token.
         assert_eq!(refused(&other), None);
+        // A spawned identity is told to ask its spawner, a person to log in.
+        let said = |t: &str, now: i64| s.verify(t, now).err().unwrap().1;
+        let w1_said = said(&w1, 1001);
+        assert!(w1_said.contains("ask alice, which spawned it"), "{w1_said}");
+        assert!(w1_said.contains("`leep agent spawn w1`"), "{w1_said}");
+        assert!(said(&sub, 1001).contains("ask alice/w1"));
+        assert!(said(&alice, 1001).contains("run `leep auth login`"));
+        let expired = said(&w2, i64::MAX / 2);
+        assert!(expired.contains("token expired at"), "{expired}");
+        assert!(expired.contains("`leep agent spawn w2`"), "{expired}");
     }
 
     #[test]

@@ -27,9 +27,8 @@ use crate::owners::OwnersResolver;
 use crate::review::{CarryScope, ReviewRules};
 use crate::Repo;
 
-/// What a request entry shows about its changeset: creator, title, the
-/// first paths and how many it changes.
-type About = (Option<CreatedBy>, Option<String>, Vec<RepoPath>, usize);
+/// What a request entry shows about its changeset: creator and title.
+type About = (Option<CreatedBy>, Option<String>);
 
 /// Open requests of one ref a land looks at; more stay open until listed.
 const LAND_CLOSE_LIMIT: usize = 500;
@@ -725,6 +724,11 @@ impl Repo {
 
     /// `reqs` with what a reviewer wants to see about each changeset: who
     /// created it, its title and the paths it changes, read in two batches.
+    /// For an open request the paths are those of every changeset landing
+    /// it on its target now would add, which `leep review approve`
+    /// approves together, so a reviewer sees each file they approve and
+    /// not only the tip's; past [`REQUEST_STACK_CAP`] changesets, and for a
+    /// closed request, the tip's own.
     pub async fn review_request_entries(
         &self,
         reqs: Vec<ReviewRequest>,
@@ -736,27 +740,51 @@ impl Repo {
         let keys: Vec<_> = ids.iter().map(|id| id.0).collect();
         let rows = self.meta().get_derived_many(CREATED_BY_KIND, &keys).await?;
         let mut about: HashMap<ChangesetId, About> = HashMap::new();
+        let mut changes: HashMap<ChangesetId, Vec<RepoPath>> = HashMap::new();
         for ((id, cs), row) in ids.iter().zip(changesets).zip(rows) {
             let title = cs
                 .as_ref()
                 .map(|c| c.message.lines().next().unwrap_or("").to_string());
-            let (paths, changed) = cs.map_or((Vec::new(), 0), |c| {
-                let paths = c
-                    .changes
-                    .keys()
-                    .take(REQUEST_ENTRY_PATHS)
-                    .cloned()
-                    .collect();
-                (paths, c.changes.len())
-            });
+            if let Some(c) = cs {
+                changes.insert(*id, c.changes.keys().cloned().collect());
+            }
             let by = row.and_then(|b| CreatedBy::decode(&b).ok());
-            about.insert(*id, (by, title, paths, changed));
+            about.insert(*id, (by, title));
         }
+        let stacks = self.request_stacks(&reqs).await?;
+        let below: Vec<ChangesetId> = {
+            let mut v: Vec<_> = stacks
+                .values()
+                .flatten()
+                .filter(|id| !changes.contains_key(*id))
+                .copied()
+                .collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        for (id, cs) in below.iter().zip(self.meta().get_changesets(&below).await?) {
+            if let Some(c) = cs {
+                changes.insert(*id, c.changes.keys().cloned().collect());
+            }
+        }
+        let paths_of = |tip: ChangesetId, target: &str| -> (Vec<RepoPath>, usize) {
+            let stack = stacks.get(&(tip, target.to_string()));
+            let all: std::collections::BTreeSet<&RepoPath> = stack
+                .map_or(&[tip][..], |s| &s[..])
+                .iter()
+                .filter_map(|id| changes.get(id))
+                .flatten()
+                .collect();
+            let shown = all.iter().take(REQUEST_ENTRY_PATHS).map(|p| (*p).clone());
+            (shown.collect(), all.len())
+        };
         Ok(reqs
             .into_iter()
             .map(|mut request| {
-                let (created_by, title, paths, changed) =
+                let (created_by, title) =
                     about.get(&request.changeset).cloned().unwrap_or_default();
+                let (paths, changed) = paths_of(request.changeset, &request.target_ref);
                 let (closed_reason, superseded_by) = close_reason(&request);
                 // `landed_as` of a withdrawn row only tells the reasons
                 // apart; on the wire it would read as a land.
@@ -778,6 +806,76 @@ impl Repo {
                 }
             })
             .collect())
+    }
+}
+
+/// Most changesets of a stack whose paths a review request lists.
+pub const REQUEST_STACK_CAP: usize = 64;
+
+impl Repo {
+    /// Each open request's stack, keyed by its changeset and target: what
+    /// landing the changeset on the target's head would add, nearest the
+    /// tip first. Left out when it is empty (the head has it), longer than
+    /// [`REQUEST_STACK_CAP`], or the target is gone.
+    async fn request_stacks(
+        &self,
+        reqs: &[ReviewRequest],
+    ) -> Result<HashMap<(ChangesetId, String), Vec<ChangesetId>>> {
+        let mut heads: HashMap<&str, Option<ChangesetId>> = HashMap::new();
+        let mut out = HashMap::new();
+        for r in reqs.iter().filter(|r| r.state == ReviewRequestState::Open) {
+            let key = (r.changeset, r.target_ref.clone());
+            if out.contains_key(&key) {
+                continue;
+            }
+            let head = match heads.get(r.target_ref.as_str()) {
+                Some(h) => *h,
+                None => {
+                    let h = self.meta().get_ref(&r.target_ref).await?;
+                    heads.insert(&r.target_ref, h);
+                    h
+                }
+            };
+            let Some(head) = head else { continue };
+            if let Some(stack) = self.landing_stack(r.changeset, head).await? {
+                if !stack.is_empty() {
+                    out.insert(key, stack);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// What landing `tip` on a ref at `head` would add, nearest the tip
+    /// first; `None` past [`REQUEST_STACK_CAP`] changesets.
+    async fn landing_stack(
+        &self,
+        tip: ChangesetId,
+        head: ChangesetId,
+    ) -> Result<Option<Vec<ChangesetId>>> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::from([tip]);
+        let mut queue = std::collections::VecDeque::from([tip]);
+        while let Some(id) = queue.pop_front() {
+            if id == head || self.is_ancestor(id, head).await? {
+                continue;
+            }
+            if out.len() == REQUEST_STACK_CAP {
+                return Ok(None);
+            }
+            out.push(id);
+            let parents = match self.get_changeset(id).await {
+                Ok(cs) => cs.parents,
+                Err(Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            for p in parents {
+                if seen.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+        Ok(Some(out))
     }
 }
 
@@ -1579,6 +1677,31 @@ mod tests {
             r.withdraw_review_request(9999).await,
             Err(Error::NotFound(_))
         ));
+    }
+
+    /// The inbox lists every file the reviewer approves: the paths of the
+    /// whole stack landing the request would add, not only the tip's; once
+    /// the stack is on the target, the tip's own.
+    #[tokio::test]
+    async fn an_entry_lists_the_files_of_the_whole_stack() {
+        let r = repo();
+        let base = files_commit(&r, &[], &[("a", Some("0\n"))], "base").await;
+        r.meta().cas_ref("main", None, Some(base)).await.unwrap();
+        let c1 = files_commit(&r, &[base], &[("b", Some("b\n"))], "c1").await;
+        let c2 = files_commit(&r, &[c1], &[("a", Some("1\n"))], "c2").await;
+        let (q, _) = r.request_review(ask(c2, "ada", &[]), None).await.unwrap();
+        let e = r.review_request_entries(vec![q.clone()]).await.unwrap();
+        let paths: Vec<&str> = e[0].paths.iter().map(|p| p.as_str()).collect();
+        assert_eq!((paths, e[0].changed), (vec!["a", "b"], 2));
+
+        // c1 landed: only c2 is left to approve.
+        r.meta()
+            .cas_ref("main", Some(base), Some(c1))
+            .await
+            .unwrap();
+        let e = r.review_request_entries(vec![q]).await.unwrap();
+        let paths: Vec<&str> = e[0].paths.iter().map(|p| p.as_str()).collect();
+        assert_eq!((paths, e[0].changed), (vec!["a"], 1));
     }
 
     /// Asking again about a descendant on the same ref closes the older

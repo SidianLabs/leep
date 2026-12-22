@@ -44,6 +44,13 @@ pub struct MergeArgs {
     /// sign the commit with `leep commit --sign`.
     #[arg(long, env = "LEEP_SIGNING_KEY", value_name = "KEYFILE")]
     pub sign: Option<PathBuf>,
+    /// Model that made a clean merge commit, recorded as `agent.model` (as
+    /// for `commit`). After a conflict, `leep commit` records it.
+    #[arg(long, env = "LEEP_AGENT_MODEL")]
+    pub agent_model: Option<String>,
+    /// Agent session of a clean merge commit, as for `commit`.
+    #[arg(long, env = "LEEP_AGENT_SESSION")]
+    pub agent_session: Option<String>,
 }
 
 pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
@@ -105,7 +112,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
             author: snapshot::author(ctx, args.author.as_deref())?,
             timestamp: Some(snapshot::now_secs()),
         },
-        extra: BTreeMap::new(),
+        extra: super::commit::made_by(ctx, &args.agent_model, &args.agent_session),
     })?;
     match resp {
         MergeResponse::Merged { id } => {

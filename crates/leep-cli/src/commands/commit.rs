@@ -87,6 +87,21 @@ pub(super) fn extra(ctx: &Ctx, args: &CommitArgs) -> BTreeMap<String, String> {
     )
 }
 
+/// The `agent.*` keys a changeset made by another command than `commit`
+/// (a clean `merge`, a `revert`) records: the model and session, as
+/// `commit` takes them, so `leep provenance` counts it with the agent's work.
+pub(super) fn made_by(
+    ctx: &Ctx,
+    model: &Option<String>,
+    session: &Option<String>,
+) -> BTreeMap<String, String> {
+    let session = session
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| ctx.wc.state.session.clone());
+    agent_extra(model, &session, &None, &None)
+}
+
 /// The `agent.*` keys that were given and are not empty.
 pub fn agent_extra(
     model: &Option<String>,

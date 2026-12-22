@@ -240,7 +240,10 @@ impl Server {
     pub(super) fn resolve_and_land(&self, args: Value) -> ToolResult {
         let a: Args = parse_args(args)?;
         let pending = self.find_conflict(&a)?;
-        if a.resolutions.is_empty() {
+        // A land answered with no conflicting path (a changeset of the stack
+        // clashes with the head alone, while the stack merges as a whole)
+        // needs nothing resolved: landing `clean` is the answer.
+        if a.resolutions.is_empty() && !pending.conflicts.is_empty() {
             return Err(ToolError::new(
                 "resolutions must give the content (or delete:true) of each conflicting path",
             ));

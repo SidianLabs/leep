@@ -795,7 +795,20 @@ impl Server {
                 })
             })
             .collect();
-        let guidance = format!(
+        let guidance = if conflicts.is_empty() {
+            format!(
+                "Nothing was landed: {target_ref} is unchanged. No path conflicts, but a \
+                 changeset of your stack clashes with {target_ref} (at {onto}) on its own, \
+                 while the stack merges as a whole, so it cannot land one changeset at a time. \
+                 `clean_paths` hold the stack's combined change. To land it as one changeset, \
+                 call leep_resolve_and_land with conflict_id \"{conflict_id}\", an empty \
+                 `resolutions` list and a `message` describing the whole change. If \
+                 leep_resolve_and_land says the conflict is not remembered (the MCP server \
+                 restarted), call leep_commit_and_land again with base set to {onto} and ALL \
+                 files you meant to change."
+            )
+        } else {
+            format!(
             "Nothing was landed: {target_ref} is unchanged. `ours` is what {target_ref} now has \
              (at {onto}), `theirs` is your change, `base` is the common ancestor. Decide the \
              correct final content for each conflicting path, then call leep_resolve_and_land \
@@ -805,7 +818,8 @@ impl Server {
              the conflict is not remembered (the MCP server restarted), call \
              leep_commit_and_land again with base set to {onto} and ALL files you meant to \
              change, keeping {target_ref}'s edits to any of them."
-        );
+            )
+        };
         let v = json!({
             "status": "conflict",
             "conflict_id": conflict_id,
@@ -816,6 +830,10 @@ impl Server {
             "clean_paths": clean_paths,
             "guidance": guidance,
         });
+        let mut v = v;
+        if conflicts.is_empty() {
+            v["whole_stack"] = json!(true);
+        }
         let mut out = ToolOutput::json(v);
         out.is_error = true;
         out.text = format!("NOT LANDED: conflicts with {target_ref}.\n{}", out.text);
