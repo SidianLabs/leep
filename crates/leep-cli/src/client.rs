@@ -60,6 +60,11 @@ const ADMISSION_MIN_PAUSE: Duration = Duration::from_millis(100);
 /// it again cannot do anything twice.
 const BLOB_BUSY_ATTEMPTS: u32 = 3;
 const BLOB_BUSY_WAIT: Duration = Duration::from_secs(10);
+/// Times an interactive read (`leep search`) is sent again after the
+/// server refused it for being busy, each after [`Client::send`]'s own
+/// tries, and the most time spent waiting between them.
+const READ_RESENDS: u32 = 4;
+const READ_WAIT: Duration = Duration::from_secs(30);
 /// Longest pause between tries. A longer `Retry-After` means the server wants
 /// the caller gone for a while, so fail with that advice instead of hanging.
 const MAX_RETRY_WAIT: Duration = Duration::from_secs(10);
@@ -1973,6 +1978,45 @@ impl Client {
         Ok(r.answer)
     }
 
+    /// `read`, asked again while the server refuses it for being busy (503
+    /// with `Leep-Refused`, ADR 0060), after `Retry-After` plus up to 50%
+    /// jitter and a note on stderr naming `what` (with busy notes on): a
+    /// person searching next to many agents waits a little instead of
+    /// getting exit 3 after
+    /// [`Client::send`]'s quick tries. At most [`READ_RESENDS`] times and
+    /// [`READ_WAIT`] of waiting; a stated pause longer than
+    /// [`MAX_RETRY_WAIT`] is reported, not waited out, and a client built
+    /// without refusal retries (the MCP server) reports it at once.
+    pub fn read_resending<T>(&self, what: &str, read: impl Fn() -> Result<T>) -> Result<T> {
+        let mut refusals = 0;
+        let mut waited = Duration::ZERO;
+        loop {
+            match read() {
+                Err(e) if e.refused().is_some() && self.refusal_retries => {
+                    let stated = Duration::from_millis(e.retry_after_ms().unwrap_or(1000));
+                    let wait = jittered(stated);
+                    if stated > MAX_RETRY_WAIT
+                        || refusals >= READ_RESENDS
+                        || waited + wait > READ_WAIT
+                    {
+                        return Err(e);
+                    }
+                    if self.busy_notes {
+                        eprintln!(
+                            "{}; {what} again in {:.1}s",
+                            e.message().trim_start_matches("server: "),
+                            wait.as_secs_f64()
+                        );
+                    }
+                    std::thread::sleep(wait);
+                    waited += wait;
+                    refusals += 1;
+                }
+                r => return r,
+            }
+        }
+    }
+
     /// [`land`](Self::land), sent again with the same land id after a
     /// timeout, a lost connection, a 5xx or a lost race. The id makes a
     /// repeat answer with the first one's result if that one landed, so a
@@ -3300,6 +3344,47 @@ mod tests {
         assert_eq!(heads.lock().unwrap().len(), 1);
         assert_eq!(e.refused(), Some("read-class"));
         assert_eq!(e.retry_after_ms(), Some(60_000));
+    }
+
+    /// `leep search` next to a swarm: refused on every quick try of the
+    /// first read, it is asked again and answers.
+    #[test]
+    fn a_read_resent_after_a_shed_answers_once_the_server_has_room() {
+        let mut answers = vec![shed(0); MAX_ATTEMPTS as usize + 1];
+        answers.push(found());
+        let (url, heads) = recording_stub(answers);
+        let id = ChangesetId(Hash::of_blob(b"x"));
+        let c = Client::new(&url);
+        c.read_resending("searching", || c.search(&id, &search_query()))
+            .unwrap();
+        assert_eq!(heads.lock().unwrap().len(), MAX_ATTEMPTS as usize + 2);
+
+        // Bounded: a server that never has room is reported.
+        let (url, heads) = recording_stub(vec![shed(0)]);
+        let c = Client::new(&url);
+        let e = c
+            .read_resending("searching", || c.search(&id, &search_query()))
+            .unwrap_err();
+        assert_eq!(e.refused(), Some("read-class"));
+        assert_eq!(
+            heads.lock().unwrap().len(),
+            (MAX_ATTEMPTS * (READ_RESENDS + 1)) as usize
+        );
+
+        // Neither a long stated pause nor a client without refusal retries
+        // waits.
+        let (url, heads) = recording_stub(vec![shed(60), found()]);
+        let c = Client::new(&url);
+        assert!(c
+            .read_resending("searching", || c.search(&id, &search_query()))
+            .is_err());
+        assert_eq!(heads.lock().unwrap().len(), 1);
+        let (url, heads) = recording_stub(vec![shed(0), found()]);
+        let c = Client::new(&url).with_refusal_retries(false);
+        assert!(c
+            .read_resending("searching", || c.search(&id, &search_query()))
+            .is_err());
+        assert_eq!(heads.lock().unwrap().len(), 1);
     }
 
     #[test]

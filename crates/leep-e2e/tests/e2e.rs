@@ -3980,3 +3980,152 @@ fn run_two_agents_context(stores: &Stores, root: &Path) {
     );
     drop(server);
 }
+
+/// `leep switch rb; leep rebase main; leep land` after `rb`'s own changes
+/// landed and `main` gained someone else's: the server used to land one
+/// copy of the top on `rb` holding `main`'s change under the top's message,
+/// and `leep land` called it unchanged. Now the copies of `rb`'s own
+/// changesets are skipped and `main`'s land as their own changesets.
+#[test]
+fn a_branch_rebased_onto_main_is_not_folded_into_its_top() {
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let stores = Stores::sqlite(&root.join("data"));
+    let server = Server::start(&stores, root);
+    let client = Client::new(&server.url, &root.join("cache"));
+    let (w, m) = (root.join("w"), root.join("m"));
+    client.ok(root, &["init", w.to_str().unwrap()]);
+    write(&w, "a.txt", "a\n");
+    client.ok(&w, &["commit", "-m", "base"]);
+    client.ok(&w, &["land"]);
+    client.ok(root, &["init", m.to_str().unwrap()]);
+
+    client.ok(&w, &["switch", "-c", "rb"]);
+    write(&w, "r.txt", "r1\n");
+    client.ok(&w, &["commit", "-m", "rb: r1"]);
+    write(&w, "r.txt", "r1\nr2\n");
+    client.ok(&w, &["commit", "-m", "rb: r2"]);
+    client.ok(&w, &["land"]);
+    write(&m, "z.txt", "z\n");
+    client.ok(&m, &["commit", "-m", "bob: z"]);
+    client.ok(&m, &["land"]);
+    write(&m, "z.txt", "z\nzz\n");
+    client.ok(&m, &["commit", "-m", "bob: zz"]);
+    client.ok(&m, &["land"]);
+    let rb_before = client.json(root, &["log", "-n", "1", "rb"])["entries"][0]["id"].clone();
+
+    client.ok(&w, &["rebase", "main"]);
+    let out = client.run(&w, &["land"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("did not land again"), "{text}");
+    assert!(!text.contains("unchanged"), "{text}");
+    let log = client.json(root, &["log", "-n", "10", "rb"]);
+    let entries = log["entries"].as_array().unwrap();
+    let subjects: Vec<&str> = entries
+        .iter()
+        .map(|e| e["subject"].as_str().unwrap())
+        .collect();
+    assert_eq!(subjects, ["bob: zz", "bob: z", "rb: r2", "rb: r1", "base"]);
+    assert_eq!(
+        entries[2]["id"], rb_before,
+        "rb's own changesets stay as they were"
+    );
+    drop(server);
+}
+
+/// The hints and provenance of `merge` and `revert`, and `log PATH`.
+#[test]
+fn merge_and_revert_record_the_agent_and_hint_the_other_side() {
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let stores = Stores::sqlite(&root.join("data"));
+    let server = Server::start(&stores, root);
+    let client = Client::new(&server.url, &root.join("cache"));
+    let (w, m) = (root.join("w"), root.join("m"));
+    let agent = |cwd: &Path, args: &[&str]| {
+        let out = client
+            .cmd(cwd)
+            .env("LEEP_AGENT_MODEL", "test-model")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_ok(&out, &format!("leep {args:?}"));
+        stdout(&out)
+    };
+    let model = |rev: &str| {
+        client.json(&w, &["show", rev])["changeset"]["extra"]["agent.model"]
+            .as_str()
+            .map(str::to_string)
+    };
+    client.ok(root, &["init", w.to_str().unwrap()]);
+    write(&w, "README.md", "Hello.\n");
+    client.ok(&w, &["commit", "-m", "base"]);
+    client.ok(&w, &["land"]);
+    client.ok(root, &["init", m.to_str().unwrap()]);
+
+    // `leep log PATH` points at --path.
+    let out = client.run(&w, &["log", "README.md"]);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        stderr(&out).contains("leep log --path README.md"),
+        "{}",
+        stderr(&out)
+    );
+    // From a subdirectory, the path the hint gives is from the root.
+    write(&w, "docs/x.md", "x\n");
+    let out = client.run(&w.join("docs"), &["log", "x.md"]);
+    assert!(
+        stderr(&out).contains("leep log --path docs/x.md"),
+        "{}",
+        stderr(&out)
+    );
+    fs::remove_dir_all(w.join("docs")).unwrap();
+
+    // A conflicted merge: the other side is the merged revision, not `@`.
+    client.ok(&w, &["switch", "-c", "feat"]);
+    write(&w, "README.md", "Hello from w.\n");
+    client.ok(&w, &["commit", "-m", "w: readme"]);
+    write(&m, "README.md", "Hello from m.\n");
+    client.ok(&m, &["commit", "-m", "m: readme"]);
+    client.ok(&m, &["land"]);
+    let main = client.json(root, &["log", "-n", "1", "main"])["entries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let out = client.run(&w, &["merge", "main"]);
+    assert_eq!(out.status.code(), Some(5), "{}", stdout(&out));
+    let status = client.ok(&w, &["status"]);
+    assert!(
+        status.contains(&format!(
+            "`leep cat {} PATH` shows the other side",
+            &main[..12]
+        )),
+        "{status}"
+    );
+    client.ok(&w, &["merge", "--abort"]);
+
+    // A clean merge and a revert record the agent's model.
+    write(&m, "other.txt", "o\n");
+    client.ok(&m, &["commit", "-m", "m: other"]);
+    client.ok(&m, &["land"]);
+    client.ok(&w, &["reset", "--hard", "--force", &main]);
+    write(&w, "w.txt", "w\n");
+    client.ok(&w, &["commit", "-m", "w: own file"]);
+    agent(&w, &["merge", "main"]);
+    assert_eq!(model("@").as_deref(), Some("test-model"), "clean merge");
+    agent(&w, &["revert", "@^2"]);
+    assert_eq!(model("@").as_deref(), Some("test-model"), "revert");
+    // Without the variable nothing is claimed.
+    client.ok(&w, &["revert", "@"]);
+    assert_eq!(model("@"), None);
+    drop(server);
+}
