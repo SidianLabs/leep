@@ -459,10 +459,22 @@ fn a_protected_main_is_created_by_its_first_land_and_cannot_be_undone() {
     alice.ok(&wc, &["commit", "-m", "a: two"]);
     alice.ok(&wc, &["land"]);
 
+    // The server refuses the rewind, and the CLI says to revert instead.
     let out = alice.run(&wc, &["undo", "main"]);
     assert_ne!(out.status.code(), Some(0), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(
+        err.contains("main is protected, so undo cannot move it back"),
+        "{err}"
+    );
+    assert!(err.contains("leep revert"), "{err}");
+    // From another ref, so the CLI's own check (the working copy's target)
+    // does not stop it first: the server refuses the delete.
+    alice.ok(&wc, &["switch", "-c", "side"]);
     let out = alice.run(&wc, &["branch", "-D", "main"]);
     assert_ne!(out.status.code(), Some(0), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("protected by a land policy"), "{err}");
     let log = alice_json(&alice, &wc, &["log", "-n", "1", "main"]);
     assert_eq!(log["entries"][0]["subject"], "a: two", "{log}");
 }

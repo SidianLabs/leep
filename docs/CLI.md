@@ -1076,8 +1076,8 @@ file marked resolved with its markers still in it would. A Markdown heading
 underlined with `=======` alone is no conflict. `--allow-markers` silences
 the warning.
 
-It warns the same way about files it
-records whose name is where secrets usually live: `.env` and `.env.*`
+It warns the same way, as `leep amend` does, about files it
+records whose name (in any case) is where secrets usually live: `.env` and `.env.*`
 (but not `.env.example`, `.env.sample`, `.env.template` or `.env.dist`),
 `*.pem`, `*.key`, and the SSH private keys `id_rsa`, `id_dsa`, `id_ecdsa`
 and `id_ed25519`. A commit sends its files to the server, where anyone

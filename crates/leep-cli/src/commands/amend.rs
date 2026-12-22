@@ -47,6 +47,10 @@ pub struct AmendArgs {
     /// old changeset do not carry over.
     #[arg(long, env = "LEEP_SIGNING_KEY", value_name = "KEYFILE")]
     pub sign: Option<PathBuf>,
+    /// Do not warn about folding in files named like secrets (`.env`,
+    /// `*.pem`, `*.key`, `id_rsa`, ...).
+    #[arg(long)]
+    pub allow_secrets: bool,
 }
 
 pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
@@ -90,6 +94,9 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
         ));
     }
 
+    if !args.allow_secrets {
+        super::commit::warn_secrets(&st);
+    }
     let local = snapshot::upload_changes(ctx, &st)?;
     let changes = combine(ctx, &old, local)?;
 

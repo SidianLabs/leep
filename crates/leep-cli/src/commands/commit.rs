@@ -200,30 +200,7 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
     }
 
     if !args.allow_secrets {
-        let named: Vec<&str> = st
-            .entries
-            .iter()
-            .filter(|e| e.now.is_some() && secret_named(&e.path))
-            .map(|e| e.path.as_str())
-            .collect();
-        if !named.is_empty() {
-            let one = named.len() == 1;
-            eprintln!(
-                "warning: committing {} named like {}: {}; committing anyway",
-                plural(named.len(), "file"),
-                if one { "a secret" } else { "secrets" },
-                named.join(", "),
-            );
-            eprintln!(
-                "hint: a commit sends {it} to the server, where anyone who may read the \
-                 repository can read {it}, landed or not; if {it} {holds} a secret, treat it \
-                 as shared and replace it, and keep {it} out of the land: move {it} out of the \
-                 working copy, add {it} to .leepignore, `leep amend` (`--allow-secrets` \
-                 silences this)",
-                it = if one { "it" } else { "them" },
-                holds = if one { "holds" } else { "hold" },
-            );
-        }
+        warn_secrets(&st);
     }
 
     if let Some(wanted) = &ctx.wc.state.failed_switch {
@@ -493,11 +470,42 @@ fn leftover_markers(ctx: &Ctx, st: &Status) -> Vec<(String, usize)> {
     out
 }
 
+/// Warn on stderr about the files `st` would record whose names say they
+/// hold secrets, and what to do before landing. Never refuses: a fixture or
+/// a public certificate is named the same way.
+pub(super) fn warn_secrets(st: &Status) {
+    let named: Vec<String> = st
+        .entries
+        .iter()
+        .filter(|e| e.now.is_some() && secret_named(&e.path))
+        .map(|e| crate::fmt::one_line(&e.path))
+        .collect();
+    if named.is_empty() {
+        return;
+    }
+    let one = named.len() == 1;
+    eprintln!(
+        "warning: committing {} named like {}: {}; committing anyway",
+        plural(named.len(), "file"),
+        if one { "a secret" } else { "secrets" },
+        named.join(", "),
+    );
+    eprintln!(
+        "hint: a commit sends {it} to the server, where anyone who may read the \
+         repository can read {it}, landed or not; if {it} {holds} a secret, treat it as \
+         shared and replace it, and keep {it} out of the land: move {it} out of the working \
+         copy, add {it} to .leepignore, `leep amend` (`--allow-secrets` silences this)",
+        it = if one { "it" } else { "them" },
+        holds = if one { "holds" } else { "hold" },
+    );
+}
+
 /// Whether a path's file name is one secrets are usually kept in: `.env`
 /// and `.env.*` (but not the `.example`, `.sample` and `.template` files
 /// that document them), `*.pem`, `*.key`, and SSH private keys.
 fn secret_named(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    let name = name.as_str();
     if name == ".env" {
         return true;
     }
@@ -650,6 +658,9 @@ mod tests {
             "tls.key",
             "home/.ssh/id_rsa",
             "id_ed25519",
+            ".ENV",
+            "certs/PROD.PEM",
+            ".Env.Local",
         ] {
             assert!(secret_named(p), "{p}");
         }
@@ -664,6 +675,7 @@ mod tests {
             "keys.rs",
             "docs/api.key.md",
             "pem.txt",
+            ".ENV.EXAMPLE",
         ] {
             assert!(!secret_named(p), "{p}");
         }

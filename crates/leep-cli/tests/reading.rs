@@ -525,9 +525,9 @@ fn commit_warns_about_leftover_conflict_markers() {
     );
 }
 
-/// `leep commit` warns, and commits anyway, when it records a file named
-/// like a secret; the documented examples (`.env.example`) are not warned
-/// about, and `--allow-secrets` silences it.
+/// `leep commit` and `leep amend` warn, and go on, when they record a file
+/// named like a secret; the documented examples (`.env.example`) are not
+/// warned about, and `--allow-secrets` silences it.
 #[test]
 fn commit_warns_about_files_named_like_secrets() {
     let leep = Leep::new();
@@ -562,6 +562,24 @@ fn commit_warns_about_files_named_like_secrets() {
     let out = leep.run(wc.path(), &["commit", "-m", "z"]);
     assert!(
         !text(&out.stderr).contains("secret"),
+        "{}",
+        text(&out.stderr)
+    );
+    // `leep amend` warns about what it folds in, whatever the case of the
+    // name; `--allow-secrets` silences it there too.
+    std::fs::write(wc.path().join("PROD.KEY"), "k\n").unwrap();
+    let out = leep.run(wc.path(), &["amend"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("warning: committing 1 file named like a secret: PROD.KEY"),
+        "{}",
+        text(&out.stderr)
+    );
+    std::fs::write(wc.path().join("PROD.KEY"), "k2\n").unwrap();
+    let out = leep.run(wc.path(), &["amend", "--allow-secrets"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(
+        !text(&out.stderr).contains("warning"),
         "{}",
         text(&out.stderr)
     );

@@ -492,7 +492,7 @@ flight and body size. Server-wide defaults apply to every token:
 ```sh
 docker run -d -p 127.0.0.1:7070:7070 -v leep-data:/var/lib/leep \
   -v "$PWD/tokens.json:/etc/leep/tokens.json:ro" \
-  -e LEEP_TOKENS_FILE=/etc/leep/tokens.json \
+  -e LEEP_TOKENS_FILE=/etc/leep/tokens.json -e LEEP_PROTECT_REFS=main \
   -e LEEP_RATE_LIMIT=20 -e LEEP_RATE_BURST=40 \
   -e LEEP_MAX_CONCURRENT_PER_TOKEN=8 \
   -e LEEP_READ_MAX_BODY_BYTES=1048576 leep:dev
@@ -630,10 +630,12 @@ so with N servers behind a balancer a token can use up to N times its rate.
 ## Protected refs
 
 Protect the refs everyone builds on, such as `main`, even when you require
-neither signatures nor review. The examples on this page, the compose file
-and `deploy/leep-server.env.example` protect `main`; the server's own
-default protects nothing, so a server started without them leaves `main`
-open to `leep undo main` and to deletion by any write token:
+neither signatures nor review. The compose file,
+`deploy/leep-server.env.example` and the server examples on this page
+protect `main`: with `LEEP_PROTECT_REFS`, or, in the signature and review
+examples, through the policy that covers it. The server's own default
+protects nothing, so a server started without them leaves `main` open to
+`leep undo main` and to deletion by any write token:
 
 ```sh
 docker run -d -p 127.0.0.1:7070:7070 -v leep-data:/var/lib/leep \
