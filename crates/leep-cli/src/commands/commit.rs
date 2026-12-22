@@ -64,6 +64,10 @@ pub struct CommitArgs {
     /// Do not warn about files that look like a conflict left unresolved.
     #[arg(long)]
     pub allow_markers: bool,
+    /// Do not warn about committing files named like secrets (`.env`,
+    /// `*.pem`, `*.key`, `id_rsa`, ...).
+    #[arg(long)]
+    pub allow_secrets: bool,
 }
 
 pub(super) fn author(ctx: &Ctx, args: &CommitArgs) -> Result<String> {
@@ -191,6 +195,32 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
             eprintln!(
                 "warning: {path}:{line}: a `<<<<<<<`, `=======`, `>>>>>>>` conflict looks \
                  unresolved; committing it anyway (`--allow-markers` silences this)"
+            );
+        }
+    }
+
+    if !args.allow_secrets {
+        let named: Vec<&str> = st
+            .entries
+            .iter()
+            .filter(|e| e.now.is_some() && secret_named(&e.path))
+            .map(|e| e.path.as_str())
+            .collect();
+        if !named.is_empty() {
+            let one = named.len() == 1;
+            eprintln!(
+                "warning: committing {} named like {}: {}; committing anyway",
+                plural(named.len(), "file"),
+                if one { "a secret" } else { "secrets" },
+                named.join(", "),
+            );
+            eprintln!(
+                "hint: once landed, everyone who reads the repository can read {it}, and \
+                 history keeps {it}; if {it} {holds} a secret, move {it} out of the working \
+                 copy, add {it} to .leepignore and run `leep amend` before you land \
+                 (`--allow-secrets` silences this)",
+                it = if one { "it" } else { "them" },
+                holds = if one { "holds" } else { "hold" },
             );
         }
     }
@@ -462,6 +492,22 @@ fn leftover_markers(ctx: &Ctx, st: &Status) -> Vec<(String, usize)> {
     out
 }
 
+/// Whether a path's file name is one secrets are usually kept in: `.env`
+/// and `.env.*` (but not the `.example`, `.sample` and `.template` files
+/// that document them), `*.pem`, `*.key`, and SSH private keys.
+fn secret_named(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if name == ".env" {
+        return true;
+    }
+    if let Some(rest) = name.strip_prefix(".env.") {
+        return !matches!(rest, "example" | "sample" | "template" | "dist");
+    }
+    matches!(name, "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519")
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+}
+
 /// The trailers to append: `commit.trailers` from `.leep/config.json`, then
 /// `--trailer`s, as `Key: value` lines.
 pub(super) fn trailers(ctx: &Ctx, args: &CommitArgs) -> Result<Vec<String>> {
@@ -590,6 +636,36 @@ mod tests {
             with_trailers("m", &[refs.clone(), refs.clone()]),
             "m\n\nRefs: #12"
         );
+    }
+
+    #[test]
+    fn files_named_like_secrets_are_told_apart_from_their_examples() {
+        for p in [
+            ".env",
+            "app/.env",
+            ".env.local",
+            ".env.production",
+            "certs/server.pem",
+            "tls.key",
+            "home/.ssh/id_rsa",
+            "id_ed25519",
+        ] {
+            assert!(secret_named(p), "{p}");
+        }
+        for p in [
+            ".env.example",
+            "app/.env.sample",
+            ".env.template",
+            "env.rs",
+            ".envrc",
+            "id_rsa.pub",
+            "id_ed25519.pub",
+            "keys.rs",
+            "docs/api.key.md",
+            "pem.txt",
+        ] {
+            assert!(!secret_named(p), "{p}");
+        }
     }
 
     #[test]

@@ -42,7 +42,7 @@ changeset REV (it prints REV's id when it does).
 
 ```sh
 docker run -d --name leep -p 127.0.0.1:7070:7070 \
-  -e LEEP_INSECURE_NO_AUTH=1 -v leep-data:/var/lib/leep leep:dev
+  -e LEEP_INSECURE_NO_AUTH=1 -e LEEP_PROTECT_REFS=main -v leep-data:/var/lib/leep leep:dev
 curl -s localhost:7070/v1/health      # "ok": the process is up
 curl -s localhost:7070/v1/ready       # {"status":"ready","features":[...]}: it can reach its stores
 ```
@@ -58,7 +58,8 @@ docker run --rm --network host -e LEEP_SERVER --entrypoint leep leep:dev log
 ## Compose stack (Postgres + blob volume)
 
 `deploy/docker-compose.yml` runs Postgres 16 for metadata and `leep-server`
-with blobs on a named volume, published on `127.0.0.1:7070` only.
+with blobs on a named volume, published on `127.0.0.1:7070` only, and
+protects `main` ([Protected refs](#protected-refs)).
 
 ```sh
 docker compose -f deploy/docker-compose.yml up -d --build
@@ -167,6 +168,7 @@ and read `/etc/leep/tokens.json`:
 export LEEP_META=postgres://leep:change-me@127.0.0.1:5432/leep
 export LEEP_BLOBS=file:///var/lib/leep/blobs
 export LEEP_TOKENS_FILE=/etc/leep/tokens.json
+export LEEP_PROTECT_REFS=main                  # main only moves forward (Protected refs below)
 export LEEP_METRICS_LISTEN=127.0.0.1:9187     # optional, see Monitoring below
 leep-server &                                  # listens on 127.0.0.1:7070
 curl -s localhost:7070/v1/ready                # {"status":"ready",...}
@@ -313,7 +315,7 @@ docker run --rm --entrypoint leep-server leep:dev gen-token --name ci --role wri
 echo '{"tokens":[<entries, comma separated>]}' > tokens.json
 docker run -d -p 127.0.0.1:7070:7070 -v leep-data:/var/lib/leep \
   -v "$PWD/tokens.json:/etc/leep/tokens.json:ro" \
-  -e LEEP_TOKENS_FILE=/etc/leep/tokens.json leep:dev
+  -e LEEP_TOKENS_FILE=/etc/leep/tokens.json -e LEEP_PROTECT_REFS=main leep:dev
 ```
 
 In compose, add the same volume and `LEEP_TOKENS_FILE` to `leep-server`.
@@ -628,7 +630,10 @@ so with N servers behind a balancer a token can use up to N times its rate.
 ## Protected refs
 
 Protect the refs everyone builds on, such as `main`, even when you require
-neither signatures nor review:
+neither signatures nor review. The examples on this page, the compose file
+and `deploy/leep-server.env.example` protect `main`; the server's own
+default protects nothing, so a server started without them leaves `main`
+open to `leep undo main` and to deletion by any write token:
 
 ```sh
 docker run -d -p 127.0.0.1:7070:7070 -v leep-data:/var/lib/leep \

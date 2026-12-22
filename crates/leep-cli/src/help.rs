@@ -39,7 +39,9 @@ Examples:
   leep commit -m \"retry on 503\" --agent-model M --agent-session S
   leep commit -m \"cli: x\" --trailer \"Co-Authored-By=Claude <noreply@anthropic.com>\"
 Default trailers: `commit.trailers` in .leep/config.json. A file holding a whole
-conflict (`<<<<<<<`, `=======`, `>>>>>>>`) is warned about; --allow-markers silences it.";
+conflict (`<<<<<<<`, `=======`, `>>>>>>>`) is warned about; --allow-markers silences it.
+A file named like a secret (`.env`, `.env.*` but not `.env.example`, `*.pem`, `*.key`,
+`id_rsa`, `id_ed25519`) is warned about too; --allow-secrets silences it.";
 
 pub const LAND: &str = "\
 Examples:
