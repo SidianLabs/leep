@@ -39,6 +39,9 @@ services:
       LEEP_INSECURE_NO_AUTH: "1"
       LEEP_META: postgres://leep:leep-dev-password@postgres:5432/leep
       LEEP_BLOBS: file:///var/lib/leep/blobs
+      # main only moves forward and cannot be deleted: no `leep undo main`
+      # or raw rewind (DEPLOY.md, "Protected refs"). Comma-separate more.
+      LEEP_PROTECT_REFS: main
     volumes:
       - blobs:/var/lib/leep
     ports:
