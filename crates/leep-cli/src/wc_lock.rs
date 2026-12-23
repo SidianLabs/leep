@@ -67,6 +67,14 @@ pub struct WcLock {
     alive: Option<(File, PathBuf)>,
 }
 
+impl WcLock {
+    /// Whether the lock is really held: `false` where locks do not work and
+    /// the command goes ahead without one.
+    pub fn is_held(&self) -> bool {
+        self.file.is_some()
+    }
+}
+
 impl Drop for WcLock {
     fn drop(&mut self) {
         if let Some((f, path)) = self.alive.take() {

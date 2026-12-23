@@ -95,6 +95,11 @@ pub struct RemoveArgs {
 #[derive(Debug, Serialize, Deserialize)]
 struct Link {
     origin: PathBuf,
+    /// The session key `add` made for the folder, so `remove` ends only a
+    /// session that was this folder's alone; not one given with
+    /// `--session`, which may be another folder's too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generated_session: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -441,6 +446,7 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
             &new.root.join(DIR).join(LINK_FILE),
             &serde_json::to_vec_pretty(&Link {
                 origin: origin.clone(),
+                generated_session: args.session.is_none().then(|| session.clone()),
             })?,
         )
     };
@@ -550,14 +556,26 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
         "Its agent session is {session}, kept in its .leep/agent.json: every leep command \
          run there uses it."
     );
-    outln!(
-        "Next: cd {} && leep session start --intent \"...\" PATH...",
-        root.display()
-    );
+    outln!("{}", next_step(&root));
     for w in warnings {
         eprintln!("warning: {w}");
     }
     Ok(0)
+}
+
+/// The command to run next, as one line a POSIX shell runs as printed:
+/// declare the session the folder's key names.
+fn next_step(root: &Path) -> String {
+    let p = root.display().to_string();
+    let safe = p
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '\\'));
+    let dir = if safe {
+        p
+    } else {
+        format!("'{}'", p.replace('\'', r"'\''"))
+    };
+    format!("Next: cd {dir} && leep session start -t \"what you will do there\"")
 }
 
 fn new_base(root: &Path, head: Option<ChangesetId>) -> Option<ChangesetId> {
@@ -638,31 +656,81 @@ fn list(ctx: &mut Ctx) -> Result<i32> {
     Ok(0)
 }
 
-/// Every file under `root` (but `.leep`) as a repository path, links
-/// included and not followed.
-fn files_on_disk(root: &Path) -> Result<BTreeSet<String>> {
-    let mut out = BTreeSet::new();
+/// What `remove` sees in a folder before it deletes it, and again after
+/// it has moved it out of sight: every file (and link, not followed) but
+/// `.leep`'s own, with its size and mtime, so an edit made in between shows.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Snapshot {
+    files: std::collections::BTreeMap<String, (u64, Option<SystemTime>)>,
+    /// Folders inside that are working copies of their own (`.leep`).
+    nested: Vec<String>,
+    /// Folders inside on another device: mounted file systems.
+    mounts: Vec<String>,
+}
+
+/// The device a folder is on, to stop at mount points. Unix only: on
+/// Windows a volume mounted in a folder is a reparse point, which, like a
+/// junction or a link, is not followed (`fs::remove_dir_all` never follows
+/// one either), so nothing is lost there by not knowing the device.
+#[cfg(unix)]
+fn device(_path: &Path, md: &fs::Metadata) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Some(md.dev())
+}
+
+#[cfg(not(unix))]
+fn device(_path: &Path, _md: &fs::Metadata) -> Option<u64> {
+    None
+}
+
+fn snapshot(root: &Path) -> Result<Snapshot> {
+    snapshot_with(root, &device)
+}
+
+fn snapshot_with(
+    root: &Path,
+    device: &dyn Fn(&Path, &fs::Metadata) -> Option<u64>,
+) -> Result<Snapshot> {
+    let mut out = Snapshot::default();
+    let home = device(root, &fs::symlink_metadata(root)?);
     let mut todo = vec![PathBuf::new()];
     while let Some(rel) = todo.pop() {
         for e in fs::read_dir(root.join(&rel))? {
             let e = e?;
             let name = e.file_name().to_string_lossy().into_owned();
-            if rel.as_os_str().is_empty() && name == DIR {
+            let r = rel.join(&name);
+            let shown = r.to_string_lossy().replace('\\', "/");
+            let md = fs::symlink_metadata(e.path())?;
+            if name == DIR {
+                if !rel.as_os_str().is_empty() {
+                    let at = rel.to_string_lossy().replace('\\', "/");
+                    out.nested.push(at);
+                }
                 continue;
             }
-            let r = rel.join(&name);
-            if e.file_type()?.is_dir() {
+            if md.is_dir() {
+                if device(&e.path(), &md) != home {
+                    out.mounts.push(shown);
+                    continue;
+                }
                 todo.push(r);
             } else {
-                out.insert(r.to_string_lossy().replace('\\', "/"));
+                out.files.insert(shown, (md.len(), md.modified().ok()));
             }
         }
     }
+    out.nested.sort();
+    out.mounts.sort();
     Ok(out)
 }
 
 /// Why `wc` holds work that exists nowhere else, one line each.
-fn what_would_be_lost(ctx: &Ctx, wc: &WorkCopy, origin_ref: Option<String>) -> Vec<String> {
+fn what_would_be_lost(
+    ctx: &Ctx,
+    wc: &WorkCopy,
+    on_disk: &Snapshot,
+    origin_ref: Option<String>,
+) -> Vec<String> {
     let mut why = Vec::new();
     let st = &wc.state;
     if st.materializing.is_some() || st.overlaying.is_some() {
@@ -699,22 +767,18 @@ fn what_would_be_lost(ctx: &Ctx, wc: &WorkCopy, origin_ref: Option<String>) -> V
             named(changed.iter().map(String::as_str))
         ));
     }
-    match files_on_disk(&wc.root) {
-        Ok(all) => {
-            let other: Vec<&str> = all
-                .iter()
-                .filter(|p| !wc.state.files.contains_key(*p) && !changed.contains(*p))
-                .map(String::as_str)
-                .collect();
-            if !other.is_empty() {
-                why.push(format!(
-                    "it has files leep does not track (ignored, or outside its paths), which \
-                     may exist nowhere else: {}",
-                    named(other.into_iter())
-                ));
-            }
-        }
-        Err(e) => why.push(format!("its files could not be listed: {e}")),
+    let other: Vec<&str> = on_disk
+        .files
+        .keys()
+        .filter(|p| !wc.state.files.contains_key(*p) && !changed.contains(*p))
+        .map(String::as_str)
+        .collect();
+    if !other.is_empty() {
+        why.push(format!(
+            "it has files leep does not track (ignored, or outside its paths), which may \
+             exist nowhere else: {}",
+            named(other.into_iter())
+        ));
     }
     if wc.config.server != ctx.wc.config.server {
         why.push("it names another server, so its commits cannot be checked".into());
@@ -784,17 +848,18 @@ fn named<'a>(paths: impl Iterator<Item = &'a str>) -> String {
     s.join(", ")
 }
 
-fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
+/// The folder at `path` and its origin, when it is a workspace `add` made:
+/// its link names an origin, the origin's list holds it, both resolved
+/// through symbolic links, and it is not the origin itself.
+fn linked(path: &Path) -> Result<(PathBuf, PathBuf, Link)> {
     let not_linked = |why: &str| {
         CliError::user(format!(
             "{} is not a workspace `leep workspace add` made ({why}); leep workspace remove \
              deletes nothing else, even with --force",
-            args.path.display()
+            path.display()
         ))
     };
-    // Links resolved: what is checked is what is deleted.
-    let target =
-        crate::paths::canonical(&args.path).map_err(|_| not_linked("it does not exist"))?;
+    let target = crate::paths::canonical(path).map_err(|_| not_linked("it does not exist"))?;
     let link = link_of(&target)
         .ok()
         .flatten()
@@ -811,6 +876,70 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
     if !listed {
         return Err(not_linked("its origin does not list it"));
     }
+    Ok((target, origin, link))
+}
+
+/// A name beside `target` that nothing has, to move it out of sight to.
+fn hidden_name(target: &Path) -> Result<PathBuf> {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let parent = target.parent().unwrap_or(target);
+    let pid = std::process::id();
+    for n in 0..1000 {
+        let p = parent.join(format!(".{name}.leep-removing-{pid}-{n}"));
+        if fs::symlink_metadata(&p).is_err() {
+            return Ok(p);
+        }
+    }
+    Err(CliError::user(format!(
+        "no free name beside {} to move it to; nothing was deleted",
+        target.display()
+    )))
+}
+
+/// Move `hidden` back to `target` and refuse with `why`; if it cannot go
+/// back, say where it is. Nothing is deleted either way.
+fn put_back(hidden: &Path, target: &Path, why: String) -> CliError {
+    match fs::rename(hidden, target) {
+        Ok(()) => CliError::user(format!(
+            "{} was not removed: {why}; it is as it was",
+            target.display()
+        )),
+        Err(e) => CliError::user(format!(
+            "{} was not removed: {why}; it could not be moved back ({e}) and is now at {}; \
+             nothing in it was deleted",
+            target.display(),
+            hidden.display()
+        ))
+        .with_hint(format!(
+            "move it back by hand: mv '{}' '{}'",
+            hidden.display(),
+            target.display()
+        )),
+    }
+}
+
+fn changed_between(a: &Snapshot, b: &Snapshot) -> Vec<String> {
+    let mut out: Vec<String> = a
+        .files
+        .iter()
+        .filter(|(p, v)| b.files.get(*p) != Some(v))
+        .map(|(p, _)| p.clone())
+        .collect();
+    out.extend(
+        b.files
+            .keys()
+            .filter(|p| !a.files.contains_key(*p))
+            .cloned(),
+    );
+    out.sort();
+    out
+}
+
+fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
+    let (target, origin, _) = linked(&args.path)?;
     let here = crate::paths::canonical(&std::env::current_dir()?)?;
     if here.starts_with(&target) {
         return Err(CliError::user(format!(
@@ -818,17 +947,50 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
             target.display()
         )));
     }
-
     let lock = wc_lock::take(
         &target,
         Mode::Exclusive,
         "workspace remove",
         wc_lock::wait_from_env()?,
     )?;
+    if !lock.is_held() && !args.force {
+        return Err(CliError::user(format!(
+            "{} was not removed: locks do not work there, so a command could be at work in \
+             it",
+            target.display()
+        ))
+        .with_hint("make sure nothing runs there, then remove it with --force"));
+    }
+    // Again under the lock: the links may have changed while it waited.
+    let (again, origin_again, link) = linked(&args.path)?;
+    if again != target || origin_again != origin {
+        return Err(CliError::user(format!(
+            "{} changed while waiting for its lock; nothing was deleted",
+            args.path.display()
+        )));
+    }
     let wc = WorkCopy::open(&target)?;
+    let before = snapshot(&target)?;
+    if !before.nested.is_empty() {
+        return Err(CliError::user(format!(
+            "{} was not removed: it holds another working copy, in {}; leep workspace remove \
+             never deletes one, even with --force",
+            target.display(),
+            named(before.nested.iter().map(String::as_str))
+        ))
+        .with_hint("move it out first, or delete it yourself"));
+    }
+    if !before.mounts.is_empty() {
+        return Err(CliError::user(format!(
+            "{} was not removed: a file system is mounted inside it, at {}; leep workspace \
+             remove never deletes across one, even with --force",
+            target.display(),
+            named(before.mounts.iter().map(String::as_str))
+        )));
+    }
     if !args.force {
         let origin_ref = WorkCopy::open(&origin).ok().map(|o| o.config.target_ref);
-        let why = what_would_be_lost(ctx, &wc, origin_ref);
+        let why = what_would_be_lost(ctx, &wc, &before, origin_ref);
         if !why.is_empty() {
             let lines: Vec<String> = why.iter().map(|w| format!("  {w}")).collect();
             return Err(CliError::user(format!(
@@ -844,41 +1006,79 @@ fn remove(ctx: &mut Ctx, args: &RemoveArgs) -> Result<i32> {
     }
     let session = AgentEnv::load(&target.join(DIR).join(agent_env::FILE))
         .ok()
-        .and_then(|e| e.session);
+        .and_then(|e| e.session)
+        .filter(|k| link.generated_session.as_deref() == Some(k.as_str()));
     // Ending a session writes to the server: not from or for a private
     // checkout.
     let private =
         private::marked_root(&target).is_some() || !matches!(private::marked_here(), Ok(None));
+    drop(wc);
 
-    // Out of sight first, so no command finds a half-deleted folder by name.
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let parent = target.parent().unwrap_or(&target).to_path_buf();
-    let trash = parent.join(format!(".{name}.leep-removing-{}", std::process::id()));
-    let moved = match fs::rename(&target, &trash) {
-        Ok(()) => {
-            drop(lock);
-            true
+    // Out of sight first, so no command finds a half-deleted folder by name,
+    // and what is deleted is what was checked.
+    let hidden = hidden_name(&target)?;
+    let mut lock = Some(lock);
+    if fs::rename(&target, &hidden).is_err() {
+        // Windows will not move a folder with a file open in it, the lock
+        // file included; the check below covers the moment without it.
+        lock.take();
+        if let Err(e) = fs::rename(&target, &hidden) {
+            return Err(CliError::user(format!(
+                "{} was not removed: it could not be moved out of sight to be deleted ({e}); \
+                 it is as it was",
+                target.display()
+            )));
         }
-        // Windows will not move a folder with a file open in it.
-        Err(_) => {
-            drop(lock);
-            fs::rename(&target, &trash).is_ok()
+    }
+    let after = match snapshot(&hidden) {
+        Ok(a) => a,
+        Err(e) => {
+            return Err(put_back(
+                &hidden,
+                &target,
+                format!("it could not be read again ({e})"),
+            ))
         }
     };
-    let gone = if moved { &trash } else { &target };
-    fs::remove_dir_all(gone).map_err(|e| {
-        CliError::user(format!(
-            "could not delete all of {}: {e}; delete what is left by hand",
-            gone.display()
-        ))
-    })?;
-    edit_list(&origin, |l| {
-        l.workspaces
-            .retain(|w| w.root != target && w.root != args.path);
-    })?;
+    if !after.nested.is_empty() || !after.mounts.is_empty() {
+        return Err(put_back(
+            &hidden,
+            &target,
+            "a working copy or a mount appeared in it".to_string(),
+        ));
+    }
+    if !args.force {
+        let changed = changed_between(&before, &after);
+        if !changed.is_empty() {
+            return Err(put_back(
+                &hidden,
+                &target,
+                format!(
+                    "files changed while it was being checked: {}",
+                    named(changed.iter().map(String::as_str))
+                ),
+            ));
+        }
+    }
+    drop(lock);
+    // Unlisted before anything is deleted, so a busy origin leaves it whole.
+    if let Err(e) = edit_list(&origin, |l| {
+        l.workspaces.retain(|w| w.root != target);
+    }) {
+        return Err(put_back(
+            &hidden,
+            &target,
+            format!("its origin's list could not be changed: {}", e.message()),
+        ));
+    }
+    if let Err(e) = fs::remove_dir_all(&hidden) {
+        return Err(CliError::user(format!(
+            "{} was unlisted and moved to {}, but deleting it stopped part way ({e}); delete \
+             what is left there by hand",
+            target.display(),
+            hidden.display()
+        )));
+    }
     let ended = match session.filter(|_| !private) {
         Some(key) => end_session(&ctx.client, &key),
         None => false,
@@ -910,5 +1110,56 @@ fn end_session(client: &Client, key: &str) -> bool {
     match resp.sessions.into_iter().next() {
         Some(s) => client.end_session(s.id).is_ok(),
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_stops_at_mounts_and_nested_working_copies() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        for dir in [".leep", "a/mnt/deep", "b/.leep", "c"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("a/x.txt"), "x").unwrap();
+        fs::write(root.join("a/mnt/deep/y.txt"), "y").unwrap();
+        fs::write(root.join(".leep/state.json"), "{}").unwrap();
+        // `a/mnt` is on another device.
+        let dev = |p: &Path, _: &fs::Metadata| Some(if p.ends_with("mnt") { 2 } else { 1 });
+        let s = snapshot_with(root, &dev).unwrap();
+        assert_eq!(s.mounts, ["a/mnt"]);
+        assert_eq!(s.nested, ["b"]);
+        let files: Vec<&str> = s.files.keys().map(String::as_str).collect();
+        assert_eq!(
+            files,
+            ["a/x.txt"],
+            "not .leep's own, nothing past the mount"
+        );
+    }
+
+    #[test]
+    fn changes_between_snapshots_are_named() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a"), "1").unwrap();
+        fs::write(d.path().join("b"), "1").unwrap();
+        let one = snapshot(d.path()).unwrap();
+        assert!(changed_between(&one, &snapshot(d.path()).unwrap()).is_empty());
+        fs::write(d.path().join("a"), "22").unwrap();
+        fs::write(d.path().join("c"), "new").unwrap();
+        fs::remove_file(d.path().join("b")).unwrap();
+        let two = snapshot(d.path()).unwrap();
+        assert_eq!(changed_between(&one, &two), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn the_next_step_runs_as_printed() {
+        assert_eq!(
+            next_step(Path::new("/w/repo-x")),
+            "Next: cd /w/repo-x && leep session start -t \"what you will do there\""
+        );
+        assert!(next_step(Path::new("/w/it's here")).contains("cd '/w/it'\\''s here' &&"));
     }
 }

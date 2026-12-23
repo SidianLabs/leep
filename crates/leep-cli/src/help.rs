@@ -341,7 +341,7 @@ private review refs (ADR 0130) replace.";
 
 pub const WORKSPACE: &str = "\
 Examples:
-  leep workspace add -c review/cli-x     # ../<this>-review-cli-x on a new branch
+  leep workspace add -c review/cli-x     # beside the origin: ../<origin>-review-cli-x
   leep workspace add -b fix ../fix-wc    # an existing branch, in a folder you name
   leep --json workspace add              # same ref as here; prints the folder and session
   leep workspace list

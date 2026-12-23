@@ -150,7 +150,7 @@ fn add_carries_server_paths_and_settings_but_never_a_token() {
     let path = env.at("repo-feat-x");
     assert_eq!(
         PathBuf::from(v["path"].as_str().unwrap()),
-        path.canonicalize().unwrap(),
+        leep_cli::paths::canonical(&path).unwrap(),
         "{v}"
     );
     assert_eq!(v["target_ref"], "feat/x");
@@ -449,4 +449,167 @@ fn add_warns_when_the_shell_would_override_the_new_folders_session() {
         v["session"], "leep-the-callers-own",
         "a new key all the same"
     );
+}
+
+fn listed(env: &Env) -> usize {
+    let list: Value =
+        serde_json::from_str(&read(&env.repo().join(".leep/workspaces.json"))).unwrap();
+    list["workspaces"].as_array().unwrap().len()
+}
+
+/// 1: an edit saved while `remove` waits on the server is not deleted: the
+/// folder is checked again once moved out of sight, and put back.
+#[test]
+fn an_edit_made_while_remove_checks_puts_the_folder_back() {
+    let env = Env::new();
+    env.init(&[]);
+    env.ok(&env.repo(), &["workspace", "add", "-c", "w"]);
+    let ws = env.at("repo-w");
+    env.mock.data.lock().unwrap().ref_delay = Some(std::time::Duration::from_millis(1500));
+    let child = env
+        .cmd(&env.repo(), &["workspace", "remove", ws.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    std::fs::write(ws.join("a/one.txt"), "saved late\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    env.mock.data.lock().unwrap().ref_delay = None;
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("files changed while it was being checked: a/one.txt"),
+        "{err}"
+    );
+    assert!(err.contains("it is as it was"), "{err}");
+    assert_eq!(read(&ws.join("a/one.txt")), "saved late\n");
+    assert_eq!(env.beside(), ["repo-w"], "nothing hidden left beside it");
+    assert_eq!(listed(&env), 1);
+}
+
+/// 2: a folder that cannot be moved out of sight is never deleted in place.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_moved_is_left_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    env.init(&[]);
+    env.ok(&env.repo(), &["workspace", "add", "-c", "w"]);
+    let ws = env.at("repo-w");
+    let top = env.top.path();
+    std::fs::set_permissions(top, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let out = env.run(
+        &env.repo(),
+        &["workspace", "remove", "--force", ws.to_str().unwrap()],
+    );
+    std::fs::set_permissions(top, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(err.contains("could not be moved out of sight"), "{err}");
+    assert!(err.contains("it is as it was"), "{err}");
+    assert_eq!(read(&ws.join("a/one.txt")), "one\n");
+    assert!(ws.join(".leep/state.json").exists());
+    assert_eq!(listed(&env), 1);
+}
+
+/// 3: a working copy inside a workspace is never deleted with it.
+#[test]
+fn a_nested_working_copy_is_refused_even_with_force() {
+    let env = Env::new();
+    env.init(&[]);
+    env.ok(&env.repo(), &["workspace", "add", "-c", "w"]);
+    let ws = env.at("repo-w");
+    std::fs::create_dir_all(ws.join("vendor/other/.leep")).unwrap();
+    let out = env.run(
+        &env.repo(),
+        &["workspace", "remove", "--force", ws.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("holds another working copy, in vendor/other"),
+        "{err}"
+    );
+    assert!(ws.join("vendor/other/.leep").exists());
+    assert_eq!(listed(&env), 1);
+}
+
+/// 4: the origin's list changes before anything is deleted, so a busy
+/// origin leaves the workspace whole, and a retry then works.
+#[test]
+fn a_busy_origin_leaves_the_workspace_whole() {
+    let env = Env::new();
+    env.init(&[]);
+    env.ok(&env.repo(), &["workspace", "add", "-c", "w"]);
+    let ws = env.at("repo-w");
+    let held = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(env.repo().join(".leep/lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let out = env
+        .cmd(&env.repo(), &["workspace", "remove", ws.to_str().unwrap()])
+        .env("LEEP_LOCK_WAIT", "0")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("its origin's list could not be changed"),
+        "{err}"
+    );
+    assert!(ws.join("a/one.txt").exists());
+    assert_eq!(env.beside(), ["repo-w"]);
+    assert_eq!(listed(&env), 1);
+    drop(held);
+    env.ok(&env.repo(), &["workspace", "remove", ws.to_str().unwrap()]);
+    assert!(!ws.exists());
+    assert_eq!(listed(&env), 0);
+}
+
+/// 6: the links are checked again once the lock is held: one undone while
+/// `remove` waited for it saves the folder.
+#[test]
+fn links_are_checked_again_after_the_lock() {
+    let env = Env::new();
+    env.init(&[]);
+    env.ok(&env.repo(), &["workspace", "add", "-c", "w"]);
+    let ws = env.at("repo-w");
+    let held = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(ws.join(".leep/lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let child = env
+        .cmd(
+            &env.repo(),
+            &["workspace", "remove", "--force", ws.to_str().unwrap()],
+        )
+        .env("LEEP_LOCK_WAIT", "30")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    std::fs::write(
+        env.repo().join(".leep/workspaces.json"),
+        r#"{"workspaces":[]}"#,
+    )
+    .unwrap();
+    drop(held);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("its origin does not list it"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(ws.join("a/one.txt").exists());
 }
