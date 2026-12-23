@@ -74,7 +74,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
         })?;
     let name = args.rev.as_deref().unwrap_or_default();
     let other = ctx.remote().resolve(name)?;
-    let found = ctx.client.merge_base(&base, &other)?;
+    let found = ctx.client.merge_base_counting(&base, &other)?;
     let fork = found.base;
 
     if fork == Some(other) {
@@ -116,10 +116,21 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
     if let (Some(fork), false, false) = (fork, counted, args.against_old_base) {
         let what = format!("merging {}", crate::fmt::one_line(name));
         let branch = ctx.wc.config.target_ref.clone();
-        match crate::stacked::check(&ctx.client, base, other, fork) {
+        match crate::stacked::check(ctx, base, other, fork) {
             crate::stacked::Outcome::Clear => {}
             crate::stacked::Outcome::Unchecked(line) => eprintln!("warning: {line}"),
-            o => return Err(crate::stacked::refusal(&o, &what, &branch, name)),
+            o => {
+                // The way out starts from the target by name only when it
+                // is a ref; `@`, `main~1` or a tag are printed as the id.
+                let is_ref = matches!(ctx.client.get_ref(name), Ok(r) if r.target == Some(other));
+                let out = crate::stacked::WayOut::find(
+                    &ctx.client,
+                    &branch,
+                    is_ref.then_some(name),
+                    other,
+                );
+                return Err(crate::stacked::refusal(&o, &what, &branch, name, &out));
+            }
         }
     }
 

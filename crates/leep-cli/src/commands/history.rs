@@ -628,7 +628,7 @@ pub struct MergeBaseArgs {
 
 pub fn merge_base(r: &Remote, args: &MergeBaseArgs) -> Result<i32> {
     let (a, b) = (r.resolve(&args.a)?, r.resolve(&args.b)?);
-    let found = r.client.merge_base(&a, &b)?;
+    let found = r.client.merge_base_counting(&a, &b)?;
     let Some(base) = found.base else {
         return Err(CliError::not_found(format!(
             "{} and {} share no history",

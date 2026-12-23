@@ -8,16 +8,23 @@
 //! Without any row, the client can still see one sign: a changeset M on the
 //! target since the plain base P whose root tree equals that of a commit C
 //! in the branch's own history since P. The target then holds the branch
-//! up to C, and C is a true base. If the branch, after C, undid a line or a
-//! file that P to C changed, a merge against P loses that, and the command
-//! stops before it changes anything.
+//! up to C, and C is a true base. Each path P to C changed is merged here
+//! twice, against P and against C; where the merge against P is clean and
+//! gives another file than the one against C, a merge against P would lose
+//! something in silence, and the command stops before it changes anything.
+//!
+//! What the client cannot see: a squashed branch that got more commits
+//! after this branch started on it leaves no equal tree, and a merge can
+//! then lose a change in silence too. Copying the branch's own commits onto
+//! a new ref is the safe way whenever the lower ref has been squashed.
 
 use std::collections::{HashMap, HashSet};
 
-use leep_core::api::LogSummaryEntry;
-use leep_core::{ChangesetId, Hash};
+use leep_core::api::{DiffEntry, FileInfo, LogSummaryEntry};
+use leep_core::{ChangesetId, FileKind, Hash};
 
 use crate::client::{Client, LogQuery};
+use crate::commands::Ctx;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, short};
 
@@ -30,8 +37,11 @@ const TARGET_FIRST_PAGE: u32 = 64;
 const TARGET_MAX: u64 = 10_000;
 /// Paths named when the command stops.
 const NAMED_PATHS: usize = 5;
-/// Paths whose contents are compared; more count as at risk.
-const COMPARED_PATHS: usize = 64;
+/// The most file bytes read to merge paths here; a path whose texts would
+/// pass it is not compared.
+const COMPARED_BYTES: u64 = 32 << 20;
+/// Names tried for the new ref: `BRANCH-2` up to this.
+const FREE_NAME_TRIES: u32 = 9;
 
 /// Where a branch stands against a target that may hold part of it.
 #[derive(Debug, PartialEq, Eq)]
@@ -40,14 +50,18 @@ pub enum Outcome {
     Clear,
     /// The check could not run to the end: say this line and go on.
     Unchecked(String),
-    /// The target holds the branch up to `held` as `squash`, and the branch
-    /// undid part of it since in `paths`. `after` are the branch's own
-    /// commits after `held`, oldest first.
+    /// The target holds the branch up to `held` as `squash`. A merge
+    /// against the plain base would lose what the branch did since in
+    /// `lost`; `uncompared` were too large to merge here. `own` are the
+    /// branch's commits that are not in `held`'s history nor on the target,
+    /// oldest first; `merges` are those of them with more than one parent.
     Risk {
         squash: ChangesetId,
         held: ChangesetId,
-        paths: Vec<String>,
-        after: Vec<ChangesetId>,
+        lost: Vec<String>,
+        uncompared: Vec<String>,
+        own: Vec<ChangesetId>,
+        merges: Vec<ChangesetId>,
     },
     /// Equal trees on both sides with no pair newest on both: which commit
     /// the target holds cannot be told.
@@ -94,57 +108,134 @@ pub fn find_pair(base_tree: Hash, target: &[LogSummaryEntry], branch: &[LogSumma
     Pair::One { squash, held }
 }
 
-/// Whether the branch, between `held` (C) and its tip, undid part of what
-/// the plain base (P) to C changed in one file, so that a merge against P
-/// would bring it back: the file is back as it was at P, or a line that P
-/// to C added is gone, or a line it removed is back where it was. Contents
-/// are `None` for an absent file; anything that is not text counts as
-/// undone, since its lines cannot be told apart.
-pub fn undoes(p: Option<&[u8]>, c: Option<&[u8]>, tip: Option<&[u8]>) -> bool {
-    if p == tip {
-        return true;
+/// One path's state: absent, or a file's kind and content.
+pub type State = Option<(FileKind, Hash)>;
+
+/// A three-way merge of one path as the server's merge does it
+/// (`resolve3` in leep-derive): kind and content resolve apart, and two
+/// different edits of a text merge by line, with the server's own line
+/// merge ([`leep_core::text_merge::merge`]). `Err` is a conflict. `text`
+/// gives a blob's bytes, or `None` if it was not read.
+///
+/// Where this and the server can still differ: the server refuses a text
+/// merge that would cost too much (ADR 0122) and conflicts on a result
+/// that is an object's preimage. Both make the server's merge fail or
+/// conflict, which is loud, so a clean merge here that the server refuses
+/// can only make the check stop where it need not.
+pub fn merge3(
+    base: State,
+    ours: State,
+    theirs: State,
+    text: &dyn Fn(&Hash) -> Option<Vec<u8>>,
+) -> std::result::Result<State, Conflict> {
+    if ours == theirs || theirs == base {
+        return Ok(ours);
     }
-    fn text(b: Option<&[u8]>) -> Option<&str> {
-        match b {
-            None => Some(""),
-            Some(b) => std::str::from_utf8(b).ok(),
-        }
+    if ours == base {
+        return Ok(theirs);
     }
-    let (Some(p), Some(c), Some(t)) = (text(p), text(c), text(tip)) else {
-        return true;
+    let (Some((ok, oc)), Some((tk, tc))) = (ours, theirs) else {
+        return Err(Conflict::Seen);
     };
-    let p_lines: Vec<&str> = p.split_inclusive('\n').collect();
-    let t_lines: Vec<&str> = t.split_inclusive('\n').collect();
-    let mut added: HashSet<usize> = HashSet::new();
-    let mut removed_at: HashMap<usize, HashSet<&str>> = HashMap::new();
-    for op in similar::TextDiff::from_lines(p, c).ops() {
-        let (tag, old, new) = op.as_tag_tuple();
-        if matches!(tag, similar::DiffTag::Insert | similar::DiffTag::Replace) {
-            added.extend(new.clone());
+    let (bk, bc) = (base.map(|b| b.0), base.map(|b| b.1));
+    let kind = if ok == tk {
+        ok
+    } else if bk == Some(ok) {
+        tk
+    } else if bk == Some(tk) {
+        ok
+    } else {
+        return Err(Conflict::Seen);
+    };
+    let content = if oc == tc || bc == Some(tc) {
+        oc
+    } else if bc == Some(oc) {
+        tc
+    } else {
+        if ok == FileKind::Symlink || tk == FileKind::Symlink {
+            return Err(Conflict::Seen);
         }
-        if matches!(tag, similar::DiffTag::Delete | similar::DiffTag::Replace) {
-            removed_at
-                .entry(new.start)
-                .or_default()
-                .extend(p_lines[old].iter().copied());
+        let read = |h: Option<Hash>| match h {
+            None => Some(Vec::new()),
+            Some(h) => text(&h),
+        };
+        let (Some(b), Some(o), Some(t)) = (read(bc), read(Some(oc)), read(Some(tc))) else {
+            return Err(Conflict::NotRead);
+        };
+        let (Ok(b), Ok(o), Ok(t)) = (
+            std::str::from_utf8(&b),
+            std::str::from_utf8(&o),
+            std::str::from_utf8(&t),
+        ) else {
+            return Err(Conflict::Seen);
+        };
+        match leep_core::text_merge::merge(b, o, t, leep_core::text_merge::DEFAULT_MARKER_LEN) {
+            Ok(merged) => Hash::of_blob(merged.as_bytes()),
+            Err(_) => return Err(Conflict::Seen),
         }
+    };
+    Ok(Some((kind, content)))
+}
+
+/// Why [`merge3`] gave no file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conflict {
+    /// The merge conflicts.
+    Seen,
+    /// A text it needed was not read.
+    NotRead,
+}
+
+/// What a merge against the plain base does to one path, against what a
+/// merge against C does (see the module doc).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// The merge against P conflicts, or gives what the one against C gives.
+    Safe,
+    /// The merge against P is clean and gives another file, or the one
+    /// against C conflicts.
+    Lost,
+    /// A text was not read.
+    NotCompared,
+}
+
+/// The [`Verdict`] for one path from its states at P, C, the branch's tip
+/// and the target's head.
+pub fn verdict(
+    p: State,
+    c: State,
+    tip: State,
+    head: State,
+    text: &dyn Fn(&Hash) -> Option<Vec<u8>>,
+) -> Verdict {
+    match (merge3(p, tip, head, text), merge3(c, tip, head, text)) {
+        (Err(Conflict::NotRead), _) | (Ok(_), Err(Conflict::NotRead)) => Verdict::NotCompared,
+        (Err(Conflict::Seen), _) => Verdict::Safe,
+        (Ok(_), Err(Conflict::Seen)) => Verdict::Lost,
+        (Ok(a), Ok(b)) if a == b => Verdict::Safe,
+        (Ok(_), Ok(_)) => Verdict::Lost,
     }
-    for op in similar::TextDiff::from_lines(c, t).ops() {
-        let (tag, old, new) = op.as_tag_tuple();
-        if matches!(tag, similar::DiffTag::Delete | similar::DiffTag::Replace)
-            && old.clone().any(|i| added.contains(&i))
-        {
-            return true;
-        }
-        if matches!(tag, similar::DiffTag::Insert | similar::DiffTag::Replace) {
-            if let Some(gone) = removed_at.get(&old.start) {
-                if t_lines[new].iter().any(|l| gone.contains(l)) {
-                    return true;
-                }
-            }
-        }
+}
+
+/// Texts a [`merge3`] of these states may read: every content when at
+/// least two sides changed it differently.
+fn texts_needed(base: State, ours: State, theirs: State, out: &mut Vec<Hash>) {
+    if ours == theirs || ours == base || theirs == base {
+        return;
     }
-    false
+    let (Some((_, oc)), Some((_, tc))) = (ours, theirs) else {
+        return;
+    };
+    let bc = base.map(|b| b.1);
+    if oc == tc || bc == Some(oc) || bc == Some(tc) {
+        return;
+    }
+    out.extend(bc);
+    out.extend([oc, tc]);
+}
+
+fn state(f: &Option<FileInfo>) -> State {
+    f.as_ref().map(|f| (f.kind, f.content))
 }
 
 /// One side's changesets above generation `floor`, newest first, in at
@@ -191,10 +282,11 @@ fn above(
 }
 
 /// Check `tip`'s branch against `head`'s target, whose plain merge base is
-/// `base`. Reads two logs; only when the target holds an equal tree does it
-/// read diffs and file contents.
-pub fn check(client: &Client, tip: ChangesetId, head: ChangesetId, base: ChangesetId) -> Outcome {
-    match check_inner(client, tip, head, base) {
+/// `base`. Reads two logs (three past 64 changesets on the target); only
+/// when the target holds an equal tree does it read three diffs and the
+/// texts it merges.
+pub fn check(ctx: &Ctx, tip: ChangesetId, head: ChangesetId, base: ChangesetId) -> Outcome {
+    match check_inner(ctx, tip, head, base) {
         Ok(o) => o,
         Err(e) => Outcome::Unchecked(format!(
             "could not check for a squash of this branch on the target ({}); going on",
@@ -204,11 +296,12 @@ pub fn check(client: &Client, tip: ChangesetId, head: ChangesetId, base: Changes
 }
 
 fn check_inner(
-    client: &Client,
+    ctx: &Ctx,
     tip: ChangesetId,
     head: ChangesetId,
     base: ChangesetId,
 ) -> Result<Outcome> {
+    let client = &ctx.client;
     let unchecked = || {
         Outcome::Unchecked(
             "could not check for a squash of this branch on the target (too much history \
@@ -236,108 +329,259 @@ fn check_inner(
         Pair::Ambiguous => return Ok(Outcome::Ambiguous),
         Pair::One { squash, held } => (squash, held),
     };
+    // Only a path P to C changed can merge differently against the two.
     let before = client.diff(Some(&base), &held, None)?.entries;
-    let since: HashMap<String, Option<Hash>> = client
-        .diff(Some(&held), &tip, None)?
-        .entries
-        .into_iter()
-        .map(|e| (e.path.to_string(), e.new.map(|f| f.content)))
-        .collect();
-    // A path the target holds as P has it (the target reverted it since)
-    // takes the branch's side in the merge, so nothing of it is lost.
-    let on_target: HashSet<String> = client
-        .diff(Some(&base), &head, None)?
-        .entries
-        .into_iter()
-        .map(|e| e.path.to_string())
-        .collect();
-    let mut paths = Vec::new();
-    for (n, e) in before
-        .iter()
-        .filter(|e| since.contains_key(e.path.as_str()) && on_target.contains(e.path.as_str()))
-        .enumerate()
-    {
-        let at_tip = since[e.path.as_str()];
-        let risky = n >= COMPARED_PATHS || {
-            let read = |h: Option<Hash>| h.map(|h| client.get_blob(&h)).transpose();
-            let (p, c, t) = (
-                read(e.old.as_ref().map(|f| f.content))?,
-                read(e.new.as_ref().map(|f| f.content))?,
-                read(at_tip)?,
-            );
-            undoes(p.as_deref(), c.as_deref(), t.as_deref())
-        };
-        if risky {
-            paths.push(e.path.to_string());
+    let since = client.diff(Some(&held), &tip, None)?.entries;
+    let on_target = client.diff(Some(&base), &head, None)?.entries;
+    let mut sizes: HashMap<Hash, u64> = HashMap::new();
+    for e in before.iter().chain(&since).chain(&on_target) {
+        for f in [&e.old, &e.new].into_iter().flatten() {
+            sizes.insert(f.content, f.size);
         }
     }
-    if paths.is_empty() {
+    let by_path = |entries: &[DiffEntry]| -> HashMap<String, State> {
+        entries
+            .iter()
+            .map(|e| (e.path.to_string(), state(&e.new)))
+            .collect()
+    };
+    let (since, on_target) = (by_path(&since), by_path(&on_target));
+    let rows: Vec<(String, [State; 4])> = before
+        .iter()
+        .map(|e| {
+            let (p, c) = (state(&e.old), state(&e.new));
+            let path = e.path.to_string();
+            let t = since.get(&path).copied().unwrap_or(c);
+            let h = on_target.get(&path).copied().unwrap_or(p);
+            (path, [p, c, t, h])
+        })
+        .collect();
+    // Read the texts the merges need, smallest paths first, up to the limit.
+    let size = |h: &Hash| sizes.get(h).copied().unwrap_or(u64::MAX);
+    let mut wanted: Vec<(Vec<Hash>, u64)> = rows
+        .iter()
+        .map(|(_, [p, c, t, h])| {
+            let mut need = Vec::new();
+            texts_needed(*p, *t, *h, &mut need);
+            texts_needed(*c, *t, *h, &mut need);
+            need.sort();
+            need.dedup();
+            let bytes = need.iter().map(size).fold(0u64, u64::saturating_add);
+            (need, bytes)
+        })
+        .collect();
+    wanted.sort_by_key(|w| w.1);
+    let mut read: HashSet<Hash> = HashSet::new();
+    let mut total = 0u64;
+    for (need, _) in &wanted {
+        let new: u64 = need
+            .iter()
+            .filter(|h| !read.contains(h))
+            .map(size)
+            .fold(0, u64::saturating_add);
+        if new > 0 && total.saturating_add(new) > COMPARED_BYTES {
+            continue;
+        }
+        total += new;
+        read.extend(need.iter().copied());
+    }
+    crate::materialize::download(
+        ctx,
+        read.iter()
+            .map(|h| (*h, sizes.get(h).copied().unwrap_or(0))),
+    )?;
+    let text = |h: &Hash| {
+        if read.contains(h) {
+            ctx.cache.get(h)
+        } else {
+            None
+        }
+    };
+    let (mut lost, mut uncompared) = (Vec::new(), Vec::new());
+    for (path, [p, c, t, h]) in &rows {
+        match verdict(*p, *c, *t, *h, &text) {
+            Verdict::Safe => {}
+            Verdict::Lost => lost.push(path.clone()),
+            Verdict::NotCompared => uncompared.push(path.clone()),
+        }
+    }
+    if lost.is_empty() && uncompared.is_empty() {
         return Ok(Outcome::Clear);
     }
-    let held_generation = branch
-        .iter()
-        .find(|e| e.id == held)
-        .map_or(floor, |e| e.generation);
-    let landed: HashSet<ChangesetId> = target.iter().map(|e| e.id).collect();
-    let after = branch
-        .iter()
-        .rev()
-        .filter(|e| e.generation > held_generation && e.parents.len() == 1)
-        .filter(|e| !landed.contains(&e.id))
-        .map(|e| e.id)
-        .collect();
+    let (own, merges) = own_commits(&branch, &target, held);
     Ok(Outcome::Risk {
         squash,
         held,
-        paths,
-        after,
+        lost,
+        uncompared,
+        own,
+        merges,
     })
+}
+
+/// The branch's commits that are neither in `held`'s history nor on the
+/// target, oldest first, and those of them that are merges. `branch` is
+/// the branch's log above the plain base, newest first; a path down from
+/// `held` to anything above the base stays above it, since generations
+/// fall along every parent.
+pub fn own_commits(
+    branch: &[LogSummaryEntry],
+    target: &[LogSummaryEntry],
+    held: ChangesetId,
+) -> (Vec<ChangesetId>, Vec<ChangesetId>) {
+    let by_id: HashMap<ChangesetId, &LogSummaryEntry> = branch.iter().map(|e| (e.id, e)).collect();
+    let mut below: HashSet<ChangesetId> = HashSet::from([held]);
+    let mut todo = vec![held];
+    while let Some(id) = todo.pop() {
+        for p in by_id.get(&id).map_or(&[][..], |e| &e.parents[..]) {
+            if by_id.contains_key(p) && below.insert(*p) {
+                todo.push(*p);
+            }
+        }
+    }
+    let landed: HashSet<ChangesetId> = target.iter().map(|e| e.id).collect();
+    let own: Vec<&LogSummaryEntry> = branch
+        .iter()
+        .rev()
+        .filter(|e| !below.contains(&e.id) && !landed.contains(&e.id))
+        .collect();
+    let merges = own
+        .iter()
+        .filter(|e| e.parents.len() > 1)
+        .map(|e| e.id)
+        .collect();
+    (own.into_iter().map(|e| e.id).collect(), merges)
+}
+
+/// `s` as one word for a POSIX shell: as it is when every character is
+/// plainly safe, else in single quotes.
+pub fn sh_word(s: &str) -> String {
+    let safe = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c))
+        && !s.starts_with('-');
+    if safe {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+/// Where the new ref starts and what it is called, for the printed way out.
+pub struct WayOut {
+    /// A revision `leep switch -c NAME REV` takes: the target's ref name, or
+    /// its head's id when the target is not a ref.
+    pub from: String,
+    /// A ref name not in use, if one of the tried names is free.
+    pub name: Option<String>,
+}
+
+impl WayOut {
+    /// Look for a free name `BRANCH-2`, `BRANCH-3`, and so on. `target_ref`
+    /// is the target's name when it is a ref; otherwise `head` is printed.
+    pub fn find(
+        client: &Client,
+        branch: &str,
+        target_ref: Option<&str>,
+        head: ChangesetId,
+    ) -> WayOut {
+        let from = target_ref.map_or_else(|| head.to_string(), str::to_string);
+        let name = (2..=FREE_NAME_TRIES + 1)
+            .map(|n| format!("{branch}-{n}"))
+            .find(|n| matches!(client.get_ref(n), Ok(r) if r.target.is_none()));
+        WayOut { from, name }
+    }
 }
 
 /// The refusal for a [`Outcome::Risk`] or [`Outcome::Ambiguous`]: exit 5,
 /// with the way out as commands to copy. `what` is the command's verb
 /// ("merging main", "squashing review/x onto main"), `branch` and `target`
 /// the names shown.
-pub fn refusal(outcome: &Outcome, what: &str, branch: &str, target: &str) -> CliError {
-    let (branch, target) = (one_line(branch), one_line(target));
+pub fn refusal(
+    outcome: &Outcome,
+    what: &str,
+    branch: &str,
+    target: &str,
+    out: &WayOut,
+) -> CliError {
+    let (branch_name, target_name) = (one_line(branch), one_line(target));
+    let (branch, target) = (&branch_name, &target_name);
+    let list = |paths: &[String]| {
+        let named: Vec<String> = paths
+            .iter()
+            .take(NAMED_PATHS)
+            .map(|p| one_line(p))
+            .collect();
+        let more = paths.len().saturating_sub(named.len());
+        if more > 0 {
+            format!("{} and {more} more", named.join(", "))
+        } else {
+            named.join(", ")
+        }
+    };
+    let new_ref = |rest: &str| match &out.name {
+        Some(n) => format!("leep switch -c {} {}{rest}", sh_word(n), sh_word(&out.from)),
+        None => format!(
+            "leep switch -c NAME {}{rest}   # NAME: a ref name not in use ({}-2 to {}-{} are)",
+            sh_word(&out.from),
+            branch,
+            branch,
+            FREE_NAME_TRIES + 1
+        ),
+    };
     match outcome {
         Outcome::Risk {
             squash,
             held,
-            paths,
-            after,
+            lost,
+            uncompared,
+            own,
+            merges,
         } => {
-            let named: Vec<String> = paths
-                .iter()
-                .take(NAMED_PATHS)
-                .map(|p| one_line(p))
-                .collect();
-            let more = paths.len().saturating_sub(named.len());
-            let list = if more > 0 {
-                format!("{} and {more} more", named.join(", "))
-            } else {
-                named.join(", ")
-            };
-            let mut steps = vec![format!("leep switch {target} && leep switch -c {branch}-2")];
-            steps.extend(after.iter().map(|c| format!("leep cherry-pick {c}")));
-            CliError::new(
-                ErrorKind::Conflict,
-                format!(
-                    "{target} already holds {branch} up to {} as {} (one squash); {what} would \
-                     bring back what {branch} changed since in {}: {list}. Nothing changed",
-                    short(*held),
-                    short(*squash),
-                    plural(paths.len(), "path"),
-                ),
-            )
-            .with_hint(format!(
-                "start a new ref from {target} and copy {branch}'s {} after {}, oldest \
-                 first:\n  {}\n\
-                 or go on all the same with --against-old-base",
-                plural(after.len(), "commit"),
+            let mut said = format!(
+                "{target} already holds {branch} up to {} as {} (one squash)",
                 short(*held),
-                steps.join("\n  ")
-            ))
+                short(*squash)
+            );
+            if !lost.is_empty() {
+                said.push_str(&format!(
+                    "; {what} would bring back what {branch} changed since in {}: {}",
+                    plural(lost.len(), "path"),
+                    list(lost)
+                ));
+            }
+            if !uncompared.is_empty() {
+                said.push_str(&format!(
+                    "; {} too large to compare here, and {what} may lose what {branch} \
+                     changed since in them: {}",
+                    plural(uncompared.len(), "path is"),
+                    list(uncompared)
+                ));
+            }
+            said.push_str(". Nothing changed");
+            let hint = if merges.is_empty() {
+                let mut steps = vec![new_ref("")];
+                steps.extend(own.iter().map(|c| format!("leep cherry-pick {c}")));
+                format!(
+                    "start a new ref from {target} and copy {branch}'s {} after {}, oldest \
+                     first:\n  {}\nor go on all the same with --against-old-base",
+                    plural(own.len(), "commit"),
+                    short(*held),
+                    steps.join("\n  ")
+                )
+            } else {
+                let ids: Vec<String> = merges.iter().map(|m| short(*m)).collect();
+                format!(
+                    "{branch} holds merges since {} ({}), so its own commits cannot be \
+                     copied one by one as a list here; start a new ref with\n  {}\nmake \
+                     {branch}'s own changes on it again, or go on all the same with \
+                     --against-old-base",
+                    short(*held),
+                    ids.join(", "),
+                    new_ref("")
+                )
+            };
+            CliError::new(ErrorKind::Conflict, said).with_hint(hint)
         }
         Outcome::Ambiguous => CliError::new(
             ErrorKind::Conflict,
@@ -348,8 +592,9 @@ pub fn refusal(outcome: &Outcome, what: &str, branch: &str, target: &str) -> Cli
             ),
         )
         .with_hint(format!(
-            "start a new ref from {target} and cherry-pick {branch}'s own commits that \
-             {target} lacks, or go on all the same with --against-old-base"
+            "start a new ref from {target} with\n  {}\ncherry-pick {branch}'s own commits \
+             that {target} lacks, or go on all the same with --against-old-base",
+            new_ref("")
         )),
         Outcome::Clear | Outcome::Unchecked(_) => {
             CliError::new(ErrorKind::Conflict, format!("{what}: nothing to refuse"))
@@ -421,24 +666,118 @@ mod tests {
         );
     }
 
+    fn text(n: u8) -> Hash {
+        Hash::of_blob(TEXTS[n as usize].as_bytes())
+    }
+
+    const TEXTS: [&str; 6] = [
+        "l1\nl2\nl3\nl4\nl5\n",
+        "l1\na1\nl3\nl4\nl5\n",
+        "l1\na1-fixed\nl3\nl4\nl5\n",
+        "l1\na1\nl3\nl4\nb5\n",
+        "l1\nl2\nl3\nl4\nb5\n",
+        "b\n",
+    ];
+
+    fn read(h: &Hash) -> Option<Vec<u8>> {
+        TEXTS
+            .iter()
+            .find(|t| Hash::of_blob(t.as_bytes()) == *h)
+            .map(|t| t.as_bytes().to_vec())
+    }
+
+    fn reg(n: u8) -> State {
+        Some((FileKind::Regular, text(n)))
+    }
+
     #[test]
-    fn undoing_a_line_or_a_file_is_seen_and_other_edits_are_not() {
-        let p = b"l1\nl2\nl3\nl4\nl5\n".as_slice();
-        let c = b"l1\na1\nl3\nl4\nl5\n".as_slice();
-        // c1: the branch edits other lines of the same file.
-        assert!(!undoes(Some(p), Some(c), Some(b"l1\na1\nl3\nl4\nb5\n")));
-        // c4: line 2 back as it was.
-        assert!(undoes(Some(p), Some(c), Some(b"l1\nl2\nl3\nl4\nb5\n")));
-        // The added line deleted, without putting the old one back.
-        assert!(undoes(Some(p), Some(c), Some(b"l1\nl3\nl4\nl5\n")));
-        // A file added by the squashed branch and deleted after it.
-        assert!(undoes(None, Some(b"a\n"), None));
-        // Edited further, not undone.
-        assert!(!undoes(None, Some(b"a\n"), Some(b"a\nmore\n")));
-        // A removed line put back.
-        let c = b"l1\nl3\nl4\nl5\n".as_slice();
-        assert!(undoes(Some(p), Some(c), Some(b"l1\nl2\nl3\nl4\nl5x\n")));
-        // Binary contents cannot be told apart by lines.
-        assert!(undoes(Some(b"\xff1"), Some(b"\xff2"), Some(b"\xff3")));
+    fn the_merge_decides_what_is_lost() {
+        let (p, c) = (reg(0), reg(1));
+        // c1: the branch edits another line; both merges give one file.
+        assert_eq!(verdict(p, c, reg(3), c, &read), Verdict::Safe);
+        // c4: line 2 back as it was: against P the squash's line comes back.
+        assert_eq!(verdict(p, c, reg(4), c, &read), Verdict::Lost);
+        // The branch edits the squash's own line further: against P that
+        // conflicts, which is loud and loses nothing.
+        assert_eq!(verdict(p, c, reg(2), c, &read), Verdict::Safe);
+        // A file the squashed branch added and the branch deleted.
+        assert_eq!(verdict(None, reg(5), None, reg(5), &read), Verdict::Lost);
+        // A target that reverted the squash holds P: nothing to lose.
+        assert_eq!(verdict(p, c, reg(4), p, &read), Verdict::Safe);
+        // A text not read is not compared.
+        assert_eq!(
+            verdict(p, c, reg(4), reg(3), &|_| None),
+            Verdict::NotCompared
+        );
+    }
+
+    #[test]
+    fn the_servers_line_merge_is_the_one_predicted() {
+        // Both made line 3 the same, the squash also changed line 4, and
+        // the branch put line 4 back. diffy alone calls that a conflict;
+        // the server's merge is clean and drops the branch's line 4.
+        let t = ["l3\nl4\nl5\n", "a3\na4\nl5\n", "a3\nl4\nl5\n"];
+        let h = |n: usize| Hash::of_blob(t[n].as_bytes());
+        let read = |x: &Hash| {
+            t.iter()
+                .find(|s| Hash::of_blob(s.as_bytes()) == *x)
+                .map(|s| s.as_bytes().to_vec())
+        };
+        let r = |n: usize| Some((FileKind::Regular, h(n)));
+        assert!(diffy::merge(t[0], t[2], t[1]).is_err());
+        assert_eq!(verdict(r(0), r(1), r(2), r(1), &read), Verdict::Lost);
+    }
+
+    #[test]
+    fn a_mode_put_back_is_lost_like_a_line() {
+        let a = Hash::of_blob(b"a");
+        let b = Hash::of_blob(b"b");
+        let p = Some((FileKind::Regular, a));
+        let c = Some((FileKind::Executable, a));
+        let tip = Some((FileKind::Regular, b));
+        // Against P the target's mode change wins: 755 "b", not 644 "b".
+        assert_eq!(
+            merge3(p, tip, c, &|_| None),
+            Ok(Some((FileKind::Executable, b)))
+        );
+        assert_eq!(merge3(c, tip, c, &|_| None), Ok(tip));
+        assert_eq!(verdict(p, c, tip, c, &|_| None), Verdict::Lost);
+    }
+
+    fn with_parents(mut e: LogSummaryEntry, parents: &[u8]) -> LogSummaryEntry {
+        e.parents = parents.iter().map(|n| id(*n)).collect();
+        e
+    }
+
+    #[test]
+    fn own_commits_follow_ancestry_and_name_merges() {
+        // A1 (1) <- C (2) <- B3 (4, a merge of 2 and the side commit 3) <- B5 (5).
+        // The side commit 3 is older than C, and still the branch's own.
+        let branch = [
+            with_parents(entry(5, 6, 5), &[4]),
+            with_parents(entry(4, 5, 4), &[2, 3]),
+            with_parents(entry(2, 4, 2), &[1]),
+            with_parents(entry(3, 3, 3), &[9]),
+            with_parents(entry(1, 2, 1), &[9]),
+        ];
+        let (own, merges) = own_commits(&branch, &[], id(2));
+        assert_eq!(own, vec![id(3), id(4), id(5)]);
+        assert_eq!(merges, vec![id(4)]);
+        // Without the merge, the list is the commits after C.
+        let branch = [
+            with_parents(entry(5, 4, 5), &[2]),
+            with_parents(entry(2, 3, 2), &[1]),
+            with_parents(entry(1, 2, 1), &[9]),
+        ];
+        assert_eq!(own_commits(&branch, &[], id(2)), (vec![id(5)], vec![]));
+    }
+
+    #[test]
+    fn words_are_quoted_for_the_shell() {
+        assert_eq!(sh_word("review/b-2"), "review/b-2");
+        assert_eq!(sh_word("a&b;c$d(e"), "'a&b;c$d(e'");
+        assert_eq!(sh_word("it's"), "'it'\\''s'");
+        assert_eq!(sh_word("-x"), "'-x'");
+        assert_eq!(sh_word(""), "''");
     }
 }

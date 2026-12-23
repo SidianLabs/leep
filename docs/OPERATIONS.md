@@ -1538,6 +1538,9 @@ need git credentials: they land in Leep and the mirror pushes.
    without a word ([CLI.md](CLI.md#landing-a-branch-as-one-changeset)).
    `leep merge` and `leep land --squash` stop with exit 5 when they see
    this, and print the commands; do not go on with `--against-old-base`.
+   They do not see it when the lower ref got more commits after yours
+   started on it, and the loss is then silent: copy your own commits
+   whenever the lower ref has been squashed.
 3. If you want GitHub's CI before landing, open a pull request
    from that branch into `main`
    (`gh pr create --head review/<area>-<desc> --base main`). The body uses

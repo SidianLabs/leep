@@ -51,30 +51,36 @@ impl Repo {
         Ok(row.and_then(|b| SquashOf::decode(&b).ok()))
     }
 
-    /// The newest squash on the first-parent line of `from`, above
-    /// generation `floor`, whose row holds `held`: what made `held` a
-    /// common ancestor in [`Repo::merge_bases`]. Looks at most `steps`
-    /// changesets; `None` if none of them is one.
+    /// A squash in `a`'s or `b`'s history, above generation `floor`, whose
+    /// row holds `held`: what made `held` a common ancestor in
+    /// [`Repo::merge_bases`]. Reads `held`'s `squash-held-v1` row, then
+    /// costs one row read and up to two ancestry tests for each of at most
+    /// `most` squashes it names; `None` if none of them is one.
     pub async fn squash_holding(
         &self,
-        from: ChangesetId,
+        a: ChangesetId,
+        b: ChangesetId,
         floor: u64,
         held: ChangesetId,
-        steps: usize,
+        most: usize,
     ) -> Result<Option<ChangesetId>> {
-        let mut at = from;
-        for _ in 0..steps {
-            if self.generation(at).await? <= floor {
-                break;
+        let Some(row) = self.meta().get_derived(SQUASH_HELD_KIND, &held.0).await? else {
+            return Ok(None);
+        };
+        let Ok(row) = SquashHeld::decode(&row) else {
+            return Ok(None);
+        };
+        for squash in row.squashes.into_iter().take(most) {
+            // An entry whose squash row does not name `held` is stale.
+            match self.squash_of(squash).await? {
+                Some(of) if of.holds.contains(&held) => {}
+                _ => continue,
             }
-            if let Some(row) = self.squash_of(at).await? {
-                if row.holds.contains(&held) {
-                    return Ok(Some(at));
-                }
+            if self.generation(squash).await? <= floor {
+                continue;
             }
-            match self.get_changeset(at).await?.parents.first() {
-                Some(p) => at = *p,
-                None => break,
+            if self.is_ancestor(squash, b).await? || self.is_ancestor(squash, a).await? {
+                return Ok(Some(squash));
             }
         }
         Ok(None)

@@ -679,7 +679,9 @@ fn a_squash_claims_its_tip_and_lands_whatever_the_server_does_with_it() {
         match note {
             Some(n) => assert!(
                 err.contains(n)
-                    && err.contains("may conflict with this squash when it merges main"),
+                    && err.contains(
+                        "that merges main may lose, without a conflict, a commit of its own"
+                    ),
                 "{server:?}: {err}"
             ),
             None => assert!(!err.contains("note:"), "{server:?}: {err}"),

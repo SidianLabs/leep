@@ -364,7 +364,7 @@ fn prepare(
         CliError::not_found(format!("ref {target} does not exist"))
             .with_hint("`leep refs` lists the refs there are")
     })?;
-    let found = ctx.client.merge_base(&tip, &head)?;
+    let found = ctx.client.merge_base_counting(&tip, &head)?;
     let base = found.base.ok_or_else(|| {
         CliError::user(format!("{branch} shares no history with {target}"))
             .with_hint("`leep land` takes only work that started from the ref it lands on")
@@ -474,9 +474,11 @@ fn create_claiming(
     // On stderr under --json too: nothing in the answer says it otherwise.
     let unrecorded = |why: &str| {
         eprintln!(
-            "note: {why}, so a branch made on {branch} ({}) may conflict with this \
-             squash when it merges {}",
+            "note: {why}, so a branch made on {branch} ({}) that merges {} may lose, \
+             without a conflict, a commit of its own that undoes part of {branch}; copy \
+             such a branch's own commits onto a new ref from {} instead",
             short(tip),
+            target,
             target
         );
     };
@@ -546,21 +548,24 @@ fn squashed_below(
                 .map(|s| format!(" as {}", short(s)))
                 .unwrap_or_default();
             let why = format!(
-                "{target} holds {branch} up to {}{by} (a squash), and a squash from before \
-                 it could bring back what {branch} undid of it since; leep merge {target} first",
+                "{target} holds {branch} up to {}{by} (a squash), and a squash of {branch} \
+                 would start from before it; leep merge {target} first",
                 short(*held)
             );
             return Err(merge_first(&why, target, branch));
         }
     }
     let what = format!("squashing {} onto {}", one_line(branch), one_line(target));
-    match crate::stacked::check(&ctx.client, tip, head, base) {
+    match crate::stacked::check(ctx, tip, head, base) {
         crate::stacked::Outcome::Clear => Ok(()),
         crate::stacked::Outcome::Unchecked(line) => {
             eprintln!("warning: {line}");
             Ok(())
         }
-        o => Err(crate::stacked::refusal(&o, &what, branch, target)),
+        o => {
+            let out = crate::stacked::WayOut::find(&ctx.client, branch, Some(target), head);
+            Err(crate::stacked::refusal(&o, &what, branch, target, &out))
+        }
     }
 }
 

@@ -116,6 +116,11 @@ enum Case {
 
 /// The setup up to A's squash on `main`; returns the world and B's copy.
 fn stacked(case: Case, marker: bool) -> (World, PathBuf) {
+    stacked_as(case, marker, "review/b")
+}
+
+/// [`stacked`] with B's ref named `name`.
+fn stacked_as(case: Case, marker: bool, name: &str) -> (World, PathBuf) {
     let w = world(marker);
     let a = w.wc("a");
     let body: String = (1..=LINES).map(|i| format!("l{i}\n")).collect();
@@ -130,7 +135,7 @@ fn stacked(case: Case, marker: bool) -> (World, PathBuf) {
 
     let b = w.wc("b");
     w.ok(&b, &["switch", "review/a"]);
-    w.ok(&b, &["switch", "-c", "review/b"]);
+    w.ok(&b, &["switch", "-c", name]);
     set_line(&b, 5, "b5");
     set_line(&b, 9, "b9");
     fs::write(b.join("b.txt"), "b\n").unwrap();
@@ -142,7 +147,7 @@ fn stacked(case: Case, marker: bool) -> (World, PathBuf) {
         fs::write(b.join("c.txt"), "c\n").unwrap();
         w.commit(&b, "B3");
     }
-    w.ok(&b, &["land", "--ref", "review/b"]);
+    w.ok(&b, &["land", "--ref", name]);
     if case == Case::MoreOnA {
         set_line(&a, 2, "a2");
         w.commit(&a, "A2");
@@ -173,6 +178,11 @@ fn merge(w: &World, b: &Path, extra: &[&str]) -> Output {
     w.run(b, &args)
 }
 
+/// `leep merge REV` in B's copy.
+fn merge_rev(w: &World, b: &Path, rev: &str) -> Output {
+    w.run(b, &["merge", rev])
+}
+
 /// `leep land --squash` of B onto main, without merging main first.
 fn squash(w: &World, b: &Path, extra: &[&str]) -> Output {
     let mut args = vec!["land", "--squash", "--ref", "main", "-m", "B squash"];
@@ -186,6 +196,36 @@ fn exits(out: &Output, code: i32, says: &str) -> String {
     assert_eq!(out.status.code(), Some(code), "{}\n{err}", stdout(out));
     assert!(err.contains(says), "{err}");
     err
+}
+
+/// The printed commands of a refusal's hint, one per line, as a script.
+fn way_out(err: &str) -> String {
+    err.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("leep "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+/// Run `script` with `sh -e` in `wc`, with `leep` on the PATH and the
+/// client's own environment.
+fn sh(w: &World, wc: &Path, script: &str) -> Output {
+    let leep = w.leep.cmd(wc);
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-ec").arg(script).current_dir(wc);
+    for (k, v) in leep.get_envs() {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+    let dir = bin("leep").parent().unwrap().to_path_buf();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![dir];
+    dirs.extend(std::env::split_paths(&path));
+    cmd.env("PATH", std::env::join_paths(dirs).unwrap());
+    cmd.output().unwrap()
 }
 
 #[test]
@@ -264,22 +304,12 @@ fn an_undo_of_the_squashed_branch_is_kept_or_stopped() {
     let before = w.head(&b, "@");
     let err = exits(&merge(&w, &b, &[]), 5, "already holds review/b");
     assert!(err.contains("a.txt, f.txt"), "{err}");
-    assert!(
-        err.contains("leep switch main && leep switch -c review/b-2"),
-        "{err}"
-    );
+    assert!(err.contains("leep switch -c review/b-2 main\n"), "{err}");
     assert_eq!(err.matches("leep cherry-pick ").count(), 3, "{err}");
     assert_eq!(w.head(&b, "@"), before);
     assert!(w.ok(&b, &["status"]).contains("nothing to commit"));
-    // The way out it gives keeps the undo.
-    for line in err.lines().map(str::trim) {
-        if let Some(cmd) = line.strip_prefix("leep ") {
-            for part in cmd.split(" && ") {
-                let args: Vec<&str> = part.trim_start_matches("leep ").split(' ').collect();
-                w.ok(&b, &args);
-            }
-        }
-    }
+    // The way out it gives, run as printed, keeps the undo.
+    assert_ok(&sh(&w, &b, &way_out(&err)), "the printed way out");
     w.ok(&b, &["land", "--ref", "review/b-2"]);
     w.ok(
         &b,
@@ -416,6 +446,156 @@ fn equal_trees_with_no_newest_pair_are_not_guessed() {
     exits(&merge(&w, &b, &[]), 5, "cannot be told");
 }
 
+#[test]
+fn an_edit_of_the_squashed_line_conflicts_and_is_not_stopped() {
+    // B edits A's own line further (a1 to a1-fixed). Against the old base
+    // that conflicts, which is loud and loses nothing, so the check lets it
+    // through to the conflict.
+    let w = world(false);
+    let a = w.wc("a");
+    let body: String = (1..=LINES).map(|i| format!("l{i}\n")).collect();
+    fs::write(a.join("f.txt"), body).unwrap();
+    w.commit(&a, "base");
+    w.ok(&a, &["land"]);
+    w.ok(&a, &["switch", "-c", "review/a"]);
+    set_line(&a, 2, "a1");
+    w.commit(&a, "A1");
+    w.ok(&a, &["land", "--ref", "review/a"]);
+    let b = w.wc("b");
+    w.ok(&b, &["switch", "review/a"]);
+    w.ok(&b, &["switch", "-c", "review/b"]);
+    set_line(&b, 2, "a1-fixed");
+    w.commit(&b, "B1");
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    w.ok(&a, &["land", "--squash", "--ref", "main", "-m", "A squash"]);
+    let out = merge(&w, &b, &[]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    assert!(stdout(&out).contains("C f.txt"), "{}", stdout(&out));
+    assert!(!stderr(&out).contains("already holds"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_mode_put_back_is_stopped_like_a_line() {
+    use std::os::unix::fs::PermissionsExt;
+    let chmod =
+        |p: &Path, mode: u32| fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    let w = world(false);
+    let a = w.wc("a");
+    fs::write(a.join("m.sh"), "a\n").unwrap();
+    w.commit(&a, "base");
+    w.ok(&a, &["land"]);
+    w.ok(&a, &["switch", "-c", "review/a"]);
+    chmod(&a.join("m.sh"), 0o755);
+    w.commit(&a, "A: m.sh executable");
+    w.ok(&a, &["land", "--ref", "review/a"]);
+    let b = w.wc("b");
+    w.ok(&b, &["switch", "review/a"]);
+    w.ok(&b, &["switch", "-c", "review/b"]);
+    fs::write(b.join("m.sh"), "b\n").unwrap();
+    chmod(&b.join("m.sh"), 0o644);
+    w.commit(&b, "B: m.sh back to 644, new text");
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    w.ok(&a, &["land", "--squash", "--ref", "main", "-m", "A squash"]);
+    let err = exits(&merge(&w, &b, &[]), 5, "already holds review/b");
+    assert!(err.contains(": m.sh."), "{err}");
+    // Going on: the text is B's, the mode the squash's, so B's undo of the
+    // mode is lost.
+    assert_ok(&merge(&w, &b, &["--against-old-base"]), "merge anyway");
+    assert_eq!(fs::read_to_string(b.join("m.sh")).unwrap(), "b\n");
+    let mode = fs::metadata(b.join("m.sh")).unwrap().permissions().mode();
+    assert_ne!(mode & 0o111, 0, "{mode:o}");
+}
+
+#[test]
+fn a_branch_holding_merges_gets_no_list_that_looks_complete() {
+    let (w, b) = stacked(Case::Same, false);
+    // A side commit from the trunk before A, older than A's tip, merged
+    // into B, which then undoes A's line.
+    let squash = w.head(&b, "main");
+    let p = w.head(&b, &format!("{squash}~1"));
+    let side = w.wc("side");
+    w.ok(&side, &["switch", "-c", "review/side", &p]);
+    fs::write(side.join("s.txt"), "s\n").unwrap();
+    w.commit(&side, "side");
+    w.ok(&side, &["land", "--ref", "review/side"]);
+    assert_ok(&merge_rev(&w, &b, "review/side"), "merge the side commit");
+    let merged = w.head(&b, "@");
+    set_line(&b, 2, "l2");
+    w.commit(&b, "B2 undo a1");
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    let err = exits(&merge(&w, &b, &[]), 5, "already holds review/b");
+    assert!(err.contains("holds merges since"), "{err}");
+    assert!(err.contains(&merged[..12]), "{err}");
+    assert!(!err.contains("leep cherry-pick"), "{err}");
+}
+
+#[test]
+fn the_printed_way_out_runs_in_sh_for_an_id_and_an_odd_name() {
+    // Merging main by id: the new ref starts at the id, not at a name that
+    // `leep switch` would not take.
+    let (w, b) = stacked(Case::Undoes, false);
+    let head = w.head(&b, "main");
+    let err = exits(&merge_rev(&w, &b, &head), 5, "already holds review/b");
+    assert!(
+        err.contains(&format!("leep switch -c review/b-2 {head}\n")),
+        "{err}"
+    );
+    assert_ok(&sh(&w, &b, &way_out(&err)), "the way out from an id");
+    expect(&w, &b, "@", "l2", false, true);
+
+    // A name with characters the shell reads, and BRANCH-2 taken.
+    let name = "review/b&c;$x(y)";
+    let (w, b) = stacked_as(Case::Undoes, false, name);
+    let taken = w.wc("taken");
+    w.ok(&taken, &["switch", "-c", &format!("{name}-2"), "main"]);
+    w.ok(&taken, &["land", "--ref", &format!("{name}-2")]);
+    let err = exits(&merge(&w, &b, &[]), 5, "already holds review/b&c;$x(y)");
+    assert!(
+        err.contains("leep switch -c 'review/b&c;$x(y)-3' main\n"),
+        "{err}"
+    );
+    assert_ok(&sh(&w, &b, &way_out(&err)), "the way out for an odd name");
+    expect(&w, &b, "@", "l2", false, true);
+    let at = w.leep.json(&b, &["status"]);
+    assert_eq!(at["target_ref"], format!("{name}-3"), "{at}");
+}
+
+#[test]
+fn many_shared_paths_that_only_add_pass() {
+    // 65 files A and B both edit, B on other lines only: every one is
+    // compared, and nothing stops the merge.
+    let w = world(false);
+    let a = w.wc("a");
+    let body: String = (1..=LINES).map(|i| format!("l{i}\n")).collect();
+    for n in 0..65 {
+        fs::write(a.join(format!("f{n}.txt")), &body).unwrap();
+    }
+    w.commit(&a, "base");
+    w.ok(&a, &["land"]);
+    w.ok(&a, &["switch", "-c", "review/a"]);
+    for n in 0..65 {
+        fs::write(a.join(format!("f{n}.txt")), body.replace("l2\n", "a1\n")).unwrap();
+    }
+    w.commit(&a, "A1");
+    w.ok(&a, &["land", "--ref", "review/a"]);
+    let b = w.wc("b");
+    w.ok(&b, &["switch", "review/a"]);
+    w.ok(&b, &["switch", "-c", "review/b"]);
+    for n in 0..65 {
+        let f = b.join(format!("f{n}.txt"));
+        let t = fs::read_to_string(&f).unwrap();
+        fs::write(&f, t + "more\n").unwrap();
+    }
+    w.commit(&b, "B1");
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    w.ok(&a, &["land", "--squash", "--ref", "main", "-m", "A squash"]);
+    assert_ok(&merge(&w, &b, &[]), "merge main");
+    for n in [0, 64] {
+        let t = fs::read_to_string(b.join(format!("f{n}.txt"))).unwrap();
+        assert!(t.contains("a1\n") && t.ends_with("more\n"), "{t}");
+    }
+}
+
 /// Random small histories: a squashed branch A, a branch B stacked on it
 /// that edits and undoes, and sometimes more commits on A after B started.
 /// When `leep merge` lets the merge through without a conflict, its files
@@ -436,8 +616,13 @@ fn random_stacks_lose_nothing_the_check_could_see() {
     w.commit(&root, "base");
     w.ok(&root, &["land"]);
     let (mut passed, mut stopped, mut conflicts) = (0, 0, 0);
-    let (mut unseen, mut needless) = (Vec::new(), Vec::new());
-    for seed in 0..cases {
+    let (mut unseen, mut unjudged) = (Vec::new(), Vec::new());
+    // `LEEP_E2E_STACKED_SEED` runs that one seed, to look at a failure.
+    let seeds: Vec<u64> = match std::env::var("LEEP_E2E_STACKED_SEED") {
+        Ok(v) => vec![v.parse().expect("a seed number")],
+        Err(_) => (0..cases).collect(),
+    };
+    for seed in seeds {
         let mut rng = Rng(seed * 7919 + 17);
         let t = format!("t{seed}");
         let (a, b, check) = (
@@ -497,17 +682,50 @@ fn random_stacks_lose_nothing_the_check_could_see() {
                 if picked && files(&b) != files(&check) {
                     assert!(
                         moved_on,
-                        "seed {seed}: a merge lost a change and was not stopped\n{err}"
+                        "seed {seed}: a merge lost a change and was not stopped\n{err}\n\
+                         merged: {:?}\npicked: {:?}",
+                        files(&b),
+                        files(&check)
                     );
                     unseen.push(seed);
                 }
             }
             Some(5) if err.contains("already holds") || err.contains("cannot be told") => {
                 stopped += 1;
-                // Count the stops where going on would have lost nothing.
+                if !picked {
+                    // B's own commits do not apply cleanly either: nothing
+                    // to hold the stop to.
+                    unjudged.push(seed);
+                    continue;
+                }
+                // A stop must be for something: going on loses a change,
+                // or, where going on conflicts, a path the stop named comes
+                // out clean and wrong.
                 let anyway = w.run(&b, &["merge", &t, "--against-old-base"]);
-                if picked && anyway.status.success() && files(&b) == files(&check) {
-                    needless.push(seed);
+                match anyway.status.code() {
+                    Some(0) => assert_ne!(
+                        files(&b),
+                        files(&check),
+                        "seed {seed}: stopped, but going on loses nothing\n{err}"
+                    ),
+                    Some(5) => {
+                        let named = named_paths(&err);
+                        if named.is_empty() {
+                            unjudged.push(seed);
+                            continue;
+                        }
+                        let read = |wc: &Path, p: &str| fs::read_to_string(wc.join(p)).ok();
+                        assert!(
+                            named.iter().any(|p| {
+                                let got = read(&b, p);
+                                !got.as_deref().is_some_and(|t| t.contains("<<<<<<<"))
+                                    && got != read(&check, p)
+                            }),
+                            "seed {seed}: stopped, going on conflicts, and no named path \
+                             is lost\n{err}"
+                        );
+                    }
+                    other => panic!("seed {seed}: going on exited {other:?}"),
                 }
             }
             Some(5) => conflicts += 1,
@@ -515,12 +733,40 @@ fn random_stacks_lose_nothing_the_check_could_see() {
         }
     }
     eprintln!(
-        "random stacks: {cases} cases, {passed} merged, {stopped} stopped ({} where going \
-         on lost nothing: {needless:?}), {conflicts} conflicted; lost without a conflict \
-         where no tree was equal: {} {unseen:?}",
-        needless.len(),
+        "random stacks: {cases} cases, {passed} merged, {stopped} stopped (each held to a \
+         loss, except {} where B's own commits did not apply or no path was named: \
+         {unjudged:?}), {conflicts} conflicted; lost without a conflict where no tree was \
+         equal: {} {unseen:?}",
+        unjudged.len(),
         unseen.len()
     );
+    assert!(
+        passed > 0 && stopped > 0,
+        "the seeds must give a merge and a stop"
+    );
+}
+
+/// The paths a stop names as lost: after "changed since in N paths: ".
+fn named_paths(err: &str) -> Vec<String> {
+    let Some(at) = err.find("changed since in ") else {
+        return Vec::new();
+    };
+    let rest = &err[at..];
+    let Some(colon) = rest.find(": ") else {
+        return Vec::new();
+    };
+    let list = &rest[colon + 2..];
+    let end = list.find(['.', ';']).map_or(list.len(), |e| {
+        // A path may hold a dot: the list ends at ". " or "; ".
+        list.find(". ").or_else(|| list.find("; ")).unwrap_or(e)
+    });
+    list[..end]
+        .split(" and ")
+        .next()
+        .unwrap_or_default()
+        .split(", ")
+        .map(str::to_string)
+        .collect()
 }
 
 /// `f.txt` and every other file of the working copy, by name.

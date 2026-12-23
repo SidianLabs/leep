@@ -884,7 +884,7 @@ what lands. Before anything is made, it refuses:
 | With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
 | The target has moved, and the two have merged each other, or the branch has more than 64 changesets | 5 | the same; the branch's own changes cannot be told from the target's |
 | The branch was started on a review ref that landed as a squash, and the server counts that squash | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
-| The target holds the branch up to a commit as a squash, and the branch changed back since what that commit brought | 5 | the commands printed: a new ref from the target with the branch's own commits ("A branch stacked on a squashed branch"); `--against-old-base` goes on all the same |
+| The target holds the branch up to a commit as a squash, and a merge against the old base would lose what the branch did since | 5 | the commands printed: a new ref from the target with the branch's own commits ("A branch stacked on a squashed branch"); `--against-old-base` goes on all the same |
 | The branch changes no file, and its head is not in the target's history | 6 | nothing to land (a head in it, as with no commits of its own or a branch behind the target, exits 0: below) |
 
 Then it compares the new changeset with the branch's head, and lands it only
@@ -957,48 +957,64 @@ ref A, and A has since landed as one squash. A merge of `main` into B, or a
 squash of B, that takes the trunk from before A as the base loses, without
 a word, any commit of B that undoes part of A: A's change comes back. That
 is the base whenever the server does not record what the squash holds, or
-does not count it. The safe way on is a new ref from the target holding
-only B's own commits:
+does not count it. Whenever the lower ref has been squashed, the safe way
+on is a new ref from the target holding only B's own commits:
 
 ```sh
-leep switch main && leep switch -c review/b-2
+leep switch -c review/b-2 main
 leep cherry-pick ID               # each of B's own commits, oldest first
 ```
 
-`leep merge REF` and `leep land --squash` look for this before they change
-anything, and stop with exit 5 when it would lose something:
+`leep merge REV` and `leep land --squash` look for this before they change
+anything, and stop with exit 5 when they see it:
 
 - When the server counts what squashes hold and that gives another base
   than the plain one, `leep merge` uses it and is right. `leep land
-  --squash` does not use it, so it refuses, names the squash and says to
-  `leep merge main` first.
+  --squash` works from the plain base, so it refuses: the squash would
+  start from before the squash on the target; `leep merge main` first.
 - Otherwise the client looks for a changeset on the target, since the
-  plain base, whose tree equals that of a commit of B since that base
-  (the base's own tree does not count). Such a pair means the target
-  holds B up to that commit. If B, after it, changed back a line or a
-  file that it brought, the command stops, names up to five such paths
-  and prints the commands above with B's commits filled in. When the
-  equal trees pair up in more than one way it stops too, rather than
-  guess. A branch that only went on adding passes as before.
-- `--against-old-base` goes on all the same, with the old base, and
-  loses what the message names.
+  plain base P, whose tree equals that of a commit C of B since P (P's own
+  tree does not count). Such a pair means the target holds B up to C. Each
+  path P to C changed is then merged here, with the server's own line
+  merge, twice: against P, as the command would, and against C. Where the
+  merge against P is clean and gives another file, or another mode, than
+  the one against C, the command stops and names up to five such paths.
+  A merge against P that conflicts there loses nothing and goes on to the
+  conflict. When the equal trees pair up in more than one way it stops too,
+  rather than guess.
+- The stop prints the commands of the way out, quoted for the shell: a
+  free name for the new ref (`BRANCH-2`, or the next free one), started
+  from the target's ref, or from its id when REV is not a ref, and one
+  `leep cherry-pick` for each of B's commits that is neither in C's history
+  nor on the target. When B holds merges since C it names them and prints
+  no list, since a list would not hold what the merges resolved.
+- Texts are read up to 32 MiB in all, smallest paths first; a path past
+  that is named as not compared, and the command stops for it too.
+- `--against-old-base` goes on all the same, with the old base, and loses
+  what the message names.
 
 The look costs two log requests, three when the target has more than 64
-changesets since the base. When the history since the base is longer than
-it reads (256 changesets on B, 10,000 on the target) or a request fails, it
-prints one warning line and goes on. `leep --json merge-base A B` shows
-what the server knows: `base` counts no squash, `bases` lists the bases
-counting squashes, `squash` is the squash that makes them differ, and
-`squashes_counted` says whether the server counts squashes at all.
+changesets since P. When it finds a pair it reads three diffs (P to C, C to
+B's tip, P to the target's head) and the texts it merges, in batches where
+the server can. When the history since P is longer than it reads (256
+changesets on B, 10,000 on the target) or a request fails, it prints one
+warning line and goes on. `leep --json merge-base A B` shows what the
+server knows: `base` counts no squash, `bases` lists the bases counting
+squashes, `squash` is the squash that makes them differ, and
+`squashes_counted` says whether the server counts squashes at all (an
+older server leaves the three out).
+
+What the look cannot see: when A got more commits after B started on it,
+no tree of B equals the squash's. A merge against P then conflicts where B
+and A's later commits meet, but a commit of B that undoes part of A
+elsewhere can still be lost without a conflict, and nothing warns. Copy
+B's own commits as above.
 
 Whether a squash is recorded shows when it lands: `leep land --squash`
 prints `note: the server does not record what a squash holds` when it is
 not, and such a squash never will be. A recorded squash counts only once
 the operator has run `leep-server index-squash-holds` (OPERATIONS.md,
-"Upgrading", step 6). A land's replay of a stack counts no squash. A merge
-that conflicts instead, as when A got another commit after B started on
-it, loses nothing: the conflict is shown, and resolving it is safe. No
-tree of B equals the squash's then, so the client's look does not see it.
+"Upgrading", step 6). A land's replay of a stack counts no squash.
 
 ### After a switch that failed
 
