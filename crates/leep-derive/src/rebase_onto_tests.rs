@@ -548,3 +548,44 @@ async fn a_pick_of_a_changeset_git_gained_is_left_out_of_the_replay() {
     );
     assert_eq!(r.get_changeset(head).await.unwrap().parents, vec![a]);
 }
+
+/// Git gained a change and its revert; the ref holds a pick of the change
+/// and a member that clashes with git's side. The conflict answer leaves
+/// the skipped pick's change out of `clean`.
+#[tokio::test]
+async fn a_conflict_answer_leaves_out_a_skipped_pick() {
+    let r = repo();
+    let base = commit(
+        &r,
+        &[],
+        &[("f", Some("1\n2\n3\n")), ("g", Some("1\n"))],
+        "base",
+    )
+    .await;
+    r.land(base, "main").await.unwrap();
+    let y = commit(&r, &[base], &[("y", Some("y\n"))], "y").await;
+    let a = commit(&r, &[y], &[("f", Some("A\n2\n3\n"))], "a").await;
+    let u = commit(&r, &[a], &[("f", Some("1\n2\n3\n"))], "revert a").await;
+    let t = commit(&r, &[u], &[("g", Some("H\n"))], "h").await;
+    let leep_core::api::RebaseResponse::Rebased { id: m1 } = r.rebase(a, base).await.unwrap()
+    else {
+        panic!("a copy")
+    };
+    let m2 = commit(&r, &[m1], &[("g", Some("M\n"))], "clash").await;
+    r.land(m2, "main").await.unwrap();
+    let RebaseOntoResponse::Conflicts {
+        conflicts, clean, ..
+    } = r
+        .rebase_onto("main", t, base, Some("mirror"), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected conflicts")
+    };
+    let paths: Vec<String> = conflicts.iter().map(|c| c.path.to_string()).collect();
+    assert_eq!(paths, ["g"]);
+    assert!(
+        !clean.contains_key(&leep_core::RepoPath::new("f").unwrap()),
+        "{clean:?}"
+    );
+}

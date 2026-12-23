@@ -1525,7 +1525,15 @@ when the ref's history has the original, even if the ref reverted it
 since, as git does; to bring the change back then, revert the revert
 (`leep revert R`). When the base's history is too long for the server to
 check, the cherry-pick is not skipped: where the ref still has the
-change, an empty changeset with its message lands. A copy that changes nothing, of a
+change, an empty changeset with its message lands; where the ref reverted
+it, the change comes back; where the ref changed those lines since, it
+conflicts. When what the original was copied from has since been swept
+(its review ref deleted and the retention passed), or the original is a
+copy an older server made, the server reads the base's whole history
+instead, and skips the cherry-pick only when that history is short
+enough. A changeset of the base with the original's author, time and
+message, which every copy keeps, counts as having the change, even one
+only alike. A copy that changes nothing, of a
 changeset whose own copy is already on the ref (what an older `leep sync`
 made of a commit that had landed), is skipped too; so is a cherry-pick
 that comes out empty because the ref already has its change. When a changeset of the stack still
@@ -1536,6 +1544,14 @@ the stack's combined change applied, and asks for one `leep commit` and
 `leep land`, as after a conflict. The server no longer lands such a stack as
 one copy of its top, which carried every member's change, other authors'
 included, under the top's message.
+The clean files a land answers leave out the changes of the changesets it
+skipped. A file the stack edited on top of a skipped change, and every
+path above or below it, is a conflict between the ref's version and the
+stack's own file, every difference marked; without markers when one side
+has no file, and `leep commit` then refuses until `leep resolve FILE`.
+The stack's side of such a conflict still holds the skipped change, marked
+as a difference like the rest: taking the stack's version there brings
+that change back, so keep only the lines your stack meant to change.
 
 `leep search` asked while the server sheds searches (503 with
 `Leep-Refused`) asks again up to 4 times within 30 s, saying so on stderr
