@@ -1115,8 +1115,10 @@ anywhere else that going back would overwrite or remove refuses before
 anything is written, naming the paths and the way past each: a file of
 yours where B has one (an ignored one too, and on a file system that folds
 case, one spelled otherwise): move it out of the folder; an edit of a file
-the stop's base has: `leep restore` it, or commit it and `--abort` names
-the commit. A file you deleted comes back as B has it. An edit of a file
+the stop's base has: move it out of the folder to keep it, or `leep
+restore` it to drop the edit, or, once the stop's conflicts are resolved,
+commit it and `--abort` names the commit. A folder of yours where going
+back writes or removes a file is in the way, too. A file you deleted comes back as B has it. An edit of a file
 that is the same at the stop and on B stays, and so does a new file of
 yours that B lacks. The files are then written as a checkout writes them,
 looking at each again just before it is written or removed: an edit made
@@ -1153,7 +1155,11 @@ while a stop writes its files, the files are a mix: `--continue` refuses
 and names `--abort`, which removes the files the restack added and puts
 the rest back. `--abort` records that it is under way, with what it found,
 in one save before its first write; killed after that, `--continue`,
-`commit` and `status` refuse and `--abort` runs again to the end.
+`commit` and `status` refuse and `--abort` runs again to the end. Run
+again, it looks at the disk anew and names what the earlier run threw away
+and what this run throws away, an edit made since included; a file that
+already holds what B has is taken as written, so it goes on from where the
+first run was cut off without refusing the edits that going back keeps.
 
 **Copies held by no ref.** Changeset gc (ADR 0059, off by default) deletes
 unreferenced changesets stored more than `--changeset-grace` ago (7 days by

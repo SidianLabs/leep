@@ -1292,14 +1292,12 @@ fn abort_keeps_a_file_the_stop_never_wrote() {
     exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
 }
 
-#[test]
-fn an_edit_made_between_the_check_and_the_write_stops_the_abort() {
-    let w = world();
-    let (_, b) = conflicting(&w);
-    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+/// Run `restack --abort` in `b`, and call `meanwhile` once it has looked
+/// at the disk, before it writes. Returns its exit code and stderr.
+fn abort_with(w: &World, b: &Path, meanwhile: impl FnOnce()) -> (Option<i32>, String) {
     let mut child = w
         .leep
-        .cmd(&b)
+        .cmd(b)
         .args(["restack", "--abort"])
         .env("LEEP_DEBUG_RESTACK_WAIT", "abort-checked")
         .stdin(Stdio::piped())
@@ -1317,19 +1315,51 @@ fn an_edit_made_between_the_check_and_the_write_stops_the_abort() {
             break;
         }
     }
-    // b.txt is main's, which the stop did not write: edited now.
-    fs::write(b.join("b.txt"), "edited meanwhile\n").unwrap();
+    meanwhile();
     use std::io::{Read, Write};
     child.stdin.take().unwrap().write_all(b"\n").unwrap();
     err.read_to_string(&mut seen).unwrap();
-    let status = child.wait().unwrap();
-    assert_ne!(status.code(), Some(0), "{seen}");
+    (child.wait().unwrap().code(), seen)
+}
+
+#[test]
+fn an_edit_made_between_the_check_and_the_write_stops_the_abort() {
+    let w = world();
+    let (_, b) = conflicting(&w);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    // b.txt is main's, which the stop did not write: edited now.
+    let (code, seen) = abort_with(&w, &b, || {
+        fs::write(b.join("b.txt"), "edited meanwhile\n").unwrap();
+    });
+    assert_ne!(code, Some(0), "{seen}");
     assert_eq!(
         fs::read_to_string(b.join("b.txt")).unwrap(),
         "edited meanwhile\n",
         "{seen}"
     );
     w.ok(&b, &["restore", "b.txt"]);
+    exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+}
+
+#[test]
+fn a_file_put_in_the_way_after_the_check_is_named_with_a_way_past_it() {
+    let w = world();
+    let (_, b) = conflicting_without_a(&w);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    let (code, seen) = abort_with(&w, &b, || {
+        fs::write(b.join("a.txt"), "the user's a\n").unwrap();
+    });
+    assert_eq!(code, Some(1), "{seen}");
+    assert!(
+        seen.contains("untracked file a.txt would be overwritten") && !seen.contains("--force"),
+        "{seen}"
+    );
+    assert!(seen.contains("move it out"), "{seen}");
+    assert_eq!(
+        fs::read_to_string(b.join("a.txt")).unwrap(),
+        "the user's a\n"
+    );
+    fs::rename(b.join("a.txt"), b.join("../a-moved.txt")).unwrap();
     exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
 }
 
@@ -1443,4 +1473,34 @@ fn where_case_folds_a_users_file_spelled_otherwise_is_kept() {
     );
     fs::remove_file(b.join("A.TXT")).unwrap();
     exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+}
+
+#[test]
+fn abort_finishes_where_the_stop_wrote_what_the_branch_has() {
+    // B1 changes a.txt and line 5 of f.txt; only f.txt conflicts, and
+    // nothing later on B touches a.txt: the stop writes B's a.txt.
+    let w = world();
+    let (_, b) = conflicting_with(&w, &[("a.txt", "b's a\n")]);
+    let (before, tip) = (files(&b), w.head(&b, "@"));
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    assert_eq!(fs::read_to_string(b.join("a.txt")).unwrap(), "b's a\n");
+    let all = exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+    assert!(all.contains("(1 change discarded: f.txt)"), "{all}");
+    assert_eq!(files(&b), before);
+    assert_eq!(w.head(&b, "@"), tip);
+    assert!(w.ok(&b, &["status"]).contains("nothing to commit"));
+}
+
+#[test]
+fn an_abort_run_again_names_an_edit_it_throws_away_since_the_first_run() {
+    // n.txt is the stop's, as B has it, so the first run has nothing to
+    // throw away there; the user edits it before the second run.
+    let w = world();
+    let (_, b) = conflicting_with(&w, &[("n.txt", "n\n")]);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    kill_at(&w, &b, &["restack", "--abort"], "abort-saved");
+    fs::write(b.join("n.txt"), "the user's n\n").unwrap();
+    let all = exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+    assert!(all.contains("(2 changes discarded: f.txt, n.txt)"), "{all}");
+    assert_eq!(fs::read_to_string(b.join("n.txt")).unwrap(), "n\n");
 }

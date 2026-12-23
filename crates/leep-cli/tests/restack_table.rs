@@ -1,0 +1,938 @@
+//! Every combination, for one path `p.txt`, of its content on A's tip (the
+//! branch's base), on the target, on B's first and on B's second commit
+//! (each absent or one of up to four contents, as canonical labels), of
+//! which of B's commits conflicts elsewhere (so the stop is at the first or
+//! the second copy), of an ignore rule for it, and of what the user does at
+//! the stop. Each is run through `--abort`, through `--abort` killed at each
+//! of its points and run again, and through `--continue` the same way,
+//! following each refusal's hint. The restack functions are called in this
+//! process against the in-memory mock server, so the whole table stays fast.
+//!
+//! What must hold for every combination:
+//! - `--abort` finishes, or refuses with a hint that, followed, lets it
+//!   finish; the folder then holds B's tip and the user's own files;
+//! - `--continue` finishes, stops again or refuses with a hint that works,
+//!   and never leaves out a commit of B that it does not name;
+//! - every byte the user wrote is in the folder, in a commit named or
+//!   published, or in a file the output lists as discarded.
+#![cfg(unix)]
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+
+use common::Mock;
+use leep_cli::cache::Cache;
+use leep_cli::commands::commit::{self, CommitArgs};
+use leep_cli::commands::init::{self, InitArgs};
+use leep_cli::commands::resolve::{self, ResolveArgs};
+use leep_cli::commands::restack::{self, test_hook, RestackArgs};
+use leep_cli::commands::Ctx;
+use leep_cli::error::CliError;
+use leep_cli::state::WorkCopy;
+use leep_core::changeset::EXTRA_REBASED_FROM;
+use leep_core::stdout::capture;
+use leep_core::{ChangesetId, FileKind, Hash};
+
+const P: &str = "p.txt";
+const REG: FileKind = FileKind::Regular;
+
+const ABORT_KILLS: &[&str] = &[
+    "abort-saved",
+    "abort-removed",
+    "abort-materialize:p.txt",
+    "abort-materialize:f.txt",
+    "abort-materialized",
+];
+
+const CONTINUE_KILLS: &[&str] = &[
+    "copying",
+    "copied",
+    "stop-journal",
+    "stop-moving:p.txt",
+    "stop-moved",
+    "stop-writing:p.txt",
+    "stop-writing:f.txt",
+    "journal",
+    "created",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Act {
+    Nothing,
+    Edit,
+    Delete,
+    TakeB,
+    Folder,
+    CommitByHand,
+}
+
+const ACTS: [Act; 6] = [
+    Act::Nothing,
+    Act::Edit,
+    Act::Delete,
+    Act::TakeB,
+    Act::Folder,
+    Act::CommitByHand,
+];
+
+/// Each of the four positions absent or a label, labels numbered in the
+/// order they first appear: every way the four can be equal or differ.
+fn tuples() -> Vec<[Option<u8>; 4]> {
+    fn go(at: usize, used: u8, cur: &mut [Option<u8>; 4], out: &mut Vec<[Option<u8>; 4]>) {
+        if at == 4 {
+            out.push(*cur);
+            return;
+        }
+        cur[at] = None;
+        go(at + 1, used, cur, out);
+        for k in 0..=used {
+            cur[at] = Some(k);
+            go(at + 1, used.max(k + 1), cur, out);
+        }
+    }
+    let mut out = Vec::new();
+    go(0, 0, &mut [None; 4], &mut out);
+    out
+}
+
+fn body(v: Option<u8>) -> Option<String> {
+    v.map(|k| format!("content {k}\n"))
+}
+
+/// `f.txt`: ten lines, with lines 2 and 5 as given.
+fn f_txt(l2: &str, l5: &str) -> String {
+    (1..=10)
+        .map(|i| match i {
+            2 => format!("{l2}\n"),
+            5 => format!("{l5}\n"),
+            _ => format!("l{i}\n"),
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    /// `p.txt` on A's tip, the target, B1 and B2.
+    vals: [Option<u8>; 4],
+    /// Which of B's commits conflicts in `f.txt`: 1 or 2.
+    carrier: u8,
+    ignored: bool,
+}
+
+struct World {
+    mock: Mock,
+    cache: tempfile::TempDir,
+    tmp: tempfile::TempDir,
+    b: [ChangesetId; 2],
+}
+
+/// Seed `files` (a `None` body deletes) as a commit on `parent`, on `name`.
+fn seed(
+    mock: &Mock,
+    name: &str,
+    msg: &str,
+    parent: Option<ChangesetId>,
+    files: &[(&str, Option<String>)],
+) -> ChangesetId {
+    let put: Vec<(&str, &str, FileKind)> = files
+        .iter()
+        .filter_map(|(p, b)| b.as_deref().map(|b| (*p, b, REG)))
+        .collect();
+    let del: Vec<&str> = files
+        .iter()
+        .filter(|(_, b)| b.is_none())
+        .map(|(p, _)| *p)
+        .collect();
+    mock.seed_as(name, msg, parent, &put, &del)
+}
+
+/// A1 on O; main squashes it as S and moves on as M (line 5, `p.txt` as the
+/// target has it, and the ignore rule); B1 and B2 on A1. Only paths that
+/// change are written, so a deletion is only of a file that is there.
+fn world(c: Case) -> World {
+    let mock = Mock::start();
+    mock.data.lock().unwrap().land_ids = true;
+    let [a, t, b1, b2] = c.vals.map(body);
+    let mut o = vec![("f.txt", Some(f_txt("l2", "l5")))];
+    if a.is_some() {
+        o.push((P, a.clone()));
+    }
+    let o = seed(&mock, "main", "O", None, &o);
+    let a1 = seed(
+        &mock,
+        "review/a",
+        "A1",
+        Some(o),
+        &[("f.txt", Some(f_txt("a1", "l5")))],
+    );
+    let s = seed(
+        &mock,
+        "main",
+        "A squash",
+        Some(o),
+        &[("f.txt", Some(f_txt("a1", "l5")))],
+    );
+    let mut m = vec![("f.txt", Some(f_txt("a1", "m5")))];
+    if t != a {
+        m.push((P, t.clone()));
+    }
+    if c.ignored {
+        m.push((".gitignore", Some(format!("{P}\n"))));
+    }
+    seed(&mock, "main", "M", Some(s), &m);
+    let mut f1 = vec![("h.txt", Some("h1\n".to_string()))];
+    if b1 != a {
+        f1.push((P, b1.clone()));
+    }
+    if c.carrier == 1 {
+        f1.push(("f.txt", Some(f_txt("a1", "b5"))));
+    }
+    let b1_id = seed(&mock, "review/b", "B1", Some(a1), &f1);
+    let mut f2 = vec![("g.txt", Some("g2\n".to_string()))];
+    if b2 != b1 {
+        f2.push((P, b2.clone()));
+    }
+    if c.carrier == 2 {
+        f2.push(("f.txt", Some(f_txt("a1", "b5"))));
+    }
+    let b2_id = seed(&mock, "review/b", "B2", Some(b1_id), &f2);
+    World {
+        mock,
+        cache: tempfile::tempdir().unwrap(),
+        tmp: tempfile::tempdir().unwrap(),
+        b: [b1_id, b2_id],
+    }
+}
+
+fn args(abort: bool, go_on: bool) -> RestackArgs {
+    RestackArgs {
+        onto: None,
+        name: None,
+        after: None,
+        force: false,
+        dry_run: false,
+        go_on,
+        abort,
+    }
+}
+
+fn open(w: &World, dir: &Path) -> Ctx {
+    Ctx {
+        wc: WorkCopy::open(dir).unwrap(),
+        client: leep_cli::client::Client::new(&w.mock.url),
+        cache: Cache::new(w.cache.path()),
+        json: true,
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&src, &dst);
+        } else {
+            fs::copy(&src, &dst).unwrap();
+        }
+    }
+}
+
+/// Every file below `dir` but `.leep`, by path relative to it.
+fn walk(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd {
+            let e = e.unwrap();
+            let p = e.path();
+            let rel = p.strip_prefix(dir).unwrap().to_string_lossy().into_owned();
+            if rel == ".leep" {
+                continue;
+            }
+            if e.file_type().unwrap().is_dir() {
+                todo.push(p);
+            } else {
+                out.insert(rel, fs::read(&p).unwrap());
+            }
+        }
+    }
+    out
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The JSON document a run printed (the last, if more).
+fn doc(out: &str) -> serde_json::Value {
+    let mut last = serde_json::Value::Null;
+    for v in serde_json::Deserializer::from_str(out).into_iter::<serde_json::Value>() {
+        last = v.unwrap_or_else(|e| panic!("bad json {e}: {out}"));
+    }
+    last
+}
+
+enum Ran {
+    Done(i32, serde_json::Value),
+    Refused(CliError),
+    Killed,
+}
+
+/// Run restack with `a`, killed at `kill` if it gets there.
+fn run(ctx: &mut Ctx, a: &RestackArgs, kill: Option<&str>) -> Ran {
+    test_hook::kill_at(kill);
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        capture::output(|| restack::run(ctx, a))
+    }));
+    test_hook::kill_at(None);
+    match r {
+        Err(p) => {
+            assert_eq!(
+                p.downcast_ref::<&str>().copied(),
+                Some(test_hook::KILLED),
+                "a panic that is not the test's kill"
+            );
+            Ran::Killed
+        }
+        Ok((Ok(code), out)) => Ran::Done(code, doc(&out)),
+        Ok((Err(e), _)) if e.exit_code() == 5 => Ran::Done(5, serde_json::Value::Null),
+        Ok((Err(e), _)) => Ran::Refused(e),
+    }
+}
+
+/// One run of a case from the stop: the folder, what the user wrote, where
+/// they put files the hints said to move, and the commits named.
+struct Run<'a> {
+    w: &'a World,
+    dir: PathBuf,
+    aside: PathBuf,
+    ctx: Ctx,
+    /// Bytes only the user wrote, and the path they wrote them at.
+    mine: Vec<(String, Vec<u8>)>,
+    /// Files the user wrote with B's content: theirs where they stay.
+    took: Vec<(String, Vec<u8>)>,
+    serial: usize,
+    what: String,
+}
+
+impl Run<'_> {
+    fn reopen(&mut self) {
+        self.ctx = open(self.w, &self.dir);
+    }
+
+    fn write(&mut self, path: &str, tag: &str) {
+        self.serial += 1;
+        let bytes = format!("the user's {tag} {}\n", self.serial).into_bytes();
+        let abs = self.dir.join(path);
+        if let Some(d) = abs.parent() {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(&abs, &bytes).unwrap();
+        // What the user wrote there before, they replaced themselves.
+        self.mine.retain(|(p, _)| p != path);
+        self.mine.push((path.to_string(), bytes));
+    }
+
+    fn commit(&mut self) -> Result<(), CliError> {
+        let a = CommitArgs {
+            message: vec!["by hand".into()],
+            ..Default::default()
+        };
+        capture::output(|| commit::run(&mut self.ctx, &a))
+            .0
+            .map(|_| ())
+    }
+
+    /// Resolve every conflict with the user's own bytes.
+    fn resolve_all(&mut self) {
+        let st = &self.ctx.wc.state;
+        let paths: Vec<String> = st
+            .conflicts
+            .iter()
+            .chain(&st.unresolved)
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        for p in &paths {
+            if self.dir.join(p).is_dir() {
+                self.move_out(p);
+            }
+            self.write(p, "resolution");
+        }
+        let a = ResolveArgs {
+            paths,
+            force: false,
+            ours: false,
+            theirs: false,
+        };
+        let r = capture::output(|| resolve::run(&mut self.ctx, &a)).0;
+        r.unwrap_or_else(|e| panic!("{}: resolve: {e}", self.what));
+    }
+
+    fn move_out(&mut self, path: &str) {
+        self.serial += 1;
+        let to = self.aside.join(self.serial.to_string()).join(path);
+        let from = self.dir.join(path);
+        fs::create_dir_all(to.parent().unwrap()).unwrap();
+        fs::rename(&from, &to).unwrap_or_else(|e| panic!("{}: move {path}: {e}", self.what));
+    }
+
+    /// A file the hint says to move out or restore: an untracked one is
+    /// moved out; a tracked one is copied aside, then put back as recorded
+    /// (`leep restore`, which works from the current directory).
+    fn set_aside(&mut self, p: &str) {
+        let rec = self.ctx.wc.state.files.get(p).map(|f| f.content);
+        let Some(h) = rec else {
+            if self.dir.join(p).exists() {
+                self.move_out(p);
+            }
+            return;
+        };
+        if self.dir.join(p).is_dir() {
+            self.move_out(p);
+        } else if self.dir.join(p).is_file() {
+            self.serial += 1;
+            let to = self.aside.join(self.serial.to_string()).join(p);
+            fs::create_dir_all(to.parent().unwrap()).unwrap();
+            fs::copy(self.dir.join(p), to).unwrap();
+        }
+        let blob = self.w.mock.data.lock().unwrap().blobs[&h].clone();
+        fs::write(self.dir.join(p), blob).unwrap();
+    }
+
+    /// Move `p` out of the folder, whatever it is, if it is there.
+    fn set_aside_whole(&mut self, p: &str) {
+        if fs::symlink_metadata(self.dir.join(p)).is_ok() {
+            self.move_out(p);
+        }
+    }
+
+    /// Follow a refusal's hint. False when it names no way this test knows.
+    fn follow(&mut self, e: &CliError) -> bool {
+        let (msg, hint) = (e.message().to_string(), e.hint().unwrap_or("").to_string());
+        let mut moved = false;
+        for part in hint.split("; ") {
+            if let Some(rest) = part.strip_prefix("move ") {
+                if let Some((paths, _)) = rest.split_once(" out of the folder") {
+                    for p in paths.split(' ') {
+                        self.set_aside_whole(p);
+                    }
+                    moved = true;
+                }
+            }
+        }
+        if moved {
+            return true;
+        }
+        if let Some(rest) = msg.strip_prefix("untracked file ") {
+            if let Some((p, _)) = rest.split_once(" would be overwritten") {
+                if hint.contains("move it out") {
+                    self.move_out(p);
+                    return true;
+                }
+            }
+        }
+        // Files the stop did not touch: moved out, so the mock server never
+        // rebases onto a tree with a file and a folder at one path (a real
+        // server stops on that). Commits by hand have their own act.
+        if hint.contains("move them out of the folder") {
+            if let Some((paths, _)) = msg.split_once(" changed, but neither") {
+                for p in paths.split(", ") {
+                    self.set_aside(p);
+                }
+                return true;
+            }
+        }
+        if hint.contains("`leep commit` it") || hint.contains("`leep commit` them") {
+            self.commit()
+                .unwrap_or_else(|c| panic!("{}: following {hint:?}: commit: {c}", self.what));
+            return true;
+        }
+        hint.contains("`leep restack --abort` again")
+            || hint.contains("runs it again")
+            || hint.contains("run it again")
+    }
+
+    fn mine_found(&self, path: &str, bytes: &[u8], named: &[ChangesetId], gone: &[String]) -> bool {
+        let here = walk(&self.dir)
+            .values()
+            .chain(walk(&self.aside).values())
+            .any(|b| contains(b, bytes));
+        here || gone.iter().any(|g| g == path) || named.iter().any(|c| self.holds(*c, bytes))
+    }
+
+    /// Whether `id` or one of its parents up to main's head holds `bytes`.
+    fn holds(&self, id: ChangesetId, bytes: &[u8]) -> bool {
+        let d = self.w.mock.data.lock().unwrap();
+        let main = d.refs["main"];
+        let mut todo = vec![id];
+        let mut seen = BTreeSet::new();
+        while let Some(c) = todo.pop() {
+            if c == main || !seen.insert(c) {
+                continue;
+            }
+            let Some(cs) = d.changesets.get(&c) else {
+                continue;
+            };
+            for ch in cs.changes.values() {
+                if let leep_core::FileChange::Modify { content, .. } = ch {
+                    if d.blobs.get(content).is_some_and(|b| contains(b, bytes)) {
+                        return true;
+                    }
+                }
+            }
+            todo.extend(cs.parents.iter().copied());
+        }
+        false
+    }
+
+    /// The files of `id`, by path.
+    fn files_of(&self, id: ChangesetId) -> BTreeMap<String, Hash> {
+        self.ctx
+            .client
+            .files(&id, "")
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|f| (f.path.to_string(), f.content))
+            .collect()
+    }
+
+    /// The folder holds `tip`'s files, and what else is there is the user's.
+    fn check_folder(&self, tip: ChangesetId, may_lack: Option<&str>) {
+        let disk = walk(&self.dir);
+        let is_mine = |b: &[u8]| self.mine.iter().any(|(_, m)| contains(b, m));
+        for (p, h) in self.files_of(tip) {
+            match disk.get(&p) {
+                Some(b) if Hash::of_blob(b) == h || is_mine(b) => {}
+                None if may_lack == Some(p.as_str()) => {}
+                None if disk.keys().any(|k| k.starts_with(&format!("{p}/"))) => {}
+                other => panic!(
+                    "{}: {p} is {:?}, not as {tip} has it",
+                    self.what,
+                    other.map(|b| String::from_utf8_lossy(b).into_owned())
+                ),
+            }
+        }
+        let theirs = self.files_of(tip);
+        for (p, b) in &disk {
+            let took = self.took.iter().any(|(t, tb)| t == p && tb == b);
+            assert!(
+                theirs.contains_key(p) || is_mine(b) || took,
+                "{}: {p} is left, neither {tip}'s nor the user's: {:?}",
+                self.what,
+                String::from_utf8_lossy(b)
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct Count {
+    setups: usize,
+    stops: usize,
+    aborts: usize,
+    abort_kills: usize,
+    continues: usize,
+    continue_kills: usize,
+    refusals_followed: usize,
+    finished: usize,
+    stopped_again: usize,
+}
+
+#[test]
+fn every_combination_at_a_stop_keeps_the_users_work() {
+    // The test's kills are panics; keep their noise out of the output.
+    let quiet = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.payload().downcast_ref::<&str>().copied() != Some(test_hook::KILLED) {
+            quiet(info);
+        }
+    }));
+    let mut cases = Vec::new();
+    for vals in tuples() {
+        for carrier in [1, 2] {
+            for ignored in [false, true] {
+                cases.push(Case {
+                    vals,
+                    carrier,
+                    ignored,
+                });
+            }
+        }
+    }
+    // The hooks and the capture are per thread, so the cases spread over
+    // threads; each has its own server.
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let counts: Vec<Count> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..threads)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut n = Count::default();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(c) = cases.get(i) else { break n };
+                        one_case(*c, &mut n);
+                    }
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut n = Count::default();
+    for c in counts {
+        n.setups += c.setups;
+        n.stops += c.stops;
+        n.aborts += c.aborts;
+        n.abort_kills += c.abort_kills;
+        n.continues += c.continues;
+        n.continue_kills += c.continue_kills;
+        n.refusals_followed += c.refusals_followed;
+        n.finished += c.finished;
+        n.stopped_again += c.stopped_again;
+    }
+    println!(
+        "restack table: {} setups, {} stopped; {} aborts ({} killed and run again), {} \
+         continues ({} killed), {} refusals followed, {} finished, {} stopped again",
+        n.setups,
+        n.stops,
+        n.aborts,
+        n.abort_kills,
+        n.continues,
+        n.continue_kills,
+        n.refusals_followed,
+        n.finished,
+        n.stopped_again
+    );
+    assert!(n.stops > 100 && n.abort_kills > 0 && n.continue_kills > 0);
+}
+
+fn one_case(c: Case, n: &mut Count) {
+    let w = world(c);
+    n.setups += 1;
+    let stop = w.tmp.path().join("stop");
+    let init = InitArgs {
+        target_ref: "review/b".into(),
+        prefixes: vec![],
+        dir: Some(stop.clone()),
+    };
+    let cache = Cache::new(w.cache.path());
+    let made = capture::output(|| init::run(&init, &w.mock.url, None, false, cache, false));
+    let (mut ctx, _) = made.0.unwrap();
+    ctx.json = true;
+    match run(&mut ctx, &args(false, false), None) {
+        Ran::Done(5, _) => {}
+        Ran::Done(code, d) => panic!("{c:?}: restack ended {code} without a stop: {d}"),
+        Ran::Refused(e) => panic!("{c:?}: restack refused: {e}"),
+        Ran::Killed => unreachable!(),
+    }
+    n.stops += 1;
+    let refs = w.mock.data.lock().unwrap().refs.clone();
+    let at_stop = fs::read(stop.join(P)).ok();
+    let b2 = body(c.vals[3]);
+    let mut k = 0;
+    for act in ACTS {
+        let skip = match act {
+            Act::Delete => at_stop.is_none(),
+            Act::TakeB => at_stop.as_deref() == b2.as_deref().map(str::as_bytes),
+            _ => false,
+        };
+        if skip {
+            continue;
+        }
+        let kills = std::iter::once(None).chain(ABORT_KILLS.iter().map(|k| Some(*k)));
+        for kill in kills {
+            k += 1;
+            let what = format!("{c:?} {act:?} abort kill {kill:?}");
+            if !wanted(&what) {
+                continue;
+            }
+            w.mock.data.lock().unwrap().refs = refs.clone();
+            let mut r = start(&w, &stop, k, act, c, &what);
+            abort_and_check(&mut r, kill, act, &at_stop, b2.as_deref(), n);
+        }
+        let kills = std::iter::once(None).chain(CONTINUE_KILLS.iter().map(|k| Some(*k)));
+        for kill in kills {
+            k += 1;
+            let what = format!("{c:?} {act:?} continue kill {kill:?}");
+            if !wanted(&what) {
+                continue;
+            }
+            w.mock.data.lock().unwrap().refs = refs.clone();
+            let mut r = start(&w, &stop, k, act, c, &what);
+            continue_and_check(&mut r, kill, act, &at_stop, b2.as_deref(), n);
+        }
+    }
+}
+
+/// `RESTACK_TABLE_ONLY=TEXT` runs only the runs whose description holds it,
+/// and says what each step did.
+fn wanted(what: &str) -> bool {
+    std::env::var("RESTACK_TABLE_ONLY").map_or(true, |o| what.contains(&o))
+}
+
+fn trace(r: &Run, step: &str) {
+    if std::env::var("RESTACK_TABLE_ONLY").is_ok() {
+        let st = &r.ctx.wc.state;
+        eprintln!(
+            "{}: {step}\n  disk {:?}\n  conflicts {:?} unresolved {:?} pick {:?} restack {:?}",
+            r.what,
+            walk(&r.dir)
+                .into_iter()
+                .map(|(p, b)| (p, String::from_utf8_lossy(&b).into_owned()))
+                .collect::<Vec<_>>(),
+            st.conflicts,
+            st.unresolved,
+            st.pick_in_progress.as_ref().map(|p| p.from),
+            st.restack
+                .as_ref()
+                .map(|j| (&j.left, &j.copied, &j.stop_paths, &j.aborting)),
+        );
+    }
+}
+
+/// A copy of the stopped folder, with the user's act done.
+fn start<'a>(w: &'a World, stop: &Path, k: usize, act: Act, c: Case, what: &str) -> Run<'a> {
+    let dir = w.tmp.path().join(format!("run{k}"));
+    copy_dir(stop, &dir);
+    let mut r = Run {
+        w,
+        aside: w.tmp.path().join(format!("aside{k}")),
+        ctx: open(w, &dir),
+        dir,
+        mine: Vec::new(),
+        took: Vec::new(),
+        serial: 0,
+        what: what.to_string(),
+    };
+    match act {
+        Act::Nothing => {}
+        Act::Edit => r.write(P, "edit"),
+        Act::Delete => fs::remove_file(r.dir.join(P)).unwrap(),
+        Act::TakeB => match body(c.vals[3]) {
+            Some(b) => {
+                fs::write(r.dir.join(P), &b).unwrap();
+                r.took.push((P.to_string(), b.into_bytes()));
+            }
+            None => fs::remove_file(r.dir.join(P)).unwrap(),
+        },
+        Act::Folder => {
+            let _ = fs::remove_file(r.dir.join(P));
+            r.write(&format!("{P}/inner.txt"), "folder");
+        }
+        Act::CommitByHand => {
+            r.resolve_all();
+            r.write(P, "commit");
+            r.commit()
+                .unwrap_or_else(|e| panic!("{what}: commit by hand: {e} ({:?})", e.hint()));
+        }
+    }
+    r
+}
+
+/// The killed run first, if any, then `--abort` until it finishes,
+/// following each refusal's hint; then the checks.
+fn abort_and_check(
+    r: &mut Run,
+    kill: Option<&str>,
+    act: Act,
+    at_stop: &Option<Vec<u8>>,
+    b2: Option<&str>,
+    n: &mut Count,
+) {
+    n.aborts += 1;
+    if kill.is_some() {
+        match run(&mut r.ctx, &args(true, false), kill) {
+            Ran::Killed => n.abort_kills += 1,
+            Ran::Refused(e) => {
+                assert!(
+                    r.follow(&e),
+                    "{}: refused with no way past: {e} ({:?})",
+                    r.what,
+                    e.hint()
+                );
+                n.refusals_followed += 1;
+            }
+            Ran::Done(..) => return,
+        }
+        r.reopen();
+    }
+    let d = finish_abort(r, n);
+    let w = r.w;
+    let tip = w.b[1];
+    // A deletion of a file the stop and B have alike may stay.
+    let may_lack = (act == Act::Delete && at_stop.as_deref() == b2.map(str::as_bytes)).then_some(P);
+    r.check_folder(tip, may_lack);
+    check_mine(r, &d, &[]);
+}
+
+/// `--abort` until it finishes, following hints. Its document.
+fn finish_abort(r: &mut Run, n: &mut Count) -> serde_json::Value {
+    for _ in 0..6 {
+        match run(&mut r.ctx, &args(true, false), None) {
+            Ran::Done(0, d) => {
+                assert!(r.ctx.wc.state.restack.is_none(), "{}", r.what);
+                assert_eq!(r.ctx.wc.config.target_ref, "review/b", "{}", r.what);
+                assert_eq!(r.ctx.wc.state.base, Some(r.w.b[1]), "{}", r.what);
+                return d;
+            }
+            Ran::Done(code, d) => panic!("{}: --abort ended {code}: {d}", r.what),
+            Ran::Refused(e) => {
+                assert!(
+                    r.follow(&e),
+                    "{}: --abort refused with no way past: {e} ({:?})",
+                    r.what,
+                    e.hint()
+                );
+                n.refusals_followed += 1;
+                r.reopen();
+            }
+            Ran::Killed => unreachable!(),
+        }
+    }
+    panic!("{}: --abort never finished", r.what);
+}
+
+/// Every byte the user wrote is in the folder, set aside as a hint said, in
+/// a commit named or published, or at a path listed as discarded.
+fn check_mine(r: &Run, d: &serde_json::Value, published: &[ChangesetId]) {
+    let ids = |v: &serde_json::Value| -> Vec<ChangesetId> {
+        match v {
+            serde_json::Value::Array(a) => {
+                a.iter().filter_map(|x| x.as_str()?.parse().ok()).collect()
+            }
+            serde_json::Value::String(s) => s.parse().ok().into_iter().collect(),
+            _ => Vec::new(),
+        }
+    };
+    let mut named = ids(&d["kept"]);
+    named.extend(ids(&d["kept_tip"]));
+    named.extend_from_slice(published);
+    let gone: Vec<String> = d["discarded_paths"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (path, bytes) in &r.mine {
+        assert!(
+            r.mine_found(path, bytes, &named, &gone),
+            "{}: the user's {:?} at {path} is lost (named {named:?}, discarded {gone:?})",
+            r.what,
+            String::from_utf8_lossy(bytes)
+        );
+    }
+}
+
+/// The killed run first, if any, then `--continue` until it finishes,
+/// resolving each new stop with the user's bytes and following each
+/// refusal's hint (an abort it names is run and checked as above).
+fn continue_and_check(
+    r: &mut Run,
+    kill: Option<&str>,
+    act: Act,
+    at_stop: &Option<Vec<u8>>,
+    b2: Option<&str>,
+    n: &mut Count,
+) {
+    n.continues += 1;
+    let mut kill = kill;
+    for _ in 0..10 {
+        trace(r, "before --continue");
+        let ran = run(&mut r.ctx, &args(false, true), kill.take());
+        if let Ran::Refused(e) = &ran {
+            trace(r, &format!("refused: {e} ({:?})", e.hint()));
+        }
+        match ran {
+            Ran::Killed => {
+                n.continue_kills += 1;
+                r.reopen();
+            }
+            Ran::Done(0, d) => {
+                n.finished += 1;
+                check_published(r, &d);
+                return;
+            }
+            Ran::Done(5, _) => {
+                n.stopped_again += 1;
+                r.reopen();
+                r.resolve_all();
+            }
+            Ran::Done(code, d) => panic!("{}: --continue ended {code}: {d}", r.what),
+            Ran::Refused(e) => {
+                let hint = e.hint().unwrap_or("").to_string();
+                if hint.contains("`leep restack --abort`") && !hint.contains("`leep commit`") {
+                    // A cut-off abort, or a stop it cannot go on from: the
+                    // abort it names, checked as above.
+                    let d = finish_abort(r, n);
+                    let lack = act == Act::Delete && at_stop.as_deref() == b2.map(str::as_bytes);
+                    r.check_folder(r.w.b[1], lack.then_some(P));
+                    check_mine(r, &d, &[]);
+                    return;
+                }
+                assert!(
+                    r.follow(&e),
+                    "{}: --continue refused with no way past: {e} ({hint:?})",
+                    r.what
+                );
+                n.refusals_followed += 1;
+                r.reopen();
+            }
+        }
+    }
+    panic!("{}: --continue never finished", r.what);
+}
+
+/// A finished restack: the new ref is the folder's base, each of B's
+/// commits is copied or named, and the user's bytes are kept.
+fn check_published(r: &Run, d: &serde_json::Value) {
+    let name = d["name"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{}: no name in {d}", r.what));
+    let tip = r.w.mock.data.lock().unwrap().refs.get(name).copied();
+    let tip = tip.unwrap_or_else(|| panic!("{}: {name} was not made: {d}", r.what));
+    assert_eq!(r.ctx.wc.state.base, Some(tip), "{}", r.what);
+    assert!(r.ctx.wc.state.restack.is_none(), "{}", r.what);
+    let from: BTreeSet<String> = {
+        let data = r.w.mock.data.lock().unwrap();
+        let mut out = BTreeSet::new();
+        let mut c = Some(tip);
+        while let Some(id) = c {
+            if Some(&id) == data.refs.get("main") {
+                break;
+            }
+            let Some(cs) = data.changesets.get(&id) else {
+                break;
+            };
+            if let Some(f) = cs.extra.get(EXTRA_REBASED_FROM) {
+                out.insert(f.clone());
+            }
+            c = cs.parents.first().copied();
+        }
+        out
+    };
+    let notes = d["left_out"].to_string();
+    for b in r.w.b {
+        let short = &b.to_string()[..12];
+        assert!(
+            from.contains(&b.to_string()) || notes.contains(short),
+            "{}: {b} is neither copied nor named: {d}",
+            r.what
+        );
+    }
+    r.check_folder(tip, None);
+    check_mine(r, d, &[tip]);
+}

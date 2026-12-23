@@ -416,7 +416,12 @@ fn precheck(
             plan.want.contains_key(*p) && fs::symlink_metadata(&abs).is_ok_and(|md| md.is_dir());
         if emptied {
             if let Some(left) = first_file_left(&abs, p, todo, plan) {
-                return Err(CliError::user(format!("{p} is a directory, and {left}")));
+                return Err(
+                    CliError::user(format!("{p} is a directory, and {left}")).with_hint(format!(
+                        "move {p} out of the folder, then run the command again; nothing \
+                         was written"
+                    )),
+                );
             }
         }
         // A file this change keeps (an ignored one, say) where a directory
@@ -434,9 +439,14 @@ fn precheck(
                     } else {
                         "a file"
                     };
-                    return Err(CliError::user(format!(
-                        "{p}: {anc} is {what}, not a directory"
-                    )));
+                    return Err(
+                        CliError::user(format!("{p}: {anc} is {what}, not a directory")).with_hint(
+                            format!(
+                        "move {anc} out of the folder, then run the command again; nothing \
+                         was written"
+                    ),
+                        ),
+                    );
                 }
                 at += i + 1;
             }
@@ -448,17 +458,26 @@ fn precheck(
                     ctx.cache.fetch(&ctx.client, content)?;
                 }
                 if free {
-                    check_not_in_the_way(&abs, p, content)?;
+                    check_not_in_the_way(&abs, p, content).map_err(|e| in_the_way(e, p))?;
                 }
             }
             Some(w @ Want::Text { .. }) if free => {
-                check_not_in_the_way(&abs, p, &w.hash())?;
+                check_not_in_the_way(&abs, p, &w.hash()).map_err(|e| in_the_way(e, p))?;
             }
             Some(Want::Text { .. }) => {}
             None => {}
         }
     }
     Ok(())
+}
+
+/// A file of the user's where this change writes one: the commands that
+/// overlay have no `--force` for it, so the way past is to move it.
+fn in_the_way(e: CliError, p: &str) -> CliError {
+    e.map_message(|m| m.replace(" (use --force)", ""))
+        .with_hint(format!(
+            "move {p} out of the folder, then run the command again; nothing was written"
+        ))
 }
 
 /// Make the disk match `plan.want`, and record `plan.new_base` and its files
