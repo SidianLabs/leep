@@ -1639,18 +1639,33 @@ server), and once more just before it is written:
 - Changed after `checkout`, `switch`, `sync` without local changes, `init`
   or `clone` began writing: the edited file is left as it is and the
   checkout stops, saying how many files it wrote. The working copy is part
-  way to the target and commands refuse until that checkout is finished:
-  copy your edit elsewhere, run `leep checkout --force ID`, then put the
-  edit back.
+  way to the target and commands refuse until that checkout is finished,
+  `commit` and `stash` included. `leep checkout --force ID` finishes it, and
+  overwrites every file that differs from `ID`, so the error names every
+  file that holds neither what it held before nor what the checkout writes:
+  copy those elsewhere, run it, then put them back. A checkout run again
+  without `--force` refuses the same way, with the same list.
 - Changed after `merge`, `rebase`, `cherry-pick`, `revert`, `stash apply`,
-  `sync` carrying local changes, `land` or `apply` began writing: what the
-  command wrote is put back, your edit is kept, and you can run it again.
+  `sync` carrying local changes, `land` (the local rebase of a stack that
+  conflicts) or `apply` began writing: what the command wrote is put back,
+  your edit is kept, and you can run it again. A file it wrote and you
+  changed again afterwards is not put back: it is left as you made it, and
+  named, and what it held before the command (perhaps your own uncommitted
+  work) is saved in `.leep/saved/SECONDS-PID/`, which the error names.
 
-`--force` discards edits, so it does not check. What is left: an edit made
+Where the file system ignores case (macOS and Windows by default), a
+command that writes `A.txt` also makes `a.txt` exist; that is its own
+write, not an edit, so it does not stop for it, while an edit made to that
+file afterwards still stops it. `--force` discards edits, so it does not
+check. What is left: an edit made
 in the instant between a file's last check and its rename is still
 overwritten, and an edit that keeps a file's size and modification time
 (possible on file systems with coarse timestamps, within the same tick) is
 not seen. `restore` writes the files you name without these checks.
+A writing command clears `.leep/tmp` when it starts, which is safe because
+the working copy lock keeps two from writing at once; where locks do not
+work (some network file systems), two writing commands run together can
+make one of them fail.
 
 An `init` or `clone` killed after it made `.leep` but before it wrote any
 file leaves a working copy with nothing checked out: `status` says "no base

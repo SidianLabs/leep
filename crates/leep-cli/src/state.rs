@@ -552,7 +552,7 @@ impl WorkCopy {
             format!(
                 "nothing is checked out there yet, as when a `leep init` or `leep clone` \
                  stopped before writing any file; `leep sync` in {at} checks out the head \
-                 of {}",
+                 of {}, if it has one",
                 self.config.target_ref
             )
         })

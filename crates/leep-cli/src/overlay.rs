@@ -18,10 +18,10 @@ use crate::commands::Ctx;
 use crate::error::{CliError, Result};
 use crate::fmt::one_line;
 use crate::markers::{relabel, Labels};
-use crate::materialize::Expect;
 use crate::materialize::{
     check_not_in_the_way, clear_tmp, list_files, remove_file, tmp_dir, write_file, Stats,
 };
+use crate::materialize::{Expect, OwnWrites};
 use crate::state::{
     ConflictSide, ConflictSides, FileState, MergeState, Overlaying, PickState, SideFile,
 };
@@ -146,6 +146,12 @@ pub fn plan(ctx: &Ctx, change: ChangesetId, onto: ChangesetId, labels: &Labels) 
     }
 }
 
+/// The kind of a conflict's marker file: the side kept on disk (`mine`)
+/// decides, else the other side, else a plain file.
+pub(crate) fn marker_kind(mine: Option<&FileInfo>, other: Option<&FileInfo>) -> FileKind {
+    mine.or(other).map_or(FileKind::Regular, |i| i.kind)
+}
+
 /// The disk state for a conflicted server answer: `clean` changes on top of
 /// `onto`'s files, marker text where the server has one, and for a conflict
 /// with no text merge the side `keep` names. `sync` and `stash apply` use it,
@@ -206,10 +212,7 @@ pub fn plan_conflicts(
         };
         match (&c.merged_with_markers, mine) {
             (Some(text), mine) => {
-                let kind = mine
-                    .as_ref()
-                    .or(other.as_ref())
-                    .map_or(FileKind::Regular, |i| i.kind);
+                let kind = marker_kind(mine.as_ref(), other.as_ref());
                 want.insert(
                     path.clone(),
                     Want::Text {
@@ -240,10 +243,23 @@ pub fn plan_conflicts(
     })
 }
 
-/// What a file undone by the journal looked like before it was changed.
+/// What a file undone by the journal looked like before it was changed,
+/// and what the command left there (`None` while not yet done; `Some(None)`
+/// removed), so a file changed again after that is not put back over.
 struct Undo {
     path: String,
     prev: Option<(Vec<u8>, FileKind)>,
+    wrote: Option<Option<Hash>>,
+}
+
+/// What a rollback could not do: paths it failed to put back, and paths
+/// changed again after the command wrote them, left as they are, with the
+/// folder their earlier content was saved in.
+#[derive(Default)]
+struct NotPutBack {
+    failed: Vec<String>,
+    kept: Vec<String>,
+    saved_in: Option<std::path::PathBuf>,
 }
 
 /// What stays in the directory `abs` (walked without following links):
@@ -440,11 +456,15 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan, seen: Option<&Status>) -> Result<Stats>
     let mut journal: Vec<Undo> = Vec::new();
     let mut stats = Stats::default();
     let mut written: HashSet<&str> = HashSet::new();
+    let mut own = OwnWrites::new(&ctx.wc.root);
     let outcome = (|| -> Result<()> {
         for p in &todo {
             let abs = ctx.wc.abs_for_write(p)?;
             crate::materialize::test_hook::before_write(p);
-            if expect.get(p.as_str()).is_some_and(|e| !e.holds(&ctx.wc, p)) {
+            if expect
+                .get(p.as_str())
+                .is_some_and(|e| !e.holds(&ctx.wc, p) && !own.explains(&ctx.wc, p))
+            {
                 return Err(edited_while_writing(p));
             }
             let prev = match fs::symlink_metadata(&abs) {
@@ -457,6 +477,7 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan, seen: Option<&Status>) -> Result<Stats>
             journal.push(Undo {
                 path: p.to_string(),
                 prev,
+                wrote: None,
             });
             match plan.want.get(*p) {
                 Some(Want::File { content, kind, .. }) => {
@@ -477,6 +498,11 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan, seen: Option<&Status>) -> Result<Stats>
                         stats.removed += 1;
                     }
                 }
+            }
+            let left = plan.want.get(*p).map(Want::hash);
+            own.wrote(p, left);
+            if let Some(u) = journal.last_mut() {
+                u.wrote = Some(left);
             }
         }
         Ok(())
@@ -525,27 +551,19 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan, seen: Option<&Status>) -> Result<Stats>
     });
     if let Err(e) = outcome {
         ctx.wc.state = before;
-        let failed = rollback(ctx, journal);
+        let left = rollback(ctx, journal);
         if !todo.is_empty() {
             // Clear the record of the write, unless a file could not be put
             // back: then it stays a mix, and commands keep refusing.
-            if !failed.is_empty() {
+            if !left.failed.is_empty() {
                 ctx.wc.state.overlaying = Some(Overlaying {
                     base: ctx.wc.state.base,
-                    paths: failed.clone(),
+                    paths: left.failed.clone(),
                 });
             }
             let _ = ctx.wc.save_state();
         }
-        return Err(if failed.is_empty() {
-            e
-        } else {
-            CliError::user(format!(
-                "{e}; could not put back: {} (commands refuse until `leep checkout \
-                 --force` puts them back)",
-                failed.join(", ")
-            ))
-        });
+        return Err(not_put_back(e, &left));
     }
     Ok(stats)
 }
@@ -570,11 +588,11 @@ fn expectations(
     todo.iter()
         .map(|p| {
             let want = plan.want.get(p.as_str()).map(Want::hash);
-            let e = match (reported.get(p.as_str()), ctx.wc.state.files.get(p.as_str())) {
-                (Some(now), _) => Expect::Seen(*now, want),
-                (None, Some(rec)) => Expect::Recorded(rec.clone(), want.is_none()),
-                (None, None) => Expect::Seen(None, want),
-            };
+            let e = Expect::of(
+                reported.get(p.as_str()),
+                ctx.wc.state.files.get(p.as_str()),
+                want,
+            );
             (p.to_string(), e)
         })
         .collect()
@@ -607,25 +625,155 @@ fn edited_while_writing(path: &str) -> CliError {
     .with_hint("the working copy is as it was before this command, with your edit; run it again")
 }
 
-/// Undo the journal newest first; returns the paths that could not be put back.
-fn rollback(ctx: &Ctx, journal: Vec<Undo>) -> Vec<String> {
-    let mut failed = Vec::new();
-    for u in journal.into_iter().rev() {
-        let ok = match (ctx.wc.abs_for_write(&u.path), &u.prev) {
-            (Err(_), _) => false,
-            (Ok(abs), Some((data, kind))) => {
-                write_file(&tmp_dir(&ctx.wc.root), &abs, data, *kind).is_ok()
-            }
-            // Never written (the write itself failed): leave its directories,
-            // which may be the user's, alone.
-            (Ok(abs), None) if fs::symlink_metadata(&abs).is_err() => true,
-            (Ok(abs), None) => remove_file(&ctx.wc.root, &abs).is_ok(),
-        };
-        if !ok {
-            failed.push(u.path);
+/// Undo the journal newest first. A path that no longer holds what the
+/// command left there was changed again since: it is left as it is, and
+/// what it held before the command (perhaps uncommitted work) is saved
+/// under `.leep/saved/` rather than written over it.
+fn rollback(ctx: &Ctx, journal: Vec<Undo>) -> NotPutBack {
+    let mut left = NotPutBack::default();
+    let mut own = OwnWrites::new(&ctx.wc.root);
+    for u in &journal {
+        if let Some(w) = u.wrote {
+            own.wrote(&u.path, w);
         }
     }
-    failed
+    for u in journal.into_iter().rev() {
+        let Ok(abs) = ctx.wc.abs_for_write(&u.path) else {
+            left.failed.push(u.path);
+            continue;
+        };
+        if let Some(wrote) = u.wrote {
+            if !still_holds(&abs, wrote) && !own.explains(&ctx.wc, &u.path) {
+                if let Some((data, _)) = &u.prev {
+                    match save_aside(ctx, &mut left.saved_in, &u.path, data) {
+                        Ok(()) => left.kept.push(u.path),
+                        Err(_) => left.failed.push(u.path),
+                    }
+                } else {
+                    left.kept.push(u.path);
+                }
+                continue;
+            }
+        }
+        let ok = match &u.prev {
+            Some((data, kind)) => write_file(&tmp_dir(&ctx.wc.root), &abs, data, *kind).is_ok(),
+            // Never written (the write itself failed): leave its directories,
+            // which may be the user's, alone.
+            None if fs::symlink_metadata(&abs).is_err() => true,
+            None => remove_file(&ctx.wc.root, &abs).is_ok(),
+        };
+        if !ok {
+            left.failed.push(u.path);
+        }
+    }
+    left.kept.sort_unstable();
+    left
+}
+
+/// Whether `abs` holds what the command left there: that content, or
+/// nothing when it removed the file.
+fn still_holds(abs: &Path, wrote: Option<Hash>) -> bool {
+    match (fs::symlink_metadata(abs), wrote) {
+        (Err(e), None) => e.kind() == std::io::ErrorKind::NotFound,
+        (Ok(md), Some(h)) if !md.is_dir() => {
+            scan_file(abs, &md, None).is_ok_and(|f| f.content == h)
+        }
+        _ => false,
+    }
+}
+
+/// Save what `path` held before the command under one new folder,
+/// `.leep/saved/<seconds>-<pid>/`, made on first use.
+fn save_aside(
+    ctx: &Ctx,
+    dir: &mut Option<std::path::PathBuf>,
+    path: &str,
+    data: &[u8],
+) -> Result<()> {
+    let root = match dir {
+        Some(d) => d.clone(),
+        None => {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let d = ctx
+                .wc
+                .root
+                .join(crate::state::DIR)
+                .join("saved")
+                .join(format!("{secs}-{}", std::process::id()));
+            fs::create_dir_all(&d)?;
+            *dir = Some(d.clone());
+            d
+        }
+    };
+    let to = root.join(path);
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&to, data)?;
+    Ok(())
+}
+
+/// The command's error `e`, with what the rollback left undone.
+fn not_put_back(e: CliError, left: &NotPutBack) -> CliError {
+    if left.kept.is_empty() && left.failed.is_empty() {
+        return e;
+    }
+    let mut msg = e.message().to_string();
+    let mut hint = e.hint().map(str::to_string);
+    if !left.kept.is_empty() {
+        let names = left
+            .kept
+            .iter()
+            .map(|p| one_line(p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (one, them) = (
+            left.kept.len() == 1,
+            if left.kept.len() == 1 { "it" } else { "they" },
+        );
+        msg = format!(
+            "{msg}; {names} {} changed again after leep wrote {}, so {them} {} left as you made {}",
+            if one { "was" } else { "were" },
+            if one { "it" } else { "them" },
+            if one { "is" } else { "are" },
+            if one { "it" } else { "them" },
+        );
+        let saved = left
+            .saved_in
+            .as_ref()
+            .map(|d| {
+                format!(
+                    "; what {them} held before this command is saved in {}",
+                    d.display()
+                )
+            })
+            .unwrap_or_default();
+        hint = Some(format!(
+            "the working copy is as it was before this command, except for {names}, which \
+             {} your later {}{saved}; run the command again, and copy back what you need",
+            if one { "holds" } else { "hold" },
+            if one { "edit" } else { "edits" },
+        ));
+    }
+    if !left.failed.is_empty() {
+        msg = format!(
+            "{msg}; could not put back: {} (commands refuse until `leep checkout --force` \
+             puts them back, which also overwrites every edited file: copy your edits \
+             elsewhere first)",
+            left.failed
+                .iter()
+                .map(|p| one_line(p))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let mut out = CliError::user(msg);
+    if let Some(h) = hint {
+        out = out.with_hint(h);
+    }
+    out
 }
 
 /// Whether `a` is in the history of `b` (inclusive), by the merge base.

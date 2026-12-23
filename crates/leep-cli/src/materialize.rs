@@ -92,18 +92,25 @@ fn run(
         if !force {
             // A run cut off part-way leaves each file as it was or as the
             // target has it; anything else was edited since.
-            for e in &entries {
-                let want = listing.get(&e.path).map(|f| f.content);
-                if e.change == Change::Added && want.is_none() {
-                    continue; // the user's own new file; not touched
-                }
-                if e.now.as_ref().map(|n| n.content) != want {
-                    return Err(CliError::user(format!(
-                        "{} has local changes that finishing the interrupted checkout \
-                         would overwrite (use --force)",
-                        e.path
-                    )));
-                }
+            let edited: Vec<String> = entries
+                .iter()
+                .filter(|e| {
+                    let want = listing.get(&e.path).map(|f| f.content);
+                    // An added file the target lacks is the user's own; not touched.
+                    !(e.change == Change::Added && want.is_none())
+                        && e.now.as_ref().map(|n| n.content) != want
+                })
+                .map(|e| e.path.clone())
+                .collect();
+            if !edited.is_empty() {
+                return Err(CliError::user(format!(
+                    "{} {} local changes that finishing the interrupted checkout of {} \
+                     would overwrite; nothing was written",
+                    list_paths(&edited),
+                    if edited.len() == 1 { "has" } else { "have" },
+                    short(target)
+                ))
+                .with_hint(part_way_hint(target, &edited)));
             }
         }
         entries.into_iter().map(|e| e.path).collect()
@@ -184,11 +191,7 @@ fn run(
             .map(|p| (p, None))
             .chain(todo.iter().map(|(p, i)| (*p, Some(i.content))))
             .map(|(p, want)| {
-                let e = match (seen_dirty.get(p), ctx.wc.state.files.get(p)) {
-                    (Some(seen), _) => Expect::Seen(*seen, want),
-                    (None, Some(rec)) => Expect::Recorded(rec.clone(), want.is_none()),
-                    (None, None) => Expect::Seen(None, want),
-                };
+                let e = Expect::of(seen_dirty.get(p), ctx.wc.state.files.get(p), want);
                 (p.clone(), e)
             })
             .collect()
@@ -201,6 +204,18 @@ fn run(
     if !edited.is_empty() {
         let mut edited = edited;
         edited.sort_unstable();
+        if resuming {
+            // Still part way from the run before: commit and stash refuse
+            // there, so the way out is the one for a checkout stopped.
+            let all = edits_at_stop(ctx, &listing, &expect, &OwnWrites::default());
+            return Err(CliError::user(format!(
+                "{} changed while leep was downloading the files to write; nothing more \
+                 was written, and the checkout of {} is still part way",
+                list_paths(&edited),
+                short(target)
+            ))
+            .with_hint(part_way_hint(target, &all)));
+        }
         return Err(edited_while_downloading(&edited));
     }
     if !stale.is_empty() || !todo.is_empty() {
@@ -211,12 +226,17 @@ fn run(
     let mut stats = Stats::default();
     let tmp = tmp_dir(&ctx.wc.root);
     let total = stale.len() + todo.len();
+    let mut own = OwnWrites::new(&ctx.wc.root);
+    let changed = |ctx: &Ctx, own: &OwnWrites, path: &str| {
+        expect
+            .get(path)
+            .is_some_and(|e| !e.holds(&ctx.wc, path) && !own.explains(&ctx.wc, path))
+    };
     for path in stale {
         let abs = ctx.wc.abs_for_write(&path)?;
-        if let Some(e) = expect.get(&path) {
-            if !e.holds(&ctx.wc, &path) {
-                return Err(edited_while_writing(&path, target, &stats, total));
-            }
+        if changed(ctx, &own, &path) {
+            let edits = edits_at_stop(ctx, &listing, &expect, &own);
+            return Err(edited_while_writing(&path, target, &stats, total, edits));
         }
         match fs::remove_file(&abs) {
             Ok(()) => stats.removed += 1,
@@ -225,6 +245,7 @@ fn run(
         }
         prune_empty_dirs(&ctx.wc.root, &abs);
         ctx.wc.state.files.remove(&path);
+        own.wrote(&path, None);
     }
 
     let progress = Progress::new("checking out", todo.len(), std::io::stderr().is_terminal());
@@ -232,12 +253,12 @@ fn run(
         let abs = ctx.wc.abs_for_write(path)?;
         let data = ctx.cache.fetch(&ctx.client, &info.content)?;
         test_hook::before_write(path);
-        if let Some(e) = expect.get(path) {
-            if !e.holds(&ctx.wc, path) {
-                return Err(edited_while_writing(path, target, &stats, total));
-            }
+        if changed(ctx, &own, path) {
+            let edits = edits_at_stop(ctx, &listing, &expect, &own);
+            return Err(edited_while_writing(path, target, &stats, total, edits));
         }
         write_file(&tmp, &abs, &data, info.kind)?;
+        own.wrote(path, Some(info.content));
         let md = fs::symlink_metadata(&abs)?;
         let fs_state = scan_file(&abs, &md, None)?;
         ctx.wc.state.files.insert(
@@ -275,18 +296,36 @@ pub(crate) enum Expect {
     Recorded(FileState, bool),
     /// What is there (`None`: nothing) per status, or for an untracked
     /// path; either way the target's content (`want`) is fine too, as
-    /// the checks before allowed a file already holding it.
-    Seen(Option<(Hash, FileKind)>, Option<Hash>),
+    /// the checks before allowed a file already holding it. The record, if
+    /// tracked, gives the kind where the file system keeps no exec bit, as
+    /// it did for status; never its size and time, so the file is hashed.
+    Seen(Option<(Hash, FileKind)>, Option<Hash>, Option<FileState>),
 }
 
 impl Expect {
+    /// What a path about to be written or removed (or, with `want`, given
+    /// the target's content) should still hold: what status reported
+    /// there (`seen`, if it reported the path), else its record.
+    pub(crate) fn of(
+        seen: Option<&Option<(Hash, FileKind)>>,
+        rec: Option<&FileState>,
+        want: Option<Hash>,
+    ) -> Expect {
+        let unverified = || rec.map(|r| FileState::unverified(r.content, r.kind, r.size));
+        match (seen, rec) {
+            (Some(seen), _) => Expect::Seen(*seen, want, unverified()),
+            (None, Some(rec)) => Expect::Recorded(rec.clone(), want.is_none()),
+            (None, None) => Expect::Seen(None, want, None),
+        }
+    }
+
     /// Whether the path still holds what was expected. A file that cannot
     /// be read counts as changed, so nothing is written over it.
     pub(crate) fn holds(&self, wc: &crate::state::WorkCopy, path: &str) -> bool {
         let abs = wc.abs(path);
         let gone = || match self {
             Expect::Recorded(_, removing) => *removing,
-            Expect::Seen(seen, _) => seen.is_none(),
+            Expect::Seen(seen, _, _) => seen.is_none(),
         };
         let md = match fs::symlink_metadata(&abs) {
             // A directory holds no file: the command's own checks decide
@@ -308,7 +347,7 @@ impl Expect {
         match self {
             Expect::Recorded(rec, _) => scan_file(&abs, &md, Some(rec))
                 .is_ok_and(|now| now.content == rec.content && now.kind == rec.kind),
-            Expect::Seen(seen, want) => scan_file(&abs, &md, None).is_ok_and(|now| {
+            Expect::Seen(seen, want, rec) => scan_file(&abs, &md, rec.as_ref()).is_ok_and(|now| {
                 *seen == Some((now.content, now.kind)) || *want == Some(now.content)
             }),
         }
@@ -341,9 +380,19 @@ fn edited_while_downloading(paths: &[&str]) -> CliError {
 }
 
 /// The error for a file changed after a checkout began writing: it is
-/// kept, and the working copy is part way to `target`.
-fn edited_while_writing(path: &str, target: ChangesetId, done: &Stats, total: usize) -> CliError {
-    let id = target.to_string();
+/// kept, and the working copy is part way to `target`. `edits` are the
+/// files holding edits that finishing with `--force` would overwrite.
+fn edited_while_writing(
+    path: &str,
+    target: ChangesetId,
+    done: &Stats,
+    total: usize,
+    mut edits: Vec<String>,
+) -> CliError {
+    if !edits.iter().any(|p| p == path) {
+        edits.push(path.to_string());
+        edits.sort_unstable();
+    }
     CliError::user(format!(
         "{} changed while leep was writing files; it is kept as you left it, and the \
          checkout stopped after {} of {total} files, part way to {}",
@@ -351,11 +400,124 @@ fn edited_while_writing(path: &str, target: ChangesetId, done: &Stats, total: us
         done.written + done.removed,
         short(target),
     ))
-    .with_hint(format!(
-        "until that checkout is finished, commands refuse. Copy your edit of {} elsewhere, \
-         run `leep checkout --force {id}`, then put the edit back",
-        crate::fmt::one_line(path)
-    ))
+    .with_hint(part_way_hint(target, &edits))
+}
+
+/// How to finish a checkout stopped part way without losing `edits`:
+/// commands refuse until it is finished, and `--force`, which finishes
+/// it, overwrites every file that differs from the target.
+fn part_way_hint(target: ChangesetId, edits: &[String]) -> String {
+    let id = target.to_string();
+    if edits.is_empty() {
+        return format!("until that checkout is finished, commands refuse; `leep checkout --force {id}` finishes it");
+    }
+    format!(
+        "until that checkout is finished, commands refuse, `leep commit` and `leep stash` \
+         included. `leep checkout --force {id}` finishes it and overwrites every file that \
+         differs from {}, so first copy elsewhere the {} that {} your edits: {}; then run \
+         it and put them back",
+        short(target),
+        if edits.len() == 1 { "file" } else { "files" },
+        if edits.len() == 1 { "holds" } else { "hold" },
+        edits
+            .iter()
+            .map(|p| crate::fmt::one_line(p))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// `paths` for a message, up to five and a count of the rest.
+fn list_paths<S: AsRef<str>>(paths: &[S]) -> String {
+    let shown: Vec<String> = paths
+        .iter()
+        .take(5)
+        .map(|p| crate::fmt::one_line(p.as_ref()))
+        .collect();
+    match paths.len().saturating_sub(shown.len()) {
+        0 => shown.join(", "),
+        n => format!("{} and {n} more", shown.join(", ")),
+    }
+}
+
+/// The files a checkout stopped part way holds edits in: each differs
+/// from what it held before the checkout and from what the checkout
+/// writes, so `--force` would lose it. A new file of the user's at a path
+/// the target lacks is not touched by `--force`, and is left out.
+fn edits_at_stop(
+    ctx: &Ctx,
+    listing: &BTreeMap<String, FileInfo>,
+    expect: &HashMap<String, Expect>,
+    own: &OwnWrites,
+) -> Vec<String> {
+    let Ok(st) = status::status(&ctx.wc) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in st.entries {
+        let now = e.now.as_ref().map(|n| n.content);
+        let target = listing.get(&e.path).map(|f| f.content);
+        let before = match expect.get(&e.path) {
+            Some(Expect::Recorded(rec, _)) => Some(rec.content),
+            Some(Expect::Seen(seen, _, _)) => seen.map(|(h, _)| h),
+            None => ctx.wc.state.files.get(&e.path).map(|f| f.content),
+        };
+        let users_new = target.is_none() && before.is_none();
+        if now == target || now == before || users_new || own.explains(&ctx.wc, &e.path) {
+            continue;
+        }
+        out.push(e.path);
+    }
+    out.sort_unstable();
+    out
+}
+
+/// The paths a command has written or removed so far, by name with case
+/// folded, where the file system ignores case: there, writing `A.txt`
+/// makes `a.txt` exist, and removing it makes `a.txt` go, which is the
+/// command's own doing and not an edit to stop for. Elsewhere it holds
+/// nothing and explains nothing.
+#[derive(Default)]
+pub(crate) struct OwnWrites {
+    folds: bool,
+    by_folded: HashMap<String, (String, Option<Hash>)>,
+}
+
+impl OwnWrites {
+    pub(crate) fn new(root: &Path) -> OwnWrites {
+        OwnWrites {
+            folds: status::folds_case(root),
+            by_folded: HashMap::new(),
+        }
+    }
+
+    /// `path` now holds `content` (`None`: removed) by this command.
+    pub(crate) fn wrote(&mut self, path: &str, content: Option<Hash>) {
+        if self.folds {
+            self.by_folded
+                .insert(path.to_lowercase(), (path.to_string(), content));
+        }
+    }
+
+    /// Whether `path` holds exactly what this command last wrote under
+    /// another spelling of its name, or is gone as that removal left it. A
+    /// file edited since holds something else, and is not explained.
+    pub(crate) fn explains(&self, wc: &crate::state::WorkCopy, path: &str) -> bool {
+        let Some((other, content)) = self.by_folded.get(&path.to_lowercase()) else {
+            return false;
+        };
+        if other == path {
+            return false;
+        }
+        let abs = wc.abs(path);
+        match (fs::symlink_metadata(&abs), content) {
+            (Err(e), None) => e.kind() == std::io::ErrorKind::NotFound,
+            (Ok(md), Some(h)) if !md.is_dir() => {
+                scan_file(&abs, &md, None).is_ok_and(|now| now.content == *h)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A test-only pause point before each file a checkout writes, so a test
@@ -787,17 +949,37 @@ pub fn clear_tmp(root: &Path) {
         if is_record {
             if let Ok(named) = fs::read_to_string(&path) {
                 let named = Path::new(&named);
-                let ours = named.starts_with(root)
-                    && named
-                        .file_name()
-                        .is_some_and(|n| n.to_string_lossy().contains(".leep-tmp-"));
-                if ours {
+                if beside_temp_file(root, named) {
                     let _ = fs::remove_file(named);
                 }
             }
         }
         let _ = fs::remove_file(&path);
     }
+}
+
+/// Whether a record's path names a temp file leep writes beside its target:
+/// inside `root` by plain names only (no `..`), through real folders (a
+/// folder replaced by a link since could lead out of the working copy),
+/// with a temp file's name.
+fn beside_temp_file(root: &Path, named: &Path) -> bool {
+    use std::path::Component;
+    let Ok(rel) = named.strip_prefix(root) else {
+        return false;
+    };
+    let parts: Vec<Component> = rel.components().collect();
+    if parts.is_empty() || parts.iter().any(|c| !matches!(c, Component::Normal(_))) {
+        return false;
+    }
+    let temp_name = named
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().contains(".leep-tmp-"));
+    let mut dir = root.to_path_buf();
+    temp_name
+        && parts[..parts.len() - 1].iter().all(|c| {
+            dir.push(c);
+            fs::symlink_metadata(&dir).is_ok_and(|md| md.is_dir())
+        })
 }
 
 /// Remove a file (a missing one is fine) and any directories it leaves empty.
@@ -1166,6 +1348,76 @@ mod tests {
             assert!(stage(&taken, b"x", kind).is_err(), "{kind:?}");
             assert_eq!(fs::read(&taken).unwrap(), b"keep");
         }
+    }
+
+    /// An executable file status saw edited is still "as seen" when nothing
+    /// touched it since: where the file system keeps no exec bit (Windows)
+    /// the kind comes from the record, as it did for status.
+    #[test]
+    fn an_edited_executable_seen_by_status_still_holds() {
+        let d = tempfile::tempdir().unwrap();
+        let wc = crate::state::WorkCopy::init(
+            d.path(),
+            serde_json::from_str(r#"{"server":"http://127.0.0.1:1"}"#).unwrap(),
+        )
+        .unwrap();
+        let abs = d.path().join("run.sh");
+        fs::write(&abs, "edited\n").unwrap();
+        #[cfg(unix)]
+        set_exec(&abs, true).unwrap();
+        let rec = FileState {
+            content: Hash::of_blob(b"recorded\n"),
+            kind: FileKind::Executable,
+            size: 9,
+            mtime_ns: 1,
+        };
+        let seen = Some((Hash::of_blob(b"edited\n"), FileKind::Executable));
+        let e = Expect::of(Some(&seen), Some(&rec), Some(Hash::of_blob(b"target\n")));
+        assert!(e.holds(&wc, "run.sh"), "{e:?}");
+        fs::write(&abs, "edited again\n").unwrap();
+        assert!(!e.holds(&wc, "run.sh"), "a real edit is still seen");
+    }
+
+    /// A record naming a path through `..`, or through a folder that is
+    /// now a link, is not followed: only the record goes.
+    #[cfg(unix)]
+    #[test]
+    fn a_record_leading_out_of_the_working_copy_is_not_followed() {
+        let outside = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("wc");
+        let tmp = tmp_dir(&root);
+        fs::create_dir_all(&tmp).unwrap();
+        let victim = outside.path().join(".f.txt.leep-tmp-1-1");
+        fs::write(&victim, "keep").unwrap();
+        // `wc/../` is `d`; put a temp-named file there too.
+        let up = d.path().join(".g.txt.leep-tmp-1-2");
+        fs::write(&up, "keep").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+        let records = [
+            root.join("..").join(".g.txt.leep-tmp-1-2"),
+            root.join("link").join(".f.txt.leep-tmp-1-1"),
+        ];
+        for (i, r) in records.iter().enumerate() {
+            fs::write(
+                tmp.join(format!("{BESIDE}1-{i}")),
+                r.to_string_lossy().as_bytes(),
+            )
+            .unwrap();
+        }
+        // A good record next to them is still followed.
+        let mine = root.join(".h.txt.leep-tmp-1-3");
+        fs::write(&mine, "temp").unwrap();
+        fs::write(
+            tmp.join(format!("{BESIDE}1-9")),
+            mine.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+        clear_tmp(&root);
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(fs::read(&up).unwrap(), b"keep");
+        assert!(!mine.exists());
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0, "the records go");
     }
 
     /// The cost of the checks a checkout makes before writing, against a

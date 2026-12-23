@@ -1,7 +1,6 @@
 //! `leep land`.
 
 use std::collections::BTreeMap;
-use std::fs;
 
 use clap::Args;
 use leep_core::api::{
@@ -20,10 +19,10 @@ use crate::client::new_land_id;
 use crate::client::LogQuery;
 use crate::error::{exit, CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, short};
-use crate::markers::{explain, relabel, Labels};
-use crate::materialize::{fetch_all, materialize, write_file};
+use crate::markers::{explain, Labels};
+use crate::materialize::{list_files, materialize};
 use crate::overlay;
-use crate::state::{PendingLand, ResolvingLand, WorkCopy, RACY_MTIME_NS};
+use crate::state::{PendingLand, ResolvingLand, WorkCopy};
 use crate::status::{status, Status};
 
 #[derive(Args, Debug)]
@@ -211,7 +210,7 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
             let from = landed_stack(ctx, base, onto);
             let message = replaced_message(ctx, &from);
             let unmerged = rebase_locally(ctx, &target_ref, onto, &conflicts, &clean)
-                .map_err(|e| not_rebased(e, onto, &target_ref))?;
+                .map_err(|e| not_rebased(e, onto, &target_ref, base))?;
             ctx.wc.state.resolving = Some(ResolvingLand {
                 from,
                 target_ref: target_ref.clone(),
@@ -451,16 +450,14 @@ fn not_carried_text(e: &CliError, base: ChangesetId, landed: ChangesetId) -> Str
 }
 
 /// A conflict answer whose local rebase failed. `rebase_locally` fetches
-/// every blob before its first write, so a retryable (network or server)
-/// failure leaves the working copy as it was, and landing again asks the
-/// server again. Other failures keep their own message.
-fn not_rebased(e: CliError, onto: ChangesetId, target_ref: &str) -> CliError {
-    if !e.is_retryable() {
-        return e;
-    }
+/// every blob before its first write and puts back what it wrote when it
+/// stops, so the working copy is on the stack again: say that nothing
+/// landed and which stack it is, after the error's own words.
+fn not_rebased(e: CliError, onto: ChangesetId, target_ref: &str, stack: ChangesetId) -> CliError {
     let mine = format!(
         "nothing landed: the stack conflicts with {} on {target_ref}, and the conflicts \
-         could not be written into the working copy, which is unchanged; run `leep land` again",
+         could not be written into the working copy, which is back on your stack, {stack}; \
+         run `leep land` again",
         short(onto)
     );
     let hint = match e.hint() {
@@ -1015,86 +1012,25 @@ fn rebase_locally(
         )));
     }
 
-    // Every blob first, as `materialize` does for its own: a connection
-    // lost while writing would leave the working copy half on `onto`.
-    let theirs = conflicts
-        .iter()
-        .filter(|c| c.merged_with_markers.is_none())
-        .filter_map(|c| c.theirs.as_ref().map(|i| (i.content, i.size)));
-    let wanted = clean.values().filter_map(|c| match c {
-        FileChange::Modify { content, size, .. } => Some((*content, *size)),
-        FileChange::Delete => None,
-    });
-    fetch_all(ctx, wanted.chain(theirs), &|| {})?;
-    materialize(ctx, onto, false)?;
-    for (path, change) in clean {
-        apply(ctx, path.as_str(), change)?;
-    }
-    let mut unmerged = Vec::new();
-    let labels = Labels::landed(target_ref);
-    for c in conflicts {
-        let path = c.path.to_string();
-        ctx.wc
-            .state
-            .sides
-            .insert(path.clone(), crate::overlay::sides_of(c, &labels));
-        match (&c.merged_with_markers, &c.theirs) {
-            (Some(text), _) => {
-                let text = relabel(text, &labels);
-                write_file(
-                    &crate::materialize::tmp_dir(&ctx.wc.root),
-                    &ctx.wc.abs_for_write(&path)?,
-                    text.as_bytes(),
-                    conflict_kind(c),
-                )?;
-                if !ctx.wc.state.conflicts.contains(&path) {
-                    ctx.wc.state.conflicts.push(path);
-                }
-            }
-            (None, theirs) => {
-                let change = match theirs {
-                    Some(i) => FileChange::Modify {
-                        content: i.content,
-                        kind: i.kind,
-                        size: i.size,
-                    },
-                    None => FileChange::Delete,
-                };
-                apply(ctx, &path, &change)?;
-                if !ctx.wc.state.unresolved.contains(&path) {
-                    ctx.wc.state.unresolved.push(path.clone());
-                }
-                unmerged.push(path);
-            }
-        }
-    }
-    // `materialize` recorded these files' stats moments before they were
-    // overwritten. Where timestamps are coarse the second write can keep the
-    // same mtime and size, and status would trust the hash of `onto`'s
-    // version, so the next commit would silently drop the user's change.
-    // An impossible mtime makes status rehash them.
-    for path in clean
-        .keys()
-        .map(|p| p.as_str())
-        .chain(conflicts.iter().map(|c| c.path.as_str()))
-    {
-        if let Some(f) = ctx.wc.state.files.get_mut(path) {
-            f.mtime_ns = RACY_MTIME_NS;
-        }
-    }
-    ctx.wc.save_state()?;
-    Ok(unmerged)
+    // `onto`'s files with the stack's changes and the conflicts on top,
+    // written in one checked pass with a journal, as `sync` writes: a file
+    // changed meanwhile stops it before or while it writes, and what it
+    // wrote is put back, so the working copy is on the stack again.
+    let plan = overlay::plan_conflicts(
+        ctx,
+        onto,
+        list_files(ctx, &onto)?,
+        conflicts.to_vec(),
+        clean.clone(),
+        overlay::Keep::Theirs,
+        &Labels::landed(target_ref),
+    )?;
+    overlay::apply(ctx, &plan, None)?;
+    Ok(plan.unmerged)
 }
 
 /// The kind a marker file is written with: yours (`theirs`, the stack
 /// being landed) where it exists, so a mode is never silently dropped.
-fn conflict_kind(c: &Conflict) -> FileKind {
-    c.theirs
-        .as_ref()
-        .or(c.ours.as_ref())
-        .map_or(FileKind::Regular, |i| i.kind)
-}
-
 /// Both sides have the file with different kinds: a mode conflict the
 /// markers cannot show, reported so it is not settled unseen.
 fn mode_conflict(c: &Conflict) -> Option<String> {
@@ -1113,31 +1049,14 @@ fn mode_conflict(c: &Conflict) -> Option<String> {
     }
 }
 
-/// Write one change to disk without recording it in state, so it shows up as
-/// a local modification.
-fn apply(ctx: &Ctx, path: &str, change: &FileChange) -> Result<()> {
-    let abs = ctx.wc.abs_for_write(path)?;
-    match change {
-        FileChange::Modify { content, kind, .. } => {
-            let data = ctx.cache.fetch(&ctx.client, content)?;
-            write_file(
-                &crate::materialize::tmp_dir(&ctx.wc.root),
-                &abs,
-                &data,
-                *kind,
-            )
-        }
-        FileChange::Delete => match fs::remove_file(&abs) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The kind a conflict's marker file gets in the working copy.
+    fn conflict_kind(c: &Conflict) -> FileKind {
+        overlay::marker_kind(c.theirs.as_ref(), c.ours.as_ref())
+    }
     use leep_core::api::FileInfo;
     use leep_core::Hash;
 
