@@ -358,7 +358,7 @@ fn print_outcome(ctx: &Ctx, bs: &BisectState, out: &Outcome) -> Result<()> {
                 plural(*remaining, "revision", "revisions"),
                 plural(*steps as usize, "step", "steps")
             );
-            outln!("[{}] {}", info.id, subject(info));
+            outln!("[{}] {}", info.id, crate::fmt::prose_line(&subject(info)));
         }
         Outcome::Found(info) => {
             outln!("{} is the first bad changeset", info.id);
@@ -425,7 +425,12 @@ fn log(ctx: &Ctx) -> Result<i32> {
     }
     outln!("leep bisect start");
     for e in &bs.log {
-        outln!("# {}: [{}] {}", e.op.name(), e.id, e.subject);
+        outln!(
+            "# {}: [{}] {}",
+            e.op.name(),
+            e.id,
+            crate::fmt::prose_line(&e.subject)
+        );
         if e.op != Mark::FirstBad {
             outln!("leep bisect {} {}", e.op.name(), e.id);
         }

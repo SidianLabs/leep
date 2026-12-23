@@ -249,7 +249,11 @@ fn finish(
                     picked_line(pick.revert, pick.from, id, stats.written, stats.removed)
                 );
                 if let Some(s) = signed {
-                    outln!("signed as {} (key {})", s.name, s.key_id);
+                    outln!(
+                        "signed as {} (key {})",
+                        crate::fmt::one_line(&s.name),
+                        crate::fmt::one_line(&s.key_id)
+                    );
                 }
             }
             Ok(0)
@@ -285,7 +289,7 @@ fn finish(
                 outln!(
                     "Cannot {verb} {} (\"{}\") cleanly: {} conflicting",
                     short(pick.from),
-                    pick.summary,
+                    crate::fmt::prose_line(&pick.summary),
                     crate::fmt::plural(plan.conflicts.len() + plan.unmerged.len(), "file")
                 );
                 print_conflicts(

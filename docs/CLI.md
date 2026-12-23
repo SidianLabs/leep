@@ -1639,9 +1639,13 @@ wins over the folder's key, so `add` warns when yours differs.
 working copy list the target's files once, skip every blob already in the
 object cache, and download the rest:
 
-- from a server whose `GET /v1/ready` lists the `blob-batch` feature, up to
-  1024 blobs (8 MiB) to a request, four requests in flight (ADR 0111): a
-  cold checkout of 1,500 files is a handful of requests;
+- from a server that lists the `blob-batch` feature, up to 1024 blobs
+  (8 MiB) to a request, four requests in flight (ADR 0111): a cold checkout
+  of 1,500 files is a handful of requests, and a move that needs at most 64
+  blobs under 1 MiB in all is one. The features come with every answer
+  (the `Leep-Features` header, ADR 0120), so this costs no extra request;
+  `GET /v1/ready` is asked only when no answer named a feature (something
+  in between dropped the header);
 - from an older server, one request per blob, `LEEP_DOWNLOAD_JOBS` (32) at a
   time.
 
@@ -1933,6 +1937,7 @@ changeset yet (exit 1: commit first, or name a ref).
   |---|---|
   | `LEEP_SERVER` | Server URL; `--server` overrides it, and it overrides `.leep/config.json`. |
   | `LEEP_TOKEN` | Bearer token; `--token` overrides it, and it overrides the agent environment's token file, `.leep/config.json` and the stored login. |
+  | `LEEP_GITHUB_URL` | For tests only: the GitHub web origin (default `https://github.com`) that `leep auth login` asks for a device code and polls, when the server logs in with GitHub. Never set it in real use: the login would go to another site. |
   | `LEEP_AGENT_ENV` | The agent environment file to use instead of the working copy's `.leep/agent.json` (see "The agent environment"). |
   | `LEEP_EXTRA_HEADERS` | Extra headers sent on every request, one `Name: value` per line (for a server behind a gateway such as Cloudflare Access: `CF-Access-Client-Id` and `CF-Access-Client-Secret`). They and the token go only to the server's address and to what it redirects to on the same host and port, http to https included. A redirect to any other address is not followed; the command fails and names it, which usually means the gateway wants a login because its service token is missing or expired. `leep upgrade` follows a release site's redirects to another host, without them. A malformed line fails every command with a user error naming the line; values are never printed. The token's `Authorization` wins over one given here. |
   | `LEEP_AUTHOR` | Author of new changesets; `--author` overrides it, and it overrides `leep config author` (see "Author of new changesets"). |

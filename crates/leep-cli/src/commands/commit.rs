@@ -293,7 +293,11 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
             eprintln!("{line}");
         }
         if let Some(s) = signed_by {
-            eprintln!("signed as {} (key {})", s.name, s.key_id);
+            eprintln!(
+                "signed as {} (key {})",
+                crate::fmt::one_line(&s.name),
+                crate::fmt::one_line(&s.key_id)
+            );
         }
     }
     Ok(0)

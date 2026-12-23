@@ -1,2 +1,5 @@
 /target
 **/*.rs.bk
+
+# A Claude Code session's own lock file: never committed.
+.claude/scheduled_tasks.lock
