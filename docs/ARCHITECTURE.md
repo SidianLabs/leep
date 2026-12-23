@@ -1041,14 +1041,25 @@ replay skips a member that is the server's own copy of a changeset already
 in the head's history (git's "already upstream"), so `leep rebase main` of a
 branch whose changes landed on it lands only what the branch lacked, each as
 its own copy; when every member is skipped the land answers the head. A
-member that still changes files is skipped only when its own parent holds
-neither its origin nor a server copy of it (a scan of the parent's
-history that is not the origin's, which no copy of the origin can be in,
-read to the same count; one cut short replays the member; the head's side
-stops at the origin's generation instead, where a miss only replays): a
-copy made onto a parent that
-had its origin is the change applied again on purpose, a cherry-pick after
-a revert, and lands or conflicts. A copy onto a parent that lacked it is
+member that still changes files is skipped only when its own parent does
+not hold the change: its origin, what that was copied from (the origin's
+rows, followed to the first original, `MAX_REBASE_CHAIN` links; a longer or
+damaged chain replays), or a server copy of any of them
+(`land_parent_scan`). One walk from the parent answers for the whole
+chain. It does not go below where the first-parent chains of the stack's
+base and the first original meet, nor into a merge's other parent that
+lies on the first original's first-parent chain: those are that
+original's ancestors, and no changeset of the chain nor a copy of one can
+be among them, since each copy's id hashes its origin's. The meeting
+point is found by skiplist jumps, once per member, from the base, so a
+stack is not stepped down again for each member. Everything else the
+walk meets is read, whatever its generation, to the same count; a walk cut
+short replays the member, and where the head still has the change, the
+replay lands an empty changeset with the member's message. The head's
+side stops at the origin's generation instead, where a miss only
+replays. A copy made onto a parent that had the change is the change
+applied again on purpose, a cherry-pick after a revert (of the original or
+of the ref's own copy of it), and lands or conflicts. A copy onto a parent that lacked it is
 skipped even when the head has reverted the origin since, as git skips it;
 the server cannot tell it from `leep rebase main` bringing along someone
 else's change that the head reverted. A member that changes nothing and

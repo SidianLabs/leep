@@ -39,6 +39,7 @@ pub mod integrity;
 mod land;
 pub mod land_coord;
 mod land_fast;
+mod land_parent_scan;
 pub mod land_priority;
 mod land_stage;
 mod landed_copies;
@@ -128,6 +129,8 @@ mod notes_view_tests;
 mod notices_tests;
 #[cfg(test)]
 mod page_tests;
+#[cfg(test)]
+mod parent_scan_tests;
 #[cfg(test)]
 mod path_page_tests;
 #[cfg(test)]

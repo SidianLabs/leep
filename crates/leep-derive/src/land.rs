@@ -122,26 +122,6 @@ fn past_deadline(target_ref: &str) -> Error {
     ))
 }
 
-/// Where a landed-copy scan stops going down.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Floor {
-    /// At the original's generation: a land's copy is above it. Cheap, and
-    /// a miss below it is safe where a miss replays.
-    Generation,
-    /// At the original's own history, which no copy of it can be in: a
-    /// cherry-pick's copy on a branch that forked early is below the
-    /// original's generation. A `None` from an uncut scan is certain.
-    History,
-}
-
-/// What [`Repo::landed_copy_scan`] found.
-struct CopyScan {
-    found: Option<ChangesetId>,
-    /// Whether every changeset that could be the copy was read: a `None`
-    /// is then certain.
-    complete: bool,
-}
-
 /// When a land's replay must stop: past `at`, that land answers
 /// [`past_deadline`] instead of holding the ref's queue (#158).
 #[derive(Clone, Copy)]
@@ -2099,7 +2079,7 @@ impl Repo {
     /// Read the rebased-origin rows of `want` into `origins`, in one batched
     /// read. A row that does not decode is not recorded and comes back in
     /// the answer, for the caller to judge.
-    async fn read_origins(
+    pub(crate) async fn read_origins(
         &self,
         want: Vec<ChangesetId>,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
@@ -2150,27 +2130,10 @@ impl Repo {
         head: ChangesetId,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
     ) -> Result<Option<ChangesetId>> {
-        Ok(self
-            .landed_copy_scan(cs, head, origins, Floor::Generation)
-            .await?
-            .found)
-    }
-
-    /// [`Repo::landed_copy`] under `bound`, also saying whether a `None` is
-    /// certain: not when the scan stopped at [`LANDED_COPY_SCAN`] with
-    /// changesets inside the bound left unread.
-    async fn landed_copy_scan(
-        &self,
-        cs: ChangesetId,
-        head: ChangesetId,
-        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
-        bound: Floor,
-    ) -> Result<CopyScan> {
         let floor = self.generation(cs).await?;
         let mut seen = HashSet::from([head]);
         let mut next = VecDeque::from([head]);
         let mut scanned = 0;
-        let mut cut = false;
         // Each scanned copy's origin, and the copy it leads back to.
         let mut lead: HashMap<ChangesetId, ChangesetId> = HashMap::new();
         while let Some(id) = next.pop_front() {
@@ -2183,45 +2146,38 @@ impl Repo {
                 }
             };
             if origin == Some(cs) {
-                return Ok(CopyScan {
-                    found: Some(id),
-                    complete: true,
-                });
+                return Ok(Some(id));
             }
             if let Some(o) = origin {
                 lead.entry(o).or_insert(id);
             }
             scanned += 1;
             if scanned >= LANDED_COPY_SCAN {
-                cut = true;
                 break;
             }
             for &p in self.parents(id).await?.iter() {
                 if !seen.insert(p) {
                     continue;
                 }
-                let inside = self.generation(p).await? > floor
-                    || (bound == Floor::History && p != cs && !self.is_ancestor(p, cs).await?);
-                if inside {
+                if self.generation(p).await? > floor {
                     next.push_back(p);
                 }
             }
         }
-        let found = self.copy_of_a_copy(cs, lead, origins).await?;
-        Ok(CopyScan {
-            found,
-            complete: found.is_some() || !cut,
-        })
+        self.copy_of_a_copy(&HashSet::from([cs]), cs, lead, origins)
+            .await
     }
 
     /// Whether `id` (whose changeset is `cs`) is the server's copy (a
     /// `rebased-origin-v1` row, which only the server's rebase writes) of a
     /// changeset already in `head`'s history, to be skipped: when it
-    /// changes nothing, or when its own parent holds neither the origin nor
-    /// a server copy of it, so the change it brings is one `head` has (as
-    /// git skips a patch already upstream, even one upstream reverted since).
-    /// A copy made onto a parent that had its origin is a change applied
-    /// again on purpose (a cherry-pick after a revert) and is not skipped.
+    /// changes nothing, or when its own parent is known not to hold the
+    /// change ([`Repo::parent_holds`]: the origin, what it was copied from,
+    /// or a server copy of any of them), so the change it brings is one
+    /// `head` has (as git skips a patch already upstream, even one upstream
+    /// reverted since). A copy made onto a parent that had the change is
+    /// the change applied again on purpose (a cherry-pick after a revert)
+    /// and is not skipped.
     /// Every copy names its origin in `leep.rebased_from`, so a changeset
     /// without one is answered without reading the row; the claim alone
     /// proves nothing.
@@ -2230,6 +2186,7 @@ impl Repo {
         id: ChangesetId,
         cs: &leep_core::Changeset,
         head: ChangesetId,
+        fork: Option<ChangesetId>,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
     ) -> Result<bool> {
         if !cs.extra.contains_key(EXTRA_REBASED_FROM) {
@@ -2269,27 +2226,21 @@ impl Repo {
         // origin (`leep rebase` of a branch whose change landed), or the
         // change was applied again on purpose onto a parent that had it
         // (after a revert): that one must land or conflict. Unless the
-        // parent is known to lack both the origin and a server copy of it,
-        // it replays.
+        // parent is known not to hold the change, it replays.
         let Some(&parent) = cs.parents.first() else {
             return Ok(true);
         };
-        if o == parent || self.is_ancestor(o, parent).await? {
-            return Ok(false);
-        }
         // A chain too long to follow or a damaged row on the parent's side
         // leaves it unknown: replay, as for a scan cut short.
-        match self
-            .landed_copy_scan(o, parent, origins, Floor::History)
-            .await
-        {
-            Ok(scan) => Ok(scan.found.is_none() && scan.complete),
+        match self.parent_holds(o, parent, fork, origins).await {
+            Ok(holds) => Ok(holds == crate::land_parent_scan::Holds::No),
             Err(Error::Invalid(_) | Error::Encoding(_)) => Ok(false),
             Err(e) => Err(e),
         }
     }
 
-    /// A copy of a copy of `cs`: the git mirror replays a ref's unpushed
+    /// A copy of a copy of `cs`, or of any of `targets` (`cs` and copies
+    /// of it, which share its author, timestamp and message): the git mirror replays a ref's unpushed
     /// lands each time git moves first (ADR 0062), so a land may sit on the
     /// ref as a copy of its server copy, whose row names only that copy.
     /// `lead` maps each origin the scan found to its copy on the ref; their
@@ -2306,8 +2257,9 @@ impl Repo {
     /// with its row, so a change copied twice is found while its copy is in
     /// the window. The middle copy of a longer chain can be swept once the
     /// retention has passed, and the walk then stops there, as before this.
-    async fn copy_of_a_copy(
+    pub(crate) async fn copy_of_a_copy(
         &self,
+        targets: &HashSet<ChangesetId>,
         cs: ChangesetId,
         mut lead: HashMap<ChangesetId, ChangesetId>,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
@@ -2336,7 +2288,7 @@ impl Repo {
                     continue;
                 }
                 match origins.get(&id).copied().flatten() {
-                    Some(o) if o == cs => return Ok(Some(copy)),
+                    Some(o) if targets.contains(&o) => return Ok(Some(copy)),
                     Some(o) => {
                         deeper.entry(o).or_insert(copy);
                     }
@@ -2727,9 +2679,33 @@ impl Repo {
         let mut onto = head;
         let mut pairs = Vec::with_capacity(stack.len());
         let mut squashes = StackSquashes::new(stack);
+        // The members' rows and their origins', in two reads rather than
+        // one each; a damaged one is left unread and read singly below.
+        let copies: Vec<ChangesetId> = stack
+            .iter()
+            .zip(members)
+            .filter(|(id, m)| m.extra.contains_key(EXTRA_REBASED_FROM) && !origins.contains_key(id))
+            .map(|(id, _)| *id)
+            .collect();
+        self.read_origins(copies, origins).await?;
+        let of: Vec<ChangesetId> = stack
+            .iter()
+            .filter_map(|id| origins.get(id).copied().flatten())
+            .filter(|o| !origins.contains_key(o))
+            .collect();
+        self.read_origins(of, origins).await?;
+        // The members' parent sides jump down the same first-parent chains:
+        // read each skiplist row once.
+        let skip_reads = crate::ancestry::skiplist_reads_for(true);
         for (&id, member) in stack.iter().zip(members).rev() {
             deadline.check()?;
-            if self.copy_of_landed(id, member, head, origins).await? {
+            let skip = crate::ancestry::SKIPLIST_READS
+                .scope(
+                    skip_reads.clone(),
+                    self.copy_of_landed(id, member, head, fork, origins),
+                )
+                .await?;
+            if skip {
                 continue;
             }
             match self

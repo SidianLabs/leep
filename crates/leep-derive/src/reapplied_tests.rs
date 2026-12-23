@@ -345,3 +345,31 @@ async fn a_land_that_left_a_pick_out_answers_the_same_to_its_retry() {
     assert_eq!(landed(again), h);
     assert_eq!(head(&r).await, h, "nothing moved");
 }
+
+/// A pick of a landed copy onto a branch that holds the copy's own origin
+/// (and reverted it) is that change applied again on purpose: the parent
+/// holds the change through the origin of the pick's origin.
+#[tokio::test]
+async fn a_pick_of_a_copy_onto_a_parent_holding_its_original_lands() {
+    let r = repo();
+    let base = commit(&r, &[], &[("f", Some("1\n2\n3\n"))], "base").await;
+    r.land(base, "main").await.unwrap();
+    let y = commit(&r, &[base], &[("y", Some("y\n"))], "y").await;
+    r.land(y, "main").await.unwrap();
+    let a = commit(&r, &[base], &[("f", Some("A\n2\n3\n"))], "a").await;
+    let c1 = landed(r.land(a, "main").await.unwrap());
+    assert_eq!(r.rebased_origin(c1).await.unwrap(), Some(a));
+    let undo = commit(&r, &[c1], &[("f", Some("1\n2\n3\n"))], "revert c1").await;
+    r.land(undo, "main").await.unwrap();
+    // The branch reverts `a`, then picks the landed copy of it.
+    let r2 = commit(&r, &[a], &[("f", Some("1\n2\n3\n"))], "revert a").await;
+    let m = pick(&r, c1, r2).await;
+    assert_eq!(r.rebased_origin(m).await.unwrap(), Some(c1));
+    assert_eq!(text(&r, m, "f").await.as_deref(), Some("A\n2\n3\n"));
+    let got = landed(r.land(m, "main").await.unwrap());
+    assert_eq!(
+        text(&r, got, "f").await.as_deref(),
+        Some("A\n2\n3\n"),
+        "the pick lands"
+    );
+}
