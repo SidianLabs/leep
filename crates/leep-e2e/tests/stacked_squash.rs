@@ -40,11 +40,12 @@ const POOL: &[&str] = &[
 /// first, so its server and pool are gone: a shadowed one would live to the
 /// end of the test.
 struct World {
-    _tmp: tempfile::TempDir,
     _server: Server,
     _stores: Stores,
     leep: Client,
     root: PathBuf,
+    /// Dropped after the server that runs in it.
+    _tmp: tempfile::TempDir,
     /// Dropped last, after the server that uses it.
     _db: Option<PgDb>,
 }
@@ -632,9 +633,15 @@ fn many_shared_paths_that_only_add_pass() {
 }
 
 /// A branch that is A's tip, with nothing of its own, while main holds A's
-/// squash and then reverts `revert` of it (`a.txt`, `f.txt` or both).
+/// squash and then reverts `revert` of it (`a.txt`, `f.txt` or both), on a
+/// server that does not count squashes.
 fn held_whole(revert: &[&str]) -> (World, PathBuf) {
-    let w = world(false);
+    held_whole_on(false, revert)
+}
+
+/// [`held_whole`] on a server that counts squashes when `marker`.
+fn held_whole_on(marker: bool, revert: &[&str]) -> (World, PathBuf) {
+    let w = world(marker);
     let a = w.wc("a");
     let body: String = (1..=LINES).map(|i| format!("l{i}\n")).collect();
     fs::write(a.join("f.txt"), body).unwrap();
@@ -692,6 +699,42 @@ fn a_branch_main_holds_whole_stops_a_merge_that_would_undo_a_revert() {
     let (w, b) = held_whole(&[]);
     assert_ok(&merge(&w, &b, &[]), "merge main");
     expect_a(&w, &b);
+}
+
+#[test]
+fn a_counting_server_lands_a_branch_it_holds_whole_again_only_against_the_old_base() {
+    // Main counts A's squash as holding A's tip, so the squash's merge base
+    // is the tip, not the old base: the squash would start from before it.
+    for revert in [&["a.txt"][..], &[][..]] {
+        let (w, b) = held_whole_on(true, revert);
+        if revert.is_empty() {
+            // Main still has all of A's files: that is said first.
+            let out = squash(&w, &b, &[]);
+            assert_ok(&out, "squash");
+            assert!(
+                stdout(&out).contains("main already has review/a's files"),
+                "{}",
+                stdout(&out)
+            );
+        } else {
+            let err = exits(&squash(&w, &b, &[]), 5, "main holds review/a up to");
+            assert!(err.contains("leep merge main first"), "{err}");
+        }
+        // Merging main merges from the tip it holds, so main's revert
+        // stays, and then nothing is left to land.
+        let main = w.head(&b, "main");
+        assert_ok(&merge(&w, &b, &[]), "merge main");
+        assert_eq!(w.cat(&b, "@", "a.txt").is_some(), revert.is_empty());
+        w.ok(&b, &["land", "--ref", "review/a"]);
+        exits(&squash(&w, &b, &[]), 6, "nothing to land");
+        assert_eq!(w.head(&b, "main"), main);
+        // Landing it again on purpose goes from the old base.
+        drop(w);
+        let (w, b) = held_whole_on(true, revert);
+        assert_ok(&squash(&w, &b, &["--against-old-base"]), "squash again");
+        assert!(w.cat(&b, "main", "a.txt").is_some());
+        assert_eq!(lines(&w.cat(&b, "main", "f.txt").unwrap())[1], "a1");
+    }
 }
 
 fn expect_a(w: &World, b: &Path) {

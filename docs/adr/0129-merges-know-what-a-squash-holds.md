@@ -484,7 +484,11 @@ conflict, a commit of the branch that undoes part of the squashed ref.
   `--against-old-base` goes on. The texts are priced with the server's
   price (`merge_cost`, moved beside the merge), within one budget for the
   whole check; a path past it is not compared, and that stops too. When
-  the target holds the whole branch (C is its tip), `leep land --squash`
+  the target holds the whole branch (C is its tip), it depends on the
+  server. One that counts squashes gives C as the base: `leep merge` is
+  right, `leep land --squash` refuses as for any squash below, and after
+  the merge nothing is left to land; `--against-old-base` lands the branch
+  again on purpose. On one that does not count them, `leep land --squash`
   passes, since landing the branch again is what it asks for, and `leep
   merge` runs the rule: against P it would bring back what the target
   reverted since. This is a check in the client only:

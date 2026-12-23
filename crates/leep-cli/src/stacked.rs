@@ -41,11 +41,13 @@ const NAMED_PATHS: usize = 5;
 /// pass it is not compared.
 const COMPARED_BYTES: u64 = 32 << 20;
 /// What all the check's text merges may cost together, in the steps of the
-/// server's price. In a release build the dearest merge it lets through (two
-/// sides that each rewrite all 8,000 lines of a file) takes about 1.4 s, and
-/// a merge past it is refused by its price in 0.5 s or less, so the check
-/// stays near two seconds at worst; a 10 MB file is priced, merged or
-/// refused in about 0.2 s (`price_bounds_the_check`).
+/// server's price. The price covers the two diffs of a merge, not the
+/// refinement of its conflict regions, so the time is a measured figure, not
+/// a bound: in a release build the dearest merge measured that it lets
+/// through (two sides that each rewrite all 8,000 lines of a file) took about
+/// 1.4 s, and a merge past it was refused by its price in 0.5 s or less, so
+/// the check takes about two seconds at worst; a 10 MB file was priced,
+/// merged or refused in about 0.2 s (`price_bounds_the_check`).
 const CHECK_STEPS: u64 = 1 << 27;
 /// Names tried for the new ref: `BRANCH-2` up to this.
 const FREE_NAME_TRIES: u32 = 9;
@@ -328,7 +330,8 @@ fn above(
 /// texts it merges.
 ///
 /// `squashing` is for `leep land --squash`: a branch the target holds whole
-/// is then clear, since landing it again is what was asked for.
+/// is then clear, since landing it again is what was asked for. (A server
+/// that counts squashes refuses that squash before it gets here.)
 pub fn check(
     ctx: &Ctx,
     tip: ChangesetId,
@@ -577,6 +580,15 @@ impl WayOut {
     }
 }
 
+/// "1 path is", "2 paths are".
+fn paths_are(n: usize) -> String {
+    if n == 1 {
+        "1 path is".into()
+    } else {
+        format!("{n} paths are")
+    }
+}
+
 /// The refusal for a [`Outcome::Risk`] or [`Outcome::Ambiguous`]: exit 5,
 /// with the way out as commands to copy. `what` is the command's verb
 /// ("merging main", "squashing review/x onto main"), `branch` and `target`
@@ -631,13 +643,23 @@ pub fn refusal(
                  needs merging",
                 short(*squash)
             );
-            let paths: Vec<String> = lost.iter().chain(uncompared).cloned().collect();
-            said.push_str(&format!(
-                "; {what} against the old base would bring back what {target} changed \
-                 since in {}: {}. Nothing changed",
-                plural(paths.len(), "path"),
-                list(&paths)
-            ));
+            if !lost.is_empty() {
+                said.push_str(&format!(
+                    "; {what} against the old base would bring back what {target} changed \
+                     since in {}: {}",
+                    plural(lost.len(), "path"),
+                    list(lost)
+                ));
+            }
+            if !uncompared.is_empty() {
+                said.push_str(&format!(
+                    "; {} too large to compare here, and {what} against the old base may \
+                     bring back what {target} changed since in them: {}",
+                    paths_are(uncompared.len()),
+                    list(uncompared)
+                ));
+            }
+            said.push_str(". Nothing changed");
             CliError::new(ErrorKind::Conflict, said).with_hint(format!(
                 "go on from {target} with a new ref:\n  {}\nor bring {branch}'s files back on \
                  purpose with --against-old-base",
@@ -669,7 +691,7 @@ pub fn refusal(
                 said.push_str(&format!(
                     "; {} too large to compare here, and {what} may lose what {branch} \
                      changed since in them: {}",
-                    plural(uncompared.len(), "path is"),
+                    paths_are(uncompared.len()),
                     list(uncompared)
                 ));
             }
@@ -906,6 +928,42 @@ mod tests {
             with_parents(entry(1, 2, 1), &[9]),
         ];
         assert_eq!(own_commits(&branch, &[], id(2)), (vec![id(5)], vec![]));
+    }
+
+    #[test]
+    fn a_whole_branch_says_may_for_a_path_not_compared() {
+        let whole = |lost: &[&str], uncompared: &[&str]| {
+            let o = Outcome::Risk {
+                squash: id(1),
+                held: id(2),
+                whole: true,
+                lost: lost.iter().map(|p| p.to_string()).collect(),
+                uncompared: uncompared.iter().map(|p| p.to_string()).collect(),
+                own: vec![],
+                merges: vec![],
+            };
+            let out = WayOut {
+                from: "main".into(),
+                name: Some("review/a-2".into()),
+                all_taken: false,
+            };
+            refusal(&o, "merging", "review/a", "main", &out)
+                .message()
+                .to_string()
+        };
+        let m = whole(&["a.txt"], &["big.bin"]);
+        assert!(
+            m.contains("would bring back what main changed since in 1 path: a.txt;"),
+            "{m}"
+        );
+        assert!(
+            m.contains("1 path is too large to compare here, and merging against the old base may bring back what main changed since in them: big.bin. Nothing changed"),
+            "{m}"
+        );
+        let m = whole(&[], &["big.bin", "big2.bin"]);
+        assert!(m.contains("2 paths are too large"), "{m}");
+        assert!(!m.contains("would bring back"), "{m}");
+        assert!(m.contains("may bring back"), "{m}");
     }
 
     #[test]

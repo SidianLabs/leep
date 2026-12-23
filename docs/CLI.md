@@ -982,12 +982,18 @@ anything, and stop with exit 5 when they see it:
   A merge against P that conflicts there loses nothing and goes on to the
   conflict. When the equal trees pair up in more than one way it stops too,
   rather than guess.
-- When C is B's tip, the target holds all of B. `leep land --squash` then
-  goes on without this look: landing B's files again, over what the target
-  reverted since, is what it asks for. `leep merge` runs the look as above:
-  there is nothing to merge, and against P it would bring back what the
-  target reverted since, so it stops, says the target holds all of B, and
-  prints a new ref from the target as the way on.
+- When C is B's tip, the target holds all of B. Where the target still
+  has all of B's files, `leep land --squash` says so and lands nothing.
+  Otherwise it depends on the server. One that counts squashes gives B's
+  tip as the base, so `leep land --squash` refuses as above, and after
+  `leep merge main` (which keeps what the target reverted) nothing is left
+  to land; `--against-old-base` lands B's files again on purpose. On a
+  server that does not count them, `leep land --squash` goes on without
+  this look: landing B's files again, over what the target reverted since,
+  is what it asks for. `leep merge` there runs the look as above: there is
+  nothing to merge, and against P it would bring back what the target
+  reverted since, so it stops, says the target holds all of B, and prints
+  a new ref from the target as the way on.
 - The stop prints the commands of the way out, quoted for the shell: a
   free name for the new ref (`BRANCH-2`, or the next free one), started
   from the target's ref, or from its id when REV is not a ref, and one
@@ -996,8 +1002,10 @@ anything, and stop with exit 5 when they see it:
   no list, since a list would not hold what the merges resolved.
 - Texts are read up to 32 MiB in all, smallest paths first, and priced
   as the server prices a merge (ADR 0122), within one budget for the whole
-  look, which keeps it near two seconds at worst; a path past either is
-  named as not compared, and the command stops for it too.
+  look; a path past either is named as not compared, and the command
+  stops for it too. The price covers a merge's two diffs, not the
+  refinement of its conflict regions, so the time is measured, not
+  bounded: about two seconds at worst in the cases measured.
 - `--against-old-base` goes on all the same, with the old base, and loses
   what the message names.
 
