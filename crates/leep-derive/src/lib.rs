@@ -175,6 +175,7 @@ pub use repo::{
 pub use review_index::FillReport;
 pub use search::{SearchIndexReport, SearchQuery};
 pub use signatures::{LandPolicy, PolicySet, REBASED_ORIGIN_KIND};
+pub use squash_of::LooksBackfill;
 pub use write_batch::WriteBatch;
 
 /// The byte prefixes of the segment blobs this crate writes to the blob

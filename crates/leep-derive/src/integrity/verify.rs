@@ -2006,19 +2006,30 @@ impl Verifier<'_> {
     /// mode each held changeset still stored has the look listed. A squash
     /// without a looks row is not reported: one made before ADR 0138 has
     /// none, and neither has one whose held changesets were already swept.
+    /// A looks row whose squash is not stored is stale, counted as skipped:
+    /// a sweep by a server older than ADR 0138 leaves it, and so can one
+    /// racing `index-squash-holds`, which removes them.
     async fn scan_squash_looks(&mut self, full: bool) -> Result<()> {
         let meta = self.repo.meta().clone();
         let mut scan = RowScan::new(SQUASH_LOOKS_KIND, full, self.opts.sample);
         while let Some(page) = scan.next(&*meta).await? {
             let keys: Vec<Hash> = page.iter().map(|(k, _)| *k).collect();
             let rows = meta.get_derived_many(SQUASH_OF_KIND, &keys).await?;
-            for ((key, value), row) in page.into_iter().zip(rows) {
+            let ids: Vec<ChangesetId> = keys.iter().map(|k| ChangesetId(*k)).collect();
+            let stored = meta.get_changesets(&ids).await?;
+            for (((key, value), row), stored) in page.into_iter().zip(rows).zip(stored) {
+                if stored.is_none() {
+                    self.kstats(SQUASH_LOOKS_KIND).skipped += 1;
+                    continue;
+                }
                 self.kstats(SQUASH_LOOKS_KIND).checked += 1;
                 let looks = SquashLooks::decode(&value);
                 let row = row.map(|b| SquashOf::decode(&b));
                 let bad = match (looks, row) {
                     (Err(e), _) => Some(format!("does not decode: {e}")),
-                    (_, None) => Some("has no squash-of-v1 row".to_string()),
+                    (_, None) => {
+                        Some("has no squash-of-v1 row, though its squash is stored".to_string())
+                    }
                     // Reported with that row.
                     (_, Some(Err(_))) => None,
                     (Ok(l), Some(Ok(of))) => match l.of(&of) {

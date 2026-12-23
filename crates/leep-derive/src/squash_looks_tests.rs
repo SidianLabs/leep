@@ -11,8 +11,12 @@ use leep_core::memory::{MemoryBlobStore, MemoryMetaStore};
 use leep_core::squash_of::{changeset_look, SquashLooks, SQUASH_LOOKS_KIND, SQUASH_OF_KIND};
 use leep_core::{Changeset, ChangesetId, FileChange, FileKind, RepoPath};
 
+use std::time::Duration;
+
+use leep_testkit::{Fault, FaultPlan, FaultyMetaStore, Op};
+
 use crate::integrity::{verify, Quiet, VerifyOptions};
-use crate::Repo;
+use crate::{LooksBackfill, Repo};
 
 fn repo() -> Repo {
     Repo::new(
@@ -68,7 +72,10 @@ struct World {
 }
 
 async fn world() -> World {
-    let r = repo();
+    world_on(repo()).await
+}
+
+async fn world_on(r: Repo) -> World {
     let base = commit(&r, &[], &[("a", "a\n")], "base").await;
     let main = commit(&r, &[base], &[("m", "m\n")], "main").await;
     r.meta().cas_ref("main", None, Some(main)).await.unwrap();
@@ -175,6 +182,15 @@ async fn a_squash_of_a_squash_takes_the_inner_looks() {
     }
 }
 
+fn backfill(written: u64, held_swept: u64, undecodable: u64, removed: u64) -> LooksBackfill {
+    LooksBackfill {
+        written,
+        held_swept,
+        undecodable,
+        removed,
+    }
+}
+
 /// The backfill writes a missing or damaged row where every look can
 /// still be had, and leaves a squash whose held changesets were swept.
 #[tokio::test]
@@ -183,19 +199,134 @@ async fn the_backfill_writes_the_rows_it_can() {
     let s = squash(&w, "one").await;
     let want = looks_row(&w.r, s).await.unwrap();
     drop_looks(&w.r, s).await;
-    assert_eq!(w.r.index_squash_looks().await.unwrap(), (1, 0));
+    assert_eq!(
+        w.r.index_squash_looks().await.unwrap(),
+        backfill(1, 0, 0, 0)
+    );
     assert_eq!(looks_row(&w.r, s).await, Some(want.clone()));
     w.r.meta()
         .put_derived(SQUASH_LOOKS_KIND, &s.0, Bytes::from_static(b"\x01"))
         .await
         .unwrap();
-    assert_eq!(w.r.index_squash_looks().await.unwrap(), (1, 0));
+    assert_eq!(
+        w.r.index_squash_looks().await.unwrap(),
+        backfill(1, 0, 0, 0)
+    );
     assert_eq!(looks_row(&w.r, s).await, Some(want));
-    assert_eq!(w.r.index_squash_looks().await.unwrap(), (0, 0));
+    assert_eq!(
+        w.r.index_squash_looks().await.unwrap(),
+        backfill(0, 0, 0, 0)
+    );
     drop_looks(&w.r, s).await;
     sweep(&w.r, &[w.t1]).await;
-    assert_eq!(w.r.index_squash_looks().await.unwrap(), (0, 1));
+    assert_eq!(
+        w.r.index_squash_looks().await.unwrap(),
+        backfill(0, 1, 0, 0)
+    );
     assert_eq!(looks_row(&w.r, s).await, None);
+    // A squash-of row that does not decode is counted on its own.
+    w.r.meta()
+        .put_derived(SQUASH_OF_KIND, &w.t2.0, Bytes::from_static(b"\x01"))
+        .await
+        .unwrap();
+    assert_eq!(
+        w.r.index_squash_looks().await.unwrap(),
+        backfill(0, 1, 1, 0)
+    );
+}
+
+/// Three squashes nested, the middle and outer ones without looks rows,
+/// the innermost one's held changesets swept: one run writes both rows,
+/// each from the innermost row, whatever order the keys come in.
+#[tokio::test]
+async fn the_backfill_writes_nested_rows_in_one_run() {
+    let w = world().await;
+    let s1 = squash(&w, "inner").await;
+    sweep(&w.r, &[w.t2, w.t1]).await;
+    let u = commit(&w.r, &[s1], &[("d", "d\n")], "u").await;
+    let cs = changeset(
+        &w.r,
+        &[w.base],
+        &[("b", "b\n"), ("c", "c\n"), ("d", "d\n")],
+        "mid",
+    )
+    .await;
+    let (s2, _) = w.r.create_squash(cs, u, None).await.unwrap();
+    let v = commit(&w.r, &[s2], &[("e", "e\n")], "v").await;
+    let files = [("b", "b\n"), ("c", "c\n"), ("d", "d\n"), ("e", "e\n")];
+    let cs = changeset(&w.r, &[w.base], &files, "outer").await;
+    let (s3, _) = w.r.create_squash(cs, v, None).await.unwrap();
+    let want = (looks_row(&w.r, s2).await, looks_row(&w.r, s3).await);
+    assert!(want.0.is_some() && want.1.is_some());
+    drop_looks(&w.r, s2).await;
+    drop_looks(&w.r, s3).await;
+    assert_eq!(
+        w.r.index_squash_looks().await.unwrap(),
+        backfill(2, 0, 0, 0)
+    );
+    assert_eq!((looks_row(&w.r, s2).await, looks_row(&w.r, s3).await), want);
+}
+
+/// A looks row whose squash is gone: from a sweep by a server older than
+/// ADR 0138 (its kind list lacks the kind), or from a sweep between the
+/// backfill's listing and its write. `verify` counts it as stale, and the
+/// backfill removes it, one it wrote itself included.
+#[tokio::test(start_paused = true)]
+async fn a_looks_row_that_outlives_its_squash_is_removed() {
+    // The older server's sweep.
+    let w = world().await;
+    let s = squash(&w, "one").await;
+    let old: Vec<&str> = crate::gc_unreachable::PER_CHANGESET_KINDS
+        .iter()
+        .copied()
+        .filter(|k| *k != SQUASH_LOOKS_KIND)
+        .collect();
+    w.r.meta().delete_changesets(&[s], &old).await.unwrap();
+    assert!(looks_row(&w.r, s).await.is_some());
+    assert!(problems(&w.r).await.is_empty());
+    assert_eq!(
+        w.r.index_squash_looks().await.unwrap(),
+        backfill(0, 0, 0, 1)
+    );
+    assert_eq!(looks_row(&w.r, s).await, None);
+    assert!(problems(&w.r).await.is_empty());
+
+    // The race: the squash is swept while the backfill's write waits.
+    let mem: Arc<dyn leep_core::MetaStore> = Arc::new(MemoryMetaStore::new());
+    let blobs: Arc<dyn leep_core::BlobStore> = Arc::new(MemoryBlobStore::new());
+    let w = world_on(Repo::new(blobs.clone(), mem.clone())).await;
+    let s = squash(&w, "one").await;
+    drop_looks(&w.r, s).await;
+    let plan = FaultPlan::new(7);
+    plan.script(Op::PutDerived, 1, Fault::Delay(Duration::from_secs(10)));
+    let faulty: Arc<dyn leep_core::MetaStore> = Arc::new(FaultyMetaStore::new(mem.clone(), plan));
+    let r = Repo::new(blobs, faulty);
+    let backfill_run = r.index_squash_looks();
+    let sweep_run = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        mem.delete_changesets(&[s], crate::gc_unreachable::PER_CHANGESET_KINDS)
+            .await
+            .unwrap();
+    };
+    let (got, ()) = tokio::join!(backfill_run, sweep_run);
+    assert_eq!(got.unwrap(), backfill(1, 0, 0, 1));
+    assert_eq!(looks_row(&w.r, s).await, None);
+    assert!(problems(&w.r).await.is_empty());
+}
+
+/// A copy of a squash whose original has no looks row (an older server
+/// made it) reads the looks again.
+#[tokio::test]
+async fn a_copy_of_a_squash_without_looks_reads_them() {
+    let w = world().await;
+    let s = squash(&w, "one").await;
+    let want = looks_row(&w.r, s).await;
+    drop_looks(&w.r, s).await;
+    let LandResponse::Landed { landed: copy, .. } = w.r.land(s, "main").await.unwrap() else {
+        panic!()
+    };
+    assert_ne!(copy, s);
+    assert_eq!(looks_row(&w.r, copy).await, want);
 }
 
 /// `verify --full` reports a looks row that does not decode, has another
@@ -242,9 +373,36 @@ async fn verify_reports_a_wrong_looks_row() {
     assert_eq!(problems(&w.r).await, vec!["bad_attestation"]);
 }
 
-/// The sweep deletes the row with its squash.
-#[test]
-fn the_sweep_deletes_the_row() {
-    assert!(crate::gc_unreachable::PER_CHANGESET_KINDS.contains(&SQUASH_LOOKS_KIND));
-    assert!(crate::changeset_sweep::WRITTEN_WITH_CHANGESET.contains(&SQUASH_LOOKS_KIND));
+/// The changeset sweep deletes the row with its squash.
+#[tokio::test]
+async fn the_sweep_deletes_the_row() {
+    use crate::changeset_sweep::{self, SweepOptions};
+    use crate::fault_tests::TestClock;
+    let w = world().await;
+    let s = squash(&w, "one").await;
+    assert!(looks_row(&w.r, s).await.is_some());
+    // Nothing reaches `s` or what it holds.
+    let sweep_opts = SweepOptions {
+        grace: Duration::from_secs(86_400),
+        fence: Duration::from_secs(900),
+        index_fence: Duration::from_secs(60),
+        tombstone_retention: Duration::from_secs(86_400),
+        ..SweepOptions::default()
+    };
+    let later = leep_core::store::unix_now() + 10 * 86_400;
+    changeset_sweep::condemn(&w.r, &sweep_opts, &TestClock::at(later))
+        .await
+        .unwrap();
+    changeset_sweep::collect(&w.r, &sweep_opts, &TestClock::at(later + 901))
+        .await
+        .unwrap();
+    assert!(w.r.meta().get_changeset(&s).await.unwrap().is_none());
+    assert!(w
+        .r
+        .meta()
+        .get_derived(SQUASH_OF_KIND, &s.0)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(looks_row(&w.r, s).await.is_none());
 }

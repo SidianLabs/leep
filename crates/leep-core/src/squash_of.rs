@@ -96,8 +96,10 @@ impl SquashHeld {
 }
 
 /// Derived-data kind holding one [`SquashLooks`] per squash id, written
-/// in the same store write as its `squash-of-v1` row and never replaced
-/// (ADR 0138). It lets a land compare what a squash holds after those
+/// in the same store write as its `squash-of-v1` row (ADR 0138). Only
+/// `leep-server index-squash-holds` writes it later: for a squash without
+/// one, in place of one that does not decode, and it deletes one whose
+/// squash is gone. It lets a land compare what a squash holds after those
 /// changesets were swept.
 pub const SQUASH_LOOKS_KIND: &str = "squash-looks-v1";
 

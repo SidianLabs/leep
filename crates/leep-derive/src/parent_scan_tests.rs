@@ -393,9 +393,10 @@ async fn a_long_stack_of_copies_forked_far_below_is_answered_within_budget() {
     let calls = usage.meta_calls();
     assert_eq!(got, tip, "every copy is left out");
     let looks = usage.kind_calls(SQUASH_LOOKS_KIND);
+    let rows = usage.kind_calls(SQUASH_OF_KIND);
     assert!(
-        looks <= 2,
-        "{looks} squash-looks-v1 reads: {:?}",
+        looks <= 2 && rows <= 2,
+        "{looks} squash-looks-v1 and {rows} squash-of-v1 reads: {:?}",
         usage.kinds
     );
     assert!(

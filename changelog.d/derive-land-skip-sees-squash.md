@@ -16,6 +16,8 @@
   (ADR 0138), so a land still compares them once the review ref's
   commits are swept, and neither loses the change nor brings back one
   the target reverted. `leep-server index-squash-holds` writes the row
-  for older squashes whose held commits are all still stored; a land
-  through a squash without one replays a pick it cannot judge. `verify`
-  checks the rows.
+  for older squashes, and for copies an older server made, where each
+  held commit is still stored or in an inner squash's row, and removes
+  rows whose squash is gone; run it again once the last older server has
+  stopped. A land through a squash without the row replays a pick it
+  cannot judge. `verify` checks the rows.

@@ -50,7 +50,8 @@ pub(crate) enum Holds {
     /// The walk stopped at [`LANDED_COPY_SCAN`], a row of the origin's
     /// chain is damaged or the chain too long, a changeset of the parent's
     /// history is not stored, or a squash there has a damaged row, names a
-    /// changeset not stored or holds more than [`HELD_SCAN`].
+    /// changeset neither stored nor in a looks row, or holds more than
+    /// [`HELD_SCAN`].
     Unknown,
 }
 
@@ -199,9 +200,12 @@ impl Repo {
             level.truncate(room);
             scanned += level.len();
             walked.extend_from_slice(&level);
+            // A look may come from a squash's looks row, without its
+            // changeset: that one is read too, for its parents, and one not
+            // stored answers unknown as before.
             let want: Vec<ChangesetId> = level
                 .iter()
-                .filter(|id| !looks.of.contains_key(id))
+                .filter(|id| !looks.of.contains_key(id) || self.cached_parents(**id).is_none())
                 .copied()
                 .collect();
             if !want.is_empty() {

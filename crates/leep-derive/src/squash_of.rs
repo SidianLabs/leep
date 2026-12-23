@@ -299,6 +299,21 @@ impl Repo {
     }
 }
 
+/// What [`Repo::index_squash_looks`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LooksBackfill {
+    /// Looks rows written.
+    pub written: u64,
+    /// Squashes left without one: a changeset they hold is not stored and
+    /// is in no inner squash's looks row.
+    pub held_swept: u64,
+    /// `squash-of-v1` rows that do not decode, passed over (verify reports
+    /// them).
+    pub undecodable: u64,
+    /// Looks rows removed because their squash is not stored.
+    pub removed: u64,
+}
+
 /// The `squash-of-v1` rows of the changesets a land copies, read in one
 /// batch when the first copy is made, so a land of k changesets does not
 /// make k reads (the copy of a squash gets its row, ADR 0129).
@@ -455,16 +470,25 @@ impl Repo {
 
     /// Give every squash whose `squash-looks-v1` row is missing or damaged
     /// one, where every look can still be had (ADR 0138): from the held
-    /// changesets, or an inner squash's looks row. A squash one of whose
-    /// held changesets was swept stays without: a land then answers
-    /// unknown for that changeset and replays. Passes over the rows again
-    /// while a pass wrote one, so an outer squash met before its inner one
-    /// is done once the inner one has its row. Answers the rows written and
-    /// the squashes left without one.
-    pub async fn index_squash_looks(&self) -> Result<(u64, u64)> {
-        let mut written = 0u64;
-        for _ in 0..8 {
-            let (mut wrote, mut left) = (0u64, 0u64);
+    /// changesets, or an inner squash's looks row. Then remove the looks
+    /// rows whose squash is not stored: a sweep by a server older than ADR
+    /// 0138, which does not know the kind, or one that deleted the squash
+    /// between this listing it and writing its row.
+    ///
+    /// A pass goes on while the one before wrote a row and left a squash
+    /// without one. A server's rows are flattened (an outer squash lists
+    /// what its inner ones hold), so an outer squash reads every inner
+    /// looks row it could use itself and a second pass writes nothing; it
+    /// is there for rows written otherwise. Each pass that goes on wrote a
+    /// row, so this ends.
+    ///
+    /// A squash stored again between the check that it is gone and the
+    /// delete loses its new looks row: that only makes a land answer
+    /// unknown through it, and the next run writes the row back.
+    pub async fn index_squash_looks(&self) -> Result<LooksBackfill> {
+        let mut out = LooksBackfill::default();
+        loop {
+            let (mut wrote, mut held_swept, mut undecodable) = (0u64, 0u64, 0u64);
             let mut after = None;
             loop {
                 let page = self
@@ -475,6 +499,7 @@ impl Repo {
                 after = Some(*last);
                 for (key, value) in page {
                     let Ok(row) = SquashOf::decode(&value) else {
+                        undecodable += 1;
                         continue;
                     };
                     let id = ChangesetId(key);
@@ -487,16 +512,48 @@ impl Repo {
                             self.meta().put_derived(&r.kind, &r.key, r.value).await?;
                             wrote += 1;
                         }
-                        None => left += 1,
+                        None => held_swept += 1,
                     }
                 }
             }
-            written += wrote;
-            if wrote == 0 || left == 0 {
-                return Ok((written, left));
+            out.written += wrote;
+            out.held_swept = held_swept;
+            out.undecodable = undecodable;
+            if wrote == 0 || held_swept == 0 {
+                break;
             }
         }
-        Ok((written, 0))
+        out.removed = self.remove_stale_looks().await?;
+        Ok(out)
+    }
+
+    /// Delete the `squash-looks-v1` rows whose squash is not stored.
+    async fn remove_stale_looks(&self) -> Result<u64> {
+        let mut removed = 0;
+        let mut after = None;
+        loop {
+            let page = self
+                .meta()
+                .list_derived(SQUASH_LOOKS_KIND, after, crate::prefetch::MAX_BATCH)
+                .await?;
+            let Some((last, _)) = page.last() else { break };
+            after = Some(*last);
+            let ids: Vec<ChangesetId> = page.iter().map(|(k, _)| ChangesetId(*k)).collect();
+            let found = self.meta().get_changesets(&ids).await?;
+            let gone: Vec<leep_core::Hash> = ids
+                .iter()
+                .zip(found)
+                .filter(|(_, c)| c.is_none())
+                .map(|(id, _)| id.0)
+                .collect();
+            if !gone.is_empty() {
+                self.meta()
+                    .delete_derived_keys(&[SQUASH_LOOKS_KIND], &gone)
+                    .await?;
+                removed += gone.len() as u64;
+            }
+        }
+        Ok(removed)
     }
 
     /// Take the marker away: merges stop counting squash rows.

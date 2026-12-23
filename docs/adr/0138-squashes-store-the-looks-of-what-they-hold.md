@@ -44,17 +44,27 @@ right, so the squash has to carry the looks itself.
   0129 and this one, once its review ref was swept) still answers
   unknown, and the member replays.
 - The sweep deletes the row with its squash (`WRITTEN_WITH_CHANGESET`,
-  `PER_CHANGESET_KINDS`). Backups copy it with every derived row.
+  `PER_CHANGESET_KINDS`). Backups copy it with every derived row. A copy
+  of a squash whose original has no usable looks row reads the looks
+  again, like a new squash.
 - `verify` checks that each row decodes, that its squash has a
   `squash-of-v1` row with as many held changesets, and, with `--full`,
   that each held changeset still stored has the listed look. A problem is
-  `bad_attestation`. A squash without a looks row is not reported.
+  `bad_attestation`. A squash without a looks row is not reported. A looks
+  row whose squash is not stored is stale and counted as skipped: a server
+  older than this one sweeps the squash without it, and a sweep can delete
+  the squash while `index-squash-holds` writes its row.
 - `repair` neither rederives nor drops it (`Rederive::No`,
   `DropPolicy::Refused`): the swept changesets cannot be read again.
 - `leep-server index-squash-holds` also writes the looks row of every
   squash that lacks one, or whose row is damaged, when every look can still
-  be had. It prints how many it wrote and how many squashes stay without
-  one.
+  be had, and then deletes the looks rows whose squash is not stored. It
+  prints how many it wrote and removed, how many squashes stay without one
+  and how many `squash-of-v1` rows it passed over because they do not
+  decode. A server older than this one writes no looks row, for its
+  squashes or for the copies its lands make, so the command is run again
+  once the last older server has stopped; it can be run any number of
+  times.
 
 ## Consequences
 - Up to 8 KB more per squash (1,000 held changesets), written once.

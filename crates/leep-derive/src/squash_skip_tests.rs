@@ -368,3 +368,37 @@ async fn past_the_held_cap_the_answer_is_unknown() {
         assert_eq!(holds, want, "{total} held");
     }
 }
+
+/// One land's walks share what they read. A changeset whose look the
+/// first walk took from a squash's looks row is still read when a later
+/// walk meets it in a history, for its parents: in a damaged store where
+/// it is missing, that walk answers unknown, as without the row, and the
+/// land does not fail.
+#[tokio::test]
+async fn a_look_from_a_row_does_not_stand_in_for_a_missing_changeset() {
+    let r = repo();
+    let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
+    let o = commit(&r, &[base], &[("f", Some(A))], "o").await;
+    let x = commit(&r, &[base], &[("x", Some("x\n"))], "x").await;
+    let s = squash(&r, base, x, "squash of x").await;
+    let a = commit(&r, &[s], &[("a", Some("a\n"))], "a").await;
+    let b = commit(&r, &[x], &[("b", Some("b\n"))], "b").await;
+    // Damage: `x` is gone though `b` sits on it.
+    r.meta()
+        .delete_changesets(&[x], &[crate::REBASED_ORIGIN_KIND])
+        .await
+        .unwrap();
+    let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+    let mut origins = HashMap::new();
+    let mut looks = crate::land_parent_scan::Looks::default();
+    let first = cold
+        .parent_holds(o, a, None, &mut origins, &mut looks)
+        .await
+        .unwrap();
+    assert_eq!(first, Holds::No, "x's look, from the row, is not o's");
+    let second = cold
+        .parent_holds(o, b, None, &mut origins, &mut looks)
+        .await
+        .unwrap();
+    assert_eq!(second, Holds::Unknown);
+}
