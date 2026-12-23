@@ -18,10 +18,10 @@ use crate::commands::Ctx;
 use crate::error::{CliError, Result};
 use crate::fmt::one_line;
 use crate::markers::{relabel, Labels};
+use crate::materialize::{case_renames, download, same_kind, stage, Expect, OwnWrites};
 use crate::materialize::{
     check_not_in_the_way, clear_tmp, list_files, remove_file, tmp_dir, write_file, Stats,
 };
-use crate::materialize::{download, same_kind, stage, Expect, OwnWrites};
 use crate::state::{
     ConflictSide, ConflictSides, FileState, MergeState, Overlaying, PickState, SideFile,
 };
@@ -375,12 +375,39 @@ fn todo_of<'a>(plan: &'a Plan, disk: &'a Disk) -> Vec<&'a String> {
 pub fn check(ctx: &Ctx, plan: &Plan) -> Result<()> {
     let (disk, _) = disk_now(ctx)?;
     let todo = todo_of(plan, &disk);
-    precheck(ctx, plan, &disk, &todo, false)
+    let renamed = renamed_in(ctx, plan, &todo);
+    precheck(ctx, plan, &disk, &todo, &renamed, false)
+}
+
+/// The paths in `todo` that a rename changing only case writes where
+/// case is ignored ([`case_renames`]): until the old spelling is removed
+/// they open that file, whose own checks cover them.
+fn renamed_in(ctx: &Ctx, plan: &Plan, todo: &[&String]) -> HashSet<String> {
+    let removes = todo
+        .iter()
+        .filter(|p| !plan.want.contains_key(p.as_str()))
+        .map(|p| p.as_str());
+    let writes = todo
+        .iter()
+        .filter(|p| plan.want.contains_key(p.as_str()))
+        .filter(|p| !ctx.wc.state.files.contains_key(p.as_str()))
+        .map(|p| p.as_str());
+    case_renames(&ctx.wc.root, writes, removes)
+        .into_keys()
+        .map(str::to_string)
+        .collect()
 }
 
 /// Everything that can fail without touching the disk; with `fetch`, the
 /// contents to write are fetched into the cache.
-fn precheck(ctx: &Ctx, plan: &Plan, disk: &Disk, todo: &[&String], fetch: bool) -> Result<()> {
+fn precheck(
+    ctx: &Ctx,
+    plan: &Plan,
+    disk: &Disk,
+    todo: &[&String],
+    renamed: &HashSet<String>,
+    fetch: bool,
+) -> Result<()> {
     for p in todo {
         let abs = ctx.wc.abs_for_write(p)?;
         // A directory this change empties is not in the way.
@@ -413,7 +440,7 @@ fn precheck(ctx: &Ctx, plan: &Plan, disk: &Disk, todo: &[&String], fetch: bool) 
                 at += i + 1;
             }
         }
-        let free = !emptied && disk.get(*p).copied().flatten().is_none();
+        let free = !emptied && disk.get(*p).copied().flatten().is_none() && !renamed.contains(*p);
         match plan.want.get(*p) {
             Some(Want::File { content, .. }) => {
                 if fetch {
@@ -462,7 +489,8 @@ pub fn apply_with(
     let tmp = tmp_dir(&ctx.wc.root);
     let (disk, dirty) = disk_now(ctx)?;
     let todo = todo_of(plan, &disk);
-    precheck(ctx, plan, &disk, &todo, false)?;
+    let renamed = renamed_in(ctx, plan, &todo);
+    precheck(ctx, plan, &disk, &todo, &renamed, false)?;
     // Every blob before the first write, batched where the server can.
     download(
         ctx,
@@ -474,6 +502,7 @@ pub fn apply_with(
     let expect = expectations(ctx, plan, &todo, seen);
     let mut edited: Vec<&str> = todo
         .iter()
+        .filter(|p| !renamed.contains(p.as_str()))
         .filter(|p| expect.get(p.as_str()).is_some_and(|e| !e.holds(&ctx.wc, p)))
         .map(|p| p.as_str())
         .collect();
