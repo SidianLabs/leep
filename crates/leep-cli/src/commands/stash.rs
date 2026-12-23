@@ -137,8 +137,9 @@ fn push(ctx: &mut Ctx, args: &PushArgs) -> Result<i32> {
         }))?;
     } else {
         outln!(
-            "Saved stash 0 ({}): {message}\nRestored the working copy to {} ({} reverted, {} removed)",
+            "Saved stash 0 ({}): {}\nRestored the working copy to {} ({} reverted, {} removed)",
             short(id),
+            crate::fmt::prose_line(&message),
             short(base),
             done.restored.len(),
             plural(added, "new file")
@@ -155,7 +156,11 @@ fn list(ctx: &Ctx) -> Result<i32> {
     }
     for (i, s) in stashes.iter().enumerate() {
         let base = s.base.map(short).unwrap_or_else(|| "none".into());
-        outln!("{i}: {} ({}, based on {base})", s.message, short(s.id));
+        outln!(
+            "{i}: {} ({}, based on {base})",
+            crate::fmt::prose_line(&s.message),
+            short(s.id)
+        );
     }
     Ok(0)
 }
@@ -181,9 +186,13 @@ fn show(ctx: &Ctx, index: usize) -> Result<i32> {
         }))
         .map(|()| 0);
     }
-    outln!("{index}: {} ({})", s.message, short(s.id));
+    outln!(
+        "{index}: {} ({})",
+        crate::fmt::prose_line(&s.message),
+        short(s.id)
+    );
     for e in &diff.entries {
-        outln!("{} {}", letter(e), e.path);
+        outln!("{} {}", letter(e), crate::fmt::one_line(e.path.as_str()));
     }
     Ok(0)
 }

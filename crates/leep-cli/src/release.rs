@@ -84,11 +84,15 @@ impl Manifest {
         }
         for (t, a) in &m.targets {
             if a.url.trim().is_empty() {
-                return Err(format!("release manifest: target {t} has no url"));
+                return Err(format!(
+                    "release manifest: target {} has no url",
+                    crate::fmt::one_line(t)
+                ));
             }
             if a.sha256.len() != 64 || !a.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(format!(
-                    "release manifest: target {t} has no valid sha256 (64 hex digits)"
+                    "release manifest: target {} has no valid sha256 (64 hex digits)",
+                    crate::fmt::one_line(t)
                 ));
             }
         }
@@ -167,9 +171,11 @@ pub fn verify(bytes: &[u8], expected: &str, what: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "checksum mismatch for {what}: the manifest says sha256 {expected}, \
+            "checksum mismatch for {}: the manifest says sha256 {}, \
              the download is {got}; nothing was installed. Try again; if it repeats, \
-             the release or something between you and it is broken"
+             the release or something between you and it is broken",
+            crate::fmt::one_line(what),
+            crate::fmt::one_line(expected)
         ))
     }
 }

@@ -1046,7 +1046,38 @@ of `a`, or a false conflict when the ref changed `a`'s files since. The slow
 replay skips a member that is the server's own copy of a changeset already
 in the head's history (git's "already upstream"), so `leep rebase main` of a
 branch whose changes landed on it lands only what the branch lacked, each as
-its own copy; when every member is skipped the land answers the head. When a
+its own copy; when every member is skipped the land answers the head. A
+member that still changes files is skipped only when its own parent does
+not hold the change: its origin, what that was copied from (the origin's
+rows, followed to the first original, `MAX_REBASE_CHAIN` links; a longer or
+damaged chain replays, and so does one whose last link names a changeset
+not stored, or one claiming an origin without the server's row, which the
+chain may go on past), or a server copy of any of them
+(`land_parent_scan`). One walk from the parent answers for the whole
+chain. A changeset of the chain it meets is the change, whatever else
+holds; past that check, it does not go below where the first-parent chains
+of the stack's base and the first original meet, nor into a merge's other
+parent that lies on the first original's first-parent chain: those are
+that original's proper ancestors, and no changeset of the chain nor a copy
+of one can be among them, since each copy's id hashes its origin's. The meeting
+point is found by skiplist jumps, once per member, from the base, so a
+stack is not stepped down again for each member. Everything else the
+walk meets is read, whatever its generation, to the same count; a walk cut
+short replays the member, and where the head still has the change, the
+replay lands an empty changeset with the member's message. The head's
+side stops at the origin's generation instead, where a miss only
+replays. A copy made onto a parent that had the change is the change
+applied again on purpose, a cherry-pick after a revert (of the original or
+of the ref's own copy of it), and lands or conflicts. A copy onto a parent that lacked it is
+skipped even when the head has reverted the origin since, as git skips it;
+the server cannot tell it from `leep rebase main` bringing along someone
+else's change that the head reverted. A member that changes nothing and
+whose origin is in the head only as a server copy (an older client's sync
+replayed a commit that had already landed, and its next land sends the
+empty copy) is skipped too; one that changes files never is on the
+strength of its origin alone. A stack holding such an empty copy skips the
+fast path, which would copy it. An empty cherry-pick of a change the head
+already has is skipped the same way, which loses nothing. When a
 member clashes with the head on its own but the stack merges as a whole, the
 land lands an empty copy of `cs` if the head already has everything the stack
 ends with, and otherwise answers the stack's change as a conflict with no

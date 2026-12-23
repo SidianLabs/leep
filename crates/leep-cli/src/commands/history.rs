@@ -589,7 +589,7 @@ pub fn blame_lines(resp: &BlameResponse, who: bool) -> Vec<String> {
         let model = s
             .and_then(|s| s.agent.get(EXTRA_AGENT_MODEL))
             .map_or("-", String::as_str);
-        (author.to_string(), model.to_string())
+        (one_line(author), one_line(model))
     };
     let (mut aw, mut mw) = (0, 0);
     if who {
@@ -707,8 +707,8 @@ pub fn provenance_table(p: &ProvenanceResponse) -> String {
             .iter()
             .map(|a| {
                 let mut r = vec![
-                    a.model.clone(),
-                    a.session.clone().unwrap_or_else(|| "-".into()),
+                    one_line(&a.model),
+                    a.session.as_deref().map_or_else(|| "-".into(), one_line),
                 ];
                 r.extend(stats(a.changesets, a.files_touched, a.first, a.last));
                 r
@@ -734,7 +734,7 @@ pub fn provenance_table(p: &ProvenanceResponse) -> String {
             .humans
             .iter()
             .map(|h| {
-                let mut r = vec![h.author.clone()];
+                let mut r = vec![one_line(&h.author)];
                 r.extend(stats(h.changesets, h.files_touched, h.first, h.last));
                 r
             })
@@ -763,7 +763,7 @@ pub fn refs(r: &Remote) -> Result<i32> {
         return Ok(0);
     }
     for (name, id) in &resp.refs {
-        outln!("{name} {id}");
+        outln!("{} {id}", one_line(name));
     }
     Ok(0)
 }

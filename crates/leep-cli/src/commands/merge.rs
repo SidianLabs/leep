@@ -165,7 +165,11 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                     stats.removed
                 );
                 if let Some(s) = signed {
-                    outln!("signed as {} (key {})", s.name, s.key_id);
+                    outln!(
+                        "signed as {} (key {})",
+                        crate::fmt::one_line(&s.name),
+                        crate::fmt::one_line(&s.key_id)
+                    );
                 }
             }
             Ok(0)

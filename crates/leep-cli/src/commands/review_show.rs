@@ -199,7 +199,9 @@ pub fn show(r: &Remote, args: &ShowArgs) -> Result<i32> {
             filter.0.join(" ")
         ));
     }
-    let mut out = lines.join("\n");
+    // Everything above the diff comes from the server; the diff is the
+    // files' own lines.
+    let mut out = crate::fmt::block(&lines.join("\n"));
     out.push('\n');
     if let Some(s) = &scratch {
         out.push('\n');
@@ -425,10 +427,11 @@ pub fn show_lines(
     // carry rule beside it.
     let lines = status_lines_with(st, None, reasons);
     out.push(lines[0].clone());
+    // Measured as shown, escaped, so the columns line up.
     let width = st
         .paths
         .iter()
-        .map(|p| p.path.as_str().chars().count())
+        .map(|p| crate::fmt::one_line(p.path.as_str()).chars().count())
         .max()
         .unwrap_or(0);
     for p in &st.paths {
@@ -440,7 +443,7 @@ pub fn show_lines(
             .unwrap_or_default();
         out.push(format!(
             "  {state:<8} {:<width$}  {delta:<11} {why}{}",
-            p.path.as_str(),
+            crate::fmt::one_line(p.path.as_str()),
             carry_note(p)
         ));
     }

@@ -1501,7 +1501,18 @@ After `leep rebase main` of a branch whose changes already landed on it,
 the server skips the stack's copies of changesets the branch has, as git
 skips a patch already upstream, and lands what the branch lacked (`main`'s
 changesets) as their own copies: `leep land` says ORIGINAL `was already on
-REF ... so it did not land again`. When a changeset of the stack still
+REF ... so it did not land again`. A cherry-pick made on a base that had
+the change (its original, what that was copied from, or a copy of either;
+bringing back a change reverted since) is not skipped: it lands or
+conflicts like any change. One made on a base that lacked it is skipped
+when the ref's history has the original, even if the ref reverted it
+since, as git does; to bring the change back then, revert the revert
+(`leep revert R`). When the base's history is too long for the server to
+check, the cherry-pick is not skipped: where the ref still has the
+change, an empty changeset with its message lands. A copy that changes nothing, of a
+changeset whose own copy is already on the ref (what an older `leep sync`
+made of a commit that had landed), is skipped too; so is a cherry-pick
+that comes out empty because the ref already has its change. When a changeset of the stack still
 clashes with the head on its own while the stack merges as a whole,
 `leep land` exits 5 with `Cannot land your stack one changeset at a time`
 (`--json`: `"whole_stack": true`), puts the working copy on the head with
@@ -1993,6 +2004,7 @@ changeset yet (exit 1: commit first, or name a ref).
   |---|---|
   | `LEEP_SERVER` | Server URL; `--server` overrides it, and it overrides `.leep/config.json`. |
   | `LEEP_TOKEN` | Bearer token; `--token` overrides it, and it overrides the agent environment's token file, `.leep/config.json` and the stored login. |
+  | `LEEP_GITHUB_URL` | For tests only: the GitHub web origin (default `https://github.com`) that `leep auth login` asks for a device code and polls, when the server logs in with GitHub. Never set it in real use: the login would go to another site. |
   | `LEEP_AGENT_ENV` | The agent environment file to use instead of the working copy's `.leep/agent.json` (see "The agent environment"). |
   | `LEEP_EXTRA_HEADERS` | Extra headers sent on every request, one `Name: value` per line (for a server behind a gateway such as Cloudflare Access: `CF-Access-Client-Id` and `CF-Access-Client-Secret`). They and the token go only to the server's address and to what it redirects to on the same host and port, http to https included. A redirect to any other address is not followed; the command fails and names it, which usually means the gateway wants a login because its service token is missing or expired. `leep upgrade` follows a release site's redirects to another host, without them. A malformed line fails every command with a user error naming the line; values are never printed. The token's `Authorization` wins over one given here. |
   | `LEEP_AUTHOR` | Author of new changesets; `--author` overrides it, and it overrides `leep config author` (see "Author of new changesets"). |

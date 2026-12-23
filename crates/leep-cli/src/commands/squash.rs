@@ -161,7 +161,11 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
                 short(id)
             ))
         })?;
-        eprintln!("signed as {} (key {})", s.name, s.key_id);
+        eprintln!(
+            "signed as {} (key {})",
+            crate::fmt::one_line(&s.name),
+            crate::fmt::one_line(&s.key_id)
+        );
     }
     if !ctx.json {
         eprintln!("landing {} on {target}", short(id));
@@ -205,7 +209,10 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
         } => {
             ctx.wc.state.pending_squash = None;
             ctx.wc.save_state()?;
-            let paths: Vec<&str> = conflicts.iter().map(|c| c.path.as_str()).collect();
+            let paths: Vec<String> = conflicts
+                .iter()
+                .map(|c| crate::fmt::one_line(c.path.as_str()))
+                .collect();
             Err(merge_first(
                 &format!(
                     "{branch} conflicts with what landed on {target} (now {}) in {}",

@@ -16,7 +16,7 @@ use super::review::Backoff;
 use super::review_range::{self as range, Range};
 use super::{print_json, Remote};
 use crate::error::{exit, CliError, ErrorKind, Result};
-use crate::fmt::{plural, short, utc_time};
+use crate::fmt::{block, one_line, plural, prose_line, short, utc_time};
 
 #[derive(Args, Debug)]
 pub struct RequestArgs {
@@ -199,7 +199,7 @@ pub fn requested_lines(e: &ReviewRequestEntry, existing: bool, waiting: bool) ->
             q.id
         ));
     }
-    out
+    out.iter().map(|l| one_line(l)).collect()
 }
 
 /// What `leep review request` adds for a request whose change lands more
@@ -220,7 +220,7 @@ pub fn range_lines(
         "Reviewers see them all with `leep review show #{request}`; \
          `leep review approve #{request}` approves them all."
     ));
-    out
+    out.iter().map(|l| one_line(l)).collect()
 }
 
 /// How far back `review inbox --mine` looks unless told otherwise.
@@ -557,7 +557,7 @@ fn files_line(paths: &[leep_core::RepoPath], changed: usize) -> Option<String> {
     }
     let shown: Vec<&str> = paths.iter().take(ENTRY_FILES).map(|p| p.as_str()).collect();
     let more = changed.max(paths.len()) - shown.len();
-    let mut line = shown.join(", ");
+    let mut line = one_line(&shown.join(", "));
     if more > 0 {
         line.push_str(&format!(" (+{more})"));
     }
@@ -574,13 +574,14 @@ pub fn reviewer_line(name: &str, live: &[leep_core::api::SessionEntry]) -> Strin
     if live.is_empty() {
         return format!(
             "  principal {name:?} has no live session: the request waits in its inbox until an \
-             agent with that token looks (`leep who --principal {name} --all`)"
+             agent with that token looks (`leep who --principal {} --all`)",
+            one_line(name)
         );
     }
     let shown: Vec<String> = live
         .iter()
         .take(3)
-        .map(|s| format!("#{} key {:?} [{}]", s.id, s.session, s.state))
+        .map(|s| format!("#{} key {:?} [{}]", s.id, s.session, one_line(&s.state)))
         .collect();
     let more = if live.len() > 3 {
         format!(" (+{} more)", live.len() - 3)
@@ -650,9 +651,9 @@ pub fn entry_lines(e: &ReviewRequestEntry, me: Option<&str>) -> Vec<String> {
             head.push_str(&format!(", {word} by {}", names(list)));
         }
     }
-    let mut out = vec![head];
+    let mut out = vec![one_line(&head)];
     if let Some(t) = e.title.as_deref().filter(|t| !t.is_empty()) {
-        out.push(format!("    {t}"));
+        out.push(format!("    {}", prose_line(t)));
     }
     if let Some(files) = files_line(&e.paths, e.changed) {
         out.push(format!("    files: {files}"));
@@ -660,19 +661,19 @@ pub fn entry_lines(e: &ReviewRequestEntry, me: Option<&str>) -> Vec<String> {
     // A reject is something to answer: say why, where the request is.
     for v in e.verdicts.iter().filter(|v| v.verdict == Verdict::Reject) {
         let who = if Some(v.reviewer.as_str()) == me {
-            "you"
+            "you".to_string()
         } else {
-            v.reviewer.as_str()
+            one_line(&v.reviewer)
         };
         let mut lines = v.comment.lines().filter(|l| !l.trim().is_empty());
         match lines.next() {
-            Some(first) => out.push(format!("    rejected by {who}: {first}")),
+            Some(first) => out.push(format!("    rejected by {who}: {}", block(first))),
             None => out.push(format!("    rejected by {who} (no reason given)")),
         }
-        out.extend(lines.map(|l| format!("      {l}")));
+        out.extend(lines.map(|l| format!("      {}", block(l))));
     }
     for line in q.message.lines() {
-        out.push(format!("    > {line}"));
+        out.push(format!("    > {}", block(line)));
     }
     out
 }
@@ -704,7 +705,7 @@ pub fn rejection_lines(e: &ReviewRequestEntry, reasons: &[(String, String)]) -> 
             reasons
                 .iter()
                 .find(|(r, _)| r == who)
-                .map(|(_, why)| format!("    rejected by {who}: {why:?}"))
+                .map(|(_, why)| format!("    rejected by {}: {why:?}", one_line(who)))
         })
         .collect()
 }
