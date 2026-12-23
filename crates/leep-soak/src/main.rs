@@ -247,6 +247,9 @@ async fn run(args: Args) -> Result<bool> {
     let run_id = format!("{:x}{:x}", args.seed & 0xfff, unix % 0xfffff);
     let n_beats = args.agents + args.cli_agents;
     let sh = Arc::new(Shared::new(args.clone(), run_id.clone(), n_beats));
+    if let Some(t) = &args.token {
+        sh.keep_secret(t);
+    }
 
     // ---- stores and server ----
     let external = args.server.is_some();
@@ -292,6 +295,11 @@ async fn run(args: Args) -> Result<bool> {
         let mut extra = Vec::new();
         if !args.no_policy {
             let (id, flags) = write_policy(&args, &work)?;
+            sh.keep_secret(&id.ops);
+            sh.keep_secret(&id.reviewer);
+            for t in id.agents.iter().chain(&id.clis) {
+                sh.keep_secret(t);
+            }
             identity = Some(id);
             extra.extend(flags);
         }

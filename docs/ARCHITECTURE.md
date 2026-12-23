@@ -1126,6 +1126,12 @@ taken before the cache lock, and `leep cache prune` never takes it.
 `.leep/workspace.json` (in the new one, naming the origin) and
 `.leep/workspaces.json` (in the origin, listing them); `remove` deletes only
 a folder linked both ways ([ADR 0133](adr/0133-workspaces.md)).
+`leep sync` and `leep rebase` replay local commits with `POST /v1/rebase`
+(`overlay::move_stack`), and first ask `POST /v1/landed-copies` which of
+them the target already holds as server copies, found as a land finds them
+(`Repo::landed_copies`); those, and any whose replay comes out empty, are
+left out, so a commit that landed while the working copy stayed on it is
+not sent again ([ADR 0135](adr/0135-sync-skips-landed-commits.md)).
 `WorkCopy::save_state` is the only writer of `state.json`. Uncommitted
 work is whatever differs from that record. A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
