@@ -235,6 +235,9 @@ pub struct Server {
     pub addr: SocketAddr,
     pub url: String,
     log: PathBuf,
+    /// The log, open: a test that deletes its folder before the server is
+    /// dropped (a struct holding the folder first) can still print it.
+    log_file: Option<fs::File>,
 }
 
 impl Server {
@@ -269,6 +272,7 @@ impl Server {
             .open(&log)
             .unwrap();
         let err = out.try_clone().unwrap();
+        let log_file = fs::File::open(&log).ok();
         let child = Command::new(bin("leep-server"))
             .args(["--listen", &addr.to_string()])
             .args(["--meta", &stores.meta, "--blobs", &stores.blobs])
@@ -287,6 +291,7 @@ impl Server {
             addr,
             url: format!("http://{addr}"),
             log,
+            log_file,
         };
         s.wait_healthy();
         s
@@ -348,15 +353,60 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // Whether the server was still running when the test gave up: a
+        // server that died says so, with its exit status or signal.
+        let state = match self.child.as_mut().map(|c| c.try_wait()) {
+            None => "killed by the test before".to_string(),
+            Some(Ok(None)) => "still running; killed now".to_string(),
+            Some(Ok(Some(status))) => format!("had exited: {}", exit_text(status)),
+            Some(Err(e)) => format!("unknown ({e})"),
+        };
         self.kill();
         // A failing test shows the server's side in CI, where the log file
         // is gone with the runner.
         // Not eprintln!: a failed write would panic, and a panic in a drop
         // during unwinding aborts the process.
         if std::thread::panicking() {
-            let _ = writeln!(std::io::stderr(), "{}", log_tail(&self.log, LOG_TAIL_LINES));
+            let text = match self.log_file.as_mut() {
+                Some(f) => read_from_start(f),
+                None => fs::read(&self.log).map_err(|e| e.to_string()),
+            };
+            let _ = writeln!(
+                std::io::stderr(),
+                "leep-server on {} {state}\n{}",
+                self.addr,
+                tail_of(&self.log, text, LOG_TAIL_LINES)
+            );
         }
     }
+}
+
+/// An exit status, with the signal that ended the process where there is
+/// one.
+fn exit_text(status: std::process::ExitStatus) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            let core = if status.core_dumped() {
+                ", core dumped"
+            } else {
+                ""
+            };
+            return format!("killed by signal {sig}{core}");
+        }
+    }
+    status.to_string()
+}
+
+/// All of `f`, read from its start (it may be deleted already).
+fn read_from_start(f: &mut fs::File) -> Result<Vec<u8>, String> {
+    use std::io::Seek;
+    let mut buf = Vec::new();
+    f.seek(std::io::SeekFrom::Start(0))
+        .and_then(|_| f.read_to_end(&mut buf))
+        .map(|_| buf)
+        .map_err(|e| e.to_string())
 }
 
 /// Lines of a server's log a failing test prints.
@@ -364,7 +414,12 @@ pub const LOG_TAIL_LINES: usize = 60;
 
 /// The last `n` lines of the log at `path`, under a line naming it.
 pub fn log_tail(path: &Path, n: usize) -> String {
-    let text = fs::read(path)
+    tail_of(path, fs::read(path).map_err(|e| e.to_string()), n)
+}
+
+/// [`log_tail`] of the log at `path` already read as `bytes`.
+fn tail_of(path: &Path, bytes: Result<Vec<u8>, String>, n: usize) -> String {
+    let text = bytes
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_else(|e| format!("(cannot read it: {e})"));
     let lines: Vec<&str> = text.lines().collect();
