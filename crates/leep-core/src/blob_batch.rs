@@ -1,6 +1,7 @@
 //! The body of a `POST /v1/blobs/batch` answer (ADR 0111): many blobs in one
 //! response, so a cold checkout waits on a few round trips instead of one
-//! per file.
+//! per file. A `POST /v1/blobs/upload` body (ADR 0134) is the same framing
+//! with blob records only, read with [`decode_upload`].
 //!
 //! The answer is a version byte, then records, then an end record:
 //!
@@ -148,6 +149,60 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Entry<'_>>> {
     }
 }
 
+/// The blobs of a `POST /v1/blobs/upload` body (ADR 0134), in order. The
+/// framing is [`decode`]'s, and every fault it refuses is refused here; a
+/// `missing` record is refused too, and so is a body of more than
+/// `max_records` records, found before the record past the limit is read.
+/// Each length is checked against the bytes left before anything is sliced,
+/// so a body never makes the reader allocate more than its own size.
+pub fn decode_upload(bytes: &[u8], max_records: usize) -> Result<Vec<(Hash, &[u8])>> {
+    let bad = |what: &str| Error::Invalid(format!("blob upload body: {what}"));
+    let (&version, mut rest) = bytes.split_first().ok_or_else(|| bad("empty"))?;
+    if version != VERSION {
+        return Err(bad(&format!("unknown version {version}")));
+    }
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let (&tag, after) = rest.split_first().ok_or_else(|| bad("no end record"))?;
+        rest = after;
+        match tag {
+            TAG_END => {
+                let (count, after) = take::<4>(rest).ok_or_else(|| bad("cut end record"))?;
+                if !after.is_empty() {
+                    return Err(bad("bytes after the end record"));
+                }
+                if u32::from_be_bytes(count) as usize != out.len() {
+                    return Err(bad("record count does not match"));
+                }
+                return Ok(out);
+            }
+            TAG_BLOB => {
+                if out.len() >= max_records {
+                    return Err(bad(&format!(
+                        "more than {max_records} blobs; split the batch"
+                    )));
+                }
+                let (h, after) = take::<32>(rest).ok_or_else(|| bad("cut blob record"))?;
+                let (len, after) = take::<8>(after).ok_or_else(|| bad("cut blob record"))?;
+                let len = usize::try_from(u64::from_be_bytes(len))
+                    .ok()
+                    .filter(|&n| n <= after.len())
+                    .ok_or_else(|| bad("cut blob record"))?;
+                let (data, after) = after.split_at(len);
+                rest = after;
+                let h = Hash(h);
+                if !seen.insert(h) {
+                    return Err(bad(&format!("{h} sent twice")));
+                }
+                out.push((h, data));
+            }
+            TAG_MISSING => return Err(bad("a missing record has no place in an upload")),
+            t => return Err(bad(&format!("unknown record tag {t}"))),
+        }
+    }
+}
+
 fn take<const N: usize>(b: &[u8]) -> Option<([u8; N], &[u8])> {
     let head = b.get(..N)?;
     Some((head.try_into().ok()?, &b[N..]))
@@ -190,6 +245,45 @@ mod tests {
         want.extend(b"hi");
         want.extend([0, 0, 0, 0, 1]);
         assert_eq!(e.finish(), want);
+    }
+
+    #[test]
+    fn uploads_decode_blobs_only() {
+        let (a, b) = (Hash::of_blob(b"a"), Hash::of_blob(b""));
+        let mut e = Encoder::new();
+        e.blob(&a, b"a");
+        e.blob(&b, b"");
+        let bytes = e.finish();
+        assert_eq!(
+            decode_upload(&bytes, 2).unwrap(),
+            [(a, &b"a"[..]), (b, &b""[..])]
+        );
+        assert!(decode_upload(&bytes, 1)
+            .unwrap_err()
+            .to_string()
+            .contains("more than 1"));
+        assert_eq!(decode_upload(&Encoder::new().finish(), 0).unwrap(), []);
+        // Every cut and every trailing byte is refused.
+        for n in 0..bytes.len() {
+            assert!(decode_upload(&bytes[..n], 9).is_err(), "cut at {n}");
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(decode_upload(&trailing, 9).is_err());
+        let mut missing = Encoder::new();
+        missing.missing(&a);
+        assert!(decode_upload(&missing.finish(), 9).is_err());
+        let mut twice = Encoder::new();
+        twice.blob(&a, b"a");
+        twice.blob(&a, b"a");
+        assert!(decode_upload(&twice.finish(), 9).is_err());
+        // A length past the end, even one that overflows usize, is refused
+        // before anything is sliced.
+        let mut huge = vec![1, 1];
+        huge.extend([0; 32]);
+        huge.extend(u64::MAX.to_be_bytes());
+        huge.extend([0; 16]);
+        assert!(decode_upload(&huge, 9).is_err());
     }
 
     #[test]

@@ -320,10 +320,41 @@ impl Repo {
     /// one batch after all of them are written, and their claims written in
     /// one batch after that. Returns their hashes in order.
     pub async fn put_blobs(&self, data: Vec<Bytes>) -> Result<Vec<Hash>> {
-        for d in &data {
+        let items: Vec<(Hash, Bytes)> = data.into_iter().map(|d| (Hash::of_blob(&d), d)).collect();
+        self.put_claimed(items).await
+    }
+
+    /// A client's batch of blobs (`POST /v1/blobs/upload`, ADR 0134), each
+    /// with the hash the client says it has. Every hash is checked, and
+    /// every blob refused or accepted, before the first write, so a bad
+    /// batch stores nothing. Then each blob is stored, rescued and claimed
+    /// exactly as [`Repo::put_blob`] does it, so GC treats a blob sent in a
+    /// batch as it treats one sent alone. Returns how many were stored.
+    pub async fn put_blob_batch(&self, items: Vec<(Hash, Bytes)>) -> Result<usize> {
+        let n = items.len();
+        // Hashing 8 MiB takes milliseconds: off the async workers.
+        let items = tokio::task::spawn_blocking(move || {
+            for (h, d) in &items {
+                if Hash::of_blob(d) != *h {
+                    return Err(Error::Invalid(format!(
+                        "blob {h}: body does not hash to it"
+                    )));
+                }
+            }
+            Ok(items)
+        })
+        .await
+        .map_err(|e| Error::Other(format!("hashing a blob batch: {e}")))??;
+        self.put_claimed(items).await?;
+        Ok(n)
+    }
+
+    /// Store `items` (each blob with its own hash) through
+    /// [`Repo::put_rescuing_many`] and claim them in one batch.
+    async fn put_claimed(&self, items: Vec<(Hash, Bytes)>) -> Result<Vec<Hash>> {
+        for (_, d) in &items {
             refuse_object_preimage(d)?;
         }
-        let items: Vec<(Hash, Bytes)> = data.into_iter().map(|d| (Hash::of_blob(&d), d)).collect();
         let hashes: Vec<Hash> = items.iter().map(|(h, _)| *h).collect();
         self.put_rescuing_many(items, &[]).await?;
         let now = time_value(unix_now());
@@ -3602,6 +3633,71 @@ mod tests {
             .unwrap();
         assert_eq!(again.condemned, 1);
         assert_eq!(r2.missing_blobs(&[orphan2]).await.unwrap(), [orphan2]);
+    }
+
+    /// A blob sent in a batch (ADR 0134) is claimed like one sent alone:
+    /// an old orphan sent again survives the run that would have taken it,
+    /// a condemned one sent during the fence is rescued, and the claim
+    /// expires with the same grace window.
+    #[tokio::test]
+    async fn a_batch_upload_claims_and_rescues_like_a_put() {
+        let (r, blobs, orphan, t) = orphan_setup("batched bytes").await;
+        let alone = Bytes::from_static(b"sent alone");
+        let put = r.put_blob(alone.clone()).await.unwrap();
+        let item = |s: &'static str| {
+            (
+                Hash::of_blob(s.as_bytes()),
+                Bytes::from_static(s.as_bytes()),
+            )
+        };
+        assert_eq!(
+            r.put_blob_batch(vec![item("batched bytes"), item("other")])
+                .await
+                .unwrap(),
+            2
+        );
+        let (batched, single) = (claim_at(&r, &orphan).await, claim_at(&r, &put).await);
+        assert!(batched.is_some() && single.is_some());
+        assert!(
+            (batched.unwrap() - single.unwrap()).abs() <= 5,
+            "same claim time"
+        );
+        let r1 = gc(&r, 24, false).await;
+        assert_eq!(r1.collect.deleted, 0);
+        assert!(blobs.contains(&orphan).await.unwrap());
+        // The claim runs out with the grace window, as a PUT's does.
+        let later = gc_at(&r, 24, false, now() + 48 * HOUR).await;
+        assert!(later.collect.deleted >= 1);
+        assert!(!blobs.contains(&orphan).await.unwrap());
+        assert!(!blobs.contains(&put).await.unwrap());
+
+        // Condemned, then sent in a batch during the fence: rescued.
+        let (r2, blobs2, orphan2, t2) = orphan_setup("batched 2").await;
+        condemn(&r2, &opts(1, false), &TestClock::at(t2))
+            .await
+            .unwrap();
+        assert_eq!(r2.missing_blobs(&[orphan2]).await.unwrap(), [orphan2]);
+        r2.put_blob_batch(vec![item("batched 2")]).await.unwrap();
+        assert!(r2.missing_blobs(&[orphan2]).await.unwrap().is_empty());
+        let done = collect(&r2, &opts(1, false), &TestClock::at(t2 + FENCE))
+            .await
+            .unwrap();
+        assert_eq!((done.deleted, done.rescued_by_claim), (0, 1));
+        assert!(blobs2.contains(&orphan2).await.unwrap());
+        let _ = t;
+    }
+
+    /// One blob that does not hash to its hash refuses the whole batch
+    /// before anything is written or claimed.
+    #[tokio::test]
+    async fn a_bad_blob_refuses_the_whole_batch() {
+        let (r, blobs) = setup();
+        let good = (Hash::of_blob(b"good"), Bytes::from_static(b"good"));
+        let bad = (Hash::of_blob(b"claimed"), Bytes::from_static(b"actual"));
+        let e = r.put_blob_batch(vec![good.clone(), bad]).await.unwrap_err();
+        assert!(matches!(e, Error::Invalid(_)), "{e}");
+        assert!(!blobs.contains(&good.0).await.unwrap());
+        assert!(claim_at(&r, &good.0).await.is_none());
     }
 
     #[tokio::test]

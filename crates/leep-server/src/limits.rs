@@ -1200,7 +1200,7 @@ impl Drop for BodyCharge {
     }
 }
 
-const BODY_CLASSES: [&str; 2] = ["blob", "json"];
+const BODY_CLASSES: [&str; 3] = ["blob", "blob-batch", "json"];
 const BODY_REFUSALS: [&str; 3] = ["budget", "principal", "size"];
 
 impl BodyBudget {
@@ -1264,6 +1264,14 @@ impl BodyBudget {
             && path != "/v1/blobs/missing"
         {
             ("blob", self.limits.max_blob_bytes)
+        } else if req.method() == axum::http::Method::POST && path == "/v1/blobs/upload" {
+            // A batch of blobs (ADR 0134): a client that meets the cap sends
+            // its blobs one PUT at a time instead.
+            (
+                "blob-batch",
+                (leep_core::api::MAX_BLOB_UPLOAD_BATCH_BYTES as usize)
+                    .min(self.limits.max_blob_bytes),
+            )
         } else {
             ("json", self.limits.max_json_bytes)
         }
@@ -1283,7 +1291,7 @@ impl BodyBudget {
             return Err(route_too_large(class, cap));
         }
         let undeclared = match class {
-            "blob" => cap as u64,
+            "blob" | "blob-batch" => cap as u64,
             _ => UNDECLARED_JSON_CHARGE,
         };
         let bytes = match declared {
@@ -1352,6 +1360,7 @@ fn route_too_large(class: &'static str, cap: usize) -> Response {
         .increment(1);
     let (what, flag) = match class {
         "blob" => ("a blob upload", "--max-blob-bytes"),
+        "blob-batch" => ("a batch of blobs", "--max-blob-bytes, at most 8 MiB"),
         _ => ("this request", "--max-json-body-bytes"),
     };
     refuse(

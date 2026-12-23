@@ -13,6 +13,7 @@
 //! | GET  | `/v1/blobs/{hash}` | – | raw bytes, or 404 |
 //! | POST | `/v1/blobs/missing` | [`MissingBlobsRequest`] | [`MissingBlobsResponse`]; 400 if over [`MAX_MISSING_BLOBS`] hashes |
 //! | POST | `/v1/blobs/batch` | [`BlobBatchRequest`] | many blobs in one `application/octet-stream` answer, framed as docs/FORMATS.md, "Batched blob download", says: the asked blobs in order, each once, a missing one as a `missing` record, stopping before the blob that would take the answer past `max_bytes` (default and cap [`MAX_BLOB_BATCH_BYTES`]) unless it is the first; 400 if over [`MAX_BLOB_BATCH`] hashes; advertised as [`FEATURE_BLOB_BATCH`]; a query, so a read token may call it (ADR 0111) |
+//! | POST | `/v1/blobs/upload` | many blobs in one `application/octet-stream` body, framed as docs/FORMATS.md, "Batched blob upload", says: at most [`MAX_BLOB_UPLOAD_BATCH`] blob records, each hash once, the body at most [`MAX_BLOB_UPLOAD_BATCH_BYTES`] (and `--max-blob-bytes`) | [`BlobUploadResponse`]; 400 (nothing stored) if the framing is bad, a record is not a blob, a hash is repeated or a blob's bytes do not hash to its hash; 413 if the body is over the cap; 200 means every blob is stored and claimed as a `PUT` stores and claims it; advertised as [`FEATURE_BLOB_UPLOAD_BATCH`]; a write (ADR 0134) |
 //! | POST | `/v1/changesets?squash_of=T` | [`Changeset`] | [`CreateChangesetResponse`] (with `notices` for the creator's session, ADR 0096). `squash_of` (optional, [`CreateChangesetQuery`]) claims the changeset is a squash of `T`: one parent P, `T`'s tree, P in `T`'s history. A claim that fails, or whose list of held changesets would pass [`crate::squash_of::MAX_SQUASH_HOLDS`], is 400 and stores nothing; one that holds is kept in a `squash-of-v1` row written only if this write inserts the changeset, and named in `squash_of` (ADR 0129) |
 //! | GET  | `/v1/changesets/{id}` | – | [`ChangesetInfo`] (`id` may also be a revision as for `/v1/resolve/{rev}`, with `/` sent as `%2F`; the answer then carries [`RESOLVED_HEADER`]; ADR 0082) |
 //! | GET  | `/v1/resolve/{rev}` | – | [`ResolveResponse`] (`rev` = ref name, full 64-hex id or short tag name, optionally followed by `~N` / `^N` steps; 404 if a step walks past a root, 400 if the suffix is malformed or uses `@{...}`; ADR 0064) |
@@ -858,6 +859,11 @@ pub const FEATURE_LAND_CLEAN_BLOBS: &str = "land-clean-blobs";
 /// and fetches blob by blob from any other.
 pub const FEATURE_BLOB_BATCH: &str = "blob-batch";
 
+/// In [`ReadyResponse::features`]: the server answers `POST
+/// /v1/blobs/upload` (ADR 0134). A client sends batches only to a server
+/// that names it, and one `PUT` per blob to any other.
+pub const FEATURE_BLOB_UPLOAD_BATCH: &str = "blob-upload-batch";
+
 /// One store that failed its readiness check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadyFailure {
@@ -908,6 +914,22 @@ pub struct BlobBatchRequest {
     /// smaller of this and [`MAX_BLOB_BATCH_BYTES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_bytes: Option<u64>,
+}
+
+/// Most blob records one `POST /v1/blobs/upload` body may hold (ADR 0134).
+pub const MAX_BLOB_UPLOAD_BATCH: usize = 1024;
+
+/// Largest `POST /v1/blobs/upload` body, framing included (ADR 0134); a
+/// server's `--max-blob-bytes` may lower it. A client sends a larger blob
+/// with `PUT /v1/blobs/{hash}`.
+pub const MAX_BLOB_UPLOAD_BATCH_BYTES: u64 = 8 << 20;
+
+/// Answer of `POST /v1/blobs/upload` (ADR 0134).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobUploadResponse {
+    /// Blob records in the body, every one now stored and claimed; the same
+    /// whether or not the server already had them.
+    pub stored: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3128,6 +3150,17 @@ mod tests {
         );
         let back: RebaseOntoResponse = serde_json::from_value(v).unwrap();
         assert!(matches!(back, RebaseOntoResponse::Conflicts { .. }));
+    }
+
+    #[test]
+    fn blob_upload_response_shape_is_stable() {
+        let r = BlobUploadResponse { stored: 3 };
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            serde_json::json!({"stored": 3})
+        );
+        let back: BlobUploadResponse = serde_json::from_str(r#"{"stored":3}"#).unwrap();
+        assert_eq!(back, r);
     }
 
     #[test]

@@ -83,6 +83,10 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
     let work: Vec<(&Hash, &String)> = sources.iter().collect();
     let jobs = upload_jobs();
     let width = Width::new(jobs);
+    // Small missing blobs wait here for batches (ADR 0134); the rest, and
+    // all of them for a server without batches, go one PUT each below.
+    let batching = missing.len() >= 2 && batches_wanted(ctx);
+    let batched: Mutex<Vec<(Hash, usize)>> = Mutex::new(Vec::new());
     for_each_parallel(&work, jobs, |&(hash, path)| {
         let abs = ctx.wc.abs(path);
         let data = read_content(&abs, &fs::symlink_metadata(&abs)?)?;
@@ -92,7 +96,9 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
             )));
         }
         ctx.cache.put(hash, &data)?;
-        if missing.contains(hash) {
+        if missing.contains(hash) && batching && data.len() <= BATCH_BLOB_MAX {
+            batched.lock().unwrap().push((*hash, data.len()));
+        } else if missing.contains(hash) {
             // Sent again after a 429 from the copy just cached.
             let mut first = Some(data);
             width.send(|| {
@@ -107,7 +113,124 @@ pub fn upload_changes(ctx: &Ctx, st: &Status) -> Result<BTreeMap<RepoPath, FileC
         }
         Ok(())
     })?;
+    let mut batched = batched.into_inner().unwrap();
+    if !batched.is_empty() {
+        // Sorted, so the batches do not depend on thread timing.
+        batched.sort_unstable();
+        upload_batched(ctx, &batched, &width)?;
+    }
     Ok(changes)
+}
+
+/// Blobs up to this size are sent in batches; a larger one goes alone.
+/// Small enough that a few always share a batch.
+const BATCH_BLOB_MAX: usize = 1 << 20;
+
+/// Batches in flight at once, as for batched downloads (ADR 0111).
+const BATCH_JOBS: usize = 4;
+
+/// `LEEP_BLOB_UPLOAD_BATCH=0` sends every blob with its own PUT.
+fn batch_upload_enabled() -> bool {
+    std::env::var("LEEP_BLOB_UPLOAD_BATCH").map_or(true, |v| v.trim() != "0")
+}
+
+/// Whether this server takes `POST /v1/blobs/upload`. Its features came
+/// with the answer to `POST /v1/blobs/missing` (ADR 0120), so this usually
+/// costs no request; only when that answer did not carry them (something
+/// in between dropped the header) is `GET /v1/ready` asked.
+fn batches_wanted(ctx: &Ctx) -> bool {
+    use leep_core::api::FEATURE_BLOB_UPLOAD_BATCH;
+    if !batch_upload_enabled() {
+        return false;
+    }
+    let features = match crate::skew::seen() {
+        Some(info) => info.features,
+        None => ctx.client.server_features().unwrap_or_default(),
+    };
+    features.iter().any(|f| f == FEATURE_BLOB_UPLOAD_BATCH)
+}
+
+/// The batches of `blobs` (hash and size): runs of at most
+/// [`leep_core::api::MAX_BLOB_UPLOAD_BATCH`] blobs whose framed body stays
+/// within [`leep_core::api::MAX_BLOB_UPLOAD_BATCH_BYTES`].
+fn plan_batches(blobs: &[(Hash, usize)]) -> Vec<&[(Hash, usize)]> {
+    use leep_core::api::{MAX_BLOB_UPLOAD_BATCH, MAX_BLOB_UPLOAD_BATCH_BYTES};
+    use leep_core::blob_batch::BLOB_OVERHEAD;
+    // The version byte and the end record.
+    const FRAME: usize = 1 + 1 + 4;
+    let cap = MAX_BLOB_UPLOAD_BATCH_BYTES as usize;
+    let mut out = Vec::new();
+    let (mut start, mut bytes) = (0, FRAME);
+    for (i, (_, size)) in blobs.iter().enumerate() {
+        let add = BLOB_OVERHEAD + size;
+        if i > start && (i - start == MAX_BLOB_UPLOAD_BATCH || bytes + add > cap) {
+            out.push(&blobs[start..i]);
+            (start, bytes) = (i, FRAME);
+        }
+        bytes += add;
+    }
+    if start < blobs.len() {
+        out.push(&blobs[start..]);
+    }
+    out
+}
+
+/// The time one batch of `bytes` may take: the per-blob download rule
+/// (`materialize::blob_timeout`), 30 s plus the body at 32 KiB/s, capped at
+/// the client's 300 s. A full 8 MiB batch gets 286 s, so with
+/// [`BATCH_JOBS`] in flight the slowest uplink that finishes is about
+/// 4 x 8 MiB / 286 s, 117 KiB/s (under 1 Mbit/s).
+pub(crate) fn batch_timeout(bytes: usize) -> Duration {
+    Duration::from_secs(30)
+        .saturating_add(Duration::from_secs(bytes as u64 / (32 * 1024)))
+        .min(Duration::from_secs(300))
+}
+
+/// Send `blobs` (already in the cache) in batches, [`BATCH_JOBS`] at once,
+/// a `429` narrowing how many go as for single uploads. When the server or
+/// a proxy refuses the path or the size ([`crate::client::BatchPut::Refused`]),
+/// say so once and send that batch's blobs, and every later batch's, one
+/// `PUT` at a time through `puts`; the refused batch is not sent again.
+fn upload_batched(ctx: &Ctx, blobs: &[(Hash, usize)], puts: &Width) -> Result<()> {
+    use crate::client::BatchPut;
+    let batches = plan_batches(blobs);
+    let width = Width::new(BATCH_JOBS);
+    let single = AtomicBool::new(false);
+    let told = std::sync::Once::new();
+    let read = |h: &Hash| {
+        ctx.cache.get(h).ok_or_else(|| {
+            CliError::user(format!("blob {h} left the cache while committing; retry"))
+        })
+    };
+    let one_by_one = |batch: &[(Hash, usize)]| {
+        batch
+            .iter()
+            .try_for_each(|(h, _)| puts.send(|| ctx.client.put_blob(h, read(h)?)))
+    };
+    for_each_parallel(&batches, BATCH_JOBS, |batch| {
+        if single.load(Ordering::Relaxed) {
+            return one_by_one(batch);
+        }
+        let mut body = leep_core::blob_batch::Encoder::new();
+        for (h, _) in batch.iter() {
+            body.blob(h, &read(h)?);
+        }
+        let body = body.finish();
+        let timeout = batch_timeout(body.len());
+        match width.send(|| ctx.client.put_blob_batch(body.clone(), timeout))? {
+            BatchPut::Stored(_) => Ok(()),
+            BatchPut::Refused(status) => {
+                single.store(true, Ordering::Relaxed);
+                told.call_once(|| {
+                    eprintln!(
+                        "leep: the server or a proxy refused a batch of blobs (HTTP {status}); \
+                         sending the rest one at a time"
+                    );
+                });
+                one_by_one(batch)
+            }
+        }
+    })
 }
 
 /// Blob uploads in flight at once, unless `LEEP_UPLOAD_JOBS` says otherwise.

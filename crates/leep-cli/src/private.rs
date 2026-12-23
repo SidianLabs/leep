@@ -436,6 +436,7 @@ mod tests {
         assert!(request_writes(&Method::POST, "/v1/refs/x/v1/context"));
         assert!(request_writes(&Method::POST, "/v1/refs/x/v1/blobs/missing"));
         assert!(request_writes(&Method::PUT, "/v1/blobs/x"));
+        assert!(request_writes(&Method::POST, "/v1/blobs/upload"));
         assert!(request_writes(&Method::POST, "/v1/changesets"));
         assert!(request_writes(&Method::POST, "/v1/land"));
         assert!(request_writes(&Method::DELETE, "/v1/notes/1"));
