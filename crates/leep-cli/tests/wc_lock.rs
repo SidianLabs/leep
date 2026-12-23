@@ -177,30 +177,44 @@ fn a_writer_that_cannot_wait_fails_with_the_conflict_code() {
     ));
     started(wc.path());
 
-    std::fs::write(wc.path().join("a.txt"), "edited\n").unwrap();
-    let out = leep_cmd(&mock, cache.path(), wc.path(), &["commit", "-m", "edit"])
-        .env("LEEP_LOCK_WAIT", "0")
-        .output()
-        .unwrap();
+    let out = leep_cmd(
+        &mock,
+        cache.path(),
+        wc.path(),
+        &["config", "author", "other"],
+    )
+    .env("LEEP_LOCK_WAIT", "0")
+    .output()
+    .unwrap();
     assert_eq!(out.status.code(), Some(5), "{out:?}");
     let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("`leep config` did not run"), "{err}");
     assert!(err.contains("another leep command"), "{err}");
-    assert!(err.contains("leep switch"), "names the holder: {err}");
+    assert!(
+        err.contains("(leep switch, pid "),
+        "names the holder: {err}"
+    );
 
-    // A reader waits instead, and sees the switch whole.
+    // A reader waits instead, and sees the switch whole: never a checkout
+    // cut off part-way.
     let st = leep_cmd(&mock, cache.path(), wc.path(), &["--json", "status"])
         .env("LEEP_LOCK_WAIT", "60")
         .output()
         .unwrap();
-    let one = one.wait_with_output().unwrap();
+    ok(&one.wait_with_output().unwrap());
     mock.data.lock().unwrap().blob_delay = None;
-    // The switch refuses: the edit made while it downloaded is in the way,
-    // or it went first and the edit is a change on b. Either way, status
-    // never reports a checkout cut off part-way.
-    let st =
-        String::from_utf8_lossy(&st.stdout).into_owned() + &String::from_utf8_lossy(&st.stderr);
-    assert!(!st.contains("interrupted"), "{st}");
-    let _ = one;
+    let st: Value = serde_json::from_str(&ok(&st)).unwrap();
+    assert_eq!(st["target_ref"], "b", "{st}");
+    assert_eq!(st["changes"], serde_json::json!([]), "{st}");
+    assert_eq!(
+        std::fs::read_to_string(wc.path().join("a.txt")).unwrap(),
+        "a on b\n"
+    );
+    let config = std::fs::read_to_string(wc.path().join(".leep/config.json")).unwrap();
+    assert!(
+        !config.contains("other"),
+        "the refused command changed nothing: {config}"
+    );
 }
 
 /// A lock dies with its process: a command killed while it holds it does

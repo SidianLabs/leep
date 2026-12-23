@@ -1519,8 +1519,11 @@ and `diff` wait for one to finish so they never see half of it. Reading
 commands such as `log`, `show` and `review` never wait. A command that has
 waited `LEEP_LOCK_WAIT` seconds (10) fails with exit 5 and changes nothing:
 `` `leep commit` did not run: the working copy ... is in use by another leep
-command (last taken by leep land, pid 4242)``. The lock goes away with its
-process, even a killed one. Two agents should each have their own working
+command (leep land, pid 4242)``, naming the other command only while it
+holds the lock. The lock goes away with its process, even a killed one.
+`bisect run` lets go of it while your command runs, so the command may run
+`leep`; one that changes the working copy stops the bisect unmarked. Two
+agents should each have their own working
 copy ([ADR 0132](adr/0132-working-copy-lock.md)).
 
 ## Large checkouts and slow links

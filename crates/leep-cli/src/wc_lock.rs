@@ -19,19 +19,27 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::cli::Command;
-use crate::commands::{context::WorkCmd, session::SessionCmd, stash::StashCmd};
+use crate::commands::{
+    bisect::BisectCmd, context::WorkCmd, env::EnvCmd, session::SessionCmd, stash::StashCmd,
+};
 use crate::error::{CliError, Result};
 use crate::private::PrivateCmd;
 use crate::state::DIR;
 
 /// The lock file in `.leep`.
 pub const LOCK_FILE: &str = "lock";
-/// Who last took the lock, for the message of a command that waits; a
-/// separate file, since Windows keeps others from reading a locked one.
+/// What the exclusive holder is (`leep switch, pid N`), for the message of
+/// a command that waits; a separate file, since Windows keeps others from
+/// reading a locked one. Named only while [`ALIVE_PREFIX`] proves it.
 pub const HOLDER_FILE: &str = "lock.holder";
+/// `lock.pid-N`: held exclusive by process N for exactly as long as it
+/// holds the working copy lock exclusive. A waiter that cannot lock it knows
+/// N is alive and holding; one it can lock was left by a killed process.
+pub const ALIVE_PREFIX: &str = "lock.pid-";
 /// Seconds to wait for the lock before giving up; `0` gives up at once.
 pub const LOCK_WAIT_ENV: &str = "LEEP_LOCK_WAIT";
 /// Long enough for a `status` to wait out a commit; short enough that an
@@ -47,10 +55,75 @@ pub enum Mode {
     Exclusive,
 }
 
-/// Held until dropped (or the process ends).
+/// A held lock, released when dropped (or when the process ends).
 #[derive(Debug)]
 pub struct WcLock {
-    _file: Option<File>,
+    root: PathBuf,
+    mode: Mode,
+    what: &'static str,
+    /// `None` where locks do not work: the command runs unlocked.
+    file: Option<File>,
+    /// With [`Mode::Exclusive`]: `lock.pid-N`, held.
+    alive: Option<(File, PathBuf)>,
+}
+
+impl Drop for WcLock {
+    fn drop(&mut self) {
+        if let Some((f, path)) = self.alive.take() {
+            let dir = self.root.join(DIR);
+            if holder_pid(&dir) == Some(std::process::id()) {
+                let _ = fs::remove_file(dir.join(HOLDER_FILE));
+            }
+            drop(f);
+            let _ = fs::remove_file(path);
+        }
+        // The main lock goes last, with the file.
+        self.file.take();
+    }
+}
+
+/// The lock this command holds, so [`release`] and [`unlocked`] can reach
+/// it from deep inside a command.
+static HELD: Mutex<Option<WcLock>> = Mutex::new(None);
+
+/// Releases the command's lock when the command returns.
+#[must_use]
+pub struct Guard(());
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        release();
+    }
+}
+
+/// Give up the command's lock early: its reading or writing is done (a
+/// `diff` about to start a pager, which may stay open for an hour).
+pub fn release() {
+    let held = HELD.lock().unwrap_or_else(|e| e.into_inner()).take();
+    drop(held);
+}
+
+/// Run `f` without the command's lock, then take it again (waiting as at
+/// the start). For a command that runs another program which may run
+/// `leep` in the same working copy (`bisect run`). The second value is the
+/// error if the lock could not be taken again; the caller must then stop
+/// without writing.
+pub fn unlocked<T>(f: impl FnOnce() -> T) -> (T, Result<()>) {
+    let held = HELD.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(held) = held else {
+        return (f(), Ok(()));
+    };
+    let (root, mode, what) = (held.root.clone(), held.mode, held.what);
+    drop(held);
+    let out = f();
+    let again = wait_from_env().and_then(|wait| take(&root, mode, what, wait));
+    match again {
+        Ok(lock) => {
+            *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(lock);
+            (out, Ok(()))
+        }
+        Err(e) => (out, Err(e)),
+    }
 }
 
 /// The lock `cmd` takes and the name it is known by in messages, or `None`
@@ -78,7 +151,10 @@ pub fn mode(cmd: &Command) -> Option<(Mode, &'static str)> {
         Command::Land(_) => (X, "land"),
         Command::Sync(_) => (X, "sync"),
         Command::Switch(_) => (X, "switch"),
-        Command::Bisect(_) => (X, "bisect"),
+        Command::Bisect(c) => match c {
+            BisectCmd::Log => (S, "bisect log"),
+            _ => (X, "bisect"),
+        },
         Command::Config(a) if a.value.is_some() || a.unset => {
             if a.global {
                 return None;
@@ -93,6 +169,11 @@ pub fn mode(cmd: &Command) -> Option<(Mode, &'static str)> {
             (X, "session")
         }
         Command::Work(WorkCmd::Start(_)) => (X, "work start"),
+        // `.leep/agent.json`, unless `LEEP_AGENT_ENV` names another file.
+        Command::Env(a) => match a.cmd {
+            Some(EnvCmd::Set(_) | EnvCmd::Unset(_)) => (X, "env"),
+            Some(EnvCmd::Show | EnvCmd::Export) | None => return None,
+        },
         Command::Status => (S, "status"),
         Command::Diff(_) => (S, "diff"),
         // Server only, or reading no more of the state than its base.
@@ -122,7 +203,6 @@ pub fn mode(cmd: &Command) -> Option<(Mode, &'static str)> {
         | Command::Watch(_)
         | Command::Context(_)
         | Command::Whoami
-        | Command::Env(_)
         | Command::Completions(_)
         | Command::Agent(_)
         | Command::Cache(_)
@@ -142,14 +222,17 @@ pub fn root_of(start: &Path) -> Option<PathBuf> {
 
 /// The lock `cmd` needs on the working copy around the current directory,
 /// if it needs one and is in a working copy.
-pub fn for_command(cmd: &Command) -> Result<Option<WcLock>> {
+/// The lock is held until the returned guard drops, or [`release`].
+pub fn for_command(cmd: &Command) -> Result<Guard> {
     let Some((mode, what)) = mode(cmd) else {
-        return Ok(None);
+        return Ok(Guard(()));
     };
     let Some(root) = std::env::current_dir().ok().and_then(|d| root_of(&d)) else {
-        return Ok(None);
+        return Ok(Guard(()));
     };
-    take(&root, mode, what, wait_from_env()?).map(Some)
+    let lock = take(&root, mode, what, wait_from_env()?)?;
+    *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(lock);
+    Ok(Guard(()))
 }
 
 /// The wait from [`LOCK_WAIT_ENV`], or [`DEFAULT_WAIT`].
@@ -167,17 +250,17 @@ pub fn wait_from_env() -> Result<Duration> {
 /// Where locks do not work (a file system without them, a `.leep` that
 /// cannot be written), the command goes ahead unlocked, as before the
 /// lock existed; its own writes, if any, then fail on their own.
-pub fn take(root: &Path, mode: Mode, what: &str, wait: Duration) -> Result<WcLock> {
+pub fn take(root: &Path, mode: Mode, what: &'static str, wait: Duration) -> Result<WcLock> {
     let dir = root.join(DIR);
-    let file = match OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(LOCK_FILE))
-    {
-        Ok(f) => f,
-        Err(_) => return Ok(WcLock { _file: None }),
+    let mut lock = WcLock {
+        root: root.to_path_buf(),
+        mode,
+        what,
+        file: None,
+        alive: None,
+    };
+    let Ok(file) = open(&dir.join(LOCK_FILE)) else {
+        return Ok(lock);
     };
     let deadline = Instant::now() + wait;
     let started = Instant::now();
@@ -193,36 +276,85 @@ pub fn take(root: &Path, mode: Mode, what: &str, wait: Duration) -> Result<WcLoc
                 if !said && started.elapsed() >= SAY_AFTER {
                     eprintln!(
                         "waiting for another leep command in this working copy{}...",
-                        holder(&dir).map(|h| format!(" ({h})")).unwrap_or_default()
+                        current_holder(&dir)
+                            .map(|h| format!(" ({h})"))
+                            .unwrap_or_default()
                     );
                     said = true;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(TryLockError::WouldBlock) => return Err(busy(root, &dir, what, wait)),
-            Err(TryLockError::Error(_)) => return Ok(WcLock { _file: None }),
+            Err(TryLockError::Error(_)) => return Ok(lock),
         }
     }
+    lock.file = Some(file);
     if mode == Mode::Exclusive {
-        let _ = write_holder(&dir, what);
+        lock.alive = mark_alive(&dir, what);
     }
-    Ok(WcLock { _file: Some(file) })
+    Ok(lock)
 }
 
-fn write_holder(dir: &Path, what: &str) -> std::io::Result<()> {
-    let mut f = File::create(dir.join(HOLDER_FILE))?;
-    writeln!(f, "leep {what}, pid {}", std::process::id())
+fn open(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
 }
 
-fn holder(dir: &Path) -> Option<String> {
+/// Hold `lock.pid-N` and name this process in [`HOLDER_FILE`]; first
+/// remove the `lock.pid-*` files of killed holders. Best effort: without
+/// them a waiter names nobody.
+fn mark_alive(dir: &Path, what: &str) -> Option<(File, PathBuf)> {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            if !name.to_string_lossy().starts_with(ALIVE_PREFIX) {
+                continue;
+            }
+            let stale = open(&e.path()).is_ok_and(|f| f.try_lock().is_ok());
+            if stale {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    let pid = std::process::id();
+    let path = dir.join(format!("{ALIVE_PREFIX}{pid}"));
+    let f = open(&path).ok()?;
+    f.try_lock().ok()?;
+    let mut h = File::create(dir.join(HOLDER_FILE)).ok()?;
+    writeln!(h, "leep {what}, pid {pid}").ok()?;
+    Some((f, path))
+}
+
+fn holder_text(dir: &Path) -> Option<String> {
     let text = fs::read_to_string(dir.join(HOLDER_FILE)).ok()?;
     let line = text.lines().next()?.trim();
     (!line.is_empty() && line.len() < 200).then(|| line.to_string())
 }
 
+fn holder_pid(dir: &Path) -> Option<u32> {
+    holder_text(dir)?.rsplit_once(", pid ")?.1.parse().ok()
+}
+
+/// The exclusive holder, only when it provably holds the lock now: its
+/// `lock.pid-N` is locked, which it is only while N is alive and holding.
+/// A shared holder (a `status`) is never named.
+fn current_holder(dir: &Path) -> Option<String> {
+    let text = holder_text(dir)?;
+    let pid = holder_pid(dir)?;
+    let alive = open(&dir.join(format!("{ALIVE_PREFIX}{pid}"))).ok()?;
+    match alive.try_lock() {
+        Err(TryLockError::WouldBlock) => Some(text),
+        _ => None,
+    }
+}
+
 fn busy(root: &Path, dir: &Path, what: &str, wait: Duration) -> CliError {
-    let by = holder(dir)
-        .map(|h| format!(" (last taken by {h})"))
+    let by = current_holder(dir)
+        .map(|h| format!(" ({h})"))
         .unwrap_or_default();
     CliError::conflict(format!(
         "`leep {what}` did not run: the working copy {} is in use by another leep \
@@ -258,6 +390,54 @@ mod tests {
         assert!(e.to_string().contains("leep commit, pid"), "{e}");
         drop(w);
         take(d.path(), Mode::Shared, "status", zero).unwrap();
+    }
+
+    #[test]
+    fn only_a_holder_known_to_hold_it_now_is_named() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join(DIR);
+        fs::create_dir(&dir).unwrap();
+        let zero = Duration::ZERO;
+        // A killed writer leaves its files, but holds nothing.
+        fs::write(dir.join(HOLDER_FILE), "leep land, pid 999999\n").unwrap();
+        fs::write(dir.join(format!("{ALIVE_PREFIX}999999")), "").unwrap();
+        let r = take(d.path(), Mode::Shared, "status", zero).unwrap();
+        let e = take(d.path(), Mode::Exclusive, "commit", zero).unwrap_err();
+        assert!(
+            !e.to_string().contains("pid"),
+            "a reader is never named: {e}"
+        );
+        drop(r);
+        let w = take(d.path(), Mode::Exclusive, "commit", zero).unwrap();
+        assert!(
+            !dir.join(format!("{ALIVE_PREFIX}999999")).exists(),
+            "the killed writer's file is cleared"
+        );
+        let e = take(d.path(), Mode::Exclusive, "sync", zero).unwrap_err();
+        let me = format!("leep commit, pid {}", std::process::id());
+        assert!(e.to_string().contains(&me), "{e}");
+        drop(w);
+        assert!(!dir.join(HOLDER_FILE).exists());
+        let e = {
+            let _r = take(d.path(), Mode::Shared, "diff", zero).unwrap();
+            take(d.path(), Mode::Exclusive, "sync", zero).unwrap_err()
+        };
+        assert!(!e.to_string().contains("pid"), "{e}");
+    }
+
+    #[test]
+    fn unlocked_lets_go_and_takes_the_lock_again() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join(DIR)).unwrap();
+        let w = take(d.path(), Mode::Exclusive, "bisect", Duration::ZERO).unwrap();
+        *HELD.lock().unwrap() = Some(w);
+        let (inner, again) =
+            unlocked(|| take(d.path(), Mode::Exclusive, "status", Duration::ZERO).map(drop));
+        inner.unwrap();
+        again.unwrap();
+        assert!(take(d.path(), Mode::Shared, "status", Duration::ZERO).is_err());
+        release();
+        take(d.path(), Mode::Shared, "status", Duration::ZERO).unwrap();
     }
 
     #[test]

@@ -24,9 +24,18 @@ left to clean up.
   switch, commit, amend, stash push/apply/pop/drop, restore, apply, resolve,
   reset, merge, rebase, cherry-pick, revert, land, sync, bisect, `config`
   set or unset in the working copy, `private on/off`, `session
-  start/update/end`, `work start`) hold it exclusive.
-- `status` and `diff`, which read the files, hold it shared: they never
-  wait for each other, only for a writer, and never see a write half done.
+  start/update/end`, `work start`, `env set/unset`) hold it exclusive.
+- `status`, `diff` and `bisect log`, which only read, hold it shared: they
+  never wait for each other, only for a writer, and never see a write half
+  done. `diff` lets go before it starts a pager, which may stay open for
+  hours.
+- `bisect run` lets go while the user's command runs, since that command
+  may run `leep` in the same folder; a child that waited and failed would
+  have its exit code read as "bad". Afterwards it takes the lock again and
+  compares `.leep/state.json`, `config.json` and `bisect.json` with what
+  they were; if any changed, or the lock cannot be had, it stops without
+  marking the changeset (exit 5). The child's own exit code means what it
+  always did.
 - Everything else (log, show, branch, tag, review, who, watch, ...) reads
   at most the base and takes no lock, so it never waits.
   `wc_lock::mode` is an exhaustive match, so a new command has to choose.
@@ -34,9 +43,14 @@ left to clean up.
 The lock is taken before the state is read, at the start of the command,
 and held until it returns. A command waits up to `LEEP_LOCK_WAIT` seconds
 (default 10; `0` fails at once), saying after a second that it is waiting,
-then fails with the conflict exit code (5), marked retryable, naming the
-holder from `.leep/lock.holder` (`leep switch, pid N`; a separate file,
-because Windows keeps other processes from reading a locked one). A brief
+then fails with the conflict exit code (5), marked retryable. It names the
+holder (`leep switch, pid N`, from `.leep/lock.holder`, a separate file
+because Windows keeps other processes from reading a locked one) only when
+that holder provably holds the lock now: an exclusive holder also holds
+`.leep/lock.pid-N` for exactly as long, so a waiter that cannot lock that
+file knows N is alive and holding. A killed holder's files are left
+unlocked, are never named, and are removed by the next exclusive holder; a
+shared holder is never named. A brief
 wait lets a `status` sit out a `commit`; failing after it tells an agent
 stuck behind a long `land` why, instead of hanging.
 

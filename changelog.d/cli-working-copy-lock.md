@@ -8,4 +8,5 @@
   even when killed.
 - **Added.** `LEEP_LOCK_WAIT` sets how many seconds a command waits for
   the lock (10); after that it fails with exit 5, naming the command that
-  holds it, and changes nothing.
+  holds it, and changes nothing. `bisect run` lets go of the lock while
+  its command runs, so the command can run `leep` in the same folder.

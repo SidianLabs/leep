@@ -23,6 +23,20 @@ fn bisect_run_helper() {
     if let Ok(code) = std::env::var("BISECT_HELPER_EXIT") {
         std::process::exit(code.parse().unwrap());
     }
+    // `BISECT_HELPER_LEEP`: run that `leep` here first, with the arguments
+    // in `BISECT_HELPER_LEEP_ARGS` (space-separated), as a test script
+    // that calls leep would; its failure is a bad changeset (3).
+    if let Ok(leep) = std::env::var("BISECT_HELPER_LEEP") {
+        let args = std::env::var("BISECT_HELPER_LEEP_ARGS").unwrap_or_default();
+        let ok = Command::new(leep)
+            .args(args.split(' ').filter(|a| !a.is_empty()))
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            std::process::exit(3);
+        }
+    }
     let text = ["a.txt", "s.txt"]
         .iter()
         .map(|p| std::fs::read_to_string(p).unwrap_or_default())
@@ -427,4 +441,68 @@ fn marks_in_the_wrong_order_are_refused_without_saving() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("wrong way round"));
     assert!(!wc.path().join(".leep/bisect.json").exists());
+}
+
+/// The command `bisect run` starts may run `leep` in the same working copy:
+/// `bisect run` lets go of the working copy lock while it runs, so a
+/// `leep status` there neither waits nor fails, and each changeset gets
+/// the mark its own code says.
+#[test]
+fn bisect_run_lets_its_command_run_leep_status_here() {
+    let mock = Mock::start();
+    let c = linear(&mock, 12, 7, &[]);
+    let wc = Wc::new(mock);
+    ok(&wc.run(&["bisect", "start", "main", &c[1].to_string()]));
+    let mut args = vec!["--json", "bisect", "run"];
+    let cmd = helper_cmd();
+    args.extend(cmd.iter().map(String::as_str));
+    let out = wc.run_env(
+        &[
+            ("BISECT_HELPER", "1"),
+            ("BISECT_HELPER_LEEP", env!("CARGO_BIN_EXE_leep")),
+            ("BISECT_HELPER_LEEP_ARGS", "status"),
+            ("LEEP_LOCK_WAIT", "1"),
+        ],
+        &args,
+    );
+    let v: Value = serde_json::from_str(&ok(&out)).expect("json");
+    assert_eq!(v["status"], "found", "{v}");
+    assert_eq!(id_of(&v["first_bad"]["id"]), c[7], "{v}");
+    for r in v["runs"].as_array().unwrap() {
+        let i = c.iter().position(|x| *x == id_of(&r["id"])).unwrap();
+        assert_eq!(r["result"], if i >= 7 { "bad" } else { "good" }, "{r}");
+    }
+}
+
+/// A command that writes the working copy's state while `bisect run` waits
+/// for it stops the run with the conflict code, and the changeset it was
+/// testing is not marked.
+#[test]
+fn bisect_run_stops_unmarked_when_its_command_writes_the_working_copy() {
+    let mock = Mock::start();
+    let c = linear(&mock, 12, 7, &[]);
+    let wc = Wc::new(mock);
+    ok(&wc.run(&["bisect", "start", "main", &c[1].to_string()]));
+    let marks = |wc: &Wc| {
+        wc.json(&["bisect", "log"])["entries"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let before = marks(&wc);
+    let mut args = vec!["bisect", "run"];
+    let cmd = helper_cmd();
+    args.extend(cmd.iter().map(String::as_str));
+    let out = wc.run_env(
+        &[
+            ("BISECT_HELPER", "1"),
+            ("BISECT_HELPER_LEEP", env!("CARGO_BIN_EXE_leep")),
+            ("BISECT_HELPER_LEEP_ARGS", "config author someone-else"),
+        ],
+        &args,
+    );
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("was not marked"), "{err}");
+    assert_eq!(marks(&wc), before, "no mark was recorded");
 }
