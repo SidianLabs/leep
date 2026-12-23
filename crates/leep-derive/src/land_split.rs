@@ -34,6 +34,26 @@ fn touches(unsplit: &BTreeSet<RepoPath>, p: &RepoPath) -> bool {
     unsplit.iter().any(|u| related(u, p))
 }
 
+/// Adds to `unsplit` those of `paths` related to it, again until none is
+/// new: one added can relate others to it, as a file deleted above a path
+/// that cannot be split relates every path under that file.
+fn take_related<'a>(
+    unsplit: &mut BTreeSet<RepoPath>,
+    paths: impl Iterator<Item = &'a RepoPath> + Clone,
+) {
+    loop {
+        let late: Vec<RepoPath> = paths
+            .clone()
+            .filter(|p| !unsplit.contains(*p) && touches(unsplit, p))
+            .cloned()
+            .collect();
+        if late.is_empty() {
+            return;
+        }
+        unsplit.extend(late);
+    }
+}
+
 impl Repo {
     /// The whole-stack merge of `stack` (newest first, its changesets
     /// `members`) onto `head` under `policy`, leaving out the members
@@ -64,15 +84,8 @@ impl Repo {
             let m = self.merge_trees(parent, side, own, work).await?;
             unsplit.extend(m.conflicts.into_iter().map(|c| c.path));
             let mut changes = m.changes;
-            let late: Vec<RepoPath> = changes
-                .keys()
-                .filter(|p| touches(&unsplit, p))
-                .cloned()
-                .collect();
-            for p in late {
-                changes.remove(&p);
-                unsplit.insert(p);
-            }
+            take_related(&mut unsplit, changes.keys());
+            changes.retain(|p, _| !unsplit.contains(p));
             side = crate::tree_ops::apply_changes(self, side, &changes).await?;
         }
         let head_tree = self.root_tree(head).await?;
@@ -81,14 +94,10 @@ impl Repo {
             .await?;
         // What the last merge says at a path that cannot be split, or that
         // collides with one, is not the stack's own change.
-        let late: Vec<RepoPath> = m
-            .changes
-            .keys()
-            .chain(m.conflicts.iter().map(|c| &c.path))
-            .filter(|p| touches(&unsplit, p))
-            .cloned()
-            .collect();
-        unsplit.extend(late);
+        take_related(
+            &mut unsplit,
+            m.changes.keys().chain(m.conflicts.iter().map(|c| &c.path)),
+        );
         m.changes.retain(|p, _| !unsplit.contains(p));
         m.conflicts.retain(|c| !unsplit.contains(&c.path));
         if unsplit.is_empty() {

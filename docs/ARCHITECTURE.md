@@ -1098,9 +1098,11 @@ changes out (`land_split`): the stack's side is rebuilt from the fork,
 merging in each member that lands with its own three-way merge and none
 that is skipped, and only then merged against the head. A path where a
 landing member's merge onto that side conflicts (it edits what a skipped
-member wrote), or one above, below or at such a path, cannot be split: it
-is never in `clean` and is a conflict once, between the head's file and
-the stack's, with every differing region marked (`merged_with_markers` is
+member wrote), or one above, below or at such a path, cannot be split
+(taken again until none is new: a file above such a path relates every
+path under the file): it is never in `clean` and is a conflict once,
+between the head's file and the stack's own, which still holds the
+skipped change, with every differing region marked (`merged_with_markers` is
 `None` where one side has no file, a link or no text; the client then
 blocks `leep commit` until `leep resolve`). The head already holding the
 stack's file there is no conflict. So a path that was clean before (the

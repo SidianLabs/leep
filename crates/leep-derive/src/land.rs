@@ -2195,11 +2195,16 @@ impl Repo {
         }
         let origin = match origins.get(&id) {
             Some(o) => *o,
-            None => {
-                let o = self.rebased_origin(id).await?;
-                origins.insert(id, o);
-                o
-            }
+            None => match self.rebased_origin(id).await {
+                Ok(o) => {
+                    origins.insert(id, o);
+                    o
+                }
+                // Whether it copies what `head` has cannot be told: it is
+                // not left out, as for a damaged row on the parent's side.
+                Err(Error::Encoding(_)) => return Ok(false),
+                Err(e) => return Err(e),
+            },
         };
         let Some(o) = origin else {
             return Ok(false);

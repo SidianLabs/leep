@@ -315,3 +315,357 @@ async fn a_stack_that_replays_cleanly_still_lands() {
     };
     assert_eq!(text(&r, got, "f").await.as_deref(), Some("1\n2\nZ\n"));
 }
+
+/// A path that cannot be split under a file that a later member turns
+/// into a directory again: the member's deletion of the file is taken out
+/// with the path under it, and so must every other path under it be,
+/// which only becomes related to what cannot be split through that file.
+#[tokio::test]
+async fn a_file_turned_into_a_directory_over_an_unsplit_path_is_a_conflict() {
+    let r = repo();
+    let files: Files<'_> = &[
+        ("f", Some("1\n2\n3\n")),
+        ("g", Some("1\n")),
+        ("p", Some("f\n")),
+    ];
+    let (base, o) = main_with(
+        &r,
+        files,
+        &[(
+            &[("p", None), ("p/y", Some("s\n"))],
+            &[("p/y", None), ("p", Some("f\n"))],
+        )],
+    )
+    .await;
+    let m1 = pick(&r, o[0], base).await;
+    let m2 = commit(&r, &[m1], &[("p/y", Some("s2\n"))], "edits p/y").await;
+    let m3 = commit(&r, &[m2], &[("p/y", None), ("p", Some("f\n"))], "p a file").await;
+    let m4 = commit(
+        &r,
+        &[m3],
+        &[("p", None), ("p/x", Some("x\n")), ("p/y", Some("y\n"))],
+        "p a dir again",
+    )
+    .await;
+    let m5 = clash(&r, m4).await;
+    let (c, clean) = conflicts(&r, m5).await;
+    assert_eq!(paths(&c), ["g", "p", "p/x", "p/y"]);
+    assert!(
+        clean.keys().all(|p| !p.as_str().starts_with('p')),
+        "{clean:?}"
+    );
+}
+
+/// The same at the last merge, against the head. A member that lands
+/// turns the file `p/y` into a directory holding `p/y/w`; a later one
+/// edits `p/y/z`, which a left-out member added, so `p/y/z` cannot be
+/// split. The last merge then deletes the head's file `p/y`, related to
+/// `p/y/z`, and adds `p/y/w`, related only to `p/y`: both are the head's
+/// file against the stack's, none clean.
+#[tokio::test]
+async fn a_file_the_stack_turned_into_a_directory_over_an_unsplit_path_is_a_conflict() {
+    let r = repo();
+    let files: Files<'_> = &[
+        ("f", Some("1\n2\n3\n")),
+        ("g", Some("1\n")),
+        ("p/y", Some("f\n")),
+    ];
+    let (base, o) = main_with(
+        &r,
+        files,
+        &[(
+            &[("p/y", None), ("p/y/z", Some("s\n"))],
+            &[("p/y/z", None), ("p/y", Some("f\n"))],
+        )],
+    )
+    .await;
+    let m1 = commit(
+        &r,
+        &[base],
+        &[("p/y", None), ("p/y/w", Some("w\n"))],
+        "p/y a dir",
+    )
+    .await;
+    let m2 = pick(&r, o[0], m1).await;
+    let m3 = commit(&r, &[m2], &[("p/y/z", Some("s2\n"))], "edits p/y/z").await;
+    let m4 = clash(&r, m3).await;
+    let (c, clean) = conflicts(&r, m4).await;
+    assert_eq!(paths(&c), ["g", "p/y", "p/y/w", "p/y/z"]);
+    let w = c.iter().find(|c| c.path.as_str() == "p/y/w").unwrap();
+    assert!(w.ours.is_none() && w.theirs.is_some(), "{w:?}");
+    assert!(
+        clean.keys().all(|p| !p.as_str().starts_with('p')),
+        "{clean:?}"
+    );
+}
+
+/// Random stacks of members that land and picks the land leaves out, over
+/// a few paths that turn from files into directories and back, under a
+/// member that clashes with the head: the land answers without an error,
+/// no clean path is the same as, above or below a conflict's, and the
+/// clean files apply to the head. `LEEP_SPLIT_SEEDS=N` runs N stacks
+/// (default 200); `LEEP_SPLIT_SEED=S` reruns one.
+#[tokio::test]
+async fn random_stacks_of_files_and_directories_answer_consistently() {
+    let seeds: Vec<u64> = match std::env::var("LEEP_SPLIT_SEED") {
+        Ok(s) => vec![s.parse().unwrap()],
+        Err(_) => {
+            let n = std::env::var("LEEP_SPLIT_SEEDS")
+                .ok()
+                .map_or(200, |v| v.parse().unwrap());
+            (1..=n).collect()
+        }
+    };
+    let mut seen = (0, 0, 0);
+    for seed in seeds {
+        let (skipped, turned, unsplit) = random_split(seed).await;
+        seen.0 += skipped;
+        seen.1 += turned;
+        seen.2 += unsplit;
+    }
+    // Left-out members, files turned into directories or back, and
+    // answers holding a path that could not be split.
+    assert!(seen.0 > 0 && seen.1 > 0 && seen.2 > 0, "{seen:?}");
+}
+
+struct SplitRng(u64);
+
+impl SplitRng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+/// The paths the stacks write, files at one time and directories at
+/// another.
+const SPLIT_PATHS: &[&str] = &["p", "p/x", "p/y", "p/y/z", "p/y/w", "q"];
+
+type State = BTreeMap<String, String>;
+
+fn is_under(p: &str, dir: &str) -> bool {
+    p.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
+}
+
+/// `state` with `path` written (the files above it and below it go) or,
+/// for `None`, deleted, and the changes that make it.
+fn write(
+    state: &State,
+    path: &str,
+    body: Option<String>,
+) -> (State, Vec<(String, Option<String>)>) {
+    let mut next = state.clone();
+    let mut changes = Vec::new();
+    for p in state.keys() {
+        if p == path || is_under(p, path) || is_under(path, p) {
+            next.remove(p);
+            changes.push((p.clone(), None));
+        }
+    }
+    if let Some(b) = body {
+        next.insert(path.to_string(), b.clone());
+        changes.retain(|(p, _)| p != path);
+        changes.push((path.to_string(), Some(b)));
+    }
+    (next, changes)
+}
+
+/// The changes from `from` to `to`.
+fn between(from: &State, to: &State) -> Vec<(String, Option<String>)> {
+    let mut changes: Vec<(String, Option<String>)> = from
+        .keys()
+        .filter(|p| !to.contains_key(*p))
+        .map(|p| (p.clone(), None))
+        .collect();
+    for (p, b) in to {
+        if from.get(p) != Some(b) {
+            changes.push((p.clone(), Some(b.clone())));
+        }
+    }
+    changes
+}
+
+async fn commit_state(
+    r: &Repo,
+    parent: ChangesetId,
+    changes: &[(String, Option<String>)],
+    msg: &str,
+) -> Option<ChangesetId> {
+    let files: Vec<(&str, Option<&str>)> = changes
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_deref()))
+        .collect();
+    crate::tests::try_commit(r, &[parent], &files, msg)
+        .await
+        .ok()
+}
+
+/// One random stack; counts what it held.
+async fn random_split(seed: u64) -> (usize, usize, usize) {
+    let r = repo();
+    let mut g = SplitRng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let mut n = 0;
+    let mut body = |g: &mut SplitRng| {
+        n += 1;
+        format!("{}\n{n}\n", ["a", "b", "c"][g.below(3)])
+    };
+    let mut start: State = BTreeMap::from([
+        ("f".to_string(), "1\n2\n3\n".to_string()),
+        ("g".to_string(), "1\n".to_string()),
+    ]);
+    for _ in 0..2 {
+        let p = SPLIT_PATHS[g.below(SPLIT_PATHS.len())];
+        start = write(&start, p, Some(body(&mut g))).0;
+    }
+    let base_files = between(&BTreeMap::new(), &start);
+    let files: Vec<(&str, Option<&str>)> = base_files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_deref()))
+        .collect();
+    let base = commit(&r, &[], &files, "base").await;
+    r.land(base, "main").await.unwrap();
+    // Main: changes landed and reverted, for the stack to pick.
+    let mut origins = Vec::new();
+    let main_state = start.clone();
+    for i in 0..3 {
+        let p = SPLIT_PATHS[g.below(SPLIT_PATHS.len())];
+        let (next, changes) = write(&main_state, p, Some(body(&mut g)));
+        let h = head(&r).await;
+        let Some(o) = commit_state(&r, h, &changes, &format!("o{i}")).await else {
+            continue;
+        };
+        r.land(o, "main").await.unwrap();
+        let undo = between(&next, &main_state);
+        let u = commit_state(&r, o, &undo, &format!("revert o{i}"))
+            .await
+            .unwrap();
+        r.land(u, "main").await.unwrap();
+        origins.push(o);
+    }
+    let h = commit(&r, &[head(&r).await], &[("g", Some("H\n"))], "h").await;
+    r.land(h, "main").await.unwrap();
+
+    // The stack.
+    let mut tip = base;
+    let mut state = start.clone();
+    let (mut picks, mut turned) = (0, 0);
+    for k in 0..6 {
+        if !origins.is_empty() && g.below(3) == 0 {
+            let o = origins[g.below(origins.len())];
+            if let Ok(RebaseResponse::Rebased { id }) = r.rebase(o, tip).await {
+                for p in SPLIT_PATHS {
+                    match text(&r, id, p).await {
+                        Some(b) => state.insert(p.to_string(), b),
+                        None => state.remove(*p),
+                    };
+                }
+                tip = id;
+                picks += 1;
+            }
+            continue;
+        }
+        let p = SPLIT_PATHS[g.below(SPLIT_PATHS.len())];
+        let b = if state.contains_key(p) && g.below(4) == 0 {
+            None
+        } else {
+            Some(body(&mut g))
+        };
+        let (next, changes) = write(&state, p, b);
+        if state.keys().any(|q| is_under(q, p)) || state.keys().any(|q| is_under(p, q)) {
+            turned += 1;
+        }
+        if let Some(id) = commit_state(&r, tip, &changes, &format!("m{k}")).await {
+            tip = id;
+            state = next;
+        }
+    }
+    let tip = clash(&r, tip).await;
+    let head_id = head(&r).await;
+    let got = r.land(tip, "main").await;
+    let (c, clean) = match got {
+        Ok(LandResponse::Conflicts {
+            conflicts, clean, ..
+        }) => (conflicts, clean),
+        other => panic!("seed {seed}: expected conflicts: {other:?}"),
+    };
+    for p in clean.keys() {
+        for k in &c {
+            let (a, b) = (p.as_str(), k.path.as_str());
+            assert!(
+                a != b && !is_under(a, b) && !is_under(b, a),
+                "seed {seed}: clean {a} beside conflict {b}"
+            );
+        }
+    }
+    let head_tree = r.root_tree(head_id).await.unwrap();
+    if let Err(e) = crate::tree_ops::apply_changes(&r, head_tree, &clean).await {
+        panic!("seed {seed}: the clean files do not apply to the head: {e}");
+    }
+    let unsplit = usize::from(c.iter().any(|k| k.path.as_str() != "g"));
+    (picks, turned, unsplit)
+}
+
+/// A copy whose own rebased-origin row is damaged, above a member that
+/// clashes: whether it is left out cannot be told, so it is not, and the
+/// land answers the conflict rather than failing on the row.
+#[tokio::test]
+async fn a_damaged_row_above_a_clash_answers_the_conflict() {
+    let r = repo();
+    let (base, o) = main_with(
+        &r,
+        BASE,
+        &[(&[("f", Some("A\n2\n3\n"))], &[("f", Some("1\n2\n3\n"))])],
+    )
+    .await;
+    let m1 = clash(&r, base).await;
+    let m2 = pick(&r, o[0], m1).await;
+    r.meta()
+        .put_derived(
+            crate::REBASED_ORIGIN_KIND,
+            &m2.0,
+            bytes::Bytes::from_static(b"bad"),
+        )
+        .await
+        .unwrap();
+    let r = Repo::new(r.blobs().clone(), r.meta().clone());
+    let (c, clean) = conflicts(&r, m2).await;
+    assert_eq!(paths(&c), ["g"]);
+    assert_eq!(
+        clean_text(&r, &clean, "f").await.as_deref(),
+        Some("A\n2\n3\n"),
+        "not left out"
+    );
+}
+
+/// The same copy alone: it replays, as any member the land cannot tell is
+/// left out, and its change lands.
+#[tokio::test]
+async fn a_copy_with_a_damaged_row_replays() {
+    let r = repo();
+    let (base, o) = main_with(
+        &r,
+        BASE,
+        &[(&[("f", Some("A\n2\n3\n"))], &[("f", Some("1\n2\n3\n"))])],
+    )
+    .await;
+    let m = pick(&r, o[0], base).await;
+    r.meta()
+        .put_derived(
+            crate::REBASED_ORIGIN_KIND,
+            &m.0,
+            bytes::Bytes::from_static(b"bad"),
+        )
+        .await
+        .unwrap();
+    let r = Repo::new(r.blobs().clone(), r.meta().clone());
+    let got = r.land(m, "main").await;
+    eprintln!("DAMAGED ALONE: {got:?}");
+    match got.unwrap() {
+        LandResponse::Landed { landed, .. } => {
+            assert_eq!(text(&r, landed, "f").await.as_deref(), Some("A\n2\n3\n"));
+        }
+        other => panic!("expected a land: {other:?}"),
+    }
+}

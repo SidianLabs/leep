@@ -13,11 +13,12 @@
 //! only looks alike counts too: that member replays, the safe side.
 //!
 //! None of them can be an ancestor of the first changeset of the origin's
-//! chain: each copy's id hashes its origin's id. So while that changeset
-//! is stored, the walk stops wherever it meets its history, found by
-//! first-parent jumps rather than an ancestry search per changeset, which
-//! on a branch forked far below the origin walked the head's history once
-//! per changeset met.
+//! chain: each copy's id hashes its origin's id. A changeset that only
+//! looks alike may be, and is then not seen, which is right: it is no
+//! copy. So while that changeset is stored, the walk stops wherever it
+//! meets its history, found by first-parent jumps rather than an ancestry
+//! search per changeset, which on a branch forked far below the origin
+//! walked the head's history once per changeset met.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
