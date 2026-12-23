@@ -164,6 +164,29 @@ pub fn blob_batch(data: &[u8]) {
     assert_eq!(e.finish(), data, "one encoding per answer");
 }
 
+/// A `POST /v1/blobs/upload` body (ADR 0134): the server decodes bytes
+/// from any writer. Only blob records decode, each hash once, within the
+/// record cap, and what decodes re-encodes to the same bytes; a lower cap
+/// refuses exactly the bodies with more records than it.
+pub fn blob_upload(data: &[u8]) {
+    use leep_core::api::MAX_BLOB_UPLOAD_BATCH;
+    use leep_core::blob_batch::{decode, decode_upload, Encoder, Entry};
+    let Ok(blobs) = decode_upload(data, MAX_BLOB_UPLOAD_BATCH) else {
+        return;
+    };
+    assert!(blobs.len() <= MAX_BLOB_UPLOAD_BATCH);
+    let entries = decode(data).expect("an upload body is a valid answer");
+    assert_eq!(entries.len(), blobs.len());
+    let mut e = Encoder::new();
+    for ((h, d), entry) in blobs.iter().zip(&entries) {
+        assert!(matches!(entry, Entry::Blob(eh, ed) if eh == h && ed == d));
+        e.blob(h, d);
+    }
+    assert_eq!(e.finish(), data, "one encoding per body");
+    let cap = 2;
+    assert_eq!(decode_upload(data, cap).is_ok(), blobs.len() <= cap);
+}
+
 pub fn review(data: &[u8]) {
     let Ok(r) = Review::decode(data) else {
         return;

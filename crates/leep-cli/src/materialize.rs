@@ -91,7 +91,16 @@ fn run(
         .collect();
     // Old spellings whose file is now the target's under its new one, each
     // with that path.
-    let gone = respelled(&ctx.wc.root, &stale, &listing);
+    let gone = respelled(
+        &ctx.wc.root,
+        &stale,
+        &listing,
+        &ctx.wc.state.files,
+        resuming,
+    );
+    // Their new spellings, which status may report gone: the file is found
+    // under the old one.
+    let respelled_as: HashSet<&str> = gone.values().map(String::as_str).collect();
     // What status saw at each path it reported, for the checks before
     // each write: the file as it is now, or `None` if it is gone.
     let mut seen_dirty: BTreeMap<String, Option<(Hash, FileKind)>> = BTreeMap::new();
@@ -107,6 +116,11 @@ fn run(
                 .iter()
                 .filter(|e| {
                     let now = e.now.as_ref().map(|n| n.content);
+                    if e.change == Change::Deleted && respelled_as.contains(e.path.as_str()) {
+                        // Found under its old spelling, holding what it
+                        // should; its check before its write looks again.
+                        return false;
+                    }
                     if let Some(p) = gone.get(&e.path) {
                         // Its file is the target's `p`: gone under this
                         // name, or found under it holding what `p` should.
@@ -580,43 +594,72 @@ pub(crate) fn case_renames<'a>(
 }
 
 /// Where case is ignored, the stale paths whose file on disk is a path of
-/// the target under another spelling, each with that path: a checkout killed after it wrote
-/// `read.txt` and before it saved the state still records `Read.txt`, which
-/// now opens `read.txt`. Such a path is only dropped from the record:
-/// checking it would find the target's content, and removing it would
-/// delete the target's file. Decided by the target's files, which may be
-/// recorded already, and only when the folders spell the target's path
-/// and not the stale one; a shared folded name, or a folder that cannot be
-/// listed, keeps the checks.
+/// the target under another spelling, each with that path: a checkout
+/// killed after it wrote `read.txt` and before it saved the state still
+/// records `Read.txt`, which now opens `read.txt`. Such a path is only
+/// dropped from the record: checking it would find the target's content,
+/// and removing it would delete the target's file. Decided by the target's
+/// files, which may be recorded already; a folded name two target or two
+/// stale paths share, or a folder that cannot be listed, keeps the checks.
 fn respelled(
     root: &Path,
     stale: &[String],
     target: &BTreeMap<String, FileInfo>,
+    records: &BTreeMap<String, FileState>,
+    resuming: bool,
 ) -> HashMap<String, String> {
-    let mut out = HashMap::new();
     if stale.is_empty() || !status::folds_case(root) {
-        return out;
+        return HashMap::new();
     }
-    let mut targets: HashMap<String, Option<&str>> = HashMap::new();
-    for p in target.keys() {
-        targets
-            .entry(p.to_lowercase())
-            .and_modify(|v| *v = None)
-            .or_insert(Some(p));
+    pair_respelled(stale, target, records, resuming, &mut Listings::new(root))
+}
+
+/// [`respelled`] after its check of the file system. A stale path pairs
+/// with the target's path of its folded name when the folders spell the
+/// target's path and not the stale one. While resuming, also when its own
+/// folder kept the old spelling (an untracked file left in it, so the new
+/// file was written there): then only if the file holds exactly what the
+/// target's path should, and not what the stale path recorded, which only
+/// the killed run's write explains.
+fn pair_respelled(
+    stale: &[String],
+    target: &BTreeMap<String, FileInfo>,
+    records: &BTreeMap<String, FileState>,
+    resuming: bool,
+    listings: &mut Listings,
+) -> HashMap<String, String> {
+    fn unique<'a>(paths: impl Iterator<Item = &'a String>) -> HashMap<String, Option<&'a str>> {
+        let mut by_folded: HashMap<String, Option<&str>> = HashMap::new();
+        for p in paths {
+            by_folded
+                .entry(p.to_lowercase())
+                .and_modify(|v| *v = None)
+                .or_insert(Some(p));
+        }
+        by_folded
     }
-    let mut stales: HashMap<String, Option<&str>> = HashMap::new();
-    for q in stale {
-        stales
-            .entry(q.to_lowercase())
-            .and_modify(|v| *v = None)
-            .or_insert(Some(q));
-    }
-    let mut listings = Listings::new(root);
-    for (folded, q) in stales {
-        if let (Some(q), Some(Some(p))) = (q, targets.get(&folded)) {
-            if *p != q && listings.spelled(p, q) {
-                out.insert(q.to_string(), p.to_string());
-            }
+    let targets = unique(target.keys());
+    let root = listings.root.clone();
+    let mut out = HashMap::new();
+    for (folded, q) in unique(stale.iter()) {
+        let (Some(q), Some(Some(p))) = (q, targets.get(&folded)) else {
+            continue;
+        };
+        if *p == q {
+            continue;
+        }
+        let holds_target = || {
+            let (want, rec) = (&target[*p], records.get(q));
+            let abs = root.join(q);
+            let found = fs::symlink_metadata(&abs)
+                .ok()
+                .filter(|md| !md.is_dir())
+                .and_then(|md| scan_file(&abs, &md, None).ok());
+            found.is_some_and(|f| f.content == want.content && same_kind(f.kind, want.kind))
+                && rec.is_some_and(|r| r.content != want.content)
+        };
+        if listings.spelled(p, q) || (resuming && holds_target()) {
+            out.insert(q.to_string(), p.to_string());
         }
     }
     out
@@ -1274,6 +1317,99 @@ mod tests {
             assert!(!spelled("Read.txt", "read.txt"));
             assert!(!spelled("Dir/a.txt", "dir/a.txt"));
         }
+    }
+
+    fn info(path: &str, body: &[u8]) -> FileInfo {
+        FileInfo {
+            path: leep_core::RepoPath::new(path).unwrap(),
+            content: Hash::of_blob(body),
+            kind: FileKind::Regular,
+            size: body.len() as u64,
+        }
+    }
+
+    fn rec(body: &[u8]) -> FileState {
+        FileState::unverified(Hash::of_blob(body), FileKind::Regular, body.len() as u64)
+    }
+
+    /// Which stale paths a resume takes as another spelling of a target
+    /// path, here where folders keep case (the rule is the same where they
+    /// do not; only the file system differs).
+    #[test]
+    fn a_stale_path_pairs_only_with_one_target_spelling() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let pair = |stale: &[&str], target: &[(&str, &[u8])], resuming: bool| {
+            let stale: Vec<String> = stale.iter().map(|s| s.to_string()).collect();
+            let target: BTreeMap<String, FileInfo> = target
+                .iter()
+                .map(|(p, b)| (p.to_string(), info(p, b)))
+                .collect();
+            let records: BTreeMap<String, FileState> =
+                stale.iter().map(|q| (q.clone(), rec(b"one"))).collect();
+            let mut v: Vec<(String, String)> = pair_respelled(
+                &stale,
+                &target,
+                &records,
+                resuming,
+                &mut Listings::new(root),
+            )
+            .into_iter()
+            .collect();
+            v.sort();
+            v
+        };
+        let one = |q: &str, p: &str| vec![(q.to_string(), p.to_string())];
+
+        // The folder spells the target's path and not the stale one.
+        fs::write(root.join("read.txt"), "two").unwrap();
+        if fs::symlink_metadata(root.join("READ.txt")).is_ok() {
+            return; // this folder ignores case
+        }
+        assert_eq!(
+            pair(&["Read.txt"], &[("read.txt", b"two")], false),
+            one("Read.txt", "read.txt")
+        );
+        // Two stale paths, or two target paths, of one folded name.
+        assert!(pair(&["Read.txt", "READ.txt"], &[("read.txt", b"two")], false).is_empty());
+        assert!(pair(
+            &["Read.txt"],
+            &[("read.txt", b"two"), ("rEAD.txt", b"two")],
+            false
+        )
+        .is_empty());
+        // A folder that cannot be listed.
+        let missing = |resuming| {
+            let stale = vec!["Gone/a.txt".to_string()];
+            let target: BTreeMap<String, FileInfo> =
+                [("gone/a.txt".to_string(), info("gone/a.txt", b"two"))].into();
+            let records = [("Gone/a.txt".to_string(), rec(b"one"))].into();
+            pair_respelled(
+                &stale,
+                &target,
+                &records,
+                resuming,
+                &mut Listings::new(root),
+            )
+        };
+        assert!(missing(false).is_empty() && missing(true).is_empty());
+
+        // The old folder kept its spelling, and the file under the stale
+        // path: paired only while resuming, and only if it holds exactly
+        // the target's content, not the stale path's own record.
+        fs::create_dir_all(root.join("Dir")).unwrap();
+        fs::write(root.join("Dir/a.txt"), "two").unwrap();
+        let kept = |resuming| pair(&["Dir/a.txt"], &[("dir/a.txt", b"two")], resuming);
+        assert!(kept(false).is_empty());
+        assert_eq!(kept(true), one("Dir/a.txt", "dir/a.txt"));
+        // Other content: an edit (or a hand rename with changes) is not
+        // taken for the killed run's write.
+        fs::write(root.join("Dir/a.txt"), "mine").unwrap();
+        assert!(kept(true).is_empty());
+        // The record's own content (a rename that keeps the content, not
+        // yet written): nothing tells the write apart, so no pair.
+        fs::write(root.join("Dir/a.txt"), "one").unwrap();
+        assert!(pair(&["Dir/a.txt"], &[("dir/a.txt", b"one")], true).is_empty());
     }
 
     /// Renaming many files in one folder lists that folder once, and a

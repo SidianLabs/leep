@@ -58,6 +58,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "blob_upload"
+path = "fuzz_targets/blob_upload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "blob_trigrams_row"
 path = "fuzz_targets/blob_trigrams_row.rs"
 test = false

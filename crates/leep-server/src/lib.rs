@@ -321,6 +321,7 @@ pub fn router_with_read_classes(
         .route("/v1/auth/agent", post(signed::auth_agent))
         .route("/v1/blobs/missing", post(missing_blobs))
         .route("/v1/blobs/batch", post(blob_batch))
+        .route("/v1/blobs/upload", post(blob_upload))
         .route("/v1/blobs/{hash}", get(get_blob).put(put_blob))
         .route("/v1/changesets", post(create_changeset))
         .route("/v1/changesets/{id}", get(get_changeset))
@@ -1037,6 +1038,22 @@ async fn blob_batch(State(repo): S, body: Bytes) -> ApiResult<Response> {
     let hashes: Vec<Hash> = req.hashes.into_iter().filter(|h| seen.insert(*h)).collect();
     let answer = blob_batch_answer(&repo, &hashes, budget).await?;
     Ok(octet_stream(Bytes::from(answer), []))
+}
+
+/// Many blobs in one body (ADR 0134), so a commit of many files is not one
+/// round trip per file. The body is bounded by its route's cap before it is
+/// read ([`limits::BodyBudget`]); every record is decoded and every hash
+/// checked before the first write, so a bad body stores nothing.
+async fn blob_upload(State(repo): S, body: Bytes) -> ApiResult<Json<BlobUploadResponse>> {
+    let items: Vec<(Hash, Bytes)> =
+        leep_core::blob_batch::decode_upload(&body, leep_core::api::MAX_BLOB_UPLOAD_BATCH)?
+            .into_iter()
+            .map(|(h, d)| (h, body.slice_ref(d)))
+            .collect();
+    let stored = repo.put_blob_batch(items).await?;
+    Ok(Json(BlobUploadResponse {
+        stored: stored as u32,
+    }))
 }
 
 /// The framed answer for `hashes` (distinct), stopping before the blob that

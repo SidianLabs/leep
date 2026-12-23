@@ -386,6 +386,20 @@ fn resume_after_kill(
     recorded: bool,
     content: &str,
 ) -> Option<(tempfile::TempDir, Ctx, leep_cli::error::Result<i32>)> {
+    resume_after_kill_with(old, new, recorded, content, None, false)
+}
+
+/// [`resume_after_kill`], with `leftover` an untracked file left in the
+/// old spelling's folder, which then keeps that folder and its spelling
+/// (the new file is written into it), and with `force` for the resume.
+fn resume_after_kill_with(
+    old: &str,
+    new: &str,
+    recorded: bool,
+    content: &str,
+    leftover: Option<&str>,
+    force: bool,
+) -> Option<(tempfile::TempDir, Ctx, leep_cli::error::Result<i32>)> {
     let mock = Mock::start();
     let one = mock.seed(
         None,
@@ -405,10 +419,13 @@ fn resume_after_kill(
         ctx.wc.state.files.insert(new.into(), f);
     }
     ctx.wc.save_state().unwrap();
+    if let Some(l) = leftover {
+        fs::write(dir.path().join(l), "mine\n").unwrap();
+    }
     fs::remove_file(dir.path().join(old)).unwrap();
     // The folder of the old spelling goes when it empties, as the
     // checkout's removal prunes it.
-    if let Some((d, _)) = old.rsplit_once('/') {
+    if let (Some((d, _)), None) = (old.rsplit_once('/'), leftover) {
         fs::remove_dir(dir.path().join(d)).unwrap();
     }
     let at = dir.path().join(new);
@@ -418,7 +435,7 @@ fn resume_after_kill(
         rev: two.to_string(),
         prefixes: Vec::new(),
         add_prefixes: Vec::new(),
-        force: false,
+        force,
     };
     let done = checkout(&mut ctx, &args);
     Some((dir, ctx, done))
@@ -532,4 +549,114 @@ fn a_renamed_directory_holding_an_untracked_file_keeps_its_spelling() {
             assert_eq!(changed[0].1, leep_cli::status::Change::Added);
         }
     }
+}
+
+/// A directory renamed only in case whose old folder keeps an untracked
+/// file, so the new file was written into `Dir`, killed before the state
+/// was saved: the folder still lists `Dir`, not `dir`. The resume finishes
+/// without calling the target's content an edit or deleting it, whether or
+/// not `dir/a.txt` was recorded; the leftover file is kept.
+#[test]
+fn a_killed_rename_into_a_folder_that_kept_its_spelling_finishes() {
+    for recorded in [false, true] {
+        let case = format!("recorded: {recorded}");
+        let Some((dir, ctx, done)) = resume_after_kill_with(
+            "Dir/a.txt",
+            "dir/a.txt",
+            recorded,
+            "two\n",
+            Some("Dir/keep.txt"),
+            false,
+        ) else {
+            return;
+        };
+        done.unwrap_or_else(|e| panic!("{case}: {}", e.message()));
+        assert_eq!(names(dir.path()), ["Dir", "x.txt"], "{case}");
+        assert_eq!(
+            names(&dir.path().join("Dir")),
+            ["a.txt", "keep.txt"],
+            "{case}"
+        );
+        assert_eq!(read(dir.path(), "dir/a.txt"), "two\n", "{case}");
+        assert_eq!(read(dir.path(), "Dir/keep.txt"), "mine\n", "{case}");
+        let keys: Vec<&String> = ctx.wc.state.files.keys().collect();
+        assert_eq!(keys, ["dir/a.txt", "x.txt"], "{case}");
+        assert_eq!(ctx.wc.state.materializing, None, "{case}");
+        let st = leep_cli::status::status(&ctx.wc).unwrap();
+        let changed: Vec<&str> = st.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(changed.len(), 1, "{case}: {changed:?}");
+        assert!(
+            changed[0].eq_ignore_ascii_case("dir/keep.txt"),
+            "{case}: {changed:?}"
+        );
+    }
+}
+
+/// The same layout with a real edit made after the kill stops the resume
+/// and keeps the edit.
+#[test]
+fn an_edit_in_a_folder_that_kept_its_spelling_stops_the_resume() {
+    for recorded in [false, true] {
+        let case = format!("recorded: {recorded}");
+        let Some((dir, ctx, done)) = resume_after_kill_with(
+            "Dir/a.txt",
+            "dir/a.txt",
+            recorded,
+            "mine\n",
+            Some("Dir/keep.txt"),
+            false,
+        ) else {
+            return;
+        };
+        let e = done.expect_err(&case);
+        assert!(
+            e.message().to_lowercase().contains("dir/a.txt"),
+            "{case}: {}",
+            e.message()
+        );
+        assert_eq!(read(dir.path(), "dir/a.txt"), "mine\n", "{case}");
+        assert!(ctx.wc.state.materializing.is_some(), "{case}");
+    }
+}
+
+/// `checkout --force` after the kill: a paired old spelling is only
+/// dropped from the record, never removed, so the target's file stays,
+/// in both layouts.
+#[test]
+fn a_forced_resume_never_removes_the_new_spelling() {
+    for (leftover, recorded) in [
+        (None, false),
+        (None, true),
+        (Some("Dir/keep.txt"), false),
+        (Some("Dir/keep.txt"), true),
+    ] {
+        let case = format!("leftover: {leftover:?}, recorded: {recorded}");
+        let Some((dir, ctx, done)) =
+            resume_after_kill_with("Dir/a.txt", "dir/a.txt", recorded, "two\n", leftover, true)
+        else {
+            return;
+        };
+        done.unwrap_or_else(|e| panic!("{case}: {}", e.message()));
+        assert_eq!(read(dir.path(), "dir/a.txt"), "two\n", "{case}");
+        let keys: Vec<&String> = ctx.wc.state.files.keys().collect();
+        assert_eq!(keys, ["dir/a.txt", "x.txt"], "{case}");
+        assert_eq!(ctx.wc.state.materializing, None, "{case}");
+    }
+}
+
+/// A working copy whose `Read.txt` the user renamed by hand to `read.txt`
+/// and changed, while a checkout to a commit making the same rename was
+/// part way: the resume refuses and keeps their file.
+#[test]
+fn a_hand_rename_with_other_content_stops_the_resume() {
+    let Some((dir, ctx, done)) =
+        resume_after_kill_with("Read.txt", "read.txt", false, "mine\n", None, false)
+    else {
+        return;
+    };
+    let e = done.expect_err("refused");
+    assert!(e.message().contains("read.txt"), "{}", e.message());
+    assert_eq!(names(dir.path()), ["read.txt", "x.txt"]);
+    assert_eq!(read(dir.path(), "read.txt"), "mine\n");
+    assert!(ctx.wc.state.materializing.is_some());
 }

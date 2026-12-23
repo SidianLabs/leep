@@ -212,6 +212,11 @@ async fn read_token_reads_but_cannot_mutate() {
     };
     let mutating = [
         (Method::PUT, format!("/v1/blobs/{h}"), b"x".to_vec()),
+        (Method::POST, "/v1/blobs/upload".into(), {
+            let mut e = leep_core::blob_batch::Encoder::new();
+            e.blob(&h, b"x");
+            e.finish()
+        }),
         (Method::POST, "/v1/changesets".into(), json(&changeset())),
         (Method::POST, "/v1/refs/main".into(), json(&cas)),
         (Method::POST, "/v1/land".into(), b"{}".to_vec()),
