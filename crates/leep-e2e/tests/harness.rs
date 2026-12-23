@@ -286,20 +286,43 @@ fn uses_of(text: &str, name: &str) -> Vec<(usize, String)> {
 }
 
 /// `line` up to a `//` comment; one inside a string (`"http://..."`) is
-/// not one.
+/// not one, and a quote in a char literal (`'"'`) opens no string. Block
+/// comments and raw strings are not followed, nor is a function nested in
+/// another (a use after it counts as the inner one's): the tests do not
+/// use them where it would matter.
 fn code_of(line: &str) -> &str {
-    let (mut in_str, mut escaped) = (false, false);
     let b = line.as_bytes();
-    for i in 0..b.len() {
+    let (mut i, mut in_str) = (0, false);
+    while i < b.len() {
         match b[i] {
-            _ if escaped => escaped = false,
-            b'\\' if in_str => escaped = true,
+            b'\\' if in_str => i += 1,
             b'"' => in_str = !in_str,
+            b'\'' if !in_str => {
+                if let Some(n) = char_literal_len(&line[i..]) {
+                    i += n;
+                    continue;
+                }
+            }
             b'/' if !in_str && b.get(i + 1) == Some(&b'/') => return &line[..i],
             _ => {}
         }
+        i += 1;
     }
     line
+}
+
+/// The bytes of the char literal `s` starts with (`'x'`, `'\''`,
+/// `'\u{e9}'`), or `None` for a lifetime (`'a`).
+fn char_literal_len(s: &str) -> Option<usize> {
+    let rest = &s[1..];
+    if rest.starts_with('\\') {
+        // Every escape's second character is ASCII, and may be the quote.
+        return Some(1 + 2 + rest.get(2..)?.find('\'')? + 1);
+    }
+    let c = rest.chars().next()?;
+    rest[c.len_utf8()..]
+        .starts_with('\'')
+        .then(|| 1 + c.len_utf8() + 1)
 }
 
 /// What the guard catches, shown on a stand-in name (the real one here
@@ -318,6 +341,8 @@ pub(in crate::x) fn e() {}
 fn g() { let my_pick_port = 1; let pick_ports = 2; } // pick_port
 fn h() { let u = format!("http://127.0.0.1:{}", pick_port()); }
 fn i() { let s = "a \" quote"; let p = pick_port(); }
+fn j() { let q = '"'; let u = "http://x"; let p = pick_port(); }
+fn k<'a>(x: &'a str) { let c = '\''; let e = '\u{e9}'; let u = "http://y"; pick_port(); }
 "#;
     let got = uses_of(text, "pick_port");
     assert_eq!(
@@ -329,6 +354,8 @@ fn i() { let s = "a \" quote"; let p = pick_port(); }
             (6, "d".to_string()),
             (10, "h".to_string()),
             (11, "i".to_string()),
+            (12, "j".to_string()),
+            (13, "k".to_string()),
         ]
     );
 }

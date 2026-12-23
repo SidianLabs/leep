@@ -4328,7 +4328,8 @@ for only when one server process lived 240 s: a row retires once the
 process has seen its segment live for 120 s, and a restart starts that
 clock again. With `--chaos` the restarts split the run into
 `--chaos-restarts` + 1 shares, moved by up to a fifth of a share each, so
-one process lives at least a share less the restarts' own time. A chaos
+the longest-lived process lives at least a share less the restarts' own
+time (others may live less). A chaos
 run counts for this check from (`--chaos-restarts` + 1) x 240 s plus
 about 30 s for each restart: 22 minutes with the default 4 restarts, 58
 with 12. A shorter one says "retirement NOT JUDGED" and why in its
@@ -4336,7 +4337,8 @@ summary, and passes that part. Live segments are counted from the
 newest process that finished a pass (only one sets the gauge), with a
 note when that is not the last: a process stopped mid-pass leaves its
 lease for up to 60 s, and the next one's passes end busy until then. A
-last process that lived 90 s without a finished pass fails.
+last process that lived 90 s without a finished pass fails, as does one
+that lived 90 s and answered no scrape.
 
 It creates a throwaway Postgres database in the admin URL (`--postgres-url`,
 `LEEP_SOAK_POSTGRES_URL`, else `LEEP_TEST_POSTGRES_URL`; `--sqlite` or no URL

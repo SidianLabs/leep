@@ -170,6 +170,10 @@ impl Server {
     }
 
     pub async fn start(&self) -> Result<()> {
+        // Counted before the spawn, with the last process gone: a scrape
+        // the new one answers is then never read as the old one's. A
+        // failed start still counts, as a restart in the chaos events does.
+        self.incarnation.fetch_add(1, Ordering::Relaxed);
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -216,7 +220,6 @@ impl Server {
         self.port.store(addr, Ordering::Relaxed);
         self.metrics_port.store(metrics, Ordering::Relaxed);
         self.pid.store(child.id().unwrap_or(0), Ordering::Relaxed);
-        self.incarnation.fetch_add(1, Ordering::Relaxed);
         *self.child.lock().await = Some(child);
         self.wait_healthy().await
     }
@@ -329,7 +332,6 @@ impl Server {
     }
 }
 
-/// Seeded restarts spread over the run: two graceful for each SIGKILL.
 /// When restart `i` of `restarts` in a run of `total` seconds is due: the
 /// restarts split the run evenly, each moved by up to a fifth of a share
 /// either way (`u` in [0, 1) from the run's seeded rng).
@@ -338,6 +340,7 @@ pub fn chaos_at(total: f64, i: usize, restarts: usize, u: f64) -> f64 {
     total * ((i as f64 + 1.0) * share + (u - 0.5) * 0.4 * share)
 }
 
+/// Seeded restarts spread over the run: two graceful for each SIGKILL.
 pub async fn chaos_loop(server: Arc<Server>, sh: Arc<Shared>, restarts: usize) {
     let mut rng = Rng::new(sh.args.seed ^ 0xC4A05);
     let total = sh.args.duration.as_secs_f64();

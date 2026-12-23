@@ -141,8 +141,13 @@ port_free() {
 # The pids listening on 127.0.0.1:$1, one a line, from ss where it shows
 # processes (Linux), else lsof (macOS); status 2 where neither can.
 port_owners() {
-  if command -v ss >/dev/null && ss -ltnpH 2>/dev/null | grep -q "pid="; then
-    ss -ltnpH "sport = :$1" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 || true
+  # Whole outputs in variables, not `| grep -q`: under pipefail a grep that
+  # ends first can fail the pipe while ss still writes.
+  local all=""
+  command -v ss >/dev/null && all=$(ss -ltnpH 2>/dev/null || true)
+  if [[ $all == *pid=* ]]; then
+    all=$(ss -ltnpH "sport = :$1" 2>/dev/null || true)
+    printf '%s\n' "$all" | grep -o 'pid=[0-9]*' | cut -d= -f2 || true
   elif command -v lsof >/dev/null; then
     lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null || true
   else
@@ -161,7 +166,7 @@ wait_own() {
       mine=0
       for p in "$api" "$metrics"; do
         owners=$(port_owners "$p") || return 2
-        if printf '%s\n' "$owners" | grep -qx "$pid"; then
+        if [[ $'\n'$owners$'\n' == *$'\n'$pid$'\n'* ]]; then
           mine=$((mine + 1))
         elif [ -n "$owners" ]; then
           return 1

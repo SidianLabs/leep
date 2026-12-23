@@ -84,17 +84,21 @@ pub fn retirement_not_judged(
 /// may have a backfill to do.
 pub const LIVE_GAUGE_ALLOWANCE_SECS: u64 = 60 + 5 + 5 + 20;
 
-/// How long the run's last server incarnation has lived at `run_secs`.
-pub fn last_incarnation(run_secs: f64, restarts: &[crate::shared::ChaosEvent]) -> f64 {
+/// The run's last server incarnation: its number (`ops::Server`'s count
+/// of starts, the run's first being 1 and each restart in `restarts` one
+/// more) and how long it has lived at `run_secs`. A restart that never
+/// came back has lived 0 s.
+pub fn last_incarnation(run_secs: f64, restarts: &[crate::shared::ChaosEvent]) -> (u32, f64) {
+    let n = 1 + restarts.len() as u32;
     match restarts.iter().max_by(|a, b| a.start.total_cmp(&b.start)) {
-        None => run_secs,
-        Some(e) => e.end.map_or(0.0, |end| run_secs - end),
+        None => (n, run_secs),
+        Some(e) => (n, e.end.map_or(0.0, |end| run_secs - end)),
     }
 }
 
 /// Where the report takes live segments from: the newest scrape (one per
-/// server incarnation) that has the gauge, since only a pass that ended ok
-/// sets it.
+/// server incarnation, `incarnations` naming each) that has the gauge,
+/// since only a pass that ended ok sets it.
 pub struct LiveSource<'a> {
     pub scrape: Option<&'a BTreeMap<String, f64>>,
     /// Set when that scrape is not the last incarnation's.
@@ -104,7 +108,11 @@ pub struct LiveSource<'a> {
     pub overdue: bool,
 }
 
-pub fn live_source(scrapes: &[BTreeMap<String, f64>], last_age: f64) -> LiveSource<'_> {
+pub fn live_source<'a>(
+    scrapes: &'a [BTreeMap<String, f64>],
+    incarnations: &[u32],
+    (last, last_age): (u32, f64),
+) -> LiveSource<'a> {
     let has = |m: &BTreeMap<String, f64>| {
         m.keys()
             .any(|k| k.starts_with("leep_derived_segments_live"))
@@ -116,28 +124,41 @@ pub fn live_source(scrapes: &[BTreeMap<String, f64>], last_age: f64) -> LiveSour
             overdue: false,
         };
     };
-    let last = scrapes.len() - 1;
-    if i == last {
+    if incarnations.get(i) == Some(&last) {
         return LiveSource {
             scrape: Some(&scrapes[i]),
             note: None,
             overdue: false,
         };
     }
-    let passes = |outcome: &str| {
-        crate::metrics::sum_prefix(
-            &scrapes[last],
-            &format!("leep_derived_segment_passes_total{{outcome=\"{outcome}\"}}"),
-        )
+    // The last incarnation's own scrape, if it answered one.
+    let own = incarnations
+        .iter()
+        .rposition(|n| *n == last)
+        .map(|j| &scrapes[j]);
+    let what = match own {
+        Some(m) => {
+            let passes = |outcome: &str| {
+                crate::metrics::sum_prefix(
+                    m,
+                    &format!("leep_derived_segment_passes_total{{outcome=\"{outcome}\"}}"),
+                )
+            };
+            format!(
+                "has no finished pass ({} busy, {} failed)",
+                passes("busy"),
+                passes("error")
+            )
+        }
+        None => "answered no scrape".to_string(),
     };
+    let from = incarnations
+        .get(i)
+        .map_or_else(|| "an earlier one".to_string(), |n| n.to_string());
     let overdue = last_age >= LIVE_GAUGE_ALLOWANCE_SECS as f64;
     let mut note = format!(
-        "live segments from server incarnation {} of {}: the last, {last_age:.0} s old, \
-         has no finished pass ({} busy, {} failed)",
-        i + 1,
-        scrapes.len(),
-        passes("busy"),
-        passes("error"),
+        "live segments from server incarnation {from} of {last}: the last, {last_age:.0} s \
+         old, {what}"
     );
     if overdue {
         note.push_str(&format!(
@@ -448,7 +469,11 @@ pub fn write(i: Inputs) -> Result<bool> {
                 retire_mode
                     .then(|| retirement_not_judged(run_secs, &chaos))
                     .flatten(),
-                live_source(&tr.scrapes, last_incarnation(run_secs, &chaos)),
+                live_source(
+                    &tr.scrapes,
+                    &tr.scrape_incarnations,
+                    last_incarnation(run_secs, &chaos),
+                ),
             )
         };
         let live = source.scrape.map_or(0.0, |m| {
@@ -964,24 +989,33 @@ mod tests {
             scrape(&[(BUSY, 11.0), (ERR, 0.0)]),
         ];
         let r = restarts(&[(58.49, 60.09), (241.19, 242.47)]);
-        let age = last_incarnation(300.2, &r);
+        let (last, age) = last_incarnation(300.2, &r);
+        assert_eq!(last, 3);
         assert!((age - 57.73).abs() < 0.01, "{age}");
-        let src = live_source(&s, age);
+        let src = live_source(&s, &[1, 2, 3], (last, age));
         assert_eq!(src.scrape, Some(&s[1]));
         assert!(!src.overdue);
         let note = src.note.expect("says where live came from");
         assert!(
-            note.contains("from server incarnation 2 of 3: the last, 58 s old, has no finished pass (11 busy, 0 failed)"),
+            note.contains(
+                "from server incarnation 2 of 3: the last, 58 s old, has no finished pass \
+                 (11 busy, 0 failed)"
+            ),
             "{note}"
         );
+        // The slots' own numbers count, not their places: incarnation 2
+        // answered no scrape, or wrote over 1's.
+        let s3 = vec![scrape(&[(LIVE_CS1, 7.0)]), scrape(&[(BUSY, 4.0)])];
+        let note = live_source(&s3, &[1, 3], (3, 40.0)).note.unwrap();
+        assert!(note.contains("from server incarnation 1 of 3"), "{note}");
         // The last incarnation's own gauge wins, and needs no note.
         let s2 = vec![scrape(&[(LIVE_CS1, 3.0)]), scrape(&[(LIVE_CS1, 0.0)])];
-        let src = live_source(&s2, 500.0);
+        let src = live_source(&s2, &[1, 2], (2, 500.0));
         assert_eq!(src.scrape, Some(&s2[1]));
         assert!(src.note.is_none() && !src.overdue);
         // No scrape with the gauge: nothing to take it from.
         let none = vec![scrape(&[(BUSY, 2.0)])];
-        let src = live_source(&none, 30.0);
+        let src = live_source(&none, &[1], (1, 30.0));
         assert!(src.scrape.is_none() && src.note.is_none());
     }
 
@@ -991,21 +1025,59 @@ mod tests {
     fn a_last_incarnation_without_a_finished_pass_past_the_allowance_fails() {
         let s = vec![scrape(&[(LIVE_CS1, 7.0)]), scrape(&[(BUSY, 18.0)])];
         let allow = LIVE_GAUGE_ALLOWANCE_SECS as f64;
-        assert!(!live_source(&s, allow - 0.5).overdue);
-        let src = live_source(&s, allow);
+        assert!(!live_source(&s, &[1, 2], (2, allow - 0.5)).overdue);
+        let src = live_source(&s, &[1, 2], (2, allow));
         assert!(src.overdue);
-        assert!(src.note.unwrap().contains("over the 90 s allowed"),);
+        assert!(src.note.unwrap().contains("over the 90 s allowed"));
         // A restart that never came back leaves no last incarnation to
         // wait for; without restarts the whole run is the one.
         let mut r = restarts(&[(100.0, 101.0)]);
-        assert_eq!(last_incarnation(400.0, &r), 299.0);
+        assert_eq!(last_incarnation(400.0, &r), (2, 299.0));
         r.push(ChaosEvent {
             start: 200.0,
             end: None,
             kind: "SIGKILL".into(),
         });
-        assert_eq!(last_incarnation(400.0, &r), 0.0);
-        assert_eq!(last_incarnation(400.0, &[]), 400.0);
+        assert_eq!(last_incarnation(400.0, &r), (3, 0.0));
+        assert_eq!(last_incarnation(400.0, &[]), (1, 400.0));
+    }
+
+    /// A last process whose /metrics never answered has no slot: it counts
+    /// as one with no finished pass, and fails from the allowance on, even
+    /// though the newest slot (the process before it) has the gauge.
+    #[test]
+    fn a_last_incarnation_that_answered_no_scrape_has_no_finished_pass() {
+        let s = vec![scrape(&[(LIVE_CS1, 3.0)]), scrape(&[(LIVE_CS1, 7.0)])];
+        let src = live_source(&s, &[1, 2], (3, 30.0));
+        assert_eq!(src.scrape, Some(&s[1]));
+        assert!(!src.overdue);
+        let note = src.note.unwrap();
+        assert!(
+            note.contains("from server incarnation 2 of 3: the last, 30 s old, answered no scrape"),
+            "{note}"
+        );
+        let src = live_source(&s, &[1, 2], (3, 95.0));
+        assert!(src.overdue);
+        assert!(src
+            .note
+            .unwrap()
+            .contains("answered no scrape; that is over the 90 s"));
+    }
+
+    /// A slot per incarnation, whatever the counters: a new process whose
+    /// first scrape is already above the last one's still gets its own.
+    #[test]
+    fn each_incarnation_keeps_its_own_scrape() {
+        let mut tr = Trends::default();
+        crate::metrics::keep_scrape(&mut tr, 1, &scrape(&[(BUSY, 1.0)]), false);
+        crate::metrics::keep_scrape(&mut tr, 1, &scrape(&[(BUSY, 2.0)]), false);
+        crate::metrics::keep_scrape(&mut tr, 2, &scrape(&[(BUSY, 9.0)]), false);
+        assert_eq!(tr.scrape_incarnations, vec![1, 2]);
+        assert_eq!(tr.scrapes[0][BUSY], 2.0);
+        assert_eq!(tr.scrapes[1][BUSY], 9.0);
+        // A server not restarted by the run: a counter reset opens a slot.
+        crate::metrics::keep_scrape(&mut tr, 2, &scrape(&[(BUSY, 0.0)]), true);
+        assert_eq!(tr.scrape_incarnations, vec![1, 2, 2]);
     }
 
     /// CI's soak, 30 minutes with the default 4 restarts, is judged at any
