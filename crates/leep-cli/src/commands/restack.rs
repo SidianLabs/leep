@@ -1218,7 +1218,8 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
         .into_iter()
         .filter(|p| !ctx.wc.state.files.contains_key(p))
         .collect();
-    back_to_branch(ctx, &j, &remove, Some(listing))?;
+    // Saved before the journal is cleared: a kill in between must not lose
+    // the ids of the commits kept.
     if let Some(tip) = kept_tip {
         let list = &mut ctx.wc.state.left_behind;
         list.retain(|l| l.id != tip);
@@ -1232,7 +1233,9 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
         );
         list.truncate(MAX_LEFT_BEHIND);
         ctx.wc.save_state()?;
+        pause_at("abort-kept");
     }
+    back_to_branch(ctx, &j, &remove, Some(listing))?;
     discarded.sort();
     if ctx.json {
         print_json(&serde_json::json!({

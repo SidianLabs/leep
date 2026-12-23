@@ -987,6 +987,13 @@ fn abort_names_the_commits_made_while_it_was_stopped() {
     w.ok(&b, &["resolve", "f.txt"]);
     fs::write(b.join("notes.txt"), "my notes\n").unwrap();
     let mine = w.commit(&b, "resolution and notes");
+    // Killed once it has saved the entry for `leep branch --left`: the id
+    // is there, and --abort finishes.
+    kill_at(&w, &b, &["restack", "--abort"], "abort-kept");
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(b.join(".leep/state.json")).unwrap()).unwrap();
+    assert!(state.get("restack").is_some(), "{state}");
+    assert_eq!(state["left_behind"][0]["id"], mine.as_str(), "{state}");
     let all = exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
     assert!(all.contains(&mine[..12]), "{all}");
     assert!(all.contains("leep branch --left"), "{all}");
