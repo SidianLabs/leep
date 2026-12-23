@@ -1132,6 +1132,10 @@ them the target already holds as server copies, found as a land finds them
 (`Repo::landed_copies`); those, and any whose replay comes out empty, are
 left out, so a commit that landed while the working copy stayed on it is
 not sent again ([ADR 0135](adr/0135-sync-skips-landed-commits.md)).
+`leep land` asks the same about its stack after a rebased land
+(`skipped_land::of_land`) and names the members the server left out; the
+revert a skipped line names comes from `landed::standing_revert`, which
+follows a chain of reverts so a revert reverted since is not named.
 `WorkCopy::save_state` is the only writer of `state.json`. Uncommitted
 work is whatever differs from that record. A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in

@@ -138,11 +138,27 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
         } if !dirty => materialize(ctx, *landed, false).map(|_| ()),
         _ => Ok(()),
     };
+    // Stack members the server left out, as the target had them: named, so
+    // a change the target reverted since is not taken as landed.
+    let (stack_len, skipped) = match &resp {
+        LandResponse::Landed {
+            landed,
+            rebased: true,
+            ..
+        } if *landed != base => {
+            let stack = landed_stack(ctx, base, *landed);
+            let skipped = crate::skipped_land::of_land(ctx, &stack, *landed);
+            (stack.len(), skipped)
+        }
+        _ => (0, Vec::new()),
+    };
+    let nothing_new = !skipped.is_empty() && skipped.len() == stack_len;
     // A conflict answer is printed only after its conflicts are written
     // into the working copy (below): if writing them fails, `--json` prints
     // just that error, not the answer and then the error.
     if ctx.json && matches!(resp, LandResponse::Landed { .. }) {
         let mut v = land_json(&resp, &target_ref)?;
+        v["skipped"] = serde_json::to_value(&skipped)?;
         if dirty {
             v["uncommitted"] = uncommitted_json(&st, carried.as_ref());
         }
@@ -173,8 +189,24 @@ pub fn run(ctx: &mut Ctx, args: &LandArgs) -> Result<i32> {
                     let orig = ctx.cache.changeset(&ctx.client, &base).ok()?;
                     Some(copy_change(base, &orig.changeset, &c.changeset))
                 });
-                for line in landed_lines(landed, base, rebased, &target_ref, attempts, onto, change)
-                {
+                let elsewhere = matches!(change, Some(CopyChange::Elsewhere));
+                let mut lines =
+                    landed_lines(landed, base, rebased, &target_ref, attempts, onto, change);
+                if !skipped.is_empty() {
+                    // The lines below say it, member by member.
+                    lines.truncate(if nothing_new {
+                        0
+                    } else if elsewhere {
+                        1
+                    } else {
+                        lines.len()
+                    });
+                    lines.extend(skipped.iter().map(|s| s.line(&target_ref)));
+                    if nothing_new {
+                        lines.push(crate::skipped_land::nothing_new_line(&target_ref, landed));
+                    }
+                }
+                for line in lines {
                     outln!("{line}");
                 }
                 if let Some(Ok(plan)) = &carried {
@@ -664,7 +696,7 @@ const MAX_STACK: usize = 64;
 /// first-parent chain down to the generation of its merge base with `onto`.
 /// Best effort, from one merge-base call and one summary log: on any error,
 /// just `base`.
-fn landed_stack(ctx: &Ctx, base: ChangesetId, onto: ChangesetId) -> Vec<ChangesetId> {
+pub(crate) fn landed_stack(ctx: &Ctx, base: ChangesetId, onto: ChangesetId) -> Vec<ChangesetId> {
     let q = LogQuery {
         limit: Some(MAX_STACK as u32 + 1),
         ..LogQuery::default()

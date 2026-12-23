@@ -84,11 +84,21 @@ pub fn cherry_pick(ctx: &mut Ctx, args: &CherryPickArgs) -> Result<i32> {
         )));
     }
     if contained_in(ctx, rev, base)? {
-        return Err(CliError::user(format!(
+        let err = CliError::user(format!(
             "{} is already in the history of the base {}",
             short(rev),
             short(base)
-        )));
+        ));
+        // Picking it again cannot bring back a change the base reverted.
+        let reverted = crate::landed::recent_reverts(ctx, base)
+            .and_then(|log| crate::landed::standing_revert(&log, rev));
+        return Err(match reverted {
+            Some(r) => err.with_hint(format!(
+                "{} reverted it since; `leep revert {r}` brings its change back",
+                short(r)
+            )),
+            None => err,
+        });
     }
     let resp = ctx.client.rebase(&RebaseRequest {
         changeset: rev,

@@ -118,37 +118,69 @@ fn ask_in_chunks(
     Ok(out)
 }
 
-/// Fill in [`Skipped::reverted_by`]: the newest changeset in `head`'s
-/// recent history whose `leep.revert_of` names a landed copy (or the
-/// commit itself). One log request, only when something was left out as
-/// landed. Best effort: a failure leaves them unset.
+/// Fill in [`Skipped::reverted_by`]: the revert in `head`'s recent
+/// history that keeps a landed copy's change (or the commit's) out, if one
+/// does. One log request, only when something was left out as landed.
+/// Best effort: a failure leaves them unset.
 pub fn note_reverts(ctx: &Ctx, head: ChangesetId, skipped: &mut [Skipped]) {
     if !skipped.iter().any(|s| s.landed_as.is_some()) {
         return;
     }
-    let q = LogQuery {
-        limit: Some(REVERT_SCAN),
-        ..LogQuery::default()
-    };
-    let Ok(log) = ctx.client.log(&head, &q) else {
+    let Some(log) = recent_reverts(ctx, head) else {
         return;
     };
     for s in skipped.iter_mut() {
         let Some(copy) = s.landed_as else {
             continue;
         };
-        let names = [copy.to_string(), s.commit.to_string()];
-        s.reverted_by = log
-            .entries
-            .iter()
-            .find(|e| {
-                e.changeset
-                    .extra
-                    .get(EXTRA_REVERT_OF)
-                    .is_some_and(|r| names.contains(r))
-            })
-            .map(|e| e.id);
+        s.reverted_by = standing_revert(&log, copy).or_else(|| standing_revert(&log, s.commit));
     }
+}
+
+/// `head`'s recent history, newest first, as (id, `leep.revert_of`), for
+/// [`standing_revert`]. `None` when the server cannot say.
+pub fn recent_reverts(ctx: &Ctx, head: ChangesetId) -> Option<Vec<(ChangesetId, Option<String>)>> {
+    let q = LogQuery {
+        limit: Some(REVERT_SCAN),
+        ..LogQuery::default()
+    };
+    let log = ctx.client.log(&head, &q).ok()?;
+    Some(
+        log.entries
+            .into_iter()
+            .map(|e| (e.id, e.changeset.extra.get(EXTRA_REVERT_OF).cloned()))
+            .collect(),
+    )
+}
+
+/// The revert in `newest_first` that keeps `original`'s change out, if
+/// one does. Follows the chain of reverts: a revert that was itself
+/// reverted later no longer keeps it out, and naming it would send the
+/// reader to undo a change that is already back.
+pub fn standing_revert(
+    newest_first: &[(ChangesetId, Option<String>)],
+    original: ChangesetId,
+) -> Option<ChangesetId> {
+    let mut undone = original;
+    // Only changesets newer than `undone` can revert it.
+    let mut end = newest_first.len();
+    if let Some(i) = newest_first.iter().position(|(id, _)| *id == original) {
+        end = i;
+    }
+    let mut chain = 0usize;
+    loop {
+        let want = undone.to_string();
+        let Some(i) = newest_first[..end]
+            .iter()
+            .rposition(|(_, of)| of.as_deref() == Some(want.as_str()))
+        else {
+            break;
+        };
+        undone = newest_first[i].0;
+        end = i;
+        chain += 1;
+    }
+    (chain % 2 == 1).then_some(undone)
 }
 
 /// Whether the server's `copy` of `original` changes nothing while
@@ -173,6 +205,20 @@ mod tests {
 
     fn id(n: usize) -> ChangesetId {
         ChangesetId(Hash::of_blob(n.to_string().as_bytes()))
+    }
+
+    #[test]
+    fn a_revert_that_was_reverted_later_is_not_named() {
+        let (a, r, rr, rrr) = (id(1), id(2), id(3), id(4));
+        let of = |x: ChangesetId| Some(x.to_string());
+        // Newest first.
+        let once = vec![(r, of(a)), (a, None)];
+        assert_eq!(standing_revert(&once, a), Some(r));
+        let twice = vec![(rr, of(r)), (id(9), None), (r, of(a)), (a, None)];
+        assert_eq!(standing_revert(&twice, a), None);
+        let thrice = vec![(rrr, of(rr)), (rr, of(r)), (r, of(a))];
+        assert_eq!(standing_revert(&thrice, a), Some(rrr));
+        assert_eq!(standing_revert(&thrice, id(8)), None);
     }
 
     #[test]

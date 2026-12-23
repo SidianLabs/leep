@@ -44,7 +44,14 @@ copy of each stack member in the head's history before replaying it
   not replay it either. Its change is then not on the target, so the words
   never say it is; the line names a changeset among the target's last 200
   whose `leep.revert_of` names the copy, and `leep revert` of it, which
-  brings the change back.
+  brings the change back. A revert that a later changeset there reverts
+  in turn no longer keeps the change out, and is not named.
+- `leep land` names, in the same words, each member of its stack the
+  server left out because the ref's history has its original (or, for an
+  empty server copy, the original's landed copy), lists them in `--json`
+  as `skipped: [{commit, original?, landed_as?, reverted_by?}]`, and says
+  `Nothing new landed` when it left out every one. A refused
+  `leep cherry-pick` of a changeset the base has gives the same hint.
 - The features request, and the lookup, must answer: a failure or an
   answer of the wrong length stops the sync before anything changes, so
   the duplicate cannot come back unseen. Only a server that answers and

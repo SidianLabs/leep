@@ -1115,7 +1115,8 @@ REF as COPY` or `Skipped ID: replayed onto REF it changes nothing`, and
 the target has reverted its copy since: replaying it would undo the revert,
 as a land of it would not do either. Its change is then not on the target,
 and the line names the revert found among the target's last 200 changesets
-(`which R reverted since; leep revert R brings its change back`). When
+(`which R reverted since; leep revert R brings its change back`; a revert
+that was itself reverted later is not named). When
 every commit is left out, `sync` says `No local commit left to land` and
 the working copy ends on the head. A server without the `landed-copies`
 feature is not asked, and every commit replays as before; one that fails
@@ -1433,8 +1434,19 @@ its top) names the extra paths and asks for `leep show`.
 After `leep rebase main` of a branch whose changes already landed on it,
 the server skips the stack's copies of changesets the branch has, as git
 skips a patch already upstream, and lands what the branch lacked (`main`'s
-changesets) as their own copies: `leep land` says ORIGINAL `was already on
-REF ... so it did not land again`. When a changeset of the stack still
+changesets) as their own copies. `leep land` names each changeset it left
+out, never only as "already there", since the ref may have reverted that
+change since: `Skipped ID: REF's history already has its original O` (or
+`it landed on REF before as C`), then either `, which R reverted since;
+leep revert R brings its change back` (R found among the ref's last 200
+changesets; a revert that was itself reverted later is not named), or
+`(if that is reverted later, leep revert of the revert brings it back)`.
+`--json` lists them in `skipped` (`[{commit, original, landed_as,
+reverted_by}]`, empty when none). When every changeset was left out, the
+ref does not move and the land says `Nothing new landed: REF already had
+every commit of this land`; it still exits 0. `leep cherry-pick` of a
+changeset already in the base's history is refused as before, with the
+same `leep revert R` hint when R keeps its change out. When a changeset of the stack still
 clashes with the head on its own while the stack merges as a whole,
 `leep land` exits 5 with `Cannot land your stack one changeset at a time`
 (`--json`: `"whole_stack": true`), puts the working copy on the head with
