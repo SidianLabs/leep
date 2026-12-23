@@ -1587,6 +1587,23 @@ the working copy warns, without refusing, when another agent session
 changed it in the last 15 minutes (`warning: another agent session
 (leep-1a2b…) wrote in this working copy 3 min ago; ...`).
 
+## Workspaces: one folder per agent
+
+`leep workspace` makes more working copies of the repository from the one
+you are in, each in its own folder with its own branch and agent session,
+sharing the object cache ([ADR 0133](adr/0133-workspaces.md)):
+
+| Command | Effect |
+|---|---|
+| `leep workspace add [PATH] [-c NAME [--at REV] \| -b NAME]` | A new folder (default beside this one: `../<name>-<branch>`). `-c` creates the branch on the server at this working copy's base (or `--at`), `-b` takes an existing one, neither keeps this working copy's ref; the branch is always printed. Carries over the server, the sparse paths (`--prefix`, `--full` to change them), `author`, the `commit` and `land` settings and a private mark; never a token. It gets a new session key in its `.leep/agent.json` (`--session KEY` to choose it), so every command run there is that session's. `--json`: `{path, target_ref, created_branch, base, written, session, prefixes, private, token_source, agent_token_not_copied, config_token_not_copied, warnings}`. A failure leaves no folder; a branch `-c` made stays, and the error says so. |
+| `leep workspace list` | The origin and its workspaces: path, ref, base, `clean`, `changes`, `busy` (another command at work there) or `missing`. |
+| `leep workspace remove PATH [--force]` | Delete a workspace `add` made, and end its session. Refuses while it holds work that exists nowhere else: uncommitted changes, conflicts, stashes, ignored or untracked files (a few are named), a base not landed on its branch or the origin's ref, or a branch gone from the server. `--force` deletes anyway, but never a folder `add` did not make, nor the one you are in. |
+
+If the origin uses an agent token of its own (`leep env set
+--token-stdin`), the new folder does not share it and uses `LEEP_TOKEN` or
+your stored login instead; `add` says so. An exported `LEEP_AGENT_SESSION`
+wins over the folder's key, so `add` warns when yours differs.
+
 ## Large checkouts and slow links
 
 `init`, `checkout`, `switch`, `sync` and every other command that moves the

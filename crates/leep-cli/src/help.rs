@@ -339,6 +339,20 @@ counts too, and one that cannot be checked counts as set. It does not stop
 a program started elsewhere, or another client. It is the stopgap that
 private review refs (ADR 0130) replace.";
 
+pub const WORKSPACE: &str = "\
+Examples:
+  leep workspace add -c review/cli-x     # ../<this>-review-cli-x on a new branch
+  leep workspace add -b fix ../fix-wc    # an existing branch, in a folder you name
+  leep --json workspace add              # same ref as here; prints the folder and session
+  leep workspace list
+  leep workspace remove ../fix-wc
+Each workspace has its own folder, branch and agent session key (kept in its
+.leep/agent.json, so every leep command run there uses it) and shares the
+object cache. It takes the server, sparse paths, author and private mark from
+this working copy, never a token. remove refuses while the folder holds work
+that exists nowhere else (changes, untracked or ignored files, stashes,
+commits not landed), and never deletes a folder `workspace add` did not make.";
+
 pub const UPGRADE: &str = "\
 Examples:
   leep upgrade                 # install the latest release over this leep and leep-mcp
@@ -443,7 +457,16 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     (
         "Coordinate",
         &[
-            "work", "session", "who", "note", "watch", "context", "whoami", "env", "agent",
+            "work",
+            "workspace",
+            "session",
+            "who",
+            "note",
+            "watch",
+            "context",
+            "whoami",
+            "env",
+            "agent",
         ],
     ),
     (

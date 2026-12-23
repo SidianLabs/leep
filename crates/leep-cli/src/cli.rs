@@ -218,6 +218,9 @@ pub enum Command {
     /// refuse, or clear the mark.
     #[command(after_help = help::PRIVATE)]
     Private(crate::private::PrivateArgs),
+    /// More working copies of this repository, each in its own folder.
+    #[command(subcommand, after_help = help::WORKSPACE)]
+    Workspace(crate::commands::workspace::WorkspaceCmd),
 }
 
 /// The command line definition with the help text of [`help`].
@@ -878,6 +881,7 @@ fn run_with(
             }
         }
         Command::Sync(a) => checkout::sync(&mut ctx, a),
+        Command::Workspace(c) => crate::commands::workspace::run(&mut ctx, c),
         Command::Branch(a) => branch::branch(&ctx, a),
         Command::Switch(a) => branch::switch(&mut ctx, a),
         Command::Tag(a) => branch::tag(&ctx, a),

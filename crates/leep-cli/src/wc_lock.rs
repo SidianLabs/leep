@@ -188,6 +188,12 @@ pub fn mode(cmd: &Command) -> Option<(Mode, &'static str)> {
         // only a new folder among its files, so it takes no lock there:
         // it must not wait on, or block, that working copy's commands.
         Command::Clone(_) => return None,
+        // Each part takes the locks it needs itself, one at a time and never
+        // the one of the folder it runs in for long: `add` reads this working
+        // copy (its config and base) and locks the origin only to list the
+        // new folder; `list` looks at each folder without waiting; `remove`
+        // locks the folder it deletes, then the origin to unlist it.
+        Command::Workspace(_) => return None,
         Command::Status => (S, "status"),
         Command::Diff(_) => (S, "diff"),
         // Server only, or reading no more of the state than its base.
