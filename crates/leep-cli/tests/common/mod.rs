@@ -1089,7 +1089,10 @@ async fn merge_base(
     }
     let theirs = ancestors(&d, q.b);
     let base = ancestors(&d, q.a).into_iter().find(|c| theirs.contains(c));
-    Ok(Json(MergeBaseResponse { base }))
+    Ok(Json(MergeBaseResponse {
+        base,
+        ..Default::default()
+    }))
 }
 
 /// A page of a files or diff request: under `page_cap` and with `limit`,

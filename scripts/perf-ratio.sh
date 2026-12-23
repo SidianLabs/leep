@@ -98,10 +98,13 @@ run() {
       --metrics-listen "127.0.0.1:$((port + 1))" --meta "$url" --blobs "file://$dir/blobs" \
       --meta-pool-size "$POOL" >"$dir/server.log" 2>&1 &
     server_pid=$!
-    if wait_own "$server_pid" "$port" $((port + 1)); then
+    own=0
+    wait_own "$server_pid" "$port" $((port + 1)) || own=$?
+    if [ "$own" = 0 ]; then
       started=1
       break
     fi
+    [ "$own" = 2 ] && die "$name: cannot show which process listens on 127.0.0.1:$port (needs ss that shows processes, or lsof), so an answer there may not be our server's"
     # A server that lost its port exits on its own; give it the time to
     # say why before stopping it.
     for _ in $(seq 1 25); do kill -0 "$server_pid" 2>/dev/null || break; sleep 0.2; done
@@ -135,23 +138,45 @@ port_free() {
   ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
 
-# Wait until the server `pid` answers /v1/health on 127.0.0.1:$2 and, where
-# ss shows owners (Linux), owns the sockets on ports $2 and $3. Fails if it
-# exits first, or does not answer within 20 s.
+# The pids listening on 127.0.0.1:$1, one a line, from ss where it shows
+# processes (Linux), else lsof (macOS); status 2 where neither can.
+port_owners() {
+  # Whole outputs in variables, not `| grep -q`: under pipefail a grep that
+  # ends first can fail the pipe while ss still writes.
+  local all=""
+  command -v ss >/dev/null && all=$(ss -ltnpH 2>/dev/null || true)
+  if [[ $all == *pid=* ]]; then
+    all=$(ss -ltnpH "sport = :$1" 2>/dev/null || true)
+    printf '%s\n' "$all" | grep -o 'pid=[0-9]*' | cut -d= -f2 || true
+  elif command -v lsof >/dev/null; then
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>/dev/null || true
+  else
+    return 2
+  fi
+}
+
+# Wait until the server `pid` answers /v1/health on 127.0.0.1:$2 and owns
+# the sockets on ports $2 and $3. Status 1 if it exits first, another
+# process owns one of them, or 20 s pass; 2 if no owner can be shown.
 wait_own() {
-  local pid=$1 api=$2 metrics=$3
+  local pid=$1 api=$2 metrics=$3 p owners mine
   for _ in $(seq 1 100); do
     kill -0 "$pid" 2>/dev/null || return 1
-    curl -sf "http://127.0.0.1:$api/v1/health" >/dev/null 2>&1 && break
+    if curl -sf "http://127.0.0.1:$api/v1/health" >/dev/null 2>&1; then
+      mine=0
+      for p in "$api" "$metrics"; do
+        owners=$(port_owners "$p") || return 2
+        if [[ $'\n'$owners$'\n' == *$'\n'$pid$'\n'* ]]; then
+          mine=$((mine + 1))
+        elif [ -n "$owners" ]; then
+          return 1
+        fi
+      done
+      [ "$mine" = 2 ] && return 0
+    fi
     sleep 0.2
   done
-  kill -0 "$pid" 2>/dev/null && curl -sf "http://127.0.0.1:$api/v1/health" >/dev/null 2>&1 || return 1
-  if command -v ss >/dev/null && ss -ltnpH 2>/dev/null | grep -q "pid="; then
-    local p
-    for p in "$api" "$metrics"; do
-      ss -ltnpH "sport = :$p" 2>/dev/null | grep -q "pid=$pid," || return 1
-    done
-  fi
+  return 1
 }
 
 # User plus system CPU ticks of the running server, 0 where /proc is absent.

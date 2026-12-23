@@ -2456,6 +2456,7 @@ dependencies = [
  "axum",
  "clap",
  "clap_complete",
+ "diffy",
  "ed25519-dalek",
  "flate2",
  "getrandom 0.4.3",
@@ -2482,11 +2483,13 @@ dependencies = [
  "blake3",
  "bytes",
  "clap",
+ "diffy",
  "futures-util",
  "hex",
  "postcard",
  "serde",
  "serde_json",
+ "similar",
  "thiserror",
  "tokio",
 ]
@@ -2521,6 +2524,8 @@ dependencies = [
 name = "leep-e2e"
 version = "0.0.1"
 dependencies = [
+ "bytes",
+ "leep-cli",
  "leep-core",
  "leep-derive",
  "leep-meta",

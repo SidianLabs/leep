@@ -2077,6 +2077,22 @@ impl Client {
         )
     }
 
+    /// [`Client::merge_base`] with what merges count of squashes (`bases`,
+    /// `squash`, `squashes_counted`; ADR 0129). An older server ignores the
+    /// parameter and leaves them out. Costs the server more, so only the
+    /// commands that use them ask.
+    pub fn merge_base_counting(
+        &self,
+        a: &ChangesetId,
+        b: &ChangesetId,
+    ) -> Result<MergeBaseResponse> {
+        self.json(self.http.get(self.url("/v1/merge-base")).query(&[
+            ("a", a.to_string()),
+            ("b", b.to_string()),
+            ("squashes", "1".to_string()),
+        ]))
+    }
+
     /// `GET /v1/git/style` (ADR 0090).
     pub fn git_style(&self) -> Result<leep_core::api::GitStyleResponse> {
         self.json(self.http.get(self.url("/v1/git/style")))
