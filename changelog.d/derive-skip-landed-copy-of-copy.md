@@ -11,7 +11,14 @@
   skipped even if the ref reverted the original since, and `leep revert`
   of the revert brings the change back. When the parent's history is too
   long to check, the member replays: where the ref still has the change,
-  an empty changeset with the member's message lands.
+  an empty changeset with the member's message lands; where the ref
+  reverted it, it comes back; where the ref changed those lines, it
+  conflicts. A changeset of the parent's history with the original's
+  author, time and message, which every copy keeps, counts as holding
+  the change, so a copy is found even when one it was copied from has
+  been swept (a review ref's changeset, after the ref was deleted) or
+  was made by an older server; where that original's own history is
+  then unknown, the parent's is read whole, within the same bound.
 - **Fixed.** A land no longer adds a second, empty copy of a change in
   the common case: a stack member that changes nothing, whose original is
   on the ref as a server copy above the original (an older `leep sync`

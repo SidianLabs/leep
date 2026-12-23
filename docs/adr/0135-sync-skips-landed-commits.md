@@ -64,3 +64,13 @@ copy of each stack member in the head's history before replaying it
   `rebase` that has local commits to move; none otherwise.
 - The landed copies of a long-forgotten commit may be past the scan
   window; it then replays as before, and the land's own checks decide.
+- Amended: a land's conflict answer (`clean` and `conflicts`, the strict
+  pre-check, the "one changeset at a time" answer) leaves out the changes
+  of the members the replay skips, as the replay does; before, its single
+  merge of the stack's top brought back a change the head had reverted.
+  A path a landing member edited on top of a skipped member's change
+  cannot be split from it and is answered as a conflict between the
+  head's file and the stack's, every difference marked, never as clean;
+  a path that was clean before can now be a conflict. The skip decisions
+  are made once for the whole stack, before anything replays, and both
+  the replay and the answer use them.

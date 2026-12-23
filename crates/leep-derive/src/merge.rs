@@ -43,7 +43,7 @@ enum Resolved {
     Conflict(Option<String>),
 }
 
-fn same(a: &Option<FileInfo>, b: &Option<FileInfo>) -> bool {
+pub(crate) fn same(a: &Option<FileInfo>, b: &Option<FileInfo>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => a.content == b.content && a.kind == b.kind,
@@ -111,7 +111,7 @@ fn now() -> i64 {
 }
 
 impl Repo {
-    async fn text(&self, info: Option<&FileInfo>) -> Result<Option<String>> {
+    pub(crate) async fn text(&self, info: Option<&FileInfo>) -> Result<Option<String>> {
         let Some(i) = info else {
             return Ok(Some(String::new()));
         };
