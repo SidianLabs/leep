@@ -50,6 +50,8 @@ gix-object = { version = "0.66", features = ["sha1"] }
 hex = "0.4"
 # RFC 3339 timestamps (token expiry); no time zone database needed.
 jiff = { version = "0.2", default-features = false, features = ["std"] }
+# Unix process accounting (wait4, getrusage) for leep-scale.
+libc = "0.2"
 regex = "1"
 regex-syntax = "0.8"
 # Blocking HTTP for the CLI and the git mirror; rustls so no system TLS.

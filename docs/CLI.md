@@ -12,7 +12,7 @@ command's options with examples for the common ones.
 
 | Group | Commands |
 |---|---|
-| Work | `init`, `checkout`, `status`, `diff`, `commit`, `amend`, `stash`, `restore`, `apply`, `resolve`, `reset`, `sync`, `land` |
+| Work | `clone`, `init`, `checkout`, `status`, `diff`, `commit`, `amend`, `stash`, `restore`, `apply`, `resolve`, `reset`, `sync`, `land` |
 | Branches | `branch`, `switch`, `tag`, `merge`, `rebase`, `cherry-pick`, `revert` |
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
@@ -27,6 +27,64 @@ Global options, accepted by every command and listed only in `leep --help`:
 | `--token TOKEN` | Bearer token; overrides `LEEP_TOKEN`, the agent environment's token file, `.leep/config.json` and the stored login, in that order (see "Where the token comes from"). Prefer `LEEP_TOKEN`: a flag is visible in process listings. |
 | `--json` | Print results as JSON (usually the raw `/v1` response), and errors as one JSON document (below). |
 | `--color WHEN` | `auto` (default), `always` or `never`; see "Colour and paging". |
+
+## Cloning a repository
+
+`leep clone URL [DIR]` makes a working copy of the repository at `URL` (the
+URL you would give `--server`) in a new folder: `DIR`, else the last part of
+the URL's path (`https://leep.example.com/acme` makes `acme`; a URL with no
+path, or whose last part is no plain folder name, such as `con`, `NUL`,
+`COM1` or one ending in a dot, needs `DIR`). It runs `leep init`'s code: every file at the ref, or
+under each `--prefix PATH`, is downloaded into the folder and the blob
+cache, with the same batching, checks and retries. **History is not
+copied.** It stays on the server, which `log`, `show`, `cat`, `blame`,
+`commit`, `sync` and `land` read or write, so those exit 3 when it cannot be
+reached. Without the server, `status`, `diff` of uncommitted changes (and
+`--stat`) and `restore` work (the end-to-end test `clone.rs` checks this
+list).
+
+- `--ref NAME` (or `-b NAME`) picks the ref. Without it the clone takes
+  `main`: the server has no default branch to report. If the server has no
+  `main` but other refs, the clone names them and exits 4 instead of
+  guessing; an explicit `--ref` that does not exist also exits 4. A server
+  with no refs at all gives an empty working copy whose first land creates
+  `main`.
+- `DIR` must not exist or be empty. Anything else (a file, a folder with
+  even a hidden file in it) exits 1 and is left untouched; `leep init` makes
+  a working copy of a folder that has files.
+- A new `DIR` is built beside it in a staging folder
+  `.DIR.leep-clone-PID-N` that the clone creates itself (a name already
+  taken, by anything, is skipped and never touched) and renamed into place
+  when complete. A failed clone (exit 3 for a lost server) removes the
+  staging folder and any parent folders it made, and leaves no `DIR`; a
+  clone killed outright can leave only the hidden staging folder, which is
+  safe to delete.
+- An existing empty `DIR` is filled in place (it may be the shell's current
+  directory, so it is never replaced). A failed clone leaves it empty. A
+  clone killed part way leaves `.leep-clone-incomplete` in it, and the next
+  `leep clone` into it exits 1 naming it as an interrupted clone: delete the
+  folder and clone again.
+- Only the finished clone is added to the blob cache's known working copies
+  (`leep cache status`); a failed one adds nothing.
+- A clone inside another working copy works, with a warning naming that
+  working copy: its `leep status` lists the clone's files as new, and
+  `leep commit` there would record them. It takes no working copy lock
+  (`.leep/lock`), like `init`: it writes none of the enclosing working
+  copy's state, so it neither waits on nor blocks that copy's commands.
+- The token comes from `--token`, `LEEP_TOKEN` or `leep auth login`, as for
+  any command, and is never written to disk: unlike `leep init --token`,
+  not even an explicit `--token` is saved in `.leep/config.json`. A URL with
+  a user name, password, query or fragment exits 1 without repeating it.
+- `git clone` options without a Leep meaning exit 2 with what to do
+  instead: `--depth`, `--shallow-*`, `--single-branch`, `--filter` and
+  `--no-tags` (there is no history to trim), `--bare` and `--mirror` (read
+  history with `leep --server URL log`), `-n`/`--no-checkout`, `--sparse`
+  (use `--prefix`), `--recurse-submodules`, `--origin`, and `--reference`
+  and the other local-copy options.
+- `--json` prints `{"dir", "server", "target_ref", "base", "written",
+  "prefixes", "inside_working_copy"}`; `base` is `null` for an empty
+  repository, and `inside_working_copy` is the enclosing working copy's root
+  or `null`.
 
 ## Installing and upgrading
 
