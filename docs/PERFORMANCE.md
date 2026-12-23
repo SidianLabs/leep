@@ -122,8 +122,13 @@ attempt's mean (median), down to 0.47.
 A count or ratio check whose two A runs differ by as much as it allows is
 reported inconclusive and does not fail: the runner was too noisy to tell.
 The p99 rule has no such gate, since the slower A run already takes a
-noisy pair in. A value the base server does not report (statements, before
-ADR 0081) is skipped. The table goes to the job summary.
+noisy pair in. A value that no A run reports (statements, before ADR 0081)
+is skipped, and the totals name it and leave it out of the judged checks.
+A value that some runs of one side report and others do not, or that A
+reports and B does not, fails, as does a results file with no rows and
+lands/s of zero on the B side. `scripts/perf-ratio.sh` stops with an error
+when a server exits during its load, the warm-up included. The table goes
+to the job summary.
 
 **What the limits catch, and what they miss.** These numbers come from the
 46 attempts above. None of them held a real slowdown: the 4 that failed
@@ -131,23 +136,33 @@ under the earlier rules were noise (two passed on a rerun, and the A side
 of the run after 0d9a8efb measured its code at the usual p99). So what is
 caught is simulated by scaling the B readings. Under the earlier rules
 (p99 mean(B) / mean(A) above 2x with an A/A gate; pool peaks as counts)
-3 of the 46 attempts failed on a p99 and 1 on a pool peak; under these,
-none does.
+3 of the 46 attempts failed on a p99 and 1 on a pool peak. Under these, 1
+fails: 2b06beeb, a change to the CLI only, whose swarm sync p99 was 4.6
+and 10.2 ms on A and 66.6 and 120.2 ms on B, in an attempt whose swarm
+land p99 also ranged from 105 to 435 ms. The earlier rules called it
+inconclusive. The 1.5 was chosen on the same 46 attempts it is measured
+on, so the false-alarm rate on new runs is probably somewhat higher than
+1 in 46.
 
-- p99: a uniform 2x slowdown of B fails some p99 check in 34 of the 46
-  attempts, 3x in 43, 1.5x in 12. A slowdown that only reaches the tail of
+- p99: a uniform 2x slowdown of B fails some p99 check in 35 of the 46
+  attempts, 3x in 44, 1.5x in 13. A slowdown that only reaches the tail of
   one operation, or only shows under more contention than 200 agents for
-  20 s, is caught less often or not at all. Every p99 alarm in the 46 was
-  one outlying B run, which this rule passes. The factor stays 1.5 until
-  about 30 runs with the warm-up show how calm the A side has become.
-- Work per land: between runs of one build, statements per land moved by
-  at most 1.08x (land bench 1.07x), write bytes 1.01x and database bytes
-  1.04x. Statements on the land pool reached 1.22x (2dd29816), so that
-  limit stays 1.3. A change that adds about 15% to a land's statements, 10%
-  to its write bytes or 15% to its database bytes fails. A change that
-  does more work on purpose fails too: say so, and by how much, in its
-  description. The run on `main` stays red, and the next run compares
-  against the change. There is no way yet to accept a rise in advance.
+  20 s, is caught less often or not at all. Every p99 alarm in the 46 but
+  2b06beeb's was a single outlying B run, which this rule passes. The factor stays 1.5
+  until about 30 runs with the warm-up show how calm the A side has become.
+- Work per land: two figures, from the 46 attempts. The ratio the check
+  judges, mean(B) / mean(A), reached at most 1.08x for statements per land
+  (land bench 1.07x), 1.01x for write bytes and 1.04x for database bytes,
+  and 1.22x for statements on the land pool (2dd29816), so that limit
+  stays 1.3. Two single runs of one build (the two A runs, or the two B
+  runs) differed more: by up to 1.24x for statements per land (land bench
+  1.21x), 1.02x for write bytes, 1.11x for database bytes and 1.81x for
+  land-pool statements, which is why the checks compare means. A change
+  that adds about 15% to a land's statements, 10% to its write bytes or
+  15% to its database bytes fails. A change that does more work on purpose
+  fails too: say so, and by how much, in its description. The run on
+  `main` stays red, and the next run compares against the change. There is
+  no way yet to accept a rise in advance.
 - Pool peaks catch nothing. A peak is the largest of about 25 one-second
   samples of a gauge capped by the pool (4 land and 8 data connections
   here). Between runs of one build it took every value from 1 to 4 (land)
@@ -157,9 +172,10 @@ none does.
   was full, taken from the same scrapes. Report it for about 30 runs, then
   set a limit from them.
 
-46 attempts bound the false-alarm rate of a rule that passes them all only
-to below about 6.5% per attempt (95%). They span five days of pushes to
-`main` on GitHub's runners, and include no pull request.
+46 attempts bound a false-alarm rate only roughly: 1 failure in 46 is
+consistent with a rate of up to about 10% per attempt (95%, one-sided). They span
+five days of pushes to `main` on GitHub's runners, and include no pull
+request.
 
 To run it locally against a branch's merge base, see the header of
 `scripts/perf-ratio.sh`; give the same binaries twice for an A/A run.

@@ -122,7 +122,8 @@ run() {
   cpu0=$(server_cpu_ticks) tx0=$(db_commits "$db")
   "${load_cpus[@]}" "$pr/leep-land-bench" --server "$api" --metrics "$metrics" --target land \
     --agents "$LAND_AGENTS" --duration "$LAND_SECONDS" --files 2 --json "$dir/land.json" \
-    >"$dir/land.txt"
+    >"$dir/land.txt" || { alive "$name" "land bench" "$dir"; die "$name: the land bench failed"; }
+  alive "$name" "land bench" "$dir"
   # Not gated: context for reading a wall-time verdict. Equal work per land
   # with unequal wall time points at the runner, not the change.
   echo "   $name land bench: server CPU $(( ($(server_cpu_ticks) - cpu0) * 1000 / $(getconf CLK_TCK) )) ms," \
@@ -130,9 +131,22 @@ run() {
   echo "== $name: swarm, $SWARM_AGENTS agents for ${SWARM_SECONDS}s"
   "${load_cpus[@]}" "$pr/leep-swarm" --server "$api" --metrics "$metrics" --database-url "$url" \
     --agents "$SWARM_AGENTS" --think-ms 500 --duration "$SWARM_SECONDS" --ramp "$SWARM_RAMP" \
-    --json "$dir/swarm.json" >"$dir/swarm.txt"
+    --json "$dir/swarm.json" >"$dir/swarm.txt" ||
+    { alive "$name" swarm "$dir"; die "$name: the swarm failed"; }
+  alive "$name" swarm "$dir"
   kill "$server_pid"; wait "$server_pid" 2>/dev/null || true; server_pid=""
   psql -q "$pg" -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null; db=""
+}
+
+# Stop unless the server of run $1 lived through its load $2: a server that
+# died would leave readings of whatever it answered before.
+alive() {
+  kill -0 "$server_pid" 2>/dev/null && return 0
+  local status=0
+  wait "$server_pid" 2>/dev/null || status=$?
+  server_pid=""
+  tail -n 20 "$3/server.log" >&2 || true
+  die "$1: the server exited (status $status) during the $2"
 }
 
 # Whether nothing listens on 127.0.0.1:$1 yet.

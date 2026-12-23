@@ -9,7 +9,8 @@
 //! fail when both B runs exceed `factor` times the larger A value plus
 //! `slack`. Work per land and throughput are ratios of means, failing
 //! outside a band. p99s fail only when both B runs exceed the slower A run
-//! by a factor: in 46 CI attempts every p99 alarm was one outlying B run.
+//! by a factor: in 46 CI attempts all but one p99 alarm was one outlying B
+//! run.
 //! Pool peaks are shown and not judged: a peak is one of about 25 samples
 //! of a gauge capped by the pool, and takes every value up to the cap
 //! between runs of one build. A count or ratio check is *inconclusive*,
@@ -141,9 +142,9 @@ const fn report(name: &'static str, source: Source) -> Check {
 }
 
 /// How much slower than the slower A run both B runs' p99 must be. On 46 CI
-/// attempts, scaling B: x2 fails some p99 check in 34, x3 in 43, and no
-/// unscaled attempt fails. To be tightened once runs with the warm-up show
-/// a calmer A side.
+/// attempts, scaling B: x2 fails some p99 check in 35, x3 in 44; unscaled,
+/// one fails (2b06beeb's sync p99, a noisy attempt with no server change).
+/// To be tightened once runs with the warm-up show a calmer A side.
 const P99_FACTOR: f64 = 1.5;
 
 /// Every check, in the order reported.
@@ -186,8 +187,10 @@ const CHECKS: &[Check] = &[
         0.0,
     ),
     // Work per land: the same on any machine, up to batching. On 46 CI
-    // attempts the largest ratios were 1.08, 1.22, 1.07, 1.01 and 1.04; the
-    // land-pool one keeps 1.3, since 1.22 comes too close to a tighter limit.
+    // attempts the largest mean(B) / mean(A) were 1.08, 1.22, 1.07, 1.01 and
+    // 1.04, in this order; two single runs of one build differed by up to
+    // 1.24, 1.81, 1.21, 1.02 and 1.11. The land-pool limit stays 1.3, since
+    // 1.22 comes too close to a tighter one.
     work(
         "swarm statements per land",
         swarm(&["statements_per_land"]),
@@ -293,6 +296,10 @@ fn judge(rule: Rule, a: &[f64], b: &[f64]) -> (Verdict, String) {
                 _ => unreachable!(),
             };
             let shown = format!("{r:.2}x (limit {limit})");
+            // No throughput at all is a collapse, whatever A did.
+            if matches!(rule, Rule::RatioBelow(_)) && max(b) <= 0.0 {
+                return (Verdict::Fail, shown);
+            }
             match (bad, aa) {
                 (false, _) => (Verdict::Pass, shown),
                 (true, true) => (Verdict::Inconclusive, shown),
@@ -313,10 +320,25 @@ fn value(run: &Value, source: Source) -> Option<f64> {
     v.as_f64()
 }
 
+/// A run's results; a file with no rows fails the comparison, so that a
+/// generator or server that wrote nothing cannot read as checks skipped.
 fn load(dir: &std::path::Path, file: &str) -> Result<Value> {
     let p = dir.join(file);
     let text = std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("parsing {}", p.display()))
+    let v: Value =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", p.display()))?;
+    if is_empty(&v) {
+        bail!("{} holds no results", p.display());
+    }
+    Ok(v)
+}
+
+fn is_empty(v: &Value) -> bool {
+    match v {
+        Value::Array(rows) => rows.first().is_none_or(is_empty),
+        Value::Object(m) => m.is_empty(),
+        _ => true,
+    }
 }
 
 fn fmt_values(v: &[f64]) -> String {
@@ -350,17 +372,33 @@ fn judge_all(get: impl Fn(&Check) -> [Vec<Option<f64>>; 3]) -> Vec<Row> {
         .iter()
         .map(|c| {
             let [w, a, b] = get(c);
-            let all = |v: &[Option<f64>]| v.iter().copied().collect::<Option<Vec<f64>>>();
-            let (a, b) = match (all(&a), all(&b)) {
-                (Some(a), Some(b)) => (a, b),
-                _ => (Vec::new(), Vec::new()),
+            let reported = |v: &[Option<f64>]| v.iter().filter(|x| x.is_some()).count();
+            let (na, nb) = (reported(&a), reported(&b));
+            let missing = |n: usize, side: &str, of: usize| {
+                (
+                    Verdict::Fail,
+                    format!("reported by {n} of {of} {side} runs"),
+                )
             };
-            let (verdict, shown) = judge(c.rule, &a, &b);
+            let (verdict, shown) = if matches!(c.rule, Rule::Report) {
+                (Verdict::Reported, "-".into())
+            } else if na == 0 {
+                // Only a value no A run reports may be skipped: an older base
+                // does not know it.
+                (Verdict::Skipped, "-".into())
+            } else if na < a.len() {
+                missing(na, "A", a.len())
+            } else if nb < b.len() {
+                missing(nb, "B", b.len())
+            } else {
+                let flat = |v: &[Option<f64>]| v.iter().flatten().copied().collect::<Vec<_>>();
+                judge(c.rule, &flat(&a), &flat(&b))
+            };
             Row {
                 check: c,
                 warmup: w.into_iter().flatten().collect(),
-                a,
-                b,
+                a: a.into_iter().flatten().collect(),
+                b: b.into_iter().flatten().collect(),
                 verdict,
                 shown,
             }
@@ -394,19 +432,33 @@ fn render(rows: &[Row]) -> String {
                 Verdict::Pass => "pass",
                 Verdict::Fail => "**FAIL**",
                 Verdict::Inconclusive => "inconclusive (A/A too far apart)",
-                Verdict::Skipped => "skipped (not reported)",
+                Verdict::Skipped => "skipped (the base does not report it)",
                 Verdict::Reported => "report only (not judged)",
             }
         );
     }
-    let reported = count(Verdict::Reported);
-    let _ = writeln!(
+    let (reported, skipped) = (count(Verdict::Reported), count(Verdict::Skipped));
+    let _ = write!(
         out,
-        "\n{} failed, {} inconclusive of {} judged checks; {reported} shown and not judged.",
+        "\n{} failed, {} inconclusive of {} judged checks; {reported} shown and not judged",
         count(Verdict::Fail),
         count(Verdict::Inconclusive),
-        rows.len() - reported
+        rows.len() - reported - skipped
     );
+    let names: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.verdict == Verdict::Skipped)
+        .map(|r| r.check.name)
+        .collect();
+    if names.is_empty() {
+        let _ = writeln!(out, ".");
+    } else {
+        let _ = writeln!(
+            out,
+            "; {skipped} skipped, not reported by the base: {}.",
+            names.join(", ")
+        );
+    }
     let work: Vec<&str> = rows
         .iter()
         .filter(|r| r.verdict == Verdict::Fail && r.check.work)
@@ -635,59 +687,196 @@ mod tests {
         );
     }
 
-    const COUNT: Rule = Rule::Count {
-        factor: 2.0,
-        slack: 20.0,
-    };
+    /// Every check with a rule of this shape, with its parameters.
+    fn checks_where<T>(f: impl Fn(Rule) -> Option<T>) -> Vec<(&'static str, T)> {
+        let found: Vec<_> = CHECKS
+            .iter()
+            .filter_map(|c| f(c.rule).map(|t| (c.name, t)))
+            .collect();
+        assert!(!found.is_empty());
+        found
+    }
 
     #[test]
     fn counts_fail_only_when_every_b_run_exceeds_the_allowance() {
-        assert_eq!(judge(COUNT, &[0.0, 3.0], &[25.0, 26.0]).0, Verdict::Pass);
-        assert_eq!(judge(COUNT, &[0.0, 3.0], &[27.0, 900.0]).0, Verdict::Fail);
-        assert_eq!(judge(COUNT, &[0.0, 3.0], &[0.0, 900.0]).0, Verdict::Pass);
+        let counts = checks_where(|r| match r {
+            Rule::Count { factor, slack } => Some((factor, slack)),
+            _ => None,
+        });
+        for (name, (factor, slack)) in counts {
+            let rule = check(name).rule;
+            let allow = factor * 3.0 + slack;
+            let a = [3.0, 3.0];
+            assert_eq!(
+                judge(rule, &a, &[allow, allow + 1.0]).0,
+                Verdict::Pass,
+                "{name}"
+            );
+            assert_eq!(
+                judge(rule, &a, &[allow + 1.0, 900.0 + allow]).0,
+                Verdict::Fail,
+                "{name}"
+            );
+            assert_eq!(
+                judge(rule, &a, &[0.0, 900.0 + allow]).0,
+                Verdict::Pass,
+                "{name}"
+            );
+            // The A runs themselves differ by more than the allowance.
+            let wide = [0.0, slack + 1.0];
+            let over = factor * (slack + 1.0) + slack + 1.0;
+            assert_eq!(
+                judge(rule, &wide, &[over, over]).0,
+                Verdict::Inconclusive,
+                "{name}"
+            );
+        }
         // The #253 swarm: no refusals before, thousands after.
         assert_eq!(
-            judge(COUNT, &[0.0, 0.0], &[13_247.0, 12_000.0]).0,
+            judge(
+                check("swarm lands not admitted").rule,
+                &[0.0, 0.0],
+                &[13_247.0, 12_000.0]
+            )
+            .0,
             Verdict::Fail
         );
     }
 
     #[test]
-    fn a_noisy_a_pair_makes_a_breach_inconclusive() {
-        // The A runs themselves differ by more than the allowance.
-        assert_eq!(
-            judge(COUNT, &[0.0, 500.0], &[2000.0, 2100.0]).0,
-            Verdict::Inconclusive
-        );
-        let r = Rule::RatioAbove(2.0);
-        assert_eq!(judge(r, &[100.0, 110.0], &[300.0, 320.0]).0, Verdict::Fail);
-        assert_eq!(
-            judge(r, &[100.0, 250.0], &[600.0, 640.0]).0,
-            Verdict::Inconclusive
-        );
-        let r = Rule::RatioBelow(0.7);
-        assert_eq!(judge(r, &[100.0, 105.0], &[60.0, 62.0]).0, Verdict::Fail);
-        assert_eq!(
-            judge(r, &[100.0, 50.0], &[40.0, 42.0]).0,
-            Verdict::Inconclusive
-        );
-        assert_eq!(judge(r, &[100.0, 105.0], &[90.0, 95.0]).0, Verdict::Pass);
+    fn ratios_fail_past_their_limit_and_a_noisy_a_pair_is_inconclusive() {
+        let above = checks_where(|r| match r {
+            Rule::RatioAbove(m) => Some(m),
+            _ => None,
+        });
+        for (name, m) in above {
+            let rule = check(name).rule;
+            let a = [100.0, 100.0];
+            let past = [100.0 * (m + 0.05); 2];
+            assert_eq!(
+                judge(rule, &a, &[100.0 * (m - 0.05); 2]).0,
+                Verdict::Pass,
+                "{name}"
+            );
+            assert_eq!(judge(rule, &a, &past).0, Verdict::Fail, "{name}");
+            let noisy = [100.0, 100.0 * (m + 0.05)];
+            let far = [100.0 * (m + 0.05) * m * 2.0; 2];
+            assert_eq!(judge(rule, &noisy, &far).0, Verdict::Inconclusive, "{name}");
+        }
+        let below = checks_where(|r| match r {
+            Rule::RatioBelow(m) => Some(m),
+            _ => None,
+        });
+        for (name, m) in below {
+            let rule = check(name).rule;
+            let a = [100.0, 100.0];
+            assert_eq!(
+                judge(rule, &a, &[100.0 * (m + 0.05); 2]).0,
+                Verdict::Pass,
+                "{name}"
+            );
+            assert_eq!(
+                judge(rule, &a, &[100.0 * (m - 0.05); 2]).0,
+                Verdict::Fail,
+                "{name}"
+            );
+            let noisy = [100.0, 100.0 * (m - 0.05)];
+            assert_eq!(
+                judge(rule, &noisy, &[10.0, 10.0]).0,
+                Verdict::Inconclusive,
+                "{name}"
+            );
+            // No lands at all is a collapse, even when A had none either.
+            assert_eq!(
+                judge(rule, &[0.0, 0.0], &[0.0, 0.0]).0,
+                Verdict::Fail,
+                "{name}"
+            );
+            assert_eq!(judge(rule, &noisy, &[0.0, 0.0]).0, Verdict::Fail, "{name}");
+        }
     }
 
     #[test]
-    fn missing_values_are_skipped_and_zero_bases_compare_sanely() {
-        assert_eq!(
-            judge(Rule::RatioAbove(1.3), &[], &[5.0, 5.0]).0,
-            Verdict::Skipped
-        );
-        assert_eq!(
-            judge(Rule::RatioAbove(1.3), &[0.0, 0.0], &[0.0, 0.0]).0,
-            Verdict::Pass
-        );
-        assert_eq!(
-            judge(Rule::RatioAbove(1.3), &[0.0, 0.0], &[1.0, 1.0]).0,
-            Verdict::Fail
-        );
+    fn zero_bases_compare_sanely() {
+        let rule = check("swarm statements per land").rule;
+        assert_eq!(judge(rule, &[0.0, 0.0], &[0.0, 0.0]).0, Verdict::Pass);
+        assert_eq!(judge(rule, &[0.0, 0.0], &[1.0, 1.0]).0, Verdict::Fail);
+    }
+
+    /// Every check reported by both runs of each side as 10, except `name`.
+    fn readings_except(name: &'static str, a: Vec<Option<f64>>, b: Vec<Option<f64>>) -> Vec<Row> {
+        judge_all(move |c| {
+            if c.name == name {
+                [vec![], a.clone(), b.clone()]
+            } else {
+                [vec![], vec![Some(10.0); 2], vec![Some(10.0); 2]]
+            }
+        })
+    }
+
+    #[test]
+    fn a_reading_missing_from_some_runs_fails() {
+        let name = "land-bench land p99";
+        for (a, b, shown) in [
+            (
+                vec![Some(50.0), Some(50.0)],
+                vec![None, None],
+                "reported by 0 of 2 B runs",
+            ),
+            (
+                vec![Some(50.0), Some(50.0)],
+                vec![Some(50.0), None],
+                "reported by 1 of 2 B runs",
+            ),
+            (
+                vec![Some(50.0), None],
+                vec![Some(50.0), Some(50.0)],
+                "reported by 1 of 2 A runs",
+            ),
+        ] {
+            let rows = readings_except(name, a, b);
+            assert_eq!(failed(&rows), vec![name]);
+            let row = rows.iter().find(|r| r.check.name == name).unwrap();
+            assert_eq!(row.shown, shown);
+            assert!(render(&rows).contains("1 failed, 0 inconclusive of 21 judged checks"));
+        }
+    }
+
+    #[test]
+    fn a_reading_no_base_run_reports_is_skipped_and_named() {
+        let name = "swarm land-pool statements per land";
+        for b in [vec![Some(9.0), Some(9.0)], vec![None, None]] {
+            let rows = readings_except(name, vec![None, None], b);
+            assert!(failed(&rows).is_empty());
+            let out = render(&rows);
+            assert!(
+                out.contains(
+                    "0 failed, 0 inconclusive of 20 judged checks; 2 shown and not judged; \
+                     1 skipped, not reported by the base: swarm land-pool statements per land."
+                ),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_results_file_without_rows_is_refused() {
+        for v in [
+            serde_json::json!([]),
+            serde_json::json!([{}]),
+            serde_json::json!({}),
+            serde_json::json!(null),
+        ] {
+            assert!(is_empty(&v), "{v}");
+        }
+        assert!(!is_empty(&serde_json::json!([{ "lands_per_s": 1.0 }])));
+        assert!(!is_empty(&serde_json::json!({ "lands_per_s": 1.0 })));
+        let dir = std::env::temp_dir().join(format!("leep-perf-compare-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("land.json"), "[]").unwrap();
+        let err = load(&dir, "land.json").unwrap_err().to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(err.ends_with("land.json holds no results"), "{err}");
     }
 
     #[test]
