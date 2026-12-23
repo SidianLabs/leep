@@ -252,6 +252,7 @@ struct Undo {
     path: String,
     prev: Option<(Vec<u8>, FileKind)>,
     uncommitted: bool,
+    in_base: bool,
     meant: Option<(Hash, FileKind)>,
     wrote: Option<Option<(Hash, FileKind)>>,
     saved: Option<std::path::PathBuf>,
@@ -265,6 +266,10 @@ struct Left {
     existed: bool,
     /// What it held then had uncommitted edits.
     uncommitted: bool,
+    /// The base has it, so a checkout of the base puts it back.
+    in_base: bool,
+    /// The command wrote it (rather than failing to).
+    written: bool,
     /// A copy of that, under `.leep/saved/`.
     copy: Option<std::path::PathBuf>,
     /// Why no copy could be made.
@@ -539,6 +544,7 @@ pub fn apply_with(
                 path: p.to_string(),
                 prev,
                 uncommitted,
+                in_base: before.files.contains_key(p.as_str()),
                 meant,
                 wrote: None,
                 saved,
@@ -635,7 +641,11 @@ pub fn apply_with(
                 let _ = fs::remove_dir_all(d);
             }
         }
-        return Err(rolled_back(e, stopped_at, &done, snapshot, base));
+        let back = Back {
+            base,
+            target_ref: &ctx.wc.config.target_ref,
+        };
+        return Err(rolled_back(e, stopped_at, &done, snapshot, &back));
     }
     // The edits the copies held are carried into what was written.
     if let Some(d) = saved_in {
@@ -748,6 +758,8 @@ fn rollback(ctx: &Ctx, journal: Vec<Undo>, saved_in: Option<std::path::PathBuf>)
             path: u.path,
             existed: u.prev.is_some(),
             uncommitted: u.uncommitted,
+            in_base: u.in_base,
+            written: u.wrote.is_some(),
             copy: u.saved,
             unsaved: None,
         };
@@ -856,6 +868,43 @@ fn listed(paths: &[&str]) -> (String, bool) {
     (names.join(", "), names.len() == 1)
 }
 
+/// What `leep checkout --force` goes back to after a failed put back: the
+/// base, or the head of the target ref for a working copy with none.
+struct Back<'a> {
+    base: Option<ChangesetId>,
+    target_ref: &'a str,
+}
+
+impl Back<'_> {
+    /// The revision to name in the command.
+    fn rev(&self) -> String {
+        self.base
+            .map_or_else(|| self.target_ref.to_string(), |b| b.to_string())
+    }
+
+    /// Who has a file: "the base", or "the head of REF".
+    fn who(&self) -> String {
+        match self.base {
+            Some(_) => "the base".into(),
+            None => format!("the head of {}", self.target_ref),
+        }
+    }
+}
+
+/// The paths of `ls`.
+fn paths<'a>(ls: impl Iterator<Item = &'a Left>) -> Vec<&'a str> {
+    ls.map(|l| l.path.as_str()).collect()
+}
+
+/// "it" or "them", and the like, by count.
+fn by_count<'a>(one: bool, it: &'a str, them: &'a str) -> &'a str {
+    if one {
+        it
+    } else {
+        them
+    }
+}
+
 /// The command's error `e`, said once from what the rollback really did:
 /// what it put back, left or failed to put back, and where the earlier
 /// content of each path not put back can be had again. `stopped_at` is the
@@ -865,7 +914,7 @@ fn rolled_back(
     stopped_at: Option<&str>,
     done: &Rollback,
     snapshot: Option<ChangesetId>,
-    base: Option<ChangesetId>,
+    back: &Back,
 ) -> CliError {
     let mut parts = vec![e.message().to_string()];
     if done.kept.is_empty() && done.failed.is_empty() {
@@ -886,10 +935,11 @@ fn rolled_back(
     if let Some(p) = stopped_at {
         parts.push(format!("your edit to {} is kept", one_line(p)));
     }
-    let kept: Vec<&str> = done.kept.iter().map(|l| l.path.as_str()).collect();
-    let failed: Vec<&str> = done.failed.iter().map(|l| l.path.as_str()).collect();
-    if !kept.is_empty() {
-        let (names, one) = listed(&kept);
+    let kept = paths(done.kept.iter());
+    let failed = paths(done.failed.iter());
+    let after = paths(done.kept.iter().filter(|l| l.written));
+    if !after.is_empty() {
+        let (names, one) = listed(&after);
         let (was, it, is) = if one {
             ("was", "it", "it is")
         } else {
@@ -897,6 +947,16 @@ fn rolled_back(
         };
         parts.push(format!(
             "{names} {was} changed again after leep wrote {it}, so {is} left as you made {it}"
+        ));
+    }
+    // Its write failed, and it holds neither that nor what it held before.
+    let during = paths(done.kept.iter().filter(|l| !l.written));
+    if !during.is_empty() {
+        let (names, one) = listed(&during);
+        parts.push(format!(
+            "{names} changed while leep was writing files, so {} left as you made {}",
+            by_count(one, "it is", "they are"),
+            by_count(one, "it", "them"),
         ));
     }
     if !failed.is_empty() {
@@ -924,11 +984,11 @@ fn rolled_back(
             }
             (None, None) => format!("what {p} held before this command could not be saved"),
         };
-        match (snapshot, base) {
+        match (snapshot, back.base) {
             (Some(snap), _) => s.push_str(&format!(
                 "; it is in the snapshot of your changes, `leep cat {snap} {p}`"
             )),
-            (None, Some(b)) if !l.uncommitted => s.push_str(&format!(
+            (None, Some(b)) if !l.uncommitted && l.in_base => s.push_str(&format!(
                 "; it is the committed version, `leep cat {b} {p}`"
             )),
             _ => {}
@@ -949,43 +1009,123 @@ fn rolled_back(
             "the working copy is as it was before this command, except for {names}, which \
              {} your later {}; copy back from where it is named above what you need, then \
              run the command again",
-            if one { "holds" } else { "hold" },
-            if one { "edit" } else { "edits" },
+            by_count(one, "holds", "hold"),
+            by_count(one, "edit", "edits"),
         ));
     } else {
-        let to = base.map(|b| format!(" in {b}")).unwrap_or_default();
+        // As `Ctx::refuse_overlaying` says it, for these files.
+        let (rev, who) = (back.rev(), back.who());
+        let tracked = paths(done.failed.iter().filter(|l| l.in_base));
+        let puts = if tracked.is_empty() {
+            String::new()
+        } else {
+            let (names, one) = listed(&tracked);
+            format!(
+                ", which puts {names} back as {who} has {}",
+                by_count(one, "it", "them")
+            )
+        };
         hint.push(format!(
-            "commands refuse until `leep checkout --force` puts {} back as committed{to}, which \
-             also overwrites every edited file: copy your edits elsewhere first",
-            listed(&failed).0
+            "commands refuse until `leep checkout --force {rev}`{puts}; it discards every \
+             uncommitted edit in the working copy, so copy any edit you want to keep \
+             elsewhere first"
         ));
-        let edits: Vec<&str> = done
-            .failed
-            .iter()
-            .filter(|l| l.existed && l.uncommitted)
-            .map(|l| l.path.as_str())
-            .collect();
+        for (existed, it, them) in [
+            (false, "delete it", "delete them"),
+            (
+                true,
+                "replace it with what it held before, from where that is named above",
+                "replace each with what it held before, from where that is named above",
+            ),
+        ] {
+            let stay = paths(
+                &mut done
+                    .failed
+                    .iter()
+                    .filter(|l| !l.in_base && l.existed == existed),
+            );
+            if stay.is_empty() {
+                continue;
+            }
+            let (names, one) = listed(&stay);
+            hint.push(format!(
+                "{names}, which {who} does not have, {} holding what leep wrote: {}",
+                by_count(one, "stays", "stay"),
+                by_count(one, it, them),
+            ));
+        }
+        let edits = paths(
+            &mut done
+                .failed
+                .iter()
+                .filter(|l| l.existed && l.uncommitted && l.in_base),
+        );
         if !edits.is_empty() {
             let (names, one) = listed(&edits);
             hint.push(format!(
-                "that does not bring back the uncommitted {} {names} held: copy {} back from \
-                 where it is named above",
-                if one { "edit" } else { "edits" },
-                if one { "it" } else { "them" },
+                "the checkout does not bring back the uncommitted {} {names} held: copy {} \
+                 back from where it is named above",
+                by_count(one, "edit", "edits"),
+                by_count(one, "it", "them"),
             ));
         }
         if !later.is_empty() {
             let (names, one) = listed(&later);
             hint.push(format!(
                 "{names} {} your later {}",
-                if one { "holds" } else { "hold" },
-                if one { "edit" } else { "edits" },
+                by_count(one, "holds", "hold"),
+                by_count(one, "edit", "edits"),
             ));
         }
     }
     CliError::user(parts.join("; "))
         .with_hint(hint.join("; "))
         .with_left_partly()
+}
+
+/// The error of a command that carried local changes, saved first as
+/// `snapshot`, onto `plan.new_base` and could not put back all it wrote
+/// (`e.left_partly()`): the changes are no longer as they were on disk, so
+/// say where they are, also in `--json`'s error, and give steps that move
+/// them onto the new base from whatever the working copy holds. Files the
+/// new base lacks survive its checkout and a status that is not clean
+/// stops `stash apply`, so the steps name the new files to delete.
+pub(crate) fn left_part_way(
+    e: CliError,
+    st: &Status,
+    plan: &Plan,
+    snapshot: ChangesetId,
+    what: &str,
+) -> CliError {
+    let onto = plan.new_base;
+    let new: Vec<&str> = st
+        .entries
+        .iter()
+        .filter(|e| e.change == Change::Added && !plan.base_files.contains_key(&e.path))
+        .map(|e| e.path.as_str())
+        .collect();
+    let delete = if new.is_empty() {
+        "delete any file `leep status` then lists".to_string()
+    } else {
+        format!(
+            "delete {}, which the snapshot holds, and any other file `leep status` then lists",
+            listed(&new).0
+        )
+    };
+    let mut hint = e.hint().map(|h| format!("{h}; ")).unwrap_or_default();
+    hint.push_str(&format!(
+        "to move your changes onto {onto} once you have copied what you need: \
+         (1) `leep checkout --force {onto}`, which overwrites every edit, including any made \
+         after the {what} began, which the snapshot does not hold; (2) {delete}; \
+         (3) `leep stash apply {snapshot}`"
+    ));
+    e.map_message(|m| {
+        format!(
+            "{m}; your uncommitted changes as they were before the {what} are saved on the \
+             server as snapshot {snapshot}"
+        )
+    })
+    .with_hint(hint)
 }
 
 /// Whether `a` is in the history of `b` (inclusive), by the merge base.
@@ -1113,6 +1253,67 @@ pub fn move_to(ctx: &mut Ctx, id: ChangesetId) -> Result<Stats> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn left(path: &str, written: bool, in_base: bool) -> Left {
+        Left {
+            path: path.into(),
+            existed: true,
+            uncommitted: false,
+            in_base,
+            written,
+            copy: None,
+            unsaved: None,
+        }
+    }
+
+    /// A file whose write failed and that holds something else was
+    /// changed while leep wrote files, not "again after leep wrote it".
+    #[test]
+    fn a_file_kept_after_a_failed_write_is_said_to_have_changed_meanwhile() {
+        let done = Rollback {
+            put_back: 1,
+            kept: vec![left("a.txt", false, true), left("b.txt", true, true)],
+            ..Rollback::default()
+        };
+        let back = Back {
+            base: None,
+            target_ref: "main",
+        };
+        let e = rolled_back(CliError::user("io error"), None, &done, None, &back);
+        let msg = e.message();
+        assert!(
+            msg.contains("a.txt changed while leep was writing files, so it is left"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("b.txt was changed again after leep wrote it"),
+            "{msg}"
+        );
+        assert!(!msg.contains("a.txt was changed again"), "{msg}");
+    }
+
+    /// With no base, the hint names the checkout of the target ref in full,
+    /// as `Ctx::refuse_overlaying` does.
+    #[test]
+    fn a_failed_put_back_with_no_base_names_the_target_ref() {
+        let done = Rollback {
+            failed: vec![left("a.txt", true, true)],
+            ..Rollback::default()
+        };
+        let back = Back {
+            base: None,
+            target_ref: "main",
+        };
+        let e = rolled_back(CliError::user("io error"), None, &done, None, &back);
+        let hint = e.hint().unwrap();
+        assert!(
+            hint.contains(
+                "commands refuse until `leep checkout --force main`, which puts a.txt back \
+                 as the head of main has it"
+            ),
+            "{hint}"
+        );
+    }
 
     /// Saved copies keep their kind, and a name taken already (twice the
     /// same path, or two spellings where case is ignored) gets a number.

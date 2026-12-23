@@ -1670,12 +1670,17 @@ server), and once more just before it is written:
   conflicts) or `apply` began writing: what the command wrote is put back,
   your edit is kept, and you can run it again. Two kinds of file are not
   put back, and the error, written once the put back is done, names each:
-  - One it wrote and you changed again afterwards is left as you made it.
+  - One it changed and you changed again afterwards, or changed while it
+    was writing, is left as you made it.
   - One it cannot write back (say its folder became read-only) is left
     holding what the command wrote, and commands refuse until
-    `leep checkout --force` puts the files back as committed. That
-    overwrites every edited file and does not bring back uncommitted
-    changes, so copy those elsewhere first and back afterwards.
+    `leep checkout --force BASE`, with the base the error names (or the
+    target ref for a working copy with no base). That puts back the files
+    the base has, as committed; it overwrites every edited file and does
+    not bring back uncommitted changes, so copy those elsewhere first and
+    back afterwards. A file the base does not have stays holding what the
+    command wrote: delete it, or, if it held something before (an
+    untracked file of yours), replace it with that.
 
   For each such file that existed before, the error says where what it
   held before the command can be had again: a copy in
@@ -1690,6 +1695,14 @@ server), and once more just before it is written:
   that copy is the only one of your changes. Its copies go once it
   succeeds, or once everything it wrote is put back. Leep never clears
   `.leep/saved` otherwise: delete it by hand when you no longer need it.
+
+  `sync` and `land` save your changes as a snapshot first. When they
+  cannot put everything back, the error names the snapshot and the steps
+  that move your changes onto the new base: `leep checkout --force NEW`
+  (which also overwrites edits made after the command began, which the
+  snapshot does not hold), delete the new files it names and any other
+  file `leep status` then lists (`stash apply` needs a clean working
+  copy), then `leep stash apply SNAPSHOT`.
 
 Where the file system ignores case (macOS and Windows by default), a
 command that writes `A.txt` also makes `a.txt` exist; that is its own

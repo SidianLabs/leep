@@ -860,7 +860,7 @@ fn a_put_back_that_fails_says_where_each_earlier_content_is() {
     assert!(
         e.hint()
             .unwrap()
-            .contains("does not bring back the uncommitted edit sub/a.txt held"),
+            .contains("the checkout does not bring back the uncommitted edit sub/a.txt held"),
         "{msg}"
     );
     assert_eq!(
@@ -933,7 +933,12 @@ fn a_put_back_that_leaves_one_file_and_fails_another_names_both() {
         "{msg}"
     );
     let hint = e.hint().unwrap();
-    assert!(hint.contains("puts sub/b.txt back as committed"), "{hint}");
+    assert!(
+        hint.contains(&format!(
+            "`leep checkout --force {main}`, which puts sub/b.txt back as the base has it"
+        )),
+        "{hint}"
+    );
     assert!(
         hint.contains("n.txt, z.txt hold your later edits"),
         "{hint}"
@@ -1016,12 +1021,16 @@ fn apply_removes_its_copies_when_everything_is_put_back() {
     )
     .unwrap();
     let root = dir.path().to_path_buf();
+    let copies = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = copies.clone();
     let _hook = test_hook::set(move |path| {
         if path == "z.txt" {
+            seen.set(files_under(&root.join(".leep/saved")));
             fs::write(root.join("z.txt"), "z after\n").unwrap();
         }
     });
     let e = patch_apply::run(&mut ctx, &apply_args(&patch)).unwrap_err();
+    assert_eq!(copies.get(), 1, "a.txt was copied before it was written");
     let msg = said(&e);
     assert!(
         msg.contains("what this command wrote was put back"),
@@ -1032,4 +1041,216 @@ fn apply_removes_its_copies_when_everything_is_put_back() {
     let saved = dir.path().join(".leep/saved");
     let left = fs::read_dir(&saved).map(|d| d.count()).unwrap_or(0);
     assert_eq!(left, 0, "no copies are left once everything is put back");
+}
+
+/// How many files are under `dir`, at any depth.
+fn files_under(dir: &Path) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.map(|e| e.unwrap().path())
+        .map(|p| if p.is_dir() { files_under(&p) } else { 1 })
+        .sum()
+}
+
+/// `sync` writes sub/n.txt (new on the target) and sub/u.txt (an
+/// untracked file of the user's, which the target adds too), then stops at
+/// z.txt with sub/ read-only. The base has neither file, so a checkout of
+/// it would leave them as sync wrote them: the hint says to delete the new
+/// one and to put back what the other held, and does not say the checkout
+/// puts them back.
+#[cfg(unix)]
+#[test]
+fn a_failed_file_the_base_does_not_have_is_said_to_stay() {
+    if !can_lock() {
+        return;
+    }
+    let mock = Mock::start();
+    let main = mock.seed(
+        None,
+        &[
+            ("sub/k.txt", "k\n", FileKind::Regular),
+            ("z.txt", "z\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    mock.seed(
+        Some(main),
+        &[
+            ("sub/n.txt", "n\n", FileKind::Regular),
+            ("sub/u.txt", "theirs\n", FileKind::Regular),
+            ("z.txt", "z2\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    fs::write(dir.path().join("sub/u.txt"), "mine\n").unwrap();
+    let root = dir.path().to_path_buf();
+    let _hook = test_hook::set(move |path| {
+        if path == "z.txt" {
+            assert!(lock(&root.join("sub")));
+            fs::write(root.join("z.txt"), "z after\n").unwrap();
+        }
+    });
+    let e = sync(&mut ctx, &SyncArgs::default()).unwrap_err();
+    unlock(&dir.path().join("sub"));
+    let msg = said(&e);
+    assert!(e.left_partly());
+    assert!(
+        msg.contains("sub/n.txt, sub/u.txt could not be put back"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("sub/n.txt did not exist before this command"),
+        "{msg}"
+    );
+    assert_eq!(
+        fs::read_to_string(copy_named(&msg, "sub/u.txt")).unwrap(),
+        "mine\n"
+    );
+    let hint = e.hint().unwrap();
+    assert!(
+        hint.contains(&format!(
+            "commands refuse until `leep checkout --force {main}`;"
+        )),
+        "{hint}"
+    );
+    assert!(
+        hint.contains(
+            "sub/n.txt, which the base does not have, stays holding what leep wrote: delete it"
+        ),
+        "{hint}"
+    );
+    assert!(
+        hint.contains(
+            "sub/u.txt, which the base does not have, stays holding what leep wrote: replace \
+             it with what it held before, from where that is named above"
+        ),
+        "{hint}"
+    );
+    assert!(!hint.contains("puts sub/"), "{hint}");
+}
+
+/// A land carrying an edited file and a new untracked file cannot put
+/// back sub/b.txt. The warning's steps, followed exactly as printed, end
+/// with the changes on the landed changeset.
+#[cfg(unix)]
+#[test]
+fn a_land_carry_left_part_way_gives_steps_that_work() {
+    if !can_lock() {
+        return;
+    }
+    let mock = Mock::start();
+    let base = mock.seed(
+        None,
+        &[
+            ("a.txt", "1\n2\n3\n", FileKind::Regular),
+            ("sub/b.txt", "b\n", FileKind::Regular),
+            ("z.txt", "z\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let stack = mock.seed_on("b", Some(base), &[("s.txt", "s\n", FileKind::Regular)], &[]);
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    mock.seed(
+        Some(base),
+        &[
+            ("sub/b.txt", "b2\n", FileKind::Regular),
+            ("z.txt", "z2\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    checkout(
+        &mut ctx,
+        &CheckoutArgs {
+            rev: stack.to_string(),
+            prefixes: Vec::new(),
+            add_prefixes: Vec::new(),
+            force: false,
+        },
+    )
+    .unwrap();
+    let mine = "1\n2\n3\nmine\n";
+    fs::write(dir.path().join("a.txt"), mine).unwrap();
+    fs::write(dir.path().join("new.txt"), "new\n").unwrap();
+    let root = dir.path().to_path_buf();
+    let hook = test_hook::set(move |path| {
+        if path == "z.txt" {
+            assert!(lock(&root.join("sub")));
+            fs::write(root.join("z.txt"), "z during the land\n").unwrap();
+        }
+    });
+    land::test_hook::take_warnings();
+    let args = LandArgs {
+        target_ref: Some("main".into()),
+        create: false,
+    };
+    assert_eq!(land::run(&mut ctx, &args).unwrap(), 0, "it landed");
+    drop(hook);
+    unlock(&dir.path().join("sub"));
+    let landed = mock.data.lock().unwrap().refs["main"];
+    let warned = land::test_hook::take_warnings().join("\n");
+    assert!(warned.contains("could not be moved onto"), "{warned}");
+    assert!(!warned.contains("with your changes"), "{warned}");
+    let (head, steps) = warned
+        .split_once("to move your changes onto ")
+        .unwrap_or_else(|| panic!("no steps: {warned}"));
+    let snap = head
+        .split("saved on the server as snapshot ")
+        .nth(1)
+        .and_then(|r| r.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no snapshot named: {warned}"))
+        .to_string();
+    assert!(steps.contains("overwrites every edit, including any made after the land began"));
+
+    // The steps, as printed.
+    let quoted = |after: &str| -> String {
+        let rest = steps.split_once(after).unwrap().1;
+        rest.split('`').nth(1).unwrap().to_string()
+    };
+    let one = quoted("(1) ");
+    assert_eq!(one, format!("leep checkout --force {landed}"));
+    checkout(
+        &mut ctx,
+        &CheckoutArgs {
+            rev: one.rsplit(' ').next().unwrap().to_string(),
+            prefixes: Vec::new(),
+            add_prefixes: Vec::new(),
+            force: true,
+        },
+    )
+    .unwrap();
+    let two = steps.split_once("(2) delete ").unwrap().1;
+    let names = two.split_once(", which the snapshot holds").unwrap().0;
+    assert_eq!(names, "new.txt");
+    for n in names.split(", ") {
+        fs::remove_file(dir.path().join(n)).unwrap();
+    }
+    let st = leep_cli::status::status(&ctx.wc).unwrap();
+    assert!(st.is_clean(), "`leep status` lists nothing more");
+    let three = quoted("(3) ");
+    assert_eq!(three, format!("leep stash apply {snap}"));
+    let target = three.rsplit(' ').next().unwrap().to_string();
+    let stash = leep_cli::commands::stash::StashArgs {
+        cmd: Some(leep_cli::commands::stash::StashCmd::Apply(
+            leep_cli::commands::stash::ApplyArg {
+                target: Some(target),
+            },
+        )),
+        push: Default::default(),
+    };
+    assert_eq!(leep_cli::commands::stash::run(&mut ctx, &stash).unwrap(), 0);
+
+    assert_eq!(ctx.wc.state.base, Some(landed));
+    for (f, want) in [
+        ("a.txt", mine),
+        ("new.txt", "new\n"),
+        ("sub/b.txt", "b2\n"),
+        ("s.txt", "s\n"),
+        ("z.txt", "z2\n"),
+    ] {
+        assert_eq!(fs::read_to_string(dir.path().join(f)).unwrap(), want, "{f}");
+    }
 }
