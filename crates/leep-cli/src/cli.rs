@@ -775,6 +775,9 @@ fn run_with(
     }
 
     let wc = wc?;
+    if crate::wc_lock::held_exclusive() {
+        crate::folder_session::note(&wc.root, session::session_key(None, Some(&wc)).as_deref());
+    }
     cache.register(&wc.root);
     let server = server_for(Some(&wc))?;
     let (token, _) = token_for(&cli, Some(&wc), &server);

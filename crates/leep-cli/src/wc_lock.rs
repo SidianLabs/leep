@@ -103,6 +103,15 @@ pub fn release() {
     drop(held);
 }
 
+/// Whether this command holds its working copy's lock exclusive: it is
+/// one that writes there.
+pub fn held_exclusive() -> bool {
+    HELD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|l| l.mode == Mode::Exclusive)
+}
+
 /// Run `f` without the command's lock, then take it again (waiting as at
 /// the start). For a command that runs another program which may run
 /// `leep` in the same working copy (`bisect run`). The second value is the

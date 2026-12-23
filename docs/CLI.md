@@ -1524,7 +1524,10 @@ holds the lock. The lock goes away with its process, even a killed one.
 `bisect run` lets go of it while your command runs, so the command may run
 `leep`; one that changes the working copy stops the bisect unmarked. Two
 agents should each have their own working
-copy ([ADR 0132](adr/0132-working-copy-lock.md)).
+copy ([ADR 0132](adr/0132-working-copy-lock.md)): a command that changes
+the working copy warns, without refusing, when another agent session
+changed it in the last 15 minutes (`warning: another agent session
+(leep-1a2b…) wrote in this working copy 3 min ago; ...`).
 
 ## Large checkouts and slow links
 
@@ -1719,6 +1722,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_SIGNING_KEY` | Key file that `commit`, `amend`, `merge`, `cherry-pick` and `revert` sign with. |
   | `LEEP_CACHE_DIR` | Local blob cache, shared by every working copy (default `$XDG_CACHE_HOME/leep/objects`, else `~/.cache/leep/objects`). Point it at an empty directory to time a cold checkout. `leep cache` shows and prunes it (see "The object cache"). |
   | `LEEP_LOCK_WAIT` | Seconds a command waits for another one in the same working copy to finish (10; `0` fails at once with exit 5). See "One command at a time in a working copy". |
+  | `LEEP_SESSION_WARN` | `0` turns off the warning a command that changes the working copy prints when a different agent session (`LEEP_AGENT_SESSION`) changed it in the last 15 minutes. See "One command at a time in a working copy". |
   | `LEEP_BLOB_BATCH` | `0` turns off batched blob downloads (`POST /v1/blobs/batch`, ADR 0111): a checkout then fetches each missing blob with its own request, as against a server without the `blob-batch` feature. |
   | `LEEP_UPLOAD_JOBS` | Blob uploads in flight at once when `commit`, `amend`, `sync` or `stash` send new files (32). A server that caps a token's requests in flight lower answers some with `429`: each round of those halves the number, and the refused file is sent again after the stated pause (up to 8 tries; a pause over 10 s fails the command). |
   | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache (32). A download that gets no answer, stalls (30 s per try, plus 1 s per 32 KiB of the file, at most 300 s) or gets a 5xx is tried up to four times with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |

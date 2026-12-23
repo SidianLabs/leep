@@ -253,3 +253,47 @@ fn a_killed_holder_releases_the_lock() {
         "a on b\n"
     );
 }
+
+/// Two agent sessions taking turns in one folder: the second one's command
+/// that writes warns, naming the first by the start of its key only.
+#[test]
+fn a_second_session_writing_here_is_warned() {
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let cache = tempfile::tempdir().unwrap();
+    let wc = tempfile::tempdir().unwrap();
+    ok(&leep(&mock, cache.path(), wc.path(), &["init"]));
+    let run = |key: &str, args: &[&str]| {
+        leep_cmd(&mock, cache.path(), wc.path(), args)
+            .env("LEEP_AGENT_SESSION", key)
+            .output()
+            .unwrap()
+    };
+    let one = "leep-1111111111111111";
+    let two = "leep-2222222222222222";
+    std::fs::write(wc.path().join("a.txt"), "one\n").unwrap();
+    let out = run(one, &["commit", "-m", "one"]);
+    ok(&out);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("warning: another agent"));
+    // Reading commands never warn.
+    let out = run(two, &["status"]);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("warning: another agent"));
+    std::fs::write(wc.path().join("a.txt"), "two\n").unwrap();
+    let out = run(two, &["commit", "-m", "two"]);
+    ok(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("warning: another agent session (leep-1111…)"),
+        "{err}"
+    );
+    assert!(!err.contains(one), "{err}");
+    // Off with LEEP_SESSION_WARN=0.
+    std::fs::write(wc.path().join("a.txt"), "three\n").unwrap();
+    let out = leep_cmd(&mock, cache.path(), wc.path(), &["commit", "-m", "three"])
+        .env("LEEP_AGENT_SESSION", one)
+        .env("LEEP_SESSION_WARN", "0")
+        .output()
+        .unwrap();
+    ok(&out);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("warning: another agent"));
+}
