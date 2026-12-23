@@ -297,7 +297,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_requests_in_flight` | gauge | `token` | Requests in progress, until their response body has been sent. Only tokens that have a limit are tracked. |
 | `leep_request_body_bytes_in_flight` | gauge | none | Body bytes the requests in flight hold of the `--max-inflight-bytes` budget: each request's `Content-Length`, or its route's cap when it declares none, from admission until its handler finishes. |
 | `leep_request_body_budget_bytes` | gauge | none | The `--max-inflight-bytes` budget, for ratios. |
-| `leep_request_body_refused_total` | counter | `reason` = `budget`, `principal`, `size`; `class` = `blob`, `json` | Requests refused by the server-wide body limits: `budget` is a 503 because the budget was spent, `principal` a 429 because the token already holds its share of it, `size` a 413 over `--max-blob-bytes` (`class="blob"`) or `--max-json-body-bytes` (`class="json"`). All six series exist from startup. |
+| `leep_request_body_refused_total` | counter | `reason` = `budget`, `principal`, `size`; `class` = `blob`, `blob-batch`, `json` | Requests refused by the server-wide body limits: `budget` is a 503 because the budget was spent, `principal` a 429 because the token already holds its share of it, `size` a 413 over `--max-blob-bytes` (`class="blob"`), over the smaller of 8 MiB and `--max-blob-bytes` for a batch of blobs (`class="blob-batch"`, `POST /v1/blobs/upload`, ADR 0134), or over `--max-json-body-bytes` (`class="json"`). All nine series exist from startup. |
 | `leep_read_class_permits` | gauge | `class` = `search`, `blame`, `log_filtered` | Permits of an expensive read class (`--read-concurrency`, ADR 0060): how many such requests this server runs at once. Absent for a class that is `off`. |
 | `leep_read_class_in_flight` | gauge | `class` | Requests of the class holding a permit, until their response body has been sent or dropped. |
 | `leep_read_class_shed_total` | counter | `class` | Requests of the class refused at once with `503` `unavailable`, `Retry-After` and `Leep-Refused: read-class` because every permit was in use. They also count in `leep_http_requests_total` as 503; `LeepServerErrors` subtracts them. The series exist from startup for each limited class. |
@@ -574,6 +574,13 @@ past its share it gets `429` (`rate_limited`), while other tokens go on. Bodies 
 while they are hashed and stored, so the budget bounds that memory whatever the
 number of clients. Requests without a valid token are refused before they hold
 anything.
+
+A batch of blobs (`POST /v1/blobs/upload`, ADR 0134) is capped at the smaller of
+8 MiB and `--max-blob-bytes`. Clients fill batches up to 8 MiB, so with
+`--max-blob-bytes` under 8 MiB the first batch larger than it is a `413`: the
+client says so once and sends the rest of that command's blobs one `PUT` each.
+Commits whose new small files fit under the cap still batch; larger ones lose
+batching on such a server.
 
 - Memory: plan for `--cache-bytes` plus `--derive-cache-bytes` plus
   `--max-inflight-bytes` plus a few hundred MB, and set the budget to fit the
@@ -2431,7 +2438,7 @@ in brackets shows each part.
 | Derived-data caches (`leep_derive_cache_bytes`) | `--derive-cache-bytes` | 468 MiB |
 | Ancestry and skiplist caches (`ancestry`, `new-skiplists`) | entries, scaled with `--derive-cache-bytes` | about 117 MB and 26 MB |
 | Origins of unstored trees (ADR 0069) | entries, scaled the same way | a few MB |
-| Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes` | 256 MiB |
+| Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
 | Decoded pack objects (`leep_pack_cache_bytes`) | fixed | 64 MiB |
 | Land fast path (ADR 0066), per ref this process leads | 4096 tips, 2^20 paths and directories | small unless a ref writes many distinct paths |
 | Repack's base objects | while a repack runs | up to 256 MiB |

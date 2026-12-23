@@ -140,6 +140,38 @@ pub struct Data {
     pub batch_cap: Option<usize>,
     /// The hashes of every batch request received.
     pub batches: Vec<Vec<Hash>>,
+    /// Advertise `blob-upload-batch` in `GET /v1/ready` and take `POST
+    /// /v1/blobs/upload` (ADR 0134). Off, the route answers a bare 404, as
+    /// an older server behind a proxy would.
+    pub upload_batch: bool,
+    /// Answer every batch upload with this status and a plain-text body,
+    /// like a proxy that refuses the path or the size.
+    pub upload_refuse: Option<u16>,
+    /// Hold every batch upload this long before answering.
+    pub upload_delay: Option<std::time::Duration>,
+    /// Read this many batch uploads more and never answer them, so their
+    /// client gives up, as on a link too slow for them; later ones are
+    /// answered at once. Unlike pacing a link, it does not depend on how
+    /// fast the runner is, or on a body the client gave up on still being
+    /// read out of the socket's buffer.
+    pub upload_hang: usize,
+    /// Answer a batch with a stored count one short.
+    pub upload_short: bool,
+    /// Refuse this many batch uploads more with a 413, then take them, so
+    /// one batch goes to single PUTs while the others are in flight. Each
+    /// refusal waits until a second batch has arrived: answered sooner, it
+    /// would send a batch not yet sent to single PUTs too, on a slow runner.
+    pub upload_refuse_next: usize,
+    /// Batch uploads whose body was read.
+    pub uploads_arrived: usize,
+    /// Hold every single blob PUT this long before answering.
+    pub put_delay: Option<std::time::Duration>,
+    /// Batch uploads held by `upload_hang`.
+    pub uploads_hung: usize,
+    /// The hashes of every batch upload received, refused ones included.
+    pub uploads: Vec<Vec<Hash>>,
+    /// `GET /v1/ready` requests answered.
+    pub ready_calls: usize,
     /// Advertise `land-id`, and answer a land whose id was seen with that
     /// land's result (ADR 0057).
     pub land_ids: bool,
@@ -354,7 +386,8 @@ impl Mock {
             .route("/v1/notes", get(list_notes).post(add_note))
             .route("/v1/ready", get(ready))
             .route("/v1/whoami", get(whoami))
-            .route("/v1/blobs/batch", post(blob_batch));
+            .route("/v1/blobs/batch", post(blob_batch))
+            .route("/v1/blobs/upload", post(blob_upload));
         let app = match tokens {
             Some(t) => router.layer(axum::middleware::from_fn_with_state(t, gate)),
             None => router,
@@ -475,6 +508,10 @@ async fn put_blob(
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad hash"))?;
     if Hash::of_blob(&body) != h {
         return Err(err(StatusCode::BAD_REQUEST, "hash mismatch"));
+    }
+    let delay = s.lock().unwrap().put_delay;
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
     }
     let mut d = s.lock().unwrap();
     if d.fail_puts_after.is_some_and(|n| d.puts.len() >= n) {
@@ -1917,10 +1954,14 @@ async fn list_notes(
 /// 404 unless `batch` or `land_ids` is on, like a server from before
 /// `/v1/ready` named features; with one, ready and naming it.
 async fn ready(State(s): State<Shared>) -> Resp<ReadyResponse> {
-    let d = s.lock().unwrap();
+    let mut d = s.lock().unwrap();
+    d.ready_calls += 1;
     let mut features = Vec::new();
     if d.batch {
         features.push(FEATURE_BLOB_BATCH.to_string());
+    }
+    if d.upload_batch {
+        features.push(FEATURE_BLOB_UPLOAD_BATCH.to_string());
     }
     if d.land_ids {
         features.push(FEATURE_LAND_ID.to_string());
@@ -1958,4 +1999,85 @@ async fn blob_batch(
         }
     }
     Ok(out.finish())
+}
+
+/// `POST /v1/blobs/upload`: every blob's hash checked before any is kept,
+/// as the server does; `upload_refuse` answers like a proxy instead.
+async fn blob_upload(
+    State(s): State<Shared>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // The real server refuses any other type before it reads the body.
+    if headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .is_none_or(|v| v != "application/octet-stream")
+    {
+        return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "wrong content type").into_response();
+    }
+    // A client that gave up closed the connection part way.
+    let Ok(body) = axum::body::to_bytes(body, usize::MAX).await else {
+        return err(StatusCode::BAD_REQUEST, "body cut short").into_response();
+    };
+    let hang = {
+        let mut d = s.lock().unwrap();
+        let hang = d.upload_hang > 0;
+        if hang {
+            d.upload_hang -= 1;
+            d.uploads_hung += 1;
+        }
+        hang
+    };
+    if hang {
+        // Longer than any test; the client's timeout ends it.
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        return err(StatusCode::GATEWAY_TIMEOUT, "held").into_response();
+    }
+    let refuse = {
+        let mut d = s.lock().unwrap();
+        d.uploads_arrived += 1;
+        let refuse = d.upload_refuse_next > 0;
+        if refuse {
+            d.upload_refuse_next -= 1;
+            d.uploads.push(Vec::new());
+        }
+        refuse
+    };
+    if refuse {
+        // At most 30 s: a client that sends a single batch gets its answer.
+        for _ in 0..6000 {
+            if s.lock().unwrap().uploads_arrived >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        return (StatusCode::PAYLOAD_TOO_LARGE, "refused by proxy").into_response();
+    }
+    let delay = s.lock().unwrap().upload_delay;
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
+    }
+    let mut d = s.lock().unwrap();
+    let items = match leep_core::blob_batch::decode_upload(&body, MAX_BLOB_UPLOAD_BATCH) {
+        Ok(items) => items,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &e.to_string()).into_response(),
+    };
+    d.uploads.push(items.iter().map(|(h, _)| *h).collect());
+    if !d.upload_batch {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    if let Some(code) = d.upload_refuse {
+        return (StatusCode::from_u16(code).unwrap(), "refused by proxy").into_response();
+    }
+    if items.iter().any(|(h, data)| Hash::of_blob(data) != *h) {
+        return err(StatusCode::BAD_REQUEST, "hash mismatch").into_response();
+    }
+    for (h, data) in &items {
+        d.blobs.insert(*h, data.to_vec());
+    }
+    Json(BlobUploadResponse {
+        stored: items.len() as u32 - u32::from(d.upload_short),
+    })
+    .into_response()
 }
