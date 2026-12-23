@@ -1037,11 +1037,22 @@ struct StopStats {
     by_hand: u32,
     kills_tried: u32,
     kills: u32,
+    abort_kills_tried: u32,
+    abort_kills: u32,
     continues_refused: u32,
     aborts_refused: u32,
     aborted: u32,
     restacked: u32,
 }
+
+/// Where `--abort` is killed.
+const ABORT_POINTS: &[&str] = &[
+    "abort-saved",
+    "abort-removed",
+    "abort-materialize:f.txt",
+    "abort-materialize:x.txt",
+    "abort-materialized",
+];
 
 /// How many times each random stop is acted on, each in a folder of its own.
 const STOP_ROUNDS: u64 = 10;
@@ -1088,6 +1099,8 @@ fn stopped_restack_keeps_every_byte(
     let mut held: HashSet<String> = HashSet::new();
     let mut commits: Vec<(String, Vec<String>)> = Vec::new();
     let mut at_stop = true;
+    // Killed inside --abort: the way on is --abort again.
+    let mut must_abort = false;
     let mut step = 0;
     let end = loop {
         step += 1;
@@ -1115,13 +1128,25 @@ fn stopped_restack_keeps_every_byte(
                 wrote.push((file, line));
             }
         }
-        if step >= 8 || rng.below(3) == 0 {
+        if must_abort || step >= 8 || rng.below(3) == 0 {
             let seen = files(r);
-            let out = w.run(r, &["--json", "restack", "--abort"]);
-            match out.status.code() {
-                Some(0) => {
-                    break Ok(serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap())
-                }
+            // A third of the time killed at a point inside the abort.
+            let point = (step < 8 && rng.below(3) == 0)
+                .then(|| ABORT_POINTS[rng.below(ABORT_POINTS.len() as u64) as usize]);
+            st.abort_kills_tried += u32::from(point.is_some());
+            let (code, out, err) = run_killed_at(w, r, &["--json", "restack", "--abort"], point);
+            if code.is_none() {
+                st.abort_kills += 1;
+                // Half way back: --continue refuses, and so does a commit.
+                let out = w.run(r, &["restack", "--continue"]);
+                assert_eq!(out.status.code(), Some(1), "seed {seed}: {}", stderr(&out));
+                assert!(stderr(&out).contains("restack --abort"), "seed {seed}");
+                at_stop = false;
+                must_abort = true;
+                continue;
+            }
+            match code {
+                Some(0) => break Ok(serde_json::from_str::<serde_json::Value>(&out).unwrap()),
                 Some(1) => {
                     st.aborts_refused += 1;
                     assert_eq!(files(r), seen, "seed {seed}: a refused --abort wrote");
@@ -1129,7 +1154,7 @@ fn stopped_restack_keeps_every_byte(
                     at_stop = false;
                     continue;
                 }
-                other => panic!("seed {seed}: --abort exited {other:?}\n{}", stderr(&out)),
+                other => panic!("seed {seed}: --abort exited {other:?}\n{err}"),
             }
         }
         // Half the time a point every run reaches, as it ends or stops
@@ -1144,7 +1169,8 @@ fn stopped_restack_keeps_every_byte(
         }
         st.kills_tried += u32::from(point.is_some());
         let present = lines_in(r, &wrote);
-        let (code, said) = run_killed_at(w, r, &["restack", "--continue"], point);
+        let (code, out, err) = run_killed_at(w, r, &["restack", "--continue"], point);
+        let said = format!("{out}{err}");
         for l in said.lines() {
             if let Some(rest) = l.strip_prefix("committed ") {
                 if rest.contains("(the resolution of ") {
@@ -1192,9 +1218,19 @@ fn stopped_restack_keeps_every_byte(
             };
             assert_eq!(w.head(r, "@"), tip, "seed {seed}: not back on B's tip");
             assert_eq!(w.target(r), rb);
+            // B's files are back, but for the user's own lines in a file
+            // going back left alone, which stay.
+            let mine: HashSet<&str> = wrote.iter().map(|(_, l)| l.as_str()).collect();
             for (p, c) in before {
-                assert!(
-                    now.iter().any(|(q, d)| q == p && d == c),
+                let back = now.iter().find(|(q, _)| q == p).map(|(_, d)| {
+                    d.lines()
+                        .filter(|l| !mine.contains(l))
+                        .map(|l| format!("{l}\n"))
+                        .collect::<String>()
+                });
+                assert_eq!(
+                    back.as_deref(),
+                    Some(c.as_str()),
                     "seed {seed}: --abort did not put {p} back"
                 );
             }
@@ -1243,13 +1279,13 @@ fn stopped_restack_keeps_every_byte(
 }
 
 /// Run leep, and SIGKILL it when it pauses at `point`: its exit code (none
-/// when killed) and everything it printed.
+/// when killed), and what it printed on stdout and on stderr.
 fn run_killed_at(
     w: &World,
     wc: &Path,
     args: &[&str],
     point: Option<&str>,
-) -> (Option<i32>, String) {
+) -> (Option<i32>, String, String) {
     let mut cmd = w.leep.cmd(wc);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(p) = point {
@@ -1278,10 +1314,7 @@ fn run_killed_at(
     }
     let status = child.wait().unwrap();
     let out = reader.join().unwrap();
-    (
-        (!killed).then(|| status.code()).flatten(),
-        format!("{out}{said}"),
-    )
+    ((!killed).then(|| status.code()).flatten(), out, said)
 }
 
 /// The user's lines in the folder now.
@@ -1332,9 +1365,10 @@ fn resolve_all(w: &World, r: &Path) {
 /// Take every file holding a line of the user's out of the folder, as the
 /// user would to get past a refusal, and put back what the base has there.
 fn move_out(w: &World, r: &Path, wrote: &[(String, String)], held: &mut HashSet<String>) {
-    let base = w.leep.json(r, &["status"])["base"]
-        .as_str()
-        .map(String::from);
+    // From the state, as status refuses while an abort is part way.
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(r.join(".leep/state.json")).unwrap()).unwrap();
+    let base = state["base"].as_str().map(String::from);
     for (p, c) in files(r) {
         let mine: Vec<&String> = wrote
             .iter()

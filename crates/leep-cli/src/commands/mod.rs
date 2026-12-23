@@ -134,6 +134,18 @@ impl Ctx {
     /// Refuse while a checkout was cut off part-way: the files are a mix of
     /// two changesets, so status and commit would misreport them.
     pub fn refuse_interrupted(&self) -> Result<()> {
+        if self
+            .wc
+            .state
+            .restack
+            .as_ref()
+            .is_some_and(|r| r.aborting.is_some())
+        {
+            return Err(CliError::user(
+                "an abort of a restack was cut off here, part way back to its branch",
+            )
+            .with_hint("`leep restack --abort` runs it again to the end"));
+        }
         self.refuse_overlaying()?;
         match self.wc.state.materializing {
             Some(id) => Err(CliError::user(format!(

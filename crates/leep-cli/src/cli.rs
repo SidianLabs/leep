@@ -852,13 +852,18 @@ fn run_with(
         // Ref writes that would act on the stopped restack's branch or put
         // a ref on one of its copies, which no ref may hold yet.
         let ours = |n: &str| n == r.branch || n == r.name;
+        // A missing revision is the base; any revision is resolved.
+        let on_copy = |rev: &Option<String>| match rev {
+            None => Ok(true),
+            Some(rev) => restack::on_a_copy(&ctx, rev),
+        };
         let moves = match &cli.command {
             Command::Branch(a) if a.delete || a.force_delete => a.name.as_deref().is_some_and(ours),
-            Command::Branch(a) => a.name.is_some() && a.rev.is_none(),
-            Command::Tag(a) => !a.delete && a.name.is_some() && a.rev.is_none(),
+            Command::Branch(a) => a.name.is_some() && on_copy(&a.rev)?,
+            Command::Tag(a) => !a.delete && a.name.is_some() && on_copy(&a.rev)?,
             Command::Undo(a) => a.refname.as_deref().is_none_or(ours),
             Command::Workspace(crate::commands::workspace::WorkspaceCmd::Add(a)) => {
-                a.branch.is_none() && a.at.is_none()
+                a.branch.is_none() && (a.create.is_none() || on_copy(&a.at)?)
             }
             _ => false,
         };

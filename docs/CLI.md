@@ -1104,12 +1104,23 @@ edit elsewhere) refuses `--continue`, named, because the copy would hold
 it: commit it by hand if it belongs there, or move or remove it.
 
 `leep restack --abort` puts the working copy back on B's tip with B as its
-target. It throws away only what the restack wrote: the stop's paths, with
-your edits to them, each named (`N changes discarded: PATHS`). A change
-anywhere else that going back would overwrite or remove (an edit of a file
-the stop did not write, or a new file of yours where B has one) refuses
-before anything is written, naming the paths: move them out, `leep
-restore` them, or commit them. A new file of yours that B lacks stays. The
+target. It asks the server first, then looks at the disk (not at status,
+which leaves out ignored files) at every path going back writes or
+removes. It throws away only what the restack wrote: the stop's paths,
+with your edits to them, each named (`N changes discarded: PATHS`). A path
+counts as the stop's once the stop was written in full, or while it holds
+what the stop writes there (the journal records the content for each), so
+a file of yours at a path the stop never got to write is yours. A change
+anywhere else that going back would overwrite or remove refuses before
+anything is written, naming the paths and the way past each: a file of
+yours where B has one (an ignored one too, and on a file system that folds
+case, one spelled otherwise): move it out of the folder; an edit of a file
+the stop's base has: `leep restore` it, or commit it and `--abort` names
+the commit. A file you deleted comes back as B has it. An edit of a file
+that is the same at the stop and on B stays, and so does a new file of
+yours that B lacks. The files are then written as a checkout writes them,
+looking at each again just before it is written or removed: an edit made
+meanwhile stops it, and `--abort` goes on once that file is put back. The
 commits made while it was stopped (resolutions `--continue` committed, and
 commits by hand) are named with the newest that holds them; `leep branch
 --left` lists it, and `leep branch NAME ID` keeps it. If B was deleted or
@@ -1122,8 +1133,9 @@ While it is stopped, `land` (with or without `--ref` or `--squash`),
 too), `cherry-pick` (and its `--abort`), `revert`, `amend`, `stash`,
 `apply` and `bisect` refuse and name `--continue` and `--abort`; so do the
 ref writes that would act on B or put a ref on a copy: `branch -d`/`-D` of
-B or NAME, `undo` of B, NAME or the target, `branch NAME` and `tag NAME`
-without a REV, and `workspace add` without `-b` or `--at`. `commit`,
+B or NAME, `undo` of B, NAME or the target, `branch NAME`, `tag NAME` and
+`workspace add -c NAME` at a copy or a commit made on one (no REV, `@`, or
+its id), and `workspace add` without `-b` or `-c`. `commit`,
 `resolve`, `restore`, `status`, `diff` and the reads work. The working
 copy's target is then `restack:NAME`, which is not a ref name the server
 takes: an older leep that does not know restacks, and rewrites
@@ -1139,7 +1151,9 @@ copying: the copies made so far are held by no ref) or the journal, which
 finishes; `--abort` goes back and leaves NAME, which is complete. Killed
 while a stop writes its files, the files are a mix: `--continue` refuses
 and names `--abort`, which removes the files the restack added and puts
-the rest back.
+the rest back. `--abort` records that it is under way, with what it found,
+in one save before its first write; killed after that, `--continue`,
+`commit` and `status` refuse and `--abort` runs again to the end.
 
 **Copies held by no ref.** Changeset gc (ADR 0059, off by default) deletes
 unreferenced changesets stored more than `--changeset-grace` ago (7 days by

@@ -198,6 +198,11 @@ fn exits(out: &Output, code: i32, says: &str) -> String {
 
 /// The setup above. Returns A's and B's working copies.
 fn stacked(w: &World) -> (PathBuf, PathBuf) {
+    stacked_with(w, &[])
+}
+
+/// [`stacked`], with `b1` also written in B1.
+fn stacked_with(w: &World, b1: &[(&str, &str)]) -> (PathBuf, PathBuf) {
     let a = w.wc("a");
     let body: String = (1..=LINES).map(|i| format!("l{i}\n")).collect();
     fs::write(a.join("f.txt"), body).unwrap();
@@ -212,6 +217,12 @@ fn stacked(w: &World) -> (PathBuf, PathBuf) {
     w.ok(&b, &["switch", "review/a"]);
     w.ok(&b, &["switch", "-c", "review/b"]);
     set_line(&b, 5, "b5");
+    for (p, body) in b1 {
+        if let Some(d) = b.join(p).parent() {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(b.join(p), body).unwrap();
+    }
     w.commit(&b, "B1 line 5");
     set_line(&b, 2, "l2");
     w.commit(&b, "B2 put line 2 back");
@@ -541,7 +552,12 @@ fn merges_of_the_lower_ref_are_left_out_and_others_stop_it() {
 /// The setup, then main changes line 5 and adds its own `b.txt`: B1 and B3
 /// conflict.
 fn conflicting(w: &World) -> (PathBuf, PathBuf) {
-    let (a, b) = stacked(w);
+    conflicting_with(w, &[])
+}
+
+/// [`conflicting`], with `b1` also written in B1.
+fn conflicting_with(w: &World, b1: &[(&str, &str)]) -> (PathBuf, PathBuf) {
+    let (a, b) = stacked_with(w, b1);
     w.ok(&a, &["switch", "main"]);
     set_line(&a, 5, "m5");
     fs::write(a.join("b.txt"), "main's b\n").unwrap();
@@ -989,7 +1005,7 @@ fn abort_names_the_commits_made_while_it_was_stopped() {
     let mine = w.commit(&b, "resolution and notes");
     // Killed once it has saved the entry for `leep branch --left`: the id
     // is there, and --abort finishes.
-    kill_at(&w, &b, &["restack", "--abort"], "abort-kept");
+    kill_at(&w, &b, &["restack", "--abort"], "abort-saved");
     let state: serde_json::Value =
         serde_json::from_slice(&fs::read(b.join(".leep/state.json")).unwrap()).unwrap();
     assert!(state.get("restack").is_some(), "{state}");
@@ -1200,4 +1216,231 @@ fn many_commits_by_hand_are_no_copy_gone() {
     w.ok(&b, &["resolve", "b.txt"]);
     exits(&w.run(&b, &["restack", "--continue"]), 0, "Restacked");
     assert_eq!(fs::read_to_string(b.join("hand.txt")).unwrap(), "199\n");
+}
+
+/// Where `--abort` is killed in the tests.
+const ABORT_POINTS: &[&str] = &[
+    "abort-saved",
+    "abort-removed",
+    "abort-materialize:f.txt",
+    "abort-materialized",
+];
+
+#[test]
+fn a_killed_abort_never_lets_continue_drop_a_commit() {
+    for point in ABORT_POINTS {
+        // B1 adds n.txt too: its stop writes a new file.
+        let w = world();
+        let (_, b) = conflicting_with(&w, &[("n.txt", "n\n")]);
+        let (before, tip) = (files(&b), w.head(&b, "@"));
+        exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+        assert!(b.join("n.txt").exists());
+        write_f(&b, &[(2, "a1"), (5, "m5b5")]);
+        w.ok(&b, &["resolve", "f.txt"]);
+        kill_at(&w, &b, &["restack", "--abort"], point);
+        let base = w.head(&b, "@");
+        let all = exits(
+            &w.run(&b, &["restack", "--continue"]),
+            1,
+            "leep restack --abort",
+        );
+        assert!(all.contains("--abort"), "{point}: {all}");
+        assert_eq!(w.head(&b, "@"), base, "{point}: nothing committed");
+        exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+        assert_eq!(files(&b), before, "{point}");
+        assert_eq!(w.head(&b, "@"), tip);
+        assert_eq!(w.target(&b), "review/b");
+        assert!(!w.has_ref(&b, "review/b-2"));
+    }
+}
+
+#[test]
+fn abort_never_writes_over_an_ignored_file() {
+    let w = world();
+    let (a, b) = conflicting_without_a(&w);
+    // main ignores a.txt, which B still has.
+    fs::write(a.join(".gitignore"), "a.txt\n").unwrap();
+    w.commit(&a, "main: ignore a.txt");
+    w.ok(&a, &["land"]);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    assert!(!b.join("a.txt").exists());
+    fs::write(b.join("a.txt"), "the user's ignored a\n").unwrap();
+    let stopped = files(&b);
+    let all = exits(&w.run(&b, &["restack", "--abort"]), 1, "nothing changed");
+    assert!(all.contains("a.txt"), "{all}");
+    assert_eq!(files(&b), stopped);
+    fs::remove_file(b.join("a.txt")).unwrap();
+    exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+}
+
+#[test]
+fn abort_keeps_a_file_the_stop_never_wrote() {
+    // Killed before the stop wrote anything: n.txt, which it was going to
+    // write, is the user's when they make it.
+    let w = world();
+    let (_, b) = conflicting_with(&w, &[("n.txt", "n\n")]);
+    kill_at(&w, &b, &["restack"], "stop-writing:f.txt");
+    assert!(!b.join("n.txt").exists());
+    fs::write(b.join("n.txt"), "the user's n\n").unwrap();
+    let all = exits(&w.run(&b, &["restack", "--abort"]), 1, "nothing changed");
+    assert!(all.contains("n.txt"), "{all}");
+    assert_eq!(
+        fs::read_to_string(b.join("n.txt")).unwrap(),
+        "the user's n\n"
+    );
+    fs::remove_file(b.join("n.txt")).unwrap();
+    exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+}
+
+#[test]
+fn an_edit_made_between_the_check_and_the_write_stops_the_abort() {
+    let w = world();
+    let (_, b) = conflicting(&w);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    let mut child = w
+        .leep
+        .cmd(&b)
+        .args(["restack", "--abort"])
+        .env("LEEP_DEBUG_RESTACK_WAIT", "abort-checked")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut seen = String::new();
+    loop {
+        let mut l = String::new();
+        assert!(err.read_line(&mut l).unwrap() > 0, "never waited: {seen}");
+        seen.push_str(&l);
+        if l.contains("leep-restack: waiting at abort-checked") {
+            break;
+        }
+    }
+    // b.txt is main's, which the stop did not write: edited now.
+    fs::write(b.join("b.txt"), "edited meanwhile\n").unwrap();
+    use std::io::{Read, Write};
+    child.stdin.take().unwrap().write_all(b"\n").unwrap();
+    err.read_to_string(&mut seen).unwrap();
+    let status = child.wait().unwrap();
+    assert_ne!(status.code(), Some(0), "{seen}");
+    assert_eq!(
+        fs::read_to_string(b.join("b.txt")).unwrap(),
+        "edited meanwhile\n",
+        "{seen}"
+    );
+    w.ok(&b, &["restore", "b.txt"]);
+    exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+}
+
+#[test]
+fn a_ref_on_a_copy_is_refused_however_the_copy_is_named() {
+    let w = world();
+    let (_, b) = conflicting(&w);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    write_f(&b, &[(2, "a1"), (5, "m5b5")]);
+    w.ok(&b, &["resolve", "f.txt"]);
+    exits(&w.run(&b, &["restack", "--continue"]), 5, "3 of 3");
+    let first = w.head(&b, "@~1");
+    let refs = w.refs(&b);
+    let ws = w.root.join("ws");
+    for args in [
+        &["branch", "x", "@"][..],
+        &["branch", "x", &first],
+        &["tag", "t", "@"],
+        &[
+            "workspace",
+            "add",
+            "-c",
+            "y",
+            "--at",
+            "@",
+            ws.to_str().unwrap(),
+        ],
+    ] {
+        exits(
+            &w.run(&b, args),
+            5,
+            "a restack of review/b as review/b-2 is stopped here",
+        );
+    }
+    assert_eq!(w.refs(&b), refs, "nothing made");
+    assert!(!ws.exists());
+    // Another revision is fine.
+    w.ok(&b, &["branch", "other", "main"]);
+    assert!(w.has_ref(&b, "other"));
+}
+
+#[test]
+fn each_way_past_a_refused_abort_works() {
+    // An edit of a tracked file the stop did not write: restored, or moved
+    // out, which leaves it deleted.
+    for way in ["restore", "move out"] {
+        let w = world();
+        let (_, b) = conflicting(&w);
+        let before = files(&b);
+        exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+        fs::write(b.join("b.txt"), "the user's b\n").unwrap();
+        let all = exits(&w.run(&b, &["restack", "--abort"]), 1, "b.txt");
+        assert!(all.contains("leep restore b.txt"), "{all}");
+        if way == "restore" {
+            w.ok(&b, &["restore", "b.txt"]);
+        } else {
+            fs::remove_file(b.join("b.txt")).unwrap();
+        }
+        exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+        assert_eq!(files(&b), before, "{way}");
+    }
+    // A file of the user's where B has one: moved out.
+    let w = world();
+    let (_, b) = conflicting_without_a(&w);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    fs::write(b.join("a.txt"), "the user's a\n").unwrap();
+    let all = exits(&w.run(&b, &["restack", "--abort"]), 1, "a.txt");
+    assert!(all.contains("move a.txt out"), "{all}");
+    fs::remove_file(b.join("a.txt")).unwrap();
+    exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+    // A change committed by hand to a file the stop did not write: no
+    // refusal, and the commit is named.
+    let w = world();
+    let (_, b) = conflicting(&w);
+    let before = files(&b);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    write_f(&b, &[(2, "a1"), (5, "m5b5")]);
+    w.ok(&b, &["resolve", "f.txt"]);
+    fs::write(b.join("b.txt"), "the user's b\n").unwrap();
+    let mine = w.commit(&b, "resolution and b");
+    let all = exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+    assert!(all.contains(&mine[..12]), "{all}");
+    assert_eq!(files(&b), before);
+}
+
+/// Whether the file system under `dir` folds case.
+fn folds_case(dir: &Path) -> bool {
+    let p = dir.join("case-probe");
+    fs::write(&p, "").unwrap();
+    let folds = dir.join("CASE-PROBE").exists();
+    fs::remove_file(p).unwrap();
+    folds
+}
+
+#[test]
+fn where_case_folds_a_users_file_spelled_otherwise_is_kept() {
+    let w = world();
+    if !folds_case(&w.root) {
+        eprintln!("skipped: this file system keeps case apart");
+        return;
+    }
+    let (_, b) = conflicting_without_a(&w);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    // B's a.txt would be written over A.TXT, which is the same file here.
+    fs::write(b.join("A.TXT"), "the user's A\n").unwrap();
+    let all = exits(&w.run(&b, &["restack", "--abort"]), 1, "nothing changed");
+    assert!(all.to_lowercase().contains("a.txt"), "{all}");
+    assert_eq!(
+        fs::read_to_string(b.join("A.TXT")).unwrap(),
+        "the user's A\n"
+    );
+    fs::remove_file(b.join("A.TXT")).unwrap();
+    exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
 }

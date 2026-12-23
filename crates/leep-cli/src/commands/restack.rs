@@ -29,8 +29,8 @@ use crate::markers::Labels;
 use crate::materialize::{materialize, materialize_listed, target_files};
 use crate::overlay::{self, Keep, Pending};
 use crate::stacked;
-use crate::state::{LeftBehind, PickState, RestackState, Taken, MAX_LEFT_BEHIND};
-use crate::status::{status, Change, Status};
+use crate::state::{Aborting, LeftBehind, PickState, RestackState, Taken, MAX_LEFT_BEHIND};
+use crate::status::{status, Status};
 
 /// The target when `--onto` is not given.
 const TRUNK: &str = "main";
@@ -102,8 +102,9 @@ pub fn run(ctx: &mut Ctx, args: &RestackArgs) -> Result<i32> {
         notes: plan.notes,
         publish: None,
         taken: Some(taken),
-        stop_paths: Vec::new(),
+        stop_paths: std::collections::BTreeMap::new(),
         resolved: Vec::new(),
+        aborting: None,
     };
     proceed(ctx, j)
 }
@@ -651,6 +652,19 @@ fn pause_at(point: &str) {
     }
 }
 
+/// For the tests of what happens between a check and a write, in debug
+/// builds only: `LEEP_DEBUG_RESTACK_WAIT=POINT` makes the command say
+/// `leep-restack: waiting at POINT` on stderr and wait for a line on stdin.
+fn wait_at(point: &str) {
+    if cfg!(debug_assertions)
+        && std::env::var("LEEP_DEBUG_RESTACK_WAIT").ok().as_deref() == Some(point)
+    {
+        eprintln!("leep-restack: waiting at {point}");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+    }
+}
+
 /// For the crash tests, in debug builds only:
 /// `LEEP_DEBUG_RESTACK_PAUSE=POINT:PATH` pauses as [`pause_at`] does just
 /// before the write of `PATH` in the step `POINT`: `stop-moving` (the move to
@@ -820,38 +834,42 @@ fn stop(
     Ok(exit::CONFLICT)
 }
 
-/// The paths a stop's plan writes or removes over its base.
-fn stop_paths(plan: &overlay::Plan) -> Vec<String> {
-    let mut out: std::collections::BTreeSet<String> = plan
-        .conflicts
-        .iter()
-        .chain(&plan.unmerged)
-        .cloned()
-        .collect();
+/// The paths a stop's plan writes or removes over its base, each with the
+/// content it writes there (`None`: removed).
+fn stop_paths(plan: &overlay::Plan) -> std::collections::BTreeMap<String, Option<leep_core::Hash>> {
+    let mut out = std::collections::BTreeMap::new();
     for (p, w) in &plan.want {
         let same = plan
             .base_files
             .get(p)
             .is_some_and(|f| f.content == w.hash() && f.kind == w.kind());
         if !same {
-            out.insert(p.clone());
+            out.insert(p.clone(), Some(w.hash()));
         }
     }
-    out.extend(
-        plan.base_files
-            .keys()
-            .filter(|p| !plan.want.contains_key(*p))
-            .cloned(),
-    );
-    if let Some(Pending::Pick(p)) = &plan.pending {
-        out.extend(p.added.iter().cloned());
+    for p in plan.base_files.keys() {
+        if !plan.want.contains_key(p) {
+            out.insert(p.clone(), None);
+        }
     }
-    out.into_iter().collect()
+    for p in plan.conflicts.iter().chain(&plan.unmerged) {
+        if !out.contains_key(p) {
+            out.insert(p.clone(), plan.want.get(p).map(|w| w.hash()));
+        }
+    }
+    out
 }
 
 /// A stop cut off while it wrote its files: nothing records which are
 /// whose, so the way on is `--abort`, which puts them back.
 fn refuse_cut_off(ctx: &Ctx, j: &RestackState) -> Result<()> {
+    if j.aborting.is_some() {
+        return Err(CliError::user(
+            "an abort of this restack was cut off, and part of the files may be back on the \
+             branch already; --continue cannot go on from there, and nothing changed",
+        )
+        .with_hint("`leep restack --abort` runs the abort again to the end"));
+    }
     if ctx.wc.state.overlaying.is_none() && ctx.wc.state.materializing.is_none() {
         return Ok(());
     }
@@ -874,7 +892,7 @@ fn refuse_strays(ctx: &Ctx, j: &RestackState, c: ChangesetId, st: &Status) -> Re
         .changes
         .keys()
         .map(|p| p.to_string())
-        .chain(j.stop_paths.iter().cloned())
+        .chain(j.stop_paths.keys().cloned())
         .collect();
     let strays: Vec<&str> = st
         .entries
@@ -904,10 +922,11 @@ fn go_on(ctx: &mut Ctx) -> Result<i32> {
     let Some(mut j) = ctx.wc.state.restack.clone() else {
         return Err(CliError::user("no restack is in progress here"));
     };
+    // First: an abort under way must not end in a published ref.
+    refuse_cut_off(ctx, &j)?;
     if j.publish.is_some() {
         return publish(ctx, j);
     }
-    refuse_cut_off(ctx, &j)?;
     let Some(&c) = j.left.first() else {
         return publish(ctx, j);
     };
@@ -1057,7 +1076,7 @@ fn made_on(ctx: &Ctx, top: ChangesetId, bottom: ChangesetId) -> Result<Option<Ve
 fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
     if j.copied.is_empty() {
         let notes = j.notes.clone();
-        back_to_branch(ctx, &j, &[], None)?;
+        leave_for_branch(ctx, &j)?;
         let mut msg = format!(
             "every commit of {}'s came out empty on {}; no ref was made",
             one_line(&j.branch),
@@ -1161,66 +1180,51 @@ fn check_copies(ctx: &Ctx, j: &RestackState, tip: ChangesetId) -> Result<()> {
 }
 
 fn abort(ctx: &mut Ctx) -> Result<i32> {
-    let Some(j) = ctx.wc.state.restack.clone() else {
+    let Some(mut j) = ctx.wc.state.restack.clone() else {
         return Err(CliError::user("no restack is in progress here"));
     };
-    // What the restack wrote: the stop's paths, a write cut off part way,
-    // and the files the conflict added.
-    let mut ours: HashSet<String> = j.stop_paths.iter().cloned().collect();
-    if let Some(o) = &ctx.wc.state.overlaying {
-        ours.extend(o.paths.iter().cloned());
-    }
-    if let Some(p) = &ctx.wc.state.pick_in_progress {
-        ours.extend(p.added.iter().cloned());
-    }
-    // Every check before the first write: a change the restack did not
-    // make, which going back would overwrite or remove, refuses.
+    // The server first: what going back writes, and what there is to say.
+    // An abort run again after a cut-off says what the first run found.
     let listing = target_files(ctx, &j.branch_tip)?;
-    let mut refused = Vec::new();
-    let mut discarded = Vec::new();
-    for e in status(&ctx.wc)?.entries {
-        let now = e.now.as_ref().map(|n| (n.content, n.kind));
-        let back = listing.get(&e.path).map(|f| (f.content, f.kind));
-        if now == back {
-            // Going back leaves it as it is.
-            continue;
+    let mut found = match j.aborting.clone() {
+        Some(a) => a,
+        None => {
+            // A ref made just before a cut-off stays: it is complete, and
+            // someone may already use it.
+            let made = match j.publish {
+                Some(tip) => ctx.client.get_ref(&j.name)?.target == Some(tip),
+                None => false,
+            };
+            let branch_head = ctx.client.get_ref(&j.branch)?.target;
+            let (kept, kept_tip) = kept_commits(ctx, &j)?;
+            Aborting {
+                kept,
+                kept_tip,
+                discarded: Vec::new(),
+                branch_head,
+                made,
+            }
         }
-        if ours.contains(&e.path) {
-            discarded.push(e.path);
-        } else if e.change == Change::Added && back.is_none() {
-            // A new file of the user's that the branch lacks: kept.
-        } else {
-            refused.push(e.path);
-        }
-    }
-    if !refused.is_empty() {
-        return Err(CliError::user(format!(
-            "going back to {} at {} would overwrite or remove {}, which the restack did not \
-             write; nothing changed",
-            one_line(&j.branch),
-            short(j.branch_tip),
-            refused.join(", ")
-        ))
-        .with_hint(
-            "move them out of the folder, `leep restore` them, or `leep commit` them (--abort \
-             then names the commit to get them back from); then `leep restack --abort`",
-        ));
-    }
-    // A ref made just before a cut-off stays: it is complete, and someone
-    // may already use it.
-    let made = match j.publish {
-        Some(tip) => ctx.client.get_ref(&j.name)?.target == Some(tip),
-        None => false,
     };
-    let branch_head = ctx.client.get_ref(&j.branch)?.target;
-    let (kept, kept_tip) = kept_commits(ctx, &j)?;
-    let remove: Vec<String> = ours
-        .into_iter()
-        .filter(|p| !ctx.wc.state.files.contains_key(p))
-        .collect();
-    // Saved before the journal is cleared: a kill in between must not lose
-    // the ids of the commits kept.
-    if let Some(tip) = kept_tip {
+    let moving = match &ctx.wc.state.overlaying {
+        Some(_) => Some(target_files(ctx, &j.onto)?),
+        None => None,
+    };
+    // Then the disk, every path going back writes or removes.
+    let look = look_back(ctx, &j, &listing, moving.as_ref())?;
+    wait_at("abort-checked");
+    if !look.refused.is_empty() {
+        return Err(refusal(&j, &look.refused));
+    }
+    // One save before the first write: from here `--continue` refuses, a
+    // kill leaves an abort that runs again to the end, and the commits kept
+    // are where `leep branch --left` finds them.
+    if j.aborting.is_none() {
+        found.discarded = look.discarded.clone();
+    }
+    j.aborting = Some(found.clone());
+    ctx.wc.state.restack = Some(j.clone());
+    if let Some(tip) = found.kept_tip {
         let list = &mut ctx.wc.state.left_behind;
         list.retain(|l| l.id != tip);
         list.insert(
@@ -1232,11 +1236,42 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
             },
         );
         list.truncate(MAX_LEFT_BEHIND);
-        ctx.wc.save_state()?;
-        pause_at("abort-kept");
     }
-    back_to_branch(ctx, &j, &remove, Some(listing))?;
-    discarded.sort();
+    ctx.wc.save_state()?;
+    pause_at("abort-saved");
+    put_back(ctx, &look.put_back)?;
+    pause_at("abort-removed");
+    let st = &mut ctx.wc.state;
+    st.overlaying = None;
+    st.pick_in_progress = None;
+    st.conflicts.clear();
+    st.unresolved.clear();
+    st.sides.clear();
+    ctx.wc.save_state()?;
+    // Not forced: it looks at each file again just before it writes or
+    // removes it, so an edit made since the look above stops it.
+    {
+        let _pause = pause_at_write("abort-materialize");
+        materialize_listed(ctx, j.branch_tip, listing, false).map_err(|e| {
+            e.with_hint(format!(
+                "nothing of yours was written over; put the file back as it was or move it out, \
+                 then `leep restack --abort` again to go back to {}",
+                one_line(&j.branch)
+            ))
+        })?;
+    }
+    pause_at("abort-materialized");
+    ctx.wc.config.target_ref = j.branch.clone();
+    ctx.wc.save_config()?;
+    ctx.wc.state.restack = None;
+    ctx.wc.save_state()?;
+    let Aborting {
+        kept,
+        kept_tip,
+        discarded,
+        branch_head,
+        made,
+    } = found;
     if ctx.json {
         print_json(&serde_json::json!({
             "status": "aborted", "operation": "restack", "branch": j.branch,
@@ -1300,6 +1335,255 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
     Ok(0)
 }
 
+/// What [`look_back`] found.
+struct Look {
+    /// Paths to put back as the stop's base (or a commit made on it) has
+    /// them, or to remove where it has none, each with what was on disk.
+    put_back: Vec<(String, Option<leep_core::Hash>)>,
+    /// Of those, the restack's own writes, with any edits made to them:
+    /// what `--abort` says it throws away.
+    discarded: Vec<String>,
+    /// Changes going back would overwrite or remove that are not the
+    /// restack's.
+    refused: Vec<(String, Refused)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// A file of the user's where the branch has one.
+    InTheWay,
+    /// An edit of a file the stop's base has.
+    Edited,
+}
+
+/// Look at the disk, not at status (which leaves out ignored files), at
+/// every path that going back to the branch's tip writes or removes, and
+/// sort each into what is the restack's to throw away, what loses nothing,
+/// and what is the user's. A path is the stop's own once the stop was
+/// written in full (its pick is recorded), or when it holds what the stop
+/// writes there; a path a cut-off move was writing, when it holds what the
+/// move writes. On a file system that folds case, a path is read through
+/// whatever spelling the file has.
+fn look_back(
+    ctx: &Ctx,
+    j: &RestackState,
+    listing: &std::collections::BTreeMap<String, leep_core::api::FileInfo>,
+    moving: Option<&std::collections::BTreeMap<String, leep_core::api::FileInfo>>,
+) -> Result<Look> {
+    let st = &ctx.wc.state;
+    let written = st
+        .pick_in_progress
+        .as_ref()
+        .is_some_and(|p| j.left.first() == Some(&p.from));
+    let added: HashSet<&str> = st
+        .pick_in_progress
+        .iter()
+        .flat_map(|p| p.added.iter().map(String::as_str))
+        .collect();
+    let cut: HashSet<&str> = st
+        .overlaying
+        .iter()
+        .flat_map(|o| o.paths.iter().map(String::as_str))
+        .collect();
+    // Cut off while going back: the checkout it finishes refuses any
+    // change, so a change it would keep is the user's to settle too.
+    let resuming = st.materializing == Some(j.branch_tip);
+    let mut paths: std::collections::BTreeSet<String> = j.stop_paths.keys().cloned().collect();
+    paths.extend(added.iter().map(|p| p.to_string()));
+    paths.extend(cut.iter().map(|p| p.to_string()));
+    for (p, f) in listing {
+        if st.files.get(p).map(|r| r.content) != Some(f.content) {
+            paths.insert(p.clone());
+        }
+    }
+    paths.extend(
+        st.files
+            .keys()
+            .filter(|p| !listing.contains_key(*p))
+            .cloned(),
+    );
+    if resuming {
+        paths.extend(status(&ctx.wc)?.entries.into_iter().map(|e| e.path));
+    }
+    let mut look = Look {
+        put_back: Vec::new(),
+        discarded: Vec::new(),
+        refused: Vec::new(),
+    };
+    for p in paths {
+        let rec = st.files.get(&p).map(|f| f.content);
+        let want = listing.get(&p).map(|f| f.content);
+        let disk = on_disk(ctx, &p)?;
+        if disk == want {
+            continue;
+        }
+        let stop_writes = j.stop_paths.get(&p);
+        let ours = (written && (stop_writes.is_some() || added.contains(p.as_str())))
+            || stop_writes.is_some_and(|h| disk == *h)
+            || (cut.contains(p.as_str())
+                && moving.is_some_and(|m| disk == m.get(&p).map(|f| f.content)));
+        if ours {
+            if disk != rec {
+                look.put_back.push((p.clone(), disk));
+                look.discarded.push(p);
+            }
+            continue;
+        }
+        if disk == rec {
+            // As the stop's base or a commit made on it has it.
+            continue;
+        }
+        if rec.is_some() && rec == want && !resuming {
+            // Going back leaves it alone: the edit stays.
+            continue;
+        }
+        if disk.is_none() && rec.is_some() {
+            // Deleted: going back brings the branch's version, and nothing
+            // of the user's is lost.
+            look.put_back.push((p, disk));
+            continue;
+        }
+        if rec.is_none() && want.is_none() {
+            // A new file of the user's that the branch lacks: kept.
+            continue;
+        }
+        let why = if rec.is_none() {
+            Refused::InTheWay
+        } else {
+            Refused::Edited
+        };
+        look.refused.push((p, why));
+    }
+    Ok(look)
+}
+
+/// What is at `path` on disk: its content, or `None`. A directory where a
+/// file would go reads as content no file has.
+fn on_disk(ctx: &Ctx, path: &str) -> Result<Option<leep_core::Hash>> {
+    let abs = ctx.wc.abs(path);
+    let Ok(md) = std::fs::symlink_metadata(&abs) else {
+        return Ok(None);
+    };
+    if md.is_dir() {
+        return Ok(Some(leep_core::Hash([0xff; 32])));
+    }
+    Ok(Some(crate::status::scan_file(&abs, &md, None)?.content))
+}
+
+/// Put each path back as the working copy's base has it, or remove it where
+/// the base has none. Every blob is fetched before the first write, and each
+/// path is looked at again just before it is written: one changed since
+/// [`look_back`] stops it.
+fn put_back(ctx: &mut Ctx, paths: &[(String, Option<leep_core::Hash>)]) -> Result<()> {
+    for (p, _) in paths {
+        if let Some(f) = ctx.wc.state.files.get(p) {
+            ctx.cache.fetch(&ctx.client, &f.content)?;
+        }
+    }
+    let tmp = crate::materialize::tmp_dir(&ctx.wc.root);
+    let result = (|| -> Result<()> {
+        for (p, seen) in paths {
+            let abs = ctx.wc.abs_for_write(p)?;
+            if on_disk(ctx, p)? != *seen {
+                return Err(CliError::user(format!(
+                    "{p} changed since --abort looked at it; it was not written over"
+                ))
+                .with_hint("`leep restack --abort` again looks at it anew"));
+            }
+            match ctx.wc.state.files.get(p).cloned() {
+                Some(f) => {
+                    let data = ctx.cache.get(&f.content).ok_or_else(|| {
+                        CliError::server(format!("blob {} vanished from the cache", f.content))
+                    })?;
+                    crate::materialize::write_file(&tmp, &abs, &data, f.kind)?;
+                    let mtime = crate::status::mtime_ns(&std::fs::symlink_metadata(&abs)?);
+                    if let Some(s) = ctx.wc.state.files.get_mut(p) {
+                        s.mtime_ns = mtime;
+                    }
+                }
+                None => {
+                    crate::materialize::remove_file(&ctx.wc.root, &abs)?;
+                }
+            }
+        }
+        Ok(())
+    })();
+    let saved = ctx.wc.save_state();
+    result?;
+    saved
+}
+
+/// The refusal of an abort that would overwrite or remove the user's work,
+/// with the way past it for each kind of change.
+fn refusal(j: &RestackState, refused: &[(String, Refused)]) -> CliError {
+    let of = |why: Refused| -> Vec<&str> {
+        refused
+            .iter()
+            .filter(|(_, w)| *w == why)
+            .map(|(p, _)| p.as_str())
+            .collect()
+    };
+    let (in_way, edited) = (of(Refused::InTheWay), of(Refused::Edited));
+    let mut hints = Vec::new();
+    if !in_way.is_empty() {
+        hints.push(format!(
+            "move {} out of the folder ({} has its own there)",
+            in_way.join(" "),
+            one_line(&j.branch)
+        ));
+    }
+    if !edited.is_empty() {
+        let (them, one) = if edited.len() == 1 {
+            ("it", true)
+        } else {
+            ("them", false)
+        };
+        hints.push(format!(
+            "`leep restore {}` puts {them} back as the stop's base has {them} (copy {them} \
+             elsewhere first to keep {}), or `leep commit` {them} and --abort names the commit",
+            edited.join(" "),
+            if one { "the edit" } else { "the edits" }
+        ));
+    }
+    let all: Vec<&str> = refused.iter().map(|(p, _)| p.as_str()).collect();
+    CliError::user(format!(
+        "going back to {} at {} would overwrite or remove {}, which the restack did not \
+         write; nothing changed",
+        one_line(&j.branch),
+        short(j.branch_tip),
+        all.join(", ")
+    ))
+    .with_hint(format!(
+        "{}; then `leep restack --abort` again",
+        hints.join("; ")
+    ))
+}
+
+/// Whether `rev` names one of a stopped restack's copies or a commit made
+/// on them: no ref may hold those before the restack publishes them.
+pub fn on_a_copy(ctx: &Ctx, rev: &str) -> Result<bool> {
+    let Some(j) = &ctx.wc.state.restack else {
+        return Ok(false);
+    };
+    let id = ctx.remote().resolve(rev)?;
+    if j.copied.iter().any(|(_, c)| *c == id)
+        || j.resolved.contains(&id)
+        || (id == j.onto && j.onto != j.target_head)
+    {
+        return Ok(true);
+    }
+    let Some(base) = ctx.wc.state.base else {
+        return Ok(false);
+    };
+    if base == j.target_head || base == j.branch_tip || base == j.onto {
+        return Ok(false);
+    }
+    if id == base {
+        return Ok(true);
+    }
+    Ok(made_on(ctx, base, j.onto)?.is_some_and(|m| m.contains(&id)))
+}
+
 /// The commits made while the restack was stopped, oldest first: the
 /// resolutions it copied and the commits made by hand on the last copy;
 /// and the newest commit that holds them all.
@@ -1323,28 +1607,11 @@ fn kept_commits(ctx: &Ctx, j: &RestackState) -> Result<(Vec<ChangesetId>, Option
     Ok((kept, tip))
 }
 
-/// Put the working copy back on the branch's tip with the branch as its
-/// target, and end the restack. Forced, as a cherry-pick's abort is, once
-/// [`abort`] has checked that only the restack's own writes are thrown
-/// away; `remove` are files it made that no commit tracks here. Each step
-/// can run again after a cut-off.
-fn back_to_branch(
-    ctx: &mut Ctx,
-    j: &RestackState,
-    remove: &[String],
-    listing: Option<std::collections::BTreeMap<String, leep_core::api::FileInfo>>,
-) -> Result<()> {
-    for path in remove {
-        let abs = ctx.wc.abs_for_write(path)?;
-        if abs.exists() {
-            std::fs::remove_file(&abs)
-                .map_err(|e| CliError::user(format!("could not remove {path}: {e}")))?;
-        }
-    }
-    match listing {
-        Some(l) => materialize_listed(ctx, j.branch_tip, l, true)?,
-        None => materialize(ctx, j.branch_tip, true)?,
-    };
+/// Back on the branch's tip with the branch as the target, when every
+/// commit came out empty: the working copy is clean, on the target or the
+/// branch.
+fn leave_for_branch(ctx: &mut Ctx, j: &RestackState) -> Result<()> {
+    materialize(ctx, j.branch_tip, false)?;
     ctx.wc.config.target_ref = j.branch.clone();
     ctx.wc.save_config()?;
     ctx.wc.state.restack = None;
@@ -1473,8 +1740,9 @@ mod tests {
             notes: vec![],
             publish: None,
             taken: None,
-            stop_paths: vec![],
+            stop_paths: std::collections::BTreeMap::new(),
             resolved: vec![],
+            aborting: None,
         };
         assert_eq!(j.stopped_target(), "restack:review/b-2");
         assert!(leep_core::refname::validate(&j.stopped_target()).is_err());

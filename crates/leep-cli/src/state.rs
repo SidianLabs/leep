@@ -309,13 +309,42 @@ pub struct RestackState {
     /// What the run took as already on the target, for its JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taken: Option<Taken>,
-    /// The paths the current stop writes, saved before its first write:
-    /// the only changes `--abort` may throw away and `--continue` commits.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub stop_paths: Vec<String>,
+    /// The paths the current stop writes, each with the content it writes
+    /// there (`None`: it removes the path), saved before its first write.
+    /// A path is the stop's to throw away only once the stop was written
+    /// (`pick_in_progress`) or the path holds what the stop writes; with the
+    /// conflicting commit's paths, these are the only ones `--continue`
+    /// commits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stop_paths: BTreeMap<String, Option<Hash>>,
     /// Copies that hold a resolution, oldest first: `--abort` names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved: Vec<ChangesetId>,
+    /// Set by `--abort` in one save before its first write: from then on
+    /// `--continue` refuses, and `--abort` runs again to the end with what
+    /// it found the first time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aborting: Option<Aborting>,
+}
+
+/// See [`RestackState::aborting`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Aborting {
+    /// The commits made while stopped, oldest first, and the newest that
+    /// holds them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<ChangesetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_tip: Option<ChangesetId>,
+    /// The paths it throws away.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discarded: Vec<String>,
+    /// The branch's head on the server then (`None`: deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_head: Option<ChangesetId>,
+    /// Whether the new ref was already made, before a cut-off.
+    #[serde(default)]
+    pub made: bool,
 }
 
 /// See [`RestackState::taken`].
