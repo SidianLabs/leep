@@ -200,7 +200,7 @@ fn write_sized(wc: &Wc, n: usize, size: usize) {
 }
 
 /// Batch timeouts divided by this, so a slow link takes seconds, not
-/// minutes: a batch of 4,096 files of 200 bytes gets about 0.75 s.
+/// minutes: a batch of 1,024 files of 200 bytes gets 0.74 s.
 const SCALE: (&str, &str) = ("LEEP_UPLOAD_BATCH_TIMEOUT_SCALE", "50");
 
 const TIMED_OUT: &str = "a batch of blobs timed out";
@@ -211,9 +211,11 @@ const TIMED_OUT: &str = "a batch of blobs timed out";
 #[test]
 fn a_slow_uplink_narrows_to_one_batch_and_finishes() {
     let wc = Wc::new(true);
-    // About 237 KiB a batch: alone 0.4 s, four sharing it 1.6 s, against
-    // 0.75 s each.
-    wc.mock.data.lock().unwrap().upload_link = Some(600 * 1024);
+    // About 241 KiB a batch, against a 0.74 s timeout each. A batch alone
+    // takes 0.27 s, 2.8 times within it: a busy runner only makes that side
+    // slower. Four at once cannot take under 1.07 s, 1.45 times over it,
+    // since the mock paces the link they share however fast the runner.
+    wc.mock.data.lock().unwrap().upload_link = Some(900 * 1024);
     write_sized(&wc, 4 * leep_core::api::MAX_BLOB_UPLOAD_BATCH, 200);
     let err = ok(&wc.run(&["commit", "-m", "x"], &[SCALE]));
     assert!(
@@ -235,7 +237,7 @@ fn a_slow_uplink_narrows_to_one_batch_and_finishes() {
 #[test]
 fn an_uplink_too_slow_for_one_batch_falls_back_to_single_puts() {
     let wc = Wc::new(true);
-    // A batch alone takes 1.6 s against 0.75 s.
+    // A batch alone takes 1.6 s against 0.74 s.
     wc.mock.data.lock().unwrap().upload_link = Some(150 * 1024);
     write_sized(&wc, 4 * leep_core::api::MAX_BLOB_UPLOAD_BATCH, 200);
     let err = ok(&wc.run(&["commit", "-m", "x"], &[SCALE]));
@@ -248,7 +250,7 @@ fn an_uplink_too_slow_for_one_batch_falls_back_to_single_puts() {
     );
     assert!(
         !err.contains("smaller batches"),
-        "a 237 KiB batch skips that step: {err}"
+        "a 241 KiB batch skips that step: {err}"
     );
     let d = wc.mock.data.lock().unwrap();
     assert!(!d.puts.is_empty());
@@ -298,4 +300,35 @@ fn a_private_checkout_sends_no_batch() {
     let d = wc.mock.data.lock().unwrap();
     assert!(d.uploads.is_empty());
     assert!(d.puts.is_empty());
+}
+
+/// A batch that fails for good stops the others at their next request: one
+/// refused batch sending its 1,024 blobs one by one gives up once the other
+/// batch's answer fails the commit, instead of sending them all first.
+#[test]
+fn a_failed_batch_stops_the_single_puts_of_another() {
+    let wc = Wc::new(true);
+    {
+        let mut d = wc.mock.data.lock().unwrap();
+        d.upload_refuse_next = 1;
+        d.upload_short = true;
+        d.upload_delay = Some(std::time::Duration::from_millis(300));
+        d.put_delay = Some(std::time::Duration::from_millis(5));
+    }
+    wc.write_small(2 * 1024);
+    let out = wc.commit();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("refused a batch of blobs"), "{err}");
+    assert!(
+        err.contains("the server stored 1023 of the 1024 blobs of a batch"),
+        "{err}"
+    );
+    let d = wc.mock.data.lock().unwrap();
+    assert_eq!(d.uploads.len(), 2);
+    assert!(
+        d.puts.len() < 512,
+        "{} single PUTs after the failure",
+        d.puts.len()
+    );
 }

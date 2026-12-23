@@ -153,6 +153,11 @@ pub struct Data {
     pub link_free: Option<std::time::Instant>,
     /// Answer a batch with a stored count one short.
     pub upload_short: bool,
+    /// Refuse this many batch uploads more with a 413, at once, then take
+    /// them, so one batch goes to single PUTs while the others are in flight.
+    pub upload_refuse_next: usize,
+    /// Hold every single blob PUT this long before answering.
+    pub put_delay: Option<std::time::Duration>,
     /// The hashes of every batch upload received, refused ones included.
     pub uploads: Vec<Vec<Hash>>,
     /// `GET /v1/ready` requests answered.
@@ -493,6 +498,10 @@ async fn put_blob(
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad hash"))?;
     if Hash::of_blob(&body) != h {
         return Err(err(StatusCode::BAD_REQUEST, "hash mismatch"));
+    }
+    let delay = s.lock().unwrap().put_delay;
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
     }
     let mut d = s.lock().unwrap();
     if d.fail_puts_after.is_some_and(|n| d.puts.len() >= n) {
@@ -2002,6 +2011,14 @@ async fn blob_upload(
     let Some(body) = body else {
         return err(StatusCode::BAD_REQUEST, "body cut short").into_response();
     };
+    {
+        let mut d = s.lock().unwrap();
+        if d.upload_refuse_next > 0 {
+            d.upload_refuse_next -= 1;
+            d.uploads.push(Vec::new());
+            return (StatusCode::PAYLOAD_TOO_LARGE, "refused by proxy").into_response();
+        }
+    }
     let delay = s.lock().unwrap().upload_delay;
     if let Some(t) = delay {
         tokio::time::sleep(t).await;

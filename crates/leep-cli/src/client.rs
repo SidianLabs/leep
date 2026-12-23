@@ -1065,8 +1065,10 @@ impl Client {
 
     /// One `POST /v1/blobs/upload` (ADR 0134): `body` is a batch framed by
     /// [`leep_core::blob_batch::Encoder`]. Only for a server whose features
-    /// name [`FEATURE_BLOB_UPLOAD_BATCH`]. `timeout` bounds the whole
-    /// request, sized by the caller from the body. A refusal of the path
+    /// name [`FEATURE_BLOB_UPLOAD_BATCH`]. `timeout`, sized by the caller
+    /// from the body, bounds each attempt, not the call: [`Client::send`]
+    /// sends the batch again after a dropped connection or a 503 with a
+    /// stated pause, each time with a new `timeout`. A refusal of the path
     /// itself (a 413, or a 404, 405 or 411 that is not Leep's own answer,
     /// as a proxy gives) is [`BatchPut::Refused`], not an error: the caller
     /// sends the blobs one at a time instead.

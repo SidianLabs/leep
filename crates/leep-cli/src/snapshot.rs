@@ -196,9 +196,11 @@ fn plan_batches(blobs: &[(Hash, usize)], cap: usize) -> Vec<&[(Hash, usize)]> {
     out
 }
 
-/// The time one batch of `bytes` may take: the per-blob download rule
-/// (`materialize::blob_timeout`), 30 s plus the body at 32 KiB/s, capped at
-/// the client's 300 s. A full 8 MiB batch gets 286 s, so with
+/// The time one attempt at a batch of `bytes` may take: the per-blob
+/// download rule (`materialize::blob_timeout`), 30 s plus the body at
+/// 32 KiB/s, capped at the client's 300 s. A resend after a dropped
+/// connection or a 503 (`Client::put_blob_batch`) gets it again, so a
+/// batch as a whole can take longer. A full 8 MiB batch gets 286 s, so with
 /// [`BATCH_JOBS`] in flight an uplink under about 4 x 8 MiB / 286 s, about
 /// 115 KiB/s, times batches out; the upload then steps down
 /// ([`BATCH_STEPS`]) instead of failing. `LEEP_UPLOAD_BATCH_TIMEOUT_SCALE`
@@ -282,17 +284,28 @@ fn upload_batched(ctx: &Ctx, blobs: &[(Hash, usize)], puts: &Width) -> Result<()
             CliError::user(format!("blob {h} left the cache while committing; retry"))
         })
     };
-    let one_by_one = |batch: &[(Hash, usize)]| {
-        batch
-            .iter()
-            .try_for_each(|(h, _)| puts.send(|| ctx.client.put_blob(h, read(h)?)))
+    // Once a batch has failed for good, the others stop at their next
+    // request: the commit fails anyway, and up to 1,024 single PUTs each
+    // would only hold the error back. A stopped worker returns Ok, so the
+    // error reported is the failed batch's.
+    let one_by_one = |batch: &[(Hash, usize)], stop: &AtomicBool| -> Result<()> {
+        for (h, _) in batch {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            puts.send(|| ctx.client.put_blob(h, read(h)?))?;
+        }
+        Ok(())
     };
-    for_each_parallel(&batches, BATCH_JOBS, |batch| {
+    for_each_parallel_stoppable(&batches, BATCH_JOBS, |batch, stop| {
         let mut todo: Vec<&[(Hash, usize)]> = vec![batch];
         while let Some(part) = todo.pop() {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             let step = pace.now();
             let Some(&(_, cap)) = BATCH_STEPS.get(step) else {
-                one_by_one(part)?;
+                one_by_one(part, stop)?;
                 continue;
             };
             let bytes = batch_bytes(part);
@@ -322,7 +335,7 @@ fn upload_batched(ctx: &Ctx, blobs: &[(Hash, usize)], puts: &Width) -> Result<()
                              sending the rest one at a time"
                         );
                     });
-                    one_by_one(part)?;
+                    one_by_one(part, stop)?;
                 }
                 Err(e) if e.kind() == ErrorKind::Timeout => {
                     pace.timed_out(step, bytes, &width);

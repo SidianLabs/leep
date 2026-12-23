@@ -5414,9 +5414,9 @@ run per line, localhost):
 | Copies cached, `MALLOC_MMAP_THRESHOLD_=131072` | 511 MB | 581 MB | 573 MB | 597 MB |
 
 - About 600 MB of the 831 MB was request bodies kept by the cache. With
-  copies, the end of the batches is the 236 MB without a cache plus the
-  cache's 256 MiB (268 MB): 504 MB, as measured with a fixed `malloc`
-  threshold.
+  copies, the end of the batches should be the 236 MB without a cache
+  plus the cache's 256 MiB (268 MB), 504 MB; with a fixed `malloc`
+  threshold it measured 511 MB.
 - With glibc's defaults the same run ends the batches anywhere from
   508 to 724 MB. That is freed memory `malloc` has not given back, not
   memory anything holds: once an 8 MiB body is freed, glibc raises its

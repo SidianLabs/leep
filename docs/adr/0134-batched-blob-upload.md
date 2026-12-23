@@ -86,8 +86,9 @@ commit sends exactly what it did before: one PUT.
 
 Blobs up to 1 MiB go in batches of at most 1024 blobs and 8 MiB framed,
 four batches in flight; larger blobs, and everything for an older server,
-go as single PUTs. Each batch has a timeout of 30 s plus its size at
-32 KiB/s, at most 300 s (the per-blob download rule): a full batch has
+go as single PUTs. Each attempt at a batch has a timeout of 30 s plus its
+size at 32 KiB/s, at most 300 s (the per-blob download rule; a resend
+after a dropped connection or a 503 gets a new one): a full batch has
 286 s, so four full batches in flight time out on an uplink under about
 4 x 8 MiB / 286 s, 115 KiB/s (under 1 Mbit/s), where single PUTs of small
 files finished. A batch that times out therefore does not end the
@@ -97,6 +98,8 @@ flight, then one, then one of at most 1 MiB, then a PUT per blob for the
 rest, which finishes wherever single uploads did; a step that would send
 the same batch the same way is skipped, and only a batch sent at the
 current step moves it, so a burst of timeouts on one link is one step.
+Once a batch fails for good, the other workers stop at their next
+request instead of finishing their batches or single PUTs first.
 The client says so once per step ("a batch of blobs timed out (a slow
 link?); sending one batch at a time"). Each step down costs the timeout
 of the batch that failed, up to 286 s at the first.
@@ -106,9 +109,10 @@ connection or a 503 with `Retry-After` resends the batch. An answer whose
 `stored` is not the number of blobs sent fails the command, as does any
 other failure, 5xx included, as a failed PUT does.
 
-A 413, or a 404, 405 or 411 that carries no Leep error code (so a proxy
-or something else in between wrote it, not a Leep server), means the
-path or the size is refused on the way. The client says so once
+A 413, with or without a Leep error code (a server's own body limit
+answers 413 too), or a 404, 405 or 411 that carries no Leep error code
+(so a proxy or something else in between wrote it, not a Leep server),
+means the path or the size is refused on the way. The client says so once
 ("refused a batch of blobs (HTTP N); sending the rest one at a time"),
 does not send that batch again, and sends its blobs and every later
 batch's as single PUTs.

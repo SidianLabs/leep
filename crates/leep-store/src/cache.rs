@@ -22,32 +22,44 @@ pub struct CacheStats {
 /// cached as it is would keep the whole buffer alive while charged for the
 /// slice. `Bytes` cannot tell, so bytes from elsewhere are copied.
 #[derive(Clone)]
-pub(crate) struct Owned(Bytes);
+pub(crate) struct Owned {
+    data: Bytes,
+    /// The allocation `data` keeps alive, which is what an [`Lru`] charges.
+    kept: usize,
+}
 
 impl Owned {
     /// A copy of `data`, which may be part of a larger buffer.
     pub(crate) fn copy(data: &[u8]) -> Owned {
-        Owned(Bytes::copy_from_slice(data))
+        Owned {
+            data: Bytes::copy_from_slice(data),
+            kept: data.len(),
+        }
     }
 
     /// `data` without a copy: a vector owns only its allocation, trimmed
-    /// here when it is much larger than the contents.
+    /// here when it is much larger than the contents, and charged in full.
     pub(crate) fn from_vec(mut data: Vec<u8>) -> Owned {
         if data.capacity() - data.len() > data.len() / 8 + 64 {
             data.shrink_to_fit();
         }
-        Owned(Bytes::from(data))
+        let kept = data.capacity();
+        Owned {
+            data: Bytes::from(data),
+            kept,
+        }
     }
 
     pub(crate) fn bytes(&self) -> Bytes {
-        self.0.clone()
+        self.data.clone()
     }
 }
 
 /// Shared with the pack reader's cache of decoded objects.
 #[derive(Default)]
 pub(crate) struct Lru {
-    map: HashMap<Hash, (Bytes, u64)>,
+    /// The bytes, their last use and what they are charged.
+    map: HashMap<Hash, (Bytes, u64, usize)>,
     order: BTreeMap<u64, Hash>,
     tick: u64,
     bytes: usize,
@@ -59,7 +71,7 @@ impl Lru {
     }
 
     pub(crate) fn get(&mut self, hash: &Hash) -> Option<Bytes> {
-        let (data, old) = self.map.get_mut(hash)?;
+        let (data, old, _) = self.map.get_mut(hash)?;
         self.order.remove(old);
         self.tick += 1;
         *old = self.tick;
@@ -68,8 +80,8 @@ impl Lru {
     }
 
     pub(crate) fn insert(&mut self, hash: Hash, data: Owned, capacity: usize) {
-        let Owned(data) = data;
-        if data.len() > capacity {
+        let Owned { data, kept } = data;
+        if kept > capacity {
             return;
         }
         if self.map.contains_key(&hash) {
@@ -77,16 +89,16 @@ impl Lru {
             return;
         }
         self.tick += 1;
-        self.bytes += data.len();
+        self.bytes += kept;
         self.order.insert(self.tick, hash);
-        self.map.insert(hash, (data, self.tick));
+        self.map.insert(hash, (data, self.tick, kept));
         self.evict_over(capacity);
     }
 
     pub(crate) fn remove(&mut self, hash: &Hash) {
-        if let Some((d, tick)) = self.map.remove(hash) {
+        if let Some((_, tick, kept)) = self.map.remove(hash) {
             self.order.remove(&tick);
-            self.bytes -= d.len();
+            self.bytes -= kept;
         }
     }
 
@@ -95,8 +107,8 @@ impl Lru {
             let Some((_, victim)) = self.order.pop_first() else {
                 break;
             };
-            if let Some((d, _)) = self.map.remove(&victim) {
-                self.bytes -= d.len();
+            if let Some((_, _, kept)) = self.map.remove(&victim) {
+                self.bytes -= kept;
             }
         }
     }
@@ -128,8 +140,6 @@ impl<S: BlobStore> CachedBlobStore<S> {
         &self.inner
     }
 
-    /// Mirror occupancy into the gauges. Called with the lock held so the
-    /// two values are consistent. Hits and misses are counted at the source.
     /// A copy of `data` to cache, or `None` when it would not be cached
     /// (too large): made before taking the lock, which a copy of up to the
     /// capacity should not hold.
@@ -145,6 +155,8 @@ impl<S: BlobStore> CachedBlobStore<S> {
         }
     }
 
+    /// Mirror occupancy into the gauges. Called with the lock held so the
+    /// two values are consistent. Hits and misses are counted at the source.
     fn publish(lru: &Lru) {
         metrics::gauge!("leep_blob_cache_entries").set(lru.map.len() as f64);
         metrics::gauge!("leep_blob_cache_bytes").set(lru.bytes as f64);
@@ -339,6 +351,26 @@ mod tests {
     async fn passes_contract() {
         check_blob_store_contract(&CachedBlobStore::new(MemoryBlobStore::new(), 1024)).await;
         check_blob_store_contract(&CachedBlobStore::new(MemoryBlobStore::new(), 0)).await;
+    }
+
+    /// A vector's spare capacity, kept when too small to trim, is charged.
+    #[test]
+    fn a_vector_is_charged_its_allocation() {
+        let mut v = Vec::with_capacity(1000);
+        v.resize(900, 7u8);
+        let cap = v.capacity();
+        assert!(cap >= 1000);
+        let mut lru = Lru::default();
+        lru.insert(Hash::of_blob(&v), Owned::from_vec(v), 1 << 20);
+        assert_eq!(lru.bytes(), cap);
+        // One much larger than its contents is trimmed first.
+        let mut v = Vec::with_capacity(4096);
+        v.resize(100, 7u8);
+        let mut lru = Lru::default();
+        lru.insert(Hash::of_blob(&v), Owned::from_vec(v), 1 << 20);
+        assert!(lru.bytes() < 4096, "{}", lru.bytes());
+        lru.remove(&Hash::of_blob(&[7u8; 100]));
+        assert_eq!(lru.bytes(), 0);
     }
 
     #[tokio::test]
