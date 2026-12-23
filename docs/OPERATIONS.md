@@ -1734,8 +1734,8 @@ Once the schema is current it also prints whether each write guard is set
    2 and 3 mandatory in a deployment. With one server, the service is down
    from the old server's stop to the new one's `GET /v1/ready`: under a
    second in a rehearsal on 22,000 changesets. Once a migration that older
-   servers refuse has run (13, below), an old server that stops cannot start
-   again, so stop each one only to start its replacement.
+   servers refuse has run (12 or 13, below), an old server that stops cannot
+   start again, so stop each one only to start its replacement.
 5. Once every server runs a version with the review index (ADR 0128), run
    `leep-server index-reviews` once. From then on older servers are locked out
    until `index-reviews --undo` has run with this version, so keep it
@@ -2036,12 +2036,14 @@ and its index and touches no existing table; v11 servers never read it.
 Migration 13 changes no column. It builds one index on `notes`
 (`notes_planned`, not concurrently: note writes wait for the build), and
 it exists so that a server from before it refuses the database, which may
-then hold note anchors such a server cannot read (`database schema v13 is
-newer than this server (max v11); upgrade the server`). Both may run
-beside v11 servers, which go on landing, reviewing and writing notes, but
-an old server that stops cannot start again on the migrated database. The
-way back is restoring the backup of step 1 with the old binary
-([Restoring](#restoring)).
+then hold note anchors such a server cannot read. A server refuses any
+database whose newest migration is above its own, so a v11 server already
+refuses after migration 12 (`database schema v12 is newer than this server
+(max v11); upgrade the server`, and v13 after 13). Both may run beside v11
+servers, which go on landing, reviewing and writing notes, since a running
+server does not check again, but an old server that stops cannot start
+again on the migrated database. The way back is restoring the backup of
+step 1 with the old binary ([Restoring](#restoring)).
 
 **Open review requests per requester** are capped at 100
 (`MAX_OPEN_REQUESTS`, a constant): one more is refused with 400 and code
@@ -2134,11 +2136,14 @@ leep-server upgrade-index --yes --drop-retired --old-servers-stopped   # then dr
 - `--yes` derives the missing rows exactly as `repair rederive --missing
   --jobs N` does: from each ref's head, parents first, `--jobs` at a time,
   with rows, rate and an ETA every ten seconds. Stop it at any point and run
-  it again: it continues. When it takes the index lease from a server's
-  warmer it first waits 60 s for that holder's writes. A run that dies
-  (killed, or its host lost) leaves its lease held for about 20 s, and a
-  run started meanwhile refuses with `the <kind> index lease is held by
-  upgrade-index-...`: wait, then run it again. If the counts show rows missing behind stored ones
+  it again: it continues. When the index lease it takes has had a holder
+  before, a server's warmer or an earlier run, finished or killed, it first
+  waits `--index-fence` (60 s by default) for that holder's writes. A run
+  that dies (killed, or its host lost) stops renewing its lease, which
+  another process may take 6 s after the last renewal (renewals come every
+  3 s). A run started meanwhile refuses with `the <kind> index lease is
+  held by upgrade-index-...`: run it again a few seconds later; once it has
+  the lease it waits the fence again before it derives. If the counts show rows missing behind stored ones
   (a `repair drop` of a current kind that was stopped), it checks every
   reachable changeset and fills those too. It refuses to start when the free
   space is known to be smaller than its estimate (`--skip-space-check`).
