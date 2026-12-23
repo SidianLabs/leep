@@ -7,12 +7,13 @@ use std::path::{Path, PathBuf};
 
 use clap::Args;
 
-use super::init::{head_of, make, Made};
+use super::init::{head_of, make_in, Made};
 use super::print_json;
 use crate::cache::Cache;
 use crate::client::Client;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::fmt::{plural, short};
+use crate::state::WorkCopy;
 use leep_core::{outln, ChangesetId};
 
 /// The ref a clone checks out when none is given. A server has no default
@@ -57,7 +58,7 @@ pub fn run(args: &CloneArgs, token: Option<String>, cache: Cache, json: bool) ->
     // ref leaves the disk as it was.
     let (target_ref, head) = pick_ref(&client, args.target_ref.as_deref())?;
     let fill = |into: &Path| {
-        make(
+        make_in(
             client,
             &server,
             &target_ref,
@@ -67,15 +68,28 @@ pub fn run(args: &CloneArgs, token: Option<String>, cache: Cache, json: bool) ->
             cache.clone(),
             json,
             head,
+            false,
         )
     };
     let (base, written, root) = if existed {
-        let Made { ctx, base, written } = fill(&dir)?;
-        (base, written, ctx.wc.root.clone())
+        clone_into_empty(&dir, fill)?
     } else {
         clone_new(&dir, fill)?
     };
+    // Only the finished clone is a known working copy (`leep cache status`).
     cache.register(&root);
+    let outer = root
+        .parent()
+        .and_then(|p| WorkCopy::discover(p).ok())
+        .map(|w| w.root);
+    if let Some(outer) = &outer {
+        eprintln!(
+            "warning: {} is inside the working copy {}: `leep status` there lists the \
+             clone's files as new, and `leep commit` there would record them",
+            root.display(),
+            outer.display()
+        );
+    }
     if json {
         print_json(&serde_json::json!({
             "dir": root,
@@ -84,6 +98,7 @@ pub fn run(args: &CloneArgs, token: Option<String>, cache: Cache, json: bool) ->
             "base": base,
             "written": written,
             "prefixes": args.prefixes,
+            "inside_working_copy": outer,
         }))?;
         return Ok(0);
     }
@@ -169,8 +184,8 @@ pub(crate) fn repo_name(server: &str) -> Result<String> {
     let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("");
     let name = name.strip_suffix(".git").unwrap_or(name);
     let usable = !name.is_empty()
-        && name != "."
-        && name != ".."
+        && !name.ends_with('.')
+        && !windows_reserved(name)
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'));
@@ -183,6 +198,17 @@ pub(crate) fn repo_name(server: &str) -> Result<String> {
         )
         .with_hint("name the folder: `leep clone URL DIR`"))
     }
+}
+
+/// A name Windows keeps for a device (`CON`, `NUL`, `COM1`), with or
+/// without an extension: a folder of that name cannot be made there.
+fn windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0')
 }
 
 /// Whether `dir` exists (and is empty). A folder with anything in it, or a
@@ -198,6 +224,17 @@ fn check_dir(dir: &Path) -> Result<bool> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
+    }
+    if fs::symlink_metadata(dir.join(INCOMPLETE)).is_ok() {
+        return Err(CliError::user(format!(
+            "{} holds a clone that was interrupted; leep clone left it as it is",
+            dir.display()
+        ))
+        .with_hint(format!(
+            "the folder was empty when that clone began, and `{INCOMPLETE}` in it marks the \
+             clone as unfinished. Unless a clone is still running there, delete the folder \
+             and run `leep clone URL DIR` again"
+        )));
     }
     if fs::read_dir(dir)?.next().is_some() {
         return Err(CliError::user(format!(
@@ -251,10 +288,52 @@ fn pick_ref(client: &Client, given: Option<&str>) -> Result<(String, Option<Chan
     )
 }
 
+/// Marks an existing empty folder a clone is filling, from before the
+/// clone writes anything there until it is complete, so a clone killed
+/// part way is recognised by the next one instead of read as user files.
+pub const INCOMPLETE: &str = ".leep-clone-incomplete";
+
+/// Fill `dir`, an existing empty folder, with `fill`. Built in place, not
+/// staged: the folder may be the shell's current directory or a mount
+/// point, so it is never removed or replaced. A failure removes what the
+/// clone wrote, leaving it empty; a kill leaves [`INCOMPLETE`].
+fn clone_into_empty(
+    dir: &Path,
+    fill: impl FnOnce(&Path) -> Result<Made>,
+) -> Result<(Option<ChangesetId>, usize, PathBuf)> {
+    let marker = dir.join(INCOMPLETE);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(
+                b"A `leep clone` into this folder began and has not finished. Unless one is \
+                  still running, delete the folder and clone again.\n",
+            )
+        })?;
+    match fill(dir) {
+        Ok(Made { ctx, base, written }) => {
+            let root = ctx.wc.root.clone();
+            drop(ctx);
+            fs::remove_file(&marker)?;
+            Ok((base, written, root))
+        }
+        Err(e) => {
+            // `make` removed what it wrote and its `.leep`.
+            let _ = fs::remove_file(&marker);
+            Err(e)
+        }
+    }
+}
+
 /// Make the new folder `dir` with `fill`, working in a hidden folder beside
-/// it that becomes `dir` only once complete: a failed or interrupted clone
-/// never leaves a half-made `dir`, so running it again works. Parent folders
-/// it had to make are removed again on failure.
+/// it that becomes `dir` only once complete: a failed clone never leaves a
+/// half-made `dir`, so running it again works, and a killed one leaves only
+/// the hidden folder. The staging folder is one this run created (never
+/// one already there), and only folders this run created are removed:
+/// the staging folder, and the parents it had to make.
 fn clone_new(
     dir: &Path,
     fill: impl FnOnce(&Path) -> Result<Made>,
@@ -272,13 +351,22 @@ fn clone_new(
         _ => PathBuf::from("."),
     };
     let made_parents = missing_ancestors(&parent);
-    fs::create_dir_all(&parent)?;
-    let stage = parent.join(format!(".{name}.leep-clone-{}", std::process::id()));
-    let undo = |stage: &Path| {
-        let _ = fs::remove_dir_all(stage);
+    let undo_parents = || {
         for p in &made_parents {
             let _ = fs::remove_dir(p);
         }
+    };
+    fs::create_dir_all(&parent)?;
+    let stage = match make_stage(&parent, name) {
+        Ok(s) => s,
+        Err(e) => {
+            undo_parents();
+            return Err(e);
+        }
+    };
+    let undo = |stage: &Path| {
+        let _ = fs::remove_dir_all(stage);
+        undo_parents();
     };
     let made = match fill(&stage) {
         Ok(m) => m,
@@ -288,17 +376,42 @@ fn clone_new(
         }
     };
     let Made { ctx, base, written } = made;
-    let stage_root = ctx.wc.root.clone();
     // Nothing of the working copy is open while its folder moves.
     drop(ctx);
-    if let Err(e) = fs::rename(&stage_root, dir) {
-        undo(&stage_root);
+    if let Err(e) = fs::rename(&stage, dir) {
+        undo(&stage);
         return Err(CliError::user(format!(
             "could not move the clone into {}: {e}; nothing was made",
             dir.display()
         )));
     }
     Ok((base, written, crate::paths::canonical(dir)?))
+}
+
+/// Create a staging folder for `name` in `parent` that did not exist
+/// before: `create_dir` fails on any existing entry (a folder left by a
+/// killed clone whose process id came round again, or anything a user
+/// put there), and the next name is tried.
+fn make_stage(parent: &Path, name: &str) -> Result<PathBuf> {
+    const TRIES: u32 = 1000;
+    let pid = std::process::id();
+    for n in 0..TRIES {
+        let stage = parent.join(stage_name(name, pid, n));
+        match fs::create_dir(&stage) {
+            Ok(()) => return Ok(stage),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(CliError::user(format!(
+        "could not make a staging folder for {name} in {}: {TRIES} names were taken",
+        parent.display()
+    ))
+    .with_hint("remove the `.NAME.leep-clone-*` folders left there by clones that were killed"))
+}
+
+fn stage_name(name: &str, pid: u32, n: u32) -> String {
+    format!(".{name}.leep-clone-{pid}-{n}")
 }
 
 /// The ancestors of `dir` that do not exist, deepest first.
@@ -358,6 +471,8 @@ mod tests {
         assert_eq!(repo_name("https://leep.example.com/acme").unwrap(), "acme");
         assert_eq!(repo_name("https://h/org/web-app/").unwrap(), "web-app");
         assert_eq!(repo_name("http://h:8080/x/tools.git").unwrap(), "tools");
+        assert_eq!(repo_name("https://h/console").unwrap(), "console");
+        assert_eq!(repo_name("https://h/com0").unwrap(), "com0");
         for no_name in [
             "http://127.0.0.1:8080",
             "https://h/",
@@ -389,6 +504,39 @@ mod tests {
         assert_eq!(server_url(" https://h/repo/ ").unwrap(), "https://h/repo");
         assert!(server_url("ssh://h/repo").is_err());
         assert!(server_url("h/repo").is_err());
+    }
+
+    /// Whatever already sits at a staging name, a file or a folder with
+    /// files, is skipped and left as it was, also when the clone fails.
+    #[test]
+    fn a_staging_name_already_taken_is_never_used_or_removed() {
+        let here = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let file = here.path().join(stage_name("wc", pid, 0));
+        fs::write(&file, "mine\n").unwrap();
+        let folder = here.path().join(stage_name("wc", pid, 1));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("keep.txt"), "keep\n").unwrap();
+        let mut used = None;
+        let e = clone_new(&here.path().join("wc"), |stage| {
+            used = Some(stage.to_path_buf());
+            assert!(stage.is_dir() && fs::read_dir(stage).unwrap().next().is_none());
+            Err(CliError::user("the server went away"))
+        })
+        .unwrap_err();
+        assert_eq!(e.message(), "the server went away");
+        assert_eq!(used, Some(here.path().join(stage_name("wc", pid, 2))));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mine\n");
+        assert_eq!(
+            fs::read_to_string(folder.join("keep.txt")).unwrap(),
+            "keep\n"
+        );
+        let mut left: Vec<_> = fs::read_dir(here.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left.len(), 2, "only what was there before: {left:?}");
     }
 
     #[test]

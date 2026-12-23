@@ -386,3 +386,115 @@ fn clone_is_a_command_and_in_the_completions() {
     let script = leep.ok(here.path(), &["completions", "bash"]);
     assert!(script.contains("clone"), "no clone in the bash completions");
 }
+
+fn known_working_copies(leep: &Leep, here: &Path) -> Vec<(String, String)> {
+    let out = leep.ok(here, &["--json", "cache", "status"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    v["working_copies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| {
+            (
+                w["root"].as_str().unwrap().to_string(),
+                w["status"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// The blob cache knows the finished clone, never its staging folder, and
+/// nothing of a clone that failed.
+#[test]
+fn the_cache_knows_each_finished_clone_once() {
+    let leep = Leep::new();
+    let mock = seeded();
+    let here = tempfile::tempdir().unwrap();
+    leep.ok(here.path(), &["clone", &mock.url, "wc"]);
+    let wc = fs::canonicalize(here.path().join("wc")).unwrap();
+    let one = vec![(wc.to_str().unwrap().to_string(), "present".to_string())];
+    assert_eq!(known_working_copies(&leep, here.path()), one);
+
+    // A file the cache does not hold yet, which the server garbles.
+    let main = *mock.data.lock().unwrap().refs.get("main").unwrap();
+    mock.seed(Some(main), &[("new.rs", "new\n", FileKind::Regular)], &[]);
+    let bad = Hash::of_blob(b"new\n");
+    mock.data.lock().unwrap().corrupt.insert(bad);
+    assert!(!leep
+        .run(here.path(), &["clone", &mock.url, "new"])
+        .status
+        .success());
+    fs::create_dir(here.path().join("empty")).unwrap();
+    assert!(!leep
+        .run(here.path(), &["clone", &mock.url, "empty"])
+        .status
+        .success());
+    assert_eq!(known_working_copies(&leep, here.path()), one);
+
+    mock.data.lock().unwrap().corrupt.remove(&bad);
+    leep.ok(here.path(), &["clone", &mock.url, "empty"]);
+    assert_eq!(known_working_copies(&leep, here.path()).len(), 2);
+    assert!(!here.path().join("empty/.leep-clone-incomplete").exists());
+}
+
+/// A clone killed while filling an existing empty folder leaves its marker;
+/// the next clone names it as an interrupted clone and touches nothing.
+#[test]
+fn an_interrupted_clone_into_an_empty_folder_is_recognised() {
+    let leep = Leep::new();
+    let mock = seeded();
+    let here = tempfile::tempdir().unwrap();
+    let dir = here.path().join("half");
+    fs::create_dir_all(dir.join(".leep")).unwrap();
+    fs::write(dir.join(".leep-clone-incomplete"), "").unwrap();
+    fs::write(dir.join("README.md"), "hi\n").unwrap();
+    let before = listing(here.path());
+    let out = leep.run(here.path(), &["clone", &mock.url, "half"]);
+    assert_eq!(out.status.code(), Some(1));
+    let err = text(&out.stderr);
+    assert!(err.contains("holds a clone that was interrupted"), "{err}");
+    assert!(err.contains("delete the folder"), "{err}");
+    assert_eq!(listing(here.path()), before);
+}
+
+/// A clone inside another working copy is not refused, but the parent
+/// would take its files for new ones, so the clone says so.
+#[test]
+fn a_clone_inside_a_working_copy_warns_that_the_parent_sees_its_files() {
+    let leep = Leep::new();
+    let mock = seeded();
+    let other = Mock::start();
+    let outer = tempfile::tempdir().unwrap();
+    leep.ok(outer.path(), &["--server", &other.url, "init", "."]);
+    let out = leep.run(outer.path(), &["--json", "clone", &mock.url, "sub"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let root = fs::canonicalize(outer.path()).unwrap();
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("warning: ") && err.contains(&format!("working copy {}", root.display())),
+        "{err}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["inside_working_copy"], root.to_str().unwrap());
+    // What the warning says: the parent lists the clone's files as new.
+    let st: serde_json::Value =
+        serde_json::from_str(&leep.ok(outer.path(), &["--json", "status"])).unwrap();
+    let paths: Vec<&str> = st["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["path"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&"sub/src/lib.rs"), "{paths:?}");
+    assert!(
+        !paths.iter().any(|p| p.starts_with("sub/.leep")),
+        "{paths:?}"
+    );
+
+    // Outside any working copy: no warning, and null in --json.
+    let here = tempfile::tempdir().unwrap();
+    let out = leep.run(here.path(), &["--json", "clone", &mock.url, "wc"]);
+    assert!(!text(&out.stderr).contains("warning"));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["inside_working_copy"], serde_json::Value::Null);
+}

@@ -33,7 +33,8 @@ Global options, accepted by every command and listed only in `leep --help`:
 `leep clone URL [DIR]` makes a working copy of the repository at `URL` (the
 URL you would give `--server`) in a new folder: `DIR`, else the last part of
 the URL's path (`https://leep.example.com/acme` makes `acme`; a URL with no
-path needs `DIR`). It runs `leep init`'s code: every file at the ref, or
+path, or whose last part is no plain folder name, such as `con`, `NUL`,
+`COM1` or one ending in a dot, needs `DIR`). It runs `leep init`'s code: every file at the ref, or
 under each `--prefix PATH`, is downloaded into the folder and the blob
 cache, with the same batching, checks and retries. **History is not
 copied.** It stays on the server, which `log`, `show`, `cat`, `blame`,
@@ -50,11 +51,24 @@ list).
   `main`.
 - `DIR` must not exist or be empty. Anything else (a file, a folder with
   even a hidden file in it) exits 1 and is left untouched; `leep init` makes
-  a working copy of a folder that has files. A new `DIR` is built beside it
-  as `.DIR.leep-clone-PID` and renamed into place when complete, so a failed
-  clone (exit 3 for a lost server) leaves no `DIR` and no parent folders it
-  made; a clone killed outright can leave only that hidden folder. A clone
-  into an existing empty `DIR` that fails leaves it empty.
+  a working copy of a folder that has files.
+- A new `DIR` is built beside it in a staging folder
+  `.DIR.leep-clone-PID-N` that the clone creates itself (a name already
+  taken, by anything, is skipped and never touched) and renamed into place
+  when complete. A failed clone (exit 3 for a lost server) removes the
+  staging folder and any parent folders it made, and leaves no `DIR`; a
+  clone killed outright can leave only the hidden staging folder, which is
+  safe to delete.
+- An existing empty `DIR` is filled in place (it may be the shell's current
+  directory, so it is never replaced). A failed clone leaves it empty. A
+  clone killed part way leaves `.leep-clone-incomplete` in it, and the next
+  `leep clone` into it exits 1 naming it as an interrupted clone: delete the
+  folder and clone again.
+- Only the finished clone is added to the blob cache's known working copies
+  (`leep cache status`); a failed one adds nothing.
+- A clone inside another working copy works, with a warning naming that
+  working copy: its `leep status` lists the clone's files as new, and
+  `leep commit` there would record them.
 - The token comes from `--token`, `LEEP_TOKEN` or `leep auth login`, as for
   any command, and is never written to disk: unlike `leep init --token`,
   not even an explicit `--token` is saved in `.leep/config.json`. A URL with
@@ -66,7 +80,9 @@ list).
   (use `--prefix`), `--recurse-submodules`, `--origin`, and `--reference`
   and the other local-copy options.
 - `--json` prints `{"dir", "server", "target_ref", "base", "written",
-  "prefixes"}`; `base` is `null` for an empty repository.
+  "prefixes", "inside_working_copy"}`; `base` is `null` for an empty
+  repository, and `inside_working_copy` is the enclosing working copy's root
+  or `null`.
 
 ## Installing and upgrading
 

@@ -110,6 +110,36 @@ pub(crate) fn make(
     json: bool,
     head: Option<ChangesetId>,
 ) -> Result<Made> {
+    make_in(
+        client,
+        server,
+        target_ref,
+        prefixes,
+        dir,
+        stored_token,
+        cache,
+        json,
+        head,
+        true,
+    )
+}
+
+/// [`make`], registering `dir` in the blob cache's known working copies
+/// only when `register` is set: a clone built in a staging folder
+/// registers the folder it is renamed to instead, once it is complete.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_in(
+    client: Client,
+    server: &str,
+    target_ref: &str,
+    prefixes: &[String],
+    dir: &Path,
+    stored_token: Option<String>,
+    cache: Cache,
+    json: bool,
+    head: Option<ChangesetId>,
+    register: bool,
+) -> Result<Made> {
     let prefixes = prefixes
         .iter()
         .map(|p| normalize_prefix(p))
@@ -128,7 +158,9 @@ pub(crate) fn make(
             land: Default::default(),
         },
     )?;
-    cache.register(&root);
+    if register {
+        cache.register(&root);
+    }
     let mut ctx = Ctx {
         wc,
         client,

@@ -113,8 +113,8 @@ leep clone "$LEEP_SERVER" ~/work --ref main --prefix docs --prefix crates/leep-c
 `leep clone URL DIR` is `leep init` into a new or empty `DIR`: the same
 download, checks and retries. It takes the token from `LEEP_TOKEN` and
 never writes it into the working copy, and refuses a URL with a user name
-or password in it. A failed or interrupted clone leaves no `DIR` behind, so
-the same command can simply run again. Without the server, only `status`,
+or password in it. A failed clone leaves no `DIR` behind (an existing
+empty one stays empty), so the same command can simply run again. Without the server, only `status`,
 `diff` of uncommitted changes and `restore` work; `commit`, `land`, `log`
 and the rest exit 3.
 
