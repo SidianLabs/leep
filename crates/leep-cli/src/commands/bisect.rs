@@ -460,9 +460,31 @@ fn run_cmd(ctx: &mut Ctx, args: &RunArgs) -> Result<i32> {
             // stdout holds exactly one JSON document.
             cmd.stdout(Stdio::from(std::io::stderr()));
         }
-        let status = cmd
-            .status()
+        // Without the working copy lock, so the command can run `leep`
+        // here; whatever it changed is checked for when it is back.
+        let before = leep_files(&ctx.wc.root);
+        let (status, again) = crate::wc_lock::unlocked(|| cmd.status());
+        let status = status
             .map_err(|e| CliError::user(format!("bisect run failed: cannot run {shown}: {e}")))?;
+        again.map_err(|e| {
+            CliError::conflict(format!(
+                "bisect run stopped: {shown} ran, but the working copy could not be \
+                 locked again, so {} was not marked: {}",
+                crate::fmt::short(current),
+                e.message()
+            ))
+        })?;
+        if leep_files(&ctx.wc.root) != before {
+            return Err(CliError::conflict(format!(
+                "bisect run stopped: the working copy's state changed while {shown} ran \
+                 (a leep command that writes ran in it), so {} was not marked",
+                crate::fmt::short(current)
+            ))
+            .with_hint(
+                "check what changed with `leep status` and `leep bisect log`; mark it by hand \
+                 with `leep bisect good` or `bad`, or run `leep bisect run` again",
+            ));
+        }
         let Some(exit_code) = status.code() else {
             return Err(CliError::user(format!(
                 "bisect run failed: {shown} was killed by a signal"
@@ -502,4 +524,15 @@ fn run_cmd(ctx: &mut Ctx, args: &RunArgs) -> Result<i32> {
         }
         return Ok(code(&out));
     }
+}
+
+/// The bytes of the files `bisect run` works from: the state, the config
+/// and the bisect's own. Saves go through a rename, so equal bytes mean
+/// nothing wrote them.
+fn leep_files(root: &std::path::Path) -> Vec<Option<Vec<u8>>> {
+    let dir = root.join(crate::state::DIR);
+    ["state.json", "config.json", "bisect.json"]
+        .iter()
+        .map(|f| std::fs::read(dir.join(f)).ok())
+        .collect()
 }
