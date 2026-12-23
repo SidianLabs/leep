@@ -121,3 +121,26 @@ land bench.
   say which call grew.
 - **Budgets with slack instead of exact lines.** The flows are
   deterministic, so slack would only let small regressions pile up.
+
+## Amendment: the ratio bench judges agreement, and shows pool peaks only
+Date: 2026-12-23
+
+On 46 attempts of the perf job on `main` (19 to 23 December 2026), 4
+failed with no real slowdown. Each p99 failure was one outlying B run that
+a ratio of means let through, and the pool-peak failure was a peak that
+takes every value up to the pool's size between runs of one build. The
+first run of the four was the slowest in about half of the readings. So
+the bench now:
+
+- runs a warm-up of the base first, shown and not judged;
+- fails a p99 only when both B runs exceed 1.5 times the slower A run, with
+  no inconclusive verdict;
+- shows the two pool peaks without judging them;
+- judges work per land more tightly: statements per land 1.15x (land pool
+  still 1.3x), write bytes 1.1x, database bytes 1.15x;
+- fails on a reading that some runs of one side lack, or that B lacks,
+  where it used to skip it, and stops when a server dies during a run.
+
+The decision above stands: budgets are the primary guard, and the bench is
+for collapses and for costs only Postgres shows. PERFORMANCE.md, "Ratio
+bench in CI", gives what the new limits catch on those attempts.
