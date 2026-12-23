@@ -508,3 +508,43 @@ async fn a_change_replayed_twice_is_not_landed_again() {
         assert_eq!(on_main(&r, landed, m).await, 1, "{m} on main once");
     }
 }
+
+/// The git mirror's replay leaves members out by the land's rule: the ref
+/// holds a pick of `a`, made on a base without it, and git gained `a`
+/// itself. Replayed onto git's side, the pick is left out and the member
+/// above it replays, so `a`'s change is there once.
+#[tokio::test]
+async fn a_pick_of_a_changeset_git_gained_is_left_out_of_the_replay() {
+    let r = repo();
+    let base = commit(&r, &[], &[("f", Some("1\n"))], "base").await;
+    r.land(base, "main").await.unwrap();
+    let t1 = commit(&r, &[base], &[("t1", Some("t1\n"))], "t1").await;
+    let a = commit(&r, &[t1], &[("f", Some("A\n"))], "a").await;
+    let leep_core::api::RebaseResponse::Rebased { id: c } = r.rebase(a, base).await.unwrap() else {
+        panic!("a copy")
+    };
+    assert_ne!(c, a);
+    let x = commit(&r, &[c], &[("x", Some("x\n"))], "x").await;
+    r.land(x, "main").await.unwrap();
+    let RebaseOntoResponse::Moved { head, rebased } = r
+        .rebase_onto("main", a, base, Some("mirror"), None)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a move")
+    };
+    assert_eq!(
+        rebased.iter().map(|p| p.0).collect::<Vec<_>>(),
+        vec![x],
+        "only the member above the pick replays"
+    );
+    assert_eq!(
+        crate::tests::text(&r, head, "f").await.as_deref(),
+        Some("A\n")
+    );
+    assert_eq!(
+        crate::tests::text(&r, head, "x").await.as_deref(),
+        Some("x\n")
+    );
+    assert_eq!(r.get_changeset(head).await.unwrap().parents, vec![a]);
+}

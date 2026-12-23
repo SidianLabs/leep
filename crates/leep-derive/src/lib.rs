@@ -39,6 +39,7 @@ pub mod integrity;
 mod land;
 pub mod land_coord;
 mod land_fast;
+mod land_parent_scan;
 pub mod land_priority;
 mod land_stage;
 mod landed_copies;
@@ -91,6 +92,8 @@ mod deep_blame_tests;
 #[cfg(test)]
 mod derive_walk_tests;
 #[cfg(test)]
+mod empty_copy_tests;
+#[cfg(test)]
 mod events_tests;
 #[cfg(test)]
 mod fault_tests;
@@ -127,7 +130,11 @@ mod notices_tests;
 #[cfg(test)]
 mod page_tests;
 #[cfg(test)]
+mod parent_scan_tests;
+#[cfg(test)]
 mod path_page_tests;
+#[cfg(test)]
+mod reapplied_tests;
 #[cfg(test)]
 mod rebase_onto_tests;
 #[cfg(test)]
