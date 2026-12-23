@@ -2303,8 +2303,9 @@ its ref's queue, its own included: `503`, code `unavailable`, the usual
 - Only the server that batches the ref's lands refuses: the land lease
   holder under `--land-coordination on`. A follower relays the leader's
   `503` with its `Retry-After` and `Leep-Refused`.
-- `leep land` sends the land again after `Retry-After` plus up to 50%
-  jitter, under the same land id, until it has waited 60 s in all.
+- `leep land` sends the land again after `Retry-After` (at least 100 ms, so
+  a `Retry-After: 0` does not resend at once) plus up to 50% jitter, under
+  the same land id, until it has waited 60 s in all.
   The MCP server returns a retryable tool error with `retry_after` instead
   of waiting. Older clients report the `503` as a server error; they resend
   a keyed land after it as after any `5xx`, and never resend an unkeyed one.

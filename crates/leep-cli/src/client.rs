@@ -100,6 +100,11 @@ pub struct Client {
     busy_noted: Arc<std::sync::atomic::AtomicBool>,
     /// [`ADMISSION_WAIT`], shorter in tests.
     admission_wait: Duration,
+    /// In unit tests, where set: the pauses before retries, recorded
+    /// instead of slept, so a test of a wait or a budget does not depend on
+    /// how fast the machine runs.
+    #[cfg(test)]
+    pauses: Option<Arc<Mutex<Vec<Duration>>>>,
     /// The agent session sent as `Leep-Session` on every request (ADR
     /// 0095), so the server hears from the session; shared by clones.
     session: Arc<Mutex<Option<String>>>,
@@ -530,6 +535,8 @@ impl Client {
             busy_notes: false,
             busy_noted: Arc::default(),
             admission_wait: ADMISSION_WAIT,
+            #[cfg(test)]
+            pauses: None,
             session: Arc::default(),
             notices: Arc::default(),
             focus: Arc::default(),
@@ -651,7 +658,7 @@ impl Client {
                         e.message(),
                         wait.as_secs_f64().ceil()
                     );
-                    std::thread::sleep(wait);
+                    self.pause(wait);
                 }
                 r => return r,
             }
@@ -881,7 +888,7 @@ impl Client {
             self.heard(&r);
             let resp = match (r, spare.as_ref()) {
                 (Err(e), Some(_)) if drops < DROPPED_RESENDS && dropped(&e) => {
-                    std::thread::sleep(jittered(DROPPED_PAUSE * 2u32.pow(drops)));
+                    self.pause(jittered(DROPPED_PAUSE * 2u32.pow(drops)));
                     drops += 1;
                     current = spare.expect("matched above");
                     continue;
@@ -902,7 +909,7 @@ impl Client {
                         .map(|w| jittered(w).min(MAX_RETRY_WAIT)),
                 ) {
                     self.note_busy_read(&resp, wait);
-                    std::thread::sleep(wait);
+                    self.pause(wait);
                     attempt += 1;
                     current = next;
                     continue;
@@ -924,7 +931,7 @@ impl Client {
                         .map(|w| jittered(w).min(MAX_RETRY_WAIT)),
                 ) {
                     self.note_busy_read(&resp, wait);
-                    std::thread::sleep(wait);
+                    self.pause(wait);
                     attempt += 1;
                     current = next;
                     continue;
@@ -942,7 +949,7 @@ impl Client {
                     spare,
                     retry_after(&resp).filter(|w| stated && waited + *w <= BLOB_BUSY_WAIT),
                 ) {
-                    std::thread::sleep(wait);
+                    self.pause(wait);
                     waited += wait;
                     attempt += 1;
                     current = next;
@@ -2036,13 +2043,26 @@ impl Client {
                             wait.as_secs_f64()
                         );
                     }
-                    std::thread::sleep(wait);
+                    self.pause(wait);
                     waited += wait;
                     refusals += 1;
                 }
                 r => return r,
             }
         }
+    }
+
+    /// Sleep before a retry; in unit tests, record the pause instead when
+    /// [`pauses`](Self::pauses) is set.
+    fn pause(&self, wait: Duration) {
+        #[cfg(test)]
+        if let Some(p) = &self.pauses {
+            let mut p = p.lock().unwrap();
+            p.push(wait);
+            assert!(p.len() < 10_000, "retries that never stop");
+            return;
+        }
+        std::thread::sleep(wait);
     }
 
     /// [`land`](Self::land), sent again with the same land id after a
@@ -2053,8 +2073,8 @@ impl Client {
     ///
     /// A land the server refused to admit (503 `unavailable` with
     /// `Leep-Refused`, ADR 0060) is sent again, with or without an id,
-    /// after `Retry-After` plus up to 50% jitter (at least
-    /// [`ADMISSION_MIN_PAUSE`]): the header says nothing was queued. For up
+    /// after `Retry-After` (at least [`ADMISSION_MIN_PAUSE`]) plus up to 50%
+    /// jitter: the header says nothing was queued. For up
     /// to [`ADMISSION_WAIT`] of waiting, one stderr line per resend; a
     /// client built without refusal retries (the MCP server) reports it at
     /// once instead.
@@ -2064,8 +2084,10 @@ impl Client {
         loop {
             match self.land(req) {
                 Err(e) if e.refused().is_some() => {
-                    let wait = jittered(Duration::from_millis(e.retry_after_ms().unwrap_or(1000)))
-                        .max(ADMISSION_MIN_PAUSE);
+                    let wait = jittered(
+                        Duration::from_millis(e.retry_after_ms().unwrap_or(1000))
+                            .max(ADMISSION_MIN_PAUSE),
+                    );
                     if !self.refusal_retries || waited + wait > self.admission_wait {
                         return Err(if waited.is_zero() {
                             e
@@ -2085,11 +2107,11 @@ impl Client {
                             land_refused_line(&req.target_ref, wait, waited, self.admission_wait)
                         );
                     }
-                    std::thread::sleep(wait);
+                    self.pause(wait);
                     waited += wait;
                 }
                 Err(e) if req.land_id.is_some() && resends < LAND_RESENDS && resend_land(&e) => {
-                    std::thread::sleep(Duration::from_millis(500 << resends));
+                    self.pause(Duration::from_millis(500 << resends));
                     resends += 1;
                 }
                 r => return r,
@@ -2507,6 +2529,22 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    /// `client` with the pauses before its retries recorded, not slept: a
+    /// wait is checked by what it was set to, not by the clock, which a
+    /// busy machine stretches.
+    fn recording(mut client: Client) -> (Client, Arc<Mutex<Vec<Duration>>>) {
+        let pauses = Arc::new(Mutex::new(Vec::new()));
+        client.pauses = Some(pauses.clone());
+        (client, pauses)
+    }
+
+    /// Whether each pause is `wait` plus up to half of it again.
+    fn jittered_from(pauses: &[Duration], wait: Duration) -> bool {
+        pauses
+            .iter()
+            .all(|p| (wait..=wait.mul_f64(1.5)).contains(p))
+    }
+
     /// A login hint never pastes a credential, and says when one must be
     /// given again.
     #[test]
@@ -2878,12 +2916,20 @@ mod tests {
         const LIMITED_1S: &str = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\n\
             content-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}";
         let (url, seen) = stub(&[LIMITED_1S, OK]);
+        let (client, pauses) = recording(Client::new(&url));
+        client.refs().unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        let pauses = pauses.lock().unwrap();
+        assert_eq!(pauses.len(), 1);
+        assert!(jittered_from(&pauses, Duration::from_secs(1)), "{pauses:?}");
+
+        // Without the recorder the client really sleeps. Only the lower
+        // bound is checked: a busy machine makes any sleep longer.
+        let (url, seen) = stub(&[LIMITED_1S, OK]);
         let started = std::time::Instant::now();
         Client::new(&url).refs().unwrap();
-        let took = started.elapsed();
         assert_eq!(seen.load(Ordering::SeqCst), 2);
-        assert!(took >= Duration::from_secs(1), "{took:?}");
-        assert!(took < Duration::from_millis(1500 + 500), "{took:?}");
+        assert!(started.elapsed() >= Duration::from_secs(1));
     }
 
     /// A connection lost before the answer: what is safe to repeat is sent
@@ -3346,12 +3392,12 @@ mod tests {
     fn a_shed_search_waits_the_retry_after_plus_some_jitter() {
         let (url, heads) = recording_stub(vec![shed(1), found()]);
         let id = ChangesetId(Hash::of_blob(b"x"));
-        let started = std::time::Instant::now();
-        Client::new(&url).search(&id, &search_query()).unwrap();
-        let took = started.elapsed();
+        let (client, pauses) = recording(Client::new(&url));
+        client.search(&id, &search_query()).unwrap();
         assert_eq!(heads.lock().unwrap().len(), 2);
-        assert!(took >= Duration::from_secs(1), "{took:?}");
-        assert!(took < Duration::from_millis(1500 + 500), "{took:?}");
+        let pauses = pauses.lock().unwrap();
+        assert_eq!(pauses.len(), 1);
+        assert!(jittered_from(&pauses, Duration::from_secs(1)), "{pauses:?}");
     }
 
     /// A command says once that it is retrying a refused read, and not
@@ -3589,7 +3635,8 @@ mod tests {
             not_admitted(1),
             landed(req.changeset),
         ]);
-        let resp = Client::new(&url).land_resending(&req).unwrap();
+        let (client, pauses) = recording(Client::new(&url));
+        let resp = client.land_resending(&req).unwrap();
         assert!(matches!(resp, LandResponse::Landed { landed, .. } if landed == req.changeset));
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 3);
@@ -3598,11 +3645,9 @@ mod tests {
             let sent: LandRequest = serde_json::from_str(body).unwrap();
             assert_eq!(sent, req, "the same land, under the same id");
         }
-        for pair in seen.windows(2) {
-            let gap = pair[1].2.duration_since(pair[0].2);
-            assert!(gap >= Duration::from_secs(1), "{gap:?}");
-            assert!(gap < Duration::from_millis(1500 + 500), "{gap:?}");
-        }
+        let pauses = pauses.lock().unwrap();
+        assert_eq!(pauses.len(), 2, "one wait before each resend");
+        assert!(jittered_from(&pauses, Duration::from_secs(1)), "{pauses:?}");
     }
 
     /// The header says nothing was queued, so even a land without an id is
@@ -3626,23 +3671,32 @@ mod tests {
         assert_eq!(e.refused(), None);
     }
 
+    /// A refused land is resent until one more wait would pass
+    /// [`ADMISSION_WAIT`]: the budget is time, not a count. The pauses are
+    /// recorded rather than slept, so this checks the real budget, at once,
+    /// however slow the machine.
     #[test]
     fn refused_lands_have_a_budget_of_their_own() {
         let req = land_request(true);
-        let (url, seen) = body_stub(vec![not_admitted(0)]);
-        let mut client = Client::new(&url);
-        client.admission_wait = Duration::from_millis(1000);
-        let started = std::time::Instant::now();
+        let (url, seen) = body_stub(vec![not_admitted(1)]);
+        let (client, pauses) = recording(Client::new(&url));
         let e = client.land_resending(&req).unwrap_err();
-        // The budget is time: at ADMISSION_MIN_PAUSE to 1.5 times it a try,
-        // a second holds more than the five resends a count allowed.
+        let pauses = pauses.lock().unwrap().clone();
         let sent = seen.lock().unwrap().len();
-        assert!((7..=11).contains(&sent), "{sent} sends");
+        assert_eq!(sent, pauses.len() + 1, "the first send, then one per wait");
+        assert!(jittered_from(&pauses, Duration::from_secs(1)), "{pauses:?}");
+        let waited: Duration = pauses.iter().sum();
+        assert!(waited <= ADMISSION_WAIT, "{waited:?}");
+        // It stopped because the next wait, at most 1.5 s, would pass it.
         assert!(
-            started.elapsed() <= Duration::from_millis(1500),
-            "{:?}",
-            started.elapsed()
+            waited + Duration::from_millis(1500) > ADMISSION_WAIT,
+            "{waited:?}"
         );
+        // So a full queue answering `Retry-After: 1` is tried for a minute,
+        // far more than the five resends a count allowed.
+        assert!(sent >= 40, "{sent} sends");
+        let said = format!("for {:.1}s", waited.as_secs_f64());
+        assert!(e.hint().unwrap().contains(&said), "{said}: {e:?}");
         assert_eq!(e.refused(), Some("admission"));
         assert_eq!(e.server_code(), Some("unavailable"));
         assert!(e.is_retryable());
@@ -3650,9 +3704,45 @@ mod tests {
 
         // A wait past the budget is reported at once.
         let (url, seen) = body_stub(vec![not_admitted(61), landed(req.changeset)]);
-        let e = Client::new(&url).land_resending(&req).unwrap_err();
+        let (client, pauses) = recording(Client::new(&url));
+        let e = client.land_resending(&req).unwrap_err();
         assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(pauses.lock().unwrap().len(), 0);
         assert_eq!(e.retry_after_ms(), Some(61_000));
+
+        // `Retry-After: 0` is waited at least ADMISSION_MIN_PAUSE, so the
+        // budget still ends: no busy loop of resends.
+        let (url, seen) = body_stub(vec![not_admitted(0)]);
+        let (mut client, pauses) = recording(Client::new(&url));
+        client.admission_wait = Duration::from_secs(1);
+        client.land_resending(&req).unwrap_err();
+        let pauses = pauses.lock().unwrap();
+        assert!(
+            pauses.iter().all(|p| *p >= ADMISSION_MIN_PAUSE),
+            "{pauses:?}"
+        );
+        assert!(pauses.iter().sum::<Duration>() <= Duration::from_secs(1));
+        assert_eq!(seen.lock().unwrap().len(), pauses.len() + 1);
+    }
+
+    /// A refusal with `Retry-After: 0` is waited ADMISSION_MIN_PAUSE plus
+    /// jitter, like any other wait: never less, and not the same for every
+    /// client, or all the clients refused at once come back at once.
+    #[test]
+    fn a_retry_after_of_zero_is_jittered_above_the_floor() {
+        let req = land_request(true);
+        let (url, _) = body_stub(vec![not_admitted(0)]);
+        let (mut client, pauses) = recording(Client::new(&url));
+        client.admission_wait = Duration::from_secs(5);
+        client.land_resending(&req).unwrap_err();
+        let pauses = pauses.lock().unwrap();
+        assert!(pauses.len() >= 30, "{pauses:?}");
+        assert!(jittered_from(&pauses, ADMISSION_MIN_PAUSE), "{pauses:?}");
+        let distinct: std::collections::BTreeSet<_> = pauses.iter().collect();
+        assert!(
+            distinct.len() > pauses.len() / 2,
+            "the waits vary: {pauses:?}"
+        );
     }
 
     /// The MCP server's client never sleeps: the refusal comes back at
