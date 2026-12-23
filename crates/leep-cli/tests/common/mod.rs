@@ -1973,8 +1973,19 @@ async fn blob_batch(
 
 /// `POST /v1/blobs/upload`: every blob's hash checked before any is kept,
 /// as the server does; `upload_refuse` answers like a proxy instead.
-async fn blob_upload(State(s): State<Shared>, body: Bytes) -> axum::response::Response {
+async fn blob_upload(
+    State(s): State<Shared>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
+    // The real server refuses any other type before it reads the body.
+    if headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .is_none_or(|v| v != "application/octet-stream")
+    {
+        return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "wrong content type").into_response();
+    }
     let delay = s.lock().unwrap().upload_delay;
     if let Some(t) = delay {
         tokio::time::sleep(t).await;

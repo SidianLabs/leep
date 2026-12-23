@@ -16,7 +16,8 @@ a batched path; uploads had none.
 ## Decision
 
 ### 1. `POST /v1/blobs/upload`
-The body is `application/octet-stream` in ADR 0111's framing
+The body is declared `application/octet-stream`, like a single upload's
+(another type is 415 before the body is read), in ADR 0111's framing
 (`leep_core::blob_batch`, version 1) with blob records only: a version
 byte, then per blob `0x01`, the 32-byte hash, a big-endian `u64` length
 and the bytes, then the end record `0x00` and the record count as a

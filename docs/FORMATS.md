@@ -1868,8 +1868,8 @@ the feature.
 
 ## Batched blob upload (new endpoint, ADR 0134)
 
-`POST /v1/blobs/upload` takes an `application/octet-stream` body in the
-framing above (version 1) with blob records only, at most
+`POST /v1/blobs/upload` takes a body declared `application/octet-stream`
+(another type is 415, as for a blob `PUT`) in the framing above (version 1) with blob records only, at most
 `MAX_BLOB_UPLOAD_BATCH` (1024) of them and `MAX_BLOB_UPLOAD_BATCH_BYTES`
 (8 MiB) or `--max-blob-bytes`, whichever is smaller, in all. A `missing`
 record is refused, as is every fault the download decoder refuses

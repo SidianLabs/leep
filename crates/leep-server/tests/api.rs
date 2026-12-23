@@ -51,7 +51,7 @@ impl Client {
     }
 
     async fn raw(&self, method: Method, uri: &str, body: Vec<u8>) -> Reply {
-        let ty = if method == Method::PUT {
+        let ty = if method == Method::PUT || uri == "/v1/blobs/upload" {
             "application/octet-stream"
         } else {
             "application/json"
@@ -390,6 +390,29 @@ async fn blob_upload_caps_the_records() {
     assert_eq!(
         r.json::<BlobUploadResponse>().stored as usize,
         MAX_BLOB_UPLOAD_BATCH
+    );
+}
+
+/// A batch is raw bytes, declared as such, like a single upload.
+#[tokio::test]
+async fn blob_upload_wants_octet_stream() {
+    let c = Client::new();
+    let h = Hash::of_blob(b"typed");
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/blobs/upload")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(upload_body(&[(h, b"typed")])))
+        .unwrap();
+    let r = c.send(req).await;
+    assert_eq!(r.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(r
+        .json::<ErrorResponse>()
+        .error
+        .contains("application/octet-stream"));
+    assert_eq!(
+        c.get(&format!("/v1/blobs/{h}")).await.status,
+        StatusCode::NOT_FOUND
     );
 }
 
