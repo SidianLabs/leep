@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime};
 use bytes::Bytes;
 use leep_core::{BlobMeta, Error, Hash, Result};
 
-use crate::cache::Lru;
+use crate::cache::{Lru, Owned};
 use crate::pack::{self, IdxEntry, PackIndex, PACK_MAGIC, READ_CHAIN_LIMIT};
 use crate::retire::{read_retired, RETIRED};
 use crate::storage_err;
@@ -937,10 +937,12 @@ impl DecodedCache {
                 Some(tree) => tree_first = tree,
                 None => return Err(bad(format!("{} decodes to other bytes", e.hash))),
             }
-            let data = Bytes::from(data);
+            // Decoded into a vector of its own, so cached without a copy.
+            let owned = Owned::from_vec(data);
+            let data = owned.bytes();
             let mut lru = self.lru.lock().unwrap();
             let before = lru.bytes();
-            lru.insert(e.hash, data.clone(), self.capacity);
+            lru.insert(e.hash, owned, self.capacity);
             // Moved by the difference: a process can have several of these.
             metrics::gauge!("leep_pack_cache_bytes").increment(lru.bytes() as f64 - before as f64);
             drop(lru);

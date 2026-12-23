@@ -144,6 +144,8 @@ struct Origin {
     /// The `Leep-Refused` value of a `503` the server answered before doing
     /// any work (ADR 0060), such as `read-class`.
     refused: Option<String>,
+    /// The HTTP status of the answer.
+    status: Option<u16>,
 }
 
 pub type Result<T, E = CliError> = std::result::Result<T, E>;
@@ -194,6 +196,16 @@ impl CliError {
 
     pub fn server_code(&self) -> Option<&str> {
         self.origin.as_ref()?.server_code.as_deref()
+    }
+
+    pub fn with_http_status(mut self, status: u16) -> Self {
+        self.origin_mut().status = Some(status);
+        self
+    }
+
+    /// The HTTP status of the answer that failed, when there was one.
+    pub fn http_status(&self) -> Option<u16> {
+        self.origin.as_ref()?.status
     }
 
     pub fn with_land_refusal(mut self, land: Option<Box<leep_core::api::LandRefusal>>) -> Self {
