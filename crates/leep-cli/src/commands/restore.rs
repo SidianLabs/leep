@@ -14,7 +14,7 @@ use leep_core::outln;
 use super::{print_json, Ctx};
 use crate::error::{CliError, Result};
 use crate::fmt::plural;
-use crate::materialize::{remove_file, write_file};
+use crate::materialize::{clear_tmp, remove_file, tmp_dir, write_file};
 use crate::state::normalize_prefix;
 use crate::status::{self, mtime_ns, Change, StatusEntry};
 
@@ -118,6 +118,7 @@ pub fn check_scope(ctx: &Ctx, spec: &str) -> Result<()> {
 }
 
 pub fn run(ctx: &mut Ctx, args: &RestoreArgs) -> Result<i32> {
+    clear_tmp(&ctx.wc.root);
     let specs: Vec<String> = args
         .paths
         .iter()
@@ -173,7 +174,7 @@ pub fn discard(ctx: &mut Ctx, entries: &[StatusEntry], remove_new: bool) -> Resu
                     let data = ctx.cache.get(&f.content).ok_or_else(|| {
                         CliError::server(format!("blob {} vanished from the cache", f.content))
                     })?;
-                    write_file(&abs, &data, f.kind)?;
+                    write_file(&tmp_dir(&ctx.wc.root), &abs, &data, f.kind)?;
                     let mtime = mtime_ns(&fs::symlink_metadata(&abs)?);
                     if let Some(s) = ctx.wc.state.files.get_mut(&e.path) {
                         s.mtime_ns = mtime;
@@ -291,7 +292,7 @@ fn from_source(
                     let data = ctx.cache.get(&w.content).ok_or_else(|| {
                         CliError::server(format!("blob {} vanished from the cache", w.content))
                     })?;
-                    write_file(&abs, &data, w.kind)?;
+                    write_file(&tmp_dir(&ctx.wc.root), &abs, &data, w.kind)?;
                     done.restored.push(p.clone());
                 }
                 None => {

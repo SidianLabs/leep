@@ -97,6 +97,7 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
     if !args.allow_secrets {
         super::commit::warn_secrets(&st);
     }
+    super::status::warn_old_temp_files(ctx, &st, "amending with");
     let local = snapshot::upload_changes(ctx, &st)?;
     let changes = combine(ctx, &old, local)?;
 

@@ -1605,6 +1605,26 @@ Measured over a link adding 100 ms to each request, a cold `leep init` of
 1,500 files (14 MB) takes 0.5 s and 7 requests batched, 5 s from an older
 server, and 152 s one blob at a time as CLIs before parallel downloads did.
 
+## How files are written
+
+Every command that writes a file into the working copy (checkout, switch,
+sync, merge, restore, resolve, land's conflicts and the rest) writes it in
+full to a temp file in `.leep/tmp` and renames it into place, so a crash
+leaves either the old file or the new one, never half of one. A command
+killed part way leaves its temp file in `.leep/tmp`, which `status` never
+reads; the next command that writes files there clears it. Where a folder
+inside the working copy is on another file system than `.leep` (a mount),
+the rename cannot cross: the temp file is written beside the target as
+`.NAME.leep-tmp-PID-N`, after a record naming it is written to `.leep/tmp`.
+A kill there can leave that file in the tree for `status` to list until the
+next writing command removes it, by its record, so a file of yours with
+the same shape is never removed. Versions of leep from before this wrote
+every temp file beside its target as `.NAME.leep-tmp-PID`, so a kill could
+leave one that a commit would record. `status`, `commit` and `amend` now
+warn about a new file of that shape next to a tracked `NAME`, but still
+list and commit it and never delete it: delete it yourself unless it is
+yours.
+
 ## Windows and macOS file systems
 
 - **Paths.** `leep` shows working-copy paths as you would type them

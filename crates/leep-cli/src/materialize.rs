@@ -78,6 +78,7 @@ fn run(
     if !force {
         ctx.refuse_overlaying()?;
     }
+    clear_tmp(&ctx.wc.root);
     let resuming = ctx.wc.state.materializing == Some(target);
     let dirty: HashSet<String> = if force || resuming {
         let entries = status::status(&ctx.wc)?.entries;
@@ -170,6 +171,7 @@ fn run(
     }
 
     let mut stats = Stats::default();
+    let tmp = tmp_dir(&ctx.wc.root);
     for path in stale {
         let abs = ctx.wc.abs_for_write(&path)?;
         match fs::remove_file(&abs) {
@@ -185,7 +187,7 @@ fn run(
     for (path, info) in todo {
         let abs = ctx.wc.abs_for_write(path)?;
         let data = ctx.cache.fetch(&ctx.client, &info.content)?;
-        write_file(&abs, &data, info.kind)?;
+        write_file(&tmp, &abs, &data, info.kind)?;
         let md = fs::symlink_metadata(&abs)?;
         let fs_state = scan_file(&abs, &md, None)?;
         ctx.wc.state.files.insert(
@@ -482,30 +484,141 @@ pub(crate) fn prune_empty_dirs(root: &Path, file: &Path) {
     }
 }
 
-/// Write one file with the right type and mode. The bytes go to a sibling
-/// temp file that is renamed into place, so a crash or full disk never leaves
-/// a half-written file where the user's content was.
-pub fn write_file(abs: &Path, data: &[u8], kind: FileKind) -> Result<()> {
+/// The folder in `.leep` that holds files being written into the working
+/// copy until they are renamed into place. The scan never looks inside
+/// `.leep`, so a write cut off by a kill leaves nothing `status` lists or a
+/// commit records; [`clear_tmp`] empties it.
+pub fn tmp_dir(root: &Path) -> std::path::PathBuf {
+    root.join(crate::state::DIR).join("tmp")
+}
+
+/// Names temp files apart within one process.
+static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Prefix of a record in [`tmp_dir`] naming a temp file written beside its
+/// target (see [`write_file`]).
+const BESIDE: &str = "beside-";
+
+/// Write one file with the right type and mode. The bytes go to a temp file
+/// in `tmp` ([`tmp_dir`]) that is renamed into place, so a crash or full
+/// disk never leaves a half-written file where the user's content was, and
+/// a kill leaves the temp file inside `.leep`, not among the user's files.
+///
+/// Where the target's folder is on another file system than `.leep` (a
+/// mount inside the working copy), the rename cannot cross; the temp file
+/// is then written beside the target as `.NAME.leep-tmp-PID-N`, but only
+/// after a record naming it is written to `tmp`, so [`clear_tmp`] removes
+/// exactly the temp files leep made and never a user's file of that shape.
+pub fn write_file(tmp: &Path, abs: &Path, data: &[u8], kind: FileKind) -> Result<()> {
+    write_file_with(tmp, abs, data, kind, &|a, b| fs::rename(a, b))
+}
+
+type Rename<'a> = &'a dyn Fn(&Path, &Path) -> std::io::Result<()>;
+
+fn write_file_with(
+    tmp: &Path,
+    abs: &Path,
+    data: &[u8],
+    kind: FileKind,
+    rename: Rename,
+) -> Result<()> {
     if let Some(parent) = abs.parent() {
         fs::create_dir_all(parent)?;
     }
+    fs::create_dir_all(tmp)?;
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staged = tmp.join(format!("{}-{n}", std::process::id()));
+    stage(&staged, data, kind)?;
+    match rename(&staged, abs) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            let _ = fs::remove_file(&staged);
+            write_beside(tmp, abs, data, kind, n, rename)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&staged);
+            Err(e.into())
+        }
+    }
+}
+
+/// [`write_file`] for a target on another file system than `.leep`.
+fn write_beside(
+    tmp: &Path,
+    abs: &Path,
+    data: &[u8],
+    kind: FileKind,
+    n: usize,
+    rename: Rename,
+) -> Result<()> {
     let name = abs
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let tmp = abs.with_file_name(format!(".{name}.leep-tmp-{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    let staged = match kind {
-        FileKind::Symlink => make_symlink(data, &tmp),
-        FileKind::Regular | FileKind::Executable => fs::write(&tmp, data)
-            .map_err(Into::into)
-            .and_then(|()| set_exec(&tmp, kind == FileKind::Executable)),
-    };
-    staged
-        .and_then(|()| fs::rename(&tmp, abs).map_err(Into::into))
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&tmp);
+    let pid = std::process::id();
+    let beside = abs.with_file_name(format!(".{name}.leep-tmp-{pid}-{n}"));
+    // Recorded before the temp file exists, and removed after it is gone.
+    let record = tmp.join(format!("{BESIDE}{pid}-{n}"));
+    fs::write(&record, beside.to_string_lossy().as_bytes())?;
+    let result = stage(&beside, data, kind).and_then(|()| {
+        rename(&beside, abs).map_err(|e| {
+            let _ = fs::remove_file(&beside);
+            e.into()
         })
+    });
+    let _ = fs::remove_file(&record);
+    result
+}
+
+/// Write `data` as a new file (or symlink) of `kind` at `path`, which must
+/// not exist: an existing file there is never written through or removed.
+/// A failed write removes what it made.
+fn stage(path: &Path, data: &[u8], kind: FileKind) -> Result<()> {
+    if kind == FileKind::Symlink {
+        // Fails on an existing entry, having made nothing.
+        return make_symlink(data, path);
+    }
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    // From here the file is this call's own, so a failure removes it.
+    f.write_all(data)
+        .map_err(Into::into)
+        .and_then(|()| set_exec(path, kind == FileKind::Executable))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(path);
+        })
+}
+
+/// Remove what writes cut off by a kill left in [`tmp_dir`]: its temp
+/// files, and each temp file beside a target that a record there names
+/// (only those: a file of the same shape without a record is a user's).
+/// Called by commands holding the working copy lock, so no other leep is
+/// writing there. Failures are ignored; the next call tries again.
+pub fn clear_tmp(root: &Path) {
+    let tmp = tmp_dir(root);
+    let Ok(entries) = fs::read_dir(&tmp) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let path = e.path();
+        let is_record = e.file_name().to_string_lossy().starts_with(BESIDE);
+        if is_record {
+            if let Ok(named) = fs::read_to_string(&path) {
+                let named = Path::new(&named);
+                let ours = named.starts_with(root)
+                    && named
+                        .file_name()
+                        .is_some_and(|n| n.to_string_lossy().contains(".leep-tmp-"));
+                if ours {
+                    let _ = fs::remove_file(named);
+                }
+            }
+        }
+        let _ = fs::remove_file(&path);
+    }
 }
 
 /// Remove a file (a missing one is fine) and any directories it leaves empty.
@@ -528,7 +641,12 @@ fn make_symlink(target: &[u8], abs: &Path) -> Result<()> {
 
 #[cfg(not(unix))]
 fn make_symlink(target: &[u8], abs: &Path) -> Result<()> {
-    fs::write(abs, target)?;
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(abs)?
+        .write_all(target)?;
     Ok(())
 }
 
@@ -751,18 +869,34 @@ mod tests {
         assert!(worst <= Duration::from_secs(150), "{worst:?}");
     }
 
+    /// Every name in `dir` but `.leep`.
+    fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut out: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| n != crate::state::DIR)
+            .collect();
+        out.sort();
+        out
+    }
+
     #[test]
     fn write_file_replaces_atomically_and_leaves_no_temp() {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("sub/f.txt");
-        write_file(&f, b"one", FileKind::Regular).unwrap();
-        write_file(&f, b"two", FileKind::Executable).unwrap();
+        write_file(&tmp_dir(d.path()), &f, b"one", FileKind::Regular).unwrap();
+        write_file(&tmp_dir(d.path()), &f, b"two", FileKind::Executable).unwrap();
         assert_eq!(fs::read(&f).unwrap(), b"two");
-        let names: Vec<_> = fs::read_dir(d.path().join("sub"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, ["f.txt"], "no temp file left behind");
+        assert_eq!(
+            names(&d.path().join("sub")),
+            ["f.txt"],
+            "no temp file left behind"
+        );
+        assert_eq!(
+            fs::read_dir(tmp_dir(d.path())).unwrap().count(),
+            0,
+            "nor in .leep/tmp"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -775,7 +909,7 @@ mod tests {
             fs::write(&target, "keep").unwrap();
             let link = d.path().join("link");
             std::os::unix::fs::symlink(&target, &link).unwrap();
-            write_file(&link, b"new", FileKind::Regular).unwrap();
+            write_file(&tmp_dir(d.path()), &link, b"new", FileKind::Regular).unwrap();
             assert_eq!(fs::read(&target).unwrap(), b"keep");
             assert_eq!(fs::read(&link).unwrap(), b"new");
             assert!(!fs::symlink_metadata(&link)
@@ -791,9 +925,68 @@ mod tests {
         // A directory where the file should go: the rename fails.
         let f = d.path().join("f");
         fs::create_dir(&f).unwrap();
-        assert!(write_file(&f, b"x", FileKind::Regular).is_err());
+        assert!(write_file(&tmp_dir(d.path()), &f, b"x", FileKind::Regular).is_err());
         assert!(f.is_dir());
-        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1, "temp removed");
+        assert_eq!(names(d.path()), ["f"]);
+        assert_eq!(
+            fs::read_dir(tmp_dir(d.path())).unwrap().count(),
+            0,
+            "temp removed"
+        );
+    }
+
+    /// Where `.leep` and the target are on different file systems, the temp
+    /// file goes beside the target, named in a record first. A kill there
+    /// leaves the record, and `clear_tmp` removes the file it names; a
+    /// user's file of the same shape, with no record, is never touched.
+    #[test]
+    fn a_write_across_file_systems_goes_beside_the_target_and_is_recorded() {
+        let d = tempfile::tempdir().unwrap();
+        let tmp = tmp_dir(d.path());
+        let f = d.path().join("mnt/f.txt");
+        let cross = |a: &Path, b: &Path| {
+            if a.starts_with(tmp_dir(d.path())) {
+                Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+            } else {
+                fs::rename(a, b)
+            }
+        };
+        write_file_with(&tmp, &f, b"one", FileKind::Regular, &cross).unwrap();
+        assert_eq!(fs::read(&f).unwrap(), b"one");
+        assert_eq!(names(&d.path().join("mnt")), ["f.txt"]);
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0, "record removed");
+
+        // A kill between the record and the rename: both are left.
+        let left = d.path().join("mnt/.f.txt.leep-tmp-1-7");
+        fs::write(&left, "half").unwrap();
+        fs::write(tmp.join("beside-1-7"), left.to_string_lossy().as_bytes()).unwrap();
+        let mine = d.path().join("mnt/.g.txt.leep-tmp-2-9");
+        fs::write(&mine, "the user's").unwrap();
+        fs::write(tmp.join("1-8"), "half").unwrap();
+        clear_tmp(d.path());
+        assert!(!left.exists(), "the recorded temp file is removed");
+        assert_eq!(fs::read(&mine).unwrap(), b"the user's");
+        assert_eq!(fs::read_dir(&tmp).unwrap().count(), 0);
+        // A record naming a path outside the working copy is not followed.
+        let outside = tempfile::tempdir().unwrap();
+        let theirs = outside.path().join(".x.leep-tmp-1-1");
+        fs::write(&theirs, "x").unwrap();
+        fs::write(tmp.join("beside-1-1"), theirs.to_string_lossy().as_bytes()).unwrap();
+        clear_tmp(d.path());
+        assert!(theirs.exists());
+    }
+
+    /// A file already at a temp file's name is never written through or
+    /// removed: staging there fails instead.
+    #[test]
+    fn a_temp_name_that_is_taken_is_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let taken = d.path().join(".f.txt.leep-tmp-1-1");
+        fs::write(&taken, "keep").unwrap();
+        for kind in [FileKind::Regular, FileKind::Executable, FileKind::Symlink] {
+            assert!(stage(&taken, b"x", kind).is_err(), "{kind:?}");
+            assert_eq!(fs::read(&taken).unwrap(), b"keep");
+        }
     }
 
     #[test]
@@ -833,8 +1026,8 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = d.path().join("x/y/a.txt");
         let b = d.path().join("x/b.txt");
-        write_file(&a, b"a", FileKind::Regular).unwrap();
-        write_file(&b, b"b", FileKind::Regular).unwrap();
+        write_file(&tmp_dir(d.path()), &a, b"a", FileKind::Regular).unwrap();
+        write_file(&tmp_dir(d.path()), &b, b"b", FileKind::Regular).unwrap();
         assert!(remove_file(d.path(), &a).unwrap());
         assert!(!d.path().join("x/y").exists());
         assert!(b.exists());

@@ -17,7 +17,9 @@ use leep_core::{ChangesetId, FileChange, FileKind, Hash, RepoPath};
 use crate::commands::Ctx;
 use crate::error::{CliError, Result};
 use crate::markers::{relabel, Labels};
-use crate::materialize::{check_not_in_the_way, list_files, remove_file, write_file, Stats};
+use crate::materialize::{
+    check_not_in_the_way, clear_tmp, list_files, remove_file, tmp_dir, write_file, Stats,
+};
 use crate::state::{
     ConflictSide, ConflictSides, FileState, MergeState, Overlaying, PickState, SideFile,
 };
@@ -391,6 +393,8 @@ fn precheck(ctx: &Ctx, plan: &Plan, disk: &Disk, todo: &[&String], fetch: bool) 
 /// Make the disk match `plan.want`, and record `plan.new_base` and its files
 /// as the state, so the difference shows up as local changes.
 pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
+    clear_tmp(&ctx.wc.root);
+    let tmp = tmp_dir(&ctx.wc.root);
     let (disk, dirty) = disk_now(ctx)?;
     let todo = todo_of(plan, &disk);
     precheck(ctx, plan, &disk, &todo, true)?;
@@ -435,12 +439,12 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
                     let data = ctx.cache.get(content).ok_or_else(|| {
                         CliError::server(format!("blob {content} vanished from the cache"))
                     })?;
-                    write_file(&abs, &data, *kind)?;
+                    write_file(&tmp, &abs, &data, *kind)?;
                     stats.written += 1;
                     written.insert(p.as_str());
                 }
                 Some(Want::Text { text, kind }) => {
-                    write_file(&abs, text.as_bytes(), *kind)?;
+                    write_file(&tmp, &abs, text.as_bytes(), *kind)?;
                     stats.written += 1;
                     written.insert(p.as_str());
                 }
@@ -528,7 +532,9 @@ fn rollback(ctx: &Ctx, journal: Vec<Undo>) -> Vec<String> {
     for u in journal.into_iter().rev() {
         let ok = match (ctx.wc.abs_for_write(&u.path), &u.prev) {
             (Err(_), _) => false,
-            (Ok(abs), Some((data, kind))) => write_file(&abs, data, *kind).is_ok(),
+            (Ok(abs), Some((data, kind))) => {
+                write_file(&tmp_dir(&ctx.wc.root), &abs, data, *kind).is_ok()
+            }
             // Never written (the write itself failed): leave its directories,
             // which may be the user's, alone.
             (Ok(abs), None) if fs::symlink_metadata(&abs).is_err() => true,

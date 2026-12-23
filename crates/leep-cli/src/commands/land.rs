@@ -1042,6 +1042,7 @@ fn rebase_locally(
             (Some(text), _) => {
                 let text = relabel(text, &labels);
                 write_file(
+                    &crate::materialize::tmp_dir(&ctx.wc.root),
                     &ctx.wc.abs_for_write(&path)?,
                     text.as_bytes(),
                     conflict_kind(c),
@@ -1119,7 +1120,12 @@ fn apply(ctx: &Ctx, path: &str, change: &FileChange) -> Result<()> {
     match change {
         FileChange::Modify { content, kind, .. } => {
             let data = ctx.cache.fetch(&ctx.client, content)?;
-            write_file(&abs, &data, *kind)
+            write_file(
+                &crate::materialize::tmp_dir(&ctx.wc.root),
+                &abs,
+                &data,
+                *kind,
+            )
         }
         FileChange::Delete => match fs::remove_file(&abs) {
             Ok(()) => Ok(()),
