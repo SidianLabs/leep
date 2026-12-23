@@ -22,6 +22,14 @@ pub struct Data {
     /// Leave the last entry out of each diff answer, as a faulty server
     /// might; a client must notice rather than trust it.
     pub diff_drop: bool,
+    /// Answer every diff with this status (a 503 as an index behind).
+    pub diff_status: Option<u16>,
+    /// Set `next` on every diff answer, as if it went on.
+    pub diff_next: bool,
+    /// Answer every log with this status (a 503 as an index behind).
+    pub log_status: Option<u16>,
+    /// Give every changeset a root tree that is not its tree.
+    pub wrong_root: bool,
     /// Leave the entry for this path out of each diff answer.
     pub diff_drop_path: Option<String>,
     /// Add an entry no changeset has to each diff answer.
@@ -485,6 +493,27 @@ impl Mock {
 }
 
 type Resp<T> = Result<Json<T>, (StatusCode, Json<ErrorResponse>)>;
+
+/// `status` as the real server sends it; a 503 is an index behind (ADR
+/// 0058), which a client that waits for indexes retries in a second.
+fn status_err(status: u16) -> (StatusCode, Json<ErrorResponse>) {
+    let code = StatusCode::from_u16(status).unwrap();
+    let mut body = ErrorResponse::new("failed");
+    if status == 503 {
+        body.indexing = Some(leep_core::api::IndexingInfo {
+            kind: "history-tree-v4".into(),
+            behind: 3,
+            retry_after_ms: 1000,
+        });
+        body.code = Some("indexing".into());
+    }
+    (code, Json(body))
+}
+
+fn status_answer(status: u16) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    status_err(status).into_response()
+}
 
 fn err(code: StatusCode, msg: &str) -> (StatusCode, Json<ErrorResponse>) {
     (code, Json(ErrorResponse::new(msg)))
@@ -1137,6 +1166,9 @@ async fn get_changeset(
 /// it. Built here by recursion on the first path component, apart from
 /// the client's own (bottom-up) builder, so each checks the other.
 fn root_tree(d: &Data, id: ChangesetId) -> Hash {
+    if d.wrong_root {
+        return Hash::of_blob(b"not this tree");
+    }
     fn node(files: Vec<(&str, &FileInfo)>) -> Hash {
         use leep_core::tree::{TreeEntry, TreeNode};
         let mut n = TreeNode::default();
@@ -1559,6 +1591,10 @@ async fn log(
 ) -> axum::response::Response {
     let mut d = s.lock().unwrap();
     d.log_heads.push(id.clone());
+    if let Some(status) = d.log_status {
+        record(&mut d, "log", &raw);
+        return status_answer(status);
+    }
     match head_of(&d, &id) {
         Ok((id, resolved)) => {
             record(&mut d, "log", &raw);
@@ -1628,6 +1664,9 @@ fn log_of(d: &Data, id: ChangesetId, raw: &Option<String>) -> Resp<LogResponse> 
 async fn diff(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Resp<DiffResponse> {
     let mut d = s.lock().unwrap();
     record(&mut d, "diff", &raw);
+    if let Some(status) = d.diff_status {
+        return Err(status_err(status));
+    }
     let q: HashMap<String, String> = pairs(&raw).into_iter().collect();
     let id = |k: &str| -> Result<Option<ChangesetId>, ()> {
         q.get(k).map(|v| v.parse().map_err(|_| ())).transpose()
@@ -1714,6 +1753,9 @@ async fn diff(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Resp<DiffResp
         .retain(|r| entries.iter().any(|e| e.path == r.to));
     resp.entries = entries;
     resp.next = next;
+    if d.diff_next && resp.next.is_none() {
+        resp.next = Some("zzzz".into());
+    }
     Ok(Json(resp))
 }
 

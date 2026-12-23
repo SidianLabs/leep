@@ -291,6 +291,90 @@ fn a_diff_answer_missing_or_adding_an_entry_is_caught() {
     }
 }
 
+/// The proof's two requests failing in each way the review named: each
+/// switch lists at once and ends as the listing does, with its output,
+/// asking each request once and printing no retry.
+#[test]
+fn a_failed_or_unusable_proof_lists_alike() {
+    type Knob = fn(&mut common::Data);
+    let cases: &[(&str, Knob)] = &[
+        ("diff 500", |d| d.diff_status = Some(500)),
+        ("diff 404", |d| d.diff_status = Some(404)),
+        ("diff 503 indexing", |d| d.diff_status = Some(503)),
+        ("diff with next", |d| d.diff_next = true),
+        ("log 500", |d| d.log_status = Some(500)),
+        ("log 404", |d| d.log_status = Some(404)),
+        ("log 503 indexing", |d| d.log_status = Some(503)),
+        ("wrong root tree", |d| d.wrong_root = true),
+    ];
+    for (what, knob) in cases {
+        let mock = Mock::start();
+        let (_, b) = two_branches(&mock);
+        let diff = Wc::new(&mock, true);
+        let list = Wc::new(&mock, false);
+        diff.ok(&["init"]);
+        list.ok(&["init"]);
+        knob(&mut mock.data.lock().unwrap());
+        let since = mark(&mock);
+        let started = std::time::Instant::now();
+        let d = diff.run(&["switch", "other"]);
+        let took = started.elapsed();
+        let (diffs, logs, files) = (
+            count(&mock, since, "diff"),
+            count(&mock, since, "log"),
+            count(&mock, since, "files"),
+        );
+        let l = list.run(&["switch", "other"]);
+        assert!(
+            d.status.success(),
+            "{what}: {}",
+            String::from_utf8_lossy(&d.stderr)
+        );
+        assert_same(&diff, &d, &list, &l, what);
+        expect_disk(&diff, &b);
+        assert_eq!(diffs, 1, "{what}: diffs");
+        assert!(logs <= 1, "{what}: {logs} logs");
+        assert!(files >= 1, "{what}: not listed");
+        assert!(
+            !String::from_utf8_lossy(&d.stderr).contains("retry"),
+            "{what}: {}",
+            String::from_utf8_lossy(&d.stderr)
+        );
+        assert!(
+            took < std::time::Duration::from_secs(5),
+            "{what}: took {took:?}"
+        );
+    }
+}
+
+/// A server that does not know `fields=summary` sends whole log entries;
+/// the root tree is read from those, so the proof holds and nothing is
+/// listed, with the listing's result.
+#[test]
+fn a_server_without_summary_fields_still_proves() {
+    let mock = Mock::start();
+    let (_, b) = two_branches(&mock);
+    let diff = Wc::new(&mock, true);
+    let list = Wc::new(&mock, false);
+    diff.ok(&["init"]);
+    list.ok(&["init"]);
+    let since = mark(&mock);
+    let d = diff.run(&["switch", "other"]);
+    {
+        let data = mock.data.lock().unwrap();
+        let logs: Vec<_> = data.queries[since..]
+            .iter()
+            .filter(|(p, _)| p == "log")
+            .collect();
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(logs[0].1.contains("fields=summary"), "{logs:?}");
+    }
+    assert_eq!(count(&mock, since, "files"), 0, "listed");
+    let l = list.run(&["switch", "other"]);
+    assert_same(&diff, &d, &list, &l, "full entries");
+    expect_disk(&diff, &b);
+}
+
 /// A file replaced by a folder: a diff answer that adds the folder's file
 /// but leaves out the file's removal would give a map holding both. The
 /// tree hash refuses it, so the listing is used and the file is gone.

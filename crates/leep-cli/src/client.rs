@@ -2002,6 +2002,49 @@ impl Client {
         self.json(self.http.get(self.url("/v1/diff")).query(&query))
     }
 
+    /// One page of the diff from `from` to `to`, sent once within
+    /// `timeout`: no retry and no wait for an index, and any status but
+    /// 200 an error. For a caller with a fallback that costs less than
+    /// waiting (`materialize::target_files`).
+    pub fn diff_page_once(
+        &self,
+        from: &ChangesetId,
+        to: &ChangesetId,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<DiffResponse> {
+        let query = [
+            ("to", to.to_string()),
+            ("from", from.to_string()),
+            ("limit", limit.to_string()),
+        ];
+        let req = self.http.get(self.url("/v1/diff")).query(&query);
+        self.json_once(req, timeout)
+    }
+
+    /// The first entry of `id`'s log, summary or full as the server sends
+    /// it, sent once within `timeout` like [`Client::diff_page_once`].
+    pub fn log_head_once(
+        &self,
+        id: &ChangesetId,
+        timeout: Duration,
+    ) -> Result<Option<LogSummaryEntry>> {
+        let req = self
+            .http
+            .get(self.url(&format!("/v1/log/{id}")))
+            .query(&[("limit", "1"), ("fields", "summary")]);
+        let log: AnyLog = self.json_once(req, timeout)?;
+        Ok(LogSummaryResponse::from(log).entries.into_iter().next())
+    }
+
+    fn json_once<T: DeserializeOwned>(&self, req: RequestBuilder, timeout: Duration) -> Result<T> {
+        let resp = self.send_once(self.named(req.timeout(timeout)))?;
+        if !resp.status().is_success() {
+            return Err(self.error_from(resp));
+        }
+        resp.json::<T>().map_err(bad_response)
+    }
+
     pub fn blame(&self, id: &ChangesetId, path: &str) -> Result<BlameResponse> {
         self.indexed(|| {
             self.http

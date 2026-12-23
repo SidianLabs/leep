@@ -36,15 +36,26 @@ the diff is the target's listing, if the record is right.
   record of `to`, never from the diff's answer or from local state.
 - `overlay::plan` builds the rebased snapshot's files from the new base's
   (`files_from`), proven against the snapshot's root tree the same way.
-- It falls back to the listing without asking when: the checkout is sparse
-  (its files are not a whole tree, so they cannot be proven); there is no
-  base; a checkout or overlay was cut off (`materializing`, `overlaying`);
-  a merge or pick waits for its commit; `LEEP_LIST_BY_DIFF=0`. It falls
-  back after asking when: the diff fails (404 for a base the server does
-  not have, or anything else) or runs past one page (over 10,000
-  entries, where listing is no longer the main cost); an entry's old side
-  is not what the record holds (an early exit before hashing); the trees
-  differ.
+- It falls back to the listing without asking when the checkout is
+  sparse (its files are not a whole tree, so they cannot be proven) or
+  `LEEP_LIST_BY_DIFF=0`. `target_files` also does when there is no base,
+  when a checkout or overlay was cut off (`materializing`, `overlaying`)
+  and when a merge or pick waits for its commit; `files_from` starts from
+  a map just listed or proven, not the record, so it has no such checks.
+- It falls back after asking when: the diff or the log entry fails (any
+  status, an "indexing" 503 included, or no answer); the diff runs past
+  one page (over 10,000 entries, where listing is no longer the main
+  cost); an entry's path on either side is not the entry's own; an
+  entry's old side is not what the map holds (an early exit before
+  hashing); the map is not a tree; the trees differ.
+- The proof never waits. Its two requests are each sent once, without the
+  client's retries or its wait for a lagging index, and share one limit
+  of 10 s, after which it lists. Both are small (14 ms and 67 ms for a
+  few files in a 100,000-file tree, localhost and a 50 ms round trip,
+  against 1.6 s and 2.4 s for the listing), and a full page of 10,000
+  entries, about 3 MB, still fits at about 300 KB/s. A plain log and the
+  diff use no index on the server, so an "indexing" answer is not
+  expected; were one to come, it lists at once and prints nothing.
 - Nothing after the listing changes: the checks for untracked files in
   the way, case collisions, the re-check of every path after the download,
   and the journalled overlay run on the map as they ran on a listing.
@@ -57,7 +68,8 @@ the diff is the target's listing, if the record is right.
   60-80 ms per 100,000 paths in a release build.
 - A move by diff makes two small requests (the diff and one log entry)
   instead of the listing's pages; a move that falls back makes them too,
-  then lists.
+  then lists. A proof that fails slowly costs at most 10 s before the
+  listing.
 - The guards on state are now defence in depth: a record a cut-off run
   left is not the base's tree, so the proof would already refuse it.
 - A sparse checkout still lists. Proving it would need the server to

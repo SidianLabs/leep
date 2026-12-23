@@ -74,9 +74,10 @@ fn by_diff_allowed(ctx: &Ctx) -> bool {
         && ctx.wc.prefixes() == [String::new()]
 }
 
-/// The base and the record as a listing, when a diff from the base may
-/// stand for a listing: nothing half done (a checkout, an overlay, a merge
-/// or pick waiting for its commit) left the record other than the base.
+/// The base and the record as a listing, for the diff to start from.
+/// Skipped while a checkout or overlay was cut off or a merge or pick
+/// waits for its commit, when the record is likely not the base's tree;
+/// that saves the two requests only, as the proof would refuse it anyway.
 fn recorded(ctx: &Ctx) -> Option<(ChangesetId, BTreeMap<String, FileInfo>)> {
     let st = &ctx.wc.state;
     if !by_diff_allowed(ctx)
@@ -101,27 +102,50 @@ fn recorded(ctx: &Ctx) -> Option<(ChangesetId, BTreeMap<String, FileInfo>)> {
     Some((base, record))
 }
 
+/// How long the diff and the log entry together may take before the
+/// listing is used instead. Both are small: in a 100,000-file tree the
+/// diff of a few files answered in 14 ms locally and 67 ms at a 50 ms
+/// round trip, while the listing it replaces took 1.6 s and 2.4 s. A full
+/// page (10,000 entries, about 3 MB) still fits at about 300 KB/s. Past
+/// it, the move pays this much more than the listing, never a retry
+/// schedule or an index wait.
+const PROOF_LIMIT: Duration = Duration::from_secs(10);
+
 /// `files` (said to be `from`'s) with the diff to `to` applied, if the
 /// result's root tree is `to`'s as the server states it. `None` sends the
-/// caller to the listing: the diff failed or ran past one page, an entry's
-/// old side is not what `files` holds, or the tree differs, which catches a
-/// record that drifted anywhere and a diff answer missing or adding an entry.
+/// caller to the listing, at once and silently: the diff or the log entry
+/// failed, or took past [`PROOF_LIMIT`] together (each is sent once, never
+/// retried or waited for); the diff ran past one page; an entry's path or
+/// old side is not what it should be; the map is not a tree; or its tree
+/// differs from `to`'s. That last catches a record that drifted anywhere
+/// and a diff answer missing or adding an entry.
 fn by_diff(
     ctx: &Ctx,
     from: &ChangesetId,
     mut files: BTreeMap<String, FileInfo>,
     to: &ChangesetId,
 ) -> Option<BTreeMap<String, FileInfo>> {
+    let deadline = Instant::now() + PROOF_LIMIT;
+    let left = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+    };
     let limit = leep_core::api::MAX_PATHS_LIMIT;
-    let diff = ctx
-        .client
-        .diff_page(Some(from), to, None, None, Some(limit), None)
-        .ok()?;
+    let diff = ctx.client.diff_page_once(from, to, limit, left()?).ok()?;
     if diff.next.is_some() {
         return None;
     }
     for e in diff.entries {
         let path = e.path.to_string();
+        // Each side names its own path; one that differs is not this entry.
+        if [&e.old, &e.new]
+            .into_iter()
+            .flatten()
+            .any(|f| f.path != e.path)
+        {
+            return None;
+        }
         let held = files.get(&path).map(|f| (f.content, f.kind));
         if held != e.old.as_ref().map(|f| (f.content, f.kind)) {
             return None;
@@ -132,17 +156,7 @@ fn by_diff(
         };
     }
     // From the server's own record of `to`, never from the diff's answer.
-    let q = crate::client::LogQuery {
-        limit: Some(1),
-        ..Default::default()
-    };
-    let entry = ctx
-        .client
-        .log_summary(to, &q)
-        .ok()?
-        .entries
-        .into_iter()
-        .next()?;
+    let entry = ctx.client.log_head_once(to, left()?).ok()??;
     if entry.id != *to {
         return None;
     }
