@@ -220,6 +220,12 @@ pub struct Local {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token_file: Option<String>,
     pub working_copy: Option<String>,
+    /// The server this working copy recorded, without credentials.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_server: Option<String>,
+    /// `LEEP_SERVER` is not the working copy's server and `--server` was
+    /// not given (ADR 0136): commands that write here refuse.
+    pub server_mismatch: bool,
     pub target_ref: Option<String>,
     pub base: Option<String>,
     pub session: Option<super::env::InForce>,
@@ -279,6 +285,13 @@ pub fn local_lines(l: &Local) -> Vec<String> {
         (Some(src), None) => format!("    token: from {src}"),
         _ => "    token: none (run `leep auth login`)".into(),
     });
+    if let (true, Some(r)) = (l.server_mismatch, &l.recorded_server) {
+        out.push(format!(
+            "    mismatch: this working copy's server is {}; commands that write here \
+             refuse until LEEP_SERVER matches it or --server is given",
+            leep_core::redact::url(r)
+        ));
+    }
     if let Some(w) = &l.working_copy {
         let mut line = format!("    working copy: {w}");
         if let Some(r) = &l.target_ref {

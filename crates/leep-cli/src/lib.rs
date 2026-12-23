@@ -29,6 +29,7 @@ pub mod paths;
 pub mod private;
 pub mod redirect;
 pub mod release;
+pub mod server_match;
 pub mod sign;
 pub mod skew;
 pub mod snapshot;

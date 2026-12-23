@@ -59,6 +59,9 @@ pub enum ErrorKind {
     /// 503 from a query whose index is too far behind, after the client's
     /// own retries (ADR 0058).
     Indexing,
+    /// `LEEP_SERVER` is not this working copy's server, and the command
+    /// would write (ADR 0136); nothing was sent.
+    ServerMismatch,
 }
 
 impl ErrorKind {
@@ -77,12 +80,16 @@ impl ErrorKind {
             ErrorKind::Conflict => "conflict",
             ErrorKind::NothingToDo => "nothing_to_do",
             ErrorKind::Indexing => "indexing",
+            ErrorKind::ServerMismatch => "server_mismatch",
         }
     }
 
     pub fn exit_code(self) -> i32 {
         match self {
-            ErrorKind::User | ErrorKind::Auth | ErrorKind::Ambiguous => exit::USER,
+            ErrorKind::User
+            | ErrorKind::Auth
+            | ErrorKind::Ambiguous
+            | ErrorKind::ServerMismatch => exit::USER,
             ErrorKind::Usage => exit::USAGE,
             ErrorKind::Unreachable
             | ErrorKind::Server
@@ -423,6 +430,7 @@ mod tests {
             (ErrorKind::Conflict, "conflict", 5, false),
             (ErrorKind::NothingToDo, "nothing_to_do", 6, false),
             (ErrorKind::Indexing, "indexing", 3, true),
+            (ErrorKind::ServerMismatch, "server_mismatch", 1, false),
         ];
         for (kind, code, exit, retry) in table {
             let e = CliError::new(kind, "m");

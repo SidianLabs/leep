@@ -85,7 +85,7 @@ pub fn refusal(from: &str, e: &reqwest::Error) -> Option<CliError> {
 pub const ELSEWHERE_HINT: &str =
     "usually a gateway in front of the server asking for a login, because its service token \
      is missing or has expired: check LEEP_EXTRA_HEADERS. If the server has moved, point \
-     --server / LEEP_SERVER at its new address";
+     this working copy at its new address with `leep config server URL` (or pass --server)";
 
 #[cfg(test)]
 mod tests {

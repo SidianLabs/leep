@@ -71,6 +71,11 @@ process listings and in the agent's transcript. `leep clone` and `leep init` sav
 server URL in `.leep/config.json`, never the token, so the working copy is
 safe to archive; every later command still needs `LEEP_TOKEN` set.
 
+Keep `LEEP_SERVER` the server of the working copies the agent uses. In a
+working copy that recorded another server, commands that write refuse and
+reads warn on stderr (`docs/CLI.md`, "LEEP_SERVER and a working copy's
+server"); pass `--server` to mean another server for one command.
+
 Two failures to recognize:
 
 - A wrong token: `authentication required: the server rejected the token;

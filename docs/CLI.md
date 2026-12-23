@@ -23,7 +23,7 @@ Global options, accepted by every command and listed only in `leep --help`:
 
 | Option | Effect |
 |---|---|
-| `--server URL` | Server URL; overrides `LEEP_SERVER`, which overrides `.leep/config.json`. |
+| `--server URL` | Server URL; overrides `LEEP_SERVER` and `.leep/config.json`, and is never checked against either. |
 | `--token TOKEN` | Bearer token; overrides `LEEP_TOKEN`, the agent environment's token file, `.leep/config.json` and the stored login, in that order (see "Where the token comes from"). Prefer `LEEP_TOKEN`: a flag is visible in process listings. |
 | `--json` | Print results as JSON (usually the raw `/v1` response), and errors as one JSON document (below). |
 | `--color WHEN` | `auto` (default), `always` or `never`; see "Colour and paging". |
@@ -228,9 +228,11 @@ whose user is `user`, would all commit under it.
 Blank values count as unset. `amend` keeps the author unless given
 `--author`.
 
-`leep config` reads and writes Leep's own settings: `author`, and
-`land.require-ref` (see "Naming the ref of every land"). Any other key is a
-usage error (exit 2) that lists the supported ones. It needs no server.
+`leep config` reads and writes Leep's own settings: `author`,
+`land.require-ref` (see "Naming the ref of every land"), and `server`
+(see "LEEP_SERVER and a working copy's server"). Any other key is a
+usage error (exit 2) that lists the supported ones. Only setting `server`
+asks a server.
 
 | Command | Effect |
 |---|---|
@@ -245,6 +247,36 @@ one of `env`, `repo`, `user`, `git`, `login`, or `server` when nothing local
 names an author (then `author` is `null`); after a set or unset it is the
 level written (`repo` or `user`). A value with a line break or another
 control character is refused (exit 1); so is an empty one: use `--unset`.
+
+## LEEP_SERVER and a working copy's server
+
+A working copy records its server in `.leep/config.json`. `LEEP_SERVER`
+naming another one is usually an environment exported for a different
+checkout, so ([ADR 0136](adr/0136-leep-server-against-the-working-copy.md)):
+
+- A command that writes to the server, or writes the working files or
+  folders from what it answers (`commit`, `amend`, `land`, `branch NAME`,
+  `tag NAME`, `undo`, `switch`, `checkout`, `restore`, `reset`, `sync`,
+  `apply`, `merge`, `rebase`, `cherry-pick`, `revert`, `bisect`, `stash`
+  except `list` and `show`, review decisions, `workspace add` and
+  `remove`), refuses before any request: exit 1, `--json` code
+  `server_mismatch`, naming both servers.
+- Every other command reads from `LEEP_SERVER` as before, after one
+  `leep: warning: LEEP_SERVER (...) is not this working copy's server
+  (...)` line on stderr. Its stdout and exit code do not change.
+- `--server URL` is always meant and is not checked.
+
+The two match when they name the same address: scheme and host without
+case, `:443` or `:80` as no port, without a trailing slash, the same path.
+`https` for a recorded `http` of the same host matches; the reverse does
+not. Credentials are never printed.
+
+When the server really moved, `leep config server URL` records the new
+address: it takes the working copy lock, refuses without a base or when
+the new address does not have the base changeset, and says so when
+`config.json` keeps a token, which will then go to the new address.
+`leep config server` prints the recorded address; `--global` and `--unset`
+are refused.
 
 ## Commit messages
 
@@ -442,7 +474,7 @@ of the operator's and no server stores it
 
 | Command | Effect |
 |---|---|
-| `leep whoami` | The principal on the first line alone, then `kind`, `role`, `lineage` (root `>` ... `>` you, for a delegated identity), the grants (`refs`, `paths`: `any` when unrestricted; `checks`; `may review`, `may spawn`), `expires` (UTC and how long from now, or `never`), then what is known here: `server: URL (from --server \| LEEP_SERVER \| this working copy's .leep/config.json)`, `token: from SOURCE` (see below; `none` when no token is sent), `working copy: DIR, ref REF, base ID`, and the session key and model in force with where each comes from. When the server cannot be asked or refuses the token, it prints the local lines on stderr before the error, so the server asked and the token sent are always named. `--json` prints `GET /v1/whoami` plus `local: {server, server_source, token_source, token_file?, working_copy, target_ref, base, session, model}`. Works outside a working copy. |
+| `leep whoami` | The principal on the first line alone, then `kind`, `role`, `lineage` (root `>` ... `>` you, for a delegated identity), the grants (`refs`, `paths`: `any` when unrestricted; `checks`; `may review`, `may spawn`), `expires` (UTC and how long from now, or `never`), then what is known here: `server: URL (from --server \| LEEP_SERVER \| this working copy's .leep/config.json)`, `token: from SOURCE` (see below; `none` when no token is sent), `working copy: DIR, ref REF, base ID`, and the session key and model in force with where each comes from. When the server cannot be asked or refuses the token, it prints the local lines on stderr before the error, so the server asked and the token sent are always named. `--json` prints `GET /v1/whoami` plus `local: {server, server_source, token_source, token_file?, working_copy, recorded_server?, server_mismatch, target_ref, base, session, model}`; in a working copy whose server `LEEP_SERVER` does not name, a `mismatch:` line names both. Works outside a working copy. |
 | `leep agent spawn NAME [--ttl D] [--role read\|write] [--ref P]... [--path P]... [--check C]... [--review] [--spawn] [--token-file F]` | Make `<you>/NAME` with at most your own grants (the server refuses wider ones). `--ttl` takes seconds or a number with `s`, `m`, `h` or `d`. Prints the name, grants, expiry and `token: ...` once; no server keeps it. The same identity works on every server that lists the operator's signing key. A server without the signing key spawns nothing (exit 1, `login_unavailable`). With `--token-file F` the token goes to a new file of mode 0600 instead (an existing file is refused before anything is made) and is printed nowhere. `--json` prints the server's answer: `agent` (`name`, `grants`, `expires`), `lineage` and `token` (or `token_file`). |
 | `leep agent list [--all]` | Since ADR 0119 no server stores identities, so the server refuses (exit 1) and says so; `leep whoami` with a child's token shows its grants. |
 | `leep agent revoke NAME` | Refused likewise (exit 1): the operator revokes a name, and everything under it, in the tokens file's `signed.revoked`. Tokens are short-lived (an hour by default). |
@@ -1696,6 +1728,7 @@ line, in addition to the usual text on stderr:
 | `not_found` | 4 | Something named does not exist. |
 | `conflict` | 5 | Conflicts to resolve, or (with `retryable: true`) a concurrent update that won. |
 | `nothing_to_do` | 6 | Nothing to record. |
+| `server_mismatch` | 1 | `LEEP_SERVER` names another server than the working copy's, and the command would write; nothing was sent (ADR 0136). |
 
 When the server named the error (servers since error codes; see
 [FORMATS.md](FORMATS.md), "Error codes"), the object also carries
@@ -1787,7 +1820,7 @@ changeset yet (exit 1: commit first, or name a ref).
 
   | Variable | Effect |
   |---|---|
-  | `LEEP_SERVER` | Server URL; `--server` overrides it, and it overrides `.leep/config.json`. |
+  | `LEEP_SERVER` | Server URL; `--server` overrides it. In a working copy whose recorded server it does not name, commands that write refuse and others warn (see "LEEP_SERVER and a working copy's server"). |
   | `LEEP_TOKEN` | Bearer token; `--token` overrides it, and it overrides the agent environment's token file, `.leep/config.json` and the stored login. |
   | `LEEP_AGENT_ENV` | The agent environment file to use instead of the working copy's `.leep/agent.json` (see "The agent environment"). |
   | `LEEP_EXTRA_HEADERS` | Extra headers sent on every request, one `Name: value` per line (for a server behind a gateway such as Cloudflare Access: `CF-Access-Client-Id` and `CF-Access-Client-Secret`). They and the token go only to the server's address and to what it redirects to on the same host and port, http to https included. A redirect to any other address is not followed; the command fails and names it, which usually means the gateway wants a login because its service token is missing or expired. `leep upgrade` follows a release site's redirects to another host, without them. A malformed line fails every command with a user error naming the line; values are never printed. The token's `Authorization` wins over one given here. |

@@ -19,6 +19,8 @@ use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
 
 #[derive(Default)]
 pub struct Data {
+    /// Every request received, as `METHOD /path`, in order.
+    pub requests: Vec<String>,
     pub blobs: HashMap<Hash, Vec<u8>>,
     pub changesets: HashMap<ChangesetId, Changeset>,
     pub files: HashMap<ChangesetId, BTreeMap<String, FileInfo>>,
@@ -272,6 +274,17 @@ pub struct Tokens {
     pub read: &'static str,
 }
 
+/// Records every request in `Data::requests`, auth refusals included.
+async fn log_request(
+    State(s): State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let line = format!("{} {}", req.method(), req.uri().path());
+    s.lock().unwrap().requests.push(line);
+    next.run(req).await
+}
+
 /// The token the auth gate answers "token expired" for.
 pub const EXPIRED_TOKEN: &str = "expired-token";
 
@@ -359,6 +372,10 @@ impl Mock {
             Some(t) => router.layer(axum::middleware::from_fn_with_state(t, gate)),
             None => router,
         }
+        .layer(axum::middleware::from_fn_with_state(
+            data.clone(),
+            log_request,
+        ))
         .with_state(data.clone());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();

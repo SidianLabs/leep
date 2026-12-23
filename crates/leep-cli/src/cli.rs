@@ -1,5 +1,6 @@
 //! Argument parsing and dispatch.
 
+use crate::server_match;
 use std::ffi::OsString;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -32,8 +33,10 @@ const DEFAULT_SERVER: &str = "http://127.0.0.1:8080";
     after_help = help::EXIT_CODES
 )]
 pub struct Cli {
-    /// Server URL (overrides the working copy config).
-    #[arg(long, global = true, env = "LEEP_SERVER", hide = true)]
+    /// Server URL (overrides LEEP_SERVER and the working copy config). Kept
+    /// apart from LEEP_SERVER, which a working copy compares with its own
+    /// server (ADR 0136).
+    #[arg(long, global = true, hide = true)]
     pub server: Option<String>,
     /// Bearer token (or set LEEP_TOKEN; falls back to `.leep/config.json`).
     #[arg(long, global = true, hide_env_values = true, hide = true)]
@@ -489,15 +492,19 @@ fn token_for(
     }
 }
 
-/// Where `--server`/`LEEP_SERVER` or the working copy's server came from.
+/// The server `--server` or else `LEEP_SERVER` names, and which.
+fn given_server(cli: &Cli) -> Option<(String, server_match::Source)> {
+    cli.server
+        .clone()
+        .map(|s| (s, server_match::Source::Flag))
+        .or_else(|| server_match::env_server().map(|s| (s, server_match::Source::Env)))
+}
+
+/// Where the server in use came from.
 fn server_source(cli: &Cli) -> &'static str {
-    match &cli.server {
-        Some(s) if std::env::var("LEEP_SERVER").ok().as_deref() == Some(s.as_str()) => {
-            "LEEP_SERVER"
-        }
-        Some(_) => "--server",
-        None => "this working copy's .leep/config.json",
-    }
+    given_server(cli)
+        .map_or(server_match::Source::WorkingCopy, |(_, s)| s)
+        .describe()
 }
 
 /// The server-free half of `leep whoami`.
@@ -517,6 +524,11 @@ fn whoami_local(
             .and(crate::agent_env::loaded().env.token_file.as_ref())
             .map(|f| f.display().to_string()),
         working_copy: wc.map(|w| w.root.display().to_string()),
+        recorded_server: wc.map(|w| leep_core::redact::without_credentials(&w.config.server)),
+        server_mismatch: cli.server.is_none()
+            && wc
+                .zip(server_match::env_server())
+                .is_some_and(|(w, used)| !server_match::same(&w.config.server, &used)),
         target_ref: wc.map(|w| w.config.target_ref.clone()),
         base: wc.and_then(|w| w.state.base).map(crate::fmt::short),
         session: env::session_in_force(wc),
@@ -651,9 +663,8 @@ fn run_with(
         let wc = WorkCopy::discover(&std::env::current_dir()?).ok();
         let env = env_token();
         let ctx = auth::AuthCtx {
-            server: cli
-                .server
-                .clone()
+            server: given_server(&cli)
+                .map(|(s, _)| s)
                 .or_else(|| wc.as_ref().map(|w| w.config.server.clone())),
             flag: cli.token.as_deref(),
             env: env.as_deref(),
@@ -666,9 +677,8 @@ fn run_with(
         // Anywhere: a working copy only lends its server and token, sent
         // with downloads from that server's own origin.
         let wc = WorkCopy::discover(&std::env::current_dir()?).ok();
-        let server = cli
-            .server
-            .clone()
+        let server = given_server(&cli)
+            .map(|(s, _)| s)
             .or_else(|| wc.as_ref().map(|w| w.config.server.clone()));
         let token = server
             .as_deref()
@@ -683,7 +693,8 @@ fn run_with(
     // object between this command fetching it and reading it.
     let cache = cache.holding();
     if let Command::Init(args) = &cli.command {
-        let server = cli.server.as_deref().unwrap_or(DEFAULT_SERVER);
+        let given = given_server(&cli).map(|(s, _)| s);
+        let server = given.as_deref().unwrap_or(DEFAULT_SERVER);
         let (token, _) = token_for(&cli, None, server);
         // Only an explicit `--token` is persisted, never an ambient env var.
         let store = cli.token.as_deref().is_some_and(|t| !t.trim().is_empty());
@@ -697,9 +708,20 @@ fn run_with(
     }
 
     let wc = WorkCopy::discover(&std::env::current_dir()?);
+    // In a working copy, LEEP_SERVER must name its own server unless
+    // --server says otherwise (ADR 0136): a command that would write
+    // refuses before it sends anything; one that reads says so once.
+    if let (None, Some(used), Ok(w)) = (&cli.server, server_match::env_server(), &wc) {
+        if !server_match::same(&w.config.server, &used) {
+            match server_match::refuses(&cli.command) {
+                Some(what) => return Err(server_match::refusal(what, &w.config.server, &used)),
+                None => server_match::warn(&w.config.server, &used),
+            }
+        }
+    }
     let server_for = |wc: Option<&WorkCopy>| -> Result<String> {
-        cli.server
-            .clone()
+        given_server(&cli)
+            .map(|(s, _)| s)
             .or_else(|| wc.map(|w| w.config.server.clone()))
             .ok_or_else(|| {
                 CliError::user(

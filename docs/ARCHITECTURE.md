@@ -1126,6 +1126,11 @@ taken before the cache lock, and `leep cache prune` never takes it.
 `.leep/workspace.json` (in the new one, naming the origin) and
 `.leep/workspaces.json` (in the origin, listing them); `remove` deletes only
 a folder linked both ways ([ADR 0133](adr/0133-workspaces.md)).
+`--server` and `LEEP_SERVER` are read apart: in a working copy whose
+recorded server `LEEP_SERVER` does not name (`server_match.rs`), a command
+that writes refuses before its first request and a read warns once; only
+`leep config server URL` moves a working copy to a new address
+([ADR 0136](adr/0136-leep-server-against-the-working-copy.md), Proposed).
 `WorkCopy::save_state` is the only writer of `state.json`. Uncommitted
 work is whatever differs from that record. A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
