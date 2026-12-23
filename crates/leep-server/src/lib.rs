@@ -1992,8 +1992,30 @@ async fn merge_base(
     State(repo): S,
     Query(q): Query<MergeBaseQuery>,
 ) -> ApiResult<Json<MergeBaseResponse>> {
-    let base = repo.merge_base(cid(&q.a)?, cid(&q.b)?).await?;
-    Ok(Json(MergeBaseResponse { base }))
+    let (a, b) = (cid(&q.a)?, cid(&q.b)?);
+    let base = repo.merge_base(a, b).await?;
+    let bases = repo.merge_bases(a, b).await?;
+    let squashes_counted = Some(repo.squash_held_complete().await?);
+    // Name the squash that made the base newer, looked for on both sides
+    // above the plain base: a client refusing to squash on it says which.
+    let mut squash = None;
+    if let (Some(p), [held]) = (base, bases.as_slice()) {
+        if *held != p {
+            let floor = repo.generation(p).await?;
+            for side in [b, a] {
+                squash = repo.squash_holding(side, floor, *held, 1_000).await?;
+                if squash.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Json(MergeBaseResponse {
+        base,
+        bases,
+        squash,
+        squashes_counted,
+    }))
 }
 
 async fn git_style(State(repo): S) -> ApiResult<Json<leep_core::api::GitStyleResponse>> {

@@ -1284,6 +1284,12 @@ side has nothing behind the merge base that the base lacks (`side_is_clear`,
 up to 10,000 changesets, shorter side first), its walk is all it alone
 holds, and the `squash-of-v1` and `squash-held-v1` rows of what it walked
 find every such pair; otherwise the paint-down walk lists both sides.
+`/v1/merge-base` answers the plain base and, beside it, these bases and the
+squash that makes them differ; where they differ `leep land --squash`, which
+works from the plain base, refuses. Where no row counts, the CLI looks for a
+changeset on the target with the tree of a commit of the branch, and stops a
+merge or squash that would bring back what the branch changed since (ADR
+0129, amendment of 2026-12-23).
 Identical changes on both sides merge trivially. Text files merge by line
 (`diffy`). Binary files and delete-vs-modify cases are returned as conflicts.
 A text merge that would cost too much CPU is refused with an error, by a price

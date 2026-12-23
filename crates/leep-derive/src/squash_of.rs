@@ -51,6 +51,35 @@ impl Repo {
         Ok(row.and_then(|b| SquashOf::decode(&b).ok()))
     }
 
+    /// The newest squash on the first-parent line of `from`, above
+    /// generation `floor`, whose row holds `held`: what made `held` a
+    /// common ancestor in [`Repo::merge_bases`]. Looks at most `steps`
+    /// changesets; `None` if none of them is one.
+    pub async fn squash_holding(
+        &self,
+        from: ChangesetId,
+        floor: u64,
+        held: ChangesetId,
+        steps: usize,
+    ) -> Result<Option<ChangesetId>> {
+        let mut at = from;
+        for _ in 0..steps {
+            if self.generation(at).await? <= floor {
+                break;
+            }
+            if let Some(row) = self.squash_of(at).await? {
+                if row.holds.contains(&held) {
+                    return Ok(Some(at));
+                }
+            }
+            match self.get_changeset(at).await?.parents.first() {
+                Some(p) => at = *p,
+                None => break,
+            }
+        }
+        Ok(None)
+    }
+
     /// The row `cs` gets as a squash of `tip`, or why the claim is refused
     /// (`Invalid`, a 400): `cs` has one parent P, the tree of `tip`, and P
     /// is an ancestor of `tip`.

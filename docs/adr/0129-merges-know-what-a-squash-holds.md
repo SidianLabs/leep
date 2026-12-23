@@ -446,6 +446,34 @@ requests on T still close by the content rules of ADR 0087. They do not
 close because S landed, since S is not a carry of T. The CLI's squash
 stays one changeset with no `leep.rebased_from`.
 
+## Amendment (2026-12-23): stacked branches the rows do not reach
+
+The rule for a merge's bases does not change. What changes is how the CLI
+treats a branch stacked on a squashed review ref where the bases above are
+not used, since a merge against the plain base there drops, without a
+conflict, a commit of the branch that undoes part of the squashed ref.
+
+- `/v1/merge-base` adds three fields, all `#[serde(default)]` and left out
+  when empty: `bases` (what `merge_bases` answers), `squash` (the squash
+  on either side's first-parent line, above the plain base and at most
+  1,000 steps down, whose row holds the one counted base, when it differs
+  from `base`), and `squashes_counted` (whether the marker is set). `base`
+  stays the plain answer, so older clients read what they read before.
+- `leep land --squash` keeps working from the plain base, and refuses
+  (exit 5) when `bases` is one changeset other than `base`: it names the
+  squash and says to merge the target first. A merge then counts the
+  squash and is right.
+- Where no row counts (no claim was recorded, or the marker is not set),
+  `leep merge` and `leep land --squash` look for the one sign the client
+  can see: a changeset on the target since the plain base with the same
+  root tree as a commit of the branch since it. If the branch, after that
+  commit, changed back a line or a file the commit brought, they stop
+  before changing anything; `--against-old-base` goes on. This is a check
+  in the client only. `MergeRequest` and the server's merge are as before.
+  A squashed ref that got more commits after the branch started leaves no
+  equal tree, and the client cannot see it; the merge then conflicts, which
+  loses nothing.
+
 ## Related
 A private review ref, readable by named identities only, has been suggested. A
 squash of one could use the same row. But the row would then name changesets

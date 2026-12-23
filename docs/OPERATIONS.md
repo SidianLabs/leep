@@ -1536,6 +1536,8 @@ need git credentials: they land in Leep and the mirror pushes.
    holds`), so a merge takes the `main` from before the lower ref as the
    base, and a commit of yours that undoes part of the lower ref is lost
    without a word ([CLI.md](CLI.md#landing-a-branch-as-one-changeset)).
+   `leep merge` and `leep land --squash` stop with exit 5 when they see
+   this, and print the commands; do not go on with `--against-old-base`.
 3. If you want GitHub's CI before landing, open a pull request
    from that branch into `main`
    (`gh pr create --head review/<area>-<desc> --base main`). The body uses
@@ -1736,8 +1738,10 @@ are made by `index-reviews`, not by a migration.
    squash row and are the merges of before ADR 0129, at the same cost; after
    it, `leep merge` of a branch stacked on a squashed review ref merges
    against the ref's tip. `leep land --squash` and the replay of a stack in
-   a land count no squash row either way, so stacked branches still follow
-   CLI.md, "A branch stacked on a squashed branch". Running it again adds nothing and mends a row that does not decode
+   a land count no squash row either way; `leep land --squash` refuses such
+   a branch and says to merge `main` first (CLI.md, "A branch stacked on a
+   squashed branch"). Running it again adds nothing and mends a row that
+   does not decode
    or is out of order. Before going back to a version that does not write
    the rows, run `leep-server index-squash-holds --undo`, which takes the
    marker away, so that squashes stored by the older version cannot be

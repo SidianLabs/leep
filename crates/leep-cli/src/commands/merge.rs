@@ -51,6 +51,12 @@ pub struct MergeArgs {
     /// Agent session of a clean merge commit, as for `commit`.
     #[arg(long, env = "LEEP_AGENT_SESSION")]
     pub agent_session: Option<String>,
+    /// Merge against the base from before a squash of part of this branch
+    /// landed on REV, even though that brings back what the branch undid of
+    /// it since (see "A branch stacked on a squashed branch" in
+    /// docs/CLI.md).
+    #[arg(long, conflicts_with = "abort")]
+    pub against_old_base: bool,
 }
 
 pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
@@ -68,7 +74,8 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
         })?;
     let name = args.rev.as_deref().unwrap_or_default();
     let other = ctx.remote().resolve(name)?;
-    let fork = ctx.client.merge_base(&base, &other)?.base;
+    let found = ctx.client.merge_base(&base, &other)?;
+    let fork = found.base;
 
     if fork == Some(other) {
         if ctx.json {
@@ -101,6 +108,19 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
             );
         }
         return Ok(0);
+    }
+
+    // A server that counts what squashes hold merges against the right base
+    // itself; otherwise look for an equal tree before anything changes.
+    let counted = matches!(found.bases.as_slice(), [b] if Some(*b) != fork);
+    if let (Some(fork), false, false) = (fork, counted, args.against_old_base) {
+        let what = format!("merging {}", crate::fmt::one_line(name));
+        let branch = ctx.wc.config.target_ref.clone();
+        match crate::stacked::check(&ctx.client, base, other, fork) {
+            crate::stacked::Outcome::Clear => {}
+            crate::stacked::Outcome::Unchecked(line) => eprintln!("warning: {line}"),
+            o => return Err(crate::stacked::refusal(&o, &what, &branch, name)),
+        }
     }
 
     let message = super::paragraphs(&args.message)
