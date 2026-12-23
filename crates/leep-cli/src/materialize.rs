@@ -37,6 +37,123 @@ pub fn list_files(ctx: &Ctx, id: &ChangesetId) -> Result<BTreeMap<String, FileIn
     Ok(out)
 }
 
+/// Files of `to`, as [`list_files`] gives them, built from the working
+/// copy's record and the diff from its base where that is provably `to`'s
+/// tree: one small diff instead of listing every file. Anything that
+/// cannot be proven is listed, as before.
+pub fn target_files(ctx: &Ctx, to: &ChangesetId) -> Result<BTreeMap<String, FileInfo>> {
+    if let Some((base, record)) = recorded(ctx) {
+        if let Some(files) = by_diff(ctx, &base, record, to) {
+            return Ok(files);
+        }
+    }
+    list_files(ctx, to)
+}
+
+/// Files of `to` from those of `from` (`from_files`, complete, as
+/// [`list_files`] or [`target_files`] gave them) and the diff between the
+/// two, proven as in [`target_files`]; else listed.
+pub fn files_from(
+    ctx: &Ctx,
+    from: &ChangesetId,
+    from_files: &BTreeMap<String, FileInfo>,
+    to: &ChangesetId,
+) -> Result<BTreeMap<String, FileInfo>> {
+    if by_diff_allowed(ctx) {
+        if let Some(files) = by_diff(ctx, from, from_files.clone(), to) {
+            return Ok(files);
+        }
+    }
+    list_files(ctx, to)
+}
+
+/// A full checkout, and not turned off with `LEEP_LIST_BY_DIFF=0`. A
+/// sparse checkout's files are not a whole tree, so they cannot be proven.
+fn by_diff_allowed(ctx: &Ctx) -> bool {
+    std::env::var("LEEP_LIST_BY_DIFF").map_or(true, |v| v.trim() != "0")
+        && ctx.wc.prefixes() == [String::new()]
+}
+
+/// The base and the record as a listing, when a diff from the base may
+/// stand for a listing: nothing half done (a checkout, an overlay, a merge
+/// or pick waiting for its commit) left the record other than the base.
+fn recorded(ctx: &Ctx) -> Option<(ChangesetId, BTreeMap<String, FileInfo>)> {
+    let st = &ctx.wc.state;
+    if !by_diff_allowed(ctx)
+        || st.materializing.is_some()
+        || st.overlaying.is_some()
+        || st.merge_in_progress.is_some()
+        || st.pick_in_progress.is_some()
+    {
+        return None;
+    }
+    let base = st.base?;
+    let mut record = BTreeMap::new();
+    for (p, f) in &st.files {
+        let info = FileInfo {
+            path: leep_core::RepoPath::new(p.as_str()).ok()?,
+            content: f.content,
+            kind: f.kind,
+            size: f.size,
+        };
+        record.insert(p.clone(), info);
+    }
+    Some((base, record))
+}
+
+/// `files` (said to be `from`'s) with the diff to `to` applied, if the
+/// result's root tree is `to`'s as the server states it. `None` sends the
+/// caller to the listing: the diff failed or ran past one page, an entry's
+/// old side is not what `files` holds, or the tree differs, which catches a
+/// record that drifted anywhere and a diff answer missing or adding an entry.
+fn by_diff(
+    ctx: &Ctx,
+    from: &ChangesetId,
+    mut files: BTreeMap<String, FileInfo>,
+    to: &ChangesetId,
+) -> Option<BTreeMap<String, FileInfo>> {
+    let limit = leep_core::api::MAX_PATHS_LIMIT;
+    let diff = ctx
+        .client
+        .diff_page(Some(from), to, None, None, Some(limit), None)
+        .ok()?;
+    if diff.next.is_some() {
+        return None;
+    }
+    for e in diff.entries {
+        let path = e.path.to_string();
+        let held = files.get(&path).map(|f| (f.content, f.kind));
+        if held != e.old.as_ref().map(|f| (f.content, f.kind)) {
+            return None;
+        }
+        match e.new {
+            Some(f) => files.insert(path, f),
+            None => files.remove(&path),
+        };
+    }
+    // From the server's own record of `to`, never from the diff's answer.
+    let q = crate::client::LogQuery {
+        limit: Some(1),
+        ..Default::default()
+    };
+    let entry = ctx
+        .client
+        .log_summary(to, &q)
+        .ok()?
+        .entries
+        .into_iter()
+        .next()?;
+    if entry.id != *to {
+        return None;
+    }
+    let root = crate::tree_hash::root_of(
+        files
+            .values()
+            .map(|f| (f.path.as_str(), f.content, f.kind, f.size)),
+    );
+    (root == entry.root_tree).then_some(files)
+}
+
 /// Make the working copy match `target` and record it as the base.
 ///
 /// Only paths whose recorded content differs are touched. Untracked files in
@@ -48,7 +165,7 @@ pub fn list_files(ctx: &Ctx, id: &ChangesetId) -> Result<BTreeMap<String, FileIn
 /// local edits; running it again with the same target finishes it. State is
 /// saved even on failure so the files already moved are recorded.
 pub fn materialize(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
-    let listing = list_files(ctx, &target)?;
+    let listing = target_files(ctx, &target)?;
     materialize_listed(ctx, target, listing, force)
 }
 

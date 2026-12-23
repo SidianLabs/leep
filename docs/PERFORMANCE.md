@@ -5350,7 +5350,37 @@ size of the repository rather than with the change:
 - Moving the working copy between two commits lists the whole target
   (10 pages, 15 MB) even when 5 files differ: 1.4 s on localhost, 2.3 s at
   50 ms, more on a link with little bandwidth. A warm init and both
-  retries pay the same 15 MB.
+  retries pay the same 15 MB. Since ADR 0137 a move goes by a proven diff instead; see "Moves by
+  diff" below. A warm init and the retries still list.
+
+### Moves by diff
+
+[ADR 0137](adr/0137-moves-list-by-a-proven-diff.md) builds the target's
+files from the working copy's record and one `GET /v1/diff`, proven
+against the target's root tree, instead of listing them. Measured
+2026-12-23 on the same machine and setup as above (release build, SQLite,
+localhost and 25 ms each way), on a tree of the same shape (100,000
+paths, 7,479 folders) whose files are small (median 200 B): the listing's
+cost follows the paths, not the bytes. Each step ran with
+`LEEP_LIST_BY_DIFF=0` and without it, interleaved, on the same binary and
+data; medians of 3 runs (6 for the switch), localhost / 50 ms.
+`scripts/scale-switch-by-diff.sh` runs it. Raw:
+[research/scale/switch-by-diff-2026-12-23.jsonl](research/scale/switch-by-diff-2026-12-23.jsonl).
+
+| | Listing | By diff | Requests | Listing pages | Server CPU (local) |
+|---|---|---|---|---|---|
+| Switch to a branch 5 files away | 1.56 s / 2.38 s | 0.98 s / 1.34 s | 15 → 6 | 11 → 0 | 0.58 → 0.07 s |
+| Land on a moved branch, clean | 1.54 s / 2.32 s | 0.94 s / 1.28 s | 15 → 6 | 11 → 0 | 0.66 → 0.10 s |
+| Land on a moved branch, one uncommitted change carried | 2.67 s / 4.35 s | 1.54 s / 2.24 s | 32 → 13 | 22 → 0 | 1.23 → 0.13 s |
+| Sync onto a moved branch with one uncommitted change | 2.53 s / 4.06 s | 1.35 s / 1.97 s | 29 → 10 | 22 → 0 | 1.13 → 0.10 s |
+
+(11 pages, not 10: this tree holds one more file than 100,000.) A move by
+diff asks for one diff and one log entry for each listing it replaces
+(the carry and the sync replace two: the new base and the rebased
+snapshot). The client's CPU hardly changes (0.99 → 0.91 s for the
+switch): what is left is reading the files' metadata, `state.json` and
+the 60-80 ms of hashing the map, so that is now the floor rather than the
+listing. A sparse checkout still lists.
 
 ## Agents on separate branches
 

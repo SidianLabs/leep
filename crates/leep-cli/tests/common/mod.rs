@@ -19,6 +19,15 @@ use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
 
 #[derive(Default)]
 pub struct Data {
+    /// Leave the last entry out of each diff answer, as a faulty server
+    /// might; a client must notice rather than trust it.
+    pub diff_drop: bool,
+    /// Add an entry no changeset has to each diff answer.
+    pub diff_extra: bool,
+    /// Called once, at the first blob download (single or batch), then
+    /// cleared: a test edits files there, as a user would mid-download.
+    #[allow(clippy::type_complexity)]
+    pub on_first_blob: Option<Box<dyn FnOnce() + Send>>,
     pub blobs: HashMap<Hash, Vec<u8>>,
     pub changesets: HashMap<ChangesetId, Changeset>,
     pub files: HashMap<ChangesetId, BTreeMap<String, FileInfo>>,
@@ -492,6 +501,10 @@ async fn get_blob(
     let h: Hash = hash
         .parse()
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad hash"))?;
+    let hook = s.lock().unwrap().on_first_blob.take();
+    if let Some(f) = hook {
+        f();
+    }
     let delay = {
         let mut d = s.lock().unwrap();
         d.blob_gets_in_flight += 1;
@@ -1081,6 +1094,40 @@ async fn get_changeset(
     }
 }
 
+/// The root tree of `id`'s files, as the real server's `TreeNode`s give
+/// it. Built here by recursion on the first path component, apart from
+/// the client's own (bottom-up) builder, so each checks the other.
+fn root_tree(d: &Data, id: ChangesetId) -> Hash {
+    fn node(files: Vec<(&str, &FileInfo)>) -> Hash {
+        use leep_core::tree::{TreeEntry, TreeNode};
+        let mut n = TreeNode::default();
+        let mut dirs: BTreeMap<&str, Vec<(&str, &FileInfo)>> = BTreeMap::new();
+        for (p, f) in files {
+            match p.split_once('/') {
+                None => {
+                    n.entries.insert(
+                        p.to_string(),
+                        TreeEntry::File {
+                            content: f.content,
+                            kind: f.kind,
+                            size: f.size,
+                        },
+                    );
+                }
+                Some((dir, rest)) => dirs.entry(dir).or_default().push((rest, f)),
+            }
+        }
+        for (dir, sub) in dirs {
+            n.entries
+                .insert(dir.to_string(), TreeEntry::Dir { tree: node(sub) });
+        }
+        n.hash()
+    }
+    d.files.get(&id).map_or(Hash::of_blob(b""), |files| {
+        node(files.iter().map(|(p, f)| (p.as_str(), f)).collect())
+    })
+}
+
 fn changeset_info(d: &Data, id: ChangesetId) -> Resp<ChangesetInfo> {
     let cs = d
         .changesets
@@ -1090,7 +1137,7 @@ fn changeset_info(d: &Data, id: ChangesetId) -> Resp<ChangesetInfo> {
     Ok(Json(ChangesetInfo {
         id,
         generation: generation(d, id),
-        root_tree: Hash::of_blob(b""),
+        root_tree: root_tree(d, id),
         changeset: cs,
         path_at: None,
         renamed: None,
@@ -1509,7 +1556,7 @@ fn log_of(d: &Data, id: ChangesetId, raw: &Option<String>) -> Resp<LogResponse> 
             entries.push(ChangesetInfo {
                 id: c,
                 generation,
-                root_tree: Hash::of_blob(b""),
+                root_tree: root_tree(d, c),
                 changeset: cs,
                 path_at: follow
                     .then(|| q.iter().find(|(k, _)| k == "path"))
@@ -1552,7 +1599,14 @@ async fn diff(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Resp<DiffResp
         .map_err(bad_id)?
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "missing to"))?;
     let none = BTreeMap::new();
-    let old = from.map_or(&none, |f| &d.files[&f]);
+    let old = match from {
+        None => &none,
+        Some(f) => d
+            .files
+            .get(&f)
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such changeset"))?,
+    };
+    let prefix = q.get("prefix").map_or("", String::as_str);
     let new = d
         .files
         .get(&to)
@@ -1563,14 +1617,34 @@ async fn diff(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Resp<DiffResp
         .chain(new.keys())
         .collect::<std::collections::BTreeSet<_>>()
     {
+        if !RepoPath::new(path.as_str()).unwrap().is_within(prefix) {
+            continue;
+        }
         let (o, n) = (old.get(path), new.get(path));
-        if o.map(|f| (f.content, f.kind)) != n.map(|f| (f.content, f.kind)) {
+        // As the real tree diff: any field of the entry, size included.
+        if o.map(|f| (f.content, f.kind, f.size)) != n.map(|f| (f.content, f.kind, f.size)) {
             entries.push(DiffEntry {
                 path: RepoPath::new(path.as_str()).unwrap(),
                 old: o.cloned(),
                 new: n.cloned(),
             });
         }
+    }
+    if d.diff_drop {
+        entries.pop();
+    }
+    if d.diff_extra {
+        let content = Hash::of_blob(b"diff_extra");
+        entries.push(DiffEntry {
+            path: RepoPath::new("zzz-not-in-any-changeset").unwrap(),
+            old: None,
+            new: Some(FileInfo {
+                path: RepoPath::new("zzz-not-in-any-changeset").unwrap(),
+                content,
+                kind: FileKind::Regular,
+                size: 10,
+            }),
+        });
     }
     let mut resp = DiffResponse {
         entries,
@@ -1628,7 +1702,7 @@ async fn last_change(
         changeset: ChangesetInfo {
             id,
             generation: 0,
-            root_tree: Hash::of_blob(b""),
+            root_tree: root_tree(&d, id),
             changeset: cs,
             path_at: None,
             renamed: None,
@@ -1941,6 +2015,10 @@ async fn blob_batch(
     State(s): State<Shared>,
     Json(req): Json<BlobBatchRequest>,
 ) -> Result<Vec<u8>, (StatusCode, Json<ErrorResponse>)> {
+    let hook = s.lock().unwrap().on_first_blob.take();
+    if let Some(f) = hook {
+        f();
+    }
     let mut d = s.lock().unwrap();
     if !d.batch {
         return Err(err(StatusCode::NOT_FOUND, "no such route"));
