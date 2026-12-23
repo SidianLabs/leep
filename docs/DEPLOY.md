@@ -1059,6 +1059,9 @@ or run `--undo`. The causes:
 
 Exit 2 means it could not run; the feature may be recorded and the guard set.
 Run it again, or run `--undo`.
+A run that is killed is left the same way: in a rehearsal, one killed
+halfway had added rows and set the guard, so older servers were locked out,
+but not the marker. Run it again.
 
 `upgrade-index` without `--yes` changes nothing and exits 1 when it has work to
 suggest. Read the release notes before `migrate`: they say when the old servers
