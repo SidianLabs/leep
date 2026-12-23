@@ -1108,7 +1108,9 @@ member wrote), or one above, below or at such a path, cannot be split
 (taken again until none is new: a file above such a path relates every
 path under the file): it is never in `clean` and is a conflict once,
 between the head's file and the stack's own, which still holds the
-skipped change, with every differing region marked (`merged_with_markers` is
+skipped change (marked, so taking the stack's side brings it back, only
+where the head reverted or changed those lines since), with every
+differing region marked (`merged_with_markers` is
 `None` where one side has no file, a link or no text; the client then
 blocks `leep commit` until `leep resolve`). The head already holding the
 stack's file there is no conflict. So a path that was clean before (the
