@@ -599,6 +599,73 @@ fn commands_that_carry_edits_download_in_batches() {
     }
 }
 
+/// A `sync` whose snapshot of the uncommitted changes cannot be stored
+/// says that nothing changed locally, and nothing did: the files, the
+/// edits and the record are as they were. The upload fails as single PUTs
+/// the server refuses, as a batch the server answers short, and as a batch
+/// a proxy refuses followed by refused PUTs.
+#[test]
+fn a_sync_whose_snapshot_upload_fails_says_nothing_changed_locally() {
+    for case in ["puts refused", "batch short", "batch and puts refused"] {
+        let mock = Mock::start();
+        let main = mock.seed(
+            None,
+            &[
+                ("a.txt", "a\n", FileKind::Regular),
+                ("c.txt", "c\n", FileKind::Regular),
+            ],
+            &[],
+        );
+        let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut ctx = init_wc(&mock, dir.path(), cache.path());
+        mock.seed(Some(main), &[("b.txt", "b\n", FileKind::Regular)], &[]);
+        fs::write(dir.path().join("a.txt"), "mine\n").unwrap();
+        fs::write(dir.path().join("c.txt"), "mine too\n").unwrap();
+        let state = fs::read(dir.path().join(".leep/state.json")).unwrap();
+        {
+            let mut d = mock.data.lock().unwrap();
+            match case {
+                "puts refused" => d.put_refuse = Some(400),
+                "batch short" => {
+                    d.upload_batch = true;
+                    d.upload_short = true;
+                }
+                _ => {
+                    d.upload_batch = true;
+                    d.upload_refuse = Some(400);
+                    d.put_refuse = Some(400);
+                }
+            }
+        }
+        let e = sync(&mut ctx, &SyncArgs::default()).unwrap_err();
+        assert!(
+            e.message().contains("nothing changed locally"),
+            "{case}: {}",
+            e.message()
+        );
+        if case != "puts refused" {
+            assert!(
+                !mock.data.lock().unwrap().uploads.is_empty(),
+                "{case}: no batch"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "mine\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("c.txt")).unwrap(),
+            "mine too\n"
+        );
+        assert!(!dir.path().join("b.txt").exists(), "{case}");
+        assert_eq!(
+            fs::read(dir.path().join(".leep/state.json")).unwrap(),
+            state
+        );
+        assert_eq!(ctx.wc.state.base, Some(main), "{case}");
+    }
+}
+
 /// The put back of a `sync` cannot save what a file it is leaving held
 /// before (here `.leep/saved` is a file, so no folder can be made there):
 /// the error says so, names the snapshot the sync saved the changes in, and

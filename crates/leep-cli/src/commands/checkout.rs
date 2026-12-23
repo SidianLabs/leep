@@ -130,7 +130,17 @@ pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
         return finish(ctx, new_base, &stats, moved, None, &[], &[]);
     }
 
-    let snapshot = snapshot::create(ctx, &st, "leep: sync snapshot".into(), "sync")?;
+    // Before the snapshot is stored, only the server holds anything new
+    // (the moved commits, which no ref names yet).
+    let snapshot =
+        snapshot::create(ctx, &st, "leep: sync snapshot".into(), "sync").map_err(|e| {
+            e.map_message(|m| {
+                format!(
+                    "{m}\nnothing changed locally: the sync stopped while saving your \
+                 uncommitted changes on the server, and they are as they were"
+                )
+            })
+        })?;
     // The working copy is as it was: the snapshot is a second copy.
     let kept_msg = |e: CliError| {
         let note = format!(

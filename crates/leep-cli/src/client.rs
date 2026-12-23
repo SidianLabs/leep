@@ -1056,6 +1056,20 @@ impl Client {
         }
     }
 
+    /// The server's features as the headers of an answer this process
+    /// already had named them (ADR 0120), so this usually costs no
+    /// request. [`Client::server_features`] when no answer named any: one
+    /// without the headers, or with the version alone (something in
+    /// between dropped the features header; every server that sends the
+    /// headers names at least one feature). For a choice that is safe
+    /// either way, as batching is.
+    pub fn known_features(&self) -> Result<Vec<String>> {
+        match crate::skew::seen() {
+            Some(info) if !info.features.is_empty() => Ok(info.features),
+            _ => self.server_features(),
+        }
+    }
+
     pub fn health(&self) -> Result<()> {
         self.send(self.http.get(self.url("/v1/health"))).map(|_| ())
     }

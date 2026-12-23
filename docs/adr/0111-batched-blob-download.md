@@ -99,3 +99,11 @@ itself never fails a command. `LEEP_BLOB_BATCH=0` turns it off.
   new version byte, and a server answers only version 1 until a client can
   ask for another.
 - The per-blob path stays, and stays the source of every error message.
+
+*Amended 2026-12-23:* the features come from the `Leep-Features` header of
+an answer the command already had (ADR 0120), and `GET /v1/ready` is asked
+only when no answer named any feature: none carried the headers, or one
+carried the version alone because something in between dropped the
+features header. At most 64 blobs under 1 MiB in
+all go in one request: there the round trip is the cost, and a split only
+adds trips. Larger sets are split over 4 requests as above.
