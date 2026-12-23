@@ -4025,7 +4025,12 @@ fn a_branch_rebased_onto_main_is_not_folded_into_its_top() {
         stderr(&out)
     );
     let text = stdout(&out);
-    assert!(text.contains("did not land again"), "{text}");
+    // Each copy left out is named, with its original on `rb`.
+    assert_eq!(text.matches("Skipped ").count(), 2, "{text}");
+    assert!(
+        text.contains("rb's history already has its original"),
+        "{text}"
+    );
     assert!(!text.contains("unchanged"), "{text}");
     let log = client.json(root, &["log", "-n", "10", "rb"]);
     let entries = log["entries"].as_array().unwrap();
