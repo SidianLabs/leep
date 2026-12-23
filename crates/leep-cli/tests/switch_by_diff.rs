@@ -376,6 +376,105 @@ fn a_dirty_sync_onto_a_moved_branch_lists_nothing() {
     );
 }
 
+/// A merge and a cherry-pick that stop on a conflict lay the base's files
+/// out by diff (an empty one: the base is the working copy's own), list
+/// nothing, and end as a copy that lists.
+#[test]
+fn merge_and_pick_conflicts_list_nothing() {
+    for command in ["merge", "cherry-pick"] {
+        let mock = Mock::start();
+        let base = mock.seed(
+            None,
+            &[
+                ("a.txt", "a\n", FileKind::Regular),
+                ("b.txt", "b\n", FileKind::Regular),
+            ],
+            &[],
+        );
+        mock.seed_as(
+            "feature",
+            "feature work",
+            Some(base),
+            &[
+                ("a.txt", "a feature\n", FileKind::Regular),
+                ("c.txt", "c\n", FileKind::Regular),
+            ],
+            &[],
+        );
+        mock.seed(Some(base), &[("a.txt", "a main\n", FileKind::Regular)], &[]);
+        let copies = [Wc::new(&mock, true), Wc::new(&mock, false)];
+        let mut outs = Vec::new();
+        for wc in &copies {
+            wc.ok(&["init"]);
+            let since = mark(&mock);
+            outs.push(wc.run(&[command, "feature"]));
+            if wc.by_diff {
+                assert_eq!(count(&mock, since, "files"), 0, "{command} listed");
+            }
+        }
+        assert_eq!(
+            outs[0].status.code(),
+            Some(5),
+            "{command}: {}",
+            String::from_utf8_lossy(&outs[0].stderr)
+        );
+        assert!(fs::read_to_string(copies[0].root().join("a.txt"))
+            .unwrap()
+            .contains("<<<<<<<"));
+        assert_same(&copies[0], &outs[0], &copies[1], &outs[1], command);
+    }
+}
+
+/// A land that stops on a conflict moves the working copy onto the ref by
+/// diff: nothing is listed, and the files are a listing copy's.
+#[test]
+fn a_conflicted_land_lists_nothing() {
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("a.txt", "base\n", FileKind::Regular),
+            ("b/c.txt", "c\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let (first, x, y) = (
+        Wc::new(&mock, true),
+        Wc::new(&mock, true),
+        Wc::new(&mock, false),
+    );
+    for wc in [&first, &x, &y] {
+        wc.ok(&["init"]);
+    }
+    for wc in [&x, &y] {
+        fs::write(wc.root().join("a.txt"), "from me\n").unwrap();
+        wc.ok(&["commit", "-m", "mine"]);
+    }
+    fs::write(first.root().join("a.txt"), "landed first\n").unwrap();
+    first.ok(&["commit", "-m", "first"]);
+    first.ok(&["land"]);
+    let since = mark(&mock);
+    let ox = x.run(&["land"]);
+    assert_eq!(
+        count(&mock, since, "files"),
+        0,
+        "{}",
+        String::from_utf8_lossy(&ox.stderr)
+    );
+    let oy = y.run(&["land"]);
+    assert_eq!(
+        ox.status.code(),
+        Some(5),
+        "{}",
+        String::from_utf8_lossy(&ox.stderr)
+    );
+    assert_eq!(ox.status.code(), oy.status.code());
+    assert_eq!(x.disk(), y.disk());
+    assert!(fs::read_to_string(x.root().join("a.txt"))
+        .unwrap()
+        .contains("landed first"));
+}
+
 fn assert_same(a: &Wc, ao: &Output, b: &Wc, bo: &Output, what: &str) {
     let norm = |wc: &Wc, s: &[u8]| {
         String::from_utf8_lossy(s).replace(&wc.root().to_string_lossy().into_owned(), "<wc>")

@@ -18,8 +18,9 @@ the diff is the target's listing, if the record is right.
 
 ## Decision
 - `materialize::target_files(ctx, to)` stands in for the listing wherever
-  the working copy's base is known: materialize, reset, and
-  `overlay::plan` and `move_to`. It takes the record as a listing, applies
+  the working copy's base is known: materialize, reset, `overlay::plan`
+  and `move_to`, and the conflict paths of merge, cherry-pick, revert and
+  land. It takes the record as a listing, applies
   `GET /v1/diff?from=BASE&to=TO` (one page at most), and uses the result
   only if its root tree, computed by the client (`tree_hash::root_of`,
   `TreeNode` with folders pruned when empty, as the server builds trees),
