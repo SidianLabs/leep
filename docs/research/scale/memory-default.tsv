@@ -1,0 +1,100 @@
+seconds	phase	rss_mb	blob_cache_mb	pack_cache_mb	derive_caches_mb
+0	import	22			0
+5	import	22			0
+10	import	50	11		0
+15	import	165	87		0
+20	import	267	150		0
+25	import	380	222		0
+30	import	447	255		0
+35	import	468	255		0
+40	import	480	255		0
+45	import	497	255		0
+50	import	505	255		0
+55	import	504	255		0
+60	import	546	255		0
+65	import	572	255		0
+70	import	621	255		15
+75	idle-after-import	733	255		15
+80	idle-after-import	757	255		38
+85	idle-after-import	775	255		38
+90	idle-after-import	501	255		38
+95	idle-after-import	555	255		38
+100	idle-after-import	436	255		38
+105	idle-after-import	439	255		38
+110	idle-after-import	439	255		38
+115	idle-after-import	439	255		38
+121	idle-after-import	439	255		38
+126	idle-after-import	440	255		38
+131	idle-after-import	542	255		38
+136	idle-after-import	580	255		38
+141	idle-after-import	511	255		38
+146	idle-after-import	562	255		38
+151	idle-after-import	520	255		38
+156	idle-after-import	560	255		38
+161	idle-after-import	520	255		38
+166	idle-after-import	577	255		38
+171	idle-after-import	496	255		38
+176	idle-after-import	530	255		38
+181	idle-after-import	568	255		38
+186	idle-after-import	609	255		38
+191	idle-after-import	524	255		38
+196	idle-after-import	563	255		38
+201	idle-after-import	493	255		38
+206	idle-after-import	493	255		38
+211	idle-after-import	493	255		38
+216	idle-after-import	493	255		38
+221	idle-after-import	493	255		38
+226	idle-after-import	493	255		38
+231	idle-after-import	493	255		38
+236	idle-after-import	494	255		38
+241	idle-after-import	494	255		38
+246	idle-after-import	494	255		38
+251	idle-after-import	494	255		38
+256	idle-after-import	494	255		38
+261	idle-after-import	494	255		38
+266	idle-after-import	494	255		38
+271	idle-after-import	494	255		38
+276	idle-after-import	494	255		38
+281	idle-after-import	494	255		38
+286	idle-after-import	494	255		38
+291	idle-after-import	495	255		38
+296	idle-after-import	495	255		38
+301	idle-after-import	495	255		38
+306	idle-after-import	495	255		38
+311	idle-after-import	495	255		38
+316	init-1	620	255		38
+321	init-1	451	255		38
+326	init-2	451	255		38
+331	init-2	640	255		38
+336	init-2	745	255		38
+342	init-3	449	255		38
+347	init-3	592	255		38
+352	init-3	456	255		38
+357	init-4	456	255		38
+362	init-4	577	255		38
+367	init-4	712	255		38
+372	init-5	434	255		38
+377	init-5	641	255		38
+382	init-5	434	255		38
+387	init-6	434	255		38
+392	init-6	623	255		38
+397	init-6	696	255		38
+402	init-7	435	255		38
+407	init-7	645	255		38
+412	init-7	434	255		38
+417	init-8	434	255		38
+422	init-8	591	255		38
+427	init-8	700	255		38
+432	init-8	435	255		38
+437	idle-end	436	255		38
+442	idle-end	436	255		38
+447	idle-end	437	255		38
+452	idle-end	508	255	4	38
+457	idle-end	508	255	4	38
+462	idle-end	436	255	4	38
+467	idle-end	436	255	4	38
+472	idle-end	436	255	4	38
+477	idle-end	436	255	4	38
+482	idle-end	436	255	4	38
+487	idle-end	436	255	4	38
+492	idle-end	437	255	4	38

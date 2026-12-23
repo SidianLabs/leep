@@ -1,0 +1,51 @@
+{
+  "run": "shared-128",
+  "mode": "shared",
+  "agents": 128,
+  "seconds": 61.750327743,
+  "commits": 3647,
+  "lands": 3647,
+  "lands_per_s": 59.06041527712252,
+  "land": {
+    "count": 3647,
+    "p50_s": 1.340210433,
+    "p95_s": 1.809699833,
+    "p99_s": 1.945350238,
+    "max_s": 2.202350426
+  },
+  "commit": {
+    "count": 3647,
+    "p50_s": 0.794647374,
+    "p95_s": 1.384280741,
+    "p99_s": 1.6647343989999999,
+    "max_s": 1.81493729
+  },
+  "cycle_per_agent_s": 2.1672722651779543,
+  "land_attempts_max": 1,
+  "lands_with_retries": 0,
+  "errors": {},
+  "server_cpu_cores_mean": 1.6003845068575584,
+  "server_cpu_cores_max": 2.0890824039794027,
+  "server_rss_mb_max": 841.16796875,
+  "machine_cpu_busy_mean": 0.8029704741929858,
+  "client_cpu_cores_mean": 3.236201754777786,
+  "requests": 48182,
+  "by_route": {
+    "GET /v1/changesets/{id}": 7294,
+    "GET /v1/files/{id}": 3647,
+    "GET /v1/notices": 772,
+    "GET /v1/ready": 3647,
+    "GET /v1/sessions": 3647,
+    "POST /v1/blobs/batch": 14587,
+    "POST /v1/blobs/missing": 3647,
+    "POST /v1/changesets": 3647,
+    "POST /v1/land": 3647,
+    "PUT /v1/blobs/{hash}": 3647
+  },
+  "setup_s": 12.036410095,
+  "verify": [
+    "scale/shared-128/shared: 3775 changesets above 1ef5d89b1ab6, every agent's commits exactly once"
+  ],
+  "verify_ok": true,
+  "merge": null
+}

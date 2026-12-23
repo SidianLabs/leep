@@ -1007,7 +1007,14 @@ holds one target dir (a few GB with the settings below) only while it runs.
 - **The quick e2e set.** `cargo test --workspace` includes `leep-e2e`, so
   exclude it and name the quick suites: `e2e`, `events`, `admission`,
   `ready`, `reload`, `verify` and `mirror` take about 70 seconds together
-  once built (`cargo build --workspace` first: they run the binaries). The
+  once built (`cargo build --workspace` first: they run the binaries). With
+  `LEEP_E2E_BIN_DIR` set, which saves the test harness's own workspace
+  build, build the five binaries the tests run into that directory first:
+  `cargo build -p leep-cli -p leep-server -p leep-git -p leep-mcp -p
+  leep-soak` (`leep`, `leep-server`, `leep-git`, `leep-mcp`, `leep-soak`).
+  The harness checks for all five at its first use and names every one
+  missing, with that command. Pass `--no-fail-fast` when naming several
+  suites, or cargo stops at the first that fails. The
   SIGKILL crash test (`--test crash`, "Crash and fault tests" below) runs
   its rounds several times over, and takes 20 minutes or more on a small
   shared box: run it only for refs that touch `land`, GC, a store backend
@@ -2370,6 +2377,31 @@ holds: no server, importer or tool older than ADR 0053 may use the
 database when `compact-changesets` runs. From now on, a format change that
 old servers cannot read is refused by them at startup, instead of failing
 their reads.
+
+## SQLite or Postgres
+
+SQLite takes one writer at a time, and every commit and every land writes,
+so it caps how many lands a server makes however many agents push. Move
+to Postgres before agents commit and land without pause in numbers that
+reach that cap, or once land latency grows with the number of agents.
+Measured 2026-12-23 ([PERFORMANCE.md](PERFORMANCE.md#agents-on-separate-branches)):
+real `leep` agents, each committing and landing on its own branch
+without pause. Agents, server and database all shared one 8-vCPU
+machine.
+
+| Agents | SQLite: lands/s, land p50 | Postgres: lands/s, land p50 |
+|---|---|---|
+| 8 | 78.7, 40 ms | |
+| 32 | 68.3, 211 ms | 117.3, 130 ms |
+| 128 | 58.9, 0.94 s | 96.5, 0.63 s |
+
+On SQLite, lands per second fell as agents were added while the machine
+stayed 56 - 69% busy, so the database was the limit; Postgres did 72%
+more at 32 agents and 64% more at 128, with the shared machine then the
+limit (80 - 82% busy). A server on its own machine, with the agents
+elsewhere, goes further on Postgres. These agents never paused; agents
+that think between changes land far less often, so the cap matters only
+once their lands add up to it.
 
 ## Connection pool and caches
 

@@ -1,0 +1,77 @@
+{
+  "run": "separate-32",
+  "mode": "separate",
+  "agents": 32,
+  "seconds": 60.311012171,
+  "commits": 7072,
+  "lands": 7072,
+  "lands_per_s": 117.258851168817,
+  "land": {
+    "count": 7072,
+    "p50_s": 0.129960625,
+    "p95_s": 0.197465866,
+    "p99_s": 0.242290079,
+    "max_s": 0.313952418
+  },
+  "commit": {
+    "count": 7072,
+    "p50_s": 0.132095018,
+    "p95_s": 0.222298143,
+    "p99_s": 0.251210677,
+    "max_s": 0.370552475
+  },
+  "cycle_per_agent_s": 0.27290050756108597,
+  "land_attempts_max": 1,
+  "lands_with_retries": 0,
+  "errors": {},
+  "server_cpu_cores_mean": 2.0555506828357655,
+  "server_cpu_cores_max": 2.2396624559919345,
+  "server_rss_mb_max": 336.30859375,
+  "machine_cpu_busy_mean": 0.8162621989957216,
+  "client_cpu_cores_mean": 3.0442102593045535,
+  "requests": 42624,
+  "by_route": {
+    "GET /v1/changesets/{id}": 7072,
+    "GET /v1/notices": 192,
+    "GET /v1/sessions": 7072,
+    "POST /v1/blobs/missing": 7072,
+    "POST /v1/changesets": 7072,
+    "POST /v1/land": 7072,
+    "PUT /v1/blobs/{hash}": 7072
+  },
+  "setup_s": 2.084514198,
+  "verify": [
+    "32 branches: each holds exactly its agent's commits in order, its own file only, content as written"
+  ],
+  "verify_ok": true,
+  "merge": {
+    "target": "scale/separate-32/main",
+    "landed": 29,
+    "refused_conflict": 3,
+    "other_failures": {},
+    "wall_s": 0.954433778,
+    "land": {
+      "count": 29,
+      "p50_s": 0.932943168,
+      "p95_s": 0.950260595,
+      "p99_s": 0.954083147,
+      "max_s": 0.954083147
+    },
+    "overlap_agents": 4,
+    "overlap_landed": 1,
+    "overlap_refused": 3,
+    "near_agents": 8,
+    "near_landed": 8,
+    "refusals": [
+      "warning: more than 64 changesets; Co-Authored-By trailers of the oldest are not copied | squashed scale/separate-32/a0 (4f6a1885c1cf, 2 files) into a04d0ac37ddd | notice: [same_file] session #5 of \"anonymous\" \"scale agent a2\" at \"scale/separate-32/overlap.txt\" (your \"scale/separate-32/overlap.txt\") | notice: [same_file] session #6 of \"anonymous\" \"scale agent a1\" at \"scale/separate-32/overlap.txt\" (your \"scale/separate-32/overlap.txt\")",
+      "warning: more than 64 changesets; Co-Authored-By trailers of the oldest are not copied | squashed scale/separate-32/a1 (b1bf07228de4, 2 files) into 5b0422cfda8d | notice: [same_file] session #7 of \"anonymous\" \"scale agent a0\" at \"scale/separate-32/overlap.txt\" (your \"scale/separate-32/overlap.txt\") | notice: [same_file] session #5 of \"anonymous\" \"scale agent a2\" at \"scale/separate-32/overlap.txt\" (your \"scale/separate-32/overlap.txt\")",
+      "warning: more than 64 changesets; Co-Authored-By trailers of the oldest are not copied | squashed scale/separate-32/a3 (0d4ffaef4f57, 2 files) into 94d72af81994 | notice: [same_file] session #7 of \"anonymous\" \"scale agent a0\" at \"scale/separate-32/overlap.txt\" (your \"scale/separate-32/overlap.txt\") | notice: [same_file] session #6 of \"anonymous\" \"scale agent a1\" at \"scale/separate-32/overlap.txt\" (your \"scale/separate-32/overlap.txt\")"
+    ],
+    "checks": [
+      "scale/separate-32/overlap.txt: a2's version landed; the other 3 were refused with exit 5",
+      "scale/near.txt: 8 branches edited their own lines of it; all landed, every edit kept, no markers",
+      "scale/separate-32/main: 29 squashes landed, one changeset each, 3 refused as conflicts"
+    ],
+    "ok": true
+  }
+}
