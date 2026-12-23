@@ -67,7 +67,7 @@ The CLI is a single static binary and needs no other files.
 | `LEEP_PAGER` | Empty, so `log`, `diff` and `show` never wait on a pager. |
 
 Pass the token only through `LEEP_TOKEN`. `--token` works but shows up in
-process listings and in the agent's transcript. `leep init` saves the
+process listings and in the agent's transcript. `leep clone` and `leep init` save the
 server URL in `.leep/config.json`, never the token, so the working copy is
 safe to archive; every later command still needs `LEEP_TOKEN` set.
 
@@ -102,12 +102,21 @@ pipe runs `eval` in a subshell, and nothing it exports survives.
 
 ## 4. Check out only what you need
 
-`leep init` downloads every file under its prefixes. In a sandbox that
-starts empty, that is the whole repository, every time.
+`leep clone` downloads every file under its prefixes into a new folder;
+history stays on the server and is read from it when a command needs it.
+In a sandbox that starts empty, that is the whole repository, every time.
 
 ```sh
-leep init --ref main --prefix docs --prefix crates/leep-cli ~/work
+leep clone "$LEEP_SERVER" ~/work --ref main --prefix docs --prefix crates/leep-cli
 ```
+
+`leep clone URL DIR` is `leep init` into a new or empty `DIR`: the same
+download, checks and retries. It takes the token from `LEEP_TOKEN` and
+never writes it into the working copy, and refuses a URL with a user name
+or password in it. A failed or interrupted clone leaves no `DIR` behind, so
+the same command can simply run again. Without the server, only `status`,
+`diff` of uncommitted changes and `restore` work; `commit`, `land`, `log`
+and the rest exit 3.
 
 `--prefix` (repeatable) checks out only those paths. The working copy
 keeps them in `.leep/config.json`, so later `switch`, `sync` and
@@ -212,7 +221,7 @@ leep review approve N -m "..."    # or: leep review reject N -m "what must chang
 2. CLI fetched once, `leep --version` works.
 3. `LEEP_SERVER`, `LEEP_TOKEN`, `LEEP_AUTHOR`, `LEEP_AGENT_*`,
    `LEEP_PAGER=` set in every shell that runs `leep`.
-4. `leep init --prefix ...` for the area you need.
+4. `leep clone "$LEEP_SERVER" ~/work --prefix ...` for the area you need.
 5. `switch -c review/...`, `session start`, `who --overlaps`, `context`.
 6. `commit`, `who --overlaps`, `land --ref review/... --create`,
    `review request`.

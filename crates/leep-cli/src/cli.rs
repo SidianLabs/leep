@@ -11,7 +11,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crate::cache::Cache;
 use crate::client::Client;
 use crate::commands::{
-    agent, amend, apply, auth, bisect, branch, cache as cache_cmd, checkout, checks, commit,
+    agent, amend, apply, auth, bisect, branch, cache as cache_cmd, checkout, checks, clone, commit,
     completions, config, context, diff, env, history, init, keygen, land, merge, note, pick,
     rebase, reflog, reset, resolve, restore, review, search, session, squash, stash, status,
     upgrade, watch, Ctx, Remote,
@@ -71,6 +71,9 @@ pub enum Command {
     /// Create a working copy.
     #[command(after_help = help::INIT)]
     Init(init::InitArgs),
+    /// Make a working copy of a server's repository in a new folder.
+    #[command(after_help = help::CLONE)]
+    Clone(clone::CloneArgs),
     /// Materialize a revision.
     #[command(after_help = help::CHECKOUT)]
     Checkout(checkout::CheckoutArgs),
@@ -373,6 +376,12 @@ fn usage_error(e: clap::Error) -> ExitCode {
         .report(json);
         return ExitCode::from(code as u8);
     }
+    if let Some((arg, hint)) = git_clone_option(&e) {
+        CliError::new(ErrorKind::Usage, format!("leep clone has no {arg} option"))
+            .with_hint(hint)
+            .report(json);
+        return ExitCode::from(code as u8);
+    }
     if code == 0 || !json {
         let _ = e.print();
         return ExitCode::from(code as u8);
@@ -411,6 +420,25 @@ fn git_habit(e: &clap::Error) -> Option<(&'static str, &'static str)> {
     git_command_hint(name)
 }
 
+/// A `git clone` option given to `leep clone`, and what to do instead.
+fn git_clone_option(e: &clap::Error) -> Option<(String, &'static str)> {
+    use clap::error::{ContextKind, ContextValue};
+    if e.kind() != clap::error::ErrorKind::UnknownArgument {
+        return None;
+    }
+    let Some(ContextValue::String(arg)) = e.get(ContextKind::InvalidArg) else {
+        return None;
+    };
+    let first = std::env::args_os()
+        .skip(1)
+        .find(|a| !a.to_string_lossy().starts_with('-'))?;
+    if first != "clone" {
+        return None;
+    }
+    let name = arg.split_once('=').map_or(arg.as_str(), |(n, _)| n);
+    clone::git_option_hint(name).map(|hint| (name.to_string(), hint))
+}
+
 fn git_command_hint(name: &str) -> Option<(&'static str, &'static str)> {
     Some(match name {
         "fetch" => (
@@ -427,7 +455,6 @@ fn git_command_hint(name: &str) -> Option<(&'static str, &'static str)> {
             "push",
             "`leep land` puts your commits on the target ref (`--ref NAME` for another)",
         ),
-        "clone" => ("clone", "`leep init --server URL DIR` makes a working copy"),
         "add" => (
             "add",
             "there is no staging area: `leep commit` records every change, `leep commit PATH...` \
@@ -509,7 +536,7 @@ pub fn run(cli: Cli) -> Result<i32> {
     let ask = !cli.json
         && !matches!(
             cli.command,
-            Command::Init(_) | Command::Keygen(_) | Command::Config(_)
+            Command::Init(_) | Command::Clone(_) | Command::Keygen(_) | Command::Config(_)
         );
     if let Command::Who(session::WhoArgs {
         path: Some(p),
@@ -655,6 +682,12 @@ fn run_with(
         // Only an explicit `--token` is persisted, never an ambient env var.
         let store = cli.token.as_deref().is_some_and(|t| !t.trim().is_empty());
         return init::run(args, server, token, store, cache, cli.json).map(|(_, code)| code);
+    }
+    if let Command::Clone(args) = &cli.command {
+        // The URL is the server; the token is used, never stored.
+        let server = clone::server_url(&args.url)?;
+        let (token, _) = token_for(&cli, None, &server);
+        return clone::run(args, token, cache, cli.json);
     }
 
     let wc = WorkCopy::discover(&std::env::current_dir()?);
@@ -804,6 +837,7 @@ fn run_with(
     }
     match &cli.command {
         Command::Init(_)
+        | Command::Clone(_)
         | Command::Keygen(_)
         | Command::Config(_)
         | Command::Auth(_)
@@ -885,7 +919,7 @@ mod tests {
     /// A hint for a name that became a command would never show.
     #[test]
     fn git_command_hints_name_no_leep_command() {
-        for name in ["fetch", "pull", "push", "clone", "add"] {
+        for name in ["fetch", "pull", "push", "add"] {
             assert!(git_command_hint(name).is_some(), "{name}");
             let c = command();
             assert!(c.find_subcommand(name).is_none(), "{name} is a command now");

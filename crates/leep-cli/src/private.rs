@@ -285,6 +285,7 @@ pub fn writes(cmd: &Command) -> Option<&'static str> {
             | AuthCommand::Token => None,
         },
         Command::Init(_)
+        | Command::Clone(_)
         | Command::Checkout(_)
         | Command::Status
         | Command::Diff(_)

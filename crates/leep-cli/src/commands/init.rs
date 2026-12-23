@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Args;
 
@@ -13,7 +13,7 @@ use crate::error::{CliError, Result};
 use crate::fmt::{plural, short};
 use crate::materialize::{list_files, materialize_listed, prune_empty_dirs};
 use crate::state::{normalize_prefix, Config, WorkCopy};
-use leep_core::outln;
+use leep_core::{outln, ChangesetId};
 
 #[derive(Args, Debug)]
 pub struct InitArgs {
@@ -42,25 +42,87 @@ pub fn run(
 ) -> Result<(Ctx, i32)> {
     let client = Client::with_token(server, token.as_deref()).with_busy_notes(!json);
     // Ask first so an unreachable server does not leave a half-made `.leep`.
-    let head = client.get_ref(&args.target_ref)?.target;
-    if head.is_none() {
-        refuse_changeset_ref(&client, &args.target_ref)?;
-    }
+    let head = head_of(&client, &args.target_ref)?;
     let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
-    fs::create_dir_all(&dir)?;
-    let root = crate::paths::canonical(&dir)?;
-    let prefixes = args
-        .prefixes
+    let made = make(
+        client,
+        server,
+        &args.target_ref,
+        &args.prefixes,
+        &dir,
+        token.filter(|_| store_token),
+        cache,
+        json,
+        head,
+    )?;
+    match made.base {
+        Some(id) => {
+            if json {
+                print_json(&serde_json::json!({ "base": id, "written": made.written }))?;
+            } else {
+                outln!(
+                    "Initialized {} at {} ({})",
+                    made.ctx.wc.root.display(),
+                    short(id),
+                    plural(made.written, "file")
+                );
+            }
+        }
+        None if json => print_json(&serde_json::json!({ "base": null }))?,
+        None => outln!(
+            "Initialized {}; ref {} does not exist yet",
+            made.ctx.wc.root.display(),
+            args.target_ref
+        ),
+    }
+    Ok((made.ctx, 0))
+}
+
+/// The head of `target_ref`, `None` when the ref does not exist yet (and
+/// does not look like a changeset id). Asked before anything is written.
+pub(crate) fn head_of(client: &Client, target_ref: &str) -> Result<Option<ChangesetId>> {
+    let head = client.get_ref(target_ref)?.target;
+    if head.is_none() {
+        refuse_changeset_ref(client, target_ref)?;
+    }
+    Ok(head)
+}
+
+/// A working copy `make` set up, and what its checkout wrote.
+pub(crate) struct Made {
+    pub ctx: Ctx,
+    pub base: Option<ChangesetId>,
+    pub written: usize,
+}
+
+/// Make `dir` a working copy of `target_ref` on `server` and check out
+/// `head` (from [`head_of`]) into it: the one code path of `leep init` and
+/// `leep clone`. A failed checkout removes what it wrote, `.leep` included.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make(
+    client: Client,
+    server: &str,
+    target_ref: &str,
+    prefixes: &[String],
+    dir: &Path,
+    stored_token: Option<String>,
+    cache: Cache,
+    json: bool,
+    head: Option<ChangesetId>,
+) -> Result<Made> {
+    let prefixes = prefixes
         .iter()
         .map(|p| normalize_prefix(p))
         .collect::<Result<Vec<_>>>()?;
+    fs::create_dir_all(dir)?;
+    let root = crate::paths::canonical(dir)?;
     let wc = WorkCopy::init(
         &root,
         Config {
             server: server.to_string(),
-            target_ref: args.target_ref.clone(),
+            target_ref: target_ref.to_string(),
             prefixes,
-            token: token.filter(|_| store_token),
+            token: stored_token,
             author: None,
             commit: Default::default(),
             land: Default::default(),
@@ -73,50 +135,40 @@ pub fn run(
         cache,
         json,
     };
-    match head {
-        Some(id) => {
-            // Files already present before init, which a failed checkout must
-            // leave alone even when it rewrote them with the same content.
-            let listing = match list_files(&ctx, &id) {
-                Ok(files) => files,
-                // Nothing written yet, but the `.leep` made above would
-                // refuse the retry.
-                Err(e) => {
-                    undo_checkout(&ctx, &root, &HashSet::new());
-                    return Err(e);
-                }
-            };
-            let existed: HashSet<String> = listing
-                .keys()
-                .filter(|p| fs::symlink_metadata(root.join(p)).is_ok())
-                .cloned()
-                .collect();
-            let stats = match materialize_listed(&mut ctx, id, listing, false) {
-                Ok(stats) => stats,
-                Err(e) => {
-                    undo_checkout(&ctx, &root, &existed);
-                    return Err(e);
-                }
-            };
-            if json {
-                print_json(&serde_json::json!({ "base": id, "written": stats.written }))?;
-            } else {
-                outln!(
-                    "Initialized {} at {} ({})",
-                    root.display(),
-                    short(id),
-                    plural(stats.written, "file")
-                );
-            }
+    let Some(id) = head else {
+        return Ok(Made {
+            ctx,
+            base: None,
+            written: 0,
+        });
+    };
+    // Files already present before init, which a failed checkout must
+    // leave alone even when it rewrote them with the same content.
+    let listing = match list_files(&ctx, &id) {
+        Ok(files) => files,
+        // Nothing written yet, but the `.leep` made above would
+        // refuse the retry.
+        Err(e) => {
+            undo_checkout(&ctx, &root, &HashSet::new());
+            return Err(e);
         }
-        None if json => print_json(&serde_json::json!({ "base": null }))?,
-        None => outln!(
-            "Initialized {}; ref {} does not exist yet",
-            root.display(),
-            args.target_ref
-        ),
+    };
+    let existed: HashSet<String> = listing
+        .keys()
+        .filter(|p| fs::symlink_metadata(root.join(p)).is_ok())
+        .cloned()
+        .collect();
+    match materialize_listed(&mut ctx, id, listing, false) {
+        Ok(stats) => Ok(Made {
+            ctx,
+            base: Some(id),
+            written: stats.written,
+        }),
+        Err(e) => {
+            undo_checkout(&ctx, &root, &existed);
+            Err(e)
+        }
     }
-    Ok((ctx, 0))
 }
 
 /// `--ref` names the ref `land` moves, so a changeset id there would give an
