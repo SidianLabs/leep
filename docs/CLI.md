@@ -1104,6 +1104,18 @@ The counts are generation differences from the merge base, exact for a
 linear history. `leep sync` moves the local commits onto the head in the
 last two cases.
 
+`leep sync` and `leep rebase` leave out a local commit the target already
+holds as a server copy (a land whose working copy could not follow it, or
+one another agent cherry-picked and landed), and one whose replay comes out
+empty because the target already had its change; a commit empty on purpose
+is kept. Each prints `Skipped ID: it is already on REF as COPY` (or `REF
+already has its change`), and `--json` lists them in `skipped`
+(`[{commit, landed_as, why}]`, `why` is `landed` or `empty`). When every
+commit is left out, `sync` says `No local commit left to land` and the
+working copy ends on the head. A server without the `landed-copies` feature
+is not asked, and every commit replays as before
+([ADR 0135](adr/0135-sync-skips-landed-commits.md)).
+
 `leep sync --no-rebase` moves nothing local: it refuses (exit 1) a working
 copy with uncommitted changes, and a base that is not in the target's history,
 naming the local commits it would leave behind. `--discard`, which needs

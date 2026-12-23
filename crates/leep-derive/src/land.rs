@@ -2122,7 +2122,7 @@ impl Repo {
     /// whichever parent of the merge leads to them.
     ///
     /// `origins` remembers the rows read, for the other lands of a batch.
-    async fn landed_copy(
+    pub(crate) async fn landed_copy(
         &self,
         cs: ChangesetId,
         head: ChangesetId,

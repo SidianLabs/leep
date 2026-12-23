@@ -155,6 +155,7 @@ impl CliAgent {
                 stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
             };
+            self.sh.cli_record(&self.label, self.seq, args, &o);
             let cmd = args
                 .iter()
                 .find(|a| !a.starts_with('-'))
@@ -401,6 +402,11 @@ impl CliAgent {
                         .parse()
                         .unwrap();
                     let rebased = v.as_ref().unwrap()["rebased"].as_bool().unwrap_or(false);
+                    // It landed, but the working copy stayed on the commit
+                    // it sent (exit 0 since the land is done).
+                    if v.as_ref().unwrap()["working_copy_error"].is_string() {
+                        self.sh.stats.inc("cli_land_working_copy_not_moved");
+                    }
                     self.sh.stats.inc(if rebased {
                         "lands_rebased"
                     } else {

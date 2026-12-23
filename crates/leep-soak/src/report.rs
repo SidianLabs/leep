@@ -537,6 +537,7 @@ pub fn write(i: Inputs) -> Result<bool> {
         "run_secs": round2(run_secs),
         "violations": violations,
         "violation_kinds": kinds,
+        "cli_output": sh.cli_output.lock().unwrap().clone(),
         "warnings": warnings,
         "thresholds": thresholds,
         "baseline": baseline,
@@ -748,6 +749,12 @@ pub fn write(i: Inputs) -> Result<bool> {
             "... and {} more in report.json\n",
             violations.len() - 15
         ));
+    }
+    for (key, lines) in sh.cli_output.lock().unwrap().iter() {
+        s.push_str(&format!("CLI output around {key}:\n"));
+        for l in lines {
+            s.push_str(&format!("{l}\n"));
+        }
     }
     std::fs::write(i.out.join("summary.txt"), &s)?;
     if pending {

@@ -1,6 +1,6 @@
 //! State shared by agents, operators, checkers and the reporter.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
@@ -230,7 +230,18 @@ pub struct Shared {
     pub evidence_closed: AtomicBool,
     /// Captures in flight; awaited before the final steps.
     pub evidence_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// Each CLI agent's latest commands with their output, by agent label,
+    /// with the key sequence number current when each ran.
+    pub cli_log: Mutex<HashMap<String, VecDeque<(u64, String)>>>,
+    /// The CLI's output around each key a history check found wrong, for
+    /// the report.
+    pub cli_output: Mutex<BTreeMap<String, Vec<String>>>,
 }
+
+/// Commands kept per CLI agent.
+const CLI_LOG_LEN: usize = 200;
+/// Characters kept of a command's stdout and of its stderr.
+const CLI_LOG_CHARS: usize = 1500;
 
 impl Shared {
     pub fn new(args: Args, run_id: String, agents: usize) -> Shared {
@@ -253,7 +264,64 @@ impl Shared {
             evidence_seen: Mutex::new(HashSet::new()),
             evidence_closed: AtomicBool::new(false),
             evidence_tasks: Mutex::new(Vec::new()),
+            cli_log: Mutex::new(HashMap::new()),
+            cli_output: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Keep what one `leep` command by CLI agent `label` printed.
+    pub fn cli_record(&self, label: &str, seq: u64, args: &[&str], out: &crate::cli_agent::Out) {
+        let cut = |t: &str| -> String {
+            let t = t.trim_end();
+            match t.char_indices().nth(CLI_LOG_CHARS) {
+                Some((i, _)) => format!("{}...", &t[..i]),
+                None => t.to_string(),
+            }
+        };
+        let line = format!(
+            "[{:.1}s] leep {} -> exit {}\n  stdout: {}\n  stderr: {}",
+            self.now_secs(),
+            args.join(" "),
+            out.code,
+            cut(&out.stdout),
+            cut(&out.stderr)
+        );
+        let mut log = self.cli_log.lock().unwrap();
+        let q = log.entry(label.to_string()).or_default();
+        if q.len() == CLI_LOG_LEN {
+            q.pop_front();
+        }
+        q.push_back((seq, line));
+    }
+
+    /// When `key` (`RUN:LABEL:SEQ`) is one a CLI agent made, keep and print
+    /// that agent's commands from the key's commit to the one after the
+    /// next, where a duplicate of it would be made and landed.
+    pub fn cli_evidence(&self, key: &str) {
+        let mut parts = key.rsplitn(3, ':');
+        let (Some(seq), Some(label)) = (parts.next(), parts.next()) else {
+            return;
+        };
+        let Ok(seq) = seq.parse::<u64>() else {
+            return;
+        };
+        let lines: Vec<String> = match self.cli_log.lock().unwrap().get(label) {
+            Some(q) => q
+                .iter()
+                .filter(|(s, _)| (seq..=seq + 2).contains(s))
+                .map(|(_, l)| l.clone())
+                .collect(),
+            None => return,
+        };
+        let mut out = self.cli_output.lock().unwrap();
+        if out.contains_key(key) || out.len() >= 5 {
+            return;
+        }
+        eprintln!("CLI output around {key}:");
+        for l in &lines {
+            eprintln!("{l}");
+        }
+        out.insert(key.to_string(), lines);
     }
 
     /// Name the final step that starts now, for the progress line.
@@ -429,6 +497,27 @@ mod tests {
         assert_eq!(g.acks[2].place, Where::Ref("main".into()));
         // Only what was dropped unmerged may never show up in main.
         assert!(g.forbidden.contains(&key_hash("k2")) && !g.forbidden.contains(&key_hash("k1")));
+    }
+
+    #[test]
+    fn a_wrong_key_brings_the_cli_output_around_it() {
+        let args = <crate::config::Args as clap::Parser>::parse_from(["leep-soak"]);
+        let sh = Shared::new(args, "r".into(), 1);
+        let out = |s: &str| crate::cli_agent::Out {
+            code: 0,
+            stdout: s.into(),
+            stderr: String::new(),
+        };
+        for seq in 7..12 {
+            sh.cli_record("c00", seq, &["land"], &out(&format!("step {seq}")));
+        }
+        sh.cli_evidence("r:c00:0000009");
+        sh.cli_evidence("r:a01:0000009");
+        let got = sh.cli_output.lock().unwrap().clone();
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["r:c00:0000009"]);
+        let lines = &got["r:c00:0000009"];
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines[0].contains("stdout: step 9") && lines[2].contains("stdout: step 11"));
     }
 
     #[test]

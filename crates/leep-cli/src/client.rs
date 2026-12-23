@@ -1994,6 +1994,12 @@ impl Client {
         self.json(self.http.post(self.url("/v1/rebase")).json(req))
     }
 
+    /// `POST /v1/landed-copies` (ADR 0135): only on a server whose features
+    /// name [`FEATURE_LANDED_COPIES`].
+    pub fn landed_copies(&self, req: &LandedCopiesRequest) -> Result<LandedCopiesResponse> {
+        self.json(self.http.post(self.url("/v1/landed-copies")).json(req))
+    }
+
     pub fn land(&self, req: &LandRequest) -> Result<LandResponse> {
         let r: LandAnswer = self.json(self.http.post(self.url("/v1/land")).json(req))?;
         self.gather(r.notices);
