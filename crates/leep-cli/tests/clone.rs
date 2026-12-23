@@ -137,7 +137,7 @@ fn json_names_the_folder_server_ref_and_base() {
         &["--json", "clone", &format!("{}/", mock.url), "wc"],
     );
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-    let dir = fs::canonicalize(here.path().join("wc")).unwrap();
+    let dir = leep_cli::paths::canonical(&here.path().join("wc")).unwrap();
     assert_eq!(v["dir"], dir.to_str().unwrap());
     assert_eq!(v["server"], mock.url.as_str(), "the trailing / is dropped");
     assert_eq!(v["target_ref"], "main");
@@ -411,7 +411,7 @@ fn the_cache_knows_each_finished_clone_once() {
     let mock = seeded();
     let here = tempfile::tempdir().unwrap();
     leep.ok(here.path(), &["clone", &mock.url, "wc"]);
-    let wc = fs::canonicalize(here.path().join("wc")).unwrap();
+    let wc = leep_cli::paths::canonical(&here.path().join("wc")).unwrap();
     let one = vec![(wc.to_str().unwrap().to_string(), "present".to_string())];
     assert_eq!(known_working_copies(&leep, here.path()), one);
 
@@ -468,7 +468,7 @@ fn a_clone_inside_a_working_copy_warns_that_the_parent_sees_its_files() {
     leep.ok(outer.path(), &["--server", &other.url, "init", "."]);
     let out = leep.run(outer.path(), &["--json", "clone", &mock.url, "sub"]);
     assert!(out.status.success(), "{}", text(&out.stderr));
-    let root = fs::canonicalize(outer.path()).unwrap();
+    let root = leep_cli::paths::canonical(outer.path()).unwrap();
     let err = text(&out.stderr);
     assert!(
         err.contains("warning: ") && err.contains(&format!("working copy {}", root.display())),
