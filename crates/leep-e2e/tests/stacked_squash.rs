@@ -11,6 +11,7 @@
 //! `main` with `--squash`.
 //!
 //! `LEEP_E2E_STACKED_CASES` sets the number of random histories (default 16).
+//! With `LEEP_TEST_POSTGRES_URL` set, every test runs on Postgres.
 #![cfg(unix)]
 
 mod common;
@@ -29,11 +30,18 @@ struct World {
     _stores: Stores,
     leep: Client,
     root: PathBuf,
+    /// Dropped last, after the server that uses it.
+    _db: Option<PgDb>,
 }
 
 fn world(marker: bool) -> World {
     let tmp = tempfile::tempdir().unwrap();
-    let stores = Stores::sqlite(tmp.path());
+    // On Postgres when `LEEP_TEST_POSTGRES_URL` is set, else on SQLite.
+    let db = std::env::var_os("LEEP_TEST_POSTGRES_URL").and_then(|_| PgDb::create("leep_e2e"));
+    let stores = match &db {
+        Some(db) => Stores::with_meta(&tmp.path().join("data"), db.url.clone()),
+        None => Stores::sqlite(tmp.path()),
+    };
     let mut server = Server::start(&stores, tmp.path());
     if marker {
         // The marker is set with the server stopped, as an operator would
@@ -50,6 +58,7 @@ fn world(marker: bool) -> World {
         _server: server,
         _stores: stores,
         leep,
+        _db: db,
     }
 }
 

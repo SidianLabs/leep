@@ -329,6 +329,13 @@ fn check_inner(
         Pair::Ambiguous => return Ok(Outcome::Ambiguous),
         Pair::One { squash, held } => (squash, held),
     };
+    // The target holds the whole branch: nothing of the branch's own comes
+    // after it to lose. What the old base still changes is the target's
+    // own work since (a revert of part of the squash comes back), as a
+    // squash of an unrecorded branch always has.
+    if held == tip {
+        return Ok(Outcome::Clear);
+    }
     // Only a path P to C changed can merge differently against the two.
     let before = client.diff(Some(&base), &held, None)?.entries;
     let since = client.diff(Some(&held), &tip, None)?.entries;
