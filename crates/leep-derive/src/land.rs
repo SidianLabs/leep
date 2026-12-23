@@ -125,13 +125,13 @@ fn past_deadline(target_ref: &str) -> Error {
 /// When a land's replay must stop: past `at`, that land answers
 /// [`past_deadline`] instead of holding the ref's queue (#158).
 #[derive(Clone, Copy)]
-struct ReplayDeadline<'a> {
+pub(crate) struct ReplayDeadline<'a> {
     at: tokio::time::Instant,
     target_ref: &'a str,
 }
 
 impl ReplayDeadline<'_> {
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         if tokio::time::Instant::now() >= self.at {
             return Err(past_deadline(self.target_ref));
         }
@@ -2645,16 +2645,58 @@ impl Repo {
     ) -> Result<Result<Vec<(ChangesetId, ChangesetId)>, LandResponse>> {
         // The whole stack's, so a long one cannot multiply the limit.
         let work = MergeWork::new();
+        // Which members are left out, decided once for every member before
+        // anything replays: the whole-stack answer below must leave out
+        // their changes too, and the replay uses these same decisions. Each
+        // depends only on `head`.
+        // The members' rows and their origins', in two reads rather than
+        // one each; a damaged one is left unread and read singly below.
+        let copies: Vec<ChangesetId> = stack
+            .iter()
+            .zip(members)
+            .filter(|(id, m)| m.extra.contains_key(EXTRA_REBASED_FROM) && !origins.contains_key(id))
+            .map(|(id, _)| *id)
+            .collect();
+        self.read_origins(copies, origins).await?;
+        let of: Vec<ChangesetId> = stack
+            .iter()
+            .filter_map(|id| origins.get(id).copied().flatten())
+            .filter(|o| !origins.contains_key(o))
+            .collect();
+        self.read_origins(of, origins).await?;
+        // The members' parent sides jump down the same first-parent chains:
+        // read each skiplist row once.
+        let skip_reads = crate::ancestry::skiplist_reads_for(true);
+        let mut skipped = Vec::with_capacity(stack.len());
+        for (&id, member) in stack.iter().zip(members) {
+            deadline.check()?;
+            let skip = crate::ancestry::SKIPLIST_READS
+                .scope(
+                    skip_reads.clone(),
+                    self.copy_of_landed(id, member, head, fork, origins),
+                )
+                .await?;
+            skipped.push(skip);
+        }
+        let any_skipped = skipped.contains(&true);
         // Strict judges a stack as a whole: a member that made the head's
         // own change passes alone, and a later member could then change the
         // path again on top of it.
-        // The stack's whole change against the head, as one merge.
+        // The stack's whole change against the head, as one merge, without
+        // the members left out (`land_split`).
         let mut under = vec![head, cs];
         under.extend(fork);
         let whole = || {
             Repo::reading_under(
                 &under,
                 Box::pin(async {
+                    if any_skipped {
+                        return self
+                            .whole_without(
+                                fork, head, cs, stack, members, &skipped, policy, &work, deadline,
+                            )
+                            .await;
+                    }
                     self.merge_trees_as(
                         self.tree_or_empty(fork).await?,
                         self.root_tree(head).await?,
@@ -2679,32 +2721,8 @@ impl Repo {
         let mut onto = head;
         let mut pairs = Vec::with_capacity(stack.len());
         let mut squashes = StackSquashes::new(stack);
-        // The members' rows and their origins', in two reads rather than
-        // one each; a damaged one is left unread and read singly below.
-        let copies: Vec<ChangesetId> = stack
-            .iter()
-            .zip(members)
-            .filter(|(id, m)| m.extra.contains_key(EXTRA_REBASED_FROM) && !origins.contains_key(id))
-            .map(|(id, _)| *id)
-            .collect();
-        self.read_origins(copies, origins).await?;
-        let of: Vec<ChangesetId> = stack
-            .iter()
-            .filter_map(|id| origins.get(id).copied().flatten())
-            .filter(|o| !origins.contains_key(o))
-            .collect();
-        self.read_origins(of, origins).await?;
-        // The members' parent sides jump down the same first-parent chains:
-        // read each skiplist row once.
-        let skip_reads = crate::ancestry::skiplist_reads_for(true);
-        for (&id, member) in stack.iter().zip(members).rev() {
+        for (&id, &skip) in stack.iter().zip(&skipped).rev() {
             deadline.check()?;
-            let skip = crate::ancestry::SKIPLIST_READS
-                .scope(
-                    skip_reads.clone(),
-                    self.copy_of_landed(id, member, head, fork, origins),
-                )
-                .await?;
             if skip {
                 continue;
             }

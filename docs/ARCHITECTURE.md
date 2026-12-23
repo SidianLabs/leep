@@ -1085,7 +1085,22 @@ land lands an empty copy of `cs` if the head already has everything the stack
 ends with, and otherwise answers the stack's change as a conflict with no
 conflicting path: one copy of `cs` would carry every member's change (other
 authors' too, for a stack rebased locally onto another ref) under `cs`'s
-message. On conflict the client applies
+message. When the replay skips members, that whole-stack answer (and the
+strict pre-check, and the empty-copy case, which read it) leaves their
+changes out (`land_split`): the stack's side is rebuilt from the fork,
+merging in each member that lands with its own three-way merge and none
+that is skipped, and only then merged against the head. A path where a
+landing member's merge onto that side conflicts (it edits what a skipped
+member wrote), or one above, below or at such a path, cannot be split: it
+is never in `clean` and is a conflict once, between the head's file and
+the stack's, with every differing region marked (`merged_with_markers` is
+`None` where one side has no file, a link or no text; the client then
+blocks `leep commit` until `leep resolve`). The head already holding the
+stack's file there is no conflict. So a path that was clean before (the
+skipped member's change brought back under the answer) can now be a
+conflict. The rebuild is read only for an answer of conflicts, never for a
+stack that replays cleanly; it costs one tree merge per landing member,
+under the same merge limits and deadline as the replay. On conflict the client applies
 `clean` (every blob it names is stored before the answer, even when the batch
 moves nothing; `/v1/ready` lists `land-clean-blobs`), resolves `conflicts` on top of `onto`, commits once and lands again,
 which is then a fast-forward. Stacks containing merges are rejected, and so

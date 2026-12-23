@@ -41,6 +41,7 @@ pub mod land_coord;
 mod land_fast;
 mod land_parent_scan;
 pub mod land_priority;
+mod land_split;
 mod land_stage;
 mod landed_copies;
 pub mod lazy_tree;
@@ -81,6 +82,8 @@ mod blame_tests;
 mod bounded_tests;
 #[cfg(test)]
 mod budget_tests;
+#[cfg(test)]
+mod conflict_split_tests;
 #[cfg(test)]
 mod context_notes_tests;
 #[cfg(test)]

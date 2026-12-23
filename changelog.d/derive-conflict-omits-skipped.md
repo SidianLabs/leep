@@ -1,0 +1,8 @@
+### Conflict answers of stacks with skipped members
+- **Fixed.** A land that leaves out a stack member (a pick of a change the
+  target reverted, say) and then stops on a conflict no longer hands back
+  that member's change among the clean files to commit. A file a later
+  member edited on top of it comes back as a conflict between the
+  target's version and the stack's, every difference marked, or without
+  markers when one side has no file; `leep commit` waits for
+  `leep resolve` then.

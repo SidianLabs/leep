@@ -1458,6 +1458,11 @@ the stack's combined change applied, and asks for one `leep commit` and
 `leep land`, as after a conflict. The server no longer lands such a stack as
 one copy of its top, which carried every member's change, other authors'
 included, under the top's message.
+The conflicts and clean files a land answers leave out the changes of the
+changesets it skipped. A file the stack edited on top of a skipped change
+is a conflict between the ref's version and the stack's, every difference
+marked; without markers when one side has no file, and `leep commit` then
+refuses until `leep resolve FILE`.
 
 `leep search` asked while the server sheds searches (503 with
 `Leep-Refused`) asks again up to 4 times within 30 s, saying so on stderr
