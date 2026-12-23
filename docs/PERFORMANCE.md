@@ -5450,8 +5450,10 @@ holds exactly one changeset per squash that landed.
   queues behind the others on the same ref. The client then brings its
   working copy up to the new head: 13 requests a cycle instead of 6,
   among them a full `GET /v1/files` listing of the target and 4
-  `POST /v1/blobs/batch`. On a 100,000-file tree that listing is 15 MB
-  for every land (see "Full checkout at 100,000 files").
+  `POST /v1/blobs/batch`. On a 100,000-file tree that listing would be
+  15 MB for every land on a busy branch (see "Full checkout at 100,000
+  files"). That figure is inferred from the requests counted here and
+  the listing measured there, not measured as a land.
 - *Server memory* rose over each server's life as history grew, to 659 -
   961 MB after the 128-agent runs, within the bounded caches described
   in "Server memory" above.
