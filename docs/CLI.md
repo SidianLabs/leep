@@ -949,6 +949,29 @@ if no file differs.
 
 `--json` adds `squashed: {ref, head, changeset}` to the land's answer.
 
+**A branch stacked on a squashed branch.** Branch B was started on review
+ref A, and A has since landed as one squash. If the server does not record
+what that squash holds, or does not count it, do not `leep merge main` into
+B, and do not `leep land --squash` from B: a commit of B that undoes part
+of A is lost without a word, because the merge takes the trunk from before
+A as the base, and A's change comes back. Start a new ref from the target
+and cherry-pick only B's own commits instead:
+
+```sh
+leep switch main && leep switch -c review/b2
+leep --json log -n 50 review/b    # B's own commits: the ones above A's tip
+leep cherry-pick ID               # each of them, oldest first
+```
+
+Whether a squash is recorded shows when it lands: `leep land --squash`
+prints `note: the server does not record what a squash holds` when it is
+not, and such a squash never will be. A recorded squash counts in
+`leep merge` only once the operator has run `leep-server
+index-squash-holds` (OPERATIONS.md, "Upgrading", step 6). `leep land
+--squash` and a land's replay of a stack count no squash either way. A
+merge that conflicts instead, as when A got another commit after B started
+on it, loses nothing: the conflict is shown, and resolving it is safe.
+
 ### After a switch that failed
 
 When `leep switch NAME` fails, the working copy still targets the ref it was
