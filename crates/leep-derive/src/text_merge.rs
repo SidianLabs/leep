@@ -320,6 +320,100 @@ pub(crate) async fn merge3_async(
     .map_err(|e| Error::Other(format!("text merge: {e}")))
 }
 
+/// `ours` and `theirs` with every region where they differ between
+/// conflict markers `marker_len` long (`<<<<<<< ours`, `=======`,
+/// `>>>>>>> theirs`), and nothing taken from either side: for a path where
+/// a land cannot tell the stack's own change from one it leaves out
+/// (ADR 0135), so a person decides. Lines equal on both sides stay as they
+/// are. [`TooCostly`] when `work` cannot pay for the diff.
+pub(crate) fn mark_differences(
+    ours: &str,
+    theirs: &str,
+    marker_len: usize,
+    work: &MergeWork,
+) -> Result<String, TooCostly> {
+    // The diff of `ours` against itself costs nothing: this prices the one
+    // diff of `ours` against `theirs`.
+    work.charge(ours, ours, theirs)?;
+    let (o, t): (Vec<&str>, Vec<&str>) = (
+        ours.split_inclusive('\n').collect(),
+        theirs.split_inclusive('\n').collect(),
+    );
+    let mut out = String::with_capacity(ours.len() + theirs.len());
+    let push = |out: &mut String, lines: &[&str]| {
+        for l in lines {
+            out.push_str(l);
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    };
+    // Unequal ops next to each other make one region.
+    let mut region: Option<(std::ops::Range<usize>, std::ops::Range<usize>)> = None;
+    let flush =
+        |out: &mut String,
+         region: &mut Option<(std::ops::Range<usize>, std::ops::Range<usize>)>| {
+            if let Some((a, b)) = region.take() {
+                if !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&"<".repeat(marker_len));
+                out.push_str(" ours\n");
+                push(out, &o[a]);
+                out.push_str(&"=".repeat(marker_len));
+                out.push('\n');
+                push(out, &t[b]);
+                out.push_str(&">".repeat(marker_len));
+                out.push_str(" theirs\n");
+            }
+        };
+    for op in capture_diff_slices(Algorithm::Myers, &o, &t) {
+        match op {
+            DiffOp::Equal { old_index, len, .. } => {
+                flush(&mut out, &mut region);
+                for l in &o[old_index..old_index + len] {
+                    out.push_str(l);
+                }
+            }
+            other => {
+                let (a, b) = (other.old_range(), other.new_range());
+                region = Some(match region.take() {
+                    Some((ra, rb)) => (ra.start..a.end, rb.start..b.end),
+                    None => (a, b),
+                });
+            }
+        }
+    }
+    flush(&mut out, &mut region);
+    Ok(out)
+}
+
+/// [`mark_differences`] for async callers, off the async workers for all
+/// but small texts, as [`merge3_async`].
+pub(crate) async fn mark_differences_async(
+    ours: String,
+    theirs: String,
+    marker_len: usize,
+    work: &MergeWork,
+) -> CoreResult<Result<String, TooCostly>> {
+    let small = ours.len() + theirs.len() <= MAX_INLINE_BYTES
+        && ours.lines().count() + theirs.lines().count() <= MAX_INLINE_LINES;
+    if small {
+        return Ok(mark_differences(&ours, &theirs, marker_len, work));
+    }
+    let permit = merge_permits()
+        .acquire_owned()
+        .await
+        .map_err(|e| Error::Other(format!("merge permits: {e}")))?;
+    let work = work.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        mark_differences(&ours, &theirs, marker_len, &work)
+    })
+    .await
+    .map_err(|e| Error::Other(format!("text merge: {e}")))
+}
+
 /// Merges running at once, on blocking threads shared with other work
 /// (the filesystem blob store): half the cores, at least one.
 pub(crate) fn merge_permits() -> Arc<Semaphore> {
@@ -585,6 +679,28 @@ fn refine<'a>(base: &[&'a str], ours: &[&'a str], theirs: &[&'a str]) -> Option<
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn mark_differences_marks_every_difference_and_takes_nothing() {
+        let work = MergeWork::new();
+        let m = |o: &str, t: &str| mark_differences(o, t, 7, &work).unwrap();
+        assert_eq!(m("a\nb\n", "a\nb\n"), "a\nb\n");
+        assert_eq!(
+            m("1\n2\n3\n", "A\n2\n3\n"),
+            "<<<<<<< ours\n1\n=======\nA\n>>>>>>> theirs\n2\n3\n"
+        );
+        // An insertion on one side only is marked too, with an empty side.
+        assert_eq!(
+            m("1\n3\n", "1\n2\n3\n"),
+            "1\n<<<<<<< ours\n=======\n2\n>>>>>>> theirs\n3\n"
+        );
+        // A last line without a newline never shares a line with a marker.
+        assert_eq!(
+            m("1\nx", "1\ny"),
+            "1\n<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n"
+        );
+    }
+
     use super::*;
 
     fn m(base: &str, ours: &str, theirs: &str) -> Result<String, String> {
