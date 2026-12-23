@@ -28,6 +28,7 @@ The targets run three ways:
 | `squash_rows` | `squash-of-v1` and `squash-held-v1` rows (ADR 0129): what decodes encodes back to itself, and adding a squash keeps a list ordered |
 | `derived_segment` | the derived segment manifest, and an index and data blob pair parsed past their address checks; what decodes re-encodes to the same values (ADR 0104) |
 | `blob_batch` | the framed answer of `POST /v1/blobs/batch` (ADR 0111): decode never panics, and what decodes re-encodes to the same bytes |
+| `blob_upload` | the body of `POST /v1/blobs/upload` (ADR 0134): only blob records decode, within the record cap, and what decodes re-encodes to the same bytes |
 | `api_json` | every `/v1` request body, and the response types clients parse, as JSON |
 | `server_router` | the real axum router over a seeded in-memory repo, driven with arbitrary methods, paths, queries and bodies: anything below 500 is fine, 5xx is a bug |
 | `owners`, `review_policy`, `signing_keys`, `auth_tokens` | `OWNERS` files and the server's three config files |
