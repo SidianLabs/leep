@@ -1014,7 +1014,14 @@ holds one target dir (a few GB with the settings below) only while it runs.
 - **The quick e2e set.** `cargo test --workspace` includes `leep-e2e`, so
   exclude it and name the quick suites: `e2e`, `events`, `admission`,
   `ready`, `reload`, `verify` and `mirror` take about 70 seconds together
-  once built (`cargo build --workspace` first: they run the binaries). The
+  once built (`cargo build --workspace` first: they run the binaries). With
+  `LEEP_E2E_BIN_DIR` set, which saves the test harness's own workspace
+  build, build the five binaries the tests run into that directory first:
+  `cargo build -p leep-cli -p leep-server -p leep-git -p leep-mcp -p
+  leep-soak` (`leep`, `leep-server`, `leep-git`, `leep-mcp`, `leep-soak`).
+  The harness checks for all five at its first use and names every one
+  missing, with that command. Pass `--no-fail-fast` when naming several
+  suites, or cargo stops at the first that fails. The
   SIGKILL crash test (`--test crash`, "Crash and fault tests" below) runs
   its rounds several times over, and takes 20 minutes or more on a small
   shared box: run it only for refs that touch `land`, GC, a store backend

@@ -1104,6 +1104,24 @@ The counts are generation differences from the merge base, exact for a
 linear history. `leep sync` moves the local commits onto the head in the
 last two cases.
 
+`leep sync` and `leep rebase` leave out a local commit that landed on the
+target as a server copy (a land whose working copy could not follow it),
+and one whose replay comes out empty because the target already has its
+change (one another agent cherry-picked and landed is left out either way);
+a commit empty on purpose is kept. Each prints `Skipped ID: it landed on
+REF as COPY` or `Skipped ID: replayed onto REF it changes nothing`, and
+`--json` lists them in `skipped` (`[{commit, landed_as, reverted_by, why}]`,
+`why` is `landed` or `empty`). A commit that landed is left out even when
+the target has reverted its copy since: replaying it would undo the revert,
+as a land of it would not do either. Its change is then not on the target,
+and the line names the revert found among the target's last 200 changesets
+(`which R reverted since; leep revert R brings its change back`). When
+every commit is left out, `sync` says `No local commit left to land` and
+the working copy ends on the head. A server without the `landed-copies`
+feature is not asked, and every commit replays as before; one that fails
+to answer stops the sync before anything changes
+([ADR 0135](adr/0135-sync-skips-landed-commits.md)).
+
 `leep sync --no-rebase` moves nothing local: it refuses (exit 1) a working
 copy with uncommitted changes, and a base that is not in the target's history,
 naming the local commits it would leave behind. `--discard`, which needs
@@ -1582,7 +1600,27 @@ holds the lock. The lock goes away with its process, even a killed one.
 `bisect run` lets go of it while your command runs, so the command may run
 `leep`; one that changes the working copy stops the bisect unmarked. Two
 agents should each have their own working
-copy ([ADR 0132](adr/0132-working-copy-lock.md)).
+copy ([ADR 0132](adr/0132-working-copy-lock.md)): a command that changes
+the working copy warns, without refusing, when another agent session
+changed it in the last 15 minutes (`warning: another agent session
+(leep-1a2b…) wrote in this working copy 3 min ago; ...`).
+
+## Workspaces: one folder per agent
+
+`leep workspace` makes more working copies of the repository from the one
+you are in, each in its own folder with its own branch and agent session,
+sharing the object cache ([ADR 0133](adr/0133-workspaces.md)):
+
+| Command | Effect |
+|---|---|
+| `leep workspace add [PATH] [-c NAME [--at REV] \| -b NAME]` | A new folder (default beside the origin, the first working copy, named after it: `../<origin>-<branch>`). `-c` creates the branch on the server at this working copy's base (or `--at`), `-b` takes an existing one, neither keeps this working copy's ref; the branch is always printed. Carries over the server, the sparse paths (`--prefix`, `--full` to change them), `author`, the `commit` and `land` settings and a private mark; never a token. It gets a new session key in its `.leep/agent.json` (`--session KEY` to choose it), so every command run there is that session's. `--json`: `{path, target_ref, created_branch, base, written, session, prefixes, private, token_source, agent_token_not_copied, config_token_not_copied, warnings}`. A failure leaves no folder; a branch `-c` made stays, and the error says so. |
+| `leep workspace list` | The origin and its workspaces: path, ref, base, `clean`, `changes`, `busy` (another command at work there), `missing` or `unreadable` (its `.leep` cannot be read). |
+| `leep workspace remove PATH [--force]` | Delete a workspace `add` made, and end its session if `add` made the key. Refuses while it holds work that exists nowhere else: uncommitted changes, conflicts, stashes, ignored or untracked files (a few are named), a base not landed on its branch or the origin's ref, or a branch gone from the server. It moves the folder out of sight first and checks it again there; a file changed meanwhile puts it back. `--force` deletes anyway, but never a folder `add` did not make, the one you are in, one holding another working copy or a mounted file system, and never a folder it could not first move out of sight. |
+
+If the origin uses an agent token of its own (`leep env set
+--token-stdin`), the new folder does not share it and uses `LEEP_TOKEN` or
+your stored login instead; `add` says so. An exported `LEEP_AGENT_SESSION`
+wins over the folder's key, so `add` warns when yours differs.
 
 ## Large checkouts and slow links
 
@@ -1609,6 +1647,108 @@ server, and 152 s one blob at a time as CLIs before parallel downloads did.
 Commits are batched the same way: to a server that lists
 `blob-upload-batch`, new files up to 1 MiB go up to 1024 to a request,
 four requests in flight (ADR 0111's framing, ADR 0134).
+
+## How files are written
+
+Every command that writes a file into the working copy (checkout, switch,
+sync, merge, restore, resolve, land's conflicts and the rest) writes it in
+full to a temp file in `.leep/tmp` and renames it into place, so a crash
+leaves either the old file or the new one, never half of one. A command
+killed part way leaves its temp file in `.leep/tmp`, which `status` never
+reads; the next command that writes files there clears it. Where a folder
+inside the working copy is on another file system than `.leep` (a mount),
+the rename cannot cross: the temp file is written beside the target as
+`.NAME.leep-tmp-PID-N`, after a record naming it is written to `.leep/tmp`.
+A kill there can leave that file in the tree for `status` to list until the
+next writing command removes it, by its record, so a file of yours with
+the same shape is never removed. Versions of leep from before this wrote
+every temp file beside its target as `.NAME.leep-tmp-PID`, so a kill could
+leave one that a commit would record. `status`, `commit` and `amend` now
+warn about a new file of that shape next to a tracked `NAME`, but still
+list and commit it and never delete it: delete it yourself unless it is
+yours.
+
+A command that moves the working copy checks your files for local changes
+first, then downloads what it will write, which can take minutes. A file
+edited, created or deleted meanwhile would be overwritten, so every file it
+is about to write or remove is checked again after the downloads (and, for
+`sync`, `land` and `apply`, against the status they took before asking the
+server), and once more just before it is written:
+
+- Changed before the first write: the command stops with
+  `PATH changed while leep was downloading the files to write; nothing was
+  written, and your edits are kept` (exit 1). The working copy is as it
+  was, with your edit; commit or stash it, then run the command again.
+- Changed after `checkout`, `switch`, `sync` without local changes, `init`
+  or `clone` began writing: the edited file is left as it is and the
+  checkout stops, saying how many files it wrote. The working copy is part
+  way to the target and commands refuse until that checkout is finished,
+  `commit` and `stash` included. `leep checkout --force ID` finishes it, and
+  overwrites every file that differs from `ID`, so the error names every
+  file that holds neither what it held before nor what the checkout writes:
+  copy those elsewhere, run it, then put them back. A checkout run again
+  without `--force` refuses the same way, with the same list.
+- Changed after `merge`, `rebase`, `cherry-pick`, `revert`, `stash apply`,
+  `sync` carrying local changes, `land` (the local rebase of a stack that
+  conflicts) or `apply` began writing: what the command wrote is put back,
+  your edit is kept, and you can run it again. Two kinds of file are not
+  put back, and the error, written once the put back is done, names each:
+  - One it changed and you changed again afterwards, or changed while it
+    was writing, is left as you made it.
+  - One it cannot write back (say its folder became read-only) is left
+    holding what the command wrote, and commands refuse until
+    `leep checkout --force BASE`, with the base the error names (or the
+    target ref for a working copy with no base). That puts back the files
+    the base has, as committed; it overwrites every edited file and does
+    not bring back uncommitted changes, so copy those elsewhere first and
+    back afterwards. A file the base does not have stays holding what the
+    command wrote: delete it, or, if it held something before (an
+    untracked file of yours), replace it with that.
+
+  For each such file that existed before, the error says where what it
+  held before the command can be had again: a copy in
+  `.leep/saved/SECONDS-PID/`, kept with its kind (a link stays a link; a
+  second copy of a name, which a file system that ignores case would
+  merge, gets a number); the snapshot `sync` and `land` save your changes
+  in first (`leep cat SNAPSHOT PATH`); or the committed version, named
+  only when the file held no uncommitted changes. If no copy can be made,
+  the error says why. `leep apply`, which takes no snapshot, copies a file
+  holding uncommitted changes there before it writes over it, and refuses
+  to write over it if the copy fails; for a file it then cannot put back,
+  that copy is the only one of your changes. Its copies go once it
+  succeeds, or once everything it wrote is put back. Leep never clears
+  `.leep/saved` otherwise: delete it by hand when you no longer need it.
+
+  `sync` and `land` save your changes as a snapshot first. When they
+  cannot put everything back, the error names the snapshot and the steps
+  that move your changes onto the new base: `leep checkout --force NEW`
+  (which also overwrites edits made after the command began, which the
+  snapshot does not hold), delete the new files it names and any other
+  file `leep status` then lists (`stash apply` needs a clean working
+  copy), then `leep stash apply SNAPSHOT`.
+
+Where the file system ignores case (macOS and Windows by default), a
+command that writes `A.txt` also makes `a.txt` exist; that is its own
+write, not an edit, so it does not stop for it, while an edit made to that
+file afterwards still stops it. `--force` discards edits, so it does not
+check. What is left: an edit made
+in the instant between a file's last check and its rename is still
+overwritten, and an edit that keeps a file's size and modification time
+(possible on file systems with coarse timestamps, within the same tick) is
+not seen. `restore` writes the files you name without these checks.
+A writing command clears `.leep/tmp` when it starts, which is safe because
+the working copy lock keeps two from writing at once; where locks do not
+work (some network file systems), two writing commands run together can
+make one of them fail.
+
+An `init` or `clone` killed after it made `.leep` but before it wrote any
+file leaves a working copy with nothing checked out: `status` says "no base
+yet" and, when the target ref has a head, that `leep sync` checks it out;
+`init` there again is refused with the same hint. One killed while writing
+leaves a checkout part way, which `leep checkout ID` finishes, as the
+refusal of every other command says. (`clone` into a new folder builds it
+under another name and renames it at the end, so a killed clone leaves no
+working copy at that name.)
 
 ## Windows and macOS file systems
 
@@ -1782,6 +1922,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_SIGNING_KEY` | Key file that `commit`, `amend`, `merge`, `cherry-pick` and `revert` sign with. |
   | `LEEP_CACHE_DIR` | Local blob cache, shared by every working copy (default `$XDG_CACHE_HOME/leep/objects`, else `~/.cache/leep/objects`). Point it at an empty directory to time a cold checkout. `leep cache` shows and prunes it (see "The object cache"). |
   | `LEEP_LOCK_WAIT` | Seconds a command waits for another one in the same working copy to finish (10; `0` fails at once with exit 5). See "One command at a time in a working copy". |
+  | `LEEP_SESSION_WARN` | `0` silences (for this command; its session is still recorded) the warning a command that changes the working copy prints when a different agent session (`LEEP_AGENT_SESSION`) changed it in the last 15 minutes. See "One command at a time in a working copy". |
   | `LEEP_BLOB_BATCH` | `0` turns off batched blob downloads (`POST /v1/blobs/batch`, ADR 0111): a checkout then fetches each missing blob with its own request, as against a server without the `blob-batch` feature. |
   | `LEEP_BLOB_UPLOAD_BATCH` | `0` turns off batched blob uploads (`POST /v1/blobs/upload`, ADR 0134): a commit then sends each new file with its own `PUT`, as to a server without the `blob-upload-batch` feature. |
   | `LEEP_UPLOAD_BATCH_TIMEOUT_SCALE` | For tests only: a positive integer that divides each batch upload's timeout, so a test of a slow link times batches out in seconds. Never set it in real use: batches would time out and step down to single `PUT`s on a normal link. |

@@ -283,10 +283,11 @@ fn a_land_the_working_copy_cannot_follow_is_still_a_land() {
     }
 }
 
-/// A conflict answer whose local rebase cannot fetch a file: nothing
-/// landed, the working copy is as it was, `--json` prints one document (the
-/// error), and landing again once the server serves the file gives the
-/// conflict.
+/// A conflict answer whose local rebase cannot fetch a file (one main
+/// changed and the stack did not; the conflicting file is written from the
+/// server's marker text): nothing landed, the working copy is as it was,
+/// `--json` prints one document (the error), and landing again once the
+/// server serves the file gives the conflict.
 #[test]
 fn a_conflict_the_working_copy_cannot_take_is_one_error() {
     for json in [false, true] {
@@ -297,8 +298,12 @@ fn a_conflict_the_working_copy_cannot_take_is_one_error() {
         leep.ok(w, &["--server", &mock.url, "init", "."]);
         std::fs::write(w.join("a.txt"), "mine\n").unwrap();
         let local = leep.ok(w, &["commit", "-m", "local"]).trim().to_string();
-        let m2 = mock.seed(Some(m1), &file("2\n"), &[]);
-        let blob = leep_core::Hash::of_blob(b"2\n");
+        let theirs = [
+            ("a.txt", "2\n", FileKind::Regular),
+            ("b.txt", "b on main\n", FileKind::Regular),
+        ];
+        let m2 = mock.seed(Some(m1), &theirs, &[]);
+        let blob = leep_core::Hash::of_blob(b"b on main\n");
         mock.data.lock().unwrap().fail_blobs.insert(blob);
         let land: &[&str] = if json { &["--json", "land"] } else { &["land"] };
         let out = leep.run(w, land);

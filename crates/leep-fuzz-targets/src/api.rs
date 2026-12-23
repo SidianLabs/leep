@@ -65,6 +65,8 @@ json_types! {
     // Added later; appended so earlier inputs keep their type.
     BlobBatchRequest,
     BlobUploadResponse,
+    LandedCopiesRequest,
+    LandedCopiesResponse,
 }
 
 /// The first byte picks the type; the rest is the body.
@@ -218,7 +220,8 @@ fn routes() -> Vec<Route> {
         route(post, "/v1/merge", &[]),
         route(post, "/v1/rebase", &[]),
         route(post, "/v1/land", &[]),
-        // Added later; appended so earlier inputs keep their route.
+        // Appended, so earlier inputs keep their route.
+        route(post, "/v1/landed-copies", &[]),
         route(post, "/v1/blobs/upload", &[]),
     ]
 }

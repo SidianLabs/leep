@@ -392,7 +392,7 @@ fn clone_new(
 /// before: `create_dir` fails on any existing entry (a folder left by a
 /// killed clone whose process id came round again, or anything a user
 /// put there), and the next name is tried.
-fn make_stage(parent: &Path, name: &str) -> Result<PathBuf> {
+pub(crate) fn make_stage(parent: &Path, name: &str) -> Result<PathBuf> {
     const TRIES: u32 = 1000;
     let pid = std::process::id();
     for n in 0..TRIES {

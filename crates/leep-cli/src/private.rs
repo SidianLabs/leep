@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::cli::Command;
 use crate::commands::{
     agent::AgentCmd, auth::AuthCommand, checks::ChecksCmd, note::NoteCmd, review::ReviewCmd,
-    session::SessionCmd, stash::StashCmd,
+    session::SessionCmd, stash::StashCmd, workspace::WorkspaceCmd,
 };
 use leep_core::outln;
 
@@ -270,6 +270,12 @@ pub fn writes(cmd: &Command) -> Option<&'static str> {
             NoteCmd::List(_) | NoteCmd::Show(_) => None,
         },
         Command::Work(_) => Some("work start"),
+        // `-c` creates the branch on the server; `remove` ends a session
+        // only outside a private checkout.
+        Command::Workspace(c) => match c {
+            WorkspaceCmd::Add(a) if a.create.is_some() => Some("workspace add -c"),
+            WorkspaceCmd::Add(_) | WorkspaceCmd::List | WorkspaceCmd::Remove(_) => None,
+        },
         Command::Agent(c) => match c {
             AgentCmd::Spawn(_) => Some("agent spawn"),
             AgentCmd::Revoke(_) => Some("agent revoke"),

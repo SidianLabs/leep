@@ -379,6 +379,7 @@ pub fn router_with_read_classes(
         .route("/v1/git/style", get(git_style).post(set_git_style))
         .route("/v1/merge", post(merge))
         .route("/v1/rebase", post(rebase))
+        .route("/v1/landed-copies", post(landed_copies))
         .route("/v1/land", post(land))
         .fallback(no_such_endpoint);
     // Innermost: a request that reached its handler is a heartbeat of the
@@ -2026,6 +2027,17 @@ async fn merge(
 async fn rebase(State(repo): S, body: Bytes) -> ApiResult<Json<RebaseResponse>> {
     let req: RebaseRequest = parse_json(&body)?;
     Ok(Json(repo.rebase(req.changeset, req.onto).await?))
+}
+
+/// `POST /v1/landed-copies` (ADR 0135): what `sync` and `rebase` need not
+/// replay. Classed as a write like `/v1/rebase`, which its callers use next.
+async fn landed_copies(
+    State(repo): S,
+    body: Bytes,
+) -> ApiResult<Json<leep_core::api::LandedCopiesResponse>> {
+    let req: leep_core::api::LandedCopiesRequest = parse_json(&body)?;
+    let copies = repo.landed_copies(req.onto, &req.changesets).await?;
+    Ok(Json(leep_core::api::LandedCopiesResponse { copies }))
 }
 
 async fn land(

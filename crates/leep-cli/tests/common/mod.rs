@@ -35,6 +35,9 @@ pub struct Data {
     /// Hold every blob download this long before answering, like a slow
     /// link, so tests can see how many the client keeps in flight.
     pub blob_delay: Option<std::time::Duration>,
+    /// Hold every `GET /v1/refs/{name}` this long, like a slow server, so a
+    /// test can act while a command waits on one.
+    pub ref_delay: Option<std::time::Duration>,
     /// Blob downloads being answered now, and the most there have been.
     pub blob_gets_in_flight: usize,
     pub max_blob_gets_in_flight: usize,
@@ -763,6 +766,10 @@ async fn list_signatures(
 }
 
 async fn get_ref(State(s): State<Shared>, Path(name): Path<String>) -> Json<RefResponse> {
+    let delay = s.lock().unwrap().ref_delay;
+    if let Some(d) = delay {
+        tokio::time::sleep(d).await;
+    }
     let target = s.lock().unwrap().refs.get(&name).copied();
     Json(RefResponse { name, target })
 }

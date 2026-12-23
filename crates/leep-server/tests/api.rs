@@ -1029,6 +1029,63 @@ async fn merge_clean_and_conflicts() {
 }
 
 #[tokio::test]
+async fn landed_copies_names_the_copy_a_land_made() {
+    let c = Client::new();
+    let base = c.commit(&[], &[("a", Some("a\n"))], "base").await;
+    c.set_ref("main", base).await;
+    let other = c.commit(&[base], &[("o", Some("o\n"))], "other").await;
+    let mine = c.commit(&[base], &[("m", Some("m\n"))], "mine").await;
+    for id in [other, mine] {
+        let r = c
+            .post(
+                "/v1/land",
+                &serde_json::json!({ "changeset": id.to_string() }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK);
+    }
+    let head: RefResponse = c.get("/v1/refs/main").await.json();
+    let head = head.target.unwrap();
+    let r = c
+        .post(
+            "/v1/landed-copies",
+            &LandedCopiesRequest {
+                onto: head,
+                changesets: vec![mine, other],
+            },
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let copies: LandedCopiesResponse = r.json();
+    assert_eq!(copies.copies, vec![Some(head), None]);
+    let r = c
+        .post(
+            "/v1/landed-copies",
+            &LandedCopiesRequest {
+                onto: ChangesetId(Hash::of_blob(b"nope")),
+                changesets: vec![mine],
+            },
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = c
+        .post(
+            "/v1/landed-copies",
+            &LandedCopiesRequest {
+                onto: head,
+                changesets: vec![mine; MAX_LANDED_COPIES + 1],
+            },
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = c.get("/v1/ready").await;
+    assert!(r
+        .json::<ReadyResponse>()
+        .features
+        .contains(&FEATURE_LANDED_COPIES.to_string()));
+}
+
+#[tokio::test]
 async fn rebase_and_land() {
     let c = Client::new();
     let base = c.commit(&[], &[("a", Some("a\n"))], "base").await;

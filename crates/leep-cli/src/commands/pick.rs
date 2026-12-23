@@ -271,7 +271,7 @@ fn finish(
                 revert: pick.revert,
                 added: added_paths(&plan),
             }));
-            let stats = overlay::apply(ctx, &plan)?;
+            let stats = overlay::apply(ctx, &plan, None)?;
             // For a revert the other side is the inverse change.
             let other = pick.temp.unwrap_or(pick.from);
             if ctx.json {
