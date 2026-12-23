@@ -258,6 +258,25 @@ enum Relation {
     Unrelated,
 }
 
+/// A clean working copy with no base and no files is one whose first
+/// checkout never ran, as an `init` or `clone` killed while downloading
+/// leaves it. Say how to finish when the target ref has a head to check out;
+/// offline, or with no such ref, say nothing.
+fn nothing_checked_out(ctx: &Ctx) {
+    let s = &ctx.wc.state;
+    if s.base.is_some() || !s.files.is_empty() || s.materializing.is_some() {
+        return;
+    }
+    let target = &ctx.wc.config.target_ref;
+    if let Some(head) = ctx.client.get_ref(target).ok().and_then(|r| r.target) {
+        outln!(
+            "nothing checked out yet: `leep sync` checks out {target} at {} \
+             (an init or clone stopped before writing any file leaves this)",
+            short(head)
+        );
+    }
+}
+
 /// Best effort: `status` must keep working offline, so any failure is `None`.
 fn relation(ctx: &Ctx, base: ChangesetId) -> Option<Relation> {
     let head = ctx.client.get_ref(&ctx.wc.config.target_ref).ok()?.target?;
@@ -462,6 +481,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
     }
     if st.is_clean() {
         outln!("nothing to commit, working copy clean");
+        nothing_checked_out(ctx);
     }
     for line in change_lines(&st, &renames) {
         let note = match line.strip_prefix("C ") {

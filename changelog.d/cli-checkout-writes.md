@@ -20,3 +20,9 @@
   later keeps the edit and stops (a checkout says how to finish; merge,
   rebase, pick, stash apply, sync with edits, land and apply put back what
   they wrote). About 0.1 s per 100,000 files written.
+- **Fixed.** An `init` or `clone` killed after making `.leep` but before
+  writing any file gave no hint how to finish: `init` again said only
+  "already a leep working copy", and `status` said "no base yet" and
+  "working copy clean". Both now say that `leep sync` checks out the head
+  of the target ref (or, for a checkout cut off part way, which `leep
+  checkout ID` finishes it).

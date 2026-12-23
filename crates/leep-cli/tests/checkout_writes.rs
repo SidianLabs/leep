@@ -307,3 +307,75 @@ fn an_edit_made_during_the_download_is_kept_and_nothing_is_written() {
         assert!(changed.contains(&"a.txt"), "{case}: {st}");
     }
 }
+
+/// `init` killed while it downloads, before it writes any file, leaves a
+/// `.leep` with nothing checked out. Both the second `init`, which is
+/// refused, and `status` say that `leep sync` finishes it, and it does.
+#[test]
+fn an_init_killed_before_writing_says_how_to_finish_it() {
+    let mock = Mock::start();
+    let main = mock.seed(
+        None,
+        &[
+            ("a.txt", "a\n", FileKind::Regular),
+            ("d/b.txt", "b\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let cache = tempfile::tempdir().unwrap();
+    let wc = tempfile::tempdir().unwrap();
+    mock.data.lock().unwrap().blob_delay = Some(Duration::from_secs(5));
+    let mut child = leep(
+        cache.path(),
+        wc.path(),
+        &["--server", &mock.url, "init", "."],
+    )
+    .env("LEEP_BLOB_BATCH", "0")
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .unwrap();
+    let state = wc.path().join(".leep/state.json");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !state.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    mock.data.lock().unwrap().blob_delay = None;
+    assert!(state.exists(), "init got as far as making .leep");
+    assert_eq!(working_files(wc.path()), Vec::<PathBuf>::new());
+
+    let again = leep(
+        cache.path(),
+        wc.path(),
+        &["--server", &mock.url, "init", "."],
+    )
+    .output()
+    .unwrap();
+    let err = String::from_utf8_lossy(&again.stderr);
+    assert!(!again.status.success(), "{err}");
+    assert!(
+        err.contains("already a leep working copy") && err.contains("`leep sync`"),
+        "the refusal says how to finish: {err}"
+    );
+
+    let st = ok(leep(cache.path(), wc.path(), &["status"]).output().unwrap());
+    assert!(
+        st.contains("no base yet") && st.contains("`leep sync`"),
+        "status says how to finish: {st}"
+    );
+
+    ok(leep(cache.path(), wc.path(), &["sync"]).output().unwrap());
+    assert_eq!(
+        fs::read_to_string(wc.path().join("d/b.txt")).unwrap(),
+        "b\n"
+    );
+    let st = ok(leep(cache.path(), wc.path(), &["--json", "status"])
+        .output()
+        .unwrap());
+    let v: serde_json::Value = serde_json::from_str(&st).unwrap();
+    assert_eq!(v["base"], main.to_string());
+    assert_eq!(v["changes"], serde_json::json!([]));
+}

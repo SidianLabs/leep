@@ -1652,6 +1652,15 @@ overwritten, and an edit that keeps a file's size and modification time
 (possible on file systems with coarse timestamps, within the same tick) is
 not seen. `restore` writes the files you name without these checks.
 
+An `init` or `clone` killed after it made `.leep` but before it wrote any
+file leaves a working copy with nothing checked out: `status` says "no base
+yet" and, when the target ref has a head, that `leep sync` checks it out;
+`init` there again is refused with the same hint. One killed while writing
+leaves a checkout part way, which `leep checkout ID` finishes, as the
+refusal of every other command says. (`clone` into a new folder builds it
+under another name and renames it at the end, so a killed clone leaves no
+working copy at that name.)
+
 ## Windows and macOS file systems
 
 - **Paths.** `leep` shows working-copy paths as you would type them
