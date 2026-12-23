@@ -27,6 +27,10 @@ pub struct Skipped {
     /// `landed_as`: the commit's change is then not there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reverted_by: Option<ChangesetId>,
+    /// The lookup read the target's last [`REVERT_SCAN`] changesets and
+    /// none reverts the copy.
+    #[serde(skip)]
+    pub no_revert_found: bool,
     /// `landed` (the target has its copy, whatever became of it since) or
     /// `empty` (replayed onto the target, it changes nothing).
     pub why: &'static str,
@@ -44,11 +48,14 @@ impl Skipped {
                 short(copy),
                 short(r)
             ),
-            (Some(copy), None) => format!(
-                "Skipped {commit}: it landed on {target} as {} (if that is reverted later, \
-                 `leep revert` of the revert brings it back)",
+            (Some(copy), None) if self.no_revert_found => format!(
+                "Skipped {commit}: it landed on {target} as {}; no revert of it is among \
+                 {target}'s last {REVERT_SCAN} changesets (older ones are not looked for)",
                 short(copy)
             ),
+            (Some(copy), None) => {
+                format!("Skipped {commit}: it landed on {target} as {}", short(copy))
+            }
             (None, _) => format!(
                 "Skipped {commit}: replayed onto {target} it changes nothing, as {target} \
                  already has its change"
@@ -133,7 +140,9 @@ pub fn note_reverts(ctx: &Ctx, head: ChangesetId, skipped: &mut [Skipped]) {
         let Some(copy) = s.landed_as else {
             continue;
         };
-        s.reverted_by = standing_revert(&log, copy).or_else(|| standing_revert(&log, s.commit));
+        let (by_copy, by_commit) = (reverts_of(&log, copy), reverts_of(&log, s.commit));
+        s.reverted_by = by_copy.standing().or(by_commit.standing());
+        s.no_revert_found = by_copy == Reverts::NoneFound && by_commit == Reverts::NoneFound;
     }
 }
 
@@ -153,34 +162,73 @@ pub fn recent_reverts(ctx: &Ctx, head: ChangesetId) -> Option<Vec<(ChangesetId, 
     )
 }
 
-/// The revert in `newest_first` that keeps `original`'s change out, if
-/// one does. Follows the chain of reverts: a revert that was itself
-/// reverted later no longer keeps it out, and naming it would send the
-/// reader to undo a change that is already back.
-pub fn standing_revert(
+/// What `newest_first` (a head's recent history) says about reverts of
+/// one changeset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reverts {
+    /// No changeset there reverts it.
+    NoneFound,
+    /// Reverting this one alone brings its change back.
+    Standing(ChangesetId),
+    /// Reverted and brought back again, or reverted twice over, so no
+    /// single revert is the way back.
+    Other,
+}
+
+impl Reverts {
+    pub fn standing(self) -> Option<ChangesetId> {
+        match self {
+            Reverts::Standing(r) => Some(r),
+            _ => None,
+        }
+    }
+}
+
+/// Reverts form a chain, each undoing the one before: an odd chain keeps
+/// the change out and its last link is the one to revert, an even one has
+/// put it back. Two reverts of the same link make it ambiguous: reverting
+/// either alone may not be enough, so none is named.
+pub fn reverts_of(
     newest_first: &[(ChangesetId, Option<String>)],
     original: ChangesetId,
-) -> Option<ChangesetId> {
+) -> Reverts {
     let mut undone = original;
     // Only changesets newer than `undone` can revert it.
-    let mut end = newest_first.len();
-    if let Some(i) = newest_first.iter().position(|(id, _)| *id == original) {
-        end = i;
-    }
+    let mut end = newest_first
+        .iter()
+        .position(|(id, _)| *id == original)
+        .unwrap_or(newest_first.len());
     let mut chain = 0usize;
     loop {
         let want = undone.to_string();
-        let Some(i) = newest_first[..end]
+        let mut reverts = newest_first[..end]
             .iter()
-            .rposition(|(_, of)| of.as_deref() == Some(want.as_str()))
-        else {
+            .enumerate()
+            .filter(|(_, (_, of))| of.as_deref() == Some(want.as_str()));
+        let Some((i, _)) = reverts.next() else {
             break;
         };
+        if reverts.next().is_some() {
+            return Reverts::Other;
+        }
         undone = newest_first[i].0;
         end = i;
         chain += 1;
     }
-    (chain % 2 == 1).then_some(undone)
+    match chain {
+        0 => Reverts::NoneFound,
+        n if n % 2 == 1 => Reverts::Standing(undone),
+        _ => Reverts::Other,
+    }
+}
+
+/// The revert whose own revert would bring `original`'s change back, if
+/// there is exactly one ([`reverts_of`]).
+pub fn standing_revert(
+    newest_first: &[(ChangesetId, Option<String>)],
+    original: ChangesetId,
+) -> Option<ChangesetId> {
+    reverts_of(newest_first, original).standing()
 }
 
 /// Whether the server's `copy` of `original` changes nothing while
@@ -221,6 +269,22 @@ mod tests {
         assert_eq!(standing_revert(&thrice, id(8)), None);
     }
 
+    /// Two reverts of the same changeset: reverting either alone leaves
+    /// the other standing, so neither is named.
+    #[test]
+    fn two_reverts_of_one_changeset_name_none() {
+        let (a, r1, r2, rr) = (id(1), id(2), id(3), id(4));
+        let of = |x: ChangesetId| Some(x.to_string());
+        let two = vec![(r2, of(a)), (r1, of(a)), (a, None)];
+        assert_eq!(standing_revert(&two, a), None);
+        let deeper = vec![(rr, of(r1)), (r2, of(a)), (r1, of(a)), (a, None)];
+        assert_eq!(standing_revert(&deeper, a), None);
+        let twice_r = vec![(id(6), of(r1)), (id(5), of(r1)), (r1, of(a)), (a, None)];
+        assert_eq!(standing_revert(&twice_r, a), None);
+        assert_eq!(reverts_of(&two, a), Reverts::Other);
+        assert_eq!(reverts_of(&[(r1, None), (a, None)], a), Reverts::NoneFound);
+    }
+
     #[test]
     fn a_long_stack_is_asked_in_order_in_chunks() {
         let stack: Vec<ChangesetId> = (0..MAX_LANDED_COPIES * 2 + 3).map(id).collect();
@@ -247,11 +311,23 @@ mod tests {
             commit: id(1),
             landed_as,
             reverted_by,
+            no_revert_found: false,
             why,
         };
         let line = s(Some(id(2)), None, "landed").line("main");
-        assert!(line.contains("it landed on main as"), "{line}");
+        assert!(
+            line.ends_with(&format!("it landed on main as {}", short(id(2)))),
+            "{line}"
+        );
         assert!(!line.contains("already on main"), "{line}");
+        assert!(!line.contains("reverted later"), "{line}");
+        let mut none = s(Some(id(2)), None, "landed");
+        none.no_revert_found = true;
+        let line = none.line("main");
+        assert!(
+            line.contains("no revert of it is among main's last 200 changesets"),
+            "{line}"
+        );
         let line = s(Some(id(2)), Some(id(3)), "landed").line("main");
         assert!(line.contains(&format!("`leep revert {}`", id(3))), "{line}");
         let line = s(None, None, "empty").line("main");

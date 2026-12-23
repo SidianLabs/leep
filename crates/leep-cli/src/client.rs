@@ -98,6 +98,9 @@ pub struct Client {
     /// already this command; shared by clones, so a command says it once.
     busy_notes: bool,
     busy_noted: Arc<std::sync::atomic::AtomicBool>,
+    /// The server's features, once read: a command asks `/v1/ready` once
+    /// however many lookups need it. Shared by clones.
+    features: Arc<std::sync::OnceLock<Vec<String>>>,
     /// [`ADMISSION_WAIT`], shorter in tests.
     admission_wait: Duration,
     /// In unit tests, where set: the pauses before retries, recorded
@@ -534,6 +537,7 @@ impl Client {
             refusal_retries: true,
             busy_notes: false,
             busy_noted: Arc::default(),
+            features: Arc::default(),
             admission_wait: ADMISSION_WAIT,
             #[cfg(test)]
             pauses: None,
@@ -1043,6 +1047,14 @@ impl Client {
     /// `/v1/ready`). A server that cannot be asked is an error, so a client
     /// never mistakes an outage for an old server.
     pub fn server_features(&self) -> Result<Vec<String>> {
+        if let Some(f) = self.features.get() {
+            return Ok(f.clone());
+        }
+        let f = self.read_features()?;
+        Ok(self.features.get_or_init(|| f).clone())
+    }
+
+    fn read_features(&self) -> Result<Vec<String>> {
         let resp = self.send_once(self.named(self.http.get(self.url("/v1/ready"))))?;
         crate::skew::observe(resp.headers());
         match resp.status() {

@@ -607,6 +607,7 @@ pub fn move_stack(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Result<Mov
                 commit: *c,
                 landed_as: Some(copy),
                 reverted_by: None,
+                no_revert_found: false,
                 why: "landed",
             });
             continue;
@@ -620,6 +621,7 @@ pub fn move_stack(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Result<Mov
                     commit: *c,
                     landed_as: None,
                     reverted_by: None,
+                    no_revert_found: false,
                     why: "empty",
                 });
             }
