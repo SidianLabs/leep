@@ -35,6 +35,7 @@ pub fn run(ctx: &mut Ctx, args: &RebaseArgs) -> Result<i32> {
         }
     };
 
+    let mut skipped = Vec::new();
     let (status, tip, count) = match move_stack(ctx, base, onto)? {
         Moved::Contained if base == onto => ("up_to_date", base, 0),
         // Nothing local to move: the base is an ancestor, so this is a
@@ -42,7 +43,14 @@ pub fn run(ctx: &mut Ctx, args: &RebaseArgs) -> Result<i32> {
         Moved::Contained => ("fast_forward", onto, 0),
         // The stack already sits on `onto`.
         Moved::Moved { tip, .. } if tip == base => ("up_to_date", base, 0),
-        Moved::Moved { tip, count } => ("rebased", tip, count),
+        Moved::Moved {
+            tip,
+            count,
+            skipped: s,
+        } => {
+            skipped = s;
+            ("rebased", tip, count)
+        }
         Moved::Conflict { commit, conflicts } => {
             return Err(conflict_error(ctx, commit, onto, &conflicts)?)
         }
@@ -56,8 +64,12 @@ pub fn run(ctx: &mut Ctx, args: &RebaseArgs) -> Result<i32> {
         return print_json(&serde_json::json!({
             "status": status, "base": tip, "previous": base, "onto": onto,
             "rebased_commits": count, "written": stats.written, "removed": stats.removed,
+            "skipped": skipped,
         }))
         .map(|()| 0);
+    }
+    for s in &skipped {
+        outln!("{}", s.line(&short(onto)));
     }
     match status {
         "up_to_date" => outln!("Already up to date with {}", short(onto)),
@@ -65,6 +77,14 @@ pub fn run(ctx: &mut Ctx, args: &RebaseArgs) -> Result<i32> {
             "Fast-forwarded {} to {} ({} written, {} removed)",
             short(base),
             short(onto),
+            stats.written,
+            stats.removed
+        ),
+        _ if count == 0 && !skipped.is_empty() => outln!(
+            "No local commit left to rebase: each one landed on {} before, or replayed onto \
+             it changes nothing (see above); base is now {} ({} written, {} removed)",
+            short(onto),
+            short(tip),
             stats.written,
             stats.removed
         ),

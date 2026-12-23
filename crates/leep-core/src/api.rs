@@ -45,6 +45,7 @@
 //! | GET  | `/v1/refs/{name}/culprits?bad=rev&good=rev&limit=n&before=seq` | – | [`CulpritsResponse`] (suspects: the lands in the range, the ref log entries of `name` above `good` up to the one that brought `bad`, newest first; `limit` defaults to 100, capped at 500, and `before` pages by the previous page's `next`; finding `bad`'s entry reads at most 1024 entries (`truncated`); `good` defaults to `green/<name>` and `bad` to the head; never a verdict: a land whose test fails only together with a later one shows that later one as a suspect too; 400 if `bad` is at or below green (without `good`), `good` is not below `bad`, or `bad` is not on the ref; a ref literally named `{name}/culprits` is answered as that ref only when `name` does not exist; ADR 0091) |
 //! | POST | `/v1/merge` | [`MergeRequest`] | [`MergeResponse`] |
 //! | POST | `/v1/rebase` | [`RebaseRequest`] | [`RebaseResponse`] |
+//! | POST | `/v1/landed-copies` | [`LandedCopiesRequest`] | [`LandedCopiesResponse`] (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most [`MAX_LANDED_COPIES`] changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as [`FEATURE_LANDED_COPIES`]; ADR 0135) |
 //! | POST | `/v1/land` | [`LandRequest`] | [`LandResponse`], sent as [`LandAnswer`] with `notices` beside it (ADR 0096) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
 //! | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`] | [`RebaseOntoResponse`] (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
 //!
@@ -857,6 +858,12 @@ pub const FEATURE_LAND_CLEAN_BLOBS: &str = "land-clean-blobs";
 /// /v1/blobs/batch` (ADR 0111). A client asks only a server that names it,
 /// and fetches blob by blob from any other.
 pub const FEATURE_BLOB_BATCH: &str = "blob-batch";
+
+/// In [`ReadyResponse::features`]: the server answers `POST
+/// /v1/landed-copies` (ADR 0135). `sync` and `rebase` ask it before
+/// replaying local commits, and replay every one, as before, on a server
+/// that does not name it.
+pub const FEATURE_LANDED_COPIES: &str = "landed-copies";
 
 /// One store that failed its readiness check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2806,6 +2813,27 @@ pub enum MergeResponse {
     },
 }
 
+/// Most changesets one [`LandedCopiesRequest`] may name: a land's stack
+/// holds no more.
+pub const MAX_LANDED_COPIES: usize = 1024;
+
+/// Body of `POST /v1/landed-copies`: which of `changesets` already have a
+/// landed copy in `onto`'s history. Each is looked for as `land` looks for
+/// a stack member it would replay again: only a copy the server itself
+/// made by rebasing it counts, never a `leep.rebased_from` claim.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandedCopiesRequest {
+    pub onto: ChangesetId,
+    pub changesets: Vec<ChangesetId>,
+}
+
+/// Answer to [`LandedCopiesRequest`]: one entry per asked changeset, in
+/// order, `null` where `onto` holds no copy of it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LandedCopiesResponse {
+    pub copies: Vec<Option<ChangesetId>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RebaseRequest {
     /// Rebases this single changeset (its first-parent changes) onto `onto`.
@@ -3086,6 +3114,30 @@ mod tests {
         related.via = Some("related".into());
         assert!(!related.stops_land(&changes));
         assert!(!n("claimed", "src/a.rs", "src").stops_land::<&str>(&[]));
+    }
+
+    #[test]
+    fn landed_copies_shapes_are_stable() {
+        let a = ChangesetId(Hash::of_blob(b"a"));
+        let b = ChangesetId(Hash::of_blob(b"b"));
+        let r: LandedCopiesRequest = serde_json::from_value(serde_json::json!({
+            "onto": a.to_string(), "changesets": [b.to_string()]
+        }))
+        .unwrap();
+        assert_eq!(
+            r,
+            LandedCopiesRequest {
+                onto: a,
+                changesets: vec![b]
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(LandedCopiesResponse {
+                copies: vec![Some(a), None]
+            })
+            .unwrap(),
+            serde_json::json!({"copies": [a.to_string(), null]})
+        );
     }
 
     #[test]

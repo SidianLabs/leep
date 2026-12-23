@@ -526,6 +526,7 @@ impl Checker {
                                         s.key, a.agent
                                     ),
                                 );
+                                self.sh.cli_evidence(&s.key);
                             }
                         }
                     }
@@ -544,6 +545,7 @@ impl Checker {
                                         "ack_lost",
                                         format!("{} is in {r}'s history {c} times", s.key),
                                     );
+                                    self.sh.cli_evidence(&s.key);
                                 }
                             }
                         }

@@ -577,6 +577,11 @@ fn api(out: &mut Out) {
         ),
         ("RebaseRequest", json!({ "changeset": tip, "onto": root })),
         (
+            "LandedCopiesRequest",
+            json!({ "onto": tip, "changesets": [root, tip] }),
+        ),
+        ("LandedCopiesResponse", json!({ "copies": [tip, null] })),
+        (
             "LandRequest",
             json!({ "changeset": tip, "target_ref": "main" }),
         ),
@@ -634,6 +639,10 @@ fn api(out: &mut Out) {
         ),
         ("/v1/rebase", json!({ "changeset": tip, "onto": root })),
         (
+            "/v1/landed-copies",
+            json!({ "onto": tip, "changesets": [root] }),
+        ),
+        (
             "/v1/land",
             json!({ "changeset": root, "target_ref": "main" }),
         ),
@@ -679,6 +688,7 @@ fn api(out: &mut Out) {
         ("POST", "/v1/merge"),
         ("POST", "/v1/rebase"),
         ("POST", "/v1/land"),
+        ("POST", "/v1/landed-copies"),
     ];
     for (method, tpl) in routes {
         let mut v = vec![route_index(method, tpl) as u8, 0xFF];
