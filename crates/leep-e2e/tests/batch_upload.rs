@@ -27,13 +27,8 @@ fn answered(metrics: SocketAddr, method: &str, route: &str) -> u64 {
 }
 
 fn commits_in_batches(stores: &Stores, tmp: &std::path::Path) {
-    let metrics: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let server = Server::start_with(
-        free_port(),
-        stores,
-        tmp,
-        &["--metrics-listen", &metrics.to_string()],
-    );
+    let server = Server::start_with(0, stores, tmp, &["--metrics-listen", "127.0.0.1:0"]);
+    let metrics = server.metrics_addr.unwrap();
     let wc = tmp.join("wc");
     let client = Client::new(&server.url, &tmp.join("cache"));
     client.ok(tmp, &["init", "--ref", "main", wc.to_str().unwrap()]);

@@ -989,7 +989,7 @@ fn signed_changesets_gate_landing_on_a_protected_ref() {
 
     let stores = Stores::sqlite(&root.join("data"));
     let server = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &[
@@ -1146,7 +1146,7 @@ fn review_owners_and_auto_approval_gate_landing_on_a_protected_ref() {
 
     let stores = Stores::sqlite(&root.join("data"));
     let server = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &[
@@ -1420,7 +1420,7 @@ fn a_review_covers_the_whole_stack_and_merged_branch_a_land_adds() {
     .unwrap();
     let stores = Stores::sqlite(&root.join("data"));
     let server = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &[
@@ -1570,7 +1570,7 @@ fn a_request_closes_when_its_resolved_conflict_lands() {
     .unwrap();
     let stores = Stores::sqlite(&root.join("data"));
     let server = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &[
@@ -1651,7 +1651,7 @@ fn code_search_over_the_real_binaries() {
     let stores = Stores::sqlite(&root.join("data"));
     // The test counts the rows `derive-search` writes, so the warmer must not
     // derive them first.
-    let server = Server::start_with(free_port(), &stores, root, &["--warm-interval", "0"]);
+    let server = Server::start_with(0, &stores, root, &["--warm-interval", "0"]);
     let client = Client::new(&server.url, &root.join("cache"));
 
     let wc = root.join("wc");
@@ -2746,18 +2746,17 @@ fn request_limits_throttle_one_token_and_the_cli_reports_it() {
     )
     .unwrap();
 
-    let metrics_port = free_port();
-    let metrics_listen = format!("127.0.0.1:{metrics_port}");
+    let metrics_listen = "127.0.0.1:0";
     let stores = Stores::sqlite(&root.join("data"));
     let server = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &[
             "--tokens-file",
             tokens.to_str().unwrap(),
             "--metrics-listen",
-            &metrics_listen,
+            metrics_listen,
         ],
     );
 
@@ -2787,7 +2786,7 @@ fn request_limits_throttle_one_token_and_the_cli_reports_it() {
     }
 
     // The limits are visible in metrics, by token name and never the secret.
-    let (status, _, metrics) = http_get(metrics_listen.parse().unwrap(), "/metrics", None);
+    let (status, _, metrics) = http_get(server.metrics_addr.unwrap(), "/metrics", None);
     assert_eq!(status, 200);
     assert!(
         metrics
@@ -2853,7 +2852,7 @@ fn author_falls_back_to_the_token_name_when_nothing_local_names_one() {
     .unwrap();
     let stores = Stores::sqlite(&root.join("data"));
     let server = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &["--tokens-file", tokens.to_str().unwrap()],
@@ -2963,7 +2962,7 @@ fn a_fake_ci_loop_promotes_green_and_narrows_suspects_to_a_planted_break() {
     .unwrap();
     let stores = Stores::sqlite(&root.join("data"));
     let server = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &[
@@ -3486,7 +3485,7 @@ fn run_two_agents_notices(stores: &Stores, root: &Path) {
     )
     .unwrap();
     let server = Server::start_with(
-        free_port(),
+        0,
         stores,
         root,
         &["--tokens-file", tokens.to_str().unwrap()],
@@ -3620,7 +3619,7 @@ fn review_requests_and_notes_reach_their_reader_unasked() {
     )
     .unwrap();
     let server = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &["--tokens-file", tokens.to_str().unwrap()],
@@ -3824,7 +3823,7 @@ fn run_two_agents_context(stores: &Stores, root: &Path) {
     )
     .unwrap();
     let server = Server::start_with(
-        free_port(),
+        0,
         stores,
         root,
         &["--tokens-file", tokens.to_str().unwrap()],

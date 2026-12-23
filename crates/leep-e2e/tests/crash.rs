@@ -807,11 +807,12 @@ fn crash_rounds(
     extra: &[&str],
     aim: Option<&Aim>,
 ) -> (u64, u64) {
-    let port = free_port();
     let mut server_args = vec!["--request-timeout", REQUEST_TIMEOUT];
     server_args.extend_from_slice(extra);
     let rust_log = aim.map_or("warn", |a| a.rust_log);
-    let mut server = Server::start_logged(port, stores, root, &server_args, rust_log);
+    let mut server = Server::start_logged(0, stores, root, &server_args, rust_log);
+    // Restarts bind the same address again: clients keep their URL.
+    let port = server.addr.port();
     let mut inside = 0u64;
     let client = Client::new(&server.url, &root.join("cache"));
     let addr = server.addr;
@@ -1400,7 +1401,7 @@ fn run_compaction_kill(backend: &str, meta_url: Option<String>) {
     drop(repo);
     let tag = format!("{backend}, compaction killed mid-pass");
     let mut server = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &[
@@ -1442,12 +1443,7 @@ fn run_compaction_kill(backend: &str, meta_url: Option<String>) {
     assert_eq!(got, want, "[{tag}] read back after the kill");
     drop(repo);
     // The next server finishes the pass.
-    let server = Server::start_with(
-        free_port(),
-        &stores,
-        root,
-        &["--auto-compact-interval", "1s"],
-    );
+    let server = Server::start_with(0, &stores, root, &["--auto-compact-interval", "1s"]);
     let deadline = Instant::now() + Duration::from_secs(60);
     while row_encodings(&stores).0 > 0 {
         assert!(
@@ -1818,7 +1814,7 @@ fn run_segments_kill(backend: &str, meta_url: Option<String>, mode: &str, point:
     }
     let mut args = common_args.clone();
     args.extend(["--debug-derived-segments-pause-at", point]);
-    let mut server = Server::start_with(free_port(), &stores, root, &args);
+    let mut server = Server::start_with(0, &stores, root, &args);
     let line = format!("leep-derived-segments: paused at {point}");
     let deadline = Instant::now() + Duration::from_secs(60);
     while !server.log_text().contains(&line) {
@@ -1886,7 +1882,7 @@ fn run_segments_kill(backend: &str, meta_url: Option<String>, mode: &str, point:
         }
     }
     // The next server finishes the work.
-    let server = Server::start_with(free_port(), &stores, root, &common_args);
+    let server = Server::start_with(0, &stores, root, &common_args);
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let (held, rows) = segment_coverage(&stores, &made);
@@ -2131,7 +2127,6 @@ fn killed_land_leader_is_replaced_postgres() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let stores = Stores::with_meta(&root.join("data"), db.url.clone());
-    let ports: Vec<u16> = (0..3).map(|_| free_port()).collect();
     let args = |port: u16| -> Vec<String> {
         vec![
             "--request-timeout".into(),
@@ -2149,7 +2144,10 @@ fn killed_land_leader_is_replaced_postgres() {
         let a: Vec<&str> = a.iter().map(String::as_str).collect();
         Server::start_with(port, &stores, root, &a)
     };
-    let mut servers: Vec<Server> = ports.iter().map(|p| start(*p)).collect();
+    let mut servers: Vec<Server> = (0..3)
+        .map(|_| Server::start_advertised(&stores, root, args))
+        .collect();
+    let ports: Vec<u16> = servers.iter().map(|s| s.addr.port()).collect();
     let addrs: Vec<SocketAddr> = servers.iter().map(|s| s.addr).collect();
     let shared = Shared::default();
     let landed_at = Mutex::new(Vec::new());

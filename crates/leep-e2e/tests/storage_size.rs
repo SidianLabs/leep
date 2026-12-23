@@ -806,12 +806,10 @@ fn storage_stays_within_its_budgets() {
         "main",
     ]);
 
-    let metrics_port = free_port();
-    let metrics_addr: SocketAddr = format!("127.0.0.1:{metrics_port}").parse().unwrap();
-    let listen = metrics_addr.to_string();
     let mut flags = FLAGS.to_vec();
-    flags.extend(["--metrics-listen", &listen]);
-    let server = Server::start_with(free_port(), &stores, work, &flags);
+    flags.extend(["--metrics-listen", "127.0.0.1:0"]);
+    let server = Server::start_with(0, &stores, work, &flags);
+    let metrics_addr = server.metrics_addr.unwrap();
     let before = settle(&stores, &server, false);
 
     // The lands: one file, and one in five three files, each a small edit.
@@ -1010,7 +1008,7 @@ fn storage_stays_within_its_budgets() {
         "--derived-segments-retire-families",
         "all",
     ]);
-    let server = Server::start_with(free_port(), &stores, work, &flags);
+    let server = Server::start_with(0, &stores, work, &flags);
     let deadline = Instant::now() + Duration::from_secs(60);
     while segmented_kinds(&stores, &all_kinds).0 > 0 {
         assert!(
@@ -1099,11 +1097,10 @@ fn storage_stays_within_its_budgets() {
         ),
         "leep-server repack --full, before the wide lands",
     );
-    let wide_metrics: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let listen = wide_metrics.to_string();
     let mut flags = FLAGS.to_vec();
-    flags.extend(["--metrics-listen", &listen]);
-    let server = Server::start_with(free_port(), &stores, work, &flags);
+    flags.extend(["--metrics-listen", "127.0.0.1:0"]);
+    let server = Server::start_with(0, &stores, work, &flags);
+    let wide_metrics = server.metrics_addr.unwrap();
     let wide_before = settle(&stores, &server, true);
     // Consolidations so far, so that one during the settle above is not
     // taken for one during the lands.

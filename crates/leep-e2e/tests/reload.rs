@@ -79,19 +79,19 @@ fn sighup_applies_token_edits_and_rejects_a_bad_file_without_stopping() {
     let tokens = root.join("tokens.json");
     fs::write(&tokens, tokens_file(&[&old_e, &viewer_e])).unwrap();
 
-    let metrics_addr: std::net::SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
     let stores = Stores::sqlite(&root.join("data"));
     let server = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &[
             "--tokens-file",
             tokens.to_str().unwrap(),
             "--metrics-listen",
-            &metrics_addr.to_string(),
+            "127.0.0.1:0",
         ],
     );
+    let metrics_addr = server.metrics_addr.unwrap();
     assert_eq!(status(&server, &old_t), 200);
     assert_eq!(metric(metrics_addr, "leep_config_generation"), Some(1.0));
 
