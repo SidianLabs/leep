@@ -49,7 +49,7 @@ impl Want {
         }
     }
 
-    fn hash(&self) -> Hash {
+    pub(crate) fn hash(&self) -> Hash {
         match self {
             Want::File { content, .. } => *content,
             Want::Text { text, .. } => Hash::of_blob(text.as_bytes()),

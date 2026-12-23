@@ -26,11 +26,11 @@ use crate::client::LogQuery;
 use crate::error::{exit, CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, prose_line, short};
 use crate::markers::Labels;
-use crate::materialize::{materialize, target_files};
+use crate::materialize::{materialize, materialize_listed, target_files};
 use crate::overlay::{self, Keep, Pending};
 use crate::stacked;
-use crate::state::{PickState, RestackState};
-use crate::status::status;
+use crate::state::{LeftBehind, PickState, RestackState, Taken, MAX_LEFT_BEHIND};
+use crate::status::{status, Change, Status};
 
 /// The target when `--onto` is not given.
 const TRUNK: &str = "main";
@@ -39,9 +39,6 @@ const TRUNK: &str = "main";
 const BRANCH_MAX: u64 = 10_000;
 /// The most commits of the target since that merge base.
 const TARGET_MAX: u64 = 10_000;
-/// Commits made by hand on a stopped copy that `--continue` follows down to
-/// it.
-const HAND_COMMITS: usize = 64;
 
 #[derive(Args, Debug, Default)]
 pub struct RestackArgs {
@@ -79,14 +76,20 @@ pub fn run(ctx: &mut Ctx, args: &RestackArgs) -> Result<i32> {
         return go_on(ctx);
     }
     let plan = plan(ctx, args)?;
-    if !ctx.json {
-        for line in plan.said() {
-            eprintln!("{line}");
-        }
+    // Under --json the notes still go to stderr: a script cannot miss
+    // commits taken on a word nothing confirms.
+    let lines = if ctx.json {
+        plan.warnings()
+    } else {
+        plan.said()
+    };
+    for line in lines {
+        eprintln!("{line}");
     }
     if args.dry_run {
         return dry_run(ctx, &plan);
     }
+    let taken = plan.taken();
     let j = RestackState {
         branch: plan.branch,
         branch_tip: plan.tip,
@@ -98,6 +101,9 @@ pub fn run(ctx: &mut Ctx, args: &RestackArgs) -> Result<i32> {
         onto: plan.head,
         notes: plan.notes,
         publish: None,
+        taken: Some(taken),
+        stop_paths: Vec::new(),
+        resolved: Vec::new(),
     };
     proceed(ctx, j)
 }
@@ -117,6 +123,11 @@ struct Plan {
     how: String,
     /// `--after` that nothing on the target points at.
     unconfirmed: bool,
+    /// The note `--force` adds when it took `--after` over what the target
+    /// shows.
+    forced: Option<String>,
+    /// The branch's commits taken as on the target, newest first.
+    taken_ids: Vec<ChangesetId>,
     /// The commits to copy, oldest first.
     copy: Vec<ChangesetId>,
     subjects: HashMap<ChangesetId, String>,
@@ -126,7 +137,8 @@ struct Plan {
 }
 
 impl Plan {
-    /// The lines every run prints first: what is taken as on the target.
+    /// The lines every run prints first: what is taken as on the target,
+    /// then [`Plan::warnings`].
     fn said(&self) -> Vec<String> {
         let mut out = vec![format!(
             "Taking {} of {} as already on {}, the newest {} (\"{}\"), by {}",
@@ -137,6 +149,14 @@ impl Plan {
             prose_line(&self.held_subject),
             self.how
         )];
+        out.extend(self.warnings());
+        out
+    }
+
+    /// The notes for commits taken on `--after` alone, or over what the
+    /// target shows with `--force`.
+    fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
         if self.unconfirmed {
             out.push(format!(
                 "note: nothing on {} confirms --after: it shows no squash that holds {}; \
@@ -145,8 +165,41 @@ impl Plan {
                 short(self.held)
             ));
         }
+        out.extend(self.forced.clone());
         out
     }
+
+    fn taken(&self) -> Taken {
+        let listed = self.unconfirmed || self.forced.is_some();
+        Taken {
+            held: self.held,
+            count: self.taken,
+            how: self.how.clone(),
+            confirmed: !self.unconfirmed,
+            forced: self.forced.is_some(),
+            ids: if listed {
+                self.taken_ids.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+/// The JSON fields that say what a run took as on the target.
+fn taken_fields(t: Option<&Taken>, doc: &mut serde_json::Value) {
+    let (Some(t), Some(map)) = (t, doc.as_object_mut()) else {
+        return;
+    };
+    map.insert("held".into(), serde_json::json!(t.held));
+    map.insert("taken".into(), serde_json::json!(t.count));
+    map.insert("how".into(), serde_json::json!(t.how));
+    map.insert("confirmed".into(), serde_json::json!(t.confirmed));
+    map.insert("forced".into(), serde_json::json!(t.forced));
+    if t.confirmed && !t.forced {
+        return;
+    }
+    map.insert("taken_ids".into(), serde_json::json!(t.ids));
 }
 
 fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
@@ -243,7 +296,7 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
             ));
         }
     }
-    let (held, how, unconfirmed) = match &args.after {
+    let (held, how, unconfirmed, forced) = match &args.after {
         Some(a) => {
             let a = ctx.remote().resolve(a)?;
             if !by_id.contains_key(&a) || on_target.contains(&a) {
@@ -259,10 +312,21 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
                     one_line(&branch)
                 )));
             }
+            let mut forced = None;
             if let Some((d, by)) = seen.iter().find(|(h, _)| *h != a) {
-                if !args.force {
-                    let (ba, bd) = (below(a), below(*d));
-                    let apart = ba.symmetric_difference(&bd).count();
+                let (ba, bd) = (below(a), below(*d));
+                let apart = ba.symmetric_difference(&bd).count();
+                if args.force {
+                    forced = Some(format!(
+                        "note: --force: taking up to {} although by {by} {}'s squash ends at \
+                         {}; {} of {} lie between the two",
+                        short(a),
+                        one_line(&target),
+                        short(*d),
+                        plural(apart, "commit"),
+                        one_line(&branch)
+                    ));
+                } else {
                     return Err(CliError::user(format!(
                         "--after {} (\"{}\") is not where {}'s squash ends: by {by} it holds {} \
                          up to {} (\"{}\"), and {} of {} lie between the two; nothing changed",
@@ -289,7 +353,7 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
             } else {
                 "--after".to_string()
             };
-            (a, how, !confirmed)
+            (a, how, !confirmed, forced)
         }
         None => {
             let cannot = |why: String| {
@@ -306,7 +370,7 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
                 ))
             };
             match (seen.as_slice(), &pair) {
-                ([one], _) => (one.0, one.1.clone(), false),
+                ([one], _) => (one.0, one.1.clone(), false, None),
                 ([a, b, ..], _) => {
                     return Err(cannot(format!(
                         "by {} it holds up to {}, and by {} up to {}",
@@ -407,6 +471,11 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
         }
     };
     let subjects = copy.iter().map(|c| (*c, subject(c))).collect();
+    let taken_ids = branch_log
+        .iter()
+        .map(|e| e.id)
+        .filter(|c| below_held.contains(c))
+        .collect();
     Ok(Plan {
         held_subject: subject(&held),
         taken: below_held.len(),
@@ -417,6 +486,8 @@ fn plan(ctx: &Ctx, args: &RestackArgs) -> Result<Plan> {
         held,
         how,
         unconfirmed,
+        forced,
+        taken_ids,
         copy,
         subjects,
         notes,
@@ -537,12 +608,12 @@ fn merge_left_out(
 
 fn dry_run(ctx: &Ctx, plan: &Plan) -> Result<i32> {
     if ctx.json {
-        print_json(&serde_json::json!({
+        let mut doc = serde_json::json!({
             "status": "dry_run", "branch": plan.branch, "tip": plan.tip, "onto": plan.target,
-            "head": plan.head, "held": plan.held, "taken": plan.taken,
-            "confirmed": !plan.unconfirmed, "name": plan.name, "copy": plan.copy,
-            "left_out": plan.notes,
-        }))?;
+            "head": plan.head, "name": plan.name, "copy": plan.copy, "left_out": plan.notes,
+        });
+        taken_fields(Some(&plan.taken()), &mut doc);
+        print_json(&doc)?;
         return Ok(0);
     }
     outln!(
@@ -578,6 +649,23 @@ fn pause_at(point: &str) {
             std::thread::sleep(std::time::Duration::from_secs(3600));
         }
     }
+}
+
+/// For the crash tests, in debug builds only:
+/// `LEEP_DEBUG_RESTACK_PAUSE=POINT:PATH` pauses as [`pause_at`] does just
+/// before the write of `PATH` in the step `POINT`: `stop-moving` (the move to
+/// the copy's base) or `stop-writing` (the conflict).
+fn pause_at_write(point: &str) -> Option<crate::materialize::test_hook::Guard> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let said = std::env::var("LEEP_DEBUG_RESTACK_PAUSE").ok()?;
+    let path = said.strip_prefix(point)?.strip_prefix(':')?.to_string();
+    Some(crate::materialize::test_hook::set(move |p| {
+        if p == path {
+            pause_at(&said);
+        }
+    }))
 }
 
 /// Copy what is left, then publish; stops at the first conflict.
@@ -656,7 +744,7 @@ fn gone_error(at: ChangesetId) -> CliError {
 
 fn stop(
     ctx: &mut Ctx,
-    j: RestackState,
+    mut j: RestackState,
     conflicts: Vec<Conflict>,
     clean: std::collections::BTreeMap<RepoPath, FileChange>,
 ) -> Result<i32> {
@@ -664,12 +752,14 @@ fn stop(
     let picked = ctx.cache.changeset(&ctx.client, &c)?.changeset;
     // The journal and a target no server takes come first: from here on the
     // base may be a copy no ref holds.
+    j.stop_paths.clear();
     ctx.wc.state.restack = Some(j.clone());
     ctx.wc.save_state()?;
     ctx.wc.config.target_ref = j.stopped_target();
     ctx.wc.save_config()?;
     pause_at("stop-journal");
     if ctx.wc.state.base != Some(j.onto) {
+        let _pause = pause_at_write("stop-moving");
         overlay::move_to(ctx, j.onto)?;
     }
     pause_at("stop-moved");
@@ -693,14 +783,24 @@ fn stop(
         revert: false,
         added: added_paths(&plan),
     }));
-    let stats = overlay::apply(ctx, &plan, None)?;
+    // Before the first write: what the stop writes is all that --abort may
+    // throw away and --continue may commit.
+    j.stop_paths = stop_paths(&plan);
+    ctx.wc.state.restack = Some(j.clone());
+    ctx.wc.save_state()?;
+    let stats = {
+        let _pause = pause_at_write("stop-writing");
+        overlay::apply(ctx, &plan, None)?
+    };
     if ctx.json {
-        print_json(&serde_json::json!({
+        let mut doc = serde_json::json!({
             "status": "conflicts", "operation": "restack", "branch": j.branch,
             "name": j.name, "commit": c, "base": j.onto, "copied": j.copied.len(),
             "left": j.left.len(), "written": stats.written, "removed": stats.removed,
             "conflicts": plan.conflicts, "unmerged": plan.unmerged,
-        }))?;
+        });
+        taken_fields(j.taken.as_ref(), &mut doc);
+        print_json(&doc)?;
     } else {
         outln!(
             "Restack of {} stopped at {} (\"{}\"), {} of {}: {} conflicting",
@@ -720,6 +820,86 @@ fn stop(
     Ok(exit::CONFLICT)
 }
 
+/// The paths a stop's plan writes or removes over its base.
+fn stop_paths(plan: &overlay::Plan) -> Vec<String> {
+    let mut out: std::collections::BTreeSet<String> = plan
+        .conflicts
+        .iter()
+        .chain(&plan.unmerged)
+        .cloned()
+        .collect();
+    for (p, w) in &plan.want {
+        let same = plan
+            .base_files
+            .get(p)
+            .is_some_and(|f| f.content == w.hash() && f.kind == w.kind());
+        if !same {
+            out.insert(p.clone());
+        }
+    }
+    out.extend(
+        plan.base_files
+            .keys()
+            .filter(|p| !plan.want.contains_key(*p))
+            .cloned(),
+    );
+    if let Some(Pending::Pick(p)) = &plan.pending {
+        out.extend(p.added.iter().cloned());
+    }
+    out.into_iter().collect()
+}
+
+/// A stop cut off while it wrote its files: nothing records which are
+/// whose, so the way on is `--abort`, which puts them back.
+fn refuse_cut_off(ctx: &Ctx, j: &RestackState) -> Result<()> {
+    if ctx.wc.state.overlaying.is_none() && ctx.wc.state.materializing.is_none() {
+        return Ok(());
+    }
+    Err(CliError::user(
+        "the restack was cut off while it wrote files, which may be a mix of before and \
+         after; --continue cannot go on from them, and nothing changed",
+    )
+    .with_hint(format!(
+        "`leep restack --abort` puts the files back as {} had them and gives the restack up; \
+         then run `leep restack` again",
+        one_line(&j.branch)
+    )))
+}
+
+/// Refuse changes at paths neither the commit being copied nor the stop
+/// touched: committing them would put them in the copy.
+fn refuse_strays(ctx: &Ctx, j: &RestackState, c: ChangesetId, st: &Status) -> Result<()> {
+    let picked = ctx.cache.changeset(&ctx.client, &c)?.changeset;
+    let touched: HashSet<String> = picked
+        .changes
+        .keys()
+        .map(|p| p.to_string())
+        .chain(j.stop_paths.iter().cloned())
+        .collect();
+    let strays: Vec<&str> = st
+        .entries
+        .iter()
+        .map(|e| e.path.as_str())
+        .filter(|p| !touched.contains(*p))
+        .collect();
+    if strays.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::user(format!(
+        "{} changed, but neither {} nor the restack touched {}; --continue would put {} in \
+         the copy; nothing changed",
+        strays.join(", "),
+        short(c),
+        if strays.len() == 1 { "it" } else { "them" },
+        if strays.len() == 1 { "it" } else { "them" },
+    ))
+    .with_hint(
+        "if they belong in the copy, `leep commit` them by hand; else move them out of the \
+         folder or remove them (`leep restore PATH` puts a file back); then `leep restack \
+         --continue`",
+    ))
+}
+
 fn go_on(ctx: &mut Ctx) -> Result<i32> {
     let Some(mut j) = ctx.wc.state.restack.clone() else {
         return Err(CliError::user("no restack is in progress here"));
@@ -727,7 +907,7 @@ fn go_on(ctx: &mut Ctx) -> Result<i32> {
     if j.publish.is_some() {
         return publish(ctx, j);
     }
-    ctx.refuse_interrupted()?;
+    refuse_cut_off(ctx, &j)?;
     let Some(&c) = j.left.first() else {
         return publish(ctx, j);
     };
@@ -747,6 +927,7 @@ fn go_on(ctx: &mut Ctx) -> Result<i32> {
         }
         let st = status(&ctx.wc)?;
         st.refuse_conflicts()?;
+        refuse_strays(ctx, &j, c, &st)?;
         if st.is_clean() {
             ctx.wc.state.pick_in_progress = None;
             ctx.wc.save_state()?;
@@ -754,7 +935,10 @@ fn go_on(ctx: &mut Ctx) -> Result<i32> {
                 .push(format!("{} left out: resolved to no change", short(c)));
             j.left.remove(0);
         } else {
-            super::commit::run(ctx, &CommitArgs::default())?;
+            let id = super::commit::record(ctx, &CommitArgs::default())?;
+            if !ctx.json {
+                outln!("committed {} (the resolution of {})", short(id), short(c));
+            }
         }
     } else if !status(&ctx.wc)?.is_clean() {
         return Err(
@@ -773,22 +957,7 @@ fn go_on(ctx: &mut Ctx) -> Result<i32> {
     if base != j.onto && !unmoved {
         // The resolution, committed here: commits on the stopped copy, by
         // `--continue` or by hand, none of them a merge.
-        let mut cur = base;
-        for _ in 0..=HAND_COMMITS {
-            if cur == j.onto {
-                break;
-            }
-            let cs = ctx
-                .cache
-                .changeset(&ctx.client, &cur)
-                .map_err(|e| gone(e, cur))?
-                .changeset;
-            match cs.parents[..] {
-                [p] => cur = p,
-                _ => break,
-            }
-        }
-        if cur != j.onto {
+        let Some(made) = made_on(ctx, base, j.onto)? else {
             return Err(CliError::user(format!(
                 "the working copy's base {} is not a commit made on the restack's copy {}; \
                  nothing changed",
@@ -796,14 +965,91 @@ fn go_on(ctx: &mut Ctx) -> Result<i32> {
                 short(j.onto)
             ))
             .with_hint("`leep restack --abort` gives the restack up"));
-        }
+        };
+        j.resolved.extend(made.into_iter().rev());
         j.copied.push((c, base));
         j.onto = base;
         j.left.remove(0);
+        j.stop_paths.clear();
     }
     // Else no resolution is recorded and no pick is waiting (another leep
     // gave it up): the commit is copied again, and stops again if it must.
     proceed(ctx, j)
+}
+
+/// A walk down a history, newest first.
+struct Walked {
+    entries: HashMap<ChangesetId, LogSummaryEntry>,
+    /// Whether it got down to the commit it was walking to.
+    reached: bool,
+}
+
+/// The most commits a walk from the working copy's base down to the start
+/// of the copies reads: the copies and the commits made by hand on them.
+const WALK_MAX: usize = 2 * BRANCH_MAX as usize;
+const WALK_PAGE: usize = 256;
+
+/// `from` and its history down to `to`, page by page, `first` on the first
+/// page. A commit comes before its parents in the log, so once `to` is read
+/// every commit above it is too.
+fn walk_down(ctx: &Ctx, from: ChangesetId, to: ChangesetId, first: usize) -> Result<Walked> {
+    let mut entries = HashMap::new();
+    let mut q = LogQuery {
+        limit: Some(first.clamp(1, WALK_PAGE) as u32),
+        ..Default::default()
+    };
+    loop {
+        let page = ctx
+            .client
+            .log_summary(&from, &q)
+            .map_err(|e| gone(e, from))?;
+        for e in page.entries {
+            let at = e.id == to;
+            entries.insert(e.id, e);
+            if at {
+                return Ok(Walked {
+                    entries,
+                    reached: true,
+                });
+            }
+        }
+        match page.next {
+            Some(next) if entries.len() < WALK_MAX => {
+                q.after = Some(next);
+                q.limit = Some(WALK_PAGE as u32);
+            }
+            _ => {
+                return Ok(Walked {
+                    entries,
+                    reached: false,
+                })
+            }
+        }
+    }
+}
+
+/// The commits from `top` down to `bottom`, `bottom` left out, newest
+/// first, when each has one parent and the line reaches `bottom`.
+fn made_on(ctx: &Ctx, top: ChangesetId, bottom: ChangesetId) -> Result<Option<Vec<ChangesetId>>> {
+    let walked = walk_down(ctx, top, bottom, 66)?;
+    if !walked.reached {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    let mut cur = top;
+    while cur != bottom {
+        let Some(e) = walked.entries.get(&cur) else {
+            return Ok(None);
+        };
+        match e.parents[..] {
+            [p] => {
+                out.push(cur);
+                cur = p;
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(out))
 }
 
 /// Make the new ref at the last copy, once every copy is known to be on
@@ -811,7 +1057,7 @@ fn go_on(ctx: &mut Ctx) -> Result<i32> {
 fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
     if j.copied.is_empty() {
         let notes = j.notes.clone();
-        back_to_branch(ctx, &j)?;
+        back_to_branch(ctx, &j, &[], None)?;
         let mut msg = format!(
             "every commit of {}'s came out empty on {}; no ref was made",
             one_line(&j.branch),
@@ -864,11 +1110,13 @@ fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
     ctx.wc.state.restack = None;
     ctx.wc.save_state()?;
     if ctx.json {
-        print_json(&serde_json::json!({
+        let mut doc = serde_json::json!({
             "status": "restacked", "branch": j.branch, "branch_tip": j.branch_tip,
             "onto": j.target, "head": j.target_head, "name": j.name, "tip": tip,
             "copied": j.copied, "left_out": j.notes,
-        }))?;
+        });
+        taken_fields(j.taken.as_ref(), &mut doc);
+        print_json(&doc)?;
         return Ok(0);
     }
     outln!(
@@ -897,22 +1145,16 @@ fn publish(ctx: &mut Ctx, mut j: RestackState) -> Result<i32> {
 
 /// Every copy must still be on the server before a ref names it: changeset
 /// gc may have taken one made before a stop, and a ref must never hold a
-/// history with a hole. One log page from the tip covers them all.
+/// history with a hole. The walk from the tip goes down to the start of
+/// the copies, past any number of commits made by hand.
 fn check_copies(ctx: &Ctx, j: &RestackState, tip: ChangesetId) -> Result<()> {
-    let limit = u32::try_from(j.copied.len() + HAND_COMMITS * j.copied.len().min(4) + 1)
-        .unwrap_or(u32::MAX);
-    let log = ctx
-        .client
-        .log_summary(
-            &tip,
-            &LogQuery {
-                limit: Some(limit),
-                ..Default::default()
-            },
-        )
-        .map_err(|e| gone(e, tip))?;
-    let have: HashSet<ChangesetId> = log.entries.iter().map(|e| e.id).collect();
-    match j.copied.iter().map(|(_, c)| *c).find(|c| !have.contains(c)) {
+    let walked = walk_down(ctx, tip, j.target_head, j.copied.len() + 2)?;
+    match j
+        .copied
+        .iter()
+        .map(|(_, c)| *c)
+        .find(|c| !walked.entries.contains_key(c))
+    {
         Some(c) => Err(gone_error(c)),
         None => Ok(()),
     }
@@ -922,29 +1164,126 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
     let Some(j) = ctx.wc.state.restack.clone() else {
         return Err(CliError::user("no restack is in progress here"));
     };
+    // What the restack wrote: the stop's paths, a write cut off part way,
+    // and the files the conflict added.
+    let mut ours: HashSet<String> = j.stop_paths.iter().cloned().collect();
+    if let Some(o) = &ctx.wc.state.overlaying {
+        ours.extend(o.paths.iter().cloned());
+    }
+    if let Some(p) = &ctx.wc.state.pick_in_progress {
+        ours.extend(p.added.iter().cloned());
+    }
+    // Every check before the first write: a change the restack did not
+    // make, which going back would overwrite or remove, refuses.
+    let listing = target_files(ctx, &j.branch_tip)?;
+    let mut refused = Vec::new();
+    let mut discarded = Vec::new();
+    for e in status(&ctx.wc)?.entries {
+        let now = e.now.as_ref().map(|n| (n.content, n.kind));
+        let back = listing.get(&e.path).map(|f| (f.content, f.kind));
+        if now == back {
+            // Going back leaves it as it is.
+            continue;
+        }
+        if ours.contains(&e.path) {
+            discarded.push(e.path);
+        } else if e.change == Change::Added && back.is_none() {
+            // A new file of the user's that the branch lacks: kept.
+        } else {
+            refused.push(e.path);
+        }
+    }
+    if !refused.is_empty() {
+        return Err(CliError::user(format!(
+            "going back to {} at {} would overwrite or remove {}, which the restack did not \
+             write; nothing changed",
+            one_line(&j.branch),
+            short(j.branch_tip),
+            refused.join(", ")
+        ))
+        .with_hint(
+            "move them out of the folder, `leep restore` them, or `leep commit` them (--abort \
+             then names the commit to get them back from); then `leep restack --abort`",
+        ));
+    }
     // A ref made just before a cut-off stays: it is complete, and someone
     // may already use it.
     let made = match j.publish {
         Some(tip) => ctx.client.get_ref(&j.name)?.target == Some(tip),
         None => false,
     };
-    let before = status(&ctx.wc).map(|s| s.entries.len()).unwrap_or(0);
-    back_to_branch(ctx, &j)?;
-    // Files the restack did not write are kept, so they are not counted.
-    let discarded = before.saturating_sub(status(&ctx.wc).map(|s| s.entries.len()).unwrap_or(0));
+    let branch_head = ctx.client.get_ref(&j.branch)?.target;
+    let (kept, kept_tip) = kept_commits(ctx, &j)?;
+    let remove: Vec<String> = ours
+        .into_iter()
+        .filter(|p| !ctx.wc.state.files.contains_key(p))
+        .collect();
+    back_to_branch(ctx, &j, &remove, Some(listing))?;
+    if let Some(tip) = kept_tip {
+        let list = &mut ctx.wc.state.left_behind;
+        list.retain(|l| l.id != tip);
+        list.insert(
+            0,
+            LeftBehind {
+                id: tip,
+                target_ref: j.name.clone(),
+                timestamp: crate::snapshot::now_secs(),
+            },
+        );
+        list.truncate(MAX_LEFT_BEHIND);
+        ctx.wc.save_state()?;
+    }
+    discarded.sort();
     if ctx.json {
         print_json(&serde_json::json!({
             "status": "aborted", "operation": "restack", "branch": j.branch,
-            "base": j.branch_tip, "discarded": discarded, "made": made.then_some(&j.name),
+            "base": j.branch_tip, "branch_head": branch_head,
+            "discarded": discarded.len(), "discarded_paths": discarded,
+            "kept": kept, "kept_tip": kept_tip, "made": made.then_some(&j.name),
         }))?;
         return Ok(0);
     }
     outln!(
-        "Gave up the restack of {}; the working copy is back on it at {} ({} discarded)",
+        "Gave up the restack of {}; the working copy is back on it at {} ({} discarded{})",
         one_line(&j.branch),
         short(j.branch_tip),
-        plural(discarded, "change")
+        plural(discarded.len(), "change"),
+        if discarded.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", discarded.join(", "))
+        }
     );
+    match branch_head {
+        None => outln!(
+            "{} was deleted meanwhile; the files are those of its old tip {}, and `leep \
+             branch {} {}` makes it again",
+            one_line(&j.branch),
+            short(j.branch_tip),
+            one_line(&j.branch),
+            j.branch_tip
+        ),
+        Some(h) if h != j.branch_tip => outln!(
+            "{} moved meanwhile to {}; the files are those of its old tip {}, and `leep sync` \
+             brings them up to it",
+            one_line(&j.branch),
+            short(h),
+            short(j.branch_tip)
+        ),
+        Some(_) => {}
+    }
+    if let Some(tip) = kept_tip {
+        outln!(
+            "Kept on the server, on no ref: {} made while it was stopped ({}); `leep branch \
+             NAME {}` keeps them, `leep branch --left` lists them",
+            plural(kept.len(), "commit"),
+            kept.iter()
+                .map(|c| short(*c))
+                .collect::<Vec<_>>()
+                .join(", "),
+            tip
+        );
+    }
     if made {
         outln!(
             "{} was already made before the restack was cut off, and stays; `leep branch -D \
@@ -958,21 +1297,51 @@ fn abort(ctx: &mut Ctx) -> Result<i32> {
     Ok(0)
 }
 
+/// The commits made while the restack was stopped, oldest first: the
+/// resolutions it copied and the commits made by hand on the last copy;
+/// and the newest commit that holds them all.
+fn kept_commits(ctx: &Ctx, j: &RestackState) -> Result<(Vec<ChangesetId>, Option<ChangesetId>)> {
+    let mut kept = j.resolved.clone();
+    let mut tip = (!kept.is_empty()).then_some(j.onto);
+    let Some(base) = ctx.wc.state.base else {
+        return Ok((kept, tip));
+    };
+    let copy = j.copied.iter().any(|(_, c)| *c == base);
+    if base == j.onto || base == j.branch_tip || base == j.target_head || copy {
+        return Ok((kept, tip));
+    }
+    match made_on(ctx, base, j.onto)? {
+        Some(made) if !made.is_empty() => kept.extend(made.into_iter().rev()),
+        Some(_) => {}
+        // Not on the copies as a line: name the base, which holds them.
+        None => kept.push(base),
+    }
+    tip = Some(base);
+    Ok((kept, tip))
+}
+
 /// Put the working copy back on the branch's tip with the branch as its
-/// target, and end the restack. Forced, as a cherry-pick's abort is: edits
-/// made while resolving are what it throws away; files the restack did not
-/// write stay. Each step can run again after a cut-off.
-fn back_to_branch(ctx: &mut Ctx, j: &RestackState) -> Result<()> {
-    if let Some(p) = ctx.wc.state.pick_in_progress.clone() {
-        for path in &p.added {
-            let abs = ctx.wc.abs_for_write(path)?;
-            if abs.exists() {
-                std::fs::remove_file(&abs)
-                    .map_err(|e| CliError::user(format!("could not remove {path}: {e}")))?;
-            }
+/// target, and end the restack. Forced, as a cherry-pick's abort is, once
+/// [`abort`] has checked that only the restack's own writes are thrown
+/// away; `remove` are files it made that no commit tracks here. Each step
+/// can run again after a cut-off.
+fn back_to_branch(
+    ctx: &mut Ctx,
+    j: &RestackState,
+    remove: &[String],
+    listing: Option<std::collections::BTreeMap<String, leep_core::api::FileInfo>>,
+) -> Result<()> {
+    for path in remove {
+        let abs = ctx.wc.abs_for_write(path)?;
+        if abs.exists() {
+            std::fs::remove_file(&abs)
+                .map_err(|e| CliError::user(format!("could not remove {path}: {e}")))?;
         }
     }
-    materialize(ctx, j.branch_tip, true)?;
+    match listing {
+        Some(l) => materialize_listed(ctx, j.branch_tip, l, true)?,
+        None => materialize(ctx, j.branch_tip, true)?,
+    };
     ctx.wc.config.target_ref = j.branch.clone();
     ctx.wc.save_config()?;
     ctx.wc.state.restack = None;
@@ -1035,6 +1404,8 @@ mod tests {
             taken: 2,
             how: "--after".into(),
             unconfirmed,
+            forced: None,
+            taken_ids: vec![id(2), id(1)],
             copy: vec![id(3)],
             subjects: HashMap::new(),
             notes: vec![],
@@ -1063,6 +1434,29 @@ mod tests {
     }
 
     #[test]
+    fn the_ids_taken_are_listed_only_when_nothing_or_force_took_them() {
+        let t = plan(false).taken();
+        assert!(t.confirmed && !t.forced && t.ids.is_empty(), "{t:?}");
+        let mut doc = serde_json::json!({});
+        taken_fields(Some(&t), &mut doc);
+        assert!(doc.get("taken_ids").is_none(), "{doc}");
+        assert_eq!(doc["taken"], 2);
+        let t = plan(true).taken();
+        assert_eq!(t.ids, vec![id(2), id(1)]);
+        let mut p = plan(false);
+        p.forced = Some("note: --force: taking up to it".into());
+        let t = p.taken();
+        assert!(t.forced && t.ids.len() == 2, "{t:?}");
+        assert_eq!(
+            p.warnings(),
+            vec!["note: --force: taking up to it".to_string()]
+        );
+        let mut doc = serde_json::json!({});
+        taken_fields(Some(&t), &mut doc);
+        assert_eq!(doc["taken_ids"].as_array().map(Vec::len), Some(2), "{doc}");
+    }
+
+    #[test]
     fn the_stopped_target_is_no_ref_name_a_server_takes() {
         let j = RestackState {
             branch: "review/b".into(),
@@ -1075,6 +1469,9 @@ mod tests {
             onto: id(7),
             notes: vec![],
             publish: None,
+            taken: None,
+            stop_paths: vec![],
+            resolved: vec![],
         };
         assert_eq!(j.stopped_target(), "restack:review/b-2");
         assert!(leep_core::refname::validate(&j.stopped_target()).is_err());

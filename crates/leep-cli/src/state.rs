@@ -306,6 +306,36 @@ pub struct RestackState {
     /// Set once every copy is made: the changeset `name` is created at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<ChangesetId>,
+    /// What the run took as already on the target, for its JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken: Option<Taken>,
+    /// The paths the current stop writes, saved before its first write:
+    /// the only changes `--abort` may throw away and `--continue` commits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_paths: Vec<String>,
+    /// Copies that hold a resolution, oldest first: `--abort` names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved: Vec<ChangesetId>,
+}
+
+/// See [`RestackState::taken`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taken {
+    /// The newest commit of the branch taken as on the target.
+    pub held: ChangesetId,
+    /// How many of the branch's commits that takes.
+    pub count: usize,
+    /// How `held` was found.
+    pub how: String,
+    /// Whether the target shows it.
+    pub confirmed: bool,
+    /// `--force` took it although the target shows another.
+    #[serde(default)]
+    pub forced: bool,
+    /// The commits taken, newest first, when nothing confirms them or
+    /// `--force` took them; else empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<ChangesetId>,
 }
 
 impl RestackState {

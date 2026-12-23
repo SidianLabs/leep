@@ -1093,19 +1093,37 @@ not hold. Then:
 **A conflict** stops it as `leep cherry-pick` stops: the working copy is on
 the last copy, the conflicting commit's change is written with markers
 (`<<<<<<< NAME so far` and `>>>>>>> ID (B)`), status says `restacking B as
-NAME`, and exit is 5. Resolve the files (`leep resolve PATH`), then `leep
+NAME`, and exit is 5. The paths the stop writes are saved in the journal
+before its first write. Resolve the files (`leep resolve PATH`), then `leep
 restack --continue`: it commits the resolution with the commit's message,
-or takes the commits you made with `leep commit` on the stopped copy, and
-goes on. A resolution that leaves no change leaves the commit out. It may
-stop again. `leep restack --abort` puts the working copy back on B's tip
-with B as its target, as a cherry-pick's abort does: edits made while
-resolving are thrown away; files the restack did not write, such as your
-own new files, stay. No ref is made.
+or takes the commits you made with `leep commit` on the stopped copy (any
+number, none of them a merge), and goes on. A resolution that leaves no
+change leaves the commit out. It may stop again. A changed path that
+neither the conflicting commit nor the stop touched (a scratch file, an
+edit elsewhere) refuses `--continue`, named, because the copy would hold
+it: commit it by hand if it belongs there, or move or remove it.
+
+`leep restack --abort` puts the working copy back on B's tip with B as its
+target. It throws away only what the restack wrote: the stop's paths, with
+your edits to them, each named (`N changes discarded: PATHS`). A change
+anywhere else that going back would overwrite or remove (an edit of a file
+the stop did not write, or a new file of yours where B has one) refuses
+before anything is written, naming the paths: move them out, `leep
+restore` them, or commit them. A new file of yours that B lacks stays. The
+commits made while it was stopped (resolutions `--continue` committed, and
+commits by hand) are named with the newest that holds them; `leep branch
+--left` lists it, and `leep branch NAME ID` keeps it. If B was deleted or
+moved meanwhile from another folder, the files are still those of B's old
+tip, and it says what it found (`leep branch B ID` makes B again; `leep
+sync` brings the folder up to where B moved). No ref is made.
 
 While it is stopped, `land` (with or without `--ref` or `--squash`),
 `switch`, `merge`, `rebase`, `sync`, `reset` (hard too), `checkout` (forced
 too), `cherry-pick` (and its `--abort`), `revert`, `amend`, `stash`,
-`apply` and `bisect` refuse and name `--continue` and `--abort`. `commit`,
+`apply` and `bisect` refuse and name `--continue` and `--abort`; so do the
+ref writes that would act on B or put a ref on a copy: `branch -d`/`-D` of
+B or NAME, `undo` of B, NAME or the target, `branch NAME` and `tag NAME`
+without a REV, and `workspace add` without `-b` or `--at`. `commit`,
 `resolve`, `restore`, `status`, `diff` and the reads work. The working
 copy's target is then `restack:NAME`, which is not a ref name the server
 takes: an older leep that does not know restacks, and rewrites
@@ -1118,12 +1136,17 @@ aborted) to leave the stop.
 **Killed at any point** it leaves either nothing local (killed while
 copying: the copies made so far are held by no ref) or the journal, which
 `--continue` and `--abort` read. Killed after NAME was made, `--continue`
-finishes; `--abort` goes back and leaves NAME, which is complete.
+finishes; `--abort` goes back and leaves NAME, which is complete. Killed
+while a stop writes its files, the files are a mix: `--continue` refuses
+and names `--abort`, which removes the files the restack added and puts
+the rest back.
 
 **Copies held by no ref.** Changeset gc (ADR 0059, off by default) deletes
 unreferenced changesets stored more than `--changeset-grace` ago (7 days by
 default). Before it commits a resolution and before it makes NAME, the
-restack checks that every copy is still there (one log request); if gc took
+restack checks that every copy is still there, walking the log down to
+where the copies start past any commits made by hand (one request, more
+for many commits by hand); if gc took
 one it stops with `is gone from the server; nothing was published` and
 makes no ref. `--abort`, then restack again.
 
@@ -1144,9 +1167,15 @@ commit (the rebase, and a read of the copy to see if it came out empty),
 one more a merge left out, and a few at the end (the ref, the files). Measured:
 16 for one commit, 54 for 20, 415 for 200.
 
-`--json` prints `{status: "restacked", branch, branch_tip, onto, head,
-name, tip, copied: [[original, copy]], left_out}`, `{status: "conflicts",
-...}` on a stop, `{status: "dry_run", ...}` and `{status: "aborted", ...}`.
+`--json` prints one document a run, `--continue` included: `{status:
+"restacked", branch, branch_tip, onto, head, name, tip, copied: [[original,
+copy]], left_out, ...}`, `{status: "conflicts", ...}` on a stop and
+`{status: "dry_run", ...}`, each with what it took: `held`, `taken` (a
+count), `how`, `confirmed` and `forced`, and, when `--after` is not
+confirmed or `--force` was used, `taken_ids`, the commits taken, newest
+first. The notes saying so go to stderr too. `{status: "aborted", branch,
+base, branch_head, discarded, discarded_paths, kept, kept_tip, made}`
+names the commits kept.
 
 ### After a switch that failed
 

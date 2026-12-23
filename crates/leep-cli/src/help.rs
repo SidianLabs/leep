@@ -76,8 +76,9 @@ Examples:
   leep restack --after ID               # where main shows no squash of the lower ref
 Copies the branch's own commits onto the target as a new ref (BRANCH-2 by
 default); the branch itself stays as it is. Exit 5 means a conflict: resolve
-it, then `leep restack --continue`, or `leep restack --abort`. Until then
-land, switch, merge, rebase, sync, reset and cherry-pick refuse here.
+it, then `leep restack --continue`, or `leep restack --abort`, which throws
+away only what the restack wrote. Until then land, switch, merge, rebase,
+sync, reset, cherry-pick and ref writes on the branch refuse here.
 See docs/CLI.md, \"Restacking a branch\".";
 
 pub const RESOLVE: &str = "\

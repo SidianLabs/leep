@@ -7,7 +7,10 @@
   as already there. Merges of the target or of the lower ref are left out;
   any other merge stops it before anything is copied. A conflict stops it
   like a cherry-pick: `--continue` (which also takes a resolution you
-  committed) and `--abort` (which keeps your own files). No ref is made
+  committed, and refuses changes outside the conflicting commit's paths)
+  and `--abort` (which throws away only what the restack wrote, refuses
+  before writing anything that would overwrite your own work, and names
+  the commits made while stopped). No ref is made
   until the last copy, and other commands that move the base or land refuse
   meanwhile. `--dry-run` prints the plan.
 - **Changed.** When `leep merge` or `leep land --squash` stops because a

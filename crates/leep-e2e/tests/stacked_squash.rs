@@ -16,9 +16,11 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::fs;
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Output, Stdio};
 
 use common::*;
 
@@ -105,6 +107,13 @@ impl World {
     fn cat(&self, wc: &Path, rev: &str, path: &str) -> Option<String> {
         let out = self.run(wc, &["cat", rev, path]);
         out.status.success().then(|| stdout(&out))
+    }
+
+    fn target(&self, wc: &Path) -> String {
+        self.leep.json(wc, &["status"])["target_ref"]
+            .as_str()
+            .unwrap()
+            .to_string()
     }
 
     fn head(&self, wc: &Path, rev: &str) -> String {
@@ -806,6 +815,7 @@ fn random_stacks_lose_nothing_the_check_could_see() {
     w.ok(&root, &["land"]);
     let (mut passed, mut stopped, mut conflicts, mut restacks) = (0, 0, 0, 0);
     let (mut unseen, mut unjudged) = (Vec::new(), Vec::new());
+    let mut stops = StopStats::default();
     // `LEEP_E2E_STACKED_SEED` runs that one seed, to look at a failure.
     let seeds: Vec<u64> = match std::env::var("LEEP_E2E_STACKED_SEED") {
         Ok(v) => vec![v.parse().expect("a seed number")],
@@ -866,8 +876,9 @@ fn random_stacks_lose_nothing_the_check_could_see() {
                 break;
             }
         }
-        restacks +=
-            restack_matches_the_picks(&w, seed, &rb, &t, &held, moved_on, &own, picked, &check);
+        restacks += restack_matches_the_picks(
+            &w, seed, &rb, &t, &held, moved_on, &own, picked, &check, &mut stops,
+        );
         let out = w.run(&b, &["merge", &t]);
         let err = stderr(&out);
         match out.status.code() {
@@ -930,7 +941,8 @@ fn random_stacks_lose_nothing_the_check_could_see() {
         "random stacks: {cases} cases, {passed} merged, {stopped} stopped (each held to a \
          loss, except {} where B's own commits did not apply or no path was named: \
          {unjudged:?}), {conflicts} conflicted; lost without a conflict where no tree was \
-         equal: {} {unseen:?}; restacked as the picks give: {restacks}",
+         equal: {} {unseen:?}; restacked as the picks give: {restacks}; at the restack's \
+         stops: {stops:?}",
         unjudged.len(),
         unseen.len()
     );
@@ -956,6 +968,7 @@ fn restack_matches_the_picks(
     own: &[String],
     picked: bool,
     check: &Path,
+    stats: &mut StopStats,
 ) -> u32 {
     let r = w.wc(&format!("r{seed}"));
     w.ok(&r, &["switch", rb]);
@@ -989,9 +1002,18 @@ fn restack_matches_the_picks(
                 "seed {seed}: a restack stopped where the picks apply
 {err}"
             );
-            w.ok(&r, &["restack", "--abort"]);
-            assert_eq!(files(&r), before, "seed {seed}: --abort left other files");
-            assert!(w.run(&r, &["log", "-n", "1", &name]).status.code() != Some(0));
+            stopped_restack_keeps_every_byte(w, seed, 0, &r, rb, &name, &before, stats);
+            // Each stop again, in folders of its own, with other choices.
+            for round in 1..STOP_ROUNDS {
+                let r = w.wc(&format!("r{seed}-{round}"));
+                w.ok(&r, &["switch", rb]);
+                let name = format!("rs{seed}-{round}");
+                let mut again = args.clone();
+                again[4] = &name;
+                let out = w.run(&r, &again);
+                assert_eq!(out.status.code(), Some(5), "seed {seed}: {}", stderr(&out));
+                stopped_restack_keeps_every_byte(w, seed, round, &r, rb, &name, &before, stats);
+            }
             0
         }
         // B's commits cancel out (a tree of B equals the squash's after
@@ -1005,6 +1027,332 @@ fn restack_matches_the_picks(
             0
         }
         other => panic!("seed {seed}: restack exited {other:?}\n{err}"),
+    }
+}
+
+/// What the user did at the random restacks' stops, for the summary.
+#[derive(Debug, Default)]
+struct StopStats {
+    stops: u32,
+    by_hand: u32,
+    kills_tried: u32,
+    kills: u32,
+    continues_refused: u32,
+    aborts_refused: u32,
+    aborted: u32,
+    restacked: u32,
+}
+
+/// How many times each random stop is acted on, each in a folder of its own.
+const STOP_ROUNDS: u64 = 10;
+
+/// Where `--continue` is killed: every pause point, and each file's write.
+const KILL_POINTS: &[&str] = &[
+    "copying",
+    "copied",
+    "journal",
+    "created",
+    "stop-journal",
+    "stop-moved",
+    "stop-moving:f.txt",
+    "stop-moving:x.txt",
+    "stop-writing:f.txt",
+    "stop-writing:x.txt",
+];
+
+/// A restack stopped in `r`. Act there as a user might, at random: new
+/// files, lines added to `f.txt` and `x.txt` (which the copy's base may
+/// lack while B has it), commits by hand; `--continue`, killed at a random
+/// point a third of the time, or `--abort`. A refusal is answered as the
+/// user would: resolve and commit by hand, or move the files out. At the
+/// end every line the user wrote must be in the folder, in a commit the
+/// output named (or the new ref holds), in a file the user moved out, or
+/// in a file `--abort` said it discarded.
+#[allow(clippy::too_many_arguments)]
+fn stopped_restack_keeps_every_byte(
+    w: &World,
+    seed: u64,
+    round: u64,
+    r: &Path,
+    rb: &str,
+    name: &str,
+    before: &[(String, String)],
+    st: &mut StopStats,
+) {
+    st.stops += 1;
+    let mut rng = Rng(seed * 104_729 + round * 7_727 + 3);
+    let tip = w.head(r, rb);
+    // Each line the user wrote and its file; the lines moved out; the
+    // commits made, by hand or by --continue, with the lines they hold.
+    let mut wrote: Vec<(String, String)> = Vec::new();
+    let mut held: HashSet<String> = HashSet::new();
+    let mut commits: Vec<(String, Vec<String>)> = Vec::new();
+    let mut at_stop = true;
+    let mut step = 0;
+    let end = loop {
+        step += 1;
+        assert!(step < 16, "seed {seed}: the restack never ended");
+        if at_stop {
+            for k in 0..rng.below(4) {
+                let line = format!("user-{seed}-{round}-{step}-{k}");
+                let file = match rng.below(4) {
+                    0 => format!("u{step}{k}.txt"),
+                    1 => "f.txt".to_string(),
+                    2 => "x.txt".to_string(),
+                    _ => {
+                        if commit_by_hand(w, r, &wrote, &mut commits) {
+                            st.by_hand += 1;
+                        }
+                        continue;
+                    }
+                };
+                let mut f = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(r.join(&file))
+                    .unwrap();
+                writeln!(f, "{line}").unwrap();
+                wrote.push((file, line));
+            }
+        }
+        if step >= 8 || rng.below(3) == 0 {
+            let seen = files(r);
+            let out = w.run(r, &["--json", "restack", "--abort"]);
+            match out.status.code() {
+                Some(0) => {
+                    break Ok(serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap())
+                }
+                Some(1) => {
+                    st.aborts_refused += 1;
+                    assert_eq!(files(r), seen, "seed {seed}: a refused --abort wrote");
+                    move_out(w, r, &wrote, &mut held);
+                    at_stop = false;
+                    continue;
+                }
+                other => panic!("seed {seed}: --abort exited {other:?}\n{}", stderr(&out)),
+            }
+        }
+        // Half the time a point every run reaches, as it ends or stops
+        // again; else any point, which this run may never reach.
+        let point = match rng.below(4) {
+            0 | 1 => None,
+            2 => Some(KILL_POINTS[1 + rng.below(5) as usize]),
+            _ => Some(KILL_POINTS[rng.below(KILL_POINTS.len() as u64) as usize]),
+        };
+        if at_stop && rng.below(3) != 0 {
+            resolve_all(w, r);
+        }
+        st.kills_tried += u32::from(point.is_some());
+        let present = lines_in(r, &wrote);
+        let (code, said) = run_killed_at(w, r, &["restack", "--continue"], point);
+        for l in said.lines() {
+            if let Some(rest) = l.strip_prefix("committed ") {
+                if rest.contains("(the resolution of ") {
+                    let id = rest.split_whitespace().next().unwrap().to_string();
+                    commits.push((id, present.clone()));
+                }
+            }
+        }
+        match code {
+            None => {
+                st.kills += 1;
+                at_stop = false;
+            }
+            Some(0) => break Err(true),
+            // Every commit came out empty: back on B, as after --abort.
+            Some(6) => break Err(false),
+            Some(5) => at_stop = true,
+            Some(1) => {
+                st.continues_refused += 1;
+                at_stop = true;
+                if rng.below(2) == 0 {
+                    if commit_by_hand(w, r, &wrote, &mut commits) {
+                        st.by_hand += 1;
+                    }
+                } else {
+                    move_out(w, r, &wrote, &mut held);
+                }
+            }
+            other => panic!("seed {seed}: --continue exited {other:?}\n{said}"),
+        }
+    };
+    let now = files(r);
+    let (named, discarded): (Vec<String>, Vec<String>) = match &end {
+        Ok(doc) => {
+            st.aborted += 1;
+            let ids = |k: &str| -> Vec<String> {
+                doc[k]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            assert_eq!(w.head(r, "@"), tip, "seed {seed}: not back on B's tip");
+            assert_eq!(w.target(r), rb);
+            for (p, c) in before {
+                assert!(
+                    now.iter().any(|(q, d)| q == p && d == c),
+                    "seed {seed}: --abort did not put {p} back"
+                );
+            }
+            let made = !doc["made"].is_null();
+            assert_eq!(
+                w.run(r, &["log", "-n", "1", name]).status.success(),
+                made,
+                "seed {seed}: {doc}"
+            );
+            (ids("kept"), ids("discarded_paths"))
+        }
+        Err(false) => {
+            st.aborted += 1;
+            assert_eq!(w.head(r, "@"), tip, "seed {seed}: not back on B's tip");
+            assert_eq!(w.target(r), rb);
+            (Vec::new(), Vec::new())
+        }
+        Err(true) => {
+            st.restacked += 1;
+            assert_eq!(w.target(r), name);
+            assert_eq!(w.head(r, name), w.head(r, "@"));
+            assert_eq!(w.head(r, rb), tip, "seed {seed}: {rb} moved");
+            let log = w.leep.json(r, &["log", "-n", "1000", name]);
+            let ids = log["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["id"].as_str().unwrap().to_string())
+                .collect();
+            (ids, Vec::new())
+        }
+    };
+    for (file, line) in &wrote {
+        let kept = held.contains(line)
+            || now.iter().any(|(_, c)| c.lines().any(|l| l == line))
+            || discarded.contains(file)
+            || commits.iter().any(|(id, lines)| {
+                lines.contains(line) && named.iter().any(|n| n.starts_with(id.as_str()))
+            });
+        assert!(
+            kept,
+            "seed {seed}: the user's line {line} in {file} is lost: not in the folder, in a \
+             commit named, moved out or discarded as said ({end:?})"
+        );
+    }
+}
+
+/// Run leep, and SIGKILL it when it pauses at `point`: its exit code (none
+/// when killed) and everything it printed.
+fn run_killed_at(
+    w: &World,
+    wc: &Path,
+    args: &[&str],
+    point: Option<&str>,
+) -> (Option<i32>, String) {
+    let mut cmd = w.leep.cmd(wc);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(p) = point {
+        cmd.env("LEEP_DEBUG_RESTACK_PAUSE", p);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut out = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        out.read_to_string(&mut s).ok();
+        s
+    });
+    let mut said = String::new();
+    let mut killed = false;
+    for l in std::io::BufReader::new(child.stderr.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+    {
+        if point.is_some_and(|p| l.contains(&format!("leep-restack: paused at {p}"))) {
+            child.kill().unwrap();
+            killed = true;
+            break;
+        }
+        said.push_str(&l);
+        said.push('\n');
+    }
+    let status = child.wait().unwrap();
+    let out = reader.join().unwrap();
+    (
+        (!killed).then(|| status.code()).flatten(),
+        format!("{out}{said}"),
+    )
+}
+
+/// The user's lines in the folder now.
+fn lines_in(r: &Path, wrote: &[(String, String)]) -> Vec<String> {
+    let now = files(r);
+    wrote
+        .iter()
+        .filter(|(_, l)| now.iter().any(|(_, c)| c.lines().any(|x| x == l)))
+        .map(|(_, l)| l.clone())
+        .collect()
+}
+
+/// Resolve every conflict by dropping the marker lines, and commit all.
+fn commit_by_hand(
+    w: &World,
+    r: &Path,
+    wrote: &[(String, String)],
+    commits: &mut Vec<(String, Vec<String>)>,
+) -> bool {
+    resolve_all(w, r);
+    let present = lines_in(r, wrote);
+    if !w.run(r, &["commit", "-m", "by hand"]).status.success() {
+        return false;
+    }
+    commits.push((w.head(r, "@"), present));
+    true
+}
+
+/// Resolve every conflict by dropping the marker lines.
+fn resolve_all(w: &World, r: &Path) {
+    for (p, c) in files(r) {
+        if c.contains("<<<<<<<") {
+            let kept: String = c
+                .lines()
+                .filter(|l| {
+                    !["<<<<<<<", "=======", ">>>>>>>", "|||||||"]
+                        .iter()
+                        .any(|m| l.starts_with(m))
+                })
+                .map(|l| format!("{l}\n"))
+                .collect();
+            fs::write(r.join(&p), kept).unwrap();
+            let _ = w.run(r, &["resolve", &p]);
+        }
+    }
+}
+
+/// Take every file holding a line of the user's out of the folder, as the
+/// user would to get past a refusal, and put back what the base has there.
+fn move_out(w: &World, r: &Path, wrote: &[(String, String)], held: &mut HashSet<String>) {
+    let base = w.leep.json(r, &["status"])["base"]
+        .as_str()
+        .map(String::from);
+    for (p, c) in files(r) {
+        let mine: Vec<&String> = wrote
+            .iter()
+            .map(|(_, l)| l)
+            .filter(|l| c.lines().any(|x| x == l.as_str()))
+            .collect();
+        if mine.is_empty() {
+            continue;
+        }
+        held.extend(mine.into_iter().cloned());
+        let out = base
+            .as_deref()
+            .map(|b| w.run(r, &["cat", b, &p]))
+            .filter(|o| o.status.success());
+        match out {
+            Some(o) => fs::write(r.join(&p), &o.stdout).unwrap(),
+            None => fs::remove_file(r.join(&p)).unwrap(),
+        }
     }
 }
 

@@ -2516,6 +2516,9 @@ the end of its run, `.leep/state.json` gains the optional `restack`:
 | `onto` | changeset id | Where the copies so far end. |
 | `notes` | array of strings, optional | What was left out, printed at the end. |
 | `publish` | changeset id, optional | Set once every copy is made: where `name` is created. |
+| `taken` | object, optional | What the run took as already on the target: `held` (changeset id), `count`, `how` (string), `confirmed`, `forced` (booleans), and `ids` (changeset ids, newest first, only when not confirmed or forced). For the JSON output. |
+| `stop_paths` | array of strings, optional | The paths the current stop writes, saved before its first write: the only changes `--abort` throws away, and with the conflicting commit's paths, the only ones `--continue` commits. |
+| `resolved` | array of changeset ids, optional | Commits made while stopped (resolutions and commits by hand) that the copies hold, oldest first; `--abort` names them. |
 
 While it is set, commands that move the base, land, or start a merge or
 pick refuse. While stopped, the working copy's target in

@@ -139,6 +139,16 @@ fn resolving(ctx: &Ctx, plain: bool) -> Option<&ResolvingLand> {
 }
 
 pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
+    make(ctx, args, true).map(|_| 0)
+}
+
+/// [`run`] that prints nothing on stdout, for a command that commits as one
+/// of its steps and says what it did itself (`leep restack --continue`).
+pub(crate) fn record(ctx: &mut Ctx, args: &CommitArgs) -> Result<ChangesetId> {
+    make(ctx, args, false)
+}
+
+fn make(ctx: &mut Ctx, args: &CommitArgs, say: bool) -> Result<ChangesetId> {
     let from_file = args.file.as_deref().map(super::message_file).transpose()?;
     // Fail before uploading anything if the key cannot be used.
     let key = args
@@ -268,6 +278,9 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
     ctx.wc.state.base = Some(id);
     ctx.wc.save_state()?;
 
+    if !say {
+        return Ok(id);
+    }
     if ctx.json {
         print_json(&leep_core::api::CreateChangesetResponse {
             id,
@@ -300,7 +313,7 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
             );
         }
     }
-    Ok(0)
+    Ok(id)
 }
 
 /// Narrow `st` to the changes `raw` paths name and return how many are left

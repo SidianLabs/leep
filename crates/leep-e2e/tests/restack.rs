@@ -924,3 +924,273 @@ fn requests_grow_by_two_a_commit() {
     }
     eprintln!("restack requests: {}", said.join(", "));
 }
+
+/// Every JSON document `out` printed on stdout.
+fn documents(out: &Output) -> Vec<serde_json::Value> {
+    serde_json::Deserializer::from_slice(&out.stdout)
+        .into_iter::<serde_json::Value>()
+        .map(|d| d.unwrap())
+        .collect()
+}
+
+/// The one JSON document `out` printed.
+#[track_caller]
+fn one_document(out: &Output) -> serde_json::Value {
+    let docs = documents(out);
+    assert_eq!(docs.len(), 1, "{}{}", stdout(out), stderr(out));
+    docs.into_iter().next().unwrap()
+}
+
+/// [`conflicting`], and main deletes `a.txt`, which B still has: the stop's
+/// folder has no `a.txt`.
+fn conflicting_without_a(w: &World) -> (PathBuf, PathBuf) {
+    let (a, b) = conflicting(w);
+    fs::remove_file(a.join("a.txt")).unwrap();
+    w.commit(&a, "main: no a.txt");
+    w.ok(&a, &["land"]);
+    (a, b)
+}
+
+#[test]
+fn abort_refuses_to_write_over_what_the_restack_did_not_write() {
+    let w = world();
+    let (_, b) = conflicting_without_a(&w);
+    let (before, tip) = (files(&b), w.head(&b, "@"));
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    assert!(!b.join("a.txt").exists(), "the copy's base has no a.txt");
+    // A file of the user's where B has one, and an edit of a file the stop
+    // did not write.
+    fs::write(b.join("a.txt"), b"the user's a\x00\n").unwrap();
+    fs::write(b.join("b.txt"), b"the user's b\n").unwrap();
+    let stopped = files(&b);
+    let all = exits(&w.run(&b, &["restack", "--abort"]), 1, "nothing changed");
+    assert!(all.contains("a.txt") && all.contains("b.txt"), "{all}");
+    assert!(!all.contains("f.txt"), "f.txt is the stop's own: {all}");
+    assert_eq!(files(&b), stopped, "not a byte changed");
+    assert!(w.leep.json(&b, &["status"]).get("restacking").is_some());
+    // Moved out of the way, the abort goes through.
+    fs::remove_file(b.join("a.txt")).unwrap();
+    w.ok(&b, &["restore", "b.txt"]);
+    exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+    assert_eq!(files(&b), before);
+    assert_eq!(w.head(&b, "@"), tip);
+}
+
+#[test]
+fn abort_names_the_commits_made_while_it_was_stopped() {
+    let w = world();
+    let (_, b) = conflicting(&w);
+    let (before, tip) = (files(&b), w.head(&b, "@"));
+    // A commit by hand of the resolution and a file of the user's.
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    write_f(&b, &[(2, "a1"), (5, "m5b5")]);
+    w.ok(&b, &["resolve", "f.txt"]);
+    fs::write(b.join("notes.txt"), "my notes\n").unwrap();
+    let mine = w.commit(&b, "resolution and notes");
+    let all = exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+    assert!(all.contains(&mine[..12]), "{all}");
+    assert!(all.contains("leep branch --left"), "{all}");
+    assert_eq!(files(&b), before);
+    assert_eq!(w.head(&b, "@"), tip);
+    let left = w.ok(&b, &["branch", "--left"]);
+    assert!(left.contains(&mine[..12]), "{left}");
+    // A resolution --continue committed, given up at a later stop: named in
+    // the JSON too.
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    write_f(&b, &[(2, "a1"), (5, "m5b5")]);
+    w.ok(&b, &["resolve", "f.txt"]);
+    exits(&w.run(&b, &["restack", "--continue"]), 5, "3 of 3");
+    let resolution = w.head(&b, "@~1");
+    let doc = one_document(&w.run(&b, &["--json", "restack", "--abort"]));
+    let kept: Vec<&str> = doc["kept"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{doc}"))
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(kept, [resolution.as_str()], "{doc}");
+    assert_eq!(files(&b), before);
+}
+
+#[test]
+fn continue_refuses_files_neither_the_commit_nor_the_restack_touched() {
+    let w = world();
+    let (_, b) = conflicting(&w);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    write_f(&b, &[(2, "a1"), (5, "m5b5")]);
+    w.ok(&b, &["resolve", "f.txt"]);
+    fs::write(b.join("scratch.txt"), "not for the copy\n").unwrap();
+    let base = w.head(&b, "@");
+    let all = exits(&w.run(&b, &["restack", "--continue"]), 1, "scratch.txt");
+    assert!(!all.contains("f.txt"), "{all}");
+    assert_eq!(w.head(&b, "@"), base, "nothing committed");
+    assert!(b.join("scratch.txt").exists());
+    // Gone, --continue goes on, and the copy never holds it.
+    fs::remove_file(b.join("scratch.txt")).unwrap();
+    exits(&w.run(&b, &["restack", "--continue"]), 5, "3 of 3");
+    fs::write(b.join("b.txt"), "main's b\nb\n").unwrap();
+    w.ok(&b, &["resolve", "b.txt"]);
+    exits(&w.run(&b, &["restack", "--continue"]), 0, "Restacked");
+    let cat = w.run(&b, &["cat", "review/b-2", "scratch.txt"]);
+    assert!(!cat.status.success(), "{}", stdout(&cat));
+}
+
+#[test]
+fn killed_while_a_stop_writes_its_files_abort_cleans_up() {
+    for (point, end) in [
+        ("stop-moving:f.txt", "--continue"),
+        ("stop-moving:f.txt", "--abort"),
+        ("stop-writing:f.txt", "--continue"),
+        ("stop-writing:f.txt", "--abort"),
+    ] {
+        let w = world();
+        let (a, b) = conflicting(&w);
+        // A file B lacks, written by the move to the copy's base.
+        fs::write(a.join("c.txt"), "main's c\n").unwrap();
+        w.commit(&a, "main: c.txt");
+        w.ok(&a, &["land"]);
+        let (before, tip) = (files(&b), w.head(&b, "@"));
+        kill_at(&w, &b, &["restack"], point);
+        if end == "--continue" {
+            let all = exits(&w.run(&b, &["restack", end]), 1, "leep restack --abort");
+            assert!(!all.contains("checkout --force"), "{point}: {all}");
+        }
+        exits(&w.run(&b, &["restack", "--abort"]), 0, "Gave up");
+        assert_eq!(files(&b), before, "{point} {end}");
+        assert_eq!(w.head(&b, "@"), tip);
+        assert_eq!(w.target(&b), "review/b");
+        assert!(!w.has_ref(&b, "review/b-2"));
+    }
+}
+
+#[test]
+fn commands_that_move_refs_refuse_while_it_is_stopped() {
+    let w = world();
+    let (_, b) = conflicting(&w);
+    exits(&w.run(&b, &["restack"]), 5, "stopped at");
+    let refs = w.refs(&b);
+    let ws = w.root.join("ws");
+    for args in [
+        &["branch", "-D", "review/b"][..],
+        &["branch", "-d", "review/b"],
+        &["branch", "other"],
+        &["tag", "t1"],
+        &["undo"],
+        &["undo", "review/b"],
+        &["workspace", "add", "-c", "other", ws.to_str().unwrap()],
+        &["workspace", "add", ws.to_str().unwrap()],
+    ] {
+        let out = w.run(&b, args);
+        let all = exits(
+            &out,
+            5,
+            "a restack of review/b as review/b-2 is stopped here",
+        );
+        assert!(all.contains("leep restack --abort"), "{args:?}: {all}");
+    }
+    assert_eq!(w.refs(&b), refs, "nothing moved");
+    assert!(!ws.exists());
+}
+
+#[test]
+fn abort_goes_back_to_the_old_tip_when_the_branch_was_deleted_or_moved() {
+    for moved in [false, true] {
+        let w = world();
+        let (a, b) = conflicting(&w);
+        let (before, tip) = (files(&b), w.head(&b, "@"));
+        exits(&w.run(&b, &["restack"]), 5, "stopped at");
+        let says = if moved {
+            w.ok(&a, &["switch", "review/b"]);
+            fs::write(a.join("late.txt"), "late\n").unwrap();
+            w.commit(&a, "B4 late");
+            w.ok(&a, &["land", "--ref", "review/b"]);
+            format!(
+                "review/b moved meanwhile to {}",
+                &w.head(&a, "review/b")[..12]
+            )
+        } else {
+            w.ok(&a, &["branch", "-D", "review/b"]);
+            "review/b was deleted meanwhile".to_string()
+        };
+        let all = exits(&w.run(&b, &["restack", "--abort"]), 0, &says);
+        assert!(all.contains(&tip[..12]), "{all}");
+        assert_eq!(files(&b), before, "moved: {moved}");
+        assert_eq!(w.head(&b, "@"), tip);
+        assert_eq!(w.target(&b), "review/b");
+    }
+}
+
+#[test]
+fn json_gives_one_document_a_run_saying_what_it_took() {
+    let w = world();
+    let (_, b) = conflicting(&w);
+    let a1 = w.head(&b, "review/b~3");
+    let doc = one_document(&w.run(&b, &["--json", "restack"]));
+    assert_eq!(doc["status"], "conflicts", "{doc}");
+    assert_eq!(doc["held"], a1.as_str(), "{doc}");
+    assert_eq!(doc["taken"], 1, "{doc}");
+    assert_eq!(doc["confirmed"], true, "{doc}");
+    assert!(doc["how"].as_str().unwrap().contains("its tree"), "{doc}");
+    write_f(&b, &[(2, "a1"), (5, "m5b5")]);
+    w.ok(&b, &["resolve", "f.txt"]);
+    let doc = one_document(&w.run(&b, &["--json", "restack", "--continue"]));
+    assert_eq!(doc["status"], "conflicts", "{doc}");
+    fs::write(b.join("b.txt"), "main's b\nb\n").unwrap();
+    w.ok(&b, &["resolve", "b.txt"]);
+    let doc = one_document(&w.run(&b, &["--json", "restack", "--continue"]));
+    assert_eq!(doc["status"], "restacked", "{doc}");
+    assert_eq!(doc["held"], a1.as_str(), "{doc}");
+    assert_eq!(doc["taken"], 1, "{doc}");
+    assert_eq!(doc["confirmed"], true, "{doc}");
+    assert!(doc.get("taken_ids").is_none(), "{doc}");
+
+    // Unconfirmed --after and --force: the ids taken are listed, and the
+    // note goes to stderr.
+    drop(w);
+    let w = world();
+    let (_, b, a1) = moved_on(&w);
+    let b1 = w.head(&b, "review/b~1");
+    let out = w.run(&b, &["--json", "restack", "--after", &b1]);
+    let doc = one_document(&out);
+    assert_eq!(doc["confirmed"], false, "{doc}");
+    let ids: Vec<&str> = doc["taken_ids"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{doc}"))
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [b1.as_str(), a1.as_str()], "{doc}");
+    assert!(
+        stderr(&out).contains("note: nothing on main confirms --after"),
+        "{}",
+        stderr(&out)
+    );
+    drop(w);
+    let w = world();
+    let (_, b) = stacked(&w);
+    let b1 = w.head(&b, "review/b~2");
+    let out = w.run(&b, &["--json", "restack", "--after", &b1, "--force"]);
+    let doc = one_document(&out);
+    assert_eq!(doc["forced"], true, "{doc}");
+    assert_eq!(doc["taken_ids"].as_array().map(Vec::len), Some(2), "{doc}");
+    assert!(stderr(&out).contains("--force"), "{}", stderr(&out));
+}
+
+#[test]
+fn many_commits_by_hand_are_no_copy_gone() {
+    let w = world();
+    let (_, b) = conflicting(&w);
+    exits(&w.run(&b, &["restack"]), 5, "1 of 3");
+    write_f(&b, &[(2, "a1"), (5, "m5b5")]);
+    w.ok(&b, &["resolve", "f.txt"]);
+    w.commit(&b, "resolution");
+    for k in 0..200 {
+        fs::write(b.join("hand.txt"), format!("{k}\n")).unwrap();
+        w.commit(&b, &format!("hand {k}"));
+    }
+    exits(&w.run(&b, &["restack", "--continue"]), 5, "3 of 3");
+    fs::write(b.join("b.txt"), "main's b\nb\n").unwrap();
+    w.ok(&b, &["resolve", "b.txt"]);
+    exits(&w.run(&b, &["restack", "--continue"]), 0, "Restacked");
+    assert_eq!(fs::read_to_string(b.join("hand.txt")).unwrap(), "199\n");
+}

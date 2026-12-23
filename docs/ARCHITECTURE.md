@@ -1263,7 +1263,10 @@ them. A conflict is written like a cherry-pick's, plus a `restack` journal
 in `state.json` that `--continue` and `--abort` read and that makes other
 commands refuse (`Ctx::refuse_restacking`); the target is set to a name
 the server refuses meanwhile, so an older client cannot land a part of the
-copies. FORMATS.md, "Restack journal".
+copies. The journal records the paths a stop writes before it writes them:
+`--abort` throws away only those and refuses before writing over anything
+else, and `--continue` commits nothing outside them and the conflicting
+commit's paths. FORMATS.md, "Restack journal".
 
 **Bisect.** `leep bisect` needs no endpoint of its own. Its marks live in
 `.leep/bisect.json` (`bisect.rs`), apart from `state.json`, and each step

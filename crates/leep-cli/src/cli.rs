@@ -848,6 +848,24 @@ fn run_with(
         | Command::Sync(_) => ctx.refuse_bisecting()?,
         _ => {}
     }
+    if let Some(r) = &ctx.wc.state.restack {
+        // Ref writes that would act on the stopped restack's branch or put
+        // a ref on one of its copies, which no ref may hold yet.
+        let ours = |n: &str| n == r.branch || n == r.name;
+        let moves = match &cli.command {
+            Command::Branch(a) if a.delete || a.force_delete => a.name.as_deref().is_some_and(ours),
+            Command::Branch(a) => a.name.is_some() && a.rev.is_none(),
+            Command::Tag(a) => !a.delete && a.name.is_some() && a.rev.is_none(),
+            Command::Undo(a) => a.refname.as_deref().is_none_or(ours),
+            Command::Workspace(crate::commands::workspace::WorkspaceCmd::Add(a)) => {
+                a.branch.is_none() && a.at.is_none()
+            }
+            _ => false,
+        };
+        if moves {
+            ctx.refuse_restacking()?;
+        }
+    }
     match &cli.command {
         Command::Init(_)
         | Command::Clone(_)
