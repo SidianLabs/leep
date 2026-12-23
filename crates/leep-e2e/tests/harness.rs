@@ -63,3 +63,81 @@ fn every_binary_the_tests_run_is_in_the_list() {
     }
     assert!(seen > 10, "found only {seen} uses");
 }
+
+/// Something that answers `GET /v1/health` with `200 ok` on `listener`
+/// until the test ends, as a server another test started would.
+fn foreign_health(listener: std::net::TcpListener) {
+    use std::io::{Read, Write};
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        }
+    });
+}
+
+/// A server told to listen where something else already answers
+/// `/v1/health` must not be taken for that answer: the start fails with
+/// its own bind error. Before, the helper asked `/v1/health` on the port
+/// it chose and took whatever answered there for the server it started.
+#[test]
+fn a_foreign_server_on_the_port_is_not_taken_for_the_child() {
+    let d = tempfile::tempdir().unwrap();
+    let stores = Stores::sqlite(&d.path().join("data"));
+    let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = foreign.local_addr().unwrap().port();
+    foreign_health(foreign);
+    let started = std::panic::catch_unwind(|| Server::start_on(port, &stores, d.path()));
+    let e = match started {
+        Ok(s) => panic!("took what answers on {} for the server it started", s.addr),
+        Err(e) => e
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default(),
+    };
+    assert!(e.contains(ADDR_IN_USE), "{e}");
+    assert!(e.contains("exited first"), "{e}");
+}
+
+/// A server started on port 0 reports the port it got, and its own
+/// listener answers there; one whose arguments name its port is retried
+/// on another port when the first is taken.
+#[test]
+fn servers_listen_where_their_own_log_says() {
+    let d = tempfile::tempdir().unwrap();
+    let stores = Stores::sqlite(&d.path().join("data"));
+    let s = Server::start_with(0, &stores, d.path(), &["--metrics-listen", "127.0.0.1:0"]);
+    assert_ne!(s.addr.port(), 0);
+    let metrics = s.metrics_addr.expect("metrics address");
+    assert_ne!(metrics.port(), 0);
+    assert_eq!(http_get(s.addr, "/v1/health", None).0, 200);
+    assert_eq!(http_get(metrics, "/metrics", None).0, 200);
+    assert!(
+        s.log_path().ends_with(format!(
+            "server-{}-{}.log",
+            s.addr.port(),
+            std::process::id()
+        )),
+        "{}",
+        s.log_path().display()
+    );
+    drop(s);
+
+    // The first port it is given is taken; the next is not.
+    let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = foreign.local_addr().unwrap().port();
+    foreign_health(foreign);
+    let mut ports = vec![free_port(), taken];
+    let s = Server::start_advertised_from(
+        &stores,
+        d.path(),
+        || ports.pop().unwrap(),
+        |port| vec!["--advertise-url".into(), format!("http://127.0.0.1:{port}")],
+    );
+    assert!(ports.is_empty(), "the taken port was not tried");
+    assert_ne!(s.addr.port(), taken);
+}

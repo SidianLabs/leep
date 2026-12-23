@@ -5,3 +5,14 @@
   No such file or directory"). The helper now keeps the log open and
   reads it from there, and says whether the server was still running
   or had exited, with its exit status or signal.
+- **Tests.** The e2e helper picked a free port, closed it and told the
+  server to listen there; another test's server could take the port
+  first, and the helper then took that server's `/v1/health` answer for
+  its own. Servers now listen on port 0 (`--metrics-listen` too) and the
+  helper reads the address from its own child's log before asking
+  `/v1/health`. A restart binds the same address again and fails with the
+  bind error if it is taken. `leep-soak` and `scripts/perf-ratio.sh` do
+  the same.
+- **Server.** The two "listening" log lines have the target
+  `leep_server::listening`, so `RUST_LOG=warn,leep_server::listening=info`
+  shows just them. A `leep_server=info` filter still shows them.

@@ -45,7 +45,7 @@ fn who_hints_at_starting_and_ending_sessions() {
     )
     .unwrap();
     let server = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &["--tokens-file", tokens.to_str().unwrap()],

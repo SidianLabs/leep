@@ -62,7 +62,7 @@ fn make_keys(root: &Path) -> Keys {
 
 fn start(stores: &Stores, log_dir: &Path, keys: &Keys) -> Server {
     let extra: Vec<&str> = keys.server_args.iter().map(String::as_str).collect();
-    Server::start_with(free_port(), stores, log_dir, &extra)
+    Server::start_with(0, stores, log_dir, &extra)
 }
 
 fn commit_signed(client: &Client, wc: &Path, msg: &str, key: &Path) {

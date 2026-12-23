@@ -69,7 +69,6 @@ else
 fi
 
 base_url=${pg%/*}
-port=17471
 server_pid=""
 db=""
 cleanup() {
@@ -85,12 +84,23 @@ run() {
   db=leep_perf_${name}_$$
   psql -q "$pg" -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" -c "CREATE DATABASE $db" >/dev/null
   local url=$base_url/$db
-  port=$((port + 2))
-  local api=http://127.0.0.1:$port metrics=http://127.0.0.1:$((port + 1))
-  RUST_LOG=warn "${server_cpus[@]}" "$bin/leep-server" --listen "127.0.0.1:$port" \
-    --metrics-listen "127.0.0.1:$((port + 1))" --meta "$url" --blobs "file://$dir/blobs" \
+  # Port 0, and the addresses read from the server's own log: a port picked
+  # beforehand could be taken meanwhile, and the bench would then drive
+  # whatever answers there.
+  RUST_LOG=warn,leep_server::listening=info "${server_cpus[@]}" "$bin/leep-server" \
+    --listen 127.0.0.1:0 --metrics-listen 127.0.0.1:0 --meta "$url" --blobs "file://$dir/blobs" \
     --meta-pool-size "$POOL" >"$dir/server.log" 2>&1 &
   server_pid=$!
+  local api="" metrics=""
+  for _ in $(seq 1 100); do
+    kill -0 "$server_pid" 2>/dev/null || break
+    api=$(listening_addr "$dir/server.log" "leep-server listening")
+    metrics=$(listening_addr "$dir/server.log" "metrics listening on /metrics")
+    [ -n "$api" ] && [ -n "$metrics" ] && break
+    sleep 0.2
+  done
+  [ -n "$api" ] && [ -n "$metrics" ] || { cat "$dir/server.log" >&2; die "$name: server did not say where it listens"; }
+  api=http://$api metrics=http://$metrics
   for _ in $(seq 1 100); do
     curl -sf "$api/v1/health" >/dev/null 2>&1 && break
     sleep 0.2
@@ -112,6 +122,11 @@ run() {
     --json "$dir/swarm.json" >"$dir/swarm.txt"
   kill "$server_pid"; wait "$server_pid" 2>/dev/null || true; server_pid=""
   psql -q "$pg" -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null; db=""
+}
+
+# The addr= of the first line in log $1 that contains $2.
+listening_addr() {
+  grep -F -- "$2" "$1" 2>/dev/null | head -n 1 | grep -o 'addr=[^ ]*' | cut -d= -f2 || true
 }
 
 # User plus system CPU ticks of the running server, 0 where /proc is absent.
