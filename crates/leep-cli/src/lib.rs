@@ -16,6 +16,7 @@ pub mod client;
 pub mod commands;
 pub mod error;
 pub mod fmt;
+pub mod folder_session;
 pub mod graph;
 pub mod help;
 pub mod identity;

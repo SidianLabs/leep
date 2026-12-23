@@ -72,9 +72,15 @@ server and the shared cache only), so it takes no working copy lock.
   same as running them one after the other.
 - A lock per command does not stop two agents from taking turns in one
   folder, each seeing the other's edits as its own. Separate working
-  copies (`leep workspace add`, ADR to follow) are the answer; a warning
-  when a different `LEEP_AGENT_SESSION` used the folder recently is
-  proposed, not built.
+  copies (`leep workspace add`) are the answer. As a guard, each command
+  that holds the lock exclusive records its session key's SHA-256 and
+  time in `.leep/last-session.json`; one from a different session within
+  15 minutes prints a warning on stderr naming the other session by the
+  first characters of its key only. It never refuses; a command without a
+  session key neither warns nor records; `LEEP_SESSION_WARN=0` silences a
+  command's own warning but still records its session, so the other agent
+  hears of it. What the file says is untrusted: it is cut short and its
+  control characters escaped before it is printed (`folder_session.rs`).
 - Notices memory (`.leep/notices.json`) is still saved after the lock is
   released; it is one file written by rename, and the last writer wins.
 - An older `leep` takes no lock, so mixing versions in one folder keeps
