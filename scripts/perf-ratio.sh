@@ -2,8 +2,10 @@
 # The ratio bench (ADR 0081; docs/PERFORMANCE.md, "Ratio bench in CI"): run
 # a base server (A) and a changed one (B) in turn on this machine, A B A B,
 # under a short leep-land-bench and a 200-agent leep-swarm, and compare the
-# runs with leep-perf-compare. Counts gate hard; wall-time ratios gate only
-# on collapses, and a check whose two A runs disagree is inconclusive.
+# runs with leep-perf-compare. A warm-up run of the base comes first and is
+# shown but not judged: on CI runners the first run was the slowest. Counts
+# and work per land gate hard; wall time gates only on collapses (p99 only
+# when both B runs are slow); pool peaks are shown and not judged.
 #
 # Usage:
 #   scripts/perf-ratio.sh --pg postgres://user@host:5432/postgres \
@@ -36,7 +38,7 @@ while [ $# -gt 0 ]; do
     --base) base=$2; shift 2 ;;
     --pr) pr=$2; shift 2 ;;
     --out) out=$2; shift 2 ;;
-    -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -188,9 +190,10 @@ db_commits() {
 }
 
 started=$(date +%s)
+run w0 "$base"
 run a1 "$base"
 run b1 "$pr"
 run a2 "$base"
 run b2 "$pr"
 echo "== runs took $(( $(date +%s) - started ))s; results in $out"
-"$pr/leep-perf-compare" --a "$out/a1,$out/a2" --b "$out/b1,$out/b2"
+"$pr/leep-perf-compare" --warmup "$out/w0" --a "$out/a1,$out/a2" --b "$out/b1,$out/b2"

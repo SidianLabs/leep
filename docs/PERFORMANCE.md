@@ -97,25 +97,69 @@ The `perf` job runs on pull requests and on each push to `main`. It builds
 the base's `leep-server` and the change's on one runner (the base is a pull
 request's merge base, or for a push to `main` the `main` it moved from: the
 push's `before`, so the landings of one push are measured together, or
-`HEAD^` when there is none or it is not in the clone) and runs `scripts/perf-ratio.sh`: each server in turn, A B A B,
-on a fresh database, pinned to CPUs 0-1 with the generators on 2-3, under
+`HEAD^` when there is none or it is not in the clone) and runs `scripts/perf-ratio.sh`: a warm-up run of the base, then each server in turn, A B A B,
+each on a fresh database, pinned to CPUs 0-1 with the generators on 2-3, under
 
 - `leep-land-bench --agents 32 --duration 8 --files 2`, and
 - `leep-swarm --agents 200 --think-ms 500 --duration 20 --ramp 5`, against
   `--meta-pool-size 8`, so 200 agents press the pool as 1,000 press 32.
 
-`leep-perf-compare` then judges the four runs:
+`leep-perf-compare` then judges the four runs. The warm-up's readings are
+shown in their own column and never judged: in 46 CI attempts on `main`
+(19 to 23 December 2026) the first run had the largest p99 of the four in
+124 of 228 readings, where chance gives 57, and the server's CPU time over
+its land bench, which tracks the work it got done, was 0.93 of the
+attempt's mean (median), down to 0.47.
 
 | Kind | Checks | Fails when |
 |---|---|---|
-| Counts | lands not admitted, 409s, stalled agents, CAS losses, discarded pipelined attempts, reads shed by the servers, most connections in use per pool | both B runs exceed `factor x max(A) + slack` (2x and a small slack; 1x for pool peaks) |
-| Work per land | statements per land (all, and on the land pool) from `leep_meta_statements_total`, write and database bytes per land, batch mean | mean(B) / mean(A) above 1.2-2x |
-| Wall time | lands/s (both), land, create and sync p99 | below 0.7x or above 2x |
+| Counts | lands not admitted, 409s, stalled agents, CAS losses, discarded pipelined attempts, reads shed by the servers | both B runs exceed `factor x max(A) + slack` (2x and a small slack) |
+| Work per land | statements per land (all 1.15, land pool 1.3) from `leep_meta_statements_total`, write bytes (1.1) and database bytes (1.15) per land, batch mean (2x) | mean(B) / mean(A) above the limit |
+| Throughput | lands/s, land bench and swarm | mean(B) / mean(A) below 0.7 |
+| p99 | land bench land and create; swarm land, create and sync | both B runs above 1.5 x the slower A run |
+| Shown only | most connections in use, land and data pool | never; marked "report only (not judged)" |
 
-A check whose two A runs differ by as much as it allows is reported
-inconclusive and does not fail: the runner was too noisy to tell. A value
-the base server does not report (statements, before ADR 0081) is skipped.
-The table goes to the job summary.
+A count or ratio check whose two A runs differ by as much as it allows is
+reported inconclusive and does not fail: the runner was too noisy to tell.
+The p99 rule has no such gate, since the slower A run already takes a
+noisy pair in. A value the base server does not report (statements, before
+ADR 0081) is skipped. The table goes to the job summary.
+
+**What the limits catch, and what they miss.** These numbers come from the
+46 attempts above. None of them held a real slowdown: the 4 that failed
+under the earlier rules were noise (two passed on a rerun, and the A side
+of the run after 0d9a8efb measured its code at the usual p99). So what is
+caught is simulated by scaling the B readings. Under the earlier rules
+(p99 mean(B) / mean(A) above 2x with an A/A gate; pool peaks as counts)
+3 of the 46 attempts failed on a p99 and 1 on a pool peak; under these,
+none does.
+
+- p99: a uniform 2x slowdown of B fails some p99 check in 34 of the 46
+  attempts, 3x in 43, 1.5x in 12. A slowdown that only reaches the tail of
+  one operation, or only shows under more contention than 200 agents for
+  20 s, is caught less often or not at all. Every p99 alarm in the 46 was
+  one outlying B run, which this rule passes. The factor stays 1.5 until
+  about 30 runs with the warm-up show how calm the A side has become.
+- Work per land: between runs of one build, statements per land moved by
+  at most 1.08x (land bench 1.07x), write bytes 1.01x and database bytes
+  1.04x. Statements on the land pool reached 1.22x (2dd29816), so that
+  limit stays 1.3. A change that adds about 15% to a land's statements, 10%
+  to its write bytes or 15% to its database bytes fails. A change that
+  does more work on purpose fails too: say so, and by how much, in its
+  description. The run on `main` stays red, and the next run compares
+  against the change. There is no way yet to accept a rise in advance.
+- Pool peaks catch nothing. A peak is the largest of about 25 one-second
+  samples of a gauge capped by the pool (4 land and 8 data connections
+  here). Between runs of one build it took every value from 1 to 4 (land)
+  and 2 to 8 (data). As a count it would have caught a land pool pinned at
+  its cap in only 6 of the 46 attempts, and it failed one with no change.
+  The way to a real pool check is the share of samples at which the pool
+  was full, taken from the same scrapes. Report it for about 30 runs, then
+  set a limit from them.
+
+46 attempts bound the false-alarm rate of a rule that passes them all only
+to below about 6.5% per attempt (95%). They span five days of pushes to
+`main` on GitHub's runners, and include no pull request.
 
 To run it locally against a branch's merge base, see the header of
 `scripts/perf-ratio.sh`; give the same binaries twice for an A/A run.
