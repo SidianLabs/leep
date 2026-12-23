@@ -2,7 +2,8 @@
 //! made before any body is read.
 //!
 //! - A body must declare its type: `application/json` on `POST`,
-//!   `application/octet-stream` on `PUT` (blob uploads), else 415. A request
+//!   `application/octet-stream` on `PUT` (blob uploads) and on
+//!   `POST /v1/blobs/upload` (batches of blobs, ADR 0134), else 415. A request
 //!   with no `Content-Type` at all is accepted when it carries an
 //!   `Authorization` header, so clients built before this check, which sent
 //!   blob uploads without one, keep working against servers with tokens.
@@ -48,9 +49,11 @@ fn normalize(host: &str) -> String {
     host.trim().trim_end_matches('.').to_ascii_lowercase()
 }
 
-/// The type a body of `method` must declare, if the method takes one.
-fn wanted_type(method: &Method) -> Option<&'static str> {
+/// The type a body of `method` to the route `route` (its template) must
+/// declare, if the method takes one.
+fn wanted_type(method: &Method, route: &str) -> Option<&'static str> {
     match *method {
+        Method::POST if route == "/v1/blobs/upload" => Some("application/octet-stream"),
         Method::POST => Some("application/json"),
         Method::PUT => Some("application/octet-stream"),
         _ => None,
@@ -116,8 +119,11 @@ pub async fn check(req: Request, next: Next) -> Response {
             }
         }
     }
-    let routed = req.extensions().get::<MatchedPath>().is_some();
-    if let (true, Some(want)) = (routed, wanted_type(req.method())) {
+    let want = req
+        .extensions()
+        .get::<MatchedPath>()
+        .and_then(|route| wanted_type(req.method(), route.as_str()));
+    if let Some(want) = want {
         let declared = req.headers().get(header::CONTENT_TYPE);
         let ok = match declared {
             Some(v) => v
@@ -147,6 +153,12 @@ mod tests {
             "application/json"
         );
         assert_eq!(essence(" text/plain "), "text/plain");
+        let octets = Some("application/octet-stream");
+        assert_eq!(wanted_type(&Method::PUT, "/v1/blobs/{hash}"), octets);
+        assert_eq!(wanted_type(&Method::POST, "/v1/blobs/upload"), octets);
+        let json = Some("application/json");
+        assert_eq!(wanted_type(&Method::POST, "/v1/blobs/batch"), json);
+        assert_eq!(wanted_type(&Method::GET, "/v1/blobs/upload"), None);
         let extra = AllowedHosts::new(&["Leep.Internal.", " "]);
         for ok in [
             "localhost",

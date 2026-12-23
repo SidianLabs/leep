@@ -1368,6 +1368,8 @@ mod tests {
         assert!(!needs_write(&Method::POST, "/v1/blobs/missing"));
         assert!(!needs_write(&Method::POST, "/v1/context"));
         assert!(!needs_write(&Method::POST, "/v1/blobs/batch"));
+        // Stores blobs (ADR 0134): a write, like PUT /v1/blobs/{hash}.
+        assert!(needs_write(&Method::POST, "/v1/blobs/upload"));
         assert!(needs_write(&Method::POST, "/v1/land"));
         assert!(needs_write(&Method::POST, "/v1/changesets/abc/signatures"));
         assert!(needs_write(&Method::POST, "/v1/changesets/abc/reviews"));
