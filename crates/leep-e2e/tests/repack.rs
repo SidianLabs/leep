@@ -174,12 +174,7 @@ fn repack_beside_a_server_changes_no_answer() {
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path();
     let stores = Stores::sqlite(&work.join("site"));
-    let server = Server::start_with(
-        free_port(),
-        &stores,
-        work,
-        &["--request-timeout", REQUEST_TIMEOUT],
-    );
+    let server = Server::start_with(0, &stores, work, &["--request-timeout", REQUEST_TIMEOUT]);
     let client = Client::new(&server.url, &work.join("cache"));
     let wc = populate(&client, work);
     let before = answers(&client, &wc);
@@ -533,8 +528,7 @@ fn background_merges_killed_inside_the_fence_do_not_grow_the_pack_dir() {
     const FENCE: Duration = Duration::from_secs(3600);
     // How many intervals the packs directory stays unchanged before a kill.
     const QUIET_INTERVALS: u32 = 3;
-    let port = free_port();
-    let start = |fence: Duration| {
+    let start = |port: u16, fence: Duration| {
         let (interval, fence) = (
             format!("{}s", INTERVAL.as_secs()),
             format!("{}s", fence.as_secs()),
@@ -553,7 +547,9 @@ fn background_merges_killed_inside_the_fence_do_not_grow_the_pack_dir() {
     };
     // Before anything is merged, so before any pack is retired.
     let began = Instant::now();
-    let mut server = start(FENCE);
+    let mut server = start(0, FENCE);
+    // Restarts bind the same address again: the client keeps its URL.
+    let port = server.addr.port();
     let client = Client::new(&server.url, &work.join("cache"));
     let wc = work.join("wc");
     client.ok(work, &["init", wc.to_str().unwrap()]);
@@ -621,7 +617,7 @@ fn background_merges_killed_inside_the_fence_do_not_grow_the_pack_dir() {
             .collect();
         assert!(dup.is_empty(), "round {round}: searched twice: {dup:?}");
         sizes.push(dir_bytes(&packs_dir));
-        server = start(FENCE);
+        server = start(port, FENCE);
     }
     let log = client.json(&wc, &["log", "main", "-n", "1000"]);
     let files = checkout(&client, work, "co-before");
@@ -630,7 +626,7 @@ fn background_merges_killed_inside_the_fence_do_not_grow_the_pack_dir() {
 
     // After the fence a new server deletes every retired pack.
     std::thread::sleep(Duration::from_secs(3));
-    let server = start(Duration::from_secs(1));
+    let server = start(port, Duration::from_secs(1));
     let deadline = Instant::now() + Duration::from_secs(30);
     while !retired_ids(&stores).is_empty() {
         assert!(

@@ -250,7 +250,7 @@ fn sealed(stores: &Stores, ids: &[ChangesetId]) -> usize {
 
 fn segment_server(stores: &Stores, root: &Path, mode: &str) -> Server {
     Server::start_with(
-        free_port(),
+        0,
         stores,
         root,
         &[
@@ -382,7 +382,7 @@ fn build_then_retire(stores: Stores, root: &Path) {
     // upgrading): changeset-v1 passes its door, changeset-v2 does not
     // (ADR 0105).
     let server = Server::start_with(
-        free_port(),
+        0,
         &stores,
         root,
         &[

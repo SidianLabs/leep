@@ -73,24 +73,23 @@ struct QuickServer {
 
 impl QuickServer {
     fn start(dir: &Path, tokens: &Path) -> QuickServer {
-        let port = free_port();
         let log = dir.join("server.log");
         let out = std::fs::File::create(&log).unwrap();
-        let child = server_bin(dir)
+        let mut child = server_bin(dir)
             .env("LEEP_TOKENS_FILE", tokens)
-            .env("LEEP_LISTEN", format!("127.0.0.1:{port}"))
-            .env("RUST_LOG", "warn")
+            .env("LEEP_LISTEN", "127.0.0.1:0")
+            .env("RUST_LOG", with_listening("warn"))
             .stdin(Stdio::null())
             .stdout(out.try_clone().unwrap())
             .stderr(out)
             .spawn()
             .expect("spawn leep-server");
+        let addr = wait_listening(&mut child, &log, 0, LISTENING);
         let mut s = QuickServer {
             child,
-            url: format!("http://127.0.0.1:{port}"),
+            url: format!("http://{addr}"),
             log,
         };
-        let addr = format!("127.0.0.1:{port}").parse().unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(st) = s.child.try_wait().unwrap() {
@@ -418,24 +417,23 @@ fn a_protected_main_is_created_by_its_first_land_and_cannot_be_undone() {
         serde_json::json!({ "tokens": [alice_e] }).to_string(),
     )
     .unwrap();
-    let port = free_port();
     let log = std::fs::File::create(root.join("server.log")).unwrap();
-    let child = server_bin(root)
+    let mut child = server_bin(root)
         .env("LEEP_TOKENS_FILE", &tokens)
-        .env("LEEP_LISTEN", format!("127.0.0.1:{port}"))
+        .env("LEEP_LISTEN", "127.0.0.1:0")
         .env("LEEP_PROTECT_REFS", "main")
-        .env("RUST_LOG", "warn")
+        .env("RUST_LOG", with_listening("warn"))
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log)
         .spawn()
         .unwrap();
+    let addr = wait_listening(&mut child, &root.join("server.log"), 0, LISTENING);
     let server = QuickServer {
         child,
-        url: format!("http://127.0.0.1:{port}"),
+        url: format!("http://{addr}"),
         log: root.join("server.log"),
     };
-    let addr = format!("127.0.0.1:{port}").parse().unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while !healthy(addr) {
         assert!(Instant::now() < deadline, "{}", server.log_text());
