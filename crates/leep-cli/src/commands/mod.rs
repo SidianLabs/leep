@@ -41,6 +41,7 @@ pub mod stash;
 pub mod status;
 pub mod upgrade;
 pub mod watch;
+pub mod workspace;
 
 use leep_core::outln;
 use leep_core::ChangesetId;
