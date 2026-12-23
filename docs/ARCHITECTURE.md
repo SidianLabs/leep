@@ -1040,7 +1040,15 @@ of `a`, or a false conflict when the ref changed `a`'s files since. The slow
 replay skips a member that is the server's own copy of a changeset already
 in the head's history (git's "already upstream"), so `leep rebase main` of a
 branch whose changes landed on it lands only what the branch lacked, each as
-its own copy; when every member is skipped the land answers the head. When a
+its own copy; when every member is skipped the land answers the head. A
+member that still changes files is skipped only when its own parent holds
+neither its origin nor a server copy of it (a scan bounded like the one
+above; one cut short replays the member): a copy made onto a parent that
+had its origin is the change applied again on purpose, a cherry-pick after
+a revert, and lands or conflicts. A copy onto a parent that lacked it is
+skipped even when the head has reverted the origin since, as git skips it;
+the server cannot tell it from `leep rebase main` bringing along someone
+else's change that the head reverted. When a
 member clashes with the head on its own but the stack merges as a whole, the
 land lands an empty copy of `cs` if the head already has everything the stack
 ends with, and otherwise answers the stack's change as a conflict with no

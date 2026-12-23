@@ -128,6 +128,8 @@ mod page_tests;
 #[cfg(test)]
 mod path_page_tests;
 #[cfg(test)]
+mod reapplied_tests;
+#[cfg(test)]
 mod rebase_onto_tests;
 #[cfg(test)]
 mod scope_maint_tests;

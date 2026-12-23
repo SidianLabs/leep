@@ -122,6 +122,14 @@ fn past_deadline(target_ref: &str) -> Error {
     ))
 }
 
+/// What [`Repo::landed_copy_scan`] found.
+struct CopyScan {
+    found: Option<ChangesetId>,
+    /// Whether every changeset that could be the copy was read: a `None`
+    /// is then certain.
+    complete: bool,
+}
+
 /// When a land's replay must stop: past `at`, that land answers
 /// [`past_deadline`] instead of holding the ref's queue (#158).
 #[derive(Clone, Copy)]
@@ -2128,10 +2136,23 @@ impl Repo {
         head: ChangesetId,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
     ) -> Result<Option<ChangesetId>> {
+        Ok(self.landed_copy_scan(cs, head, origins).await?.found)
+    }
+
+    /// [`Repo::landed_copy`], also saying whether a `None` is certain: not
+    /// when the scan stopped at [`LANDED_COPY_SCAN`] with changesets above
+    /// `cs`'s generation left unread.
+    async fn landed_copy_scan(
+        &self,
+        cs: ChangesetId,
+        head: ChangesetId,
+        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+    ) -> Result<CopyScan> {
         let floor = self.generation(cs).await?;
         let mut seen = HashSet::from([head]);
         let mut next = VecDeque::from([head]);
         let mut scanned = 0;
+        let mut cut = false;
         // Each scanned copy's origin, and the copy it leads back to.
         let mut lead: HashMap<ChangesetId, ChangesetId> = HashMap::new();
         while let Some(id) = next.pop_front() {
@@ -2144,13 +2165,17 @@ impl Repo {
                 }
             };
             if origin == Some(cs) {
-                return Ok(Some(id));
+                return Ok(CopyScan {
+                    found: Some(id),
+                    complete: true,
+                });
             }
             if let Some(o) = origin {
                 lead.entry(o).or_insert(id);
             }
             scanned += 1;
             if scanned >= LANDED_COPY_SCAN {
+                cut = true;
                 break;
             }
             for &p in self.parents(id).await?.iter() {
@@ -2159,15 +2184,24 @@ impl Repo {
                 }
             }
         }
-        self.copy_of_a_copy(cs, lead, origins).await
+        let found = self.copy_of_a_copy(cs, lead, origins).await?;
+        Ok(CopyScan {
+            found,
+            complete: found.is_some() || !cut,
+        })
     }
 
     /// Whether `id` (whose changeset is `cs`) is the server's copy (a
     /// `rebased-origin-v1` row, which only the server's rebase writes) of a
-    /// changeset already in `head`'s history. A server copy is a clean
-    /// rebase, so its change is its origin's, which `head` has. Every copy
-    /// names its origin in `leep.rebased_from`, so a changeset without one
-    /// is answered without reading the row; the claim alone proves nothing.
+    /// changeset already in `head`'s history, to be skipped: when it
+    /// changes nothing, or when its own parent holds neither the origin nor
+    /// a server copy of it, so the change it brings is one `head` has (as
+    /// git skips a patch already upstream, even one upstream reverted since).
+    /// A copy made onto a parent that had its origin is a change applied
+    /// again on purpose (a cherry-pick after a revert) and is not skipped.
+    /// Every copy names its origin in `leep.rebased_from`, so a changeset
+    /// without one is answered without reading the row; the claim alone
+    /// proves nothing.
     async fn copy_of_landed(
         &self,
         id: ChangesetId,
@@ -2186,9 +2220,34 @@ impl Repo {
                 o
             }
         };
-        match origin {
-            Some(o) => Ok(o == head || self.is_ancestor(o, head).await?),
-            None => Ok(false),
+        let Some(o) = origin else {
+            return Ok(false);
+        };
+        if !(o == head || self.is_ancestor(o, head).await?) {
+            return Ok(false);
+        }
+        // A copy that changes nothing duplicates what `head` has.
+        if cs.changes.is_empty() {
+            return Ok(true);
+        }
+        // One that still changes files was made onto a parent lacking its
+        // origin (`leep rebase` of a branch whose change landed), or the
+        // change was applied again on purpose onto a parent that had it
+        // (after a revert): that one must land or conflict. Unless the
+        // parent is known to lack both the origin and a server copy of it,
+        // it replays.
+        let Some(&parent) = cs.parents.first() else {
+            return Ok(true);
+        };
+        if o == parent || self.is_ancestor(o, parent).await? {
+            return Ok(false);
+        }
+        // A chain too long to follow or a damaged row on the parent's side
+        // leaves it unknown: replay, as for a scan cut short.
+        match self.landed_copy_scan(o, parent, origins).await {
+            Ok(scan) => Ok(scan.found.is_none() && scan.complete),
+            Err(Error::Invalid(_) | Error::Encoding(_)) => Ok(false),
+            Err(e) => Err(e),
         }
     }
 

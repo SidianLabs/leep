@@ -1416,7 +1416,9 @@ After `leep rebase main` of a branch whose changes already landed on it,
 the server skips the stack's copies of changesets the branch has, as git
 skips a patch already upstream, and lands what the branch lacked (`main`'s
 changesets) as their own copies: `leep land` says ORIGINAL `was already on
-REF ... so it did not land again`. When a changeset of the stack still
+REF ... so it did not land again`. A cherry-pick made on a base that had
+its original (bringing back a change reverted since) is not skipped: it
+lands or conflicts like any change. When a changeset of the stack still
 clashes with the head on its own while the stack merges as a whole,
 `leep land` exits 5 with `Cannot land your stack one changeset at a time`
 (`--json`: `"whole_stack": true`), puts the working copy on the head with
