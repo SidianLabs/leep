@@ -40,14 +40,28 @@ fn hash(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
 }
 
-/// The start of a key, enough to tell sessions apart in a message.
+/// Characters of a key [`shown`] keeps: enough to tell sessions apart.
+const SHOWN_CHARS: usize = 9;
+
+/// The start of a key, enough to tell sessions apart in a message, made
+/// safe to print. Also applied to what the file says, which another
+/// agent's key or a hand edit wrote: the server takes only printable ASCII
+/// keys (`leep_core::coord::check_key`), but nothing on this machine checks
+/// `LEEP_AGENT_SESSION` or the file before they get here.
 pub fn shown(key: &str) -> String {
-    let cut: String = key.chars().take(9).collect();
-    if cut.len() < key.len() {
-        format!("{cut}…")
-    } else {
-        cut
-    }
+    let mut chars = key.chars();
+    let cut: String = chars.by_ref().take(SHOWN_CHARS).collect();
+    let more = if chars.next().is_some() { "…" } else { "" };
+    format!("{}{more}", crate::fmt::one_line(&cut))
+}
+
+/// What the file says to show, cut to what [`shown`] writes (its
+/// characters and the `…`) and made safe to print.
+fn from_file(stored: &str) -> String {
+    let mut chars = stored.chars();
+    let cut: String = chars.by_ref().take(SHOWN_CHARS + 1).collect();
+    let more = if chars.next().is_some() { "…" } else { "" };
+    format!("{}{more}", crate::fmt::one_line(&cut))
 }
 
 /// The warning for a command of session `key` writing in the working copy
@@ -74,7 +88,7 @@ pub fn check(root: &Path, key: Option<&str>, at: u64) -> Option<String> {
                 "warning: another agent session ({}) wrote in this working copy {when}; \
                  two agents in one folder see each other's edits as their own. Give each \
                  its own folder: `leep workspace add`",
-                l.shown
+                from_file(&l.shown)
             )
         })
     });
@@ -89,13 +103,15 @@ pub fn check(root: &Path, key: Option<&str>, at: u64) -> Option<String> {
     warning
 }
 
-/// [`check`] for the command now running, unless [`WARN_ENV`] is `0`;
-/// prints the warning on stderr.
+/// [`check`] for the command now running; prints the warning on stderr
+/// unless [`WARN_ENV`] is `0`. The session is recorded either way, so the
+/// other agent still hears of this one.
 pub fn note(root: &Path, key: Option<&str>) {
+    let warning = check(root, key, now());
     if std::env::var(WARN_ENV).is_ok_and(|v| v.trim() == "0") {
         return;
     }
-    if let Some(w) = check(root, key, now()) {
+    if let Some(w) = warning {
         eprintln!("{w}");
     }
 }
@@ -134,6 +150,30 @@ mod tests {
         // A command without a key leaves the last one in place.
         let later = 1000 + RECENT.as_secs() + 1;
         assert_eq!(check(d.path(), Some("leep-bbbbbbbbbbbbbbbb"), later), None);
+    }
+
+    #[test]
+    fn what_the_file_says_is_printed_short_and_escaped() {
+        let d = wc();
+        let evil = Last {
+            key_sha256: "x".into(),
+            shown: format!("\u{1b}[2J\u{202e}{}", "y".repeat(5000)),
+            at: 1000,
+        };
+        std::fs::write(
+            d.path().join(DIR).join(FILE),
+            serde_json::to_vec(&evil).unwrap(),
+        )
+        .unwrap();
+        let w = check(d.path(), Some("leep-aaaaaaaaaaaaaaaa"), 1010).unwrap();
+        assert!(!w.contains('\u{1b}') && !w.contains('\u{202e}'), "{w:?}");
+        assert!(w.contains("\\u{1b}"), "{w}");
+        assert!(w.len() < 400, "{} bytes", w.len());
+        // And a key from the environment, before it is written.
+        check(d.path(), Some("leep-\nforged line"), 1020);
+        let text = std::fs::read_to_string(d.path().join(DIR).join(FILE)).unwrap();
+        let last: Last = serde_json::from_str(&text).unwrap();
+        assert!(!last.shown.contains('\n'), "{last:?}");
     }
 
     #[test]

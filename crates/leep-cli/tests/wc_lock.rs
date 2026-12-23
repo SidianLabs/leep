@@ -287,7 +287,7 @@ fn a_second_session_writing_here_is_warned() {
         "{err}"
     );
     assert!(!err.contains(one), "{err}");
-    // Off with LEEP_SESSION_WARN=0.
+    // LEEP_SESSION_WARN=0 silences only this command's warning ...
     std::fs::write(wc.path().join("a.txt"), "three\n").unwrap();
     let out = leep_cmd(&mock, cache.path(), wc.path(), &["commit", "-m", "three"])
         .env("LEEP_AGENT_SESSION", one)
@@ -296,4 +296,13 @@ fn a_second_session_writing_here_is_warned() {
         .unwrap();
     ok(&out);
     assert!(!String::from_utf8_lossy(&out.stderr).contains("warning: another agent"));
+    // ... and still records it, so the other session hears of this one.
+    std::fs::write(wc.path().join("a.txt"), "four\n").unwrap();
+    let out = run(two, &["commit", "-m", "four"]);
+    ok(&out);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("warning: another agent session (leep-1111…)"),
+        "{err}"
+    );
 }

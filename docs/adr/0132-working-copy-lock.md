@@ -77,8 +77,10 @@ server and the shared cache only), so it takes no working copy lock.
   time in `.leep/last-session.json`; one from a different session within
   15 minutes prints a warning on stderr naming the other session by the
   first characters of its key only. It never refuses; a command without a
-  session key neither warns nor records; `LEEP_SESSION_WARN=0` turns it
-  off (`folder_session.rs`).
+  session key neither warns nor records; `LEEP_SESSION_WARN=0` silences a
+  command's own warning but still records its session, so the other agent
+  hears of it. What the file says is untrusted: it is cut short and its
+  control characters escaped before it is printed (`folder_session.rs`).
 - Notices memory (`.leep/notices.json`) is still saved after the lock is
   released; it is one file written by rename, and the last writer wins.
 - An older `leep` takes no lock, so mixing versions in one folder keeps
