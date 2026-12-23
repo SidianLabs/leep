@@ -395,3 +395,299 @@ async fn a_long_stack_of_copies_forked_far_below_is_answered_within_budget() {
         usage.kinds
     );
 }
+
+async fn merged(r: &Repo, ours: ChangesetId, theirs: ChangesetId) -> ChangesetId {
+    match r
+        .merge(crate::tests::merge_req(ours, theirs))
+        .await
+        .unwrap()
+    {
+        leep_core::api::MergeResponse::Merged { id } => id,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Lands `m` on `main` from `r` (`warm`: the write map that saw main's
+/// lands, so the fast path may take it) or from a new handle on the same
+/// stores (cold: the slow path, where skips are decided); returns `f`.
+async fn land_f(r: &Repo, m: ChangesetId, warm: bool) -> Option<String> {
+    let cold;
+    let r = if warm {
+        r
+    } else {
+        cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        &cold
+    };
+    let got = landed(r.land(m, "main").await.unwrap());
+    text(r, got, "f").await
+}
+
+/// `f` came into main by a merge (its second parent), main reverted it,
+/// and a pick of `f` is made on the revert: the change applied again on
+/// purpose. `above` puts more changesets on `f`'s branch above it, merged
+/// with it.
+async fn picked_after_a_merged_revert(above: usize, warm: bool) {
+    let r = repo();
+    let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
+    r.land(base, "main").await.unwrap();
+    let f = commit(&r, &[base], &[("f", Some(A))], "f").await;
+    let mut side = f;
+    for i in 0..above {
+        side = commit(&r, &[side], &[("s", Some(&format!("{i}\n")))], "side").await;
+    }
+    let y = commit(&r, &[base], &[("y", Some("y\n"))], "y").await;
+    r.land(y, "main").await.unwrap();
+    let mg = merged(&r, y, side).await;
+    r.land(mg, "main").await.unwrap();
+    let undo = commit(&r, &[mg], &[("f", Some(ONE))], "revert f").await;
+    r.land(undo, "main").await.unwrap();
+    let m = pick(&r, f, undo).await;
+    let z = commit(&r, &[undo], &[("z", Some("z\n"))], "z").await;
+    r.land(z, "main").await.unwrap();
+    assert_eq!(land_f(&r, m, warm).await.as_deref(), Some(A), "warm {warm}");
+}
+
+#[tokio::test]
+async fn a_pick_of_a_change_merged_in_and_reverted_lands() {
+    for warm in [false, true] {
+        picked_after_a_merged_revert(0, warm).await;
+    }
+}
+
+#[tokio::test]
+async fn a_pick_of_a_change_merged_in_below_more_of_its_branch_lands() {
+    for warm in [false, true] {
+        picked_after_a_merged_revert(3, warm).await;
+    }
+}
+
+/// `f` came into main by a merge; a branch on that merge reverts it and
+/// picks it again: the stack's base is the merge.
+#[tokio::test]
+async fn a_pick_on_a_branch_from_the_merge_that_brought_the_change_lands() {
+    for warm in [false, true] {
+        let r = repo();
+        let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
+        r.land(base, "main").await.unwrap();
+        let f = commit(&r, &[base], &[("f", Some(A))], "f").await;
+        let y = commit(&r, &[base], &[("y", Some("y\n"))], "y").await;
+        r.land(y, "main").await.unwrap();
+        let mg = merged(&r, y, f).await;
+        r.land(mg, "main").await.unwrap();
+        let z = commit(&r, &[mg], &[("z", Some("z\n"))], "z").await;
+        r.land(z, "main").await.unwrap();
+        let undo = commit(&r, &[mg], &[("f", Some(ONE))], "revert f").await;
+        let m = pick(&r, f, undo).await;
+        assert_eq!(land_f(&r, m, warm).await.as_deref(), Some(A), "warm {warm}");
+    }
+}
+
+/// The same with `f` brought in as a copy, the merge's second parent a
+/// pick of `f` onto another branch.
+#[tokio::test]
+async fn a_pick_of_a_change_merged_in_as_a_copy_and_reverted_lands() {
+    for warm in [false, true] {
+        let r = repo();
+        let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
+        r.land(base, "main").await.unwrap();
+        let f = commit(&r, &[base], &[("f", Some(A))], "f").await;
+        let u = commit(&r, &[base], &[("u", Some("u\n"))], "u").await;
+        let f2 = pick(&r, f, u).await;
+        let y = commit(&r, &[base], &[("y", Some("y\n"))], "y").await;
+        r.land(y, "main").await.unwrap();
+        let mg = merged(&r, y, f2).await;
+        r.land(mg, "main").await.unwrap();
+        let undo = commit(&r, &[mg], &[("f", Some(ONE))], "revert f").await;
+        r.land(undo, "main").await.unwrap();
+        let m = pick(&r, f, undo).await;
+        let z = commit(&r, &[undo], &[("z", Some("z\n"))], "z").await;
+        r.land(z, "main").await.unwrap();
+        assert_eq!(land_f(&r, m, warm).await.as_deref(), Some(A), "warm {warm}");
+    }
+}
+
+/// A row on the origin's chain names a changeset that is not stored (a
+/// middle copy swept with its row): the chain may go on past it, so the
+/// answer is unknown, not a 404.
+#[tokio::test]
+async fn a_chain_ending_at_a_changeset_not_stored_is_unknown() {
+    let r = repo();
+    let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
+    let a = commit(&r, &[base], &[("f", Some(A))], "a").await;
+    let u = commit(&r, &[base], &[("u", Some("u\n"))], "u").await;
+    let x = pick(&r, a, u).await;
+    let gone = [7u8; 32];
+    r.meta()
+        .put_derived(
+            crate::REBASED_ORIGIN_KIND,
+            &x.0,
+            bytes::Bytes::copy_from_slice(&gone),
+        )
+        .await
+        .unwrap();
+    let r = Repo::new(r.blobs().clone(), r.meta().clone());
+    let mut origins = std::collections::HashMap::new();
+    let got = r.parent_holds(x, base, None, &mut origins).await.unwrap();
+    assert_eq!(got, crate::land_parent_scan::Holds::Unknown);
+}
+
+/// The chain's last link is a changeset that claims an origin but has no
+/// server row for it: the claim proves nothing, and nothing says there is
+/// no original behind it either.
+#[tokio::test]
+async fn a_chain_ending_at_a_claim_without_a_row_is_unknown() {
+    let r = repo();
+    let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
+    let a = commit(&r, &[base], &[("f", Some(A))], "a").await;
+    let mut claim = r.get_changeset(a).await.unwrap();
+    claim.message = "resolved".into();
+    claim.extra.insert(
+        leep_core::changeset::EXTRA_REBASED_FROM.into(),
+        base.to_string(),
+    );
+    let c = r.create_changeset(claim).await.unwrap();
+    let u = commit(&r, &[base], &[("u", Some("u\n"))], "u").await;
+    let x = pick(&r, c, u).await;
+    assert_eq!(r.rebased_origin(x).await.unwrap(), Some(c));
+    let mut origins = std::collections::HashMap::new();
+    let got = r.parent_holds(x, base, None, &mut origins).await.unwrap();
+    assert_eq!(got, crate::land_parent_scan::Holds::Unknown);
+}
+
+/// Small random histories with merges, reverts, picks (of copies too),
+/// lands as copies and stacks: [`Repo::parent_holds`] must agree with a
+/// reference that reads the parent's whole history and follows every
+/// changeset's rows by definition. The histories are far below the scan's
+/// caps and hold no damaged row, so it must never answer unknown.
+/// `LEEP_PARENT_SCAN_SEEDS=N` runs N histories (default 12);
+/// `LEEP_PARENT_SCAN_SEED=S` reruns one.
+#[tokio::test]
+async fn parent_holds_agrees_with_reading_the_whole_history() {
+    let seeds: Vec<u64> = match std::env::var("LEEP_PARENT_SCAN_SEED") {
+        Ok(s) => vec![s.parse().unwrap()],
+        Err(_) => {
+            let n = std::env::var("LEEP_PARENT_SCAN_SEEDS")
+                .ok()
+                .map_or(12, |v| v.parse().unwrap());
+            (1..=n).collect()
+        }
+    };
+    for seed in seeds {
+        random_history_agrees(seed).await;
+    }
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+async fn random_history_agrees(seed: u64) {
+    use crate::land_parent_scan::Holds;
+    use std::collections::{HashMap, HashSet};
+
+    let r = repo();
+    let mut g = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
+    r.land(base, "main").await.unwrap();
+    let mut nodes = vec![base];
+    let mut n = 0;
+    while nodes.len() < 40 {
+        n += 1;
+        let at = nodes[g.below(nodes.len())];
+        let tip = *nodes.last().unwrap();
+        let made = match g.below(7) {
+            // A commit, often on the newest (a stack).
+            0 | 1 => {
+                let on = if g.below(2) == 0 { tip } else { at };
+                let file = format!("p{n}");
+                Some(commit(&r, &[on], &[(file.as_str(), Some("x\n"))], &format!("c{n}")).await)
+            }
+            // A revert of a file the parent has, or an edit of `f`.
+            2 => {
+                let body = if g.below(2) == 0 { ONE } else { A };
+                Some(commit(&r, &[at], &[("f", Some(body))], &format!("r{n}")).await)
+            }
+            3 => {
+                let other = nodes[g.below(nodes.len())];
+                match r.merge(crate::tests::merge_req(at, other)).await {
+                    Ok(leep_core::api::MergeResponse::Merged { id }) => Some(id),
+                    _ => None,
+                }
+            }
+            4 | 5 => {
+                let onto = nodes[g.below(nodes.len())];
+                match r.rebase(at, onto).await {
+                    Ok(RebaseResponse::Rebased { id }) => Some(id),
+                    _ => None,
+                }
+            }
+            _ => match r.land(at, "main").await {
+                Ok(LandResponse::Landed { landed, .. }) => Some(landed),
+                _ => None,
+            },
+        };
+        if let Some(id) = made {
+            if !nodes.contains(&id) {
+                nodes.push(id);
+            }
+        }
+        assert!(n < 2_000, "seed {seed}: the history does not grow");
+    }
+
+    // The reference: every history, and the chain of rows of every
+    // changeset in them (a land of a stack made copies not in `nodes`).
+    let mut history: HashMap<ChangesetId, HashSet<ChangesetId>> = HashMap::new();
+    for &id in &nodes {
+        let mut seen = HashSet::from([id]);
+        let mut next = vec![id];
+        while let Some(x) = next.pop() {
+            for p in r.get_changeset(x).await.unwrap().parents {
+                if seen.insert(p) {
+                    next.push(p);
+                }
+            }
+        }
+        history.insert(id, seen);
+    }
+    let mut chain: HashMap<ChangesetId, Vec<ChangesetId>> = HashMap::new();
+    let all: HashSet<ChangesetId> = history.values().flatten().copied().collect();
+    for id in all {
+        let mut c = vec![id];
+        while let Some(o) = r.rebased_origin(*c.last().unwrap()).await.unwrap() {
+            c.push(o);
+        }
+        chain.insert(id, c);
+    }
+    let chain_of = |id: &ChangesetId| chain[id].clone();
+    for q in 0..60 {
+        let o = nodes[g.below(nodes.len())];
+        let parent = nodes[g.below(nodes.len())];
+        let k: HashSet<ChangesetId> = chain_of(&o).into_iter().collect();
+        let want = history[&parent]
+            .iter()
+            .any(|y| chain_of(y).iter().any(|c| k.contains(c)));
+        // The stack's base: some first-parent ancestor of `parent`, or none.
+        let mut fork = parent;
+        for _ in 0..g.below(4) {
+            match r.get_changeset(fork).await.unwrap().parents.first() {
+                Some(&p) => fork = p,
+                None => break,
+            }
+        }
+        let fork = (g.below(3) > 0).then_some(fork);
+        let mut origins = HashMap::new();
+        let got = r.parent_holds(o, parent, fork, &mut origins).await.unwrap();
+        let expect = if want { Holds::Yes } else { Holds::No };
+        assert_eq!(
+            got, expect,
+            "seed {seed}, query {q}: o {o}, parent {parent}, fork {fork:?}"
+        );
+    }
+}

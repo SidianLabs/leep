@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use leep_core::changeset::EXTRA_REBASED_FROM;
 use leep_core::{ChangesetId, Result};
 
 use crate::land::LANDED_COPY_SCAN;
@@ -49,7 +50,10 @@ impl Repo {
     /// which is on `parent`'s first-parent chain), nor into a merge's other
     /// parent that lies on
     /// that changeset's first-parent chain (a branch that merged an older
-    /// main): both are that changeset's ancestors. Everything else it meets
+    /// main): both are that changeset's proper ancestors. A changeset of
+    /// the chain is looked for before either stop. A last link naming a
+    /// changeset not stored, or one claiming an origin without a row, is
+    /// [`Holds::Unknown`]: the chain may go on past it. Everything else it meets
     /// is read, whatever its generation. That may read more than needed,
     /// never less; [`LANDED_COPY_SCAN`] bounds it, and past it the answer
     /// is [`Holds::Unknown`]. The rows read are kept in `origins`.
@@ -82,6 +86,16 @@ impl Repo {
         // them are walked anyway, and stepping down them again for every
         // member made a stack's scans cost its length squared. The floor is
         // then the same or lower, which only widens the walk.
+        // A link names `first`: it must be stored and be no copy, or the
+        // chain may go on past it (a middle copy swept with its row, or a
+        // changeset claiming an origin without the server's row).
+        if first != o {
+            match self.get_changeset(first).await {
+                Ok(c) if !c.extra.contains_key(EXTRA_REBASED_FROM) => {}
+                Ok(_) | Err(leep_core::Error::NotFound(_)) => return Ok(Holds::Unknown),
+                Err(e) => return Err(e),
+            }
+        }
         let floor = self
             .first_parent_lca(fork.unwrap_or(parent), first, FLOOR_STEPS)
             .await?;
@@ -127,6 +141,11 @@ impl Repo {
                     break 'walk;
                 }
                 for (i, &p) in self.parents(id).await?.iter().enumerate() {
+                    // The chain itself, before any stop: the stops pass over
+                    // `first`'s ancestors, and `first` is one of its own.
+                    if chain.contains(&p) {
+                        return Ok(Holds::Yes);
+                    }
                     if Some(p) == floor || !seen.insert(p) {
                         continue;
                     }
