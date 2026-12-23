@@ -1444,10 +1444,13 @@ since, as git does; to bring the change back then, revert the revert
 check, the cherry-pick is not skipped: where the ref still has the
 change, an empty changeset with its message lands; where the ref reverted
 it, the change comes back; where the ref changed those lines since, it
-conflicts. The same happens when the original was itself the server's
-copy of a changeset that has since been swept (its review ref deleted and
-the retention passed): the server cannot tell whether the base held that
-one. A copy that changes nothing, of a
+conflicts. When what the original was copied from has since been swept
+(its review ref deleted and the retention passed), or the original is a
+copy an older server made, the server reads the base's whole history
+instead, and skips the cherry-pick only when that history is short
+enough. A changeset of the base with the original's author, time and
+message, which every copy keeps, counts as having the change, even one
+only alike. A copy that changes nothing, of a
 changeset whose own copy is already on the ref (what an older `leep sync`
 made of a commit that had landed), is skipped too; so is a cherry-pick
 that comes out empty because the ref already has its change. When a changeset of the stack still

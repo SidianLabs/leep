@@ -5,17 +5,25 @@
 //!
 //! The change is held when the parent's history has the member's origin,
 //! anything that origin was itself copied from, or a server copy of any of
-//! them. None of those can be an ancestor of the first changeset of that
-//! chain: each copy's id hashes its origin's id. So one walk from the
-//! parent answers for the whole chain, and stops wherever it meets that
-//! first changeset's history, found by first-parent jumps rather than an
-//! ancestry search per changeset, which on a branch forked far below the
-//! origin walked the head's history once per changeset met.
+//! them. Every server copy has kept its original's author, timestamp and
+//! message (`rebased_copy`, since the first server), so each of those has
+//! the origin's three; the walk compares every changeset it reads with
+//! them, and needs no row but the origin's own chain, which a sweep of a
+//! middle copy or a copy older than the rows would cut. A changeset that
+//! only looks alike counts too: that member replays, the safe side.
+//!
+//! None of them can be an ancestor of the first changeset of the origin's
+//! chain: each copy's id hashes its origin's id. So while that changeset
+//! is stored, the walk stops wherever it meets its history, found by
+//! first-parent jumps rather than an ancestry search per changeset, which
+//! on a branch forked far below the origin walked the head's history once
+//! per changeset met.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
 
 use leep_core::changeset::EXTRA_REBASED_FROM;
-use leep_core::{ChangesetId, Result};
+use leep_core::{Changeset, ChangesetId, Result};
 
 use crate::land::LANDED_COPY_SCAN;
 use crate::signatures::MAX_REBASE_CHAIN;
@@ -24,12 +32,27 @@ use crate::Repo;
 /// What [`Repo::parent_holds`] found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Holds {
+    /// The parent's history has the change, or a changeset with its
+    /// author, timestamp and message.
     Yes,
     /// Certain: every changeset that could hold it was read.
     No,
-    /// The walk stopped at [`LANDED_COPY_SCAN`], or a row on the way is
-    /// damaged or its chain too long.
+    /// The walk stopped at [`LANDED_COPY_SCAN`], a row of the origin's
+    /// chain is damaged or the chain too long, or a changeset of the
+    /// parent's history is not stored.
     Unknown,
+}
+
+/// Each changeset's author, timestamp and message, hashed: what one land's
+/// parent walks compared, so each is read once however many members walk
+/// it. Two that differ but hash alike count as alike: the safe side.
+pub(crate) type Looks = HashMap<ChangesetId, u64>;
+
+/// The key of [`Looks`] for `cs`.
+pub(crate) fn look(cs: &Changeset) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&cs.author, cs.timestamp, &cs.message).hash(&mut h);
+    h.finish()
 }
 
 /// Steps of the first-parent search for the walk's floor: one per member
@@ -44,25 +67,28 @@ impl Repo {
     /// followed to the first), or a server copy of any of them, a copy of
     /// a copy included.
     ///
-    /// The walk goes by hops from `parent`. It does not go below the first
-    /// changeset common to the first-parent chains of `parent` and the
-    /// chain's first changeset (searched from `fork`, the stack's base,
-    /// which is on `parent`'s first-parent chain), nor into a merge's other
-    /// parent that lies on
+    /// The walk goes by hops from `parent`. While the chain's first
+    /// changeset is stored and no copy, it does not go below the first
+    /// changeset common to the first-parent chains of `parent` and that one
+    /// (searched from `fork`, the stack's base, which is on `parent`'s
+    /// first-parent chain), nor into a merge's other parent that lies on
     /// that changeset's first-parent chain (a branch that merged an older
     /// main): both are that changeset's proper ancestors. A changeset of
     /// the chain is looked for before either stop. A last link naming a
-    /// changeset not stored, or one claiming an origin without a row, is
-    /// [`Holds::Unknown`]: the chain may go on past it. Everything else it meets
-    /// is read, whatever its generation. That may read more than needed,
-    /// never less; [`LANDED_COPY_SCAN`] bounds it, and past it the answer
-    /// is [`Holds::Unknown`]. The rows read are kept in `origins`.
+    /// changeset not stored (a middle copy swept with its row), or one
+    /// claiming an origin without a row, may have the chain go on past it,
+    /// to changesets whose history is unknown: the walk then has no stop.
+    /// Everything else it meets is read, whatever its generation. That may
+    /// read more than needed, never less; [`LANDED_COPY_SCAN`] bounds it,
+    /// and past it the answer is [`Holds::Unknown`]. The rows read are kept
+    /// in `origins`, the changesets' looks in `looks`.
     pub(crate) async fn parent_holds(
         &self,
         o: ChangesetId,
         parent: ChangesetId,
         fork: Option<ChangesetId>,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        looks: &mut Looks,
     ) -> Result<Holds> {
         let mut chain: HashSet<ChangesetId> = HashSet::from([o]);
         let mut first = o;
@@ -82,63 +108,69 @@ impl Repo {
                 }
             }
         }
-        // A link names `first`: it must be stored and be no copy, or the
-        // chain may go on past it (a middle copy swept with its row, or a
-        // changeset claiming an origin without the server's row).
-        if first != o {
+        let oc = self.get_changeset(o).await?;
+        let me = look(&oc);
+        looks.insert(o, me);
+        // A first changeset not stored, or one that claims an origin all the
+        // same (a copy from a server older than the rows), leaves its
+        // history unknown: its original can even be its ancestor, a change
+        // picked again onto a revert of it.
+        let known = if first == o {
+            !oc.extra.contains_key(EXTRA_REBASED_FROM)
+        } else {
             match self.get_changeset(first).await {
-                Ok(c) if !c.extra.contains_key(EXTRA_REBASED_FROM) => {}
-                Ok(_) | Err(leep_core::Error::NotFound(_)) => return Ok(Holds::Unknown),
+                Ok(c) => !c.extra.contains_key(EXTRA_REBASED_FROM),
+                Err(leep_core::Error::NotFound(_)) => false,
                 Err(e) => return Err(e),
             }
-        }
+        };
         // From the stack's base rather than `parent`: the members between
         // them are walked anyway, and stepping down them again for every
         // member made a stack's scans cost its length squared. The floor is
         // then the same or lower, which only widens the walk.
-        let floor = self
-            .first_parent_lca(fork.unwrap_or(parent), first, FLOOR_STEPS)
-            .await?;
-        if floor == Some(first) {
-            return Ok(Holds::Yes);
-        }
-        // `parent` is an ancestor of `first`: its whole history is.
-        if floor == Some(parent) {
-            return Ok(Holds::No);
-        }
-        let first_gen = self.generation(first).await?;
+        let (floor, first_gen) = if known {
+            let floor = self
+                .first_parent_lca(fork.unwrap_or(parent), first, FLOOR_STEPS)
+                .await?;
+            if floor == Some(first) {
+                return Ok(Holds::Yes);
+            }
+            // `parent` is an ancestor of `first`: its whole history is.
+            if floor == Some(parent) {
+                return Ok(Holds::No);
+            }
+            (floor, Some(self.generation(first).await?))
+        } else {
+            (None, None)
+        };
 
         let mut seen = HashSet::from([parent]);
         let mut level = vec![parent];
         let mut scanned = 0;
-        let mut cut = false;
-        // Each scanned copy's origin, and the copy it leads back to.
-        let mut lead: HashMap<ChangesetId, ChangesetId> = HashMap::new();
-        'walk: while !level.is_empty() {
+        while !level.is_empty() {
+            let room = LANDED_COPY_SCAN - scanned;
+            let cut = level.len() > room;
+            level.truncate(room);
+            scanned += level.len();
             let want: Vec<ChangesetId> = level
                 .iter()
-                .filter(|id| !origins.contains_key(id))
+                .filter(|id| !looks.contains_key(id))
                 .copied()
                 .collect();
-            if !self.read_origins(want, origins).await?.is_empty() {
-                return Ok(Holds::Unknown);
+            if !want.is_empty() {
+                let found = self.meta().get_changesets(&want).await?;
+                for (id, c) in want.into_iter().zip(found) {
+                    let Some(c) = c else {
+                        return Ok(Holds::Unknown);
+                    };
+                    looks.insert(id, look(&c));
+                    self.remember_parents(id, c.parents.into());
+                }
             }
             let mut next = Vec::new();
             for id in level {
-                if chain.contains(&id) {
+                if chain.contains(&id) || looks[&id] == me {
                     return Ok(Holds::Yes);
-                }
-                match origins.get(&id).copied().flatten() {
-                    Some(x) if chain.contains(&x) => return Ok(Holds::Yes),
-                    Some(x) => {
-                        lead.entry(x).or_insert(id);
-                    }
-                    None => {}
-                }
-                scanned += 1;
-                if scanned >= LANDED_COPY_SCAN {
-                    cut = true;
-                    break 'walk;
                 }
                 for (i, &p) in self.parents(id).await?.iter().enumerate() {
                     // The chain itself, before any stop: the stops pass over
@@ -149,7 +181,7 @@ impl Repo {
                     if Some(p) == floor || !seen.insert(p) {
                         continue;
                     }
-                    if i > 0 {
+                    if let Some(first_gen) = first_gen.filter(|_| i > 0) {
                         let g = self.generation(p).await?;
                         if g <= first_gen && self.on_first_parent_chain(p, g, first).await? {
                             continue;
@@ -158,15 +190,11 @@ impl Repo {
                     next.push(p);
                 }
             }
+            if cut {
+                return Ok(Holds::Unknown);
+            }
             level = next;
         }
-        if self
-            .copy_of_a_copy(&chain, o, lead, origins)
-            .await?
-            .is_some()
-        {
-            return Ok(Holds::Yes);
-        }
-        Ok(if cut { Holds::Unknown } else { Holds::No })
+        Ok(Holds::No)
     }
 }

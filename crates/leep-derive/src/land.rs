@@ -2188,6 +2188,7 @@ impl Repo {
         head: ChangesetId,
         fork: Option<ChangesetId>,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        looks: &mut crate::land_parent_scan::Looks,
     ) -> Result<bool> {
         if !cs.extra.contains_key(EXTRA_REBASED_FROM) {
             return Ok(false);
@@ -2230,9 +2231,9 @@ impl Repo {
         let Some(&parent) = cs.parents.first() else {
             return Ok(true);
         };
-        // A chain too long to follow or a damaged row on the parent's side
-        // leaves it unknown: replay, as for a scan cut short.
-        match self.parent_holds(o, parent, fork, origins).await {
+        // An origin's chain too long to follow or with a damaged row, or a
+        // parent's history too long to read, leaves it unknown: replay.
+        match self.parent_holds(o, parent, fork, origins, looks).await {
             Ok(holds) => Ok(holds == crate::land_parent_scan::Holds::No),
             Err(Error::Invalid(_) | Error::Encoding(_)) => Ok(false),
             Err(e) => Err(e),
@@ -2667,13 +2668,19 @@ impl Repo {
         // The members' parent sides jump down the same first-parent chains:
         // read each skiplist row once.
         let skip_reads = crate::ancestry::skiplist_reads_for(true);
+        // And compare the changesets they walk, the members first, once.
+        let mut looks: crate::land_parent_scan::Looks = stack
+            .iter()
+            .zip(members)
+            .map(|(id, m)| (*id, crate::land_parent_scan::look(m)))
+            .collect();
         let mut skipped = Vec::with_capacity(stack.len());
         for (&id, member) in stack.iter().zip(members) {
             deadline.check()?;
             let skip = crate::ancestry::SKIPLIST_READS
                 .scope(
                     skip_reads.clone(),
-                    self.copy_of_landed(id, member, head, fork, origins),
+                    self.copy_of_landed(id, member, head, fork, origins, &mut looks),
                 )
                 .await?;
             skipped.push(skip);

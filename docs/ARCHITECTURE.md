@@ -1051,16 +1051,23 @@ member that still changes files is skipped only when its own parent does
 not hold the change: its origin, what that was copied from (the origin's
 rows, followed to the first original, at most `MAX_REBASE_CHAIN` changesets
 in all; a longer or
-damaged chain replays, and so does one whose last link names a changeset
-not stored, or one claiming an origin without the server's row, which the
-chain may go on past), or a server copy of any of them
+damaged chain replays), or a server copy of any of them
 (`land_parent_scan`). One walk from the parent answers for the whole
-chain. A changeset of the chain it meets is the change, whatever else
+chain. Every server copy keeps its original's author, timestamp and
+message, so the walk compares each changeset it reads with the origin's
+three rather than following rows, which a middle copy swept with its row,
+or a copy made before the rows, would cut short; one only alike replays
+the member, the safe side. Each is read once per land, the members not at
+all. A changeset of the chain it meets is the change, whatever else
 holds; past that check, it does not go below where the first-parent chains
 of the stack's base and the first original meet, nor into a merge's other
 parent that lies on the first original's first-parent chain: those are
 that original's proper ancestors, and no changeset of the chain nor a copy
-of one can be among them, since each copy's id hashes its origin's. The meeting
+of one can be among them, since each copy's id hashes its origin's. When
+the chain's last link names a changeset not stored, or one claiming an
+origin without the server's row (the origin too), the chain may go on to
+changesets whose history is unknown, an original that is the origin's own
+ancestor even, and the walk has no stop. The meeting
 point is found by skiplist jumps, once per member, from the base, so a
 stack is not stepped down again for each member. Everything else the
 walk meets is read, whatever its generation, up to `LANDED_COPY_SCAN`

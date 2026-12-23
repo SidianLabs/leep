@@ -508,9 +508,11 @@ async fn a_pick_of_a_change_merged_in_as_a_copy_and_reverted_lands() {
 
 /// A row on the origin's chain names a changeset that is not stored (a
 /// middle copy swept with its row): the chain may go on past it, so the
-/// answer is unknown, not a 404.
+/// parent's history is read whole and compared with the origin's author,
+/// timestamp and message. `a`, which `x` was copied from, has them.
 #[tokio::test]
-async fn a_chain_ending_at_a_changeset_not_stored_is_unknown() {
+async fn a_chain_ending_at_a_changeset_not_stored_is_answered_by_what_looks_like_it() {
+    use crate::land_parent_scan::Holds;
     let r = repo();
     let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
     let a = commit(&r, &[base], &[("f", Some(A))], "a").await;
@@ -525,17 +527,47 @@ async fn a_chain_ending_at_a_changeset_not_stored_is_unknown() {
         )
         .await
         .unwrap();
+    let on_a = commit(&r, &[a], &[("g", Some("g\n"))], "on a").await;
+    let mut line = u;
+    for i in 0..crate::land::LANDED_COPY_SCAN {
+        line = commit(&r, &[line], &[("n", Some(&format!("{i}\n")))], "line").await;
+    }
+    let lost = commit(&r, &[base], &[("l", Some("l\n"))], "lost").await;
+    let above = commit(&r, &[lost], &[("l", Some("m\n"))], "above").await;
+    r.meta()
+        .delete_changesets(&[lost], &[crate::REBASED_ORIGIN_KIND])
+        .await
+        .unwrap();
     let r = Repo::new(r.blobs().clone(), r.meta().clone());
-    let mut origins = std::collections::HashMap::new();
-    let got = r.parent_holds(x, base, None, &mut origins).await.unwrap();
-    assert_eq!(got, crate::land_parent_scan::Holds::Unknown);
+    for (parent, want) in [
+        (base, Holds::No),
+        (u, Holds::No),
+        (a, Holds::Yes),
+        (on_a, Holds::Yes),
+        (line, Holds::Unknown),
+        (above, Holds::Unknown),
+    ] {
+        let got = r
+            .parent_holds(
+                x,
+                parent,
+                None,
+                &mut Default::default(),
+                &mut Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, want, "parent {parent}");
+    }
 }
 
 /// The chain's last link is a changeset that claims an origin but has no
 /// server row for it: the claim proves nothing, and nothing says there is
-/// no original behind it either.
+/// no original behind it either, so the same holds. A commit that only
+/// looks like it counts too: that member replays.
 #[tokio::test]
-async fn a_chain_ending_at_a_claim_without_a_row_is_unknown() {
+async fn a_chain_ending_at_a_claim_without_a_row_is_answered_by_what_looks_like_it() {
+    use crate::land_parent_scan::Holds;
     let r = repo();
     let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
     let a = commit(&r, &[base], &[("f", Some(A))], "a").await;
@@ -549,17 +581,75 @@ async fn a_chain_ending_at_a_claim_without_a_row_is_unknown() {
     let u = commit(&r, &[base], &[("u", Some("u\n"))], "u").await;
     let x = pick(&r, c, u).await;
     assert_eq!(r.rebased_origin(x).await.unwrap(), Some(c));
-    let mut origins = std::collections::HashMap::new();
-    let got = r.parent_holds(x, base, None, &mut origins).await.unwrap();
-    assert_eq!(got, crate::land_parent_scan::Holds::Unknown);
+    let alike = commit(&r, &[base], &[("h", Some("h\n"))], "resolved").await;
+    for (parent, want) in [
+        (base, Holds::No),
+        (a, Holds::No),
+        (c, Holds::Yes),
+        (alike, Holds::Yes),
+    ] {
+        let got = r
+            .parent_holds(
+                x,
+                parent,
+                None,
+                &mut Default::default(),
+                &mut Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, want, "parent {parent}");
+    }
+}
+
+/// The origin itself claims to be a copy but has no row (as a copy made
+/// by a server older than the rows): what it was copied from is unknown,
+/// and here is its own ancestor, `w` picked again onto `w`'s revert. The
+/// branch on that revert holds `w`, so the pick replays.
+#[tokio::test]
+async fn an_origin_claiming_without_a_row_is_answered_by_what_looks_like_it() {
+    use crate::land_parent_scan::Holds;
+    let r = repo();
+    let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
+    let w = commit(&r, &[base], &[("f", Some(A))], "w").await;
+    let undo = commit(&r, &[w], &[("f", Some(ONE))], "revert w").await;
+    let mut old = r.get_changeset(w).await.unwrap();
+    old.parents = vec![undo];
+    old.extra.insert(
+        leep_core::changeset::EXTRA_REBASED_FROM.into(),
+        w.to_string(),
+    );
+    let o = r.create_changeset(old).await.unwrap();
+    assert_eq!(r.rebased_origin(o).await.unwrap(), None);
+    let p = commit(&r, &[undo], &[("p", Some("p\n"))], "p").await;
+    let q = commit(&r, &[base], &[("q", Some("q\n"))], "q").await;
+    for (parent, want) in [(p, Holds::Yes), (q, Holds::No)] {
+        let got = r
+            .parent_holds(
+                o,
+                parent,
+                Some(parent),
+                &mut Default::default(),
+                &mut Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, want, "parent {parent}");
+    }
 }
 
 /// Small random histories with merges, reverts, picks (of copies too),
-/// lands as copies and stacks: [`Repo::parent_holds`] must agree with a
-/// reference that reads the parent's whole history and follows every
-/// changeset's rows by definition. The histories are far below the scan's
-/// caps and hold no damaged row, so it must never answer unknown.
-/// `LEEP_PARENT_SCAN_SEEDS=N` runs N histories (default 12);
+/// copies that only claim their origin (as from a server older than the
+/// rows), lands as copies and stacks: [`Repo::parent_holds`] must agree
+/// with a reference that reads the parent's whole history and follows
+/// every changeset's rows and those claims. Then some middle copies and
+/// originals no changeset sits on are swept with their rows, and the same
+/// questions asked of a cold repo must get the answers from before. A
+/// `Yes` where the reference says no is allowed only where the parent's
+/// history has a changeset with the origin's author, timestamp and
+/// message; a `No` where it says yes never. The histories are far below
+/// the scan's caps and hold no damaged row, so it must never answer
+/// unknown. `LEEP_PARENT_SCAN_SEEDS=N` runs N histories (default 12);
 /// `LEEP_PARENT_SCAN_SEED=S` reruns one.
 #[tokio::test]
 async fn parent_holds_agrees_with_reading_the_whole_history() {
@@ -585,10 +675,17 @@ async fn parent_holds_agrees_with_reading_the_whole_history() {
                 && seen.merged_original > 0
                 && seen.reverts > 0
                 && seen.copies_of_copies > 0
-                && seen.with_fork > 0,
+                && seen.with_fork > 0
+                && seen.claims > 0
+                && seen.origin_claims > 0
+                && seen.swept_middles > 0
+                && seen.swept_firsts > 0
+                && seen.through_sweep > 0
+                && seen.yes_after_sweep > 0,
             "{seen:?}"
         );
     }
+    eprintln!("{seen:?}");
 }
 
 /// Counts over the histories of [`random_history_agrees`].
@@ -602,6 +699,19 @@ struct Seen {
     reverts: usize,
     copies_of_copies: usize,
     with_fork: usize,
+    /// Copies that only claim their origin.
+    claims: usize,
+    /// Questions whose origin is such a copy.
+    origin_claims: usize,
+    swept_middles: usize,
+    swept_firsts: usize,
+    /// Questions after the sweep whose answer depends on a swept
+    /// changeset: on the origin's chain, or between a changeset of the
+    /// parent's history and one of that chain.
+    through_sweep: usize,
+    yes_after_sweep: usize,
+    /// Yes where the reference says no, from a changeset only alike.
+    alike: usize,
 }
 
 struct Rng(u64);
@@ -616,7 +726,7 @@ impl Rng {
 }
 
 async fn random_history_agrees(seed: u64, seen: &mut Seen) {
-    use crate::land_parent_scan::Holds;
+    use crate::land_parent_scan::{look, Holds};
     use std::collections::{HashMap, HashSet};
 
     let r = repo();
@@ -624,19 +734,20 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
     let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
     r.land(base, "main").await.unwrap();
     let mut nodes = vec![base];
+    // Copies made without a row: each one's claimed origin.
+    let mut claimed: HashMap<ChangesetId, ChangesetId> = HashMap::new();
     let mut n = 0;
     while nodes.len() < 40 {
         n += 1;
         let at = nodes[g.below(nodes.len())];
         let tip = *nodes.last().unwrap();
-        let made = match g.below(7) {
+        let made = match g.below(8) {
             // A commit, often on the newest (a stack).
             0 | 1 => {
                 let on = if g.below(2) == 0 { tip } else { at };
                 let file = format!("p{n}");
                 Some(commit(&r, &[on], &[(file.as_str(), Some("x\n"))], &format!("c{n}")).await)
             }
-            // A revert of a file the parent has, or an edit of `f`.
             // An edit of `f`; two times in three, where `at` changed it,
             // a revert of that change.
             2 => {
@@ -657,9 +768,12 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
                 let file = [("f", Some(body.as_str()))];
                 Some(commit(&r, &[at], &file, &format!("r{n}")).await)
             }
+            // Merges told apart by message, so few changesets look alike.
             3 => {
                 let other = nodes[g.below(nodes.len())];
-                match r.merge(crate::tests::merge_req(at, other)).await {
+                let mut req = crate::tests::merge_req(at, other);
+                req.message = format!("m{n}");
+                match r.merge(req).await {
                     Ok(leep_core::api::MergeResponse::Merged { id }) => Some(id),
                     _ => None,
                 }
@@ -669,6 +783,28 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
                 match r.rebase(at, onto).await {
                     Ok(RebaseResponse::Rebased { id }) => Some(id),
                     _ => None,
+                }
+            }
+            // A copy as an older server made it: the claim and no row,
+            // onto any changeset, the original's own descendants too.
+            6 => {
+                let mut copy = r.get_changeset(at).await.unwrap();
+                if copy.parents.len() == 1 {
+                    copy.parents = vec![nodes[g.below(nodes.len())]];
+                    copy.extra.insert(
+                        leep_core::changeset::EXTRA_REBASED_FROM.into(),
+                        at.to_string(),
+                    );
+                    match r.create_changeset(copy).await {
+                        Ok(id) if !nodes.contains(&id) => {
+                            claimed.insert(id, at);
+                            seen.claims += 1;
+                            Some(id)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
                 }
             }
             _ => match r.land(at, "main").await {
@@ -684,44 +820,63 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
         assert!(n < 2_000, "seed {seed}: the history does not grow");
     }
 
-    // The reference: every history, and the chain of rows of every
-    // changeset in them (a land of a stack made copies not in `nodes`).
+    // The reference: every history, and the chain of every changeset in
+    // them, by rows and claims (a land of a stack made copies not in
+    // `nodes`).
     let mut history: HashMap<ChangesetId, HashSet<ChangesetId>> = HashMap::new();
+    let mut parents_of: HashMap<ChangesetId, Vec<ChangesetId>> = HashMap::new();
     for &id in &nodes {
         let mut seen = HashSet::from([id]);
         let mut next = vec![id];
         while let Some(x) = next.pop() {
-            for p in r.get_changeset(x).await.unwrap().parents {
+            let ps = r.get_changeset(x).await.unwrap().parents;
+            for &p in &ps {
                 if seen.insert(p) {
                     next.push(p);
                 }
             }
+            parents_of.insert(x, ps);
         }
         history.insert(id, seen);
     }
-    let mut chain: HashMap<ChangesetId, Vec<ChangesetId>> = HashMap::new();
     let all: HashSet<ChangesetId> = history.values().flatten().copied().collect();
-    for id in all {
+    let mut link: HashMap<ChangesetId, ChangesetId> = claimed.clone();
+    for &id in &all {
+        if let Some(o) = r.rebased_origin(id).await.unwrap() {
+            link.insert(id, o);
+        }
+    }
+    let mut chain: HashMap<ChangesetId, Vec<ChangesetId>> = HashMap::new();
+    for &id in &all {
         let mut c = vec![id];
-        while let Some(o) = r.rebased_origin(*c.last().unwrap()).await.unwrap() {
+        while let Some(&o) = link.get(c.last().unwrap()) {
+            if c.contains(&o) {
+                break;
+            }
             c.push(o);
         }
         chain.insert(id, c);
     }
     let chain_of = |id: &ChangesetId| chain[id].clone();
-    let named: HashSet<ChangesetId> = chain.values().flat_map(|c| c[1..].to_vec()).collect();
+    let named: HashSet<ChangesetId> = link.values().copied().collect();
     for c in chain.values() {
         if c.len() > 2 {
             seen.copies_of_copies += 1;
         }
     }
     for &id in &nodes {
-        let parents = r.get_changeset(id).await.unwrap().parents;
+        let parents = &parents_of[&id];
         if parents.len() > 1 && named.contains(&parents[1]) && chain_of(&parents[1]).len() == 1 {
             seen.merged_original += 1;
         }
     }
-    for q in 0..60 {
+    let mut looks = HashMap::new();
+    for &id in &all {
+        looks.insert(id, look(&r.get_changeset(id).await.unwrap()));
+    }
+    // The questions, each with what the reference says.
+    let mut asked = Vec::new();
+    for _ in 0..60 {
         let o = nodes[g.below(nodes.len())];
         let parent = nodes[g.below(nodes.len())];
         let k: HashSet<ChangesetId> = chain_of(&o).into_iter().collect();
@@ -731,7 +886,7 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
         // The stack's base: some first-parent ancestor of `parent`, or none.
         let mut fork = parent;
         for _ in 0..g.below(4) {
-            match r.get_changeset(fork).await.unwrap().parents.first() {
+            match parents_of[&fork].first() {
                 Some(&p) => fork = p,
                 None => break,
             }
@@ -740,18 +895,102 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
         if fork.is_some() {
             seen.with_fork += 1;
         }
-        let mut origins = HashMap::new();
-        let got = r.parent_holds(o, parent, fork, &mut origins).await.unwrap();
-        let expect = if want { Holds::Yes } else { Holds::No };
+        if claimed.contains_key(&o) {
+            seen.origin_claims += 1;
+        }
+        asked.push((o, parent, fork, want));
+    }
+    let check =
+        |got: Holds, (o, parent, fork, want): (ChangesetId, ChangesetId, _, bool), when: &str| {
+            let alike = history[&parent].iter().any(|y| looks[y] == looks[&o]);
+            let fine = match got {
+                Holds::Yes => want || alike,
+                Holds::No => !want,
+                Holds::Unknown => false,
+            };
+            assert!(
+                fine,
+                "seed {seed}, {when}: o {o}, parent {parent}, fork {fork:?}: {got:?}, want {want}"
+            );
+            got == Holds::Yes && !want
+        };
+    for &q in &asked {
+        let (o, parent, fork, want) = q;
+        let got = r
+            .parent_holds(o, parent, fork, &mut HashMap::new(), &mut HashMap::new())
+            .await
+            .unwrap();
         if want {
             seen.yes += 1;
         } else {
             seen.no += 1;
         }
-        assert_eq!(
-            got, expect,
-            "seed {seed}, query {q}: o {o}, parent {parent}, fork {fork:?}"
-        );
+        if check(got, q, "kept") {
+            seen.alike += 1;
+        }
+    }
+
+    // Sweep, with their rows, some changesets that rows or claims name
+    // and that no changeset sits on, and that are not on main.
+    let mut on_main = HashSet::new();
+    let mut next = vec![head(&r).await];
+    while let Some(x) = next.pop() {
+        if on_main.insert(x) {
+            next.extend(parents_of.get(&x).cloned().unwrap_or_default());
+        }
+    }
+    let sat_on: HashSet<ChangesetId> = parents_of.values().flatten().copied().collect();
+    let mut swept = Vec::new();
+    let mut candidates: Vec<ChangesetId> = named
+        .iter()
+        .filter(|x| all.contains(x) && !sat_on.contains(x) && !on_main.contains(x))
+        .copied()
+        .collect();
+    candidates.sort_by_key(|x| x.0 .0);
+    for x in candidates {
+        if g.below(3) > 0 {
+            if link.contains_key(&x) {
+                seen.swept_middles += 1;
+            } else {
+                seen.swept_firsts += 1;
+            }
+            swept.push(x);
+        }
+    }
+    if swept.is_empty() {
+        return;
+    }
+    r.meta()
+        .delete_changesets(&swept, &[crate::REBASED_ORIGIN_KIND])
+        .await
+        .unwrap();
+    let gone: HashSet<ChangesetId> = swept.into_iter().collect();
+    let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+    let mut origins = HashMap::new();
+    let mut looks_kept = HashMap::new();
+    for &q in &asked {
+        let (o, parent, fork, want) = q;
+        if gone.contains(&o) || gone.contains(&parent) {
+            continue;
+        }
+        if chain_of(&o).iter().any(|c| gone.contains(c))
+            || history[&parent]
+                .iter()
+                .any(|y| chain_of(y).iter().any(|c| gone.contains(c)))
+        {
+            seen.through_sweep += 1;
+        }
+        if want {
+            seen.yes_after_sweep += 1;
+        }
+        // One land's maps, carried from question to question.
+        let got = cold
+            .parent_holds(o, parent, fork, &mut origins, &mut looks_kept)
+            .await
+            .unwrap();
+        if check(got, q, "swept") {
+            seen.alike += 1;
+        }
     }
 }
 
@@ -785,44 +1024,77 @@ async fn pick_of_a_landed_copy(after: Option<&str>, swept: bool) -> (Repo, Chang
     (Repo::new(r.blobs().clone(), r.meta().clone()), m)
 }
 
-/// With `x` swept, the chain of `o` ends at a changeset not stored, so
-/// whether the branch holds the change is unknown and the pick replays.
-/// Where main still has the change, an empty changeset lands.
+/// With `x` swept, the chain of `o` ends at a changeset not stored; the
+/// branch's history is read whole, and nothing in it has `o`'s author,
+/// timestamp and message, so the pick is left out as when `x` is kept.
 #[tokio::test]
-async fn a_pick_of_a_copy_whose_original_was_swept_lands_empty_where_main_has_it() {
-    // Kept: only the branch's own changeset lands.
-    let (r, m) = pick_of_a_landed_copy(None, false).await;
-    let got = landed(r.land(m, "main").await.unwrap());
-    let b = r.get_changeset(m).await.unwrap().parents[0];
-    assert_eq!(r.rebased_origin(got).await.unwrap(), Some(b), "left out");
-    let (r, m) = pick_of_a_landed_copy(None, true).await;
-    let got = landed(r.land(m, "main").await.unwrap());
-    assert_eq!(r.rebased_origin(got).await.unwrap(), Some(m), "replayed");
-    let copy = r.get_changeset(got).await.unwrap();
-    assert!(copy.changes.is_empty(), "{:?}", copy.changes);
+async fn a_pick_of_a_copy_whose_original_was_swept_is_left_out_where_main_has_it() {
+    for swept in [false, true] {
+        let (r, m) = pick_of_a_landed_copy(None, swept).await;
+        let got = landed(r.land(m, "main").await.unwrap());
+        let b = r.get_changeset(m).await.unwrap().parents[0];
+        assert_eq!(
+            r.rebased_origin(got).await.unwrap(),
+            Some(b),
+            "swept {swept}"
+        );
+    }
 }
 
-/// Where main reverted the change, it comes back: the pick replays, where
-/// with `x` kept it is left out and the revert stands.
+/// Where main reverted the change, the revert stands, swept or kept.
 #[tokio::test]
-async fn a_pick_of_a_copy_whose_original_was_swept_undoes_a_revert() {
-    let (r, m) = pick_of_a_landed_copy(Some(ONE), false).await;
-    let got = landed(r.land(m, "main").await.unwrap());
-    assert_eq!(text(&r, got, "f").await.as_deref(), Some(ONE), "left out");
-    let (r, m) = pick_of_a_landed_copy(Some(ONE), true).await;
-    let got = landed(r.land(m, "main").await.unwrap());
-    assert_eq!(text(&r, got, "f").await.as_deref(), Some(A), "replayed");
+async fn a_pick_of_a_copy_whose_original_was_swept_leaves_a_revert_standing() {
+    for swept in [false, true] {
+        let (r, m) = pick_of_a_landed_copy(Some(ONE), swept).await;
+        let got = landed(r.land(m, "main").await.unwrap());
+        assert_eq!(
+            text(&r, got, "f").await.as_deref(),
+            Some(ONE),
+            "swept {swept}"
+        );
+    }
 }
 
-/// Where main changed the lines since, it conflicts.
+/// Where main changed the lines since, main's lines stand, swept or kept.
 #[tokio::test]
-async fn a_pick_of_a_copy_whose_original_was_swept_conflicts_where_main_changed_it() {
-    let (r, m) = pick_of_a_landed_copy(Some("B\n2\n3\n"), true).await;
-    match r.land(m, "main").await.unwrap() {
-        LandResponse::Conflicts { conflicts, .. } => {
-            assert_eq!(conflicts.len(), 1);
-            assert_eq!(conflicts[0].path.as_str(), "f");
+async fn a_pick_of_a_copy_whose_original_was_swept_leaves_mains_later_change() {
+    for swept in [false, true] {
+        let (r, m) = pick_of_a_landed_copy(Some("B\n2\n3\n"), swept).await;
+        let got = landed(r.land(m, "main").await.unwrap());
+        assert_eq!(
+            text(&r, got, "f").await.as_deref(),
+            Some("B\n2\n3\n"),
+            "swept {swept}"
+        );
+    }
+}
+
+/// A branch that picked `o`, reverted it, then picked `o` again: the
+/// change applied again on purpose comes back on a main that reverted it,
+/// swept or kept. With `x` swept the first pick is found by its author,
+/// timestamp and message.
+#[tokio::test]
+async fn a_pick_again_after_the_branch_reverted_it_lands_when_the_original_was_swept() {
+    for swept in [false, true] {
+        let (r, m) = pick_of_a_landed_copy(Some(ONE), false).await;
+        let o = r.rebased_origin(m).await.unwrap().unwrap();
+        let x = r.rebased_origin(o).await.unwrap().unwrap();
+        let b = r.get_changeset(m).await.unwrap().parents[0];
+        let had = pick(&r, o, b).await;
+        let undo = commit(&r, &[had], &[("f", Some(ONE))], "revert on the branch").await;
+        let again = pick(&r, o, undo).await;
+        if swept {
+            r.meta()
+                .delete_changesets(&[x], &[crate::REBASED_ORIGIN_KIND])
+                .await
+                .unwrap();
         }
-        other => panic!("expected a conflict: {other:?}"),
+        let r = Repo::new(r.blobs().clone(), r.meta().clone());
+        let got = landed(r.land(again, "main").await.unwrap());
+        assert_eq!(
+            text(&r, got, "f").await.as_deref(),
+            Some(A),
+            "swept {swept}"
+        );
     }
 }
