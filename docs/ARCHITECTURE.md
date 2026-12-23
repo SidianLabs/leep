@@ -1118,6 +1118,10 @@ real mtimes back, and a scan in the same process rehashes too. Entries
 whose bytes on disk are not known to match (`reset --soft`, files `land`
 and `sync` rewrite after recording them) get the same mark
 (`FileState::unverified`), never mtime 0, which a real file can have.
+Commands that write the working copy hold `.leep/lock` exclusive from
+before they read the state to their exit, and `status` and `diff` hold it
+shared (`wc_lock.rs`, [ADR 0132](adr/0132-working-copy-lock.md)); it is
+taken before the cache lock, and `leep cache prune` never takes it.
 `WorkCopy::save_state` is the only writer of `state.json`. Uncommitted
 work is whatever differs from that record. A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
