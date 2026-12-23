@@ -132,15 +132,21 @@ pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
 
     let snapshot = snapshot::create(ctx, &st, "leep: sync snapshot".into(), "sync")?;
     let kept_msg = |e: CliError| {
+        // Unless the write could not put everything back, as it says.
+        let unchanged = if e.left_partly() {
+            ""
+        } else {
+            "nothing changed locally; "
+        };
         let note = format!(
-            "{e}\nnothing changed locally; your uncommitted changes are also saved on the \
-             server as snapshot {snapshot} (`leep stash apply {snapshot}` re-applies them)"
+            "{e}\n{unchanged}your uncommitted changes are also saved on the server as \
+             snapshot {snapshot} (`leep stash apply {snapshot}` re-applies them)"
         );
         e.map_message(|_| note)
     };
     let labels = crate::markers::Labels::landed(&ctx.wc.config.target_ref);
     let plan = overlay::plan(ctx, snapshot, new_base, &labels).map_err(kept_msg)?;
-    let stats = overlay::apply(ctx, &plan, Some(&st)).map_err(kept_msg)?;
+    let stats = overlay::apply_with(ctx, &plan, Some(&st), Some(snapshot)).map_err(kept_msg)?;
     finish(
         ctx,
         new_base,

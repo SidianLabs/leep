@@ -1671,7 +1671,15 @@ server), and once more just before it is written:
   your edit is kept, and you can run it again. A file it wrote and you
   changed again afterwards is not put back: it is left as you made it, and
   named, and what it held before the command (perhaps your own uncommitted
-  work) is saved in `.leep/saved/SECONDS-PID/`, which the error names.
+  work) is saved in `.leep/saved/SECONDS-PID/`, which the error names,
+  with its kind (a link stays a link; a second copy of a name, which a file
+  system that ignores case would merge, gets a number). If it cannot be
+  saved, the error says so and where it can be had again: the snapshot
+  `sync` and `land` save your changes in first, or the committed version.
+  `leep apply`, which takes no snapshot, copies a file holding uncommitted
+  changes there before it writes over it, and refuses to write over it if
+  the copy fails; the copies go once it succeeds. Leep never clears
+  `.leep/saved` otherwise: delete it by hand when you no longer need it.
 
 Where the file system ignores case (macOS and Windows by default), a
 command that writes `A.txt` also makes `a.txt` exist; that is its own

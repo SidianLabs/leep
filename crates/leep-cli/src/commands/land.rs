@@ -423,7 +423,7 @@ fn carry(
 ) -> Result<overlay::Plan> {
     let snapshot = crate::snapshot::create(ctx, st, "leep: land snapshot".into(), "land")?;
     let plan = overlay::plan(ctx, snapshot, landed, &Labels::landed(target_ref))?;
-    overlay::apply(ctx, &plan, Some(st))?;
+    overlay::apply_with(ctx, &plan, Some(st), Some(snapshot))?;
     Ok(plan)
 }
 
@@ -454,10 +454,16 @@ fn not_carried_text(e: &CliError, base: ChangesetId, landed: ChangesetId) -> Str
 /// stops, so the working copy is on the stack again: say that nothing
 /// landed and which stack it is, after the error's own words.
 fn not_rebased(e: CliError, onto: ChangesetId, target_ref: &str, stack: ChangesetId) -> CliError {
+    let where_ = if e.left_partly() {
+        format!(
+            "not all of what was written could be put back, as said above; your stack is {stack}"
+        )
+    } else {
+        format!("the working copy is back on your stack, {stack}")
+    };
     let mine = format!(
         "nothing landed: the stack conflicts with {} on {target_ref}, and the conflicts \
-         could not be written into the working copy, which is back on your stack, {stack}; \
-         run `leep land` again",
+         could not be written into the working copy; {where_}; run `leep land` again",
         short(onto)
     );
     let hint = match e.hint() {

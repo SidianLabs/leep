@@ -8,6 +8,7 @@ use std::path::Path;
 
 use common::Mock;
 use leep_cli::cache::Cache;
+use leep_cli::commands::apply::{self as patch_apply, ApplyArgs, DEFAULT_MAX_PATCH_MIB};
 use leep_cli::commands::checkout::{checkout, sync, CheckoutArgs, SyncArgs};
 use leep_cli::commands::init::{self, InitArgs};
 use leep_cli::commands::land::{self, LandArgs};
@@ -464,5 +465,277 @@ fn names_differing_only_in_case_are_written_where_case_is_ignored() {
     assert_eq!(
         fs::read_to_string(dir.path().join("a.txt")).unwrap(),
         "my edit\n"
+    );
+}
+
+/// `n` files, `f000.txt` on, each holding `body` and its number.
+fn many(n: usize, body: &str) -> Vec<(String, String)> {
+    (0..n)
+        .map(|i| (format!("f{i:03}.txt"), format!("{body} {i}\n")))
+        .collect()
+}
+
+fn as_files(v: &[(String, String)]) -> Vec<(&str, &str, FileKind)> {
+    v.iter()
+        .map(|(p, b)| (p.as_str(), b.as_str(), FileKind::Regular))
+        .collect()
+}
+
+/// Blob requests the mock has answered: single GETs and batches.
+fn blob_requests(mock: &Mock) -> (usize, usize) {
+    let d = mock.data.lock().unwrap();
+    (d.blob_gets.len(), d.batches.len())
+}
+
+/// A command that writes through `overlay::apply` downloads what it needs
+/// in batches where the server can, like a checkout: a `land` rebased here
+/// after main changed 300 files, and a `sync` carrying an edit over the
+/// same, each take a few requests, not one per file. A server without
+/// batches still works, one request per file, and a download that fails
+/// leaves nothing written.
+#[test]
+fn commands_that_carry_edits_download_in_batches() {
+    const N: usize = 300;
+    let old = many(N, "old");
+    let new = many(N, "new");
+
+    // land: the stack and main both change a.txt; main changes N files.
+    let mock = Mock::start();
+    mock.data.lock().unwrap().batch = true;
+    let mut files = as_files(&old);
+    files.push(("a.txt", "a\n", FileKind::Regular));
+    let base = mock.seed(None, &files, &[]);
+    let stack = mock.seed_on(
+        "b",
+        Some(base),
+        &[("a.txt", "a from the stack\n", FileKind::Regular)],
+        &[],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    // Main moves after the working copy is made, so none of it is cached.
+    let mut theirs = as_files(&new);
+    theirs.push(("a.txt", "a from main\n", FileKind::Regular));
+    mock.seed(Some(base), &theirs, &[]);
+    checkout(
+        &mut ctx,
+        &CheckoutArgs {
+            rev: stack.to_string(),
+            prefixes: Vec::new(),
+            add_prefixes: Vec::new(),
+            force: false,
+        },
+    )
+    .unwrap();
+    let before = blob_requests(&mock);
+    let args = LandArgs {
+        target_ref: Some("main".into()),
+        create: false,
+    };
+    assert_eq!(land::run(&mut ctx, &args).unwrap(), 5, "conflicts");
+    let (gets, batches) = blob_requests(&mock);
+    assert!(
+        gets - before.0 + batches - before.1 <= 5,
+        "land: {} single and {} batch requests for {N} files",
+        gets - before.0,
+        batches - before.1
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("f007.txt")).unwrap(),
+        "new 7\n"
+    );
+
+    // sync carrying an edit, with and without batches, and with a failure.
+    for case in ["batch", "no batch", "lost"] {
+        let mock = Mock::start();
+        mock.data.lock().unwrap().batch = case == "batch";
+        let mut files = as_files(&old);
+        files.push(("x.txt", "x\n", FileKind::Regular));
+        let main = mock.seed(None, &files, &[]);
+        let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut ctx = init_wc(&mock, dir.path(), cache.path());
+        mock.seed(Some(main), &as_files(&new), &[]);
+        fs::write(dir.path().join("x.txt"), "x edited\n").unwrap();
+        if case == "lost" {
+            let blob = leep_core::Hash::of_blob(b"new 150\n");
+            mock.data.lock().unwrap().fail_blobs.insert(blob);
+        }
+        let before = blob_requests(&mock);
+        let r = sync(&mut ctx, &SyncArgs::default());
+        let (gets, batches) = blob_requests(&mock);
+        let (gets, batches) = (gets - before.0, batches - before.1);
+        match case {
+            "batch" => {
+                r.unwrap();
+                assert!(
+                    gets + batches <= 5,
+                    "sync: {gets} single and {batches} batch requests"
+                );
+            }
+            "no batch" => {
+                r.unwrap();
+                assert_eq!(batches, 0);
+            }
+            _ => {
+                assert!(r.is_err(), "the download failed");
+                assert_eq!(
+                    fs::read_to_string(dir.path().join("f007.txt")).unwrap(),
+                    "old 7\n",
+                    "nothing written"
+                );
+                assert_eq!(ctx.wc.state.base, Some(main));
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join("x.txt")).unwrap(),
+            "x edited\n",
+            "{case}"
+        );
+        if case != "lost" {
+            assert_eq!(
+                fs::read_to_string(dir.path().join("f299.txt")).unwrap(),
+                "new 299\n",
+                "{case}"
+            );
+        }
+    }
+}
+
+/// The put back of a `sync` cannot save what a file it is leaving held
+/// before (here `.leep/saved` is a file, so no folder can be made there):
+/// the error says so, names the snapshot the sync saved the changes in, and
+/// does not claim nothing changed locally.
+#[test]
+fn a_put_back_that_cannot_save_says_where_the_content_is() {
+    let mock = Mock::start();
+    let main = mock.seed(
+        None,
+        &[
+            ("a.txt", "1\n2\n3\n4\n5\n", FileKind::Regular),
+            ("z.txt", "z\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    mock.seed(
+        Some(main),
+        &[
+            ("a.txt", "1\n2\n3\n4\nfive\n", FileKind::Regular),
+            ("z.txt", "z2\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    fs::write(dir.path().join("a.txt"), "one\n2\n3\n4\n5\n").unwrap();
+    fs::write(dir.path().join(".leep/saved"), "in the way").unwrap();
+    let root = dir.path().to_path_buf();
+    let _hook = test_hook::set(move |path| {
+        if path == "z.txt" {
+            fs::write(root.join("a.txt"), "a after\n").unwrap();
+            fs::write(root.join("z.txt"), "z after\n").unwrap();
+        }
+    });
+    let e = sync(&mut ctx, &SyncArgs::default()).unwrap_err();
+    let msg = said(&e);
+    assert!(
+        msg.contains("what a.txt held before this command could not be saved"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("the snapshot of your changes, `leep cat "),
+        "{msg}"
+    );
+    assert!(!msg.contains("nothing changed locally"), "{msg}");
+    assert!(e.left_partly());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "a after\n"
+    );
+}
+
+/// `leep apply` takes no snapshot, so it copies a file holding uncommitted
+/// edits before writing over it, and refuses to write over it when the
+/// copy cannot be made. After a run that succeeds the copies are gone.
+#[test]
+fn apply_saves_uncommitted_edits_before_writing_over_them() {
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "1\n2\n3\n", FileKind::Regular)], &[]);
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    let mine = "1\n2\n3\nmine\n";
+    fs::write(dir.path().join("a.txt"), mine).unwrap();
+    let patch = dir.path().join("../p.diff");
+    fs::write(
+        &patch,
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n-1\n+one\n 2\n 3\n",
+    )
+    .unwrap();
+    let args = ApplyArgs {
+        file: patch.to_string_lossy().into_owned(),
+        check: false,
+        max_binary_mib: leep_cli::patch::DEFAULT_MAX_BINARY_MIB,
+        max_patch_mib: DEFAULT_MAX_PATCH_MIB,
+    };
+    let saved = dir.path().join(".leep/saved");
+    fs::write(&saved, "in the way").unwrap();
+    let e = patch_apply::run(&mut ctx, &args).unwrap_err();
+    let msg = said(&e);
+    assert!(msg.contains("could not save a copy of a.txt"), "{msg}");
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), mine);
+
+    fs::remove_file(&saved).unwrap();
+    patch_apply::run(&mut ctx, &args).unwrap();
+    let now = fs::read_to_string(dir.path().join("a.txt")).unwrap();
+    assert!(now.starts_with("one\n") && now.ends_with("mine\n"), "{now}");
+    let left = fs::read_dir(&saved).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "no copies are left after a run that succeeded");
+}
+
+/// A file made executable after the command wrote it was changed too: the
+/// put back leaves it, where the file system keeps the bit.
+#[cfg(unix)]
+#[test]
+fn a_put_back_leaves_a_file_whose_mode_changed_after_it_was_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let mock = Mock::start();
+    let main = mock.seed(
+        None,
+        &[
+            ("a.txt", "1\n2\n3\n4\n5\n", FileKind::Regular),
+            ("z.txt", "z\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    mock.seed(
+        Some(main),
+        &[
+            ("a.txt", "1\n2\n3\n4\nfive\n", FileKind::Regular),
+            ("z.txt", "z2\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    fs::write(dir.path().join("a.txt"), "one\n2\n3\n4\n5\n").unwrap();
+    let root = dir.path().to_path_buf();
+    let _hook = test_hook::set(move |path| {
+        if path == "z.txt" {
+            let a = root.join("a.txt");
+            fs::set_permissions(&a, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(root.join("z.txt"), "z after\n").unwrap();
+        }
+    });
+    let e = sync(&mut ctx, &SyncArgs::default()).unwrap_err();
+    let msg = said(&e);
+    assert!(
+        msg.contains("a.txt was changed again after leep wrote it"),
+        "{msg}"
+    );
+    let md = fs::metadata(dir.path().join("a.txt")).unwrap();
+    assert_eq!(md.permissions().mode() & 0o111, 0o111, "left executable");
+    assert_ne!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "one\n2\n3\n4\n5\n",
+        "what sync wrote is left, not put back"
     );
 }

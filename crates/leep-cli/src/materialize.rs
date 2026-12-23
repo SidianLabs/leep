@@ -110,7 +110,7 @@ fn run(
                     if edited.len() == 1 { "has" } else { "have" },
                     short(target)
                 ))
-                .with_hint(part_way_hint(target, &edited)));
+                .with_hint(part_way_hint(target, Some(&edited[..]))));
             }
         }
         entries.into_iter().map(|e| e.path).collect()
@@ -214,7 +214,7 @@ fn run(
                 list_paths(&edited),
                 short(target)
             ))
-            .with_hint(part_way_hint(target, &all)));
+            .with_hint(part_way_hint(target, all.as_deref())));
         }
         return Err(edited_while_downloading(&edited));
     }
@@ -258,7 +258,7 @@ fn run(
             return Err(edited_while_writing(path, target, &stats, total, edits));
         }
         write_file(&tmp, &abs, &data, info.kind)?;
-        own.wrote(path, Some(info.content));
+        own.wrote(path, Some((info.content, info.kind)));
         let md = fs::symlink_metadata(&abs)?;
         let fs_state = scan_file(&abs, &md, None)?;
         ctx.wc.state.files.insert(
@@ -387,9 +387,9 @@ fn edited_while_writing(
     target: ChangesetId,
     done: &Stats,
     total: usize,
-    mut edits: Vec<String>,
+    mut edits: Option<Vec<String>>,
 ) -> CliError {
-    if !edits.iter().any(|p| p == path) {
+    if let Some(edits) = edits.as_mut().filter(|e| !e.iter().any(|p| p == path)) {
         edits.push(path.to_string());
         edits.sort_unstable();
     }
@@ -400,16 +400,29 @@ fn edited_while_writing(
         done.written + done.removed,
         short(target),
     ))
-    .with_hint(part_way_hint(target, &edits))
+    .with_hint(part_way_hint(target, edits.as_deref()))
 }
 
-/// How to finish a checkout stopped part way without losing `edits`:
-/// commands refuse until it is finished, and `--force`, which finishes
-/// it, overwrites every file that differs from the target.
-fn part_way_hint(target: ChangesetId, edits: &[String]) -> String {
+/// How to finish a checkout stopped part way without losing `edits`
+/// (`None`: they could not be listed): commands refuse until it is
+/// finished, and `--force`, which finishes it, overwrites every file that
+/// differs from the target.
+fn part_way_hint(target: ChangesetId, edits: Option<&[String]>) -> String {
     let id = target.to_string();
+    let Some(edits) = edits else {
+        return format!(
+            "until that checkout is finished, commands refuse, `leep commit` and `leep stash` \
+             included. The files you edited could not be listed here. `leep checkout --force \
+             {id}` finishes it and overwrites every file that differs from {}, your edits \
+             included, so first copy elsewhere every file you changed",
+            short(target)
+        );
+    };
     if edits.is_empty() {
-        return format!("until that checkout is finished, commands refuse; `leep checkout --force {id}` finishes it");
+        return format!(
+            "until that checkout is finished, commands refuse; `leep checkout --force {id}` \
+             finishes it"
+        );
     }
     format!(
         "until that checkout is finished, commands refuse, `leep commit` and `leep stash` \
@@ -449,10 +462,8 @@ fn edits_at_stop(
     listing: &BTreeMap<String, FileInfo>,
     expect: &HashMap<String, Expect>,
     own: &OwnWrites,
-) -> Vec<String> {
-    let Ok(st) = status::status(&ctx.wc) else {
-        return Vec::new();
-    };
+) -> Option<Vec<String>> {
+    let st = status::status(&ctx.wc).ok()?;
     let mut out = Vec::new();
     for e in st.entries {
         let now = e.now.as_ref().map(|n| n.content);
@@ -469,18 +480,20 @@ fn edits_at_stop(
         out.push(e.path);
     }
     out.sort_unstable();
-    out
+    Some(out)
 }
 
 /// The paths a command has written or removed so far, by name with case
 /// folded, where the file system ignores case: there, writing `A.txt`
 /// makes `a.txt` exist, and removing it makes `a.txt` go, which is the
 /// command's own doing and not an edit to stop for. Elsewhere it holds
-/// nothing and explains nothing.
+/// nothing and explains nothing. Only case is folded: two Unicode forms of
+/// one name (NFC and NFD, which macOS also treats as one) are not, so a
+/// tree holding both still stops at the second as edited.
 #[derive(Default)]
 pub(crate) struct OwnWrites {
     folds: bool,
-    by_folded: HashMap<String, (String, Option<Hash>)>,
+    by_folded: HashMap<String, (String, Option<(Hash, FileKind)>)>,
 }
 
 impl OwnWrites {
@@ -491,8 +504,8 @@ impl OwnWrites {
         }
     }
 
-    /// `path` now holds `content` (`None`: removed) by this command.
-    pub(crate) fn wrote(&mut self, path: &str, content: Option<Hash>) {
+    /// `path` now holds `content` of a kind (`None`: removed) by this command.
+    pub(crate) fn wrote(&mut self, path: &str, content: Option<(Hash, FileKind)>) {
         if self.folds {
             self.by_folded
                 .insert(path.to_lowercase(), (path.to_string(), content));
@@ -512,12 +525,18 @@ impl OwnWrites {
         let abs = wc.abs(path);
         match (fs::symlink_metadata(&abs), content) {
             (Err(e), None) => e.kind() == std::io::ErrorKind::NotFound,
-            (Ok(md), Some(h)) if !md.is_dir() => {
-                scan_file(&abs, &md, None).is_ok_and(|now| now.content == *h)
-            }
+            (Ok(md), Some((h, kind))) if !md.is_dir() => scan_file(&abs, &md, None)
+                .is_ok_and(|now| now.content == *h && same_kind(now.kind, *kind)),
             _ => false,
         }
     }
+}
+
+/// Whether a file found on disk as `found` still has kind `left`: where
+/// the file system keeps no exec bit (Windows) only a link differs from a
+/// file, so a found plain file matches either plain kind.
+pub(crate) fn same_kind(found: FileKind, left: FileKind) -> bool {
+    found == left || (!cfg!(unix) && found != FileKind::Symlink && left != FileKind::Symlink)
 }
 
 /// A test-only pause point before each file a checkout writes, so a test
@@ -662,6 +681,31 @@ const NAP_SLICE: Duration = Duration::from_millis(50);
 const BLOB_TIMEOUT_BASE: Duration = Duration::from_secs(30);
 const BLOB_MIN_RATE: u64 = 32 * 1024;
 const MAX_BLOB_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Download every blob of `blobs` the cache lacks before anything is
+/// written: in batches where the server can (ADR 0111), the rest one by one
+/// in parallel, with the progress line a checkout shows. A failure leaves
+/// the working copy untouched.
+pub(crate) fn download(ctx: &Ctx, blobs: impl IntoIterator<Item = (Hash, u64)>) -> Result<()> {
+    let mut seen = HashSet::new();
+    let missing: Vec<(Hash, u64)> = blobs
+        .into_iter()
+        .filter(|(h, _)| seen.insert(*h) && !ctx.cache.has(h))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let downloads = Progress::new(
+        "downloading",
+        missing.len(),
+        std::io::stderr().is_terminal(),
+    );
+    ctx.cache
+        .prefetch(&ctx.client, missing.iter().map(|(h, _)| *h), &|| {
+            downloads.bump()
+        });
+    fetch_all(ctx, missing, &|| downloads.bump())
+}
 
 /// Bring every blob of `blobs` (hash and size) into the cache, verified,
 /// downloading the missing ones up to `LEEP_DOWNLOAD_JOBS` at a time and
@@ -914,7 +958,7 @@ fn write_beside(
 /// Write `data` as a new file (or symlink) of `kind` at `path`, which must
 /// not exist: an existing file there is never written through or removed.
 /// A failed write removes what it made.
-fn stage(path: &Path, data: &[u8], kind: FileKind) -> Result<()> {
+pub(crate) fn stage(path: &Path, data: &[u8], kind: FileKind) -> Result<()> {
     if kind == FileKind::Symlink {
         // Fails on an existing entry, having made nothing.
         return make_symlink(data, path);
