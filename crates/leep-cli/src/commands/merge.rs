@@ -156,7 +156,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
                 message: message.clone(),
                 added: added_paths(&plan),
             }));
-            let stats = overlay::apply(ctx, &plan)?;
+            let stats = overlay::apply(ctx, &plan, None)?;
             if ctx.json {
                 print_json(&serde_json::json!({
                     "status": "conflicts", "base": base, "other": other, "message": message,

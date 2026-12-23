@@ -131,6 +131,10 @@ pub struct CliError {
     /// reads on stderr instead of `message`, with no HTTP status or request
     /// id. `--json` keeps the full `message` and `request_id`.
     guidance: Option<Box<str>>,
+    /// A command that writes files stopped and could not put all of them
+    /// back as they were (some kept the user's later edits, or failed), so
+    /// a caller must not say the working copy is unchanged.
+    left_partly: bool,
 }
 
 /// The server-side names of a failed request.
@@ -162,6 +166,7 @@ impl CliError {
             retry_after_ms: None,
             origin: None,
             guidance: None,
+            left_partly: false,
         }
     }
 
@@ -271,6 +276,17 @@ impl CliError {
 
     pub fn nothing_to_do(msg: impl Into<String>) -> Self {
         Self::new(ErrorKind::NothingToDo, msg)
+    }
+
+    /// Mark a write that stopped without putting everything back.
+    pub fn with_left_partly(mut self) -> Self {
+        self.left_partly = true;
+        self
+    }
+
+    /// Whether a write stopped without putting everything back.
+    pub fn left_partly(&self) -> bool {
+        self.left_partly
     }
 
     pub fn with_hint(mut self, hint: impl Into<String>) -> Self {

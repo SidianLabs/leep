@@ -1712,6 +1712,116 @@ Measured over a link adding 100 ms to each request, a cold `leep init` of
 1,500 files (14 MB) takes 0.5 s and 7 requests batched, 5 s from an older
 server, and 152 s one blob at a time as CLIs before parallel downloads did.
 
+## How files are written
+
+Every command that writes a file into the working copy (checkout, switch,
+sync, merge, restore, resolve, land's conflicts and the rest) writes it in
+full to a temp file in `.leep/tmp` and renames it into place, so a crash
+leaves either the old file or the new one, never half of one. A command
+killed part way leaves its temp file in `.leep/tmp`, which `status` never
+reads; the next command that writes files there clears it. Where a folder
+inside the working copy is on another file system than `.leep` (a mount),
+the rename cannot cross: the temp file is written beside the target as
+`.NAME.leep-tmp-PID-N`, after a record naming it is written to `.leep/tmp`.
+A kill there can leave that file in the tree for `status` to list until the
+next writing command removes it, by its record, so a file of yours with
+the same shape is never removed. Versions of leep from before this wrote
+every temp file beside its target as `.NAME.leep-tmp-PID`, so a kill could
+leave one that a commit would record. `status`, `commit` and `amend` now
+warn about a new file of that shape next to a tracked `NAME`, but still
+list and commit it and never delete it: delete it yourself unless it is
+yours.
+
+A command that moves the working copy checks your files for local changes
+first, then downloads what it will write, which can take minutes. A file
+edited, created or deleted meanwhile would be overwritten, so every file it
+is about to write or remove is checked again after the downloads (and, for
+`sync`, `land` and `apply`, against the status they took before asking the
+server), and once more just before it is written:
+
+- Changed before the first write: the command stops with
+  `PATH changed while leep was downloading the files to write; nothing was
+  written, and your edits are kept` (exit 1). The working copy is as it
+  was, with your edit; commit or stash it, then run the command again.
+- Changed after `checkout`, `switch`, `sync` without local changes, `init`
+  or `clone` began writing: the edited file is left as it is and the
+  checkout stops, saying how many files it wrote. The working copy is part
+  way to the target and commands refuse until that checkout is finished,
+  `commit` and `stash` included. `leep checkout --force ID` finishes it, and
+  overwrites every file that differs from `ID`, so the error names every
+  file that holds neither what it held before nor what the checkout writes:
+  copy those elsewhere, run it, then put them back. A checkout run again
+  without `--force` refuses the same way, with the same list.
+- Changed after `merge`, `rebase`, `cherry-pick`, `revert`, `stash apply`,
+  `sync` carrying local changes, `land` (the local rebase of a stack that
+  conflicts) or `apply` began writing: what the command wrote is put back,
+  your edit is kept, and you can run it again. Two kinds of file are not
+  put back, and the error, written once the put back is done, names each:
+  - One it changed and you changed again afterwards, or changed while it
+    was writing, is left as you made it.
+  - One it cannot write back (say its folder became read-only) is left
+    holding what the command wrote, and commands refuse until
+    `leep checkout --force BASE`, with the base the error names (or the
+    target ref for a working copy with no base). That puts back the files
+    the base has, as committed; it overwrites every edited file and does
+    not bring back uncommitted changes, so copy those elsewhere first and
+    back afterwards. A file the base does not have stays holding what the
+    command wrote: delete it, or, if it held something before (an
+    untracked file of yours), replace it with that.
+
+  For each such file that existed before, the error says where what it
+  held before the command can be had again: a copy in
+  `.leep/saved/SECONDS-PID/`, kept with its kind (a link stays a link; a
+  second copy of a name, which a file system that ignores case would
+  merge, gets a number); the snapshot `sync` and `land` save your changes
+  in first (`leep cat SNAPSHOT PATH`); or the committed version, named
+  only when the file held no uncommitted changes. If no copy can be made,
+  the error says why. `leep apply`, which takes no snapshot, copies a file
+  holding uncommitted changes there before it writes over it, and refuses
+  to write over it if the copy fails; for a file it then cannot put back,
+  that copy is the only one of your changes. Its copies go once it
+  succeeds, or once everything it wrote is put back. Leep never clears
+  `.leep/saved` otherwise: delete it by hand when you no longer need it.
+
+  `sync` and `land` save your changes as a snapshot first. When they
+  cannot put everything back, the error names the snapshot and the steps
+  that move your changes onto the new base: `leep checkout --force NEW`
+  (which also overwrites edits made after the command began, which the
+  snapshot does not hold), delete the new files it names and any other
+  file `leep status` then lists (`stash apply` needs a clean working
+  copy), then `leep stash apply SNAPSHOT`.
+
+Where the file system ignores case (macOS and Windows by default), a
+command that writes `A.txt` also makes `a.txt` exist; that is its own
+write, not an edit, so it does not stop for it, while an edit made to that
+file afterwards still stops it. A commit that renames `Read.txt` to
+`read.txt` (or a directory, only in case) is written by removing the old
+name first; until then `read.txt` opens the old file, so the checks before
+the first write look at `Read.txt`, and an edit to it stops the command.
+That holds only when the folder lists `Read.txt` and no `read.txt`: a
+folder that keeps case can hold both as two files. A directory renamed
+only in case gets its new spelling only if removing the old files empties
+it; one that still holds an untracked or ignored file keeps that file and
+its old spelling, and the renamed files go into it. `--force` discards
+edits, so it does not check. What is left: an edit made
+in the instant between a file's last check and its rename is still
+overwritten, and an edit that keeps a file's size and modification time
+(possible on file systems with coarse timestamps, within the same tick) is
+not seen. `restore` writes the files you name without these checks.
+A writing command clears `.leep/tmp` when it starts, which is safe because
+the working copy lock keeps two from writing at once; where locks do not
+work (some network file systems), two writing commands run together can
+make one of them fail.
+
+An `init` or `clone` killed after it made `.leep` but before it wrote any
+file leaves a working copy with nothing checked out: `status` says "no base
+yet" and, when the target ref has a head, that `leep sync` checks it out;
+`init` there again is refused with the same hint. One killed while writing
+leaves a checkout part way, which `leep checkout ID` finishes, as the
+refusal of every other command says. (`clone` into a new folder builds it
+under another name and renames it at the end, so a killed clone leaves no
+working copy at that name.)
+
 ## Windows and macOS file systems
 
 - **Paths.** `leep` shows working-copy paths as you would type them
