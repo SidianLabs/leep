@@ -15,7 +15,7 @@ use leep_core::ChangesetId;
 
 use super::{print_json, Ctx};
 use crate::error::{CliError, ErrorKind, Result};
-use crate::fmt::{plural, short};
+use crate::fmt::{one_line, plural, prose_line, short};
 use crate::materialize::{materialize, Stats};
 use crate::snapshot::now_secs;
 use crate::state::{LeftBehind, WorkCopy, MAX_LEFT_BEHIND};
@@ -203,7 +203,10 @@ fn missing_branch(ctx: &Ctx, name: &str) -> CliError {
             ", or start a branch there with `leep switch -c <name> {}`",
             short(id)
         )),
-        [one] => msg.push_str(&format!(", or work on its branch with `leep switch {one}`")),
+        [one] => msg.push_str(&format!(
+            ", or work on its branch with `leep switch {}`",
+            one_line(one)
+        )),
         many => {
             let more = match many.len() - many.len().min(3) {
                 0 => String::new(),
@@ -211,7 +214,11 @@ fn missing_branch(ctx: &Ctx, name: &str) -> CliError {
             };
             msg.push_str(&format!(
                 ", or work on a branch at it with `leep switch <branch>` ({}{more})",
-                many[..many.len().min(3)].join(", ")
+                many[..many.len().min(3)]
+                    .iter()
+                    .map(|b| one_line(b))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ))
         }
     }
@@ -287,6 +294,7 @@ fn list_left(ctx: &Ctx) -> Result<i32> {
     }
     let now = now_secs();
     for (l, subject) in &out {
+        let subject = prose_line(subject);
         outln!(
             "{} {subject} (left {}, made for {})",
             short(l.id),
@@ -448,11 +456,11 @@ fn branch_lines(refs: &BTreeMap<String, ChangesetId>, current: &str) -> Vec<Stri
         .iter()
         .map(|(name, id)| {
             let mark = if name == current { '*' } else { ' ' };
-            format!("{mark} {name} {}", short(id))
+            format!("{mark} {} {}", one_line(name), short(id))
         })
         .collect();
     if !refs.contains_key(current) {
-        lines.push(format!("* {current} (not created yet)"));
+        lines.push(format!("* {} (not created yet)", one_line(current)));
     }
     lines
 }
@@ -465,7 +473,7 @@ fn list_tags(ctx: &Ctx) -> Result<i32> {
         return Ok(0);
     }
     for (name, id) in &resp.refs {
-        outln!("{} {}", &name[TAGS_PREFIX.len()..], short(id));
+        outln!("{} {}", one_line(&name[TAGS_PREFIX.len()..]), short(id));
     }
     Ok(0)
 }

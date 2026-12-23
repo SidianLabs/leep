@@ -48,6 +48,7 @@ pub struct WatchArgs {
 /// since without `--after` a one-shot read starts at the tail and can
 /// print nothing at all.
 fn once_hint(from_now: bool, printed: usize, next: &str, filtered: bool) -> String {
+    let next = crate::fmt::one_line(next);
     let same = if filtered {
         " (with the same paths and --kind)"
     } else {
@@ -102,7 +103,7 @@ fn facts(f: &EventFacts) -> String {
 pub fn line(e: &EventEntry) -> String {
     let mut l = format!(
         "{}  {}  {}  {}  {}",
-        e.cursor,
+        crate::fmt::one_line(&e.cursor),
         utc_time(e.created),
         word(&e.kind.replace('.', "_")).replace('_', "."),
         word(&e.subject.replace(':', "_")).replace('_', ":"),
@@ -168,9 +169,10 @@ pub fn watch(r: &Remote, a: &WatchArgs) -> Result<i32> {
             }
             EventsRead::Expired(e) => {
                 eprintln!(
-                    "the server no longer keeps events after {after}; some were missed \
+                    "the server no longer keeps events after {}; some were missed \
                      (see `leep who` for the state now). Going on from {}.",
-                    e.oldest
+                    crate::fmt::one_line(&after),
+                    crate::fmt::one_line(&e.oldest)
                 );
                 after = e.oldest;
             }
@@ -181,6 +183,25 @@ pub fn watch(r: &Remote, a: &WatchArgs) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every server field of an event, and the cursor a hint repeats, is
+    /// shown plainly.
+    #[test]
+    fn an_events_server_text_is_shown_plainly() {
+        use crate::fmt::hostile::{assert_plain, TEXT};
+        let h = TEXT;
+        let e: EventEntry = serde_json::from_value(serde_json::json!({
+            "cursor": h, "kind": h, "subject": h, "principal": h, "session": 3,
+            "created": 0,
+            "facts": {"state": h, "origin": h, "note_kind": h, "trust": h},
+            "untrusted": {"paths": [h], "ref_name": h}
+        }))
+        .unwrap();
+        assert_plain(&[line(&e)], 1);
+        for from_now in [true, false] {
+            assert_plain(&[once_hint(from_now, 0, h, false)], 1);
+        }
+    }
 
     #[test]
     fn once_from_now_says_the_cursor_to_resume_from() {
