@@ -139,9 +139,21 @@ fn run(
     for path in &stale {
         ctx.wc.abs_for_write(path)?;
     }
+    // A new spelling of a file removed here holds that file until then:
+    // the removed path's own checks cover it.
+    let renamed: HashSet<String> = case_renames(
+        &ctx.wc.root,
+        todo.iter()
+            .map(|(p, _)| p.as_str())
+            .filter(|p| !ctx.wc.state.files.contains_key(*p)),
+        stale.iter().map(String::as_str),
+    )
+    .into_keys()
+    .map(str::to_string)
+    .collect();
     for (path, info) in &todo {
         let abs = ctx.wc.abs_for_write(path)?;
-        if !force && !ctx.wc.state.files.contains_key(*path) {
+        if !force && !ctx.wc.state.files.contains_key(*path) && !renamed.contains(*path) {
             check_not_in_the_way(&abs, path, &info.content)?;
         }
     }
@@ -198,7 +210,7 @@ fn run(
     };
     let edited: Vec<&str> = expect
         .iter()
-        .filter(|(p, e)| !e.holds(&ctx.wc, p))
+        .filter(|(p, e)| !renamed.contains(*p) && !e.holds(&ctx.wc, p))
         .map(|(p, _)| p.as_str())
         .collect();
     if !edited.is_empty() {
@@ -530,6 +542,75 @@ impl OwnWrites {
             _ => false,
         }
     }
+}
+
+/// Where case is ignored, the paths a command writes that open a file the
+/// same command removes under another spelling (a rename that changes
+/// only case, perhaps of a directory): each with the path removed. Such a
+/// path holds that file until the removal, so the checks before the first
+/// write look at the removed path's own expectation instead; the check
+/// just before the write still looks at the path itself.
+///
+/// Only paths not tracked under their own spelling, and only when the
+/// folders on disk spell the removed path and not the written one: a
+/// folder that keeps case inside a root that ignores it can hold both as
+/// separate files. A folder that cannot be listed keeps the checks.
+pub(crate) fn case_renames<'a>(
+    root: &Path,
+    writes: impl IntoIterator<Item = &'a str>,
+    removes: impl IntoIterator<Item = &'a str>,
+) -> HashMap<&'a str, &'a str> {
+    let mut out = HashMap::new();
+    let removes: Vec<&str> = removes.into_iter().collect();
+    if removes.is_empty() || !status::folds_case(root) {
+        return out;
+    }
+    // Two removed paths of one folded name: which one a path opens is not
+    // known, so neither stands in for it.
+    let mut by_folded: HashMap<String, Option<&str>> = HashMap::new();
+    for q in removes {
+        by_folded
+            .entry(q.to_lowercase())
+            .and_modify(|v| *v = None)
+            .or_insert(Some(q));
+    }
+    for p in writes {
+        if let Some(Some(q)) = by_folded.get(&p.to_lowercase()) {
+            if *q != p && spelled_on_disk(root, q, p) {
+                out.insert(p, *q);
+            }
+        }
+    }
+    out
+}
+
+/// Whether, in each folder where `q` and `p` differ, the folder holds an
+/// entry spelled as `q` and none spelled as `p`.
+fn spelled_on_disk(root: &Path, q: &str, p: &str) -> bool {
+    let (qs, ps): (Vec<&str>, Vec<&str>) = (q.split('/').collect(), p.split('/').collect());
+    if qs.len() != ps.len() {
+        return false;
+    }
+    let mut dir = root.to_path_buf();
+    for (a, b) in qs.iter().zip(&ps) {
+        if a != b {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                return false;
+            };
+            let mut names = HashSet::new();
+            for e in rd {
+                let Ok(e) = e else {
+                    return false;
+                };
+                names.insert(e.file_name());
+            }
+            if !names.contains(std::ffi::OsStr::new(a)) || names.contains(std::ffi::OsStr::new(b)) {
+                return false;
+            }
+        }
+        dir.push(a);
+    }
+    true
 }
 
 /// Whether a file found on disk as `found` still has kind `left`.
@@ -1078,6 +1159,34 @@ fn set_exec(_: &Path, _: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A new spelling stands for the removed file only when the folder
+    /// spells the removed name and not the new one, in each folder where
+    /// they differ; a folder that keeps case can hold both as two files.
+    #[test]
+    fn a_new_spelling_is_the_removed_file_only_as_the_folder_spells_it() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::create_dir_all(root.join("Dir")).unwrap();
+        fs::write(root.join("Dir/a.txt"), "one").unwrap();
+        fs::write(root.join("Read.txt"), "one").unwrap();
+        assert!(spelled_on_disk(root, "Read.txt", "read.txt"));
+        assert!(spelled_on_disk(root, "Dir/a.txt", "dir/a.txt"));
+        assert!(!spelled_on_disk(root, "Gone.txt", "gone.txt"));
+        assert!(!spelled_on_disk(
+            &root.join("missing"),
+            "Read.txt",
+            "read.txt"
+        ));
+        assert!(!spelled_on_disk(root, "Read.txt", "read/txt"));
+        // Both spellings, where the folder keeps case.
+        fs::write(root.join("read.txt"), "theirs").unwrap();
+        fs::create_dir_all(root.join("dir")).unwrap();
+        if fs::read(root.join("Read.txt")).unwrap() == b"one" {
+            assert!(!spelled_on_disk(root, "Read.txt", "read.txt"));
+            assert!(!spelled_on_disk(root, "Dir/a.txt", "dir/a.txt"));
+        }
+    }
 
     /// Where kinds are kept, only the same kind matches. Where they are
     /// not, a link is written as a plain file and no exec bit is kept, so
