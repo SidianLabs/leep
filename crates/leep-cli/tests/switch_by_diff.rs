@@ -465,7 +465,8 @@ fn tree_of(files: &[(&str, &str)]) -> Tree {
 /// the resume (`checkout` of the same changeset) and `checkout --force`
 /// elsewhere move, never ask for the diff, and end as the listing does.
 /// The same two-spelling record with `materializing` cleared (both files
-/// on disk, so nothing is uncommitted) fails its proof and lists.
+/// on disk, so nothing is uncommitted) fails its proof and lists; only
+/// where the folder keeps case, as elsewhere the two are one file.
 #[test]
 fn a_move_after_a_checkout_killed_in_a_case_rename_lists_alike() {
     for (old, new) in [("Read.txt", "read.txt"), ("Dir/a.txt", "dir/a.txt")] {
@@ -476,6 +477,12 @@ fn a_move_after_a_checkout_killed_in_a_case_rename_lists_alike() {
             ("two", true, false),
         ] {
             let case = format!("{old} -> {new}, to {to}, recorded {recorded}, guarded {guarded}");
+            // A folder beside the working copies, as `init` would make it.
+            let probe = tempfile::tempdir().unwrap();
+            fs::create_dir(probe.path().join(".leep")).unwrap();
+            if !guarded && leep_cli::status::folds_case(probe.path()) {
+                continue;
+            }
             let mock = Mock::start();
             let a = tree_of(&[(old, "one\n"), ("x.txt", "x\n")]);
             let one = seed(&mock, "main", None, &a);
