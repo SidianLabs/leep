@@ -149,18 +149,25 @@ pub struct Data {
     pub upload_refuse: Option<u16>,
     /// Hold every batch upload this long before answering.
     pub upload_delay: Option<std::time::Duration>,
-    /// Take batch bodies at most this many bytes a second, all batches in
-    /// flight sharing it, as a slow uplink does.
-    pub upload_link: Option<u64>,
-    /// When the shared link is next free.
-    pub link_free: Option<std::time::Instant>,
+    /// Read this many batch uploads more and never answer them, so their
+    /// client gives up, as on a link too slow for them; later ones are
+    /// answered at once. Unlike pacing a link, it does not depend on how
+    /// fast the runner is, or on a body the client gave up on still being
+    /// read out of the socket's buffer.
+    pub upload_hang: usize,
     /// Answer a batch with a stored count one short.
     pub upload_short: bool,
-    /// Refuse this many batch uploads more with a 413, at once, then take
-    /// them, so one batch goes to single PUTs while the others are in flight.
+    /// Refuse this many batch uploads more with a 413, then take them, so
+    /// one batch goes to single PUTs while the others are in flight. Each
+    /// refusal waits until a second batch has arrived: answered sooner, it
+    /// would send a batch not yet sent to single PUTs too, on a slow runner.
     pub upload_refuse_next: usize,
+    /// Batch uploads whose body was read.
+    pub uploads_arrived: usize,
     /// Hold every single blob PUT this long before answering.
     pub put_delay: Option<std::time::Duration>,
+    /// Batch uploads held by `upload_hang`.
+    pub uploads_hung: usize,
     /// The hashes of every batch upload received, refused ones included.
     pub uploads: Vec<Vec<Hash>>,
     /// `GET /v1/ready` requests answered.
@@ -2009,22 +2016,43 @@ async fn blob_upload(
     {
         return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "wrong content type").into_response();
     }
-    let link = s.lock().unwrap().upload_link;
-    let body = match link {
-        None => axum::body::to_bytes(body, usize::MAX).await.ok(),
-        Some(rate) => read_over_link(&s, body, rate).await,
-    };
     // A client that gave up closed the connection part way.
-    let Some(body) = body else {
+    let Ok(body) = axum::body::to_bytes(body, usize::MAX).await else {
         return err(StatusCode::BAD_REQUEST, "body cut short").into_response();
     };
-    {
+    let hang = {
         let mut d = s.lock().unwrap();
-        if d.upload_refuse_next > 0 {
+        let hang = d.upload_hang > 0;
+        if hang {
+            d.upload_hang -= 1;
+            d.uploads_hung += 1;
+        }
+        hang
+    };
+    if hang {
+        // Longer than any test; the client's timeout ends it.
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        return err(StatusCode::GATEWAY_TIMEOUT, "held").into_response();
+    }
+    let refuse = {
+        let mut d = s.lock().unwrap();
+        d.uploads_arrived += 1;
+        let refuse = d.upload_refuse_next > 0;
+        if refuse {
             d.upload_refuse_next -= 1;
             d.uploads.push(Vec::new());
-            return (StatusCode::PAYLOAD_TOO_LARGE, "refused by proxy").into_response();
         }
+        refuse
+    };
+    if refuse {
+        // At most 30 s: a client that sends a single batch gets its answer.
+        for _ in 0..6000 {
+            if s.lock().unwrap().uploads_arrived >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        return (StatusCode::PAYLOAD_TOO_LARGE, "refused by proxy").into_response();
     }
     let delay = s.lock().unwrap().upload_delay;
     if let Some(t) = delay {
@@ -2052,33 +2080,4 @@ async fn blob_upload(
         stored: items.len() as u32 - u32::from(d.upload_short),
     })
     .into_response()
-}
-
-/// `body`, read in 4 KiB steps over a link of `rate` bytes a second that
-/// every batch in flight shares: each step waits until the link is free.
-async fn read_over_link(s: &Shared, mut body: axum::body::Body, rate: u64) -> Option<Bytes> {
-    use axum::body::HttpBody;
-    use std::time::{Duration, Instant};
-    let mut out = Vec::new();
-    while let Some(frame) =
-        std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
-    {
-        let Ok(data) = frame.ok()?.into_data() else {
-            continue;
-        };
-        for step in data.chunks(4096) {
-            let until = {
-                let mut d = s.lock().unwrap();
-                let start = d
-                    .link_free
-                    .map_or(Instant::now(), |t| t.max(Instant::now()));
-                let free = start + Duration::from_secs_f64(step.len() as f64 / rate as f64);
-                d.link_free = Some(free);
-                free
-            };
-            tokio::time::sleep_until(until.into()).await;
-            out.extend_from_slice(step);
-        }
-    }
-    Some(Bytes::from(out))
 }
