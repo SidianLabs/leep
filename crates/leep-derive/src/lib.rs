@@ -71,6 +71,8 @@ mod squash_held_tests;
 mod squash_of;
 #[cfg(test)]
 mod squash_of_tests;
+#[cfg(test)]
+mod squash_skip_tests;
 mod text_merge;
 mod tree_ops;
 pub mod warm;

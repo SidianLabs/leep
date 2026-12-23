@@ -19,11 +19,19 @@
 //! meets its history, found by first-parent jumps rather than an ancestry
 //! search per changeset, which on a branch forked far below the origin
 //! walked the head's history once per changeset met.
+//!
+//! A squash (ADR 0129) holds the changesets of the tip it squashed without
+//! having them in its history, and has its own message: its
+//! `squash-of-v1` row names them, and the walk reads them as if they were
+//! in the parent's history. Otherwise a branch that took the change in
+//! through a squash, reverted it and picked it again would have the pick
+//! left out of its land, and the change would be lost.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 
 use leep_core::changeset::EXTRA_REBASED_FROM;
+use leep_core::squash_of::{SquashOf, SQUASH_OF_KIND};
 use leep_core::{Changeset, ChangesetId, Result};
 
 use crate::land::LANDED_COPY_SCAN;
@@ -39,8 +47,9 @@ pub(crate) enum Holds {
     /// Certain: every changeset that could hold it was read.
     No,
     /// The walk stopped at [`LANDED_COPY_SCAN`], a row of the origin's
-    /// chain is damaged or the chain too long, or a changeset of the
-    /// parent's history is not stored.
+    /// chain is damaged or the chain too long, a changeset of the parent's
+    /// history is not stored, or a squash there has a damaged row, names a
+    /// changeset not stored or holds more than [`HELD_SCAN`].
     Unknown,
 }
 
@@ -60,6 +69,10 @@ pub(crate) fn look(cs: &Changeset) -> u64 {
 /// of a stack up to the land's cap, and jumps for the rest. Only here;
 /// other callers keep their own bound.
 const FLOOR_STEPS: usize = LANDED_COPY_SCAN + 64;
+
+/// Most changesets the squashes of one walk may hold, nested ones
+/// included, before the answer is [`Holds::Unknown`].
+pub(crate) const HELD_SCAN: usize = 4 * LANDED_COPY_SCAN;
 
 impl Repo {
     /// Whether `parent`'s history holds the change of `o` (a changeset the
@@ -81,8 +94,9 @@ impl Repo {
     /// to changesets whose history is unknown: the walk then has no stop.
     /// Everything else it meets is read, whatever its generation. That may
     /// read more than needed, never less; [`LANDED_COPY_SCAN`] bounds it,
-    /// and past it the answer is [`Holds::Unknown`]. The rows read are kept
-    /// in `origins`, the changesets' looks in `looks`.
+    /// and past it the answer is [`Holds::Unknown`]. What a squash it read
+    /// holds counts as read ([`Repo::squashes_hold`]). The rows read are
+    /// kept in `origins`, the changesets' looks in `looks`.
     pub(crate) async fn parent_holds(
         &self,
         o: ChangesetId,
@@ -147,12 +161,14 @@ impl Repo {
 
         let mut seen = HashSet::from([parent]);
         let mut level = vec![parent];
+        let mut walked = Vec::new();
         let mut scanned = 0;
         while !level.is_empty() {
             let room = LANDED_COPY_SCAN - scanned;
             let cut = level.len() > room;
             level.truncate(room);
             scanned += level.len();
+            walked.extend_from_slice(&level);
             let want: Vec<ChangesetId> = level
                 .iter()
                 .filter(|id| !looks.contains_key(id))
@@ -196,6 +212,77 @@ impl Repo {
             }
             level = next;
         }
-        Ok(Holds::No)
+        self.squashes_hold(&walked, &chain, me, looks).await
+    }
+
+    /// Whether a squash among `walked` holds the change: its `squash-of-v1`
+    /// row names a changeset of `chain` or one whose look is `me`. A
+    /// squash's row lists what squashes inside it hold, but the rows of
+    /// the changesets it names are read too, to any depth, so a row
+    /// written otherwise is still followed. Read only once the walk found
+    /// nothing: one batched row read per [`MAX_BATCH`] changesets walked,
+    /// nearly always all absent. A row that does not decode, or a
+    /// changeset named but not stored (swept once its review ref was
+    /// deleted), leaves it [`Holds::Unknown`] unless another answers yes.
+    ///
+    /// A squash made without a row (by a server older than ADR 0129, or
+    /// one whose claim was refused, which `leep land --squash` warns of)
+    /// is an ordinary changeset here.
+    ///
+    /// [`MAX_BATCH`]: crate::prefetch::MAX_BATCH
+    pub(crate) async fn squashes_hold(
+        &self,
+        walked: &[ChangesetId],
+        chain: &HashSet<ChangesetId>,
+        me: u64,
+        looks: &mut Looks,
+    ) -> Result<Holds> {
+        let batch = crate::prefetch::MAX_BATCH;
+        let mut read: HashSet<ChangesetId> = walked.iter().copied().collect();
+        let mut rows_of = walked.to_vec();
+        let mut unsure = false;
+        let mut total = 0;
+        while !rows_of.is_empty() {
+            let mut held = Vec::new();
+            for ids in rows_of.chunks(batch) {
+                let keys: Vec<_> = ids.iter().map(|c| c.0).collect();
+                let rows = self.meta().get_derived_many(SQUASH_OF_KIND, &keys).await?;
+                for row in rows.into_iter().flatten() {
+                    match SquashOf::decode(&row) {
+                        Ok(row) => held.extend(row.holds),
+                        Err(_) => unsure = true,
+                    }
+                }
+            }
+            held.retain(|h| read.insert(*h));
+            if held.iter().any(|h| chain.contains(h)) {
+                return Ok(Holds::Yes);
+            }
+            total += held.len();
+            if total > HELD_SCAN {
+                return Ok(Holds::Unknown);
+            }
+            let want: Vec<ChangesetId> = held
+                .iter()
+                .filter(|h| !looks.contains_key(h))
+                .copied()
+                .collect();
+            for ids in want.chunks(batch) {
+                let found = self.meta().get_changesets(ids).await?;
+                for (&id, c) in ids.iter().zip(found) {
+                    match c {
+                        Some(c) => {
+                            looks.insert(id, look(&c));
+                        }
+                        None => unsure = true,
+                    }
+                }
+            }
+            if held.iter().any(|h| looks.get(h) == Some(&me)) {
+                return Ok(Holds::Yes);
+            }
+            rows_of = held;
+        }
+        Ok(if unsure { Holds::Unknown } else { Holds::No })
     }
 }
