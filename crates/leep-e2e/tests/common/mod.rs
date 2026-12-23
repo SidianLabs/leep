@@ -521,6 +521,8 @@ pub const ADDR_IN_USE: &str = "Address already in use";
 /// The address in the first `what` line (see [`LISTENING`]) that `child`
 /// wrote to the log at `path` past byte `from`; waits up to 30s. A child
 /// that exits first (its address taken, say) fails the test with its log.
+/// Needs a `leep-server` from this tree (or later): an older one logs the
+/// line under `leep_server`, which a `warn` filter hides.
 pub fn wait_listening(child: &mut Child, path: &Path, from: u64, what: &str) -> SocketAddr {
     try_wait_listening(child, path, from, what).unwrap_or_else(|e| panic!("{e}"))
 }
@@ -535,16 +537,11 @@ pub fn try_wait_listening(
 ) -> Result<SocketAddr, String> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        // Read before checking for exit, so a line logged just before
-        // exiting is still seen.
+        // Exit first, then read: a child that logged the line and exited
+        // is still seen to have logged it.
         let exited = child.try_wait().ok().flatten();
-        let bytes = fs::read(path).unwrap_or_default();
-        let new = String::from_utf8_lossy(bytes.get(from as usize..).unwrap_or_default());
-        let found = new
-            .lines()
-            .filter(|l| l.contains(what))
-            .find_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix("addr=")))
-            .and_then(|a| a.parse().ok());
+        let new = read_after(path, from);
+        let found = listening_addr(&new, what);
         if let Some(addr) = found {
             return Ok(addr);
         }
@@ -556,11 +553,36 @@ pub fn try_wait_listening(
             });
             return Err(format!(
                 "no `{what}` line from leep-server: {why}\n{}",
-                tail_of(path, Ok(new.as_bytes().to_vec()), LOG_TAIL_LINES)
+                tail_of(path, Ok(new), LOG_TAIL_LINES)
             ));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// What the log at `path` holds past byte `from`: this start's lines,
+/// not those of every earlier start on the port.
+fn read_after(path: &Path, from: u64) -> Vec<u8> {
+    use std::io::Seek;
+    let mut bytes = Vec::new();
+    if let Ok(mut f) = fs::File::open(path) {
+        if f.seek(std::io::SeekFrom::Start(from)).is_ok() {
+            let _ = f.read_to_end(&mut bytes);
+        }
+    }
+    bytes
+}
+
+/// The `addr=` of the first whole `what` line in `log`. A line whose line
+/// break is not written yet is not taken: `addr=127.0.0.1:12` may be the
+/// start of port 12345.
+pub fn listening_addr(log: &[u8], what: &str) -> Option<SocketAddr> {
+    let whole = &log[..log.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1)];
+    String::from_utf8_lossy(whole)
+        .lines()
+        .filter(|l| l.contains(what))
+        .find_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix("addr=")))
+        .and_then(|a| a.parse().ok())
 }
 
 /// Lines of a server's log a failing test prints.

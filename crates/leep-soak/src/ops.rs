@@ -224,14 +224,24 @@ impl Server {
     /// The ports in this start's listening lines, past byte `from` of the
     /// log. A server that exits first (its address taken) fails the start
     /// with the log's last lines, which hold the bind error.
+    ///
+    /// Needs a `leep-server` as new as this soak (`--bin-dir` from the same
+    /// tree or later): an older one logs those lines under `leep_server`,
+    /// which the `warn` filter hides, so its start times out here.
     async fn wait_listening(&self, child: &mut Child, from: u64) -> Result<(u16, u16)> {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
+            // Exit first, then read: a server that logged its lines and
+            // exited is still seen to have logged them.
             let exited = child.try_wait()?;
-            let bytes = tokio::fs::read(&self.cfg.log).await.unwrap_or_default();
-            let new = String::from_utf8_lossy(bytes.get(from as usize..).unwrap_or_default());
+            let new = read_after(&self.cfg.log, from).await;
+            let new = String::from_utf8_lossy(&new);
+            // Whole lines only: `addr=127.0.0.1:12` may be the start of
+            // port 12345.
+            let whole = &new[..new.rfind('\n').map_or(0, |i| i + 1)];
             let port_of = |what: &str| {
-                new.lines()
+                whole
+                    .lines()
                     .filter(|l| l.contains(what))
                     .find_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix("addr=")))
                     .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
@@ -247,7 +257,8 @@ impl Server {
                 let lines: Vec<&str> = new.lines().collect();
                 let tail = lines[lines.len().saturating_sub(20)..].join("\n");
                 bail!(
-                    "leep-server did not say where it listens ({}); {}:\n{tail}",
+                    "leep-server did not say where it listens ({}; a leep-server older \
+                     than this soak never does at warn); {}:\n{tail}",
                     exited.map_or("60s".to_string(), |s| format!("exited: {s}")),
                     self.cfg.log.display()
                 );
@@ -1046,6 +1057,19 @@ pub async fn final_verify(
                 .collect::<String>()
         ),
     );
+}
+
+/// What the log at `path` holds past byte `from`: this start's lines, not
+/// those of every earlier start of a long run.
+async fn read_after(path: &Path, from: u64) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut bytes = Vec::new();
+    if let Ok(mut f) = tokio::fs::File::open(path).await {
+        if f.seek(std::io::SeekFrom::Start(from)).await.is_ok() {
+            let _ = f.read_to_end(&mut bytes).await;
+        }
+    }
+    bytes
 }
 
 #[cfg(test)]

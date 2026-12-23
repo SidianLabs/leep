@@ -131,13 +131,118 @@ fn servers_listen_where_their_own_log_says() {
     let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let taken = foreign.local_addr().unwrap().port();
     foreign_health(foreign);
-    let mut ports = vec![free_port(), taken];
+    // The taken port first, then free ones: one of those can be taken
+    // meanwhile too, and is then skipped like the first.
+    let mut offered = 0;
     let s = Server::start_advertised_from(
         &stores,
         d.path(),
-        || ports.pop().unwrap(),
+        || {
+            offered += 1;
+            if offered == 1 {
+                taken
+            } else {
+                free_port()
+            }
+        },
         |port| vec!["--advertise-url".into(), format!("http://127.0.0.1:{port}")],
     );
-    assert!(ports.is_empty(), "the taken port was not tried");
+    assert!(offered >= 2, "the taken port was not skipped");
     assert_ne!(s.addr.port(), taken);
+}
+
+/// A listening line is read only once its line break is written: the
+/// start of `addr=127.0.0.1:12345` must not be taken for port 12.
+#[test]
+fn a_listening_line_counts_only_when_whole() {
+    let line = "2026-12-23T10:00:00Z  INFO leep_server::listening: leep-server listening addr=127.0.0.1:12345";
+    let cut = &line[..line.len() - 3];
+    assert_eq!(listening_addr(cut.as_bytes(), LISTENING), None);
+    assert_eq!(listening_addr(line.as_bytes(), LISTENING), None);
+    assert_eq!(
+        listening_addr(format!("{line}\n").as_bytes(), LISTENING),
+        Some("127.0.0.1:12345".parse().unwrap())
+    );
+    let other = "x WARN leep_server: something else\n";
+    assert_eq!(
+        listening_addr(format!("{other}{line}\n{cut}").as_bytes(), LISTENING),
+        Some("127.0.0.1:12345".parse().unwrap())
+    );
+}
+
+/// A port from `free_port` can be taken before what it is meant for binds
+/// it, so a server is started on port 0 instead ([`Server::start`],
+/// `--metrics-listen 127.0.0.1:0`). Only the places named here keep it on
+/// purpose; a new one fails this test.
+#[test]
+fn only_the_named_places_pick_a_port_with_free_port() {
+    // (file under tests/, enclosing function): why it stays.
+    const KEPT: &[(&str, &str)] = &[
+        // A server that must refuse to start; a taken port fails the test
+        // on a bind error, never passes it.
+        (
+            "e2e.rs",
+            "land_coordination_checks_the_advertise_url_at_startup",
+        ),
+        // leep-git mirror's own listener: not a Leep server, and it does
+        // not log the address it bound.
+        ("mirror.rs", "start_env"),
+    ];
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut todo = vec![dir.clone()];
+    let mut found = Vec::new();
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                todo.push(p);
+                continue;
+            }
+            let rel = p
+                .strip_prefix(&dir)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            // The helper itself, and this file's tests of it.
+            if p.extension().is_none_or(|x| x != "rs")
+                || rel.starts_with("common/")
+                || rel == "harness.rs"
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            let mut func = String::new();
+            for (n, line) in text.lines().enumerate() {
+                if let Some(rest) = line.trim_start().split("fn ").nth(1).filter(|_| {
+                    let t = line.trim_start();
+                    t.starts_with("fn ")
+                        || t.starts_with("pub fn ")
+                        || t.starts_with("pub(crate) fn ")
+                }) {
+                    func = rest.split(['(', '<']).next().unwrap_or("").to_string();
+                }
+                if line.contains("free_port()") {
+                    found.push((rel.clone(), func.clone(), n + 1));
+                }
+            }
+        }
+    }
+    let new: Vec<String> = found
+        .iter()
+        .filter(|(f, func, _)| !KEPT.contains(&(f.as_str(), func.as_str())))
+        .map(|(f, func, n)| format!("tests/{f}:{n} (in fn {func})"))
+        .collect();
+    assert!(
+        new.is_empty(),
+        "free_port() for a port something then binds: start on port 0 and read \
+         the address the server logs (Server::start, metrics_addr), or name the \
+         place in KEPT with why:\n{}",
+        new.join("\n")
+    );
+    for (f, func) in KEPT {
+        assert!(
+            found.iter().any(|(g, h, _)| g == f && h == func),
+            "KEPT names tests/{f} fn {func}, which no longer uses free_port()"
+        );
+    }
 }
