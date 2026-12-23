@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::common::{assert_ok, bin, free_port, stderr, stdout, write, Client, Server, Stores};
+use crate::common::{assert_ok, bin, stderr, stdout, write, Client, Server, Stores};
 
 /// How many times a check that waits on the server (a notice, an ended
 /// session) asks again, and how long it sleeps between asks. Generous, so
@@ -688,7 +688,7 @@ pub fn run(stores: &Stores, root: &Path, n: &Narrator) -> Report {
     )
     .unwrap();
     let server = Server::start_with(
-        free_port(),
+        0,
         stores,
         root,
         &[

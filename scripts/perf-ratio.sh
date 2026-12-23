@@ -85,17 +85,33 @@ run() {
   db=leep_perf_${name}_$$
   psql -q "$pg" -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" -c "CREATE DATABASE $db" >/dev/null
   local url=$base_url/$db
-  port=$((port + 2))
-  local api=http://127.0.0.1:$port metrics=http://127.0.0.1:$((port + 1))
-  RUST_LOG=warn "${server_cpus[@]}" "$bin/leep-server" --listen "127.0.0.1:$port" \
-    --metrics-listen "127.0.0.1:$((port + 1))" --meta "$url" --blobs "file://$dir/blobs" \
-    --meta-pool-size "$POOL" >"$dir/server.log" 2>&1 &
-  server_pid=$!
-  for _ in $(seq 1 100); do
-    curl -sf "$api/v1/health" >/dev/null 2>&1 && break
-    sleep 0.2
+  # Ports this script picks, so that a base server of any age works (one
+  # older than the listening lines' log target says nothing at warn). The
+  # start is ours only once our pid owns both sockets: a port taken
+  # meanwhile makes our server exit on the bind error, and the bench would
+  # otherwise drive whatever answers there; then the next ports are tried.
+  local api="" metrics="" started=""
+  for _ in $(seq 1 10); do
+    port=$((port + 2))
+    port_free "$port" && port_free $((port + 1)) || continue
+    RUST_LOG=warn "${server_cpus[@]}" "$bin/leep-server" --listen "127.0.0.1:$port" \
+      --metrics-listen "127.0.0.1:$((port + 1))" --meta "$url" --blobs "file://$dir/blobs" \
+      --meta-pool-size "$POOL" >"$dir/server.log" 2>&1 &
+    server_pid=$!
+    if wait_own "$server_pid" "$port" $((port + 1)); then
+      started=1
+      break
+    fi
+    # A server that lost its port exits on its own; give it the time to
+    # say why before stopping it.
+    for _ in $(seq 1 25); do kill -0 "$server_pid" 2>/dev/null || break; sleep 0.2; done
+    kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; server_pid=""
+    grep -q "Address already in use" "$dir/server.log" ||
+      { cat "$dir/server.log" >&2; die "$name: server did not start"; }
+    echo "   $name: port $port or $((port + 1)) was taken; trying the next ones"
   done
-  curl -sf "$api/v1/health" >/dev/null || { cat "$dir/server.log" >&2; die "$name: server did not start"; }
+  [ -n "$started" ] || die "$name: no free ports in 10 tries"
+  api=http://127.0.0.1:$port metrics=http://127.0.0.1:$((port + 1))
   echo "== $name ($bin): land bench, $LAND_AGENTS agents for ${LAND_SECONDS}s"
   local cpu0 tx0
   cpu0=$(server_cpu_ticks) tx0=$(db_commits "$db")
@@ -112,6 +128,30 @@ run() {
     --json "$dir/swarm.json" >"$dir/swarm.txt"
   kill "$server_pid"; wait "$server_pid" 2>/dev/null || true; server_pid=""
   psql -q "$pg" -c "DROP DATABASE IF EXISTS $db WITH (FORCE)" >/dev/null; db=""
+}
+
+# Whether nothing listens on 127.0.0.1:$1 yet.
+port_free() {
+  ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+# Wait until the server `pid` answers /v1/health on 127.0.0.1:$2 and, where
+# ss shows owners (Linux), owns the sockets on ports $2 and $3. Fails if it
+# exits first, or does not answer within 20 s.
+wait_own() {
+  local pid=$1 api=$2 metrics=$3
+  for _ in $(seq 1 100); do
+    kill -0 "$pid" 2>/dev/null || return 1
+    curl -sf "http://127.0.0.1:$api/v1/health" >/dev/null 2>&1 && break
+    sleep 0.2
+  done
+  kill -0 "$pid" 2>/dev/null && curl -sf "http://127.0.0.1:$api/v1/health" >/dev/null 2>&1 || return 1
+  if command -v ss >/dev/null && ss -ltnpH 2>/dev/null | grep -q "pid="; then
+    local p
+    for p in "$api" "$metrics"; do
+      ss -ltnpH "sport = :$p" 2>/dev/null | grep -q "pid=$pid," || return 1
+    done
+  fi
 }
 
 # User plus system CPU ticks of the running server, 0 where /proc is absent.

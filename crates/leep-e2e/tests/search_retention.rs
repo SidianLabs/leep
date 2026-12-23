@@ -155,12 +155,11 @@ fn servers_retire_rows_no_head_holds_and_keep_the_heads() {
     assert_ok(&server_cmd(&stores, &["migrate"]), "leep-server migrate");
     let mut servers = Vec::new();
     for _ in 0..2 {
-        let metrics_port = free_port();
-        let listen = format!("127.0.0.1:{metrics_port}");
         let mut flags = FLAGS.to_vec();
-        flags.extend(["--metrics-listen", &listen]);
-        let s = Server::start_with(free_port(), &stores, work, &flags);
-        servers.push((s, listen.parse::<SocketAddr>().unwrap()));
+        flags.extend(["--metrics-listen", "127.0.0.1:0"]);
+        let s = Server::start_with(0, &stores, work, &flags);
+        let metrics = s.metrics_addr.unwrap();
+        servers.push((s, metrics));
     }
     let addr = servers[0].0.addr;
     let mut body = String::new();
@@ -264,18 +263,23 @@ fn old_revisions_search_right_after_filters_expire() {
     ];
     let mut servers = Vec::new();
     for indexing in ["lease", "off"] {
-        let port = free_port();
-        let url = format!("http://127.0.0.1:{port}");
-        let metrics_port = free_port();
-        let listen = format!("127.0.0.1:{metrics_port}");
-        let mut flags = FLAGS.to_vec();
-        flags.extend(segments);
-        flags.extend(["--metrics-listen", &listen, "--indexing", indexing]);
-        if indexing == "lease" {
-            flags.extend(["--advertise-url", &url]);
-        }
-        let s = Server::start_with(port, &stores, work, &flags);
-        servers.push((s, listen.parse::<SocketAddr>().unwrap()));
+        let flags = |port: u16| {
+            let mut flags: Vec<String> = FLAGS
+                .iter()
+                .chain(segments.iter())
+                .map(|f| f.to_string())
+                .collect();
+            flags.extend(
+                ["--metrics-listen", "127.0.0.1:0", "--indexing", indexing].map(String::from),
+            );
+            if indexing == "lease" {
+                flags.extend(["--advertise-url".into(), format!("http://127.0.0.1:{port}")]);
+            }
+            flags
+        };
+        let s = Server::start_advertised(&stores, work, flags);
+        let metrics = s.metrics_addr.unwrap();
+        servers.push((s, metrics));
     }
     let (indexer, query) = (servers[0].0.addr, servers[1].0.addr);
     let log = || servers[0].0.log_text() + &servers[1].0.log_text();

@@ -3120,12 +3120,15 @@ async fn run() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("binding {}", args.listen))?;
-    tracing::info!(addr = %listener.local_addr()?, "leep-server listening");
+    // Its own target, so a test harness can show just this line, and read
+    // the address a server told to listen on port 0 got. Under
+    // `leep_server`, so a `leep_server=info` filter still shows it.
+    tracing::info!(target: "leep_server::listening", addr = %listener.local_addr()?, "leep-server listening");
     if let (Some(addr), Some(metrics_app)) = (args.metrics_listen, metrics_app) {
         let l = tokio::net::TcpListener::bind(addr)
             .await
             .with_context(|| format!("binding metrics {addr}"))?;
-        tracing::info!(addr = %l.local_addr()?, "metrics listening on /metrics");
+        tracing::info!(target: "leep_server::listening", addr = %l.local_addr()?, "metrics listening on /metrics");
         tokio::spawn(async move {
             if let Err(e) = leep_server::serve(l, metrics_app, std::future::pending()).await {
                 tracing::error!(error = %e, "metrics listener stopped");
