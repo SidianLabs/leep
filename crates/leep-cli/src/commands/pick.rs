@@ -331,6 +331,8 @@ fn picked_line(
 }
 
 fn abort_pick(ctx: &mut Ctx, revert: bool) -> Result<i32> {
+    // A restack's stop is a pick too; giving it up is `leep restack --abort`.
+    ctx.refuse_restacking()?;
     let what = if revert { "revert" } else { "cherry-pick" };
     match ctx.wc.state.pick_in_progress.clone() {
         Some(p) if p.revert == revert => abort(ctx, what, &p.added),

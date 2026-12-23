@@ -331,19 +331,21 @@ fn an_undo_of_the_squashed_branch_is_kept_or_stopped() {
     exits(&squash(&w, &b, &[]), 5, "leep merge main first");
 
     // Without it, both commands stop before anything changes, name the
-    // paths and give the commits to cherry-pick.
+    // paths and give the restack that copies B's own commits.
     drop(w);
     let (w, b) = stacked(Case::Undoes, false);
     let before = w.head(&b, "@");
     let err = exits(&merge(&w, &b, &[]), 5, "already holds review/b");
     assert!(err.contains("a.txt, f.txt"), "{err}");
-    assert!(err.contains("leep switch -c review/b-2 main\n"), "{err}");
-    assert_eq!(err.matches("leep cherry-pick ").count(), 3, "{err}");
+    assert!(
+        err.contains("leep restack --onto main --as review/b-2\n"),
+        "{err}"
+    );
+    assert!(err.contains("review/b's 3 commits after"), "{err}");
     assert_eq!(w.head(&b, "@"), before);
     assert!(w.ok(&b, &["status"]).contains("nothing to commit"));
     // The way out it gives, run as printed, keeps the undo.
     assert_ok(&sh(&w, &b, &way_out(&err)), "the printed way out");
-    w.ok(&b, &["land", "--ref", "review/b-2"]);
     w.ok(
         &b,
         &["land", "--squash", "--exact", "--ref", "main", "-m", "B"],
@@ -415,7 +417,7 @@ fn an_empty_commit_on_the_branch_is_the_one_held() {
     w.ok(&a, &["land", "--squash", "--ref", "main", "-m", "A squash"]);
     let err = exits(&merge(&w, &b, &[]), 5, &format!("up to {}", &empty[..12]));
     assert!(err.contains(": f.txt."), "{err}");
-    assert_eq!(err.matches("leep cherry-pick ").count(), 2, "{err}");
+    assert!(err.contains("review/b's 2 commits after"), "{err}");
 }
 
 #[test]
@@ -559,9 +561,12 @@ fn a_branch_holding_merges_gets_no_list_that_looks_complete() {
     w.commit(&b, "B2 undo a1");
     w.ok(&b, &["land", "--ref", "review/b"]);
     let err = exits(&merge(&w, &b, &[]), 5, "already holds review/b");
-    assert!(err.contains("holds merges since"), "{err}");
+    assert!(err.contains("restack leaves out its merges ("), "{err}");
     assert!(err.contains(&merged[..12]), "{err}");
-    assert!(!err.contains("leep cherry-pick"), "{err}");
+    assert!(
+        err.contains("leep restack --onto main --as review/b-2\n"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -572,7 +577,7 @@ fn the_printed_way_out_runs_in_sh_for_an_id_and_an_odd_name() {
     let head = w.head(&b, "main");
     let err = exits(&merge_rev(&w, &b, &head), 5, "already holds review/b");
     assert!(
-        err.contains(&format!("leep switch -c review/b-2 {head}\n")),
+        err.contains(&format!("leep restack --onto {head} --as review/b-2\n")),
         "{err}"
     );
     assert_ok(&sh(&w, &b, &way_out(&err)), "the way out from an id");
@@ -587,7 +592,7 @@ fn the_printed_way_out_runs_in_sh_for_an_id_and_an_odd_name() {
     w.ok(&taken, &["land", "--ref", &format!("{name}-2")]);
     let err = exits(&merge(&w, &b, &[]), 5, "already holds review/b&c;$x(y)");
     assert!(
-        err.contains("leep switch -c 'review/b&c;$x(y)-3' main\n"),
+        err.contains("leep restack --onto main --as 'review/b&c;$x(y)-3'\n"),
         "{err}"
     );
     assert_ok(&sh(&w, &b, &way_out(&err)), "the way out for an odd name");
@@ -799,7 +804,7 @@ fn random_stacks_lose_nothing_the_check_could_see() {
     fs::write(root.join("f.txt"), body).unwrap();
     w.commit(&root, "base");
     w.ok(&root, &["land"]);
-    let (mut passed, mut stopped, mut conflicts) = (0, 0, 0);
+    let (mut passed, mut stopped, mut conflicts, mut restacks) = (0, 0, 0, 0);
     let (mut unseen, mut unjudged) = (Vec::new(), Vec::new());
     // `LEEP_E2E_STACKED_SEED` runs that one seed, to look at a failure.
     let seeds: Vec<u64> = match std::env::var("LEEP_E2E_STACKED_SEED") {
@@ -824,6 +829,9 @@ fn random_stacks_lose_nothing_the_check_could_see() {
             w.commit(&a, &format!("A{k}"));
         }
         w.ok(&a, &["land", "--ref", &ra]);
+        // The lower ref's commit B starts on: what `--after` names when
+        // main shows nothing of it.
+        let held = w.head(&a, "@");
         let rb = format!("rb{seed}");
         w.ok(&b, &["switch", &ra]);
         w.ok(&b, &["switch", "-c", &rb]);
@@ -858,6 +866,8 @@ fn random_stacks_lose_nothing_the_check_could_see() {
                 break;
             }
         }
+        restacks +=
+            restack_matches_the_picks(&w, seed, &rb, &t, &held, moved_on, &own, picked, &check);
         let out = w.run(&b, &["merge", &t]);
         let err = stderr(&out);
         match out.status.code() {
@@ -920,7 +930,7 @@ fn random_stacks_lose_nothing_the_check_could_see() {
         "random stacks: {cases} cases, {passed} merged, {stopped} stopped (each held to a \
          loss, except {} where B's own commits did not apply or no path was named: \
          {unjudged:?}), {conflicts} conflicted; lost without a conflict where no tree was \
-         equal: {} {unseen:?}",
+         equal: {} {unseen:?}; restacked as the picks give: {restacks}",
         unjudged.len(),
         unseen.len()
     );
@@ -928,6 +938,74 @@ fn random_stacks_lose_nothing_the_check_could_see() {
         passed > 0 && stopped > 0,
         "the seeds must give a merge and a stop"
     );
+}
+
+/// `leep restack` of `rb` onto `t`, in a copy of its own: it must make what
+/// cherry-picking B's own commits makes (`check`), or stop on a conflict
+/// where those picks conflict, and then `--abort` must put B back. Where
+/// main shows nothing of the lower ref (`moved_on`), `--after` names the
+/// commit B started on. 1 when it restacked.
+#[allow(clippy::too_many_arguments)]
+fn restack_matches_the_picks(
+    w: &World,
+    seed: u64,
+    rb: &str,
+    t: &str,
+    held: &str,
+    moved_on: bool,
+    own: &[String],
+    picked: bool,
+    check: &Path,
+) -> u32 {
+    let r = w.wc(&format!("r{seed}"));
+    w.ok(&r, &["switch", rb]);
+    let before = files(&r);
+    let name = format!("rs{seed}");
+    let mut args = vec!["restack", "--onto", t, "--as", &name];
+    if moved_on {
+        args.extend(["--after", held]);
+    }
+    let out = w.run(&r, &args);
+    let err = stderr(&out);
+    match out.status.code() {
+        Some(0) => {
+            assert!(
+                picked,
+                "seed {seed}: restacked where the picks conflict
+{err}"
+            );
+            assert_eq!(
+                files(&r),
+                files(check),
+                "seed {seed}: restack and picks differ
+{err}"
+            );
+            assert_eq!(w.head(&r, rb), w.head(check, rb), "seed {seed}: {rb} moved");
+            1
+        }
+        Some(5) => {
+            assert!(
+                !picked,
+                "seed {seed}: a restack stopped where the picks apply
+{err}"
+            );
+            w.ok(&r, &["restack", "--abort"]);
+            assert_eq!(files(&r), before, "seed {seed}: --abort left other files");
+            assert!(w.run(&r, &["log", "-n", "1", &name]).status.code() != Some(0));
+            0
+        }
+        // B's commits cancel out (a tree of B equals the squash's after
+        // them, or there are none): the picks change nothing either.
+        Some(6) => {
+            let diff = w.leep.json(check, &["diff", t, "@"]);
+            assert!(
+                own.is_empty() || diff["entries"].as_array().is_some_and(|e| e.is_empty()),
+                "seed {seed}: nothing restacked, but the picks change {diff}\n{err}"
+            );
+            0
+        }
+        other => panic!("seed {seed}: restack exited {other:?}\n{err}"),
+    }
 }
 
 /// The paths a stop names as lost: after "changed since in N paths: ".

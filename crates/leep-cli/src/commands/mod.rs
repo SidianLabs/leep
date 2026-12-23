@@ -29,6 +29,7 @@ pub mod rebase;
 pub mod reflog;
 pub mod reset;
 pub mod resolve;
+pub mod restack;
 pub mod restore;
 pub mod review;
 pub mod review_range;
@@ -71,6 +72,7 @@ impl Ctx {
     /// Refuse to start something new while a merge, cherry-pick or revert
     /// waits for its commit. Finishing or aborting it is the way out.
     pub fn refuse_in_progress(&self) -> Result<()> {
+        self.refuse_restacking()?;
         self.refuse_interrupted()?;
         let state = &self.wc.state;
         if let Some(m) = &state.merge_in_progress {
@@ -93,6 +95,25 @@ impl Ctx {
             )));
         }
         Ok(())
+    }
+
+    /// Refuse while a `leep restack` is stopped here: the base is one of its
+    /// copies, which no ref holds yet. Every command that moves the base,
+    /// lands, or starts another merge or pick calls this, the forced and
+    /// hard ones too; `leep commit` (the resolution) and `resolve` do not.
+    pub fn refuse_restacking(&self) -> Result<()> {
+        match &self.wc.state.restack {
+            Some(r) => Err(CliError::conflict(format!(
+                "a restack of {} as {} is stopped here, on copies no ref holds yet",
+                crate::fmt::one_line(&r.branch),
+                crate::fmt::one_line(&r.name)
+            ))
+            .with_hint(
+                "resolve any conflicts (`leep commit` records the resolution), then `leep \
+                 restack --continue`; or `leep restack --abort` to go back to where it began",
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Refuse to record or move history while a bisect has the working copy

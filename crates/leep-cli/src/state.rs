@@ -272,6 +272,50 @@ pub struct State {
     /// Newest first, for `leep branch --left`; at most [`MAX_LEFT_BEHIND`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_behind: Vec<LeftBehind>,
+    /// A `leep restack` stopped on a conflict, or about to publish its ref:
+    /// `--continue` and `--abort` read it, and other commands refuse while
+    /// it is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restack: Option<RestackState>,
+}
+
+/// See [`State::restack`]. An older leep that rewrites `state.json` drops
+/// it; the working copy's target then still names no ref the server takes
+/// ([`RestackState::stopped_target`]), so a plain land or sync from there
+/// fails instead of landing a part of the copies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestackState {
+    /// The stacked branch and its tip when the restack began.
+    pub branch: String,
+    pub branch_tip: ChangesetId,
+    /// What the copies go onto, as typed, and its head then.
+    pub target: String,
+    pub target_head: ChangesetId,
+    /// The ref the restack makes.
+    pub name: String,
+    /// Commits still to copy, oldest first; while stopped, the first is the
+    /// one whose conflict is being resolved.
+    pub left: Vec<ChangesetId>,
+    /// Copies made so far, oldest first: original and copy.
+    pub copied: Vec<(ChangesetId, ChangesetId)>,
+    /// Where the copies made so far end (`target_head` before the first).
+    pub onto: ChangesetId,
+    /// Lines saying what was left out, printed when it ends.
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// Set once every copy is made: the changeset `name` is created at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish: Option<ChangesetId>,
+}
+
+impl RestackState {
+    /// The working copy's target while a restack is stopped: not a valid
+    /// ref name (it holds `:`), so `land`, `sync` and `switch` of any leep,
+    /// including one that does not know restacks, are refused by the
+    /// server rather than moving a ref to a part of the copies.
+    pub fn stopped_target(&self) -> String {
+        format!("restack:{}", self.name)
+    }
 }
 
 /// The files an interrupted overlay was writing (`overlaying`).

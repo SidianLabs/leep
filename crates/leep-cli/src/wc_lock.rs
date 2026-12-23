@@ -163,6 +163,7 @@ pub fn mode(cmd: &Command) -> Option<(Mode, &'static str)> {
         Command::Reset(_) => (X, "reset"),
         Command::Merge(_) => (X, "merge"),
         Command::Rebase(_) => (X, "rebase"),
+        Command::Restack(_) => (X, "restack"),
         Command::CherryPick(_) => (X, "cherry-pick"),
         Command::Revert(_) => (X, "revert"),
         Command::Land(_) => (X, "land"),

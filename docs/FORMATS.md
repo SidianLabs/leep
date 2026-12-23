@@ -2498,3 +2498,27 @@ without it loads unchanged (`serde(default)`), and an older CLI ignores it.
 The extra is a forgeable hint: a server that carries review verdicts across
 the rebase compares content and never trusts the ids alone. No changeset,
 tree, hash or API shape changed.
+
+## Restack journal (optional client state field, no server change)
+
+While `leep restack` is stopped on a conflict, or between its last copy and
+the end of its run, `.leep/state.json` gains the optional `restack`:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `branch` | string | The stacked branch, and the working copy's target before the restack. |
+| `branch_tip` | changeset id | Its tip when the restack began; `--abort` goes back to it. |
+| `target` | string | What the copies go onto, as typed (`--onto`, default `main`). |
+| `target_head` | changeset id | Its head then: the first copy's parent. |
+| `name` | string | The ref the restack makes. |
+| `left` | array of changeset ids | Commits still to copy, oldest first; while stopped, the first is the one whose conflict is being resolved. |
+| `copied` | array of [original, copy] pairs | Copies made so far, oldest first. |
+| `onto` | changeset id | Where the copies so far end. |
+| `notes` | array of strings, optional | What was left out, printed at the end. |
+| `publish` | changeset id, optional | Set once every copy is made: where `name` is created. |
+
+While it is set, commands that move the base, land, or start a merge or
+pick refuse. While stopped, the working copy's target in
+`.leep/config.json` is `restack:NAME`, not a valid ref name, so a leep
+from before the field, which drops it when it rewrites the file, cannot
+land or sync from there. Nothing is sent to the server.

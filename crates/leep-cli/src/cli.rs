@@ -13,8 +13,8 @@ use crate::client::Client;
 use crate::commands::{
     agent, amend, apply, auth, bisect, branch, cache as cache_cmd, checkout, checks, clone, commit,
     completions, config, context, diff, env, history, init, keygen, land, merge, note, pick,
-    rebase, reflog, reset, resolve, restore, review, search, session, squash, stash, status,
-    upgrade, watch, Ctx, Remote,
+    rebase, reflog, reset, resolve, restack, restore, review, search, session, squash, stash,
+    status, upgrade, watch, Ctx, Remote,
 };
 use crate::error::{CliError, ErrorKind, Result};
 use crate::help;
@@ -112,6 +112,9 @@ pub enum Command {
     Merge(merge::MergeArgs),
     /// Move local commits onto another revision.
     Rebase(rebase::RebaseArgs),
+    /// Copy a stacked branch's own commits onto the target as a new ref.
+    #[command(after_help = help::RESTACK)]
+    Restack(restack::RestackArgs),
     /// Copy one changeset onto the working copy's base.
     CherryPick(pick::CherryPickArgs),
     /// Undo one changeset with a new local commit.
@@ -839,6 +842,7 @@ fn run_with(
         | Command::Land(_)
         | Command::Merge(_)
         | Command::Rebase(_)
+        | Command::Restack(_)
         | Command::CherryPick(_)
         | Command::Revert(_)
         | Command::Sync(_) => ctx.refuse_bisecting()?,
@@ -870,6 +874,7 @@ fn run_with(
         Command::Reset(a) => reset::run(&mut ctx, a),
         Command::Merge(a) => merge::run(&mut ctx, a),
         Command::Rebase(a) => rebase::run(&mut ctx, a),
+        Command::Restack(a) => restack::run(&mut ctx, a),
         Command::CherryPick(a) => pick::cherry_pick(&mut ctx, a),
         Command::Revert(a) => pick::revert(&mut ctx, a),
         Command::Land(a) => {
