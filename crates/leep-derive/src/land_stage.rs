@@ -188,6 +188,7 @@ fn immutable_kind(kind: &str) -> bool {
         || kind == Generation::NAME
         || kind == REBASED_ORIGIN_KIND
         || kind == SQUASH_OF_KIND
+        || kind == leep_core::squash_of::SQUASH_LOOKS_KIND
 }
 
 fn no_refs() -> Error {

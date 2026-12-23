@@ -9,7 +9,13 @@
   (628e5920) until this fix; before 628e5920 every such pick was left
   out, squash or not. The check now reads the squash's `squash-of-v1`
   row, and the rows of squashes inside it, so the pick lands or
-  conflicts. Where a row
-  cannot be read, or a changeset it names was swept, the pick replays.
-  A squash made by a server older than ADR 0129 has no row and is still
-  not seen.
+  conflicts. Where a row cannot be read, the pick replays. A squash made
+  by a server older than ADR 0129 has no row and is still not seen.
+- **Added.** A squash stores the author, time and message hash of each
+  changeset it holds, in a new `squash-looks-v1` row written with it
+  (ADR 0138), so a land still compares them once the review ref's
+  commits are swept, and neither loses the change nor brings back one
+  the target reverted. `leep-server index-squash-holds` writes the row
+  for older squashes whose held commits are all still stored; a land
+  through a squash without one replays a pick it cannot judge. `verify`
+  checks the rows.

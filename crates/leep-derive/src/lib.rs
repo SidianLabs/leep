@@ -68,6 +68,8 @@ mod signatures;
 mod squash_bases_tests;
 #[cfg(test)]
 mod squash_held_tests;
+#[cfg(test)]
+mod squash_looks_tests;
 mod squash_of;
 #[cfg(test)]
 mod squash_of_tests;

@@ -95,6 +95,58 @@ impl SquashHeld {
     }
 }
 
+/// Derived-data kind holding one [`SquashLooks`] per squash id, written
+/// in the same store write as its `squash-of-v1` row and never replaced
+/// (ADR 0138). It lets a land compare what a squash holds after those
+/// changesets were swept.
+pub const SQUASH_LOOKS_KIND: &str = "squash-looks-v1";
+
+/// The [`changeset_look`] of each changeset a squash's [`SquashOf`] row
+/// holds, in the row's order. Persisted with postcard (field order is part
+/// of the format, see FORMATS.md); each look is 8 bytes as written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SquashLooks {
+    pub looks: Vec<[u8; 8]>,
+}
+
+impl SquashLooks {
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_stdvec(self).expect("squash-looks encoding cannot fail")
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Ok(postcard::from_bytes(bytes)?)
+    }
+
+    /// The looks paired with `row`'s holds, or `None` when the counts
+    /// differ: such a row is damaged.
+    pub fn of<'a>(
+        &'a self,
+        row: &'a SquashOf,
+    ) -> Option<impl Iterator<Item = (ChangesetId, u64)> + 'a> {
+        (self.looks.len() == row.holds.len()).then(|| {
+            row.holds
+                .iter()
+                .copied()
+                .zip(self.looks.iter().map(|l| u64::from_le_bytes(*l)))
+        })
+    }
+}
+
+/// A changeset's author, timestamp and message, hashed: every server copy
+/// keeps its original's three, so equal looks mark a possible copy. A
+/// blake3 hash of their postcard encoding, cut to 8 bytes, so it is the
+/// same on every build and may be stored. Two that differ but collide
+/// count as alike, which a land treats as the safe side.
+pub fn changeset_look(author: &str, timestamp: i64, message: &str) -> u64 {
+    let bytes =
+        postcard::to_stdvec(&(author, timestamp, message)).expect("look encoding cannot fail");
+    let h = crate::Hash::of_object("changeset-look", &bytes);
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&h.0[..8]);
+    u64::from_le_bytes(first)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +191,27 @@ mod tests {
         assert_eq!(bytes, want);
         assert_eq!(SquashOf::decode(&bytes).unwrap(), row);
         assert!(SquashOf::decode(&bytes[..40]).is_err());
+    }
+
+    /// The bytes and the hash are the format: a change here orphans every
+    /// stored row.
+    #[test]
+    fn looks_are_fixed() {
+        let row = SquashLooks {
+            looks: vec![[1; 8], [2; 8]],
+        };
+        let bytes = row.encode();
+        let mut want = vec![2u8];
+        want.extend([1u8; 8]);
+        want.extend([2u8; 8]);
+        assert_eq!(bytes, want);
+        assert_eq!(SquashLooks::decode(&bytes).unwrap(), row);
+        assert!(SquashLooks::decode(&bytes[..12]).is_err());
+        assert_eq!(changeset_look("a", 1, "m"), 18_193_449_295_993_426_263);
+        let of = SquashOf {
+            tip: ChangesetId(Hash([1; 32])),
+            holds: vec![ChangesetId(Hash([1; 32]))],
+        };
+        assert!(row.of(&of).is_none());
     }
 }

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use leep_core::api::{LandResponse, RebaseResponse};
-use leep_core::squash_of::{SquashOf, SQUASH_OF_KIND};
+use leep_core::squash_of::{SquashLooks, SquashOf, SQUASH_LOOKS_KIND, SQUASH_OF_KIND};
 use leep_core::{Changeset, ChangesetId, FileChange};
 
 use crate::land_parent_scan::Holds;
@@ -21,6 +21,29 @@ async fn pick(r: &Repo, cs: ChangesetId, onto: ChangesetId) -> ChangesetId {
         RebaseResponse::Rebased { id } => id,
         other => panic!("expected a copy: {other:?}"),
     }
+}
+
+/// Sweep `id` with its rows, as after its review ref was deleted.
+async fn sweep(r: &Repo, id: ChangesetId) {
+    r.meta()
+        .delete_changesets(
+            &[id],
+            &[
+                crate::REBASED_ORIGIN_KIND,
+                SQUASH_OF_KIND,
+                SQUASH_LOOKS_KIND,
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+/// Drop the looks row of squash `s`, as for a squash made before ADR 0138.
+async fn drop_looks(r: &Repo, s: ChangesetId) {
+    r.meta()
+        .delete_derived_keys(&[SQUASH_LOOKS_KIND], &[s.0])
+        .await
+        .unwrap();
 }
 
 /// A changeset on `parent` with the tree of `tip`, as `leep land --squash`
@@ -73,8 +96,16 @@ enum Held {
     NoRow,
     /// A squash of `p` whose row does not decode.
     DamagedRow,
-    /// A squash of `p`, `p` then swept with its row.
+    /// A squash of `p`, `p` then swept with its row: its look is in the
+    /// squash's looks row.
     Swept,
+    /// As `Swept`, the squash made before ADR 0138: no looks row.
+    SweptNoLooks,
+    /// A squash of `p` whose looks row does not decode: `p` is read.
+    DamagedLooks,
+    /// A squash of a squash of `p`, made after `p` was swept: the outer
+    /// squash takes `p`'s look from the inner one's looks row.
+    InnerSwept,
     /// A squash of a review ref that took a squash of `p` and went on: its
     /// row lists `p` with the inner squash.
     TwoLevels,
@@ -120,13 +151,30 @@ async fn land_branch(held: Held) -> (Holds, Option<String>) {
                 .unwrap();
             s
         }
-        Held::Swept => {
+        Held::Swept | Held::SweptNoLooks => {
+            let s = squash(&r, b0, p, "squash of p").await;
+            if let Held::SweptNoLooks = held {
+                drop_looks(&r, s).await;
+            }
+            sweep(&r, p).await;
+            s
+        }
+        Held::DamagedLooks => {
             let s = squash(&r, b0, p, "squash of p").await;
             r.meta()
-                .delete_changesets(&[p], &[crate::REBASED_ORIGIN_KIND])
+                .put_derived(SQUASH_LOOKS_KIND, &s.0, Bytes::from_static(b"\x05"))
                 .await
                 .unwrap();
             s
+        }
+        Held::InnerSwept => {
+            let s1 = squash(&r, b0, p, "squash of p").await;
+            sweep(&r, p).await;
+            let u = commit(&r, &[s1], &[("u", Some("u\n"))], "u").await;
+            let s2 = squash(&r, b0, u, "squash of u").await;
+            let row = r.squash_of(s2).await.unwrap().unwrap();
+            assert!(r.squash_looks(s2, &row).await.unwrap().is_some());
+            s2
         }
         Held::TwoLevels | Held::TwoLevelsUnlisted => {
             let s1 = squash(&r, b0, p, "squash of p").await;
@@ -157,7 +205,13 @@ async fn land_branch(held: Held) -> (Holds, Option<String>) {
     // A cold repo: the walk reads what the store holds.
     let cold = Repo::new(r.blobs().clone(), r.meta().clone());
     let holds = cold
-        .parent_holds(o, rv, Some(b0), &mut HashMap::new(), &mut HashMap::new())
+        .parent_holds(
+            o,
+            rv,
+            Some(b0),
+            &mut HashMap::new(),
+            &mut Default::default(),
+        )
         .await
         .unwrap();
     let got = match cold.land(m, "main").await.unwrap() {
@@ -172,8 +226,11 @@ async fn a_pick_again_over_a_squash_holding_the_change_lands() {
     for held in [
         Held::Plain,
         Held::Squash,
+        Held::Swept,
+        Held::DamagedLooks,
         Held::TwoLevels,
         Held::TwoLevelsUnlisted,
+        Held::InnerSwept,
     ] {
         assert_eq!(
             land_branch(held).await,
@@ -183,11 +240,11 @@ async fn a_pick_again_over_a_squash_holding_the_change_lands() {
     }
 }
 
-/// A damaged row, or a changeset the squash names that is not stored,
-/// leaves it unknown: the pick replays, and lands.
+/// A damaged row, or a changeset the squash names that is neither stored
+/// nor in a looks row, leaves it unknown: the pick replays, and lands.
 #[tokio::test]
 async fn a_squash_that_cannot_be_read_replays_the_pick() {
-    for held in [Held::DamagedRow, Held::Swept] {
+    for held in [Held::DamagedRow, Held::SweptNoLooks] {
         assert_eq!(
             land_branch(held).await,
             (Holds::Unknown, Some(A.into())),
@@ -211,31 +268,103 @@ async fn a_squash_without_a_row_is_not_seen() {
 
 /// A squash that holds other changes only does not stop the skip: a pick
 /// of `o` onto it, `o`'s change being one main has and reverted, is left
-/// out as before.
+/// out as before, also once what the squash holds is swept (a review ref
+/// deleted after it landed). Without its looks row, as for a squash made
+/// before ADR 0138, the swept changeset cannot be compared: the pick
+/// replays and brings the reverted change back.
 #[tokio::test]
 async fn a_squash_of_other_changes_does_not_hold_the_change() {
-    let r = repo();
-    let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
-    r.land(base, "main").await.unwrap();
-    let x = commit(&r, &[base], &[("f", Some(A))], "x").await;
-    let o = match r.land(x, "main").await.unwrap() {
-        LandResponse::Landed { landed, .. } => landed,
-        other => panic!("{other:?}"),
-    };
-    let undo = commit(&r, &[o], &[("f", Some(ONE))], "revert o").await;
-    r.land(undo, "main").await.unwrap();
-    let b0 = commit(&r, &[base], &[("b", Some("b\n"))], "branch").await;
-    let q = commit(&r, &[b0], &[("q", Some("q\n"))], "q").await;
-    let s = squash(&r, b0, q, "squash of q").await;
-    let m = pick(&r, o, s).await;
-    let holds = r
-        .parent_holds(o, s, Some(b0), &mut HashMap::new(), &mut HashMap::new())
-        .await
-        .unwrap();
-    assert_eq!(holds, Holds::No);
-    let got = match r.land(m, "main").await.unwrap() {
-        LandResponse::Landed { landed, .. } => landed,
-        other => panic!("{other:?}"),
-    };
-    assert_eq!(text(&r, got, "f").await.as_deref(), Some(ONE));
+    for (swept, looks, want) in [
+        (false, true, (Holds::No, ONE)),
+        (true, true, (Holds::No, ONE)),
+        (true, false, (Holds::Unknown, A)),
+    ] {
+        let r = repo();
+        let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
+        r.land(base, "main").await.unwrap();
+        let x = commit(&r, &[base], &[("f", Some(A))], "x").await;
+        let o = match r.land(x, "main").await.unwrap() {
+            LandResponse::Landed { landed, .. } => landed,
+            other => panic!("{other:?}"),
+        };
+        let undo = commit(&r, &[o], &[("f", Some(ONE))], "revert o").await;
+        r.land(undo, "main").await.unwrap();
+        let b0 = commit(&r, &[base], &[("b", Some("b\n"))], "branch").await;
+        let q = commit(&r, &[b0], &[("q", Some("q\n"))], "q").await;
+        let s = squash(&r, b0, q, "squash of q").await;
+        if !looks {
+            drop_looks(&r, s).await;
+        }
+        if swept {
+            sweep(&r, q).await;
+        }
+        let m = pick(&r, o, s).await;
+        let cold = Repo::new(r.blobs().clone(), r.meta().clone());
+        let holds = cold
+            .parent_holds(o, s, Some(b0), &mut HashMap::new(), &mut Default::default())
+            .await
+            .unwrap();
+        let got = match cold.land(m, "main").await.unwrap() {
+            LandResponse::Landed { landed, .. } => landed,
+            other => panic!("{other:?}"),
+        };
+        let f = text(&cold, got, "f").await.unwrap();
+        assert_eq!((holds, f.as_str()), want, "swept {swept}, looks {looks}");
+    }
+}
+
+/// Past [`HELD_SCAN`] held changesets the answer is unknown, at it the
+/// walk still answers. The rows are written by hand: no claim holds that
+/// many, and the ids name nothing stored, so their looks rows answer.
+#[tokio::test]
+async fn past_the_held_cap_the_answer_is_unknown() {
+    use crate::land_parent_scan::HELD_SCAN;
+    use leep_core::squash_of::MAX_SQUASH_HOLDS;
+    for (total, want) in [(HELD_SCAN, Holds::No), (HELD_SCAN + 1, Holds::Unknown)] {
+        let r = repo();
+        let base = commit(&r, &[], &[("f", Some(ONE))], "base").await;
+        let x = commit(&r, &[base], &[("f", Some(A))], "x").await;
+        // A line of squashes on the branch, each holding its share.
+        let mut tip = commit(&r, &[base], &[("b", Some("b\n"))], "branch").await;
+        let mut n = 0usize;
+        while n < total {
+            let k = (total - n).min(MAX_SQUASH_HOLDS);
+            let body = format!("{n}\n");
+            tip = commit(&r, &[tip], &[("s", Some(body.as_str()))], &format!("s{n}")).await;
+            let holds: Vec<ChangesetId> = (n..n + k)
+                .map(|i| {
+                    let mut h = [0xeeu8; 32];
+                    h[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                    ChangesetId(leep_core::Hash(h))
+                })
+                .collect();
+            let looks = SquashLooks {
+                looks: vec![[9; 8]; k],
+            };
+            let row = SquashOf {
+                tip: holds[0],
+                holds,
+            };
+            r.meta()
+                .put_derived(SQUASH_OF_KIND, &tip.0, Bytes::from(row.encode()))
+                .await
+                .unwrap();
+            r.meta()
+                .put_derived(SQUASH_LOOKS_KIND, &tip.0, Bytes::from(looks.encode()))
+                .await
+                .unwrap();
+            n += k;
+        }
+        let holds = r
+            .parent_holds(
+                x,
+                tip,
+                Some(base),
+                &mut HashMap::new(),
+                &mut Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(holds, want, "{total} held");
+    }
 }

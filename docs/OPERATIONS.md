@@ -1745,7 +1745,11 @@ are made by `index-reviews`, not by a migration.
    a branch and says to merge `main` first (CLI.md, "A branch stacked on a
    squashed branch"). Running it again adds nothing and mends a row that
    does not decode
-   or is out of order. Before going back to a version that does not write
+   or is out of order. It also writes the `squash-looks-v1` row (ADR 0138)
+   of every squash that lacks one or whose row is damaged, where every held
+   changeset is still stored or in an inner squash's looks row, and prints
+   how many it wrote and how many squashes stay without one; a land through
+   one of those replays a member it cannot judge. Before going back to a version that does not write
    the rows, run `leep-server index-squash-holds --undo`, which takes the
    marker away, so that squashes stored by the older version cannot be
    missed.

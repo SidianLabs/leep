@@ -1,5 +1,6 @@
 //! `leep-server index-squash-holds` (ADR 0129): give every stored squash
-//! its `squash-held-v1` entries, then let merges read them. `--undo` takes
+//! its `squash-held-v1` entries, then let merges read them, and its
+//! `squash-looks-v1` row where it can (ADR 0138). `--undo` takes
 //! the marker away; the rows stay, unread.
 //!
 //! Exit codes: 0 done; 2 could not run (entries written stay, unread
@@ -42,6 +43,11 @@ async fn run(repo: &Repo, undo: bool) -> anyhow::Result<()> {
     outln!(
         "index-squash-holds: complete; {squashes} squash(es), {held} held id(s); merges find \
          squashes from either side"
+    );
+    let (written, left) = repo.index_squash_looks().await?;
+    outln!(
+        "index-squash-holds: {written} squash-looks-v1 row(s) written; {left} squash(es) hold \
+         a changeset swept already and stay without one"
     );
     Ok(())
 }

@@ -8,7 +8,7 @@ use leep_core::ChangesetId;
 
 use crate::tests::{commit, repo, text};
 use crate::Repo;
-use leep_core::squash_of::SQUASH_OF_KIND;
+use leep_core::squash_of::{SQUASH_LOOKS_KIND, SQUASH_OF_KIND};
 
 fn landed(resp: LandResponse) -> ChangesetId {
     match resp {
@@ -302,7 +302,10 @@ async fn a_copy_too_far_to_scan_conflicts_where_the_ref_changed_the_line() {
 /// walked main down to the fork once per member below each member (about
 /// 128,000 store calls here, and past the land's deadline at a fork 5,000
 /// below), and against stepping down the stack again for every member
-/// (about 41,000). It takes about 3,000; most are the head's side.
+/// (about 41,000). It takes about 3,000; most are the head's side. The
+/// squash rows of what the walks meet are read once for the land, not
+/// again for each member (199 calls more here): the top member's walk
+/// meets everything the others do.
 #[tokio::test]
 async fn a_long_stack_of_copies_forked_far_below_is_answered_within_budget() {
     use bytes::Bytes;
@@ -389,6 +392,12 @@ async fn a_long_stack_of_copies_forked_far_below_is_answered_within_budget() {
     let usage = budget.stop();
     let calls = usage.meta_calls();
     assert_eq!(got, tip, "every copy is left out");
+    let looks = usage.kind_calls(SQUASH_LOOKS_KIND);
+    assert!(
+        looks <= 2,
+        "{looks} squash-looks-v1 reads: {:?}",
+        usage.kinds
+    );
     assert!(
         calls <= 3_500,
         "{calls} metadata calls: {:?} {:?}",
@@ -651,7 +660,8 @@ async fn an_origin_claiming_without_a_row_is_answered_by_what_looks_like_it() {
 /// history has a changeset with the origin's author, timestamp and
 /// message; a `No` where it says yes never. The histories are far below
 /// the scan's caps and hold no damaged row, so it must never answer
-/// unknown, but after the sweep where a squash holds a swept changeset. `LEEP_PARENT_SCAN_SEEDS=N` runs N histories (default 12);
+/// unknown, but after the sweep where a squash without a looks row (one in
+/// three is made so, as before ADR 0138) holds a swept changeset. `LEEP_PARENT_SCAN_SEEDS=N` runs N histories (default 12);
 /// `LEEP_PARENT_SCAN_SEED=S` reruns one.
 #[tokio::test]
 async fn parent_holds_agrees_with_reading_the_whole_history() {
@@ -686,7 +696,9 @@ async fn parent_holds_agrees_with_reading_the_whole_history() {
                 && seen.yes_after_sweep > 0
                 && seen.squashes > 0
                 && seen.squash_of_squash > 0
-                && seen.yes_through_squash > 0,
+                && seen.yes_through_squash > 0
+                && seen.swept_held_with_looks > 0
+                && seen.swept_held_without_looks > 0,
             "{seen:?}"
         );
     }
@@ -722,8 +734,14 @@ struct Seen {
     squash_of_squash: usize,
     /// Questions whose answer is yes only through what a squash holds.
     yes_through_squash: usize,
-    /// Unknown after the sweep: a squash holds a swept changeset.
+    /// Unknown after the sweep: a squash without a looks row holds a
+    /// swept changeset.
     unknown_swept_held: usize,
+    /// Questions after the sweep where such a squash is in the parent's
+    /// history or held by one there.
+    swept_held_without_looks: usize,
+    /// As that, a squash with its looks row: the answer must be certain.
+    swept_held_with_looks: usize,
 }
 
 struct Rng(u64);
@@ -837,6 +855,12 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
                     match r.create_squash(cs, at, None).await {
                         Ok((id, Some(_))) => {
                             seen.squashes += 1;
+                            if g.below(3) == 0 {
+                                r.meta()
+                                    .delete_derived_keys(&[SQUASH_LOOKS_KIND], &[id.0])
+                                    .await
+                                    .unwrap();
+                            }
                             Some(id)
                         }
                         _ => None,
@@ -897,10 +921,14 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
     // What each squash holds, and every changeset a history holds: its own
     // and what its squashes hold, to any depth.
     let mut rows: HashMap<ChangesetId, Vec<ChangesetId>> = HashMap::new();
+    let mut has_looks: HashSet<ChangesetId> = HashSet::new();
     for &id in &all {
         if let Some(row) = r.squash_of(id).await.unwrap() {
             if row.holds.iter().any(|h| rows.contains_key(h)) {
                 seen.squash_of_squash += 1;
+            }
+            if r.squash_looks(id, &row).await.unwrap().is_some() {
+                has_looks.insert(id);
             }
             rows.insert(id, row.holds);
         }
@@ -985,7 +1013,13 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
     for &q in &asked {
         let (o, parent, fork, want) = q;
         let got = r
-            .parent_holds(o, parent, fork, &mut HashMap::new(), &mut HashMap::new())
+            .parent_holds(
+                o,
+                parent,
+                fork,
+                &mut HashMap::new(),
+                &mut Default::default(),
+            )
             .await
             .unwrap();
         if want {
@@ -1009,8 +1043,11 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
     }
     let sat_on: HashSet<ChangesetId> = parents_of.values().flatten().copied().collect();
     let mut swept = Vec::new();
+    // And what squashes hold: a review ref's changesets, swept once the
+    // ref is deleted after its squash landed.
+    let squashed: HashSet<ChangesetId> = rows.values().flatten().copied().collect();
     let mut candidates: Vec<ChangesetId> = named
-        .iter()
+        .union(&squashed)
         .filter(|x| all.contains(x) && !sat_on.contains(x) && !on_main.contains(x))
         .copied()
         .collect();
@@ -1029,13 +1066,20 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
         return;
     }
     r.meta()
-        .delete_changesets(&swept, &[crate::REBASED_ORIGIN_KIND, SQUASH_OF_KIND])
+        .delete_changesets(
+            &swept,
+            &[
+                crate::REBASED_ORIGIN_KIND,
+                SQUASH_OF_KIND,
+                SQUASH_LOOKS_KIND,
+            ],
+        )
         .await
         .unwrap();
     let gone: HashSet<ChangesetId> = swept.into_iter().collect();
     let cold = Repo::new(r.blobs().clone(), r.meta().clone());
     let mut origins = HashMap::new();
-    let mut looks_kept = HashMap::new();
+    let mut looks_kept = crate::land_parent_scan::Looks::default();
     for &q in &asked {
         let (o, parent, fork, want) = q;
         if gone.contains(&o) || gone.contains(&parent) {
@@ -1056,7 +1100,25 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
             .parent_holds(o, parent, fork, &mut origins, &mut looks_kept)
             .await
             .unwrap();
-        let unsure = held[&parent].iter().any(|h| gone.contains(h));
+        // Only a squash without a looks row leaves a swept changeset it
+        // holds uncompared.
+        let unsure = history[&parent].iter().chain(&held[&parent]).any(|y| {
+            !has_looks.contains(y)
+                && rows
+                    .get(y)
+                    .is_some_and(|h| h.iter().any(|x| gone.contains(x)))
+        });
+        if unsure {
+            seen.swept_held_without_looks += 1;
+        }
+        if history[&parent].iter().chain(&held[&parent]).any(|y| {
+            has_looks.contains(y)
+                && rows
+                    .get(y)
+                    .is_some_and(|h| h.iter().any(|x| gone.contains(x)))
+        }) {
+            seen.swept_held_with_looks += 1;
+        }
         if got == Holds::Unknown {
             seen.unknown_swept_held += 1;
         }

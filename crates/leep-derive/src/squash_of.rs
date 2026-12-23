@@ -6,8 +6,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use bytes::Bytes;
 use leep_core::squash_of::{
-    squash_held_complete_key, SquashHeld, SquashOf, MAX_SQUASH_HOLDS, SQUASH_HELD_COMPLETE_KIND,
-    SQUASH_HELD_KIND, SQUASH_OF_KIND,
+    changeset_look, squash_held_complete_key, SquashHeld, SquashLooks, SquashOf, MAX_SQUASH_HOLDS,
+    SQUASH_HELD_COMPLETE_KIND, SQUASH_HELD_KIND, SQUASH_LOOKS_KIND, SQUASH_OF_KIND,
 };
 use leep_core::{
     Changeset, ChangesetId, DerivedRow, DerivedSwap, Error, Result, CAS_DERIVED_BATCH,
@@ -19,8 +19,9 @@ use crate::review_requests::created_by_row;
 use crate::tree_ops::{build_tree, Reads};
 
 impl Repo {
-    /// Store `cs` as a squash of `tip`, with its `squash-of-v1` row written
-    /// only by the store write that inserts it (and `principal`'s
+    /// Store `cs` as a squash of `tip`, with its `squash-of-v1` row and,
+    /// when every look can be had, its `squash-looks-v1` row (ADR 0138),
+    /// written only by the store write that inserts it (and `principal`'s
     /// `created-by-v1` row, as [`Repo::create_changeset_by`]). A claim that
     /// does not hold is refused before anything is stored. Answers the row
     /// stored for the id, which is not this claim's when the changeset was
@@ -37,6 +38,9 @@ impl Repo {
         self.rescue_changesets(&[tip], RescueBy::Create).await?;
         let row = self.check_squash_claim(&cs, tip).await?;
         let mut if_new = vec![squash_row(id, &row)];
+        if let Some(looks) = self.looks_of(&row).await? {
+            if_new.push(looks_row(id, &looks));
+        }
         if let Some(p) = principal {
             if_new.push(created_by_row(id, p));
         }
@@ -177,6 +181,68 @@ impl Repo {
             }
         }
         Ok(Some((tip, out)))
+    }
+
+    /// The looks of what `row` holds, in its order: from the
+    /// `squash-looks-v1` rows of squashes among them (what an inner squash
+    /// holds may be swept already), else from the changesets. `None` when
+    /// one can be had from neither: the squash then gets no looks row.
+    pub(crate) async fn looks_of(&self, row: &SquashOf) -> Result<Option<SquashLooks>> {
+        let mut known: HashMap<ChangesetId, [u8; 8]> = HashMap::new();
+        for ids in row.holds.chunks(crate::prefetch::MAX_BATCH) {
+            let keys: Vec<_> = ids.iter().map(|c| c.0).collect();
+            let reads = [(SQUASH_OF_KIND, &keys[..]), (SQUASH_LOOKS_KIND, &keys[..])];
+            let mut got = self.meta().get_derived_kinds(&reads).await?;
+            let (Some(looks), Some(rows)) = (got.pop(), got.pop()) else {
+                return Err(Error::Storage(
+                    "get_derived_kinds answered fewer kinds than asked".into(),
+                ));
+            };
+            for (inner, l) in rows.into_iter().zip(looks) {
+                let (Some(inner), Some(l)) = (inner, l) else {
+                    continue;
+                };
+                let (Ok(inner), Ok(l)) = (SquashOf::decode(&inner), SquashLooks::decode(&l)) else {
+                    continue;
+                };
+                let pairs: Vec<(ChangesetId, u64)> = l.of(&inner).into_iter().flatten().collect();
+                known.extend(pairs.into_iter().map(|(h, l)| (h, l.to_le_bytes())));
+            }
+        }
+        let want: Vec<ChangesetId> = row
+            .holds
+            .iter()
+            .filter(|h| !known.contains_key(h))
+            .copied()
+            .collect();
+        for ids in want.chunks(crate::prefetch::MAX_BATCH) {
+            let found = self.meta().get_changesets(ids).await?;
+            for (&id, c) in ids.iter().zip(found) {
+                let Some(c) = c else {
+                    return Ok(None);
+                };
+                known.insert(
+                    id,
+                    changeset_look(&c.author, c.timestamp, &c.message).to_le_bytes(),
+                );
+            }
+        }
+        Ok(Some(SquashLooks {
+            looks: row.holds.iter().map(|h| known[h]).collect(),
+        }))
+    }
+
+    /// The `squash-looks-v1` row of `id` when it decodes and matches `row`,
+    /// its `squash-of-v1` row: what a copy of the squash takes with it.
+    pub(crate) async fn squash_looks(
+        &self,
+        id: ChangesetId,
+        row: &SquashOf,
+    ) -> Result<Option<SquashLooks>> {
+        let got = self.meta().get_derived(SQUASH_LOOKS_KIND, &id.0).await?;
+        Ok(got
+            .and_then(|b| SquashLooks::decode(&b).ok())
+            .filter(|l| l.of(row).is_some()))
     }
 
     /// `tip` and its ancestors that `parent` lacks, newest first, then the
@@ -387,6 +453,52 @@ impl Repo {
         Ok((squashes, held))
     }
 
+    /// Give every squash whose `squash-looks-v1` row is missing or damaged
+    /// one, where every look can still be had (ADR 0138): from the held
+    /// changesets, or an inner squash's looks row. A squash one of whose
+    /// held changesets was swept stays without: a land then answers
+    /// unknown for that changeset and replays. Passes over the rows again
+    /// while a pass wrote one, so an outer squash met before its inner one
+    /// is done once the inner one has its row. Answers the rows written and
+    /// the squashes left without one.
+    pub async fn index_squash_looks(&self) -> Result<(u64, u64)> {
+        let mut written = 0u64;
+        for _ in 0..8 {
+            let (mut wrote, mut left) = (0u64, 0u64);
+            let mut after = None;
+            loop {
+                let page = self
+                    .meta()
+                    .list_derived(SQUASH_OF_KIND, after, crate::prefetch::MAX_BATCH)
+                    .await?;
+                let Some((last, _)) = page.last() else { break };
+                after = Some(*last);
+                for (key, value) in page {
+                    let Ok(row) = SquashOf::decode(&value) else {
+                        continue;
+                    };
+                    let id = ChangesetId(key);
+                    if self.squash_looks(id, &row).await?.is_some() {
+                        continue;
+                    }
+                    match self.looks_of(&row).await? {
+                        Some(looks) => {
+                            let r = looks_row(id, &looks);
+                            self.meta().put_derived(&r.kind, &r.key, r.value).await?;
+                            wrote += 1;
+                        }
+                        None => left += 1,
+                    }
+                }
+            }
+            written += wrote;
+            if wrote == 0 || left == 0 {
+                return Ok((written, left));
+            }
+        }
+        Ok((written, 0))
+    }
+
     /// Take the marker away: merges stop counting squash rows.
     pub async fn unmark_squash_held(&self) -> Result<()> {
         self.meta()
@@ -513,4 +625,9 @@ fn held_with(squash: ChangesetId, now: Option<&[u8]>) -> (Vec<u8>, Option<String
 /// The `squash-of-v1` row of squash `id`.
 pub(crate) fn squash_row(id: ChangesetId, row: &SquashOf) -> DerivedRow {
     DerivedRow::new(SQUASH_OF_KIND, id.0, Bytes::from(row.encode()))
+}
+
+/// The `squash-looks-v1` row of squash `id`.
+pub(crate) fn looks_row(id: ChangesetId, looks: &SquashLooks) -> DerivedRow {
+    DerivedRow::new(SQUASH_LOOKS_KIND, id.0, Bytes::from(looks.encode()))
 }

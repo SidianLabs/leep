@@ -1076,12 +1076,15 @@ short replays the member, and where the head still has the change, the
 replay lands an empty changeset with the member's message. The head's
 side stops at the origin's generation instead, where a miss only
 replays. A squash (ADR 0129) holds its tip's changesets outside its
-history: once the walk has found nothing, it reads the `squash-of-v1` rows
-of what it walked, one batched read per 256, and of the changesets they
-name, to any depth, and compares those as above; a row that does not
-decode, or a named changeset not stored (swept after its review ref was
-deleted), replays the member, and more than `HELD_SCAN` held changesets
-too. A squash stored without a row (an older server's) is an ordinary
+history: once the walk has found nothing, it reads the `squash-of-v1` and
+`squash-looks-v1` rows of what it walked, one batched read of both kinds
+per 256 changesets not read before in the land, and of the changesets they
+name, to any depth, and compares those as above, a held changeset's look
+taken from the looks row, so one swept after its review ref was deleted is
+still compared ([ADR 0138](adr/0138-squashes-store-the-looks-of-what-they-hold.md)).
+A `squash-of-v1` row that does not decode, a named changeset neither
+stored nor in a looks row (a squash made before ADR 0138), or more than
+`HELD_SCAN` held changesets, replays the member. A squash stored without a row (an older server's) is an ordinary
 changeset to the walk. A copy made onto a parent that had the change is the change
 applied again on purpose, a cherry-pick after a revert (of the original or
 of the ref's own copy of it), and lands or conflicts. A copy onto a parent that lacked it is

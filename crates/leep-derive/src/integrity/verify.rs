@@ -28,8 +28,8 @@ use leep_core::review_index::{
 use leep_core::review_request::{CreatedBy, CREATED_BY_KIND};
 use leep_core::signature::{key_id as signature_key_id, Signature, SIGNATURE_KIND};
 use leep_core::squash_of::{
-    squash_held_complete_key, SquashHeld, SquashOf, MAX_SQUASH_HOLDS, SQUASH_HELD_COMPLETE_KIND,
-    SQUASH_HELD_KIND, SQUASH_OF_KIND,
+    changeset_look, squash_held_complete_key, SquashHeld, SquashLooks, SquashOf, MAX_SQUASH_HOLDS,
+    SQUASH_HELD_COMPLETE_KIND, SQUASH_HELD_KIND, SQUASH_LOOKS_KIND, SQUASH_OF_KIND,
 };
 use leep_core::store::WriteGuard;
 use leep_core::{
@@ -1774,6 +1774,9 @@ impl Verifier<'_> {
                 self.tick();
             }
         }
+        if self.has(SQUASH_LOOKS_KIND) {
+            self.scan_squash_looks(full).await?;
+        }
         self.scan_squash_held().await?;
         if !full || (sig_rows.is_empty() && review_rows.is_empty() && check_rows.is_empty()) {
             return Ok(());
@@ -1996,6 +1999,70 @@ impl Verifier<'_> {
             }
         }
         Ok(())
+    }
+
+    /// `squash-looks-v1` (ADR 0138): each row decodes, its squash has a
+    /// `squash-of-v1` row with one held changeset per look, and in full
+    /// mode each held changeset still stored has the look listed. A squash
+    /// without a looks row is not reported: one made before ADR 0138 has
+    /// none, and neither has one whose held changesets were already swept.
+    async fn scan_squash_looks(&mut self, full: bool) -> Result<()> {
+        let meta = self.repo.meta().clone();
+        let mut scan = RowScan::new(SQUASH_LOOKS_KIND, full, self.opts.sample);
+        while let Some(page) = scan.next(&*meta).await? {
+            let keys: Vec<Hash> = page.iter().map(|(k, _)| *k).collect();
+            let rows = meta.get_derived_many(SQUASH_OF_KIND, &keys).await?;
+            for ((key, value), row) in page.into_iter().zip(rows) {
+                self.kstats(SQUASH_LOOKS_KIND).checked += 1;
+                let looks = SquashLooks::decode(&value);
+                let row = row.map(|b| SquashOf::decode(&b));
+                let bad = match (looks, row) {
+                    (Err(e), _) => Some(format!("does not decode: {e}")),
+                    (_, None) => Some("has no squash-of-v1 row".to_string()),
+                    // Reported with that row.
+                    (_, Some(Err(_))) => None,
+                    (Ok(l), Some(Ok(of))) => match l.of(&of) {
+                        None => Some(format!(
+                            "has {} looks for {} held changesets",
+                            l.looks.len(),
+                            of.holds.len()
+                        )),
+                        Some(pairs) if full => {
+                            let pairs: Vec<(ChangesetId, u64)> = pairs.collect();
+                            self.wrong_look(&pairs).await?
+                        }
+                        Some(_) => None,
+                    },
+                };
+                if let Some(why) = bad {
+                    self.attestation_problem(
+                        SQUASH_LOOKS_KIND,
+                        &key,
+                        format!("squash-looks row {key} {why}"),
+                    );
+                }
+            }
+            self.tick();
+        }
+        Ok(())
+    }
+
+    /// The first of `pairs` whose changeset is stored with another look.
+    async fn wrong_look(&self, pairs: &[(ChangesetId, u64)]) -> Result<Option<String>> {
+        for part in pairs.chunks(crate::prefetch::MAX_BATCH) {
+            let ids: Vec<ChangesetId> = part.iter().map(|(id, _)| *id).collect();
+            let found = self.repo.meta().get_changesets(&ids).await?;
+            for (&(id, l), c) in part.iter().zip(found) {
+                if let Some(c) = c {
+                    if changeset_look(&c.author, c.timestamp, &c.message) != l {
+                        return Ok(Some(format!(
+                            "gives {id} another look than its changeset has"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// `squash-held-v1` (ADR 0129): each row decodes and is in order. An
