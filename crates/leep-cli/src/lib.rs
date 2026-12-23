@@ -34,3 +34,4 @@ pub mod snapshot;
 pub mod state;
 pub mod status;
 pub mod term;
+pub mod wc_lock;
