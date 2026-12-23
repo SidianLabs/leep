@@ -81,6 +81,17 @@ fn run(
     }
     clear_tmp(&ctx.wc.root);
     let resuming = ctx.wc.state.materializing == Some(target);
+    let stale: Vec<String> = ctx
+        .wc
+        .state
+        .files
+        .keys()
+        .filter(|p| !listing.contains_key(*p))
+        .cloned()
+        .collect();
+    // Old spellings whose file is now the target's under its new one, each
+    // with that path.
+    let gone = respelled(&ctx.wc.root, &stale, &listing);
     // What status saw at each path it reported, for the checks before
     // each write: the file as it is now, or `None` if it is gone.
     let mut seen_dirty: BTreeMap<String, Option<(Hash, FileKind)>> = BTreeMap::new();
@@ -95,10 +106,15 @@ fn run(
             let edited: Vec<String> = entries
                 .iter()
                 .filter(|e| {
+                    let now = e.now.as_ref().map(|n| n.content);
+                    if let Some(p) = gone.get(&e.path) {
+                        // Its file is the target's `p`: gone under this
+                        // name, or found under it holding what `p` should.
+                        return now.is_some() && now != listing.get(p).map(|f| f.content);
+                    }
                     let want = listing.get(&e.path).map(|f| f.content);
                     // An added file the target lacks is the user's own; not touched.
-                    !(e.change == Change::Added && want.is_none())
-                        && e.now.as_ref().map(|n| n.content) != want
+                    !(e.change == Change::Added && want.is_none()) && now != want
                 })
                 .map(|e| e.path.clone())
                 .collect();
@@ -118,14 +134,6 @@ fn run(
         HashSet::new()
     };
 
-    let stale: Vec<String> = ctx
-        .wc
-        .state
-        .files
-        .keys()
-        .filter(|p| !listing.contains_key(*p))
-        .cloned()
-        .collect();
     let mut todo: Vec<(&String, &FileInfo)> = Vec::new();
     for (path, info) in &listing {
         let current = ctx.wc.state.files.get(path);
@@ -210,7 +218,7 @@ fn run(
     };
     let edited: Vec<&str> = expect
         .iter()
-        .filter(|(p, e)| !renamed.contains(*p) && !e.holds(&ctx.wc, p))
+        .filter(|(p, e)| !renamed.contains(*p) && !gone.contains_key(*p) && !e.holds(&ctx.wc, p))
         .map(|(p, _)| p.as_str())
         .collect();
     if !edited.is_empty() {
@@ -245,6 +253,10 @@ fn run(
             .is_some_and(|e| !e.holds(&ctx.wc, path) && !own.explains(&ctx.wc, path))
     };
     for path in stale {
+        if gone.contains_key(&path) {
+            ctx.wc.state.files.remove(&path);
+            continue;
+        }
         let abs = ctx.wc.abs_for_write(&path)?;
         if changed(ctx, &own, &path) {
             let edits = edits_at_stop(ctx, &listing, &expect, &own);
@@ -560,11 +572,63 @@ pub(crate) fn case_renames<'a>(
     writes: impl IntoIterator<Item = &'a str>,
     removes: impl IntoIterator<Item = &'a str>,
 ) -> HashMap<&'a str, &'a str> {
-    let mut out = HashMap::new();
     let removes: Vec<&str> = removes.into_iter().collect();
     if removes.is_empty() || !status::folds_case(root) {
+        return HashMap::new();
+    }
+    pair_spellings(writes, removes, &mut Listings::new(root))
+}
+
+/// Where case is ignored, the stale paths whose file on disk is a path of
+/// the target under another spelling, each with that path: a checkout killed after it wrote
+/// `read.txt` and before it saved the state still records `Read.txt`, which
+/// now opens `read.txt`. Such a path is only dropped from the record:
+/// checking it would find the target's content, and removing it would
+/// delete the target's file. Decided by the target's files, which may be
+/// recorded already, and only when the folders spell the target's path
+/// and not the stale one; a shared folded name, or a folder that cannot be
+/// listed, keeps the checks.
+fn respelled(
+    root: &Path,
+    stale: &[String],
+    target: &BTreeMap<String, FileInfo>,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if stale.is_empty() || !status::folds_case(root) {
         return out;
     }
+    let mut targets: HashMap<String, Option<&str>> = HashMap::new();
+    for p in target.keys() {
+        targets
+            .entry(p.to_lowercase())
+            .and_modify(|v| *v = None)
+            .or_insert(Some(p));
+    }
+    let mut stales: HashMap<String, Option<&str>> = HashMap::new();
+    for q in stale {
+        stales
+            .entry(q.to_lowercase())
+            .and_modify(|v| *v = None)
+            .or_insert(Some(q));
+    }
+    let mut listings = Listings::new(root);
+    for (folded, q) in stales {
+        if let (Some(q), Some(Some(p))) = (q, targets.get(&folded)) {
+            if *p != q && listings.spelled(p, q) {
+                out.insert(q.to_string(), p.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// [`case_renames`] after its checks of the file system: each path of
+/// `writes` paired with the one of `removes` it stands for, if any.
+fn pair_spellings<'a>(
+    writes: impl IntoIterator<Item = &'a str>,
+    removes: Vec<&'a str>,
+    listings: &mut Listings,
+) -> HashMap<&'a str, &'a str> {
     // Two removed paths of one folded name: which one a path opens is not
     // known, so neither stands in for it.
     let mut by_folded: HashMap<String, Option<&str>> = HashMap::new();
@@ -574,9 +638,10 @@ pub(crate) fn case_renames<'a>(
             .and_modify(|v| *v = None)
             .or_insert(Some(q));
     }
+    let mut out = HashMap::new();
     for p in writes {
         if let Some(Some(q)) = by_folded.get(&p.to_lowercase()) {
-            if *q != p && spelled_on_disk(root, q, p) {
+            if *q != p && listings.spelled(q, p) {
                 out.insert(p, *q);
             }
         }
@@ -584,33 +649,59 @@ pub(crate) fn case_renames<'a>(
     out
 }
 
-/// Whether, in each folder where `q` and `p` differ, the folder holds an
-/// entry spelled as `q` and none spelled as `p`.
-fn spelled_on_disk(root: &Path, q: &str, p: &str) -> bool {
-    let (qs, ps): (Vec<&str>, Vec<&str>) = (q.split('/').collect(), p.split('/').collect());
-    if qs.len() != ps.len() {
-        return false;
+/// The names in each folder of a working copy, each folder listed once:
+/// a rename of many files in one folder lists it once, not once a file.
+struct Listings {
+    root: std::path::PathBuf,
+    /// `None`: the folder could not be listed.
+    dirs: HashMap<std::path::PathBuf, Option<HashSet<std::ffi::OsString>>>,
+    /// How many folders were listed, for tests.
+    read: usize,
+}
+
+impl Listings {
+    fn new(root: &Path) -> Listings {
+        Listings {
+            root: root.to_path_buf(),
+            dirs: HashMap::new(),
+            read: 0,
+        }
     }
-    let mut dir = root.to_path_buf();
-    for (a, b) in qs.iter().zip(&ps) {
-        if a != b {
-            let Ok(rd) = fs::read_dir(&dir) else {
-                return false;
-            };
-            let mut names = HashSet::new();
-            for e in rd {
-                let Ok(e) = e else {
+
+    fn names(&mut self, dir: &Path) -> Option<&HashSet<std::ffi::OsString>> {
+        if !self.dirs.contains_key(dir) {
+            self.read += 1;
+            let names = fs::read_dir(dir)
+                .and_then(|rd| rd.map(|e| e.map(|e| e.file_name())).collect())
+                .ok();
+            self.dirs.insert(dir.to_path_buf(), names);
+        }
+        self.dirs.get(dir).and_then(Option::as_ref)
+    }
+
+    /// Whether, in each folder where `q` and `p` differ, the folder holds
+    /// an entry spelled as `q` and none spelled as `p`.
+    fn spelled(&mut self, q: &str, p: &str) -> bool {
+        let (qs, ps): (Vec<&str>, Vec<&str>) = (q.split('/').collect(), p.split('/').collect());
+        if qs.len() != ps.len() {
+            return false;
+        }
+        let mut dir = self.root.clone();
+        for (a, b) in qs.iter().zip(&ps) {
+            if a != b {
+                let Some(names) = self.names(&dir) else {
                     return false;
                 };
-                names.insert(e.file_name());
+                if !names.contains(std::ffi::OsStr::new(a))
+                    || names.contains(std::ffi::OsStr::new(b))
+                {
+                    return false;
+                }
             }
-            if !names.contains(std::ffi::OsStr::new(a)) || names.contains(std::ffi::OsStr::new(b)) {
-                return false;
-            }
+            dir.push(a);
         }
-        dir.push(a);
+        true
     }
-    true
 }
 
 /// Whether a file found on disk as `found` still has kind `left`.
@@ -1167,25 +1258,63 @@ mod tests {
     fn a_new_spelling_is_the_removed_file_only_as_the_folder_spells_it() {
         let d = tempfile::tempdir().unwrap();
         let root = d.path();
+        let spelled = |q: &str, p: &str| Listings::new(root).spelled(q, p);
         fs::create_dir_all(root.join("Dir")).unwrap();
         fs::write(root.join("Dir/a.txt"), "one").unwrap();
         fs::write(root.join("Read.txt"), "one").unwrap();
-        assert!(spelled_on_disk(root, "Read.txt", "read.txt"));
-        assert!(spelled_on_disk(root, "Dir/a.txt", "dir/a.txt"));
-        assert!(!spelled_on_disk(root, "Gone.txt", "gone.txt"));
-        assert!(!spelled_on_disk(
-            &root.join("missing"),
-            "Read.txt",
-            "read.txt"
-        ));
-        assert!(!spelled_on_disk(root, "Read.txt", "read/txt"));
+        assert!(spelled("Read.txt", "read.txt"));
+        assert!(spelled("Dir/a.txt", "dir/a.txt"));
+        assert!(!spelled("Gone.txt", "gone.txt"));
+        assert!(!Listings::new(&root.join("missing")).spelled("Read.txt", "read.txt"));
+        assert!(!spelled("Read.txt", "read/txt"));
         // Both spellings, where the folder keeps case.
         fs::write(root.join("read.txt"), "theirs").unwrap();
         fs::create_dir_all(root.join("dir")).unwrap();
         if fs::read(root.join("Read.txt")).unwrap() == b"one" {
-            assert!(!spelled_on_disk(root, "Read.txt", "read.txt"));
-            assert!(!spelled_on_disk(root, "Dir/a.txt", "dir/a.txt"));
+            assert!(!spelled("Read.txt", "read.txt"));
+            assert!(!spelled("Dir/a.txt", "dir/a.txt"));
         }
+    }
+
+    /// Renaming many files in one folder lists that folder once, and a
+    /// folder that cannot be listed is tried once and pairs nothing.
+    #[test]
+    fn pairing_spellings_lists_each_folder_once() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        fs::create_dir_all(root.join("Sub")).unwrap();
+        let n = 200;
+        let old: Vec<String> = (0..n).map(|i| format!("Sub/F{i}.txt")).collect();
+        let new: Vec<String> = (0..n).map(|i| format!("Sub/f{i}.txt")).collect();
+        for p in &old {
+            fs::write(root.join(p), "x").unwrap();
+        }
+        if fs::symlink_metadata(root.join(&new[0])).is_ok() {
+            return; // this folder ignores case: the new names are taken
+        }
+        let mut listings = Listings::new(root);
+        let pairs = pair_spellings(
+            new.iter().map(String::as_str),
+            old.iter().map(String::as_str).collect(),
+            &mut listings,
+        );
+        assert_eq!(pairs.len(), n);
+        assert_eq!(pairs["Sub/f7.txt"], "Sub/F7.txt");
+        assert_eq!(
+            listings.read, 1,
+            "the root is not listed: Sub is spelled the same"
+        );
+
+        let gone: Vec<String> = (0..n).map(|i| format!("Gone/F{i}.txt")).collect();
+        let made: Vec<String> = (0..n).map(|i| format!("gone/f{i}.txt")).collect();
+        let mut listings = Listings::new(&root.join("missing"));
+        let pairs = pair_spellings(
+            made.iter().map(String::as_str),
+            gone.iter().map(String::as_str).collect(),
+            &mut listings,
+        );
+        assert!(pairs.is_empty());
+        assert_eq!(listings.read, 1, "the failed listing is kept, not retried");
     }
 
     /// Where kinds are kept, only the same kind matches. Where they are

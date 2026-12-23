@@ -374,3 +374,162 @@ fn a_file_made_again_after_the_old_spelling_went_is_kept() {
         assert_eq!(ctx.wc.state.base, base);
     }
 }
+
+/// What a checkout killed after it wrote the new spelling and before it
+/// saved the state leaves: the record of the part way checkout, saved
+/// before its first write, the old spelling still recorded (and, with
+/// `recorded`, the new one too, as a run stopped later saves it), and on
+/// disk the new spelling holding `content`. Then the same checkout again.
+fn resume_after_kill(
+    old: &str,
+    new: &str,
+    recorded: bool,
+    content: &str,
+) -> Option<(tempfile::TempDir, Ctx, leep_cli::error::Result<i32>)> {
+    let mock = Mock::start();
+    let one = mock.seed(
+        None,
+        &[
+            (old, "one\n", FileKind::Regular),
+            ("x.txt", "x\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let two = mock.seed_on("b", Some(one), &[(new, "two\n", FileKind::Regular)], &[old]);
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path())?;
+    ctx.wc.state.materializing = Some(two);
+    if recorded {
+        let h = leep_core::Hash::of_blob(b"two\n");
+        let f = leep_cli::state::FileState::unverified(h, FileKind::Regular, 4);
+        ctx.wc.state.files.insert(new.into(), f);
+    }
+    ctx.wc.save_state().unwrap();
+    fs::remove_file(dir.path().join(old)).unwrap();
+    // The folder of the old spelling goes when it empties, as the
+    // checkout's removal prunes it.
+    if let Some((d, _)) = old.rsplit_once('/') {
+        fs::remove_dir(dir.path().join(d)).unwrap();
+    }
+    let at = dir.path().join(new);
+    fs::create_dir_all(at.parent().unwrap()).unwrap();
+    fs::write(&at, content).unwrap();
+    let args = CheckoutArgs {
+        rev: two.to_string(),
+        prefixes: Vec::new(),
+        add_prefixes: Vec::new(),
+        force: false,
+    };
+    let done = checkout(&mut ctx, &args);
+    Some((dir, ctx, done))
+}
+
+/// The resume finishes: the new spelling keeps the target's content, the
+/// state records only it, and status is clean. So too when the new
+/// spelling was recorded already and has nothing left to write, which a
+/// removal of the old spelling would have deleted; and for a directory
+/// renamed only in case.
+#[test]
+fn a_checkout_killed_after_the_new_spelling_was_written_finishes() {
+    for (old, new, recorded) in [
+        ("Read.txt", "read.txt", false),
+        ("Read.txt", "read.txt", true),
+        ("Dir/a.txt", "dir/a.txt", false),
+        ("Dir/a.txt", "dir/a.txt", true),
+    ] {
+        let case = format!("{old} -> {new}, recorded: {recorded}");
+        let Some((dir, ctx, done)) = resume_after_kill(old, new, recorded, "two\n") else {
+            return;
+        };
+        done.unwrap_or_else(|e| panic!("{case}: {}", e.message()));
+        let top = new.split('/').next().unwrap();
+        let mut want = vec![top, "x.txt"];
+        want.sort();
+        assert_eq!(names(dir.path()), want, "{case}");
+        if let Some((d, f)) = new.rsplit_once('/') {
+            assert_eq!(names(&dir.path().join(d)), [f], "{case}");
+        }
+        assert_eq!(read(dir.path(), new), "two\n", "{case}");
+        let keys: Vec<&String> = ctx.wc.state.files.keys().collect();
+        assert_eq!(keys, [new, "x.txt"], "{case}");
+        assert!(clean(&ctx), "{case}");
+        assert_eq!(ctx.wc.state.materializing, None, "{case}");
+    }
+}
+
+/// An edit made to the new spelling after the kill stops the resume, and
+/// is kept.
+#[test]
+fn an_edit_after_a_killed_checkout_stops_the_resume() {
+    for (old, new, recorded) in [
+        ("Read.txt", "read.txt", false),
+        ("Read.txt", "read.txt", true),
+        ("Dir/a.txt", "dir/a.txt", false),
+    ] {
+        let case = format!("{old} -> {new}, recorded: {recorded}");
+        let Some((dir, ctx, done)) = resume_after_kill(old, new, recorded, "mine\n") else {
+            return;
+        };
+        let e = done.expect_err(&case);
+        // Named as status names it: where case is ignored, a file found
+        // in a folder spelled otherwise is reported under its record.
+        let named = e.message().contains(new) || e.message().contains(old);
+        assert!(named, "{case}: {}", e.message());
+        assert_eq!(read(dir.path(), new), "mine\n", "{case}");
+        assert!(ctx.wc.state.materializing.is_some(), "{case}");
+    }
+}
+
+/// A directory renamed only in case whose old folder still holds a file
+/// leep does not track (untracked, or ignored): the folder is not emptied,
+/// so it keeps its old spelling and the renamed file goes into it. The
+/// leftover file is kept, and status shows nothing but it as changed.
+#[test]
+fn a_renamed_directory_holding_an_untracked_file_keeps_its_spelling() {
+    for ignored in [false, true] {
+        let mock = Mock::start();
+        let mut files = vec![("Dir/a.txt", "one\n", FileKind::Regular)];
+        if ignored {
+            files.push((".leepignore", "*.log\n", FileKind::Regular));
+        }
+        let one = mock.seed(None, &files, &[]);
+        let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let Some(mut ctx) = init_wc(&mock, dir.path(), cache.path()) else {
+            return;
+        };
+        mock.seed(
+            Some(one),
+            &[("dir/a.txt", "two\n", FileKind::Regular)],
+            &["Dir/a.txt"],
+        );
+        let left = if ignored { "keep.log" } else { "keep.txt" };
+        fs::write(dir.path().join("Dir").join(left), "mine\n").unwrap();
+        sync(&mut ctx, &SyncArgs::default()).unwrap();
+        let top: Vec<String> = names(dir.path())
+            .into_iter()
+            .filter(|n| n != ".leepignore")
+            .collect();
+        assert_eq!(top, ["Dir"], "ignored: {ignored}");
+        let mut inside = vec!["a.txt", left];
+        inside.sort();
+        assert_eq!(names(&dir.path().join("Dir")), inside);
+        assert_eq!(read(dir.path(), "dir/a.txt"), "two\n");
+        assert_eq!(read(&dir.path().join("Dir"), left), "mine\n");
+        let st = leep_cli::status::status(&ctx.wc).unwrap();
+        let changed: Vec<(&str, _)> = st
+            .entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.change))
+            .collect();
+        if ignored {
+            assert!(changed.is_empty(), "{changed:?}");
+        } else {
+            assert_eq!(changed.len(), 1, "{changed:?}");
+            assert!(
+                changed[0].0.eq_ignore_ascii_case("dir/keep.txt"),
+                "{changed:?}"
+            );
+            assert_eq!(changed[0].1, leep_cli::status::Change::Added);
+        }
+    }
+}

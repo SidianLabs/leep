@@ -1730,7 +1730,10 @@ file afterwards still stops it. A commit that renames `Read.txt` to
 name first; until then `read.txt` opens the old file, so the checks before
 the first write look at `Read.txt`, and an edit to it stops the command.
 That holds only when the folder lists `Read.txt` and no `read.txt`: a
-folder that keeps case can hold both as two files. `--force` discards
+folder that keeps case can hold both as two files. A directory renamed
+only in case gets its new spelling only if removing the old files empties
+it; one that still holds an untracked or ignored file keeps that file and
+its old spelling, and the renamed files go into it. `--force` discards
 edits, so it does not check. What is left: an edit made
 in the instant between a file's last check and its rename is still
 overwritten, and an edit that keeps a file's size and modification time
