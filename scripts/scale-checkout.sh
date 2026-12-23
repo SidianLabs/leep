@@ -24,7 +24,10 @@ GIT=${GIT:-1}
 export PATH="$BIN:$PATH" NO_COLOR=1
 unset LEEP_TOKEN LEEP_SERVER LEEP_URL
 
-mkdir -p "$WORK"
+# shellcheck source=scripts/scale-lib.sh
+. "$(dirname "$0")/scale-lib.sh"
+scale_require_empty_work
+for p in $(seq "$PORT" $((PORT + 4))); do scale_require_free_port "$p"; done
 cd "$WORK"
 OUT=$WORK/results.jsonl
 LOCAL=http://127.0.0.1:$PORT
@@ -75,8 +78,10 @@ SRV=$!
 PIDS+=("$SRV")
 leep-scale proxy --listen "127.0.0.1:$((PORT + 2))" --upstream "127.0.0.1:$PORT" \
   --delay-ms "$DELAY_MS" --stats "$WORK/proxy.json" >"$WORK/proxy.log" 2>&1 &
-PIDS+=($!)
-for _ in $(seq 50); do curl -sf "$LOCAL/v1/ready" >/dev/null && break; sleep 0.2; done
+PROXY=$!
+PIDS+=("$PROXY")
+scale_wait_ready "$SRV" "$LOCAL"
+scale_wait_ready "$PROXY" "$LAT"
 
 log "tree and import"
 export LEEP_CACHE_DIR=$WORK/cache-import
@@ -179,11 +184,16 @@ if [[ $GIT == 1 ]] && command -v git >/dev/null; then
   cd "$WORK"
   git daemon --reuseaddr --base-path="$WORK" --export-all --listen=127.0.0.1 \
     --port=$((PORT + 3)) "$WORK/imp" >"$WORK/git-daemon.log" 2>&1 &
-  PIDS+=($!)
+  GITD=$!
+  PIDS+=("$GITD")
   leep-scale proxy --listen "127.0.0.1:$((PORT + 4))" --upstream "127.0.0.1:$((PORT + 3))" \
     --delay-ms "$DELAY_MS" --stats "$WORK/proxy-git.json" >/dev/null 2>&1 &
-  PIDS+=($!)
+  GITP=$!
+  PIDS+=("$GITP")
   sleep 1
+  for p in "$GITD" "$GITP"; do
+    kill -0 "$p" 2>/dev/null || { log "git daemon or its proxy exited; see $WORK/git-daemon.log"; exit 2; }
+  done
   for net in local lat; do
     port=$((PORT + 3))
     [[ $net == lat ]] && port=$((PORT + 4))

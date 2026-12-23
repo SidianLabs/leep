@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use anyhow::{bail, Result};
 use serde::Serialize;
 
-use crate::Rng;
+use super::Rng;
 
 #[derive(clap::Args)]
 pub struct Args {

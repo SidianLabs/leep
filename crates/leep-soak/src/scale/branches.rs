@@ -18,7 +18,7 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 
 use super::measure::{proc_cpu_s, proc_mem_mb, scrape};
-use crate::pct;
+use super::pct;
 
 #[derive(clap::Args, Clone)]
 pub struct Args {
@@ -67,6 +67,10 @@ pub struct Args {
     /// Where to write the JSON report.
     #[arg(long)]
     out: PathBuf,
+    /// Pass the run even if a commit or land failed during it. Without it
+    /// any error fails the run, as does an agent that never landed.
+    #[arg(long)]
+    allow_errors: bool,
 }
 
 #[derive(Serialize, Default, Clone)]
@@ -117,7 +121,8 @@ struct Report {
     server_cpu_cores_mean: Option<f64>,
     server_cpu_cores_max: Option<f64>,
     server_rss_mb_max: Option<f64>,
-    machine_cpu_busy_mean: f64,
+    /// From /proc/stat; absent where there is none (macOS).
+    machine_cpu_busy_mean: Option<f64>,
     client_cpu_cores_mean: f64,
     requests: u64,
     by_route: BTreeMap<String, u64>,
@@ -241,8 +246,9 @@ fn par<T: Sync, R: Send>(items: &[T], width: usize, f: impl Fn(&T) -> R + Sync) 
     v.into_iter().map(|(_, r)| r).collect()
 }
 
-fn machine_cpu() -> (u64, u64) {
-    let s = std::fs::read_to_string("/proc/stat").unwrap_or_default();
+/// Busy and total jiffies of the whole machine, from /proc/stat (Linux).
+fn machine_cpu() -> Option<(u64, u64)> {
+    let s = std::fs::read_to_string("/proc/stat").ok()?;
     let f: Vec<u64> = s
         .lines()
         .next()
@@ -253,7 +259,7 @@ fn machine_cpu() -> (u64, u64) {
         .collect();
     let total: u64 = f.iter().sum();
     let idle = f.get(3).copied().unwrap_or(0) + f.get(4).copied().unwrap_or(0);
-    (total - idle, total)
+    Some((total.checked_sub(idle)?, total))
 }
 
 fn children_cpu_s() -> f64 {
@@ -265,6 +271,7 @@ fn children_cpu_s() -> f64 {
 }
 
 pub fn run(a: Args) -> Result<()> {
+    refuse_remote(&a.server)?;
     let shared = match a.mode.as_str() {
         "separate" => false,
         "shared" => true,
@@ -322,7 +329,10 @@ pub fn run(a: Args) -> Result<()> {
                     (Some(b), Some(x)) => (x - b) / dt,
                     _ => f64::NAN,
                 };
-                let busy = (now.2 .0 - last.2 .0) as f64 / (now.2 .1 - last.2 .1).max(1) as f64;
+                let busy = match (last.2, now.2) {
+                    (Some(b), Some(x)) => (x.0 - b.0) as f64 / (x.1 - b.1).max(1) as f64,
+                    _ => f64::NAN,
+                };
                 samples.lock().unwrap().push((srv, busy));
                 machine.push(busy);
                 last = now;
@@ -386,7 +396,9 @@ pub fn run(a: Args) -> Result<()> {
             r.server_cpu_cores_mean = Some(srv.iter().sum::<f64>() / srv.len() as f64);
             r.server_cpu_cores_max = srv.iter().copied().reduce(f64::max);
         }
-        r.machine_cpu_busy_mean = s.iter().map(|x| x.1).sum::<f64>() / s.len().max(1) as f64;
+        let busy: Vec<f64> = s.iter().map(|x| x.1).filter(|x| x.is_finite()).collect();
+        r.machine_cpu_busy_mean =
+            (!busy.is_empty()).then(|| busy.iter().sum::<f64>() / busy.len() as f64);
     }
     eprintln!(
         "{} lands in {elapsed:.1}s ({:.1}/s), land p50 {:.3}s p95 {:.3}s",
@@ -426,6 +438,27 @@ pub fn run(a: Args) -> Result<()> {
     let merge_ok = r.merge.as_ref().is_none_or(|m| m.ok);
     if !r.verify_ok || !merge_ok {
         bail!("verification failed; see {}", a.out.display());
+    }
+    Ok(())
+}
+
+/// This is a load test: it may only run against a server on this machine.
+fn refuse_remote(url: &str) -> Result<()> {
+    let rest = url
+        .strip_prefix("http://")
+        .with_context(|| format!("--server {url}: only http:// to this machine"))?;
+    let host = rest.split(['/', '?']).next().unwrap_or("");
+    let host = match host.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host,
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    };
+    if !loopback {
+        bail!("--server {url}: refusing a server that is not on this machine's loopback");
     }
     Ok(())
 }
@@ -486,16 +519,17 @@ fn setup_agent(a: &Args, ag: &Agent, create: bool) -> Result<()> {
 fn work(a: &Args, ag: &Agent, deadline: Instant) -> Result<AgentLog> {
     let mut l = AgentLog::default();
     let path = ag.dir.join(ag.file(&a.run));
-    let mut k = 0;
     while Instant::now() < deadline {
-        k += 1;
-        let mut text = std::fs::read_to_string(&path)?;
-        text.push_str(&format!("a{} edit {k}\n", ag.i));
-        std::fs::write(&path, text)?;
+        // Numbered by commits that succeeded, so a failed one leaves no gap.
+        let k = l.commits + 1;
+        let before = std::fs::read_to_string(&path)?;
+        std::fs::write(&path, format!("{before}a{} edit {k}\n", ag.i))?;
         let t = Instant::now();
         let o = ag.leep(a, &["commit", "-m", &format!("scale a{} #{k}", ag.i)])?;
         if !o.status.success() {
             *l.errors.entry(format!("commit {}", kind(&o))).or_default() += 1;
+            // Put the file back, so the next try writes the same edit.
+            std::fs::write(&path, before)?;
             continue;
         }
         l.commit_s.push(t.elapsed().as_secs_f64());
@@ -652,6 +686,20 @@ fn verify(
         r.verify.push(format!(
             "{} branches: each holds exactly its agent's commits in order, its own file only, content as written",
             agents.len()
+        ));
+    }
+    for (ag, l) in agents.iter().zip(logs) {
+        if l.lands_ok == 0 {
+            fails.push(format!(
+                "a{}: never landed during the run ({} commits)",
+                ag.i, l.commits
+            ));
+        }
+    }
+    if !a.allow_errors && !r.errors.is_empty() {
+        let n: usize = r.errors.values().sum();
+        fails.push(format!(
+            "{n} commands failed during the run (see errors; --allow-errors passes them)"
         ));
     }
     r.verify_ok = fails.is_empty();
@@ -867,6 +915,25 @@ mod tests {
             status: std::process::ExitStatus::from_raw(code << 8),
             stdout: stdout.as_bytes().to_vec(),
             stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn only_a_server_on_this_machine_is_accepted() {
+        for ok in [
+            "http://127.0.0.1:7821",
+            "http://localhost:80/",
+            "http://[::1]:9/x",
+        ] {
+            assert!(refuse_remote(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "https://127.0.0.1:7821",
+            "http://10.0.0.5:7821",
+            "http://leep.example.com",
+            "http://127.0.0.1.example.com:80",
+        ] {
+            assert!(refuse_remote(bad).is_err(), "{bad}");
         }
     }
 

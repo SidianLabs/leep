@@ -37,6 +37,10 @@ struct Stats {
 }
 
 pub fn run(a: Args) -> Result<()> {
+    // A test tool: it never listens on, or forwards to, another machine.
+    if !a.listen.ip().is_loopback() || !a.upstream.ip().is_loopback() {
+        anyhow::bail!("--listen and --upstream must be loopback addresses");
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

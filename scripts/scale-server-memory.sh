@@ -20,6 +20,11 @@ SERVER_ARGS=${SERVER_ARGS:-}
 export PATH="$BIN:$PATH" NO_COLOR=1
 unset LEEP_TOKEN LEEP_SERVER LEEP_URL
 
+# shellcheck source=scripts/scale-lib.sh
+. "$(dirname "$0")/scale-lib.sh"
+scale_require_empty_work
+scale_require_free_port "$PORT"
+scale_require_free_port $((PORT + 1))
 mkdir -p "$WORK/srv"
 cd "$WORK"
 URL=http://127.0.0.1:$PORT
@@ -29,7 +34,8 @@ leep-server --listen "127.0.0.1:$PORT" --metrics-listen "$METRICS" $SERVER_ARGS 
   --meta "sqlite://$WORK/srv/meta.db?mode=rwc" --blobs "$WORK/srv/blobs" \
   >"$WORK/srv/server.log" 2>&1 &
 SRV=$!
-for _ in $(seq 50); do curl -sf "$URL/v1/ready" >/dev/null && break; sleep 0.2; done
+trap 'kill $SRV 2>/dev/null || true' EXIT
+scale_wait_ready "$SRV" "$URL"
 
 T0=$(date +%s)
 phase=start

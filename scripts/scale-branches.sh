@@ -31,7 +31,12 @@ META=${META:-}
 export PATH="$BIN:$PATH" NO_COLOR=1
 unset LEEP_TOKEN LEEP_SERVER LEEP_URL
 
-mkdir -p "$WORK"
+# shellcheck source=scripts/scale-lib.sh
+. "$(dirname "$0")/scale-lib.sh"
+scale_require_empty_work
+scale_require_free_port "$PORT"
+scale_require_free_port $((PORT + 1))
+scale_require_local_postgres "$META"
 cd "$WORK"
 URL=http://127.0.0.1:$PORT
 METRICS=127.0.0.1:$((PORT + 1))
@@ -44,7 +49,14 @@ leep-server --listen "127.0.0.1:$PORT" --metrics-listen "$METRICS" \
   >"$WORK/srv/server.log" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null || true' EXIT
-for _ in $(seq 50); do curl -sf "$URL/v1/ready" >/dev/null && break; sleep 0.2; done
+scale_wait_ready "$SRV" "$URL"
+# Which store the reports are of, kept in each one.
+if [[ -n $META ]]; then
+  STORE=$(psql "$META" -Atc "SHOW server_version" 2>/dev/null | sed 's/^/Postgres /')
+  STORE=${STORE:-Postgres}
+else
+  STORE="SQLite"
+fi
 
 log "base tree of $FILES files on main"
 export LEEP_CACHE_DIR=$WORK/cache-import
@@ -56,6 +68,7 @@ mkdir -p imp/scale && seq -f "line %g" 0 $((3 * NEAR + 3)) >imp/scale/near.txt
 (cd imp && leep commit -m "scale: base tree" >/dev/null && leep land >/dev/null)
 sleep 5
 
+failed=()
 for n in $AGENTS; do
   for mode in $MODES; do
     run=$mode-$n
@@ -70,7 +83,11 @@ for n in $AGENTS; do
     leep-scale branches --server "$URL" --metrics "$METRICS" --server-pid "$SRV" \
       --leep "$BIN/leep" --work "$WORK/$run" --agents "$n" --mode "$mode" \
       --run "$run" --seconds "$SECONDS_EACH" --out "$WORK/$run.json" "${merge[@]}" \
-      >/dev/null || log "$run: FAILED (see $WORK/$run.json)"
+      >/dev/null || { log "$run: FAILED (see $WORK/$run.json)"; failed+=("$run"); }
+    if [[ -f $WORK/$run.json ]]; then
+      jq --arg s "$STORE" '. + {store: $s}' "$WORK/$run.json" >"$WORK/$run.json.tmp" &&
+        mv "$WORK/$run.json.tmp" "$WORK/$run.json"
+    fi
     jq -c '{run, lands, lands_per_s, land_p50: .land.p50_s, land_p95: .land.p95_s,
       errors, srv_cpu: .server_cpu_cores_mean, busy: .machine_cpu_busy_mean,
       verify_ok, merge_ok: .merge.ok}' "$WORK/$run.json" >&2 || true
@@ -78,4 +95,8 @@ for n in $AGENTS; do
     disk
   done
 done
+if ((${#failed[@]})); then
+  log "FAILED: ${failed[*]}"
+  exit 1
+fi
 log "done"

@@ -5262,9 +5262,10 @@ empty; 482 binary files (20 KB to 1 MB, incompressible) hold 251 MB. It
 was imported as one commit and land on `main`.
 
 **Method.** Each line was run three times, the median is given and the
-range follows. Peak memory is the CLI's from `wait4`; the server's is the
-high-water mark over the run, reset before it (`/proc/PID/clear_refs`),
-with the server's resident memory just before in brackets. Requests are
+range follows. Peak memory is the CLI's from `wait4`, in the median run.
+The server's is its high-water mark over the run, reset before it
+(`/proc/PID/clear_refs`), in the median localhost run, with that run's
+resident memory just before it in brackets. Requests are
 the server's own `leep_http_requests_total` over the run. Cold means an
 empty `LEEP_CACHE_DIR`; warm means a new folder with the cache of the
 cold run. Every run starts once the server has been idle (background
@@ -5272,13 +5273,13 @@ indexing of the import took about four minutes of one core).
 
 | Operation | Localhost | 50 ms RTT | Requests | CLI peak | Server peak |
 |---|---|---|---|---|---|
-| `leep init`, cold | 10.0 s (9.9 - 10.1) | 12.1 s (12.0 - 12.4) | 144 | 171 MB | 741 MB (from 506) |
-| `leep init`, warm | 7.5 s (7.4 - 13.9) | 8.1 s (7.9 - 8.8) | 11 | 91 MB | 519 MB (from 430) |
-| `leep status`, clean | 0.53 s | 0.64 s | 3 | 67 MB | unchanged |
+| `leep init`, cold | 10.0 s (9.9 - 10.1) | 12.1 s (12.0 - 12.4) | 144 | 167 MB | 709 MB (from 506) |
+| `leep init`, warm | 7.5 s (7.4 - 13.9) | 8.1 s (7.9 - 8.8) | 11 | 90 MB | 473 MB (from 422) |
+| `leep status`, clean | 0.53 s | 0.64 s | 2 - 3 | 67 MB | unchanged |
 | `leep switch -c NAME` | 0.64 s | 0.72 s | 1 | 83 MB | unchanged |
-| `leep switch` to a branch 5 files away (each way) | 1.4 s | 2.2 - 2.3 s | 15 - 16 | 105 MB | unchanged |
+| `leep switch` to a branch 5 files away (each way) | 1.4 s | 2.2 - 2.3 s | 12 - 16 (medians 12 and 14) | 103 MB | unchanged |
 | `leep commit`, one changed file | 0.61 s | 0.73 s | 2 - 3 | 98 MB | unchanged |
-| `leep land`, that commit | 0.75 s | 0.92 s | 2 - 3 | 98 MB | unchanged |
+| `leep land`, that commit | 0.75 s | 0.92 s | 2 - 3 | 97 MB | unchanged |
 | first `leep commit` of the whole tree (once) | 62.5 s | 196 s | 98,980 / 99,041 | 128 / 180 MB | 607 / 996 MB |
 | `git clone` of the same tree (one commit, repacked; `git daemon`) | 15.1 s | 15.3 s | | 462 MB | |
 
@@ -5297,10 +5298,12 @@ and runs eight cold inits, sampling every 5 s
 ([research/scale/memory-default.tsv](research/scale/memory-default.tsv),
 [research/scale/memory-cache-bytes-0.tsv](research/scale/memory-cache-bytes-0.tsv)):
 
-| | Idle after the import | During cold inits | Idle at the end |
+| | Idle after the import: first two minutes, then settled | During cold inits | Idle at the end |
 |---|---|---|---|
-| Defaults | 494 MB | 434 - 745 MB | 436 - 508 MB |
-| `--cache-bytes 0` (no blob cache) | 189 MB | 188 - 339 MB | 190 - 243 MB |
+| Defaults | 436 - 775 MB, then 494 - 495 MB | 434 - 745 MB | 436 - 508 MB |
+| `--cache-bytes 0` (no blob cache) | 165 - 481 MB, then 189 - 190 MB | 188 - 404 MB | 190 - 243 MB |
+
+The first two minutes after the import are the server indexing it.
 
 With the defaults, the blob cache (`leep_blob_cache_bytes`) fills to its
 256 MiB cap (`--cache-bytes`) during the import and stays there; the
@@ -5321,8 +5324,8 @@ three quarters of its median time, then finished:
 
 | Killed | State left | Finished with | Time | Downloaded again |
 |---|---|---|---|---|
-| while downloading (2.5 s local, 3.0 s at 50 ms) | no files, cache 292 - 671 MB; `status` says "no base yet", clean; `leep init` again refuses ("already a leep working copy") | `leep sync` | 8.7 s / 11.3 s | 2 MB of blobs plus the 15 MB listing (counted at 50 ms) |
-| while writing files (7.5 s / 9.1 s) | 49,000 - 65,000 files; `status` says the checkout was interrupted and to run `leep checkout ID` | `leep checkout ID` | 13.6 s / 12.3 s | only the 15 MB listing |
+| while downloading (2.5 s local, 3.0 s at 50 ms) | no files, cache 292 - 671 MB; `status` says "no base yet", clean; `leep init` again refuses ("already a leep working copy") | `leep sync` | 8.7 s / 11.3 s | at 50 ms: the killed run received 244 MB and the retry 547 MB, 791 MB in all against 774 MB for one cold init; of the 17 MB extra, 15 MB is the listing asked again, so about 2 MB of blobs came twice |
+| while writing files (7.5 s / 9.1 s) | 49,000 - 65,000 files; `status` says the checkout was interrupted and to run `leep checkout ID` | `leep checkout ID` | 13.6 s / 12.3 s | at 50 ms the retry received 15 MB: the listing |
 
 Both retries reuse the cache, so almost nothing is downloaded twice. The
 second kind rewrites all 100,000 files, not just the missing ones. After
@@ -5373,8 +5376,13 @@ In the shared runs every agent lands on `scale/RUN/shared`, still each on
 its own file. Latency is per command, process start included. Server CPU
 comes from `/proc` every second; the machine's busy share comes from
 `/proc/stat` (iowait counted as idle); client CPU is all the `leep`
-processes' together. The server's peak memory is its high-water mark
-since it started.
+processes' together. The server's peak memory is its high-water mark,
+reset at the start of each run; since resident memory does not shrink,
+it includes what the server already held from the runs before. The
+store each report is of is recorded in it from now on (`store`, with
+Postgres's version); the committed reports predate that: the Postgres
+runs used PostgreSQL 16.16 (`SHOW server_version`: `16.16 (Debian
+16.16-1.pgdg12+1)`) on this machine.
 
 | Store | Agents | Branches | Lands/s | Land p50 / p95 | Commit p50 / p95 | Errors | Server CPU (cores) | Server peak | Machine busy | Clients' CPU (cores) |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -5400,9 +5408,11 @@ it succeeds (none was needed), then:
 - *own branches*: each branch, from the base to its head, holds exactly
   `scale aI start` and `scale aI #1 ... #N`, its agent's commits in order;
   its diff from the base is only that agent's file; and the file on the
-  branch is byte for byte what the agent wrote. All 37,569 lands of the
-  eight separate-branch runs (both stores, and the first SQLite run)
-  passed;
+  branch is byte for byte what the agent wrote. The 25,458 lands of the
+  five separate-branch runs whose reports are committed passed. A first
+  SQLite run of the same three rows also passed, with 12,111 more lands;
+  its three reports were deleted by mistake before they were copied, so
+  its figures come from its log;
 - *one branch*: every agent's commits are on it exactly once, nothing else
   is, and every agent's file is exactly as written (19,594 lands).
 
@@ -5454,9 +5464,10 @@ holds exactly one changeset per squash that landed.
   15 MB for every land on a busy branch (see "Full checkout at 100,000
   files"). That figure is inferred from the requests counted here and
   the listing measured there, not measured as a land.
-- *Server memory* rose over each server's life as history grew, to 659 -
-  961 MB after the 128-agent runs, within the bounded caches described
-  in "Server memory" above.
+- *Server memory* rose over each server's life as history grew, to 659
+  and 863 MB after the 128-agent SQLite runs and 752 and 841 MB after the
+  Postgres ones, within the bounded caches described in "Server memory"
+  above.
 
 ## Analysis
 

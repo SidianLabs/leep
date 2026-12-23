@@ -2,7 +2,8 @@
 //! peak resident memory (from `wait4`), the server's peak memory over the
 //! run (its high-water mark is reset first) and CPU time, the server's
 //! requests by method and route (from its `--metrics-listen`), and the bytes
-//! a proxy carried each way.
+//! a proxy carried each way. The server's figures come from /proc, so on
+//! macOS only the command's own are given.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -99,17 +100,27 @@ pub(crate) fn proc_mem_mb(pid: u32, key: &str) -> Option<f64> {
     Some(kb / 1024.0)
 }
 
+/// `ru_maxrss` in MB: Linux counts it in KiB, macOS in bytes.
+pub(crate) fn maxrss_mb(u: &libc::rusage) -> f64 {
+    let raw = u.ru_maxrss as f64;
+    if cfg!(target_os = "macos") {
+        raw / (1024.0 * 1024.0)
+    } else {
+        raw / 1024.0
+    }
+}
+
 fn proxy_bytes(path: &PathBuf) -> Option<(u64, u64)> {
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
     Some((v["up"].as_u64()?, v["down"].as_u64()?))
 }
 
 pub fn run(a: Args) -> Result<()> {
-    if let Some(pid) = a.server_pid {
-        // "5" resets the peak RSS to the current RSS (proc(5), clear_refs).
-        std::fs::write(format!("/proc/{pid}/clear_refs"), "5")
-            .context("resetting the server's peak memory")?;
-    }
+    // "5" resets the peak RSS to the current RSS (proc(5), clear_refs). Linux
+    // only: elsewhere the server's peak and CPU are left out.
+    let reset = a
+        .server_pid
+        .is_some_and(|pid| std::fs::write(format!("/proc/{pid}/clear_refs"), "5").is_ok());
     let rss_before = a.server_pid.and_then(|p| proc_mem_mb(p, "VmRSS"));
     let before = a.metrics.as_deref().map(scrape).transpose()?;
     let cpu_before = a.server_pid.and_then(proc_cpu_s);
@@ -174,10 +185,13 @@ pub fn run(a: Args) -> Result<()> {
         exit,
         killed,
         wall_s,
-        cli_peak_rss_mb: usage.ru_maxrss as f64 / 1024.0,
+        cli_peak_rss_mb: maxrss_mb(&usage),
         cli_cpu_s: tv(usage.ru_utime) + tv(usage.ru_stime),
         server_rss_before_mb: rss_before,
-        server_peak_rss_mb: a.server_pid.and_then(|p| proc_mem_mb(p, "VmHWM")),
+        server_peak_rss_mb: a
+            .server_pid
+            .filter(|_| reset)
+            .and_then(|p| proc_mem_mb(p, "VmHWM")),
         server_cpu_s: match (cpu_before, a.server_pid.and_then(proc_cpu_s)) {
             (Some(b), Some(x)) => Some(x - b),
             _ => None,
