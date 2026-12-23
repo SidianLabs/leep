@@ -6,7 +6,9 @@
 # loop for SECONDS; then the same agents all land on one shared branch. Each
 # separate run is verified (every branch holds exactly its agent's commits)
 # and every branch is then squash-landed on a fresh copy of main at once,
-# OVERLAP of them also editing one shared line, which must be refused.
+# OVERLAP of them also editing one shared line, which must be refused, and
+# NEAR others each editing their own line of one shared file, which must all
+# land with every edit kept.
 #
 #   cargo build --release -p leep-cli -p leep-server -p leep-soak
 #   WORK=/tmp/scale-br scripts/scale-branches.sh
@@ -18,9 +20,14 @@ BIN=${BIN:-$(cd "$(dirname "$0")/.." && pwd)/target/release}
 WORK=${WORK:?set WORK to an empty scratch directory}
 AGENTS=${AGENTS:-8 32 128}
 SECONDS_EACH=${SECONDS_EACH:-60}
+MODES=${MODES:-separate shared}
 FILES=${FILES:-1000}
 OVERLAP=${OVERLAP:-4}
+NEAR=${NEAR:-8}
 PORT=${PORT:-7821}
+# Metadata store; default SQLite in WORK. A postgres:// URL must name an
+# empty database.
+META=${META:-}
 export PATH="$BIN:$PATH" NO_COLOR=1
 unset LEEP_TOKEN LEEP_SERVER LEEP_URL
 
@@ -33,7 +40,7 @@ disk() { df -h / | tail -1 >&2; }
 
 mkdir -p srv
 leep-server --listen "127.0.0.1:$PORT" --metrics-listen "$METRICS" \
-  --meta "sqlite://$WORK/srv/meta.db?mode=rwc" --blobs "$WORK/srv/blobs" \
+  --meta "${META:-sqlite://$WORK/srv/meta.db?mode=rwc}" --blobs "$WORK/srv/blobs" \
   >"$WORK/srv/server.log" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null || true' EXIT
@@ -44,11 +51,13 @@ export LEEP_CACHE_DIR=$WORK/cache-import
 leep --server "$URL" init --ref main imp >/dev/null
 leep-scale tree --dir "$WORK/tree" --files "$FILES" --binary-share 0 >&2
 mv "$WORK"/tree/* imp/ && rmdir "$WORK/tree"
+# Lines that branches edit one each when they land (--near).
+mkdir -p imp/scale && seq -f "line %g" 0 $((3 * NEAR + 3)) >imp/scale/near.txt
 (cd imp && leep commit -m "scale: base tree" >/dev/null && leep land >/dev/null)
 sleep 5
 
 for n in $AGENTS; do
-  for mode in separate shared; do
+  for mode in $MODES; do
     run=$mode-$n
     log "$run: $n agents for ${SECONDS_EACH}s"
     merge=()
@@ -56,7 +65,7 @@ for n in $AGENTS; do
       # A target of its own per run, so every run starts from the same tree.
       (cd imp && leep branch "scale/$run/main" main >/dev/null 2>&1 ||
         leep land --create --ref "scale/$run/main" >/dev/null)
-      merge=(--merge-into "scale/$run/main" --overlap "$OVERLAP")
+      merge=(--merge-into "scale/$run/main" --overlap "$OVERLAP" --near "$NEAR")
     fi
     leep-scale branches --server "$URL" --metrics "$METRICS" --server-pid "$SRV" \
       --leep "$BIN/leep" --work "$WORK/$run" --agents "$n" --mode "$mode" \

@@ -4,8 +4,11 @@
   bytes, `measure` runs one command and prints its wall time, peak memory
   and the server's requests, peak memory and CPU, and `branches` runs many
   real `leep` agents, each on its own branch or all on one, then checks
-  every branch and lands them all on one ref.
-- **Added.** `scripts/scale-checkout.sh` and `scripts/scale-branches.sh`
-  run them against a scratch server.
-- **Docs.** PERFORMANCE.md, "Full checkout at 100,000 files", with the raw
-  results in `docs/research/scale/`.
+  every branch, lands them all on one ref and checks that conflicting
+  branches are refused.
+- **Added.** `scripts/scale-checkout.sh`, `scripts/scale-branches.sh`,
+  `scripts/scale-server-memory.sh` and `scripts/scale-killed-checkout.sh`
+  (which exits 1 while an interrupted checkout leaves a temporary file
+  that `leep status` shows as added) run them against a scratch server.
+- **Docs.** PERFORMANCE.md, "Full checkout at 100,000 files" and "Agents
+  on separate branches", with the raw results in `docs/research/scale/`.

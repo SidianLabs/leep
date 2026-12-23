@@ -59,6 +59,11 @@ pub struct Args {
     /// others must be refused as conflicts.
     #[arg(long, default_value_t = 0)]
     overlap: usize,
+    /// The next agents after the overlapping ones each edit their own line
+    /// of `scale/near.txt` (which must be on the base, lines `line K`, at
+    /// least 3 per agent): every one must land and all edits survive.
+    #[arg(long, default_value_t = 0)]
+    near: usize,
     /// Where to write the JSON report.
     #[arg(long)]
     out: PathBuf,
@@ -133,6 +138,9 @@ struct MergeReport {
     overlap_agents: usize,
     overlap_landed: usize,
     overlap_refused: usize,
+    near_agents: usize,
+    near_landed: usize,
+    refusals: Vec<String>,
     checks: Vec<String>,
     ok: bool,
 }
@@ -653,6 +661,8 @@ fn verify(
     Ok(())
 }
 
+const NEAR: &str = "scale/near.txt";
+
 fn merge(a: &Args, agents: &[Agent], logs: &[AgentLog], target: &str) -> Result<MergeReport> {
     let mut m = MergeReport {
         target: target.to_string(),
@@ -661,6 +671,40 @@ fn merge(a: &Args, agents: &[Agent], logs: &[AgentLog], target: &str) -> Result<
     };
     let hot = format!("scale/{}/overlap.txt", a.run);
     let before_head = ref_head(a, &agents[0], target)?;
+    m.near_agents = a.near.min(agents.len() - m.overlap_agents);
+    let near: Vec<&Agent> = agents
+        .iter()
+        .skip(m.overlap_agents)
+        .take(m.near_agents)
+        .collect();
+    let near_base = if near.is_empty() {
+        String::new()
+    } else {
+        cat(a, &agents[0], target, NEAR)?.context("scale/near.txt is not on the target")?
+    };
+    // Each near agent rewrites its own line, two untouched lines apart.
+    let near_line = |j: usize| 3 * j + 1;
+    for (j, ag) in near.iter().enumerate() {
+        let p = ag.dir.join(NEAR);
+        let mut lines: Vec<String> = std::fs::read_to_string(&p)?
+            .lines()
+            .map(String::from)
+            .collect();
+        if lines.len() <= near_line(j) {
+            bail!(
+                "{NEAR} has {} lines, too few for {} near agents",
+                lines.len(),
+                near.len()
+            );
+        }
+        lines[near_line(j)] = format!("line {} edited by a{}", near_line(j), ag.i);
+        std::fs::write(&p, lines.join("\n") + "\n")?;
+        ok(
+            &ag.leep(a, &["commit", "-m", &format!("scale a{} near", ag.i)])?,
+            "near commit",
+        )?;
+        ok(&ag.leep(a, &["land"])?, "near land on branch")?;
+    }
     // Overlapping agents edit one shared line, each its own way, as a last
     // commit on their branch.
     for ag in agents.iter().take(m.overlap_agents) {
@@ -694,6 +738,16 @@ fn merge(a: &Args, agents: &[Agent], logs: &[AgentLog], target: &str) -> Result<
             times.push(s);
         } else if o.status.code() == Some(5) {
             m.refused_conflict += 1;
+            if m.refusals.len() < 3 {
+                let err = String::from_utf8_lossy(&o.stderr);
+                m.refusals.push(
+                    err.lines()
+                        .filter(|l| !l.starts_with("landing "))
+                        .take(4)
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                );
+            }
         } else {
             *m.other_failures.entry(kind(&o)).or_default() += 1;
         }
@@ -755,6 +809,33 @@ fn merge(a: &Args, agents: &[Agent], logs: &[AgentLog], target: &str) -> Result<
                     g.map(|s| s.chars().take(200).collect::<String>())
                 ));
             }
+        }
+    }
+    if !near.is_empty() {
+        m.near_landed = near.iter().filter(|ag| landed[ag.i]).count();
+        let mut want: Vec<String> = near_base.lines().map(String::from).collect();
+        for (j, ag) in near.iter().enumerate() {
+            want[near_line(j)] = format!("line {} edited by a{}", near_line(j), ag.i);
+        }
+        let want = want.join("\n") + "\n";
+        let got = cat(a, ag0, target, NEAR)?;
+        if m.near_landed == near.len() && got.as_deref() == Some(want.as_str()) {
+            checks.push(format!(
+                "{NEAR}: {} branches edited their own lines of it; all landed, every edit kept, no markers",
+                near.len()
+            ));
+        } else {
+            good = false;
+            checks.push(format!(
+                "FAIL {NEAR}: {} of {} near branches landed; file {}",
+                m.near_landed,
+                near.len(),
+                if got.as_deref() == Some(want.as_str()) {
+                    "as expected"
+                } else {
+                    "differs"
+                }
+            ));
         }
     }
     let subs = subjects_above(a, ag0, target, &before_head, agents.len() + 10)?;
