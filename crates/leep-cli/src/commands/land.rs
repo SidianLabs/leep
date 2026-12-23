@@ -20,7 +20,7 @@ use crate::client::LogQuery;
 use crate::error::{exit, CliError, ErrorKind, Result};
 use crate::fmt::{one_line, plural, short};
 use crate::markers::{explain, Labels};
-use crate::materialize::{list_files, materialize};
+use crate::materialize::{materialize, target_files};
 use crate::overlay;
 use crate::state::{PendingLand, ResolvingLand, WorkCopy};
 use crate::status::{status, Status};
@@ -1068,7 +1068,7 @@ fn rebase_locally(
     let plan = overlay::plan_conflicts(
         ctx,
         onto,
-        list_files(ctx, &onto)?,
+        target_files(ctx, &onto)?,
         conflicts.to_vec(),
         clean.clone(),
         overlay::Keep::Theirs,

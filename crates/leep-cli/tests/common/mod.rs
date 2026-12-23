@@ -23,6 +23,29 @@ pub struct Data {
     pub requests: Vec<String>,
     /// The `Authorization` header of each of [`Data::requests`], if any.
     pub authorizations: Vec<Option<String>>,
+    /// Leave the last entry out of each diff answer, as a faulty server
+    /// might; a client must notice rather than trust it.
+    pub diff_drop: bool,
+    /// Answer every diff with this status (a 503 as an index behind).
+    pub diff_status: Option<u16>,
+    /// Never answer a diff: hold it until the client gives up.
+    pub diff_hang: bool,
+    /// Give the first diff entry this path, its sides keeping theirs.
+    pub diff_wrong_entry_path: Option<String>,
+    /// Set `next` on every diff answer, as if it went on.
+    pub diff_next: bool,
+    /// Answer every log with this status (a 503 as an index behind).
+    pub log_status: Option<u16>,
+    /// Give every changeset a root tree that is not its tree.
+    pub wrong_root: bool,
+    /// Leave the entry for this path out of each diff answer.
+    pub diff_drop_path: Option<String>,
+    /// Add an entry no changeset has to each diff answer.
+    pub diff_extra: bool,
+    /// Called once, at the first blob download (single or batch), then
+    /// cleared: a test edits files there, as a user would mid-download.
+    #[allow(clippy::type_complexity)]
+    pub on_first_blob: Option<Box<dyn FnOnce() + Send>>,
     pub blobs: HashMap<Hash, Vec<u8>>,
     pub changesets: HashMap<ChangesetId, Changeset>,
     pub files: HashMap<ChangesetId, BTreeMap<String, FileInfo>>,
@@ -144,6 +167,38 @@ pub struct Data {
     pub batch_cap: Option<usize>,
     /// The hashes of every batch request received.
     pub batches: Vec<Vec<Hash>>,
+    /// Advertise `blob-upload-batch` in `GET /v1/ready` and take `POST
+    /// /v1/blobs/upload` (ADR 0134). Off, the route answers a bare 404, as
+    /// an older server behind a proxy would.
+    pub upload_batch: bool,
+    /// Answer every batch upload with this status and a plain-text body,
+    /// like a proxy that refuses the path or the size.
+    pub upload_refuse: Option<u16>,
+    /// Hold every batch upload this long before answering.
+    pub upload_delay: Option<std::time::Duration>,
+    /// Read this many batch uploads more and never answer them, so their
+    /// client gives up, as on a link too slow for them; later ones are
+    /// answered at once. Unlike pacing a link, it does not depend on how
+    /// fast the runner is, or on a body the client gave up on still being
+    /// read out of the socket's buffer.
+    pub upload_hang: usize,
+    /// Answer a batch with a stored count one short.
+    pub upload_short: bool,
+    /// Refuse this many batch uploads more with a 413, then take them, so
+    /// one batch goes to single PUTs while the others are in flight. Each
+    /// refusal waits until a second batch has arrived: answered sooner, it
+    /// would send a batch not yet sent to single PUTs too, on a slow runner.
+    pub upload_refuse_next: usize,
+    /// Batch uploads whose body was read.
+    pub uploads_arrived: usize,
+    /// Hold every single blob PUT this long before answering.
+    pub put_delay: Option<std::time::Duration>,
+    /// Batch uploads held by `upload_hang`.
+    pub uploads_hung: usize,
+    /// The hashes of every batch upload received, refused ones included.
+    pub uploads: Vec<Vec<Hash>>,
+    /// `GET /v1/ready` requests answered.
+    pub ready_calls: usize,
     /// Advertise `land-id`, and answer a land whose id was seen with that
     /// land's result (ADR 0057).
     pub land_ids: bool,
@@ -378,7 +433,8 @@ impl Mock {
             .route("/v1/notes", get(list_notes).post(add_note))
             .route("/v1/ready", get(ready))
             .route("/v1/whoami", get(whoami))
-            .route("/v1/blobs/batch", post(blob_batch));
+            .route("/v1/blobs/batch", post(blob_batch))
+            .route("/v1/blobs/upload", post(blob_upload));
         let app = match tokens {
             Some(t) => router.layer(axum::middleware::from_fn_with_state(t, gate)),
             None => router,
@@ -470,6 +526,27 @@ impl Mock {
 
 type Resp<T> = Result<Json<T>, (StatusCode, Json<ErrorResponse>)>;
 
+/// `status` as the real server sends it; a 503 is an index behind (ADR
+/// 0058), which a client that waits for indexes retries in a second.
+fn status_err(status: u16) -> (StatusCode, Json<ErrorResponse>) {
+    let code = StatusCode::from_u16(status).unwrap();
+    let mut body = ErrorResponse::new("failed");
+    if status == 503 {
+        body.indexing = Some(leep_core::api::IndexingInfo {
+            kind: "history-tree-v4".into(),
+            behind: 3,
+            retry_after_ms: 1000,
+        });
+        body.code = Some("indexing".into());
+    }
+    (code, Json(body))
+}
+
+fn status_answer(status: u16) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    status_err(status).into_response()
+}
+
 fn err(code: StatusCode, msg: &str) -> (StatusCode, Json<ErrorResponse>) {
     (code, Json(ErrorResponse::new(msg)))
 }
@@ -504,6 +581,10 @@ async fn put_blob(
     if Hash::of_blob(&body) != h {
         return Err(err(StatusCode::BAD_REQUEST, "hash mismatch"));
     }
+    let delay = s.lock().unwrap().put_delay;
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
+    }
     let mut d = s.lock().unwrap();
     if d.fail_puts_after.is_some_and(|n| d.puts.len() >= n) {
         return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "blob store failed"));
@@ -520,6 +601,10 @@ async fn get_blob(
     let h: Hash = hash
         .parse()
         .map_err(|_| err(StatusCode::BAD_REQUEST, "bad hash"))?;
+    let hook = s.lock().unwrap().on_first_blob.take();
+    if let Some(f) = hook {
+        f();
+    }
     let delay = {
         let mut d = s.lock().unwrap();
         d.blob_gets_in_flight += 1;
@@ -1109,6 +1194,43 @@ async fn get_changeset(
     }
 }
 
+/// The root tree of `id`'s files, as the real server's `TreeNode`s give
+/// it. Built here by recursion on the first path component, apart from
+/// the client's own (bottom-up) builder, so each checks the other.
+fn root_tree(d: &Data, id: ChangesetId) -> Hash {
+    if d.wrong_root {
+        return Hash::of_blob(b"not this tree");
+    }
+    fn node(files: Vec<(&str, &FileInfo)>) -> Hash {
+        use leep_core::tree::{TreeEntry, TreeNode};
+        let mut n = TreeNode::default();
+        let mut dirs: BTreeMap<&str, Vec<(&str, &FileInfo)>> = BTreeMap::new();
+        for (p, f) in files {
+            match p.split_once('/') {
+                None => {
+                    n.entries.insert(
+                        p.to_string(),
+                        TreeEntry::File {
+                            content: f.content,
+                            kind: f.kind,
+                            size: f.size,
+                        },
+                    );
+                }
+                Some((dir, rest)) => dirs.entry(dir).or_default().push((rest, f)),
+            }
+        }
+        for (dir, sub) in dirs {
+            n.entries
+                .insert(dir.to_string(), TreeEntry::Dir { tree: node(sub) });
+        }
+        n.hash()
+    }
+    d.files.get(&id).map_or(Hash::of_blob(b""), |files| {
+        node(files.iter().map(|(p, f)| (p.as_str(), f)).collect())
+    })
+}
+
 fn changeset_info(d: &Data, id: ChangesetId) -> Resp<ChangesetInfo> {
     let cs = d
         .changesets
@@ -1118,7 +1240,7 @@ fn changeset_info(d: &Data, id: ChangesetId) -> Resp<ChangesetInfo> {
     Ok(Json(ChangesetInfo {
         id,
         generation: generation(d, id),
-        root_tree: Hash::of_blob(b""),
+        root_tree: root_tree(d, id),
         changeset: cs,
         path_at: None,
         renamed: None,
@@ -1501,6 +1623,10 @@ async fn log(
 ) -> axum::response::Response {
     let mut d = s.lock().unwrap();
     d.log_heads.push(id.clone());
+    if let Some(status) = d.log_status {
+        record(&mut d, "log", &raw);
+        return status_answer(status);
+    }
     match head_of(&d, &id) {
         Ok((id, resolved)) => {
             record(&mut d, "log", &raw);
@@ -1537,7 +1663,7 @@ fn log_of(d: &Data, id: ChangesetId, raw: &Option<String>) -> Resp<LogResponse> 
             entries.push(ChangesetInfo {
                 id: c,
                 generation,
-                root_tree: Hash::of_blob(b""),
+                root_tree: root_tree(d, c),
                 changeset: cs,
                 path_at: follow
                     .then(|| q.iter().find(|(k, _)| k == "path"))
@@ -1568,8 +1694,23 @@ fn log_of(d: &Data, id: ChangesetId, raw: &Option<String>) -> Resp<LogResponse> 
 /// File-level diff between two changesets, with rename detection when asked,
 /// like the real server (`renames=true`, `rename_threshold`).
 async fn diff(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Resp<DiffResponse> {
+    let hang = {
+        let mut d = s.lock().unwrap();
+        if d.diff_hang {
+            record(&mut d, "diff", &raw);
+        }
+        d.diff_hang
+    };
+    if hang {
+        // Longer than any test; the client's limit ends it.
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        return Err(err(StatusCode::GATEWAY_TIMEOUT, "held"));
+    }
     let mut d = s.lock().unwrap();
     record(&mut d, "diff", &raw);
+    if let Some(status) = d.diff_status {
+        return Err(status_err(status));
+    }
     let q: HashMap<String, String> = pairs(&raw).into_iter().collect();
     let id = |k: &str| -> Result<Option<ChangesetId>, ()> {
         q.get(k).map(|v| v.parse().map_err(|_| ())).transpose()
@@ -1580,7 +1721,14 @@ async fn diff(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Resp<DiffResp
         .map_err(bad_id)?
         .ok_or_else(|| err(StatusCode::BAD_REQUEST, "missing to"))?;
     let none = BTreeMap::new();
-    let old = from.map_or(&none, |f| &d.files[&f]);
+    let old = match from {
+        None => &none,
+        Some(f) => d
+            .files
+            .get(&f)
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, "no such changeset"))?,
+    };
+    let prefix = q.get("prefix").map_or("", String::as_str);
     let new = d
         .files
         .get(&to)
@@ -1591,14 +1739,42 @@ async fn diff(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Resp<DiffResp
         .chain(new.keys())
         .collect::<std::collections::BTreeSet<_>>()
     {
+        if !RepoPath::new(path.as_str()).unwrap().is_within(prefix) {
+            continue;
+        }
         let (o, n) = (old.get(path), new.get(path));
-        if o.map(|f| (f.content, f.kind)) != n.map(|f| (f.content, f.kind)) {
+        // As the real tree diff: any field of the entry, size included.
+        if o.map(|f| (f.content, f.kind, f.size)) != n.map(|f| (f.content, f.kind, f.size)) {
             entries.push(DiffEntry {
                 path: RepoPath::new(path.as_str()).unwrap(),
                 old: o.cloned(),
                 new: n.cloned(),
             });
         }
+    }
+    if d.diff_drop {
+        entries.pop();
+    }
+    if let Some(p) = &d.diff_wrong_entry_path {
+        if let Some(e) = entries.first_mut() {
+            e.path = RepoPath::new(p.as_str()).unwrap();
+        }
+    }
+    if let Some(p) = &d.diff_drop_path {
+        entries.retain(|e| e.path.as_str() != p);
+    }
+    if d.diff_extra {
+        let content = Hash::of_blob(b"diff_extra");
+        entries.push(DiffEntry {
+            path: RepoPath::new("zzz-not-in-any-changeset").unwrap(),
+            old: None,
+            new: Some(FileInfo {
+                path: RepoPath::new("zzz-not-in-any-changeset").unwrap(),
+                content,
+                kind: FileKind::Regular,
+                size: 10,
+            }),
+        });
     }
     let mut resp = DiffResponse {
         entries,
@@ -1626,6 +1802,9 @@ async fn diff(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Resp<DiffResp
         .retain(|r| entries.iter().any(|e| e.path == r.to));
     resp.entries = entries;
     resp.next = next;
+    if d.diff_next && resp.next.is_none() {
+        resp.next = Some("zzzz".into());
+    }
     Ok(Json(resp))
 }
 
@@ -1656,7 +1835,7 @@ async fn last_change(
         changeset: ChangesetInfo {
             id,
             generation: 0,
-            root_tree: Hash::of_blob(b""),
+            root_tree: root_tree(&d, id),
             changeset: cs,
             path_at: None,
             renamed: None,
@@ -1945,10 +2124,14 @@ async fn list_notes(
 /// 404 unless `batch` or `land_ids` is on, like a server from before
 /// `/v1/ready` named features; with one, ready and naming it.
 async fn ready(State(s): State<Shared>) -> Resp<ReadyResponse> {
-    let d = s.lock().unwrap();
+    let mut d = s.lock().unwrap();
+    d.ready_calls += 1;
     let mut features = Vec::new();
     if d.batch {
         features.push(FEATURE_BLOB_BATCH.to_string());
+    }
+    if d.upload_batch {
+        features.push(FEATURE_BLOB_UPLOAD_BATCH.to_string());
     }
     if d.land_ids {
         features.push(FEATURE_LAND_ID.to_string());
@@ -1969,6 +2152,10 @@ async fn blob_batch(
     State(s): State<Shared>,
     Json(req): Json<BlobBatchRequest>,
 ) -> Result<Vec<u8>, (StatusCode, Json<ErrorResponse>)> {
+    let hook = s.lock().unwrap().on_first_blob.take();
+    if let Some(f) = hook {
+        f();
+    }
     let mut d = s.lock().unwrap();
     if !d.batch {
         return Err(err(StatusCode::NOT_FOUND, "no such route"));
@@ -1986,4 +2173,85 @@ async fn blob_batch(
         }
     }
     Ok(out.finish())
+}
+
+/// `POST /v1/blobs/upload`: every blob's hash checked before any is kept,
+/// as the server does; `upload_refuse` answers like a proxy instead.
+async fn blob_upload(
+    State(s): State<Shared>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // The real server refuses any other type before it reads the body.
+    if headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .is_none_or(|v| v != "application/octet-stream")
+    {
+        return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "wrong content type").into_response();
+    }
+    // A client that gave up closed the connection part way.
+    let Ok(body) = axum::body::to_bytes(body, usize::MAX).await else {
+        return err(StatusCode::BAD_REQUEST, "body cut short").into_response();
+    };
+    let hang = {
+        let mut d = s.lock().unwrap();
+        let hang = d.upload_hang > 0;
+        if hang {
+            d.upload_hang -= 1;
+            d.uploads_hung += 1;
+        }
+        hang
+    };
+    if hang {
+        // Longer than any test; the client's timeout ends it.
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        return err(StatusCode::GATEWAY_TIMEOUT, "held").into_response();
+    }
+    let refuse = {
+        let mut d = s.lock().unwrap();
+        d.uploads_arrived += 1;
+        let refuse = d.upload_refuse_next > 0;
+        if refuse {
+            d.upload_refuse_next -= 1;
+            d.uploads.push(Vec::new());
+        }
+        refuse
+    };
+    if refuse {
+        // At most 30 s: a client that sends a single batch gets its answer.
+        for _ in 0..6000 {
+            if s.lock().unwrap().uploads_arrived >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        return (StatusCode::PAYLOAD_TOO_LARGE, "refused by proxy").into_response();
+    }
+    let delay = s.lock().unwrap().upload_delay;
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
+    }
+    let mut d = s.lock().unwrap();
+    let items = match leep_core::blob_batch::decode_upload(&body, MAX_BLOB_UPLOAD_BATCH) {
+        Ok(items) => items,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &e.to_string()).into_response(),
+    };
+    d.uploads.push(items.iter().map(|(h, _)| *h).collect());
+    if !d.upload_batch {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    if let Some(code) = d.upload_refuse {
+        return (StatusCode::from_u16(code).unwrap(), "refused by proxy").into_response();
+    }
+    if items.iter().any(|(h, data)| Hash::of_blob(data) != *h) {
+        return err(StatusCode::BAD_REQUEST, "hash mismatch").into_response();
+    }
+    for (h, data) in &items {
+        d.blobs.insert(*h, data.to_vec());
+    }
+    Json(BlobUploadResponse {
+        stored: items.len() as u32 - u32::from(d.upload_short),
+    })
+    .into_response()
 }

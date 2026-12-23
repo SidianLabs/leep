@@ -37,6 +37,145 @@ pub fn list_files(ctx: &Ctx, id: &ChangesetId) -> Result<BTreeMap<String, FileIn
     Ok(out)
 }
 
+/// Files of `to`, as [`list_files`] gives them, built from the working
+/// copy's record and the diff from its base where that is provably `to`'s
+/// tree: one small diff instead of listing every file. Anything that
+/// cannot be proven is listed, as before.
+pub fn target_files(ctx: &Ctx, to: &ChangesetId) -> Result<BTreeMap<String, FileInfo>> {
+    if let Some((base, record)) = recorded(ctx) {
+        if let Some(files) = by_diff(ctx, &base, record, to) {
+            return Ok(files);
+        }
+    }
+    list_files(ctx, to)
+}
+
+/// Files of `to` from those of `from` (`from_files`, complete, as
+/// [`list_files`] or [`target_files`] gave them) and the diff between the
+/// two, proven as in [`target_files`]; else listed.
+pub fn files_from(
+    ctx: &Ctx,
+    from: &ChangesetId,
+    from_files: &BTreeMap<String, FileInfo>,
+    to: &ChangesetId,
+) -> Result<BTreeMap<String, FileInfo>> {
+    if by_diff_allowed(ctx) {
+        if let Some(files) = by_diff(ctx, from, from_files.clone(), to) {
+            return Ok(files);
+        }
+    }
+    list_files(ctx, to)
+}
+
+/// A full checkout, and not turned off with `LEEP_LIST_BY_DIFF=0`. A
+/// sparse checkout's files are not a whole tree, so they cannot be proven.
+fn by_diff_allowed(ctx: &Ctx) -> bool {
+    std::env::var("LEEP_LIST_BY_DIFF").map_or(true, |v| v.trim() != "0")
+        && ctx.wc.prefixes() == [String::new()]
+}
+
+/// The base and the record as a listing, for the diff to start from.
+/// Skipped while a checkout or overlay was cut off or a merge or pick
+/// waits for its commit, when the record is likely not the base's tree;
+/// that saves the two requests only, as the proof would refuse it anyway.
+fn recorded(ctx: &Ctx) -> Option<(ChangesetId, BTreeMap<String, FileInfo>)> {
+    let st = &ctx.wc.state;
+    if !by_diff_allowed(ctx)
+        || st.materializing.is_some()
+        || st.overlaying.is_some()
+        || st.merge_in_progress.is_some()
+        || st.pick_in_progress.is_some()
+    {
+        return None;
+    }
+    let base = st.base?;
+    let mut record = BTreeMap::new();
+    for (p, f) in &st.files {
+        let info = FileInfo {
+            path: leep_core::RepoPath::new(p.as_str()).ok()?,
+            content: f.content,
+            kind: f.kind,
+            size: f.size,
+        };
+        record.insert(p.clone(), info);
+    }
+    Some((base, record))
+}
+
+/// How long the diff and the log entry together may take before the
+/// listing is used instead. Both are small: in a 100,000-file tree the
+/// diff of a few files answered in 14 ms locally and 67 ms at a 50 ms
+/// round trip, while the listing it replaces took 1.6 s and 2.4 s. A full
+/// page (10,000 entries, about 3 MB) still fits at about 300 KB/s. Past
+/// it, the move pays this much more than the listing, never a retry
+/// schedule or an index wait. `LEEP_LIST_BY_DIFF_LIMIT_MS` sets it, for
+/// tests only.
+fn proof_limit() -> Duration {
+    std::env::var("LEEP_LIST_BY_DIFF_LIMIT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map_or(Duration::from_secs(10), Duration::from_millis)
+}
+
+/// `files` (said to be `from`'s) with the diff to `to` applied, if the
+/// result's root tree is `to`'s as the server states it. `None` sends the
+/// caller to the listing, at once and silently: the diff or the log entry
+/// failed, or took past [`proof_limit`] together (each is sent once, never
+/// retried or waited for); the diff ran past one page; an entry's path or
+/// old side is not what it should be; the map is not a tree; or its tree
+/// differs from `to`'s. That last catches a record that drifted anywhere
+/// and a diff answer missing or adding an entry.
+fn by_diff(
+    ctx: &Ctx,
+    from: &ChangesetId,
+    mut files: BTreeMap<String, FileInfo>,
+    to: &ChangesetId,
+) -> Option<BTreeMap<String, FileInfo>> {
+    let deadline = Instant::now() + proof_limit();
+    let left = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+    };
+    let limit = leep_core::api::MAX_PATHS_LIMIT;
+    let diff = ctx.client.diff_page_once(from, to, limit, left()?).ok()?;
+    if diff.next.is_some() {
+        return None;
+    }
+    for e in diff.entries {
+        let path = e.path.to_string();
+        // Each side names its own path; one that differs is not this entry.
+        if [&e.old, &e.new]
+            .into_iter()
+            .flatten()
+            .any(|f| f.path != e.path)
+        {
+            return None;
+        }
+        let held = files.get(&path).map(|f| (f.content, f.kind));
+        if held != e.old.as_ref().map(|f| (f.content, f.kind)) {
+            return None;
+        }
+        match e.new {
+            Some(f) => files.insert(path, f),
+            None => files.remove(&path),
+        };
+    }
+    // From the server's own record of `to`, never from the diff's answer.
+    let entry = ctx.client.log_head_once(to, left()?).ok()??;
+    if entry.id != *to {
+        return None;
+    }
+    // Not a tree at all (a file beside a folder of its name): not proven.
+    let root = crate::tree_hash::root_of(
+        files
+            .values()
+            .map(|f| (f.path.as_str(), f.content, f.kind, f.size)),
+    )?;
+    (root == entry.root_tree).then_some(files)
+}
+
 /// Make the working copy match `target` and record it as the base.
 ///
 /// Only paths whose recorded content differs are touched. Untracked files in
@@ -48,7 +187,7 @@ pub fn list_files(ctx: &Ctx, id: &ChangesetId) -> Result<BTreeMap<String, FileIn
 /// local edits; running it again with the same target finishes it. State is
 /// saved even on failure so the files already moved are recorded.
 pub fn materialize(ctx: &mut Ctx, target: ChangesetId, force: bool) -> Result<Stats> {
-    let listing = list_files(ctx, &target)?;
+    let listing = target_files(ctx, &target)?;
     materialize_listed(ctx, target, listing, force)
 }
 
@@ -91,7 +230,16 @@ fn run(
         .collect();
     // Old spellings whose file is now the target's under its new one, each
     // with that path.
-    let gone = respelled(&ctx.wc.root, &stale, &listing);
+    let gone = respelled(
+        &ctx.wc.root,
+        &stale,
+        &listing,
+        &ctx.wc.state.files,
+        resuming,
+    );
+    // Their new spellings, which status may report gone: the file is found
+    // under the old one.
+    let respelled_as: HashSet<&str> = gone.values().map(String::as_str).collect();
     // What status saw at each path it reported, for the checks before
     // each write: the file as it is now, or `None` if it is gone.
     let mut seen_dirty: BTreeMap<String, Option<(Hash, FileKind)>> = BTreeMap::new();
@@ -107,6 +255,11 @@ fn run(
                 .iter()
                 .filter(|e| {
                     let now = e.now.as_ref().map(|n| n.content);
+                    if e.change == Change::Deleted && respelled_as.contains(e.path.as_str()) {
+                        // Found under its old spelling, holding what it
+                        // should; its check before its write looks again.
+                        return false;
+                    }
                     if let Some(p) = gone.get(&e.path) {
                         // Its file is the target's `p`: gone under this
                         // name, or found under it holding what `p` should.
@@ -580,43 +733,72 @@ pub(crate) fn case_renames<'a>(
 }
 
 /// Where case is ignored, the stale paths whose file on disk is a path of
-/// the target under another spelling, each with that path: a checkout killed after it wrote
-/// `read.txt` and before it saved the state still records `Read.txt`, which
-/// now opens `read.txt`. Such a path is only dropped from the record:
-/// checking it would find the target's content, and removing it would
-/// delete the target's file. Decided by the target's files, which may be
-/// recorded already, and only when the folders spell the target's path
-/// and not the stale one; a shared folded name, or a folder that cannot be
-/// listed, keeps the checks.
+/// the target under another spelling, each with that path: a checkout
+/// killed after it wrote `read.txt` and before it saved the state still
+/// records `Read.txt`, which now opens `read.txt`. Such a path is only
+/// dropped from the record: checking it would find the target's content,
+/// and removing it would delete the target's file. Decided by the target's
+/// files, which may be recorded already; a folded name two target or two
+/// stale paths share, or a folder that cannot be listed, keeps the checks.
 fn respelled(
     root: &Path,
     stale: &[String],
     target: &BTreeMap<String, FileInfo>,
+    records: &BTreeMap<String, FileState>,
+    resuming: bool,
 ) -> HashMap<String, String> {
-    let mut out = HashMap::new();
     if stale.is_empty() || !status::folds_case(root) {
-        return out;
+        return HashMap::new();
     }
-    let mut targets: HashMap<String, Option<&str>> = HashMap::new();
-    for p in target.keys() {
-        targets
-            .entry(p.to_lowercase())
-            .and_modify(|v| *v = None)
-            .or_insert(Some(p));
+    pair_respelled(stale, target, records, resuming, &mut Listings::new(root))
+}
+
+/// [`respelled`] after its check of the file system. A stale path pairs
+/// with the target's path of its folded name when the folders spell the
+/// target's path and not the stale one. While resuming, also when its own
+/// folder kept the old spelling (an untracked file left in it, so the new
+/// file was written there): then only if the file holds exactly what the
+/// target's path should, and not what the stale path recorded, which only
+/// the killed run's write explains.
+fn pair_respelled(
+    stale: &[String],
+    target: &BTreeMap<String, FileInfo>,
+    records: &BTreeMap<String, FileState>,
+    resuming: bool,
+    listings: &mut Listings,
+) -> HashMap<String, String> {
+    fn unique<'a>(paths: impl Iterator<Item = &'a String>) -> HashMap<String, Option<&'a str>> {
+        let mut by_folded: HashMap<String, Option<&str>> = HashMap::new();
+        for p in paths {
+            by_folded
+                .entry(p.to_lowercase())
+                .and_modify(|v| *v = None)
+                .or_insert(Some(p));
+        }
+        by_folded
     }
-    let mut stales: HashMap<String, Option<&str>> = HashMap::new();
-    for q in stale {
-        stales
-            .entry(q.to_lowercase())
-            .and_modify(|v| *v = None)
-            .or_insert(Some(q));
-    }
-    let mut listings = Listings::new(root);
-    for (folded, q) in stales {
-        if let (Some(q), Some(Some(p))) = (q, targets.get(&folded)) {
-            if *p != q && listings.spelled(p, q) {
-                out.insert(q.to_string(), p.to_string());
-            }
+    let targets = unique(target.keys());
+    let root = listings.root.clone();
+    let mut out = HashMap::new();
+    for (folded, q) in unique(stale.iter()) {
+        let (Some(q), Some(Some(p))) = (q, targets.get(&folded)) else {
+            continue;
+        };
+        if *p == q {
+            continue;
+        }
+        let holds_target = || {
+            let (want, rec) = (&target[*p], records.get(q));
+            let abs = root.join(q);
+            let found = fs::symlink_metadata(&abs)
+                .ok()
+                .filter(|md| !md.is_dir())
+                .and_then(|md| scan_file(&abs, &md, None).ok());
+            found.is_some_and(|f| f.content == want.content && same_kind(f.kind, want.kind))
+                && rec.is_some_and(|r| r.content != want.content)
+        };
+        if listings.spelled(p, q) || (resuming && holds_target()) {
+            out.insert(q.to_string(), p.to_string());
         }
     }
     out
@@ -1274,6 +1456,99 @@ mod tests {
             assert!(!spelled("Read.txt", "read.txt"));
             assert!(!spelled("Dir/a.txt", "dir/a.txt"));
         }
+    }
+
+    fn info(path: &str, body: &[u8]) -> FileInfo {
+        FileInfo {
+            path: leep_core::RepoPath::new(path).unwrap(),
+            content: Hash::of_blob(body),
+            kind: FileKind::Regular,
+            size: body.len() as u64,
+        }
+    }
+
+    fn rec(body: &[u8]) -> FileState {
+        FileState::unverified(Hash::of_blob(body), FileKind::Regular, body.len() as u64)
+    }
+
+    /// Which stale paths a resume takes as another spelling of a target
+    /// path, here where folders keep case (the rule is the same where they
+    /// do not; only the file system differs).
+    #[test]
+    fn a_stale_path_pairs_only_with_one_target_spelling() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let pair = |stale: &[&str], target: &[(&str, &[u8])], resuming: bool| {
+            let stale: Vec<String> = stale.iter().map(|s| s.to_string()).collect();
+            let target: BTreeMap<String, FileInfo> = target
+                .iter()
+                .map(|(p, b)| (p.to_string(), info(p, b)))
+                .collect();
+            let records: BTreeMap<String, FileState> =
+                stale.iter().map(|q| (q.clone(), rec(b"one"))).collect();
+            let mut v: Vec<(String, String)> = pair_respelled(
+                &stale,
+                &target,
+                &records,
+                resuming,
+                &mut Listings::new(root),
+            )
+            .into_iter()
+            .collect();
+            v.sort();
+            v
+        };
+        let one = |q: &str, p: &str| vec![(q.to_string(), p.to_string())];
+
+        // The folder spells the target's path and not the stale one.
+        fs::write(root.join("read.txt"), "two").unwrap();
+        if fs::symlink_metadata(root.join("READ.txt")).is_ok() {
+            return; // this folder ignores case
+        }
+        assert_eq!(
+            pair(&["Read.txt"], &[("read.txt", b"two")], false),
+            one("Read.txt", "read.txt")
+        );
+        // Two stale paths, or two target paths, of one folded name.
+        assert!(pair(&["Read.txt", "READ.txt"], &[("read.txt", b"two")], false).is_empty());
+        assert!(pair(
+            &["Read.txt"],
+            &[("read.txt", b"two"), ("rEAD.txt", b"two")],
+            false
+        )
+        .is_empty());
+        // A folder that cannot be listed.
+        let missing = |resuming| {
+            let stale = vec!["Gone/a.txt".to_string()];
+            let target: BTreeMap<String, FileInfo> =
+                [("gone/a.txt".to_string(), info("gone/a.txt", b"two"))].into();
+            let records = [("Gone/a.txt".to_string(), rec(b"one"))].into();
+            pair_respelled(
+                &stale,
+                &target,
+                &records,
+                resuming,
+                &mut Listings::new(root),
+            )
+        };
+        assert!(missing(false).is_empty() && missing(true).is_empty());
+
+        // The old folder kept its spelling, and the file under the stale
+        // path: paired only while resuming, and only if it holds exactly
+        // the target's content, not the stale path's own record.
+        fs::create_dir_all(root.join("Dir")).unwrap();
+        fs::write(root.join("Dir/a.txt"), "two").unwrap();
+        let kept = |resuming| pair(&["Dir/a.txt"], &[("dir/a.txt", b"two")], resuming);
+        assert!(kept(false).is_empty());
+        assert_eq!(kept(true), one("Dir/a.txt", "dir/a.txt"));
+        // Other content: an edit (or a hand rename with changes) is not
+        // taken for the killed run's write.
+        fs::write(root.join("Dir/a.txt"), "mine").unwrap();
+        assert!(kept(true).is_empty());
+        // The record's own content (a rename that keeps the content, not
+        // yet written): nothing tells the write apart, so no pair.
+        fs::write(root.join("Dir/a.txt"), "one").unwrap();
+        assert!(pair(&["Dir/a.txt"], &[("dir/a.txt", b"one")], true).is_empty());
     }
 
     /// Renaming many files in one folder lists that folder once, and a

@@ -834,7 +834,13 @@ OPERATIONS.md.
 
 **Commit** (`leep commit`):
 1. The client hashes changed files and calls `POST /v1/blobs/missing`.
-2. It uploads only the blobs the server lacks, with `PUT /v1/blobs/{hash}`.
+2. It uploads only the blobs the server lacks: to a server that lists the
+   `blob-upload-batch` feature, blobs up to 1 MiB go up to 1024 (8 MiB) to a
+   `POST /v1/blobs/upload` (ADR 0134), stored all or nothing and claimed as
+   single uploads are; larger blobs, and every blob for an older server or
+   through a proxy that refuses batches, go with `PUT /v1/blobs/{hash}`. A
+   batch that times out is sent again a step down (one in flight, smaller,
+   then single PUTs) rather than failing the commit.
 3. It sends `POST /v1/changesets`. The server validates the changeset, derives
    its tree and returns the id.
 Nothing mutable has changed yet; the changeset is just an addressable object.
@@ -1138,7 +1144,12 @@ them the target already holds as server copies, found as a land finds them
 left out, so a commit that landed while the working copy stayed on it is
 not sent again ([ADR 0135](adr/0135-sync-skips-landed-commits.md)).
 `WorkCopy::save_state` is the only writer of `state.json`. Uncommitted
-work is whatever differs from that record. A plain checkout (`materialize.rs`)
+work is whatever differs from that record. A move to another changeset
+builds the target's files from that record and one `GET /v1/diff` from the
+base, and uses them only if their root tree, hashed by the client
+(`tree_hash.rs`), is the target's `root_tree`; anything else, and every
+sparse checkout, lists the target's files as before
+([ADR 0137](adr/0137-moves-list-by-a-proven-diff.md)). A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
 `materializing` until the base is recorded, so a run cut off part-way blocks
 `status` and `commit` until it is run again. `sync` with local changes and
@@ -1788,7 +1799,7 @@ except where noted.
 | Filesystem packs | A pack is published by renaming its fsynced index into place after its fsynced pack file, fsyncing `packs/` after each; a delete of a packed object is one fsynced tombstone line | Nothing partial is ever read: an unpublished pack has no index, and a torn tombstone line is ignored, then cut off under the lock by the next append so it cannot swallow that append's first line. Loose copies and replaced packs are deleted only after the fence, so a reader that listed the old layout still finds every object | A delete that errors after its tombstone was written has deleted; repeating it is a no-op |
 | Object store (S3) | One PUT | No partial objects | Same as above |
 | Object store packs | A pack is published by uploading its index after the complete pack (a multipart upload is invisible until completed); a delete of a packed object is one tombstone object per pack | Nothing partial is ever read. Loose copies and replaced packs are deleted only after the fence, and readers list `packs/` again on a miss or a missing pack | A delete that errors after its tombstones were written has deleted; repeating it is a no-op |
-| `CachedBlobStore` | None (memory) | Gone with the process | A failed put or read caches nothing; a deleted blob can be served from the cache until evicted, which is harmless because only unreferenced blobs are deleted |
+| `CachedBlobStore` | None (memory) | Gone with the process | It caches copies, so `--cache-bytes` bounds the memory it keeps even when a blob arrives as a slice of a larger buffer (a batch upload's body, ADR 0134). A failed put or read caches nothing; a deleted blob can be served from the cache until evicted, which is harmless because only unreferenced blobs are deleted |
 
 Derived data is only ever missing after a failure, never wrong: a row is
 written after the values it is computed from exist, and derivation retries

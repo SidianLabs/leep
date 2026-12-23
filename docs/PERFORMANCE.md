@@ -5344,13 +5344,133 @@ Everyday commands in the checkout stay under a second, dominated by
 reading the 100,000 files' metadata (0.5 s). Two things scale with the
 size of the repository rather than with the change:
 
-- The first commit of a tree uploads each file as its own `PUT`: 99,000
-  requests, 62 s on localhost and 196 s at 50 ms (32 at a time). Uploads
-  have no batched form, unlike downloads.
+- The first commit of a tree uploaded each file as its own `PUT`: 99,000
+  requests, 62 s on localhost and 196 s at 50 ms (32 at a time). Batched
+  uploads (ADR 0134) take it to 113 requests and about 25 s on both;
+  see "Batched upload".
 - Moving the working copy between two commits lists the whole target
   (10 pages, 15 MB) even when 5 files differ: 1.4 s on localhost, 2.3 s at
   50 ms, more on a link with little bandwidth. A warm init and both
-  retries pay the same 15 MB.
+  retries pay the same 15 MB. Since ADR 0137 a move goes by a proven diff instead; see "Moves by
+  diff" below. A warm init and the retries still list.
+
+### Moves by diff
+
+[ADR 0137](adr/0137-moves-list-by-a-proven-diff.md) builds the target's
+files from the working copy's record and one `GET /v1/diff`, proven
+against the target's root tree, instead of listing them. Measured
+2026-12-23 on the same machine and setup as above (release build, SQLite,
+localhost and 25 ms each way), on a tree of the same shape (100,000
+paths, 7,479 folders) whose files are small (median 200 B): the listing's
+cost follows the paths, not the bytes. Each step ran with
+`LEEP_LIST_BY_DIFF=0` and without it, interleaved, on the same binary and
+data; medians of 3 runs (6 for the switch), localhost / 50 ms.
+`scripts/scale-switch-by-diff.sh` runs it. Raw:
+[research/scale/switch-by-diff-2026-12-23.jsonl](research/scale/switch-by-diff-2026-12-23.jsonl).
+
+| | Listing | By diff | Requests | Listing pages | Server CPU (local) |
+|---|---|---|---|---|---|
+| Switch to a branch 5 files away | 1.56 s / 2.38 s | 0.98 s / 1.34 s | 15 → 6 | 11 → 0 | 0.58 → 0.07 s |
+| Land on a moved branch, clean | 1.54 s / 2.32 s | 0.94 s / 1.28 s | 15 → 6 | 11 → 0 | 0.66 → 0.10 s |
+| Land on a moved branch, one uncommitted change carried | 2.67 s / 4.35 s | 1.54 s / 2.24 s | 32 → 13 | 22 → 0 | 1.23 → 0.13 s |
+| Sync onto a moved branch with one uncommitted change | 2.53 s / 4.06 s | 1.35 s / 1.97 s | 29 → 10 | 22 → 0 | 1.13 → 0.10 s |
+
+(11 pages, not 10: this tree holds one more file than 100,000.) A move by
+diff asks for one diff and one log entry for each listing it replaces
+(the carry and the sync replace two: the new base and the rebased
+snapshot). The client's CPU hardly changes (0.99 → 0.91 s for the
+switch): what is left is reading the files' metadata, `state.json` and
+the 60-80 ms of hashing the map, so that is now the floor rather than the
+listing. A sparse checkout still lists.
+
+## Batched upload
+
+What `POST /v1/blobs/upload` (ADR 0134) does to a commit of many new
+files. Measured 2026-12-23 on the sandbox and with the settings of "Full
+checkout at 100,000 files": 8 vCPUs, 8 GB, release builds, a
+`leep-server` with SQLite metadata and file blobs on the same machine,
+reached directly or through `leep-scale proxy` adding 25 ms each way. The
+tree is the same `leep-scale tree --files 100000 --seed 1` (755 MB). Each
+line is the import step of `scripts/scale-checkout.sh`: a fresh server,
+then one `leep commit` of the whole tree, measured by `leep-scale measure`
+(requests are the server's `leep_http_requests_total`). One run per line.
+
+| First commit of the tree | Localhost | 50 ms RTT | Requests | Server peak |
+|---|---|---|---|---|
+| One `PUT` per blob (before) | 62.5 s | 196 s | 98,980 / 99,041 | 607 / 996 MB |
+| Batches | 25.1 s | 25.6 s | 113 | 757 / 673 MB |
+
+The 113 requests are 101 batches, 10 `POST /v1/blobs/missing`, the
+create and a notices poll. Latency no longer shows: four batches of up to
+8 MiB in flight hide the round trip, and both runs are bound by CPU,
+about 23 to 25 s of the server's and 17 s of the CLI's, including a
+`POST /v1/changesets` of 9 to 10 s that creates the 100,000-file
+changeset. The CLI's peak is 246 / 253 MB (128 / 180 MB before), for the
+batches it encodes. The 50 ms baseline is not like for like on memory:
+its server had served before and started from 391 MB resident, against
+about 23 MB for every other line, so its 996 MB peak includes that.
+Without the cache copy below, the same commit took 25.0 s and 23.5 s, so
+the copy costs less than the 1 to 2 s the runs vary by.
+
+A commit of 2,000 new files of about 2.5 KB on localhost, three runs each,
+median and range:
+
+| Build | Time | Requests | Server peak |
+|---|---|---|---|
+| Before (single `PUT`s) | 1.49 s (1.48 - 1.51) | 2,003 | 47 MB |
+| Batches | 0.36 s (0.36 - 0.37) | 5 (2 batches) | 41 MB |
+| Batches, `LEEP_BLOB_UPLOAD_BATCH=0` | 1.43 s (1.37 - 1.48) | 2,003 | 48 MB |
+
+A one-file commit is one `PUT` in all three.
+
+**Server memory.** The blobs of a batch reach the store as slices of the
+request body, and the blob cache, charged per entry by its length, used
+to keep them as they were: each cached 2.5 KB blob kept its whole 8 MiB
+body alive, so `--cache-bytes` (256 MiB) did not bound what it held. On
+the 100,000-file commit the server's resident memory climbed through the
+6.5 s of batches to 831 MB, with at most four batches in flight, and fell
+in the create, whose tree nodes evicted those slices. The cache now
+stores copies (ADR 0134, section 5). Where the memory goes, split at the
+request times in the server's log
+([research/scale/upload/memory.sh](research/scale/upload/memory.sh); one
+run per line, localhost):
+
+| Server | End of the batches | Peak in the batches | Peak in the create | High-water mark |
+|---|---|---|---|---|
+| Slices cached (before the copy) | 831 MB | 831 MB | 831 MB | 834 MB |
+| Slices cached, `--cache-bytes 0` | 236 MB | 236 MB | 566 MB | 566 MB |
+| Slices cached, `--cache-bytes 0 --background-repack off` | 79 MB | 125 MB | 213 MB | 213 MB |
+| Copies cached | 508 / 724 / 669 MB | 508 / 749 / 712 MB | 717 / 729 / 684 MB | 725 / 749 / 712 MB |
+| Copies cached, `MALLOC_MMAP_THRESHOLD_=131072` | 511 MB | 581 MB | 573 MB | 597 MB |
+
+- About 600 MB of the 831 MB was request bodies kept by the cache. With
+  copies, the end of the batches should be the 236 MB without a cache
+  plus the cache's 256 MiB (268 MB), 504 MB; with a fixed `malloc`
+  threshold it measured 511 MB.
+- With glibc's defaults the same run ends the batches anywhere from
+  508 to 724 MB. That is freed memory `malloc` has not given back, not
+  memory anything holds: once an 8 MiB body is freed, glibc raises its
+  `mmap` threshold, later bodies come from the heap, and the small cached
+  copies placed after them keep that memory from going back to the
+  system. Pinning the threshold keeps the bodies in mappings of their
+  own, returned on free, and the run lands on 511 MB.
+  `--malloc-trim-bytes` paces the trims that give such memory back
+  ("Memory per process" in `docs/OPERATIONS.md`).
+- About 110 MB is the background repack merging the packs the batches
+  write (each batch is written as one pack, ADR 0068; more than 32 start
+  a merge). That is expected, and passes when the merge does.
+- The rest, about 90 MB above a 36 MB base, is four bodies in flight and
+  their decoded copies.
+
+**Slow uplinks.** Four full batches in flight need about 115 KiB/s
+between them to finish inside their timeouts (30 s plus the body at
+32 KiB/s). Below that a batch times out and the upload steps down: one
+batch at a time, then batches of at most 1 MiB, then a `PUT` per blob,
+which finishes wherever single uploads of small files did. Each step
+costs the timeout of the batch that failed, up to 286 s at the first.
+This was not measured on a real slow link. The CLI's tests drive it
+against a mock that takes bodies at a fixed rate shared by every batch
+in flight, with the timeouts scaled down.
 
 ## Agents on separate branches
 

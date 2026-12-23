@@ -220,6 +220,13 @@ fn every_writing_command_refuses() {
         &["checkout", "main"],
         &["restore", "a.txt"],
         &["undo"],
+        // Each of these moves the working copy by a diff and a log entry
+        // (ADR 0137), requests that must not reach the other server either.
+        &["reset", "main"],
+        &["merge", "main"],
+        &["cherry-pick", "main"],
+        &["revert", "main"],
+        &["stash", "pop"],
     ] {
         let out = env.run(&env.repo(), args, Some(&env.other.url));
         assert_eq!(

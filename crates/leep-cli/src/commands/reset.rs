@@ -9,7 +9,7 @@ use leep_core::ChangesetId;
 use super::{print_json, Ctx};
 use crate::error::{CliError, Result};
 use crate::fmt::{plural, short};
-use crate::materialize::{list_files, materialize};
+use crate::materialize::{materialize, target_files};
 use crate::state::FileState;
 use crate::status::{status, Change};
 
@@ -64,7 +64,7 @@ pub fn run(ctx: &mut Ctx, args: &ResetArgs) -> Result<i32> {
     };
     // Resolves the content before anything changes: an unknown or broken REV
     // fails here.
-    let listing = list_files(ctx, &target)?;
+    let listing = target_files(ctx, &target)?;
     let before = status(&ctx.wc)?;
     if args.hard && !args.force && !before.is_clean() {
         return Err(CliError::user(

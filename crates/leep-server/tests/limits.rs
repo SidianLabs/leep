@@ -923,6 +923,76 @@ async fn a_spent_budget_answers_503_with_retry_after_until_bodies_finish() {
     );
 }
 
+#[tokio::test]
+async fn a_cut_batch_upload_gives_its_budget_back() {
+    let app = budget_rig();
+    // A batch has the blob cap here (64 KiB, under the 8 MiB batch cap).
+    let over = vec![b'x'; 64 * KIB + 1];
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/blobs/upload")
+        .header(header::AUTHORIZATION, format!("Bearer {A}"))
+        .header(header::CONTENT_LENGTH, over.len())
+        .body(Body::from(over))
+        .unwrap();
+    let r = send(&app, req).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert!(r.error().contains("a batch of blobs"), "{}", r.error());
+
+    // A batch with no declared length is charged the whole cap while it
+    // streams, so a 40 KiB upload no longer fits in the 100 KiB budget.
+    let (tx, body) = held_body();
+    let held =
+        tokio::spawn(
+            app.clone()
+                .oneshot(request(Method::POST, "/v1/blobs/upload", A, body)),
+        );
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    let forty = vec![b'y'; 40 * KIB];
+    let r = send(&app, put_declared(B, &forty)).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // The client goes away mid-batch: the cut body is refused, nothing is
+    // stored, and the charge comes back.
+    tx.send(Bytes::from_static(&[1, 1, 2, 3])).await.unwrap();
+    drop(tx);
+    let resp = held.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        send(&app, put_declared(B, &forty)).await.status,
+        StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn a_cancelled_batch_upload_gives_its_budget_back() {
+    let app = budget_rig();
+    let (tx, body) = held_body();
+    let held =
+        tokio::spawn(
+            app.clone()
+                .oneshot(request(Method::POST, "/v1/blobs/upload", A, body)),
+        );
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    let forty = vec![b'y'; 40 * KIB];
+    assert_eq!(
+        send(&app, put_declared(B, &forty)).await.status,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // The connection drops: the server stops the request's future.
+    held.abort();
+    let _ = held.await;
+    drop(tx);
+    assert_eq!(
+        send(&app, put_declared(B, &forty)).await.status,
+        StatusCode::NO_CONTENT
+    );
+}
+
 #[test]
 fn body_refusals_are_counted_and_the_gauge_returns_to_zero() {
     let text = with_metrics(async {
