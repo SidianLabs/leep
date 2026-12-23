@@ -30,14 +30,8 @@ struct Setup {
 fn setup() -> Setup {
     let tmp = tempfile::tempdir().unwrap();
     let stores = Stores::sqlite(tmp.path());
-    let metrics: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let listen = metrics.to_string();
-    let server = Server::start_with(
-        free_port(),
-        &stores,
-        tmp.path(),
-        &["--metrics-listen", &listen],
-    );
+    let server = Server::start_with(0, &stores, tmp.path(), &["--metrics-listen", "127.0.0.1:0"]);
+    let metrics = server.metrics_addr.unwrap();
     let by_diff = Client::new(&server.url, &tmp.path().join("cache-diff"));
     let listed = Client::new(&server.url, &tmp.path().join("cache-list"));
     Setup {
