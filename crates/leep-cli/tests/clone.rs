@@ -498,3 +498,43 @@ fn a_clone_inside_a_working_copy_warns_that_the_parent_sees_its_files() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["inside_working_copy"], serde_json::Value::Null);
 }
+
+/// A clone inside a working copy takes none of its lock (`.leep/lock`):
+/// it runs while a command there holds the lock, even with no wait at all.
+#[test]
+fn a_clone_inside_a_busy_working_copy_does_not_wait_on_its_lock() {
+    let leep = Leep::new();
+    let mock = seeded();
+    let slow = Mock::start();
+    let main = slow.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    slow.seed_on("b", Some(main), &[("a.txt", "b\n", FileKind::Regular)], &[]);
+    let outer = tempfile::tempdir().unwrap();
+    leep.ok(outer.path(), &["--server", &slow.url, "init", "."]);
+    slow.data.lock().unwrap().blob_delay = Some(std::time::Duration::from_secs(3));
+    let mut switch = leep
+        .cmd(outer.path(), &["switch", "b"])
+        .env("LEEP_BLOB_BATCH", "0")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // The switch holds the lock while it waits on its download.
+    let holder = outer.path().join(".leep/lock.holder");
+    for _ in 0..200 {
+        if holder.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(holder.exists(), "the switch never took the lock");
+    let out = leep
+        .cmd(outer.path(), &["clone", &mock.url, "sub"])
+        .env("LEEP_LOCK_WAIT", "0")
+        .output()
+        .unwrap();
+    let still_held = holder.exists();
+    assert!(switch.wait().unwrap().success());
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(still_held, "the clone ran while the lock was held");
+    assert!(outer.path().join("sub/src/lib.rs").exists());
+}

@@ -68,7 +68,9 @@ list).
   (`leep cache status`); a failed one adds nothing.
 - A clone inside another working copy works, with a warning naming that
   working copy: its `leep status` lists the clone's files as new, and
-  `leep commit` there would record them.
+  `leep commit` there would record them. It takes no working copy lock
+  (`.leep/lock`), like `init`: it writes none of the enclosing working
+  copy's state, so it neither waits on nor blocks that copy's commands.
 - The token comes from `--token`, `LEEP_TOKEN` or `leep auth login`, as for
   any command, and is never written to disk: unlike `leep init --token`,
   not even an explicit `--token` is saved in `.leep/config.json`. A URL with

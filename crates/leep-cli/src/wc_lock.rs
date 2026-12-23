@@ -174,6 +174,11 @@ pub fn mode(cmd: &Command) -> Option<(Mode, &'static str)> {
             Some(EnvCmd::Set(_) | EnvCmd::Unset(_)) => (X, "env"),
             Some(EnvCmd::Show | EnvCmd::Export) | None => return None,
         },
+        // Makes a working copy that does not exist yet, like `init`. Run
+        // inside another working copy it writes none of that one's state,
+        // only a new folder among its files, so it takes no lock there:
+        // it must not wait on, or block, that working copy's commands.
+        Command::Clone(_) => return None,
         Command::Status => (S, "status"),
         Command::Diff(_) => (S, "diff"),
         // Server only, or reading no more of the state than its base.
