@@ -121,7 +121,7 @@ pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
 
     // Unlanded commits move first, so the snapshot is rebased onto them.
     let moved = rebase_stack(ctx, base, head)?;
-    let new_base = moved.map_or(head, |(tip, _)| tip);
+    let new_base = moved.as_ref().map_or(head, |(tip, ..)| *tip);
     if st.is_clean() {
         if moved.is_none() {
             return plain_sync(ctx, head);
@@ -208,7 +208,7 @@ fn finish(
     ctx: &Ctx,
     new_base: leep_core::ChangesetId,
     stats: &crate::materialize::Stats,
-    moved: Option<(leep_core::ChangesetId, usize)>,
+    moved: Option<(leep_core::ChangesetId, usize, Vec<crate::landed::Skipped>)>,
     snapshot: Option<leep_core::ChangesetId>,
     conflicts: &[String],
     unmerged: &[String],
@@ -221,17 +221,25 @@ fn finish(
     if ctx.json {
         print_json(&serde_json::json!({
             "base": new_base, "written": stats.written, "removed": stats.removed,
-            "rebased_commits": moved.map_or(0, |(_, n)| n),
+            "rebased_commits": moved.as_ref().map_or(0, |(_, n, _)| *n),
+            "skipped": moved.as_ref().map_or(&[][..], |(_, _, s)| &s[..]),
             "snapshot": snapshot, "conflicts": conflicts, "unmerged": unmerged,
         }))?;
         return Ok(code);
     }
-    if let Some((_, n)) = moved {
-        outln!(
-            "Moved {} onto {}",
-            plural(n, "local commit"),
-            ctx.wc.config.target_ref
-        );
+    if let Some((_, n, skipped)) = &moved {
+        let target = &ctx.wc.config.target_ref;
+        for s in skipped {
+            outln!("{}", s.line(target));
+        }
+        if *n > 0 || skipped.is_empty() {
+            outln!("Moved {} onto {target}", plural(*n, "local commit"));
+        } else {
+            outln!(
+                "No local commit left to land: each one landed on {target} before, or \
+                 replayed onto it changes nothing (see above)"
+            );
+        }
     }
     outln!(
         "Synced to {} ({} written, {} removed)",

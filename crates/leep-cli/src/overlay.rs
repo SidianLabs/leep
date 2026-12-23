@@ -552,7 +552,10 @@ pub enum Moved {
     Contained,
     Moved {
         tip: ChangesetId,
+        /// Commits replayed.
         count: usize,
+        /// Commits left out, oldest first (`crate::landed`).
+        skipped: Vec<crate::landed::Skipped>,
     },
     /// A commit does not apply; nothing was changed.
     Conflict {
@@ -592,13 +595,38 @@ pub fn move_stack(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Result<Mov
             CliError::user("local commits do not descend from the target ref's history")
         })?;
     }
+    // A commit `head` already holds as a copy is not replayed: its copy
+    // would be empty, and the next land would send it.
+    let copies = crate::landed::copies(ctx, head, &stack)?;
     let mut onto = head;
-    for c in stack.iter().rev() {
+    let mut count = 0;
+    let mut skipped = Vec::new();
+    for (c, copy) in stack.iter().zip(copies).rev() {
+        if let Some(copy) = copy {
+            skipped.push(crate::landed::Skipped {
+                commit: *c,
+                landed_as: Some(copy),
+                reverted_by: None,
+                why: "landed",
+            });
+            continue;
+        }
         match ctx.client.rebase(&RebaseRequest {
             changeset: *c,
             onto,
         })? {
-            RebaseResponse::Rebased { id } => onto = id,
+            RebaseResponse::Rebased { id } if crate::landed::came_out_empty(ctx, *c, id)? => {
+                skipped.push(crate::landed::Skipped {
+                    commit: *c,
+                    landed_as: None,
+                    reverted_by: None,
+                    why: "empty",
+                });
+            }
+            RebaseResponse::Rebased { id } => {
+                onto = id;
+                count += 1;
+            }
             RebaseResponse::Conflicts { conflicts, .. } => {
                 return Ok(Moved::Conflict {
                     commit: *c,
@@ -607,24 +635,31 @@ pub fn move_stack(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Result<Mov
             }
         }
     }
+    crate::landed::note_reverts(ctx, head, &mut skipped);
     Ok(Moved::Moved {
         tip: onto,
-        count: stack.len(),
+        count,
+        skipped,
     })
 }
 
 /// [`move_stack`] for `sync`: a conflict inside the stack is an error rather
 /// than markers, because `land` is the command that squashes a stack and
-/// reports conflicts for it. Returns the new tip and how many commits moved,
-/// or `None` when `base` is already in `head`'s history.
+/// reports conflicts for it. Returns the new tip, how many commits moved
+/// and the ones left out, or `None` when `base` is already in `head`'s
+/// history.
 pub fn rebase_stack(
     ctx: &Ctx,
     base: ChangesetId,
     head: ChangesetId,
-) -> Result<Option<(ChangesetId, usize)>> {
+) -> Result<Option<(ChangesetId, usize, Vec<crate::landed::Skipped>)>> {
     match move_stack(ctx, base, head)? {
         Moved::Contained => Ok(None),
-        Moved::Moved { tip, count } => Ok(Some((tip, count))),
+        Moved::Moved {
+            tip,
+            count,
+            skipped,
+        } => Ok(Some((tip, count, skipped))),
         Moved::Conflict { commit, conflicts } => Err(CliError::conflict(format!(
             "local commit {} conflicts with the target ref in {} file{}; \
              nothing changed. Run `leep land` to bring it up to date and \

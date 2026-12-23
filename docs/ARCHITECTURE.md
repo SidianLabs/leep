@@ -1131,6 +1131,12 @@ recorded server `LEEP_SERVER` does not name (`server_match.rs`), a command
 that writes refuses before its first request and a read warns once; only
 `leep config server URL` moves a working copy to a new address
 ([ADR 0136](adr/0136-leep-server-against-the-working-copy.md), Proposed).
+`leep sync` and `leep rebase` replay local commits with `POST /v1/rebase`
+(`overlay::move_stack`), and first ask `POST /v1/landed-copies` which of
+them the target already holds as server copies, found as a land finds them
+(`Repo::landed_copies`); those, and any whose replay comes out empty, are
+left out, so a commit that landed while the working copy stayed on it is
+not sent again ([ADR 0135](adr/0135-sync-skips-landed-commits.md)).
 `WorkCopy::save_state` is the only writer of `state.json`. Uncommitted
 work is whatever differs from that record. A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
