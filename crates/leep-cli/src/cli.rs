@@ -599,6 +599,9 @@ fn run_with(
             }
         }
     }
+    // Before anything reads the working copy's state, and before the cache
+    // lock (the order `wc_lock` documents); held until this returns.
+    let _wc_lock = crate::wc_lock::for_command(&cli.command)?;
     if let Command::Private(args) = &cli.command {
         return crate::private::run(&std::env::current_dir()?, args, cli.json);
     }

@@ -427,6 +427,9 @@ impl<'a> StatOut<'a> {
 /// Print `items` as `view` asks: the patch, or with `--stat` git's stat
 /// (as JSON when `json`). The caller prints the patch's own `--json`.
 fn print_items(json: bool, items: &[Item], view: &View) -> Result<i32> {
+    // Everything is read: a pager may stay open for hours, and must not keep
+    // commands in this working copy waiting.
+    crate::wc_lock::release();
     if view.stat {
         let stats: Vec<FileStat> = items.iter().map(Item::stat).collect();
         if json {
