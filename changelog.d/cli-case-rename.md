@@ -14,4 +14,6 @@
   holds a file leep does not track (untracked or ignored): that file is
   kept, and the folder, and the files written into it, keep the old
   spelling. A checkout killed between writing the new name and saving
-  its state now finishes when run again.
+  its state now finishes when run again, also when such a leftover file
+  kept the old folder's spelling; an edit made after the kill still stops
+  it.
