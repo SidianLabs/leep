@@ -67,6 +67,14 @@ pub struct WcLock {
     alive: Option<(File, PathBuf)>,
 }
 
+impl WcLock {
+    /// Whether the lock is really held: `false` where locks do not work and
+    /// the command goes ahead without one.
+    pub fn is_held(&self) -> bool {
+        self.file.is_some()
+    }
+}
+
 impl Drop for WcLock {
     fn drop(&mut self) {
         if let Some((f, path)) = self.alive.take() {
@@ -101,6 +109,15 @@ impl Drop for Guard {
 pub fn release() {
     let held = HELD.lock().unwrap_or_else(|e| e.into_inner()).take();
     drop(held);
+}
+
+/// Whether this command holds its working copy's lock exclusive: it is
+/// one that writes there.
+pub fn held_exclusive() -> bool {
+    HELD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|l| l.mode == Mode::Exclusive)
 }
 
 /// Run `f` without the command's lock, then take it again (waiting as at
@@ -179,6 +196,12 @@ pub fn mode(cmd: &Command) -> Option<(Mode, &'static str)> {
         // only a new folder among its files, so it takes no lock there:
         // it must not wait on, or block, that working copy's commands.
         Command::Clone(_) => return None,
+        // Each part takes the locks it needs itself, one at a time and never
+        // the one of the folder it runs in for long: `add` reads this working
+        // copy (its config and base) and locks the origin only to list the
+        // new folder; `list` looks at each folder without waiting; `remove`
+        // locks the folder it deletes, then the origin to unlist it.
+        Command::Workspace(_) => return None,
         Command::Status => (S, "status"),
         Command::Diff(_) => (S, "diff"),
         // Server only, or reading no more of the state than its base.

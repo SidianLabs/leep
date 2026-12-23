@@ -1587,7 +1587,27 @@ holds the lock. The lock goes away with its process, even a killed one.
 `bisect run` lets go of it while your command runs, so the command may run
 `leep`; one that changes the working copy stops the bisect unmarked. Two
 agents should each have their own working
-copy ([ADR 0132](adr/0132-working-copy-lock.md)).
+copy ([ADR 0132](adr/0132-working-copy-lock.md)): a command that changes
+the working copy warns, without refusing, when another agent session
+changed it in the last 15 minutes (`warning: another agent session
+(leep-1a2b…) wrote in this working copy 3 min ago; ...`).
+
+## Workspaces: one folder per agent
+
+`leep workspace` makes more working copies of the repository from the one
+you are in, each in its own folder with its own branch and agent session,
+sharing the object cache ([ADR 0133](adr/0133-workspaces.md)):
+
+| Command | Effect |
+|---|---|
+| `leep workspace add [PATH] [-c NAME [--at REV] \| -b NAME]` | A new folder (default beside the origin, the first working copy, named after it: `../<origin>-<branch>`). `-c` creates the branch on the server at this working copy's base (or `--at`), `-b` takes an existing one, neither keeps this working copy's ref; the branch is always printed. Carries over the server, the sparse paths (`--prefix`, `--full` to change them), `author`, the `commit` and `land` settings and a private mark; never a token. It gets a new session key in its `.leep/agent.json` (`--session KEY` to choose it), so every command run there is that session's. `--json`: `{path, target_ref, created_branch, base, written, session, prefixes, private, token_source, agent_token_not_copied, config_token_not_copied, warnings}`. A failure leaves no folder; a branch `-c` made stays, and the error says so. |
+| `leep workspace list` | The origin and its workspaces: path, ref, base, `clean`, `changes`, `busy` (another command at work there), `missing` or `unreadable` (its `.leep` cannot be read). |
+| `leep workspace remove PATH [--force]` | Delete a workspace `add` made, and end its session if `add` made the key. Refuses while it holds work that exists nowhere else: uncommitted changes, conflicts, stashes, ignored or untracked files (a few are named), a base not landed on its branch or the origin's ref, or a branch gone from the server. It moves the folder out of sight first and checks it again there; a file changed meanwhile puts it back. `--force` deletes anyway, but never a folder `add` did not make, the one you are in, one holding another working copy or a mounted file system, and never a folder it could not first move out of sight. |
+
+If the origin uses an agent token of its own (`leep env set
+--token-stdin`), the new folder does not share it and uses `LEEP_TOKEN` or
+your stored login instead; `add` says so. An exported `LEEP_AGENT_SESSION`
+wins over the folder's key, so `add` warns when yours differs.
 
 ## Large checkouts and slow links
 
@@ -1782,6 +1802,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_SIGNING_KEY` | Key file that `commit`, `amend`, `merge`, `cherry-pick` and `revert` sign with. |
   | `LEEP_CACHE_DIR` | Local blob cache, shared by every working copy (default `$XDG_CACHE_HOME/leep/objects`, else `~/.cache/leep/objects`). Point it at an empty directory to time a cold checkout. `leep cache` shows and prunes it (see "The object cache"). |
   | `LEEP_LOCK_WAIT` | Seconds a command waits for another one in the same working copy to finish (10; `0` fails at once with exit 5). See "One command at a time in a working copy". |
+  | `LEEP_SESSION_WARN` | `0` silences (for this command; its session is still recorded) the warning a command that changes the working copy prints when a different agent session (`LEEP_AGENT_SESSION`) changed it in the last 15 minutes. See "One command at a time in a working copy". |
   | `LEEP_BLOB_BATCH` | `0` turns off batched blob downloads (`POST /v1/blobs/batch`, ADR 0111): a checkout then fetches each missing blob with its own request, as against a server without the `blob-batch` feature. |
   | `LEEP_UPLOAD_JOBS` | Blob uploads in flight at once when `commit`, `amend`, `sync` or `stash` send new files (32). A server that caps a token's requests in flight lower answers some with `429`: each round of those halves the number, and the refused file is sent again after the stated pause (up to 8 tries; a pause over 10 s fails the command). |
   | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache (32). A download that gets no answer, stalls (30 s per try, plus 1 s per 32 KiB of the file, at most 300 s) or gets a 5xx is tried up to four times with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |

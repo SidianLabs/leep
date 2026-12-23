@@ -1136,6 +1136,10 @@ Commands that write the working copy hold `.leep/lock` exclusive from
 before they read the state to their exit, and `status` and `diff` hold it
 shared (`wc_lock.rs`, [ADR 0132](adr/0132-working-copy-lock.md)); it is
 taken before the cache lock, and `leep cache prune` never takes it.
+`leep workspace add` makes more working copies from one, linked by
+`.leep/workspace.json` (in the new one, naming the origin) and
+`.leep/workspaces.json` (in the origin, listing them); `remove` deletes only
+a folder linked both ways ([ADR 0133](adr/0133-workspaces.md)).
 `WorkCopy::save_state` is the only writer of `state.json`. Uncommitted
 work is whatever differs from that record. A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in

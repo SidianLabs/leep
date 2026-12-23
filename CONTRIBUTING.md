@@ -100,7 +100,9 @@ The pieces, for running part of it:
   --no-run`, so they never run a missing or stale binary. Inside a
   `cargo test --workspace` run that is a no-op; on its own, the first run
   builds the workspace once. To use binaries built elsewhere, set
-  `LEEP_E2E_BIN_DIR` to their directory.
+  `LEEP_E2E_BIN_DIR` to their directory; it must hold all five the tests
+  run (`leep`, `leep-server`, `leep-git`, `leep-mcp`, `leep-soak`), and the
+  first test names any that are missing.
 
 The suite is meant to pass every time, on a loaded machine too. A test that
 fails under load and passes alone is a bug in the test (or in the code), not

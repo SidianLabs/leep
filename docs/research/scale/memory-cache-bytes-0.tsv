@@ -1,0 +1,99 @@
+seconds	phase	rss_mb	blob_cache_mb	pack_cache_mb	derive_caches_mb
+0	import	22			0
+5	import	23			0
+10	import	38			0
+15	import	40			0
+20	import	39			0
+25	import	41			0
+30	import	39			0
+35	import	37			0
+40	import	39			0
+45	import	42			0
+50	import	40			0
+55	import	39			0
+60	import	91			0
+65	import	108			0
+70	import	353		1	38
+75	idle-after-import	466		1	38
+80	idle-after-import	478		1	38
+85	idle-after-import	481		1	38
+90	idle-after-import	257		1	38
+95	idle-after-import	273		1	38
+100	idle-after-import	165		1	38
+105	idle-after-import	167		1	38
+110	idle-after-import	167		1	38
+115	idle-after-import	167		1	38
+120	idle-after-import	167		1	38
+125	idle-after-import	168		1	38
+130	idle-after-import	182		1	38
+135	idle-after-import	182		1	38
+141	idle-after-import	182		1	38
+146	idle-after-import	183		1	38
+151	idle-after-import	183		1	38
+156	idle-after-import	183		1	38
+161	idle-after-import	183		1	38
+166	idle-after-import	183		1	38
+171	idle-after-import	183		1	38
+176	idle-after-import	288		1	38
+181	idle-after-import	225		1	38
+186	idle-after-import	265		1	38
+191	idle-after-import	226		1	38
+196	idle-after-import	263		1	38
+201	idle-after-import	227		1	38
+206	idle-after-import	262		1	38
+211	idle-after-import	220		1	38
+216	idle-after-import	226		1	38
+221	idle-after-import	273		1	38
+226	idle-after-import	290		1	38
+231	idle-after-import	208		1	38
+236	idle-after-import	247		1	38
+241	idle-after-import	189		1	38
+246	idle-after-import	189		1	38
+251	idle-after-import	189		1	38
+256	idle-after-import	189		1	38
+261	idle-after-import	189		1	38
+266	idle-after-import	189		1	38
+271	idle-after-import	189		1	38
+276	idle-after-import	189		1	38
+281	idle-after-import	189		1	38
+286	idle-after-import	189		1	38
+291	idle-after-import	190		1	38
+296	idle-after-import	190		1	38
+301	idle-after-import	190		1	38
+306	idle-after-import	190		1	38
+311	idle-after-import	190		1	38
+316	init-1	404		1	38
+321	init-1	189		1	38
+326	init-2	189		1	38
+331	init-2	324		1	38
+336	init-2	324		1	38
+341	init-3	189		1	38
+346	init-3	370		1	38
+351	init-3	189		1	38
+356	init-4	190		1	38
+362	init-4	339		1	38
+367	init-4	339		1	38
+372	init-5	189		1	38
+377	init-5	377		1	38
+382	init-5	188		1	38
+387	init-6	189		1	38
+392	init-6	235		1	38
+397	init-7	235		1	38
+402	init-7	256		1	38
+407	init-7	397		1	38
+412	init-8	190		1	38
+417	init-8	221		1	38
+422	init-8	189		1	38
+427	init-8	189		1	38
+432	idle-end	190		1	38
+437	idle-end	190		1	38
+442	idle-end	190		1	38
+447	idle-end	190		1	38
+452	idle-end	243		4	38
+457	idle-end	243		4	38
+462	idle-end	243		4	38
+467	idle-end	243		4	38
+472	idle-end	243		4	38
+477	idle-end	243		4	38
+482	idle-end	243		4	38
+487	idle-end	243		4	38
