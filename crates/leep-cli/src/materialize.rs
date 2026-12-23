@@ -146,11 +146,12 @@ fn by_diff(
     if entry.id != *to {
         return None;
     }
+    // Not a tree at all (a file beside a folder of its name): not proven.
     let root = crate::tree_hash::root_of(
         files
             .values()
             .map(|f| (f.path.as_str(), f.content, f.kind, f.size)),
-    );
+    )?;
     (root == entry.root_tree).then_some(files)
 }
 

@@ -22,6 +22,8 @@ pub struct Data {
     /// Leave the last entry out of each diff answer, as a faulty server
     /// might; a client must notice rather than trust it.
     pub diff_drop: bool,
+    /// Leave the entry for this path out of each diff answer.
+    pub diff_drop_path: Option<String>,
     /// Add an entry no changeset has to each diff answer.
     pub diff_extra: bool,
     /// Called once, at the first blob download (single or batch), then
@@ -1669,6 +1671,9 @@ async fn diff(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Resp<DiffResp
     }
     if d.diff_drop {
         entries.pop();
+    }
+    if let Some(p) = &d.diff_drop_path {
+        entries.retain(|e| e.path.as_str() != p);
     }
     if d.diff_extra {
         let content = Hash::of_blob(b"diff_extra");

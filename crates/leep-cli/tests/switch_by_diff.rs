@@ -223,7 +223,7 @@ fn turned_off_it_lists() {
 #[test]
 fn a_record_that_drifted_where_the_diff_does_not_look_is_listed() {
     type Drift = fn(&mut serde_json::Map<String, serde_json::Value>);
-    let drifts: [(&str, Drift); 4] = [
+    let drifts: [(&str, Drift); 5] = [
         ("content", |f| {
             f["src/m0/f0.rs"]["content"] = serde_json::json!(leep_core::Hash::of_blob(b"x"));
         }),
@@ -237,6 +237,12 @@ fn a_record_that_drifted_where_the_diff_does_not_look_is_listed() {
             let mut e = f["src/m0/f0.rs"].clone();
             e["size"] = serde_json::json!(3);
             f.insert("src/m0/extra.rs".into(), e);
+        }),
+        // A file where the target has a folder: in a tree the folder's
+        // entry would take its name, so the hash must refuse the pair.
+        ("a file over a folder", |f| {
+            let e = f["src/m0/f0.rs"].clone();
+            f.insert("src/m1".into(), e);
         }),
     ];
     for (what, drift) in drifts {
@@ -283,6 +289,37 @@ fn a_diff_answer_missing_or_adding_an_entry_is_caught() {
         );
         expect_disk(&wc, &b);
     }
+}
+
+/// A file replaced by a folder: a diff answer that adds the folder's file
+/// but leaves out the file's removal would give a map holding both. The
+/// tree hash refuses it, so the listing is used and the file is gone.
+#[test]
+fn a_diff_answer_missing_the_removal_in_a_file_to_folder_swap_is_caught() {
+    let mock = Mock::start();
+    let a = tree_of(&[("x", "file\n"), ("keep.txt", "k\n")]);
+    let main = seed(&mock, "main", None, &a);
+    let b = tree_of(&[("x/y", "inside\n"), ("keep.txt", "k\n")]);
+    seed(&mock, "other", Some((main, &a)), &b);
+    let wc = Wc::new(&mock, true);
+    wc.ok(&["init"]);
+    mock.data.lock().unwrap().diff_drop_path = Some("x".into());
+    let since = mark(&mock);
+    wc.ok(&["switch", "other"]);
+    assert_eq!(count(&mock, since, "diff"), 1);
+    assert!(
+        count(&mock, since, "files") >= 1,
+        "the swap passed the proof"
+    );
+    expect_disk(&wc, &b);
+    assert!(wc.state()["files"].get("x").is_none(), "{}", wc.state());
+}
+
+fn tree_of(files: &[(&str, &str)]) -> Tree {
+    files
+        .iter()
+        .map(|(p, b)| (p.to_string(), (b.to_string(), FileKind::Regular)))
+        .collect()
 }
 
 /// A sparse checkout never uses the diff; widening one to the whole
@@ -599,8 +636,17 @@ fn perturb(wc: &Wc, plan: &Plan) {
     if let Some(drift) = plan.drift {
         if let Some(files) = st["files"].as_object_mut() {
             if let Some(k) = files.keys().nth(drift % files.len().max(1)).cloned() {
-                match drift % 3 {
+                match drift % 4 {
                     0 => {
+                        files.remove(&k);
+                    }
+                    // A file named as a folder of another tracked file.
+                    3 if k.contains('/') => {
+                        let dir = k.split('/').next().unwrap().to_string();
+                        let e = files[&k].clone();
+                        files.insert(dir, e);
+                    }
+                    3 => {
                         files.remove(&k);
                     }
                     1 => files[&k]["kind"] = serde_json::json!("executable"),

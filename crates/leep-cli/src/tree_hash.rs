@@ -12,10 +12,11 @@ use leep_core::{FileKind, Hash};
 /// One file of the map: path, content, kind and size.
 pub type Entry<'a> = (&'a str, Hash, FileKind, u64);
 
-/// The root tree of `files`. Paths are repository paths (`a/b/c`); a map
-/// that holds both `a` and `a/b` is not a tree, and gives a hash no tree
-/// has, which is all a caller needs.
-pub fn root_of<'a>(files: impl IntoIterator<Item = Entry<'a>>) -> Hash {
+/// The root tree of `files`, or `None` when they are not a tree: a map
+/// holding both `a` and `a/b` (at any depth, in either order) would have
+/// the folder's entry replace the file's under the same name, and hash as
+/// the tree without the file. Paths are repository paths (`a/b/c`).
+pub fn root_of<'a>(files: impl IntoIterator<Item = Entry<'a>>) -> Option<Hash> {
     let mut nodes: HashMap<&'a str, TreeNode> = HashMap::new();
     nodes.insert("", TreeNode::default());
     for (path, content, kind, size) in files {
@@ -26,7 +27,7 @@ pub fn root_of<'a>(files: impl IntoIterator<Item = Entry<'a>>) -> Hash {
             nodes.insert(d, TreeNode::default());
             d = split(d).0;
         }
-        nodes.get_mut(dir).expect("inserted").entries.insert(
+        let held = nodes.get_mut(dir).expect("inserted").entries.insert(
             name.to_string(),
             TreeEntry::File {
                 content,
@@ -34,6 +35,9 @@ pub fn root_of<'a>(files: impl IntoIterator<Item = Entry<'a>>) -> Hash {
                 size,
             },
         );
+        if held.is_some() {
+            return None;
+        }
     }
     let mut dirs: Vec<&str> = nodes.keys().copied().filter(|d| !d.is_empty()).collect();
     dirs.sort_unstable_by_key(|d| std::cmp::Reverse(d.bytes().filter(|b| *b == b'/').count()));
@@ -41,13 +45,16 @@ pub fn root_of<'a>(files: impl IntoIterator<Item = Entry<'a>>) -> Hash {
         let node = nodes.remove(d).expect("present");
         let (parent, name) = split(d);
         let tree = node.hash();
-        nodes
+        let held = nodes
             .get_mut(parent)
             .expect("parents are inserted with their children")
             .entries
             .insert(name.to_string(), TreeEntry::Dir { tree });
+        if held.is_some() {
+            return None;
+        }
     }
-    nodes.remove("").expect("root").hash()
+    Some(nodes.remove("").expect("root").hash())
 }
 
 /// Parent folder and last component; the parent of a top-level name is "".
@@ -76,7 +83,7 @@ mod tests {
 
     #[test]
     fn an_empty_map_is_the_empty_tree() {
-        assert_eq!(root_of([]), TreeNode::empty_hash());
+        assert_eq!(root_of([]), Some(TreeNode::empty_hash()));
     }
 
     #[test]
@@ -94,7 +101,7 @@ mod tests {
             ("b/c/d.txt", h("d"), FileKind::Regular, 1),
             ("a.txt", h("a"), FileKind::Regular, 1),
         ]);
-        assert_eq!(got, root.hash());
+        assert_eq!(got, Some(root.hash()));
     }
 
     #[test]
@@ -107,6 +114,22 @@ mod tests {
             ("x/z", h("y"), FileKind::Regular, 1),
         ] {
             assert_ne!(root_of([other]), base, "{other:?}");
+        }
+    }
+
+    /// A file and a folder of the same name, either first, at the root or
+    /// deeper down, are not a tree.
+    #[test]
+    fn a_file_beside_its_own_folder_is_not_a_tree() {
+        let f = |p| (p, h(p), FileKind::Regular, 1);
+        for files in [
+            vec![f("a"), f("a/b")],
+            vec![f("a/b"), f("a")],
+            vec![f("x/a"), f("x/a/b/c"), f("y")],
+            vec![f("x/a/b/c"), f("y"), f("x/a")],
+            vec![f("x/a/b"), f("x/a/b/c")],
+        ] {
+            assert_eq!(root_of(files.clone()), None, "{files:?}");
         }
     }
 
@@ -136,7 +159,7 @@ mod tests {
             let t = std::time::Instant::now();
             let r = root_of(entries.iter().copied());
             eprintln!(
-                "{} files, {} folders: {:?} ({r})",
+                "{} files, {} folders: {:?} ({r:?})",
                 entries.len(),
                 dirs.len(),
                 t.elapsed()

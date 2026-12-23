@@ -26,6 +26,10 @@ the diff is the target's listing, if the record is right.
   `TreeNode` with folders pruned when empty, as the server builds trees),
   equals `to`'s `root_tree` from `GET /v1/log/{to}?limit=1&fields=summary`.
   Otherwise it lists, as before, and says nothing.
+- A map that is not a tree, a file beside a folder of the same name at
+  any depth, is not proven: built as nodes, the folder's entry would
+  replace the file's and hash as the tree without it (`root_of` gives
+  `None`).
 - The proof covers the whole map, so a record that drifted at any path,
   one the diff touches or not, and a diff answer missing or adding an
   entry, all lead to the listing. The root tree comes from the server's
