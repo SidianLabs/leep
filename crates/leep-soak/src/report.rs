@@ -31,6 +31,50 @@ pub const MANIFEST_REFRESH_SECS: u64 = 60;
 /// the first passes to seal and for one to retire after it.
 pub const RETIRE_JUDGED_FROM_SECS: u64 = RETIRE_AFTER_SECS + 120;
 
+/// How long the longest server incarnation of a run of `run_secs` lived,
+/// between the restarts in `restarts`: a row retires only once one process
+/// has seen its segment live for [`RETIRE_AFTER_SECS`], and each restart
+/// starts that clock again. A restart that never came back ends the run's
+/// last incarnation.
+pub fn longest_incarnation(run_secs: f64, restarts: &[crate::shared::ChaosEvent]) -> f64 {
+    let mut starts: Vec<(f64, Option<f64>)> = restarts.iter().map(|e| (e.start, e.end)).collect();
+    starts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut longest, mut from) = (0.0f64, Some(0.0));
+    for (start, end) in starts {
+        if let Some(f) = from {
+            longest = longest.max(start - f);
+        }
+        from = end;
+    }
+    if let Some(f) = from {
+        longest = longest.max(run_secs - f);
+    }
+    longest
+}
+
+/// Why retirement is not asked of a run (no incarnation lived
+/// [`RETIRE_JUDGED_FROM_SECS`]), or `None` when it is.
+pub fn retirement_not_judged(
+    run_secs: f64,
+    restarts: &[crate::shared::ChaosEvent],
+) -> Option<String> {
+    let longest = longest_incarnation(run_secs, restarts);
+    if longest >= RETIRE_JUDGED_FROM_SECS as f64 {
+        return None;
+    }
+    Some(if restarts.is_empty() {
+        format!("the run is shorter than {RETIRE_JUDGED_FROM_SECS} s")
+    } else {
+        format!(
+            "no server incarnation lived {RETIRE_JUDGED_FROM_SECS} s (the longest {:.0} s between \
+             {} restarts); a row retires only after one process saw its segment live for \
+             {RETIRE_AFTER_SECS} s",
+            longest,
+            restarts.len()
+        )
+    })
+}
+
 pub struct Inputs<'a> {
     pub args: &'a Args,
     pub sh: &'a Arc<Shared>,
@@ -325,7 +369,10 @@ pub fn write(i: Inputs) -> Result<bool> {
         });
         let retired = sum("leep_derived_segment_rows_retired_total");
         let retire_mode = args.derived_segments == "retire";
-        let retire = retire_mode && run_secs >= RETIRE_JUDGED_FROM_SECS as f64;
+        let not_judged = retire_mode
+            .then(|| retirement_not_judged(run_secs, &sh.chaos.lock().unwrap()))
+            .flatten();
+        let retire = retire_mode && not_judged.is_none();
         // Per family: the last scrape's live segments, rows retired over
         // every incarnation.
         let of_family = |m: &BTreeMap<String, f64>, p: &str, family: &str| -> f64 {
@@ -352,10 +399,8 @@ pub fn write(i: Inputs) -> Result<bool> {
         }
         let pass = passes >= 1.0 && live >= 1.0 && (!retire || retired >= 1.0) && families_pass;
         let mut t = json!({ "name": "derived segment passes (ok, live segments, rows retired)", "limit": "at least one pass sealed (and retired), in every family", "value": [passes, live, retired, families], "pass": pass });
-        if retire_mode && !retire {
-            t["note"] = json!(format!(
-                "retirement NOT JUDGED: the run is shorter than {RETIRE_JUDGED_FROM_SECS} s"
-            ));
+        if let Some(why) = not_judged {
+            t["note"] = json!(format!("retirement NOT JUDGED: {why}"));
         }
         thresholds.push(t);
         if !pass {
@@ -764,4 +809,73 @@ pub fn write(i: Inputs) -> Result<bool> {
     println!("\n{s}");
     println!("report: {}", i.out.join("report.json").display());
     Ok(passed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::ChaosEvent;
+
+    fn restarts(at: &[(f64, f64)]) -> Vec<ChaosEvent> {
+        at.iter()
+            .map(|(s, e)| ChaosEvent {
+                start: *s,
+                end: Some(*e),
+                kind: "SIGTERM".into(),
+            })
+            .collect()
+    }
+
+    /// The 5-minute chaos soaks of 2026-12-23: every incarnation under
+    /// 120 s, so retirement could not happen and is not asked for.
+    #[test]
+    fn a_short_chaos_run_is_not_judged_on_retirement() {
+        let r = restarts(&[
+            (58.49, 60.08),
+            (109.76, 110.79),
+            (182.99, 183.88),
+            (241.2, 242.51),
+        ]);
+        assert!((longest_incarnation(300.14, &r) - 72.2).abs() < 0.01);
+        let why = retirement_not_judged(300.14, &r).expect("not judged");
+        assert!(why.contains("no server incarnation lived 240 s"), "{why}");
+        assert!(why.contains("the longest 72 s between 4 restarts"), "{why}");
+        // The same length without restarts is judged.
+        assert_eq!(retirement_not_judged(300.14, &[]), None);
+        assert_eq!(
+            retirement_not_judged(200.0, &[]).as_deref(),
+            Some("the run is shorter than 240 s")
+        );
+    }
+
+    /// CI's soak, 30 minutes with the default 4 restarts, is judged at any
+    /// jitter: five incarnations share the run, so one lives at least a
+    /// fifth of it less the restarts' own time, here each taking as long
+    /// as the 30 s a graceful stop may wait, plus the pause after it.
+    #[test]
+    fn a_thirty_minute_chaos_run_is_judged_at_any_jitter() {
+        let (total, n) = (1800.0, 4);
+        for mask in 0..(1u32 << n) {
+            for (lo, hi) in [(0.0, 0.999_999), (0.999_999, 0.0)] {
+                let at: Vec<(f64, f64)> = (0..n)
+                    .map(|i| {
+                        let u = if mask & (1 << i) == 0 { lo } else { hi };
+                        let s = crate::ops::chaos_at(total, i, n, u);
+                        (s, s + 31.5)
+                    })
+                    .collect();
+                let r = restarts(&at);
+                assert_eq!(retirement_not_judged(total, &r), None, "{at:?}");
+                assert!(longest_incarnation(total, &r) >= 300.0, "{at:?}");
+            }
+        }
+        // A restart that never came back ends the last incarnation there.
+        let mut r = restarts(&[(100.0, 101.0)]);
+        r.push(ChaosEvent {
+            start: 200.0,
+            end: None,
+            kind: "SIGKILL".into(),
+        });
+        assert_eq!(longest_incarnation(1800.0, &r), 100.0);
+    }
 }

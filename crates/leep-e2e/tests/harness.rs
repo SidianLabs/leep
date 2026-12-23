@@ -172,12 +172,18 @@ fn a_listening_line_counts_only_when_whole() {
 
 /// A port from `free_port` can be taken before what it is meant for binds
 /// it, so a server is started on port 0 instead ([`Server::start`],
-/// `--metrics-listen 127.0.0.1:0`). Only the places named here keep it on
-/// purpose; a new one fails this test.
+/// `--metrics-listen 127.0.0.1:0`). Only the places named here use it, by
+/// any name or as a value (`Server::start_advertised` passes it on); a new
+/// one fails this test, in common/ and in this file too.
 #[test]
 fn only_the_named_places_pick_a_port_with_free_port() {
     // (file under tests/, enclosing function): why it stays.
     const KEPT: &[(&str, &str)] = &[
+        // Its definition.
+        ("common/mod.rs", "free_port"),
+        // Servers whose arguments name their own port: tries again on a
+        // bind error, and takes the address from the server's log.
+        ("common/mod.rs", "start_advertised"),
         // A server that must refuse to start; a taken port fails the test
         // on a bind error, never passes it.
         (
@@ -187,6 +193,8 @@ fn only_the_named_places_pick_a_port_with_free_port() {
         // leep-git mirror's own listener: not a Leep server, and it does
         // not log the address it bound.
         ("mirror.rs", "start_env"),
+        // The helper's own tests: a port to offer `start_advertised_from`.
+        ("harness.rs", "servers_listen_where_their_own_log_says"),
     ];
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let mut todo = vec![dir.clone()];
@@ -198,31 +206,21 @@ fn only_the_named_places_pick_a_port_with_free_port() {
                 todo.push(p);
                 continue;
             }
+            if p.extension().is_none_or(|x| x != "rs") {
+                continue;
+            }
             let rel = p
                 .strip_prefix(&dir)
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            // The helper itself, and this file's tests of it.
-            if p.extension().is_none_or(|x| x != "rs")
-                || rel.starts_with("common/")
-                || rel == "harness.rs"
-            {
-                continue;
-            }
             let text = std::fs::read_to_string(&p).unwrap();
-            let mut func = String::new();
-            for (n, line) in text.lines().enumerate() {
-                if let Some(rest) = line.trim_start().split("fn ").nth(1).filter(|_| {
-                    let t = line.trim_start();
-                    t.starts_with("fn ")
-                        || t.starts_with("pub fn ")
-                        || t.starts_with("pub(crate) fn ")
-                }) {
-                    func = rest.split(['(', '<']).next().unwrap_or("").to_string();
-                }
-                if line.contains("free_port()") {
-                    found.push((rel.clone(), func.clone(), n + 1));
+            for (n, func) in uses_of(&text, "free_port") {
+                // This test names it in its messages.
+                if !(rel == "harness.rs"
+                    && func == "only_the_named_places_pick_a_port_with_free_port")
+                {
+                    found.push((rel.clone(), func, n));
                 }
             }
         }
@@ -234,7 +232,7 @@ fn only_the_named_places_pick_a_port_with_free_port() {
         .collect();
     assert!(
         new.is_empty(),
-        "free_port() for a port something then binds: start on port 0 and read \
+        "free_port for a port something then binds: start on port 0 and read \
          the address the server logs (Server::start, metrics_addr), or name the \
          place in KEPT with why:\n{}",
         new.join("\n")
@@ -242,7 +240,95 @@ fn only_the_named_places_pick_a_port_with_free_port() {
     for (f, func) in KEPT {
         assert!(
             found.iter().any(|(g, h, _)| g == f && h == func),
-            "KEPT names tests/{f} fn {func}, which no longer uses free_port()"
+            "KEPT names tests/{f} fn {func}, which no longer uses free_port"
         );
     }
+}
+
+/// The lines (1-based) of `text` that name the identifier `name` outside
+/// comments, each with the function it is in ("" at the top level): any
+/// `fn NAME` opens one, whatever stands before `fn` (`pub(super)`,
+/// `const`, `async`, `unsafe`, `extern "C"`).
+fn uses_of(text: &str, name: &str) -> Vec<(usize, String)> {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    let mut func = String::new();
+    for (n, line) in text.lines().enumerate() {
+        let code = code_of(line);
+        let mut rest = code;
+        while let Some(at) = rest.find("fn ") {
+            let before = rest[..at].chars().next_back();
+            let after = &rest[at + 3..];
+            let id: String = after
+                .trim_start()
+                .chars()
+                .take_while(|c| ident(*c))
+                .collect();
+            if before.is_none_or(|c| !ident(c)) && !id.is_empty() {
+                func = id;
+            }
+            rest = &rest[at + 3..];
+        }
+        let mut from = 0;
+        while let Some(at) = code[from..].find(name) {
+            let start = from + at;
+            let end = start + name.len();
+            let before = code[..start].chars().next_back();
+            let after = code[end..].chars().next();
+            if before.is_none_or(|c| !ident(c)) && after.is_none_or(|c| !ident(c)) {
+                out.push((n + 1, func.clone()));
+                break;
+            }
+            from = end;
+        }
+    }
+    out
+}
+
+/// `line` up to a `//` comment; one inside a string (`"http://..."`) is
+/// not one.
+fn code_of(line: &str) -> &str {
+    let (mut in_str, mut escaped) = (false, false);
+    let b = line.as_bytes();
+    for i in 0..b.len() {
+        match b[i] {
+            _ if escaped => escaped = false,
+            b'\\' if in_str => escaped = true,
+            b'"' => in_str = !in_str,
+            b'/' if !in_str && b.get(i + 1) == Some(&b'/') => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+/// What the guard catches, shown on a stand-in name (the real one here
+/// would be a use): a call, a value, an alias, and any `fn` prefix; not
+/// comments or longer names.
+#[test]
+fn the_guard_finds_a_name_by_any_use() {
+    let text = r#"
+use common::pick_port as pick;
+pub(super) fn a() { let p = pick_port(); }
+const fn b() -> u16 { 0 }
+async fn c() { start_advertised_from(x, y, pick_port, z); }
+unsafe fn d() { let f: fn() -> u16 = common::pick_port; }
+pub(in crate::x) fn e() {}
+// pick_port() in a comment
+fn g() { let my_pick_port = 1; let pick_ports = 2; } // pick_port
+fn h() { let u = format!("http://127.0.0.1:{}", pick_port()); }
+fn i() { let s = "a \" quote"; let p = pick_port(); }
+"#;
+    let got = uses_of(text, "pick_port");
+    assert_eq!(
+        got,
+        vec![
+            (2, String::new()),
+            (3, "a".to_string()),
+            (5, "c".to_string()),
+            (6, "d".to_string()),
+            (10, "h".to_string()),
+            (11, "i".to_string()),
+        ]
+    );
 }

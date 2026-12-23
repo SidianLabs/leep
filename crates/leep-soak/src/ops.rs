@@ -330,12 +330,19 @@ impl Server {
 }
 
 /// Seeded restarts spread over the run: two graceful for each SIGKILL.
+/// When restart `i` of `restarts` in a run of `total` seconds is due: the
+/// restarts split the run evenly, each moved by up to a fifth of a share
+/// either way (`u` in [0, 1) from the run's seeded rng).
+pub fn chaos_at(total: f64, i: usize, restarts: usize, u: f64) -> f64 {
+    let share = 1.0 / (restarts as f64 + 1.0);
+    total * ((i as f64 + 1.0) * share + (u - 0.5) * 0.4 * share)
+}
+
 pub async fn chaos_loop(server: Arc<Server>, sh: Arc<Shared>, restarts: usize) {
     let mut rng = Rng::new(sh.args.seed ^ 0xC4A05);
     let total = sh.args.duration.as_secs_f64();
     for i in 0..restarts {
-        let frac = (i as f64 + 1.0) / (restarts as f64 + 1.0);
-        let at = total * (frac + (rng.unit() - 0.5) * 0.4 / (restarts as f64 + 1.0));
+        let at = chaos_at(total, i, restarts, rng.unit());
         while sh.now_secs() < at {
             if sh.stopped() {
                 return;
