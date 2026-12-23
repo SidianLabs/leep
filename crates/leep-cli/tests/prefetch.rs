@@ -123,6 +123,16 @@ fn many_or_large_blobs_are_split() {
     }
 }
 
+/// Exactly 1 MiB in all is past the limit: split.
+#[test]
+fn exactly_a_mebibyte_is_split() {
+    let mock = start(true, true);
+    seed(&mock, 64, 16 * 1024);
+    let wc = Wc::new(&mock);
+    wc.ok(&["init"]);
+    assert_eq!(switch(&mock, &wc), (4, 0, 0));
+}
+
 /// Just under both limits: still one request.
 #[test]
 fn sixty_four_blobs_under_a_mebibyte_come_in_one_request() {
@@ -138,6 +148,18 @@ fn sixty_four_blobs_under_a_mebibyte_come_in_one_request() {
 #[test]
 fn without_the_headers_ready_is_asked_once() {
     let mock = start(true, false);
+    seed(&mock, 6, 100);
+    let wc = Wc::new(&mock);
+    wc.ok(&["init"]);
+    assert_eq!(switch(&mock, &wc), (1, 0, 1));
+}
+
+/// Answers with the version header alone (a proxy dropped the features
+/// header): the features are asked for once, and the batch is used.
+#[test]
+fn with_the_version_header_alone_ready_is_asked_once() {
+    let mock = start(true, true);
+    mock.data.lock().unwrap().features_header_dropped = true;
     seed(&mock, 6, 100);
     let wc = Wc::new(&mock);
     wc.ok(&["init"]);

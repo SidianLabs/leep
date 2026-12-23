@@ -102,6 +102,8 @@ itself never fails a command. `LEEP_BLOB_BATCH=0` turns it off.
 
 *Amended 2026-12-23:* the features come from the `Leep-Features` header of
 an answer the command already had (ADR 0120), and `GET /v1/ready` is asked
-only when no answer carried the headers. At most 64 blobs under 1 MiB in
+only when no answer named any feature: none carried the headers, or one
+carried the version alone because something in between dropped the
+features header. At most 64 blobs under 1 MiB in
 all go in one request: there the round trip is the cost, and a split only
 adds trips. Larger sets are split over 4 requests as above.

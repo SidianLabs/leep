@@ -161,6 +161,9 @@ pub struct Data {
     /// a client keeps what it saw for its whole process, so only tests
     /// that run the binary should turn it on.
     pub feature_headers: bool,
+    /// With `feature_headers`, send the version header alone, as a proxy
+    /// that drops the features header would.
+    pub features_header_dropped: bool,
     /// Advertise `blob-batch` in `GET /v1/ready` and answer `POST
     /// /v1/blobs/batch` (ADR 0111). Off, the mock is an older server.
     pub batch: bool,
@@ -192,10 +195,10 @@ pub struct Data {
     pub upload_refuse_next: usize,
     /// Batch uploads whose body was read.
     pub uploads_arrived: usize,
-    /// Hold every single blob PUT this long before answering.
     /// Answer every `PUT /v1/blobs/{hash}` with this status, storing
     /// nothing.
     pub put_refuse: Option<u16>,
+    /// Hold every single blob PUT this long before answering.
     pub put_delay: Option<std::time::Duration>,
     /// Batch uploads held by `upload_hang`.
     pub uploads_hung: usize,
@@ -2111,7 +2114,6 @@ async fn list_notes(
     Ok(Json(NotesResponse { notes, next: None }))
 }
 
-/// 404 unless `batch` or `land_ids` is on, like a server from before
 /// With `feature_headers`, the version and features on every answer.
 async fn feature_headers(
     State(s): State<Shared>,
@@ -2121,7 +2123,8 @@ async fn feature_headers(
     let mut resp = next.run(req).await;
     let features = {
         let d = s.lock().unwrap();
-        d.feature_headers.then(|| features_of(&d).join(","))
+        d.feature_headers
+            .then(|| (!d.features_header_dropped).then(|| header_features(&d)))
     };
     if let Some(f) = features {
         let h = resp.headers_mut();
@@ -2129,14 +2132,17 @@ async fn feature_headers(
             leep_core::version::VERSION_HEADER,
             axum::http::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
         );
-        h.insert(
-            leep_core::version::FEATURES_HEADER,
-            axum::http::HeaderValue::from_str(&f).unwrap(),
-        );
+        if let Some(f) = f {
+            h.insert(
+                leep_core::version::FEATURES_HEADER,
+                axum::http::HeaderValue::from_str(&f).unwrap(),
+            );
+        }
     }
     resp
 }
 
+/// 404 unless `batch` or `land_ids` is on, like a server from before
 /// `/v1/ready` named features; with one, ready and naming it.
 async fn ready(State(s): State<Shared>) -> Resp<ReadyResponse> {
     let mut d = s.lock().unwrap();
@@ -2150,6 +2156,14 @@ async fn ready(State(s): State<Shared>) -> Resp<ReadyResponse> {
         failed: vec![],
         features,
     }))
+}
+
+/// As a real server names them: `version-headers` always, as every
+/// server that sends the headers has it.
+fn header_features(d: &Data) -> String {
+    let mut all = vec![leep_core::version::FEATURE_VERSION_HEADERS.to_string()];
+    all.extend(features_of(d));
+    all.join(",")
 }
 
 fn features_of(d: &Data) -> Vec<String> {

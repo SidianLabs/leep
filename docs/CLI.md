@@ -1633,8 +1633,8 @@ object cache, and download the rest:
   of 1,500 files is a handful of requests, and a move that needs at most 64
   blobs under 1 MiB in all is one. The features come with every answer
   (the `Leep-Features` header, ADR 0120), so this costs no extra request;
-  `GET /v1/ready` is asked only when something in between dropped the
-  header;
+  `GET /v1/ready` is asked only when no answer named a feature (something
+  in between dropped the header);
 - from an older server, one request per blob, `LEEP_DOWNLOAD_JOBS` (32) at a
   time.
 
