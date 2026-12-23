@@ -172,7 +172,8 @@ reflog syntax (`main@{1}`; use `leep reflog`) fail with exit 1.
 ### Where two revisions parted
 
 `leep merge-base A B` prints the full id of the newest changeset both have in
-their history (`--json`: `{"base": "ID"}`). When they share no history it
+their history (`--json`: `{"base": "ID"}`, and the fields on squashes in
+"A branch stacked on a squashed branch"). When they share no history it
 exits 4. `A` is in `B`'s history exactly when the answer is `A`'s own id, so
 a script can check that a branch holds all of `main`:
 
@@ -951,6 +952,8 @@ what lands. Before anything is made, it refuses:
 | The branch has commits this copy lacks | 1 | `leep sync`, look at them |
 | With `--exact`: the target has changesets the branch lacks | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
 | The target has moved, and the two have merged each other, or the branch has more than 64 changesets | 5 | the same; the branch's own changes cannot be told from the target's |
+| The branch was started on a review ref that landed as a squash, and the server counts that squash | 5 | `leep merge main`, `leep land --ref BRANCH`, run the checks again |
+| The target holds the branch up to a commit as a squash, and a merge against the old base would lose what the branch did since | 5 | the commands printed: a new ref from the target with the branch's own commits ("A branch stacked on a squashed branch"); `--against-old-base` goes on all the same |
 | The branch changes no file, and its head is not in the target's history | 6 | nothing to land (a head in it, as with no commits of its own or a branch behind the target, exits 0: below) |
 
 Then it compares the new changeset with the branch's head, and lands it only
@@ -1017,6 +1020,86 @@ if no file differs.
   squash when it merges the target.
 
 `--json` adds `squashed: {ref, head, changeset}` to the land's answer.
+
+**A branch stacked on a squashed branch.** Branch B was started on review
+ref A, and A has since landed as one squash. A merge of `main` into B, or a
+squash of B, that takes the trunk from before A as the base loses, without
+a word, any commit of B that undoes part of A: A's change comes back. That
+is the base whenever the server does not record what the squash holds, or
+does not count it. Whenever the lower ref has been squashed, the safe way
+on is a new ref from the target holding only B's own commits:
+
+```sh
+leep switch -c review/b-2 main
+leep cherry-pick ID               # each of B's own commits, oldest first
+```
+
+`leep merge REV` and `leep land --squash` look for this before they change
+anything, and stop with exit 5 when they see it:
+
+- When the server counts what squashes hold and that gives another base
+  than the plain one, `leep merge` uses it and is right. `leep land
+  --squash` works from the plain base, so it refuses: the squash would
+  start from before the squash on the target; `leep merge main` first.
+- Otherwise the client looks for a changeset on the target, since the
+  plain base P, whose tree equals that of a commit C of B since P (P's own
+  tree does not count). Such a pair means the target holds B up to C. Each
+  path P to C changed is then merged here, with the server's own line
+  merge, twice: against P, as the command would, and against C. Where the
+  merge against P is clean and gives another file, or another mode, than
+  the one against C, the command stops and names up to five such paths.
+  A merge against P that conflicts there loses nothing and goes on to the
+  conflict. When the equal trees pair up in more than one way it stops too,
+  rather than guess.
+- When C is B's tip, the target holds all of B. Where the target still
+  has all of B's files, `leep land --squash` says so and lands nothing.
+  Otherwise it depends on the server. One that counts squashes gives B's
+  tip as the base, so `leep land --squash` refuses as above, and after
+  `leep merge main` (which keeps what the target reverted) nothing is left
+  to land; `--against-old-base` lands B's files again on purpose. On a
+  server that does not count them, `leep land --squash` goes on without
+  this look: landing B's files again, over what the target reverted since,
+  is what it asks for. `leep merge` there runs the look as above: there is
+  nothing to merge, and against P it would bring back what the target
+  reverted since, so it stops, says the target holds all of B, and prints
+  a new ref from the target as the way on.
+- The stop prints the commands of the way out, quoted for the shell: a
+  free name for the new ref (`BRANCH-2`, or the next free one), started
+  from the target's ref, or from its id when REV is not a ref, and one
+  `leep cherry-pick` for each of B's commits that is neither in C's history
+  nor on the target. When B holds merges since C it names them and prints
+  no list, since a list would not hold what the merges resolved.
+- Texts are read up to 32 MiB in all, smallest paths first, and priced
+  as the server prices a merge (ADR 0122), within one budget for the whole
+  look; a path past either is named as not compared, and the command
+  stops for it too. The price covers a merge's two diffs, not the
+  refinement of its conflict regions, so the time is measured, not
+  bounded: about two seconds at worst in the cases measured.
+- `--against-old-base` goes on all the same, with the old base, and loses
+  what the message names.
+
+The look costs two log requests, three when the target has more than 64
+changesets since P. When it finds a pair it reads three diffs (P to C, C to
+B's tip, P to the target's head) and the texts it merges, in batches where
+the server can, and merges them within the budget above. When the history
+since P is longer than it reads (256 changesets on B, 10,000 on the target)
+or a request fails, it prints one warning line and goes on. `leep --json
+merge-base A B` shows what the server knows: `base` counts no squash,
+`bases` lists the bases counting squashes, `squash` is the squash that
+makes them differ, and `squashes_counted` says whether the server counts
+squashes at all (an older server leaves the three out).
+
+What the look cannot see: when A got more commits after B started on it,
+no tree of B equals the squash's. A merge against P then conflicts where B
+and A's later commits meet, but a commit of B that undoes part of A
+elsewhere can still be lost without a conflict, and nothing warns. Copy
+B's own commits as above.
+
+Whether a squash is recorded shows when it lands: `leep land --squash`
+prints `note: the server does not record what a squash holds` when it is
+not, and such a squash never will be. A recorded squash counts only once
+the operator has run `leep-server index-squash-holds` (OPERATIONS.md,
+"Upgrading", step 6). A land's replay of a stack counts no squash.
 
 ### After a switch that failed
 
@@ -1503,7 +1586,26 @@ After `leep rebase main` of a branch whose changes already landed on it,
 the server skips the stack's copies of changesets the branch has, as git
 skips a patch already upstream, and lands what the branch lacked (`main`'s
 changesets) as their own copies: `leep land` says ORIGINAL `was already on
-REF ... so it did not land again`. When a changeset of the stack still
+REF ... so it did not land again`. A cherry-pick made on a base that had
+the change (its original, what that was copied from, or a copy of either;
+bringing back a change reverted since) is not skipped: it lands or
+conflicts like any change. One made on a base that lacked it is skipped
+when the ref's history has the original, even if the ref reverted it
+since, as git does; to bring the change back then, revert the revert
+(`leep revert R`). When the base's history is too long for the server to
+check, the cherry-pick is not skipped: where the ref still has the
+change, an empty changeset with its message lands; where the ref reverted
+it, the change comes back; where the ref changed those lines since, it
+conflicts. When what the original was copied from has since been swept
+(its review ref deleted and the retention passed), or the original is a
+copy an older server made, the server reads the base's whole history
+instead, and skips the cherry-pick only when that history is short
+enough. A changeset of the base with the original's author, time and
+message, which every copy keeps, counts as having the change, even one
+only alike. A copy that changes nothing, of a
+changeset whose own copy is already on the ref (what an older `leep sync`
+made of a commit that had landed), is skipped too; so is a cherry-pick
+that comes out empty because the ref already has its change. When a changeset of the stack still
 clashes with the head on its own while the stack merges as a whole,
 `leep land` exits 5 with `Cannot land your stack one changeset at a time`
 (`--json`: `"whole_stack": true`), puts the working copy on the head with
@@ -1511,6 +1613,14 @@ the stack's combined change applied, and asks for one `leep commit` and
 `leep land`, as after a conflict. The server no longer lands such a stack as
 one copy of its top, which carried every member's change, other authors'
 included, under the top's message.
+The clean files a land answers leave out the changes of the changesets it
+skipped. A file the stack edited on top of a skipped change, and every
+path above or below it, is a conflict between the ref's version and the
+stack's own file, every difference marked; without markers when one side
+has no file, and `leep commit` then refuses until `leep resolve FILE`.
+The stack's side of such a conflict still holds the skipped change, marked
+as a difference like the rest: taking the stack's version there brings
+that change back, so keep only the lines your stack meant to change.
 
 `leep search` asked while the server sheds searches (503 with
 `Leep-Refused`) asks again up to 4 times within 30 s, saying so on stderr
@@ -1697,9 +1807,13 @@ wins over the folder's key, so `add` warns when yours differs.
 working copy list the target's files once, skip every blob already in the
 object cache, and download the rest:
 
-- from a server whose `GET /v1/ready` lists the `blob-batch` feature, up to
-  1024 blobs (8 MiB) to a request, four requests in flight (ADR 0111): a
-  cold checkout of 1,500 files is a handful of requests;
+- from a server that lists the `blob-batch` feature, up to 1024 blobs
+  (8 MiB) to a request, four requests in flight (ADR 0111): a cold checkout
+  of 1,500 files is a handful of requests, and a move that needs at most 64
+  blobs under 1 MiB in all is one. The features come with every answer
+  (the `Leep-Features` header, ADR 0120), so this costs no extra request;
+  `GET /v1/ready` is asked only when no answer named a feature (something
+  in between dropped the header);
 - from an older server, one request per blob, `LEEP_DOWNLOAD_JOBS` (32) at a
   time.
 
@@ -1992,6 +2106,7 @@ changeset yet (exit 1: commit first, or name a ref).
   |---|---|
   | `LEEP_SERVER` | Server URL; `--server` overrides it. In a working copy whose recorded server it does not name, commands that write refuse and others warn (see "LEEP_SERVER and a working copy's server"). |
   | `LEEP_TOKEN` | Bearer token; `--token` overrides it, and it overrides the agent environment's token file, `.leep/config.json` and the stored login. |
+  | `LEEP_GITHUB_URL` | For tests only: the GitHub web origin (default `https://github.com`) that `leep auth login` asks for a device code and polls, when the server logs in with GitHub. Never set it in real use: the login would go to another site. |
   | `LEEP_AGENT_ENV` | The agent environment file to use instead of the working copy's `.leep/agent.json` (see "The agent environment"). |
   | `LEEP_EXTRA_HEADERS` | Extra headers sent on every request, one `Name: value` per line (for a server behind a gateway such as Cloudflare Access: `CF-Access-Client-Id` and `CF-Access-Client-Secret`). They and the token go only to the server's address and to what it redirects to on the same host and port, http to https included. A redirect to any other address is not followed; the command fails and names it, which usually means the gateway wants a login because its service token is missing or expired. `leep upgrade` follows a release site's redirects to another host, without them. A malformed line fails every command with a user error naming the line; values are never printed. The token's `Authorization` wins over one given here. |
   | `LEEP_AUTHOR` | Author of new changesets; `--author` overrides it, and it overrides `leep config author` (see "Author of new changesets"). |

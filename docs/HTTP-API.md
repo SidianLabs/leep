@@ -33,7 +33,7 @@ Blobs, changesets, and reads of the history they make.
 | GET  | `/v1/blame/{id}?path=p` | – | [`BlameResponse`](#blameresponse) (with per-changeset [`ChangesetSummary`](#changesetsummary)) |
 | GET  | `/v1/provenance/{id}?path=prefix&limit=n` | – | [`ProvenanceResponse`](#provenanceresponse) (who and what made the changesets reachable from `id`; `limit` defaults to 10000, capped at 10000) |
 | GET  | `/v1/search/{rev}?q=text&regex=bool&i=bool&path=dir&glob=g&limit=n&after=cursor` | – | [`SearchResponse`](#searchresponse) (`rev` = ref name or full id; `limit` defaults to 100, capped at 1000; booleans are `true` or `false`; a bad regex is 400, an unknown `rev` 404; `after` is a page cursor) |
-| GET  | `/v1/merge-base?a=x&b=y` | – | [`MergeBaseResponse`](#mergebaseresponse) |
+| GET  | `/v1/merge-base?a=x&b=y[&squashes=1]` | – | [`MergeBaseResponse`](#mergebaseresponse) (`base` counts no squash; with `squashes=1`, `bases`, `squash` and `squashes_counted` say what `leep merge` counts, ADR 0129) |
 
 ### Refs and lands
 
@@ -1820,7 +1820,22 @@ pub struct LogSummaryResponse {
 
 ```rust
 pub struct MergeBaseResponse {
+    /// The newest common ancestor, counting no squash.
     pub base: Option<ChangesetId>,
+    /// Every best common ancestor as `leep merge` takes them, counting what
+    /// squashes hold once the store's marker is set (ADR 0129). Only with
+    /// `squashes=1`; empty without it and from older servers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bases: Vec<ChangesetId>,
+    /// With `squashes=1`, when `bases` is one changeset other than `base`: a
+    /// squash on one side that holds it, which is what made it common.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squash: Option<ChangesetId>,
+    /// With `squashes=1`: whether merges here count what squashes hold (the
+    /// store's `squash-held-complete-v1` marker). Absent without it, from
+    /// older servers, and when counting failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squashes_counted: Option<bool>,
 }
 ```
 

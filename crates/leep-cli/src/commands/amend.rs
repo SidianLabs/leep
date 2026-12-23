@@ -156,7 +156,11 @@ pub fn run(ctx: &mut Ctx, args: &AmendArgs) -> Result<i32> {
         eprintln!("{line}");
     }
     if let Some(s) = signed_by {
-        eprintln!("signed as {} (key {})", s.name, s.key_id);
+        eprintln!(
+            "signed as {} (key {})",
+            crate::fmt::one_line(&s.name),
+            crate::fmt::one_line(&s.key_id)
+        );
     } else if had_signatures {
         eprintln!(
             "warning: {} was signed; the signature does not carry over. \

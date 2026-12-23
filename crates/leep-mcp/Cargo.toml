@@ -21,7 +21,7 @@ leep-cli.workspace = true
 blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-similar = "3"
+similar.workspace = true
 
 [dev-dependencies]
 leep-server.workspace = true

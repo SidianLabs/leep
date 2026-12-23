@@ -32,7 +32,7 @@ fn leep_land_resends_a_land_not_admitted_and_lands_it_once() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let stores = Stores::sqlite(&root.join("data"));
-    let server = Server::start_with(free_port(), &stores, root, &["--land-queue-batches", "1"]);
+    let server = Server::start_with(0, &stores, root, &["--land-queue-batches", "1"]);
     let client = Client::new(&server.url, &root.join("cache"));
     let seed = root.join("seed");
     client.ok(root, &["init", seed.to_str().unwrap()]);
@@ -137,7 +137,7 @@ fn admission_startup_line(root: &std::path::Path, extra: &[&str]) -> String {
     let out = std::fs::File::create(&log).unwrap();
     let err = out.try_clone().unwrap();
     let mut child = std::process::Command::new(bin("leep-server"))
-        .args(["--listen", &format!("127.0.0.1:{}", free_port())])
+        .args(["--listen", "127.0.0.1:0"])
         .args(["--meta", &stores.meta, "--blobs", &stores.blobs])
         .args(extra)
         .env("RUST_LOG", "info")

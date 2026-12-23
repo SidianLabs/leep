@@ -178,14 +178,6 @@ fn write_policy(args: &Args, dir: &Path) -> Result<(Identity, Vec<String>)> {
     ))
 }
 
-pub(crate) fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .expect("bind")
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn locate_bins(args: &Args) -> Result<PathBuf> {
     let dir = match &args.bin_dir {
         Some(d) => d.clone(),
@@ -349,8 +341,8 @@ async fn run(args: Args) -> Result<bool> {
         let s = Arc::new(Server::new(ServerConfig {
             bin_dir: bins.clone(),
             stores: st.clone(),
-            port: free_port(),
-            metrics_port: free_port(),
+            port: 0,
+            metrics_port: 0,
             log: out.join("server.log"),
             extra,
             quiet,

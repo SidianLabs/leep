@@ -219,6 +219,8 @@ fn merge_base_prints_the_newest_common_changeset() {
         );
     }
     assert_eq!(ok(&run(&["merge-base", "main", "main"])), format!("{c3}\n"));
+    // `merge-base` asks with `squashes=1`; the mock ignores it, as a server
+    // from before the squash fields does, and the answer is the plain base.
     let v: serde_json::Value =
         serde_json::from_str(&ok(&run(&["--json", "merge-base", "main", "review/x"]))).unwrap();
     assert_eq!(v, serde_json::json!({ "base": c2 }));

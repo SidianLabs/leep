@@ -266,7 +266,11 @@ fn pick_ref(client: &Client, given: Option<&str>) -> Result<(String, Option<Chan
     let mut names: Vec<&str> = refs.keys().map(String::as_str).collect();
     // Plain names first: `main`-like refs, not review or agent refs.
     names.sort_by_key(|n| (n.contains('/'), n.len(), *n));
-    let shown: Vec<String> = names.iter().take(5).map(|n| format!("`{n}`")).collect();
+    let shown: Vec<String> = names
+        .iter()
+        .take(5)
+        .map(|n| format!("`{}`", crate::fmt::one_line(n)))
+        .collect();
     let more = names.len().saturating_sub(shown.len());
     let list = if shown.is_empty() {
         "it has no refs".to_string()

@@ -52,6 +52,10 @@ pub struct Trends {
     pub samples: Vec<Sample>,
     /// Last scrape of each server incarnation.
     pub scrapes: Vec<BTreeMap<String, f64>>,
+    /// The server incarnation (`ops::Server::incarnation`) each of
+    /// `scrapes` belongs to, so a process that never answered one, or whose
+    /// counters started above the last one's, is not taken for another.
+    pub scrape_incarnations: Vec<u32>,
     pub pg: Option<PgStats>,
     pub pg_first: Option<PgStats>,
     pub max_deadlocks: i64,
@@ -114,6 +118,18 @@ pub struct SamplerCfg {
     pub every: Duration,
 }
 
+/// Keep `m` as the last scrape of server incarnation `incarnation`: a slot
+/// of its own for a new incarnation, or for a counter reset (`reset`) in a
+/// server the run does not restart itself.
+pub fn keep_scrape(tr: &mut Trends, incarnation: u32, m: &BTreeMap<String, f64>, reset: bool) {
+    if tr.scrape_incarnations.last() == Some(&incarnation) && !reset {
+        *tr.scrapes.last_mut().unwrap() = m.clone();
+    } else {
+        tr.scrapes.push(m.clone());
+        tr.scrape_incarnations.push(incarnation);
+    }
+}
+
 pub async fn sampler(cfg: SamplerCfg) {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -164,12 +180,15 @@ pub async fn sampler(cfg: SamplerCfg) {
                 if let Ok(text) = r.text().await {
                     let m = parse_prometheus(&text);
                     let reqs = sum_prefix(&m, "leep_http_requests_total");
+                    let now = cfg
+                        .server
+                        .as_ref()
+                        .map_or(1, |s| s.incarnation.load(Ordering::Relaxed));
                     let mut tr = cfg.trends.lock().unwrap();
-                    // A restart (or a counter reset) starts a new incarnation.
-                    if tr.scrapes.is_empty() || reqs < prev_requests_sum {
-                        tr.scrapes.push(m.clone());
-                    } else {
-                        *tr.scrapes.last_mut().unwrap() = m.clone();
+                    // A restart between the two reads: which process
+                    // answered is not known, and the next round tells.
+                    if now == incarnation {
+                        keep_scrape(&mut tr, incarnation, &m, reqs < prev_requests_sum);
                     }
                     prev_requests_sum = reqs;
                     let hits = m.get("leep_blob_cache_hits_total").copied().unwrap_or(0.0);

@@ -1046,13 +1046,70 @@ of `a`, or a false conflict when the ref changed `a`'s files since. The slow
 replay skips a member that is the server's own copy of a changeset already
 in the head's history (git's "already upstream"), so `leep rebase main` of a
 branch whose changes landed on it lands only what the branch lacked, each as
-its own copy; when every member is skipped the land answers the head. When a
+its own copy; when every member is skipped the land answers the head. A
+member that still changes files is skipped only when its own parent does
+not hold the change: its origin, what that was copied from (the origin's
+rows, followed to the first original, at most `MAX_REBASE_CHAIN` changesets
+in all; a longer or
+damaged chain replays), or a server copy of any of them
+(`land_parent_scan`). One walk from the parent answers for the whole
+chain. Every server copy keeps its original's author, timestamp and
+message, so the walk compares each changeset it reads with the origin's
+three rather than following rows, which a middle copy swept with its row,
+or a copy made before the rows, would cut short; one only alike replays
+the member, the safe side. Each is read once per land, the members not at
+all. A changeset of the chain it meets is the change, whatever else
+holds; past that check, it does not go below where the first-parent chains
+of the stack's base and the first original meet, nor into a merge's other
+parent that lies on the first original's first-parent chain: those are
+that original's proper ancestors, and no changeset of the chain nor a copy
+of one can be among them, since each copy's id hashes its origin's. When
+the chain's last link names a changeset not stored, or one claiming an
+origin without the server's row (the origin too), the chain may go on to
+changesets whose history is unknown, an original that is the origin's own
+ancestor even, and the walk has no stop. The meeting
+point is found by skiplist jumps, once per member, from the base, so a
+stack is not stepped down again for each member. Everything else the
+walk meets is read, whatever its generation, up to `LANDED_COPY_SCAN`
+changesets; a walk cut
+short replays the member, and where the head still has the change, the
+replay lands an empty changeset with the member's message. The head's
+side stops at the origin's generation instead, where a miss only
+replays. A copy made onto a parent that had the change is the change
+applied again on purpose, a cherry-pick after a revert (of the original or
+of the ref's own copy of it), and lands or conflicts. A copy onto a parent that lacked it is
+skipped even when the head has reverted the origin since, as git skips it;
+the server cannot tell it from `leep rebase main` bringing along someone
+else's change that the head reverted. A member that changes nothing and
+whose origin is in the head only as a server copy (an older client's sync
+replayed a commit that had already landed, and its next land sends the
+empty copy) is skipped too; one that changes files never is on the
+strength of its origin alone. A stack holding such an empty copy skips the
+fast path, which would copy it. An empty cherry-pick of a change the head
+already has is skipped the same way, which loses nothing. When a
 member clashes with the head on its own but the stack merges as a whole, the
 land lands an empty copy of `cs` if the head already has everything the stack
 ends with, and otherwise answers the stack's change as a conflict with no
 conflicting path: one copy of `cs` would carry every member's change (other
 authors' too, for a stack rebased locally onto another ref) under `cs`'s
-message. On conflict the client applies
+message. When the replay skips members, that whole-stack answer (and the
+strict pre-check, and the empty-copy case, which read it) leaves their
+changes out (`land_split`): the stack's side is rebuilt from the fork,
+merging in each member that lands with its own three-way merge and none
+that is skipped, and only then merged against the head. A path where a
+landing member's merge onto that side conflicts (it edits what a skipped
+member wrote), or one above, below or at such a path, cannot be split
+(taken again until none is new: a file above such a path relates every
+path under the file): it is never in `clean` and is a conflict once,
+between the head's file and the stack's own, which still holds the
+skipped change, with every differing region marked (`merged_with_markers` is
+`None` where one side has no file, a link or no text; the client then
+blocks `leep commit` until `leep resolve`). The head already holding the
+stack's file there is no conflict. So a path that was clean before (the
+skipped member's change brought back under the answer) can now be a
+conflict. The rebuild is read only for an answer of conflicts, never for a
+stack that replays cleanly; it costs one tree merge per landing member,
+under the same merge limits and deadline as the replay. On conflict the client applies
 `clean` (every blob it names is stored before the answer, even when the batch
 moves nothing; `/v1/ready` lists `land-clean-blobs`), resolves `conflicts` on top of `onto`, commits once and lands again,
 which is then a fast-forward. Stacks containing merges are rejected, and so
@@ -1241,7 +1298,9 @@ files under the requested prefixes (`GET /v1/files`, in pages of 10,000). It the
 missing blobs through its local content-addressed cache and writes them. A
 server that lists the `blob-batch` feature is asked for many blobs per
 request (`POST /v1/blobs/batch`, up to 1024 blobs or 8 MiB an answer, a few
-requests in flight; ADR 0111), so a cold checkout is a handful of round trips
+requests in flight, one for at most 64 blobs under 1 MiB; ADR 0111; the
+features read from the `Leep-Features` header of an earlier answer, ADR
+0120), so a cold checkout is a handful of round trips
 rather than one per file; the client verifies each blob against its hash and
 leaves anything a batch did not bring to one `GET /v1/blobs/{hash}` per blob,
 which is also the only path against older servers. Only
@@ -1287,6 +1346,15 @@ side has nothing behind the merge base that the base lacks (`side_is_clear`,
 up to 10,000 changesets, shorter side first), its walk is all it alone
 holds, and the `squash-of-v1` and `squash-held-v1` rows of what it walked
 find every such pair; otherwise the paint-down walk lists both sides.
+`/v1/merge-base` answers the plain base and, asked with `squashes=1`, these
+bases and the squash that makes them differ; where they differ `leep land
+--squash`, which works from the plain base, refuses. Where no row counts,
+the CLI looks for a changeset on the target with the tree of a commit of the
+branch, merges the paths in between itself against both bases, and stops a
+merge or squash that would lose what the branch did since (ADR 0129,
+amendment of 2026-12-23). The line merge is `leep_core::text_merge`, shared
+by the server and that check; leep-derive's `text_merge` prices and
+schedules it.
 Identical changes on both sides merge trivially. Text files merge by line
 (`diffy`). Binary files and delete-vs-modify cases are returned as conflicts.
 A text merge that would cost too much CPU is refused with an error, by a price

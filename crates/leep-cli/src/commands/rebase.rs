@@ -108,13 +108,16 @@ fn conflict_error(
     conflicts: &[leep_core::api::Conflict],
 ) -> Result<CliError> {
     let msg = ctx.client.get_changeset(&commit)?.changeset.message;
-    let paths: Vec<&str> = conflicts.iter().map(|c| c.path.as_str()).collect();
+    let paths: Vec<String> = conflicts
+        .iter()
+        .map(|c| crate::fmt::one_line(c.path.as_str()))
+        .collect();
     Ok(CliError::conflict(format!(
         "local commit {} (\"{}\") conflicts with {} in {}; nothing changed.\n\
          To settle it by hand: `leep checkout {onto}`, then `leep cherry-pick {commit}` for each local \
          commit, oldest first, resolving the conflicts as they come up.",
         short(commit),
-        msg.lines().next().unwrap_or(""),
+        crate::fmt::prose_line(msg.lines().next().unwrap_or("")),
         short(onto),
         paths.join(", ")
     )))

@@ -34,6 +34,7 @@ pub mod server_match;
 pub mod sign;
 pub mod skew;
 pub mod snapshot;
+pub mod stacked;
 pub mod state;
 pub mod status;
 pub mod term;

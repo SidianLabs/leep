@@ -347,9 +347,7 @@ fn run(
     // that leaves out is fetched one by one, in parallel, by `fetch_all`.
     // Both count towards the one progress line.
     ctx.cache
-        .prefetch(&ctx.client, missing.iter().map(|(h, _)| *h), &|| {
-            downloads.bump()
-        });
+        .prefetch(&ctx.client, missing.iter().copied(), &|| downloads.bump());
     fetch_all(ctx, missing, &|| downloads.bump())?;
     drop(downloads);
     // The checks above ran before the downloads, which can take minutes:
@@ -1060,9 +1058,7 @@ pub(crate) fn download(ctx: &Ctx, blobs: impl IntoIterator<Item = (Hash, u64)>) 
         std::io::stderr().is_terminal(),
     );
     ctx.cache
-        .prefetch(&ctx.client, missing.iter().map(|(h, _)| *h), &|| {
-            downloads.bump()
-        });
+        .prefetch(&ctx.client, missing.iter().copied(), &|| downloads.bump());
     fetch_all(ctx, missing, &|| downloads.bump())
 }
 

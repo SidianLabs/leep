@@ -13,7 +13,7 @@ use leep_core::outln;
 
 use super::{print_json, Remote};
 use crate::error::{CliError, ErrorKind, Result};
-use crate::fmt::{plural, short, utc_time};
+use crate::fmt::{one_line, plural, short, utc_time};
 use crate::state::WorkCopy;
 
 /// The environment variable that names the agent session, as for
@@ -345,7 +345,7 @@ pub fn declared_lines(
     };
     let mut out = vec![
         format!("session {} {verb} with key {key}", resp.session.id),
-        format!("as principal {}", resp.session.principal),
+        format!("as principal {}", one_line(&resp.session.principal)),
     ];
     out.extend(entry_lines(&resp.session, false));
     if start {
@@ -402,7 +402,8 @@ fn live_session(r: &Remote, wc: Option<&WorkCopy>) -> Result<SessionEntry> {
     if ENDED.contains(&s.state.as_str()) {
         return Err(CliError::not_found(format!(
             "your session {} ({key}) is {}, and nothing overlaps an ended session",
-            s.id, s.state
+            s.id,
+            one_line(&s.state)
         ))
         .with_hint(if s.state == "landed" {
             format!("{START_HINT}; your next commit with this key also starts it again")
@@ -448,7 +449,7 @@ fn end(r: &Remote, a: &EndArgs, wc: Option<&mut WorkCopy>) -> Result<i32> {
         print_json(&ended)?;
         return Ok(0);
     }
-    outln!("session {} is {}", ended.id, ended.state);
+    outln!("session {} is {}", ended.id, one_line(&ended.state));
     Ok(0)
 }
 
@@ -538,9 +539,9 @@ pub fn list_table(sessions: &[SessionEntry], me: Option<&str>, now: i64) -> Vec<
             };
             [
                 format!("#{}", s.id),
-                s.principal.clone(),
+                one_line(&s.principal),
                 key(s),
-                s.state.clone(),
+                one_line(&s.state),
                 span(now - s.created),
                 idle,
             ]
@@ -1022,7 +1023,8 @@ pub fn entry_lines_at(s: &SessionEntry, full: bool, now: Option<i64>) -> Vec<Str
             out.push(format!("    landed as: {}", short(l)));
         }
     }
-    out
+    // Leep's own words hold no control character; the server's fields do.
+    out.iter().map(|l| one_line(l)).collect()
 }
 
 #[cfg(test)]
@@ -1344,6 +1346,36 @@ mod tests {
             l.ends_with(r#"(a file related to your task: "src/auth/keys.rs")"#),
             "{l}"
         );
+    }
+
+    /// Every server field of a session, shown in its lines, list row and
+    /// notices, is shown plainly.
+    #[test]
+    fn a_sessions_server_text_is_shown_plainly() {
+        use crate::fmt::hostile::{assert_plain, TEXT};
+        let t = || TEXT.to_string();
+        let mut s = entry(7, TEXT, TEXT, TEXT);
+        s.agent_model = Some(t());
+        s.untrusted = SessionText {
+            title: t(),
+            approach: t(),
+        };
+        s.task_key = Some(t());
+        s.target_ref = Some(t());
+        s.origin = t();
+        s.scope = vec![t()];
+        s.claims = vec![t()];
+        s.touched = vec![t()];
+        for full in [false, true] {
+            assert_plain(&entry_lines_at(&s, full, Some(10)), 2);
+        }
+        assert_plain(&list_table(std::slice::from_ref(&s), Some(TEXT), 10), 1);
+        s.state = "ended".into();
+        s.ended = Some(5);
+        assert_plain(&entry_lines_at(&s, true, Some(10)), 2);
+        let mut n = overlap(7, TEXT);
+        n.level = t();
+        assert_plain(&notice_lines(&[n]), 1);
     }
 
     fn entry(id: u64, principal: &str, key: &str, state: &str) -> SessionEntry {

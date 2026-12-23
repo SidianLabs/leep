@@ -36,6 +36,7 @@ pub mod signature;
 pub mod squash_of;
 pub mod stdout;
 pub mod store;
+pub mod text_merge;
 pub mod tree;
 pub mod version;
 

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -85,6 +85,7 @@ pub fn dir_size(dir: &Path) -> u64 {
 pub struct ServerConfig {
     pub bin_dir: PathBuf,
     pub stores: Stores,
+    /// 0: any; the port the first start got is kept for restarts.
     pub port: u16,
     pub metrics_port: u16,
     pub log: PathBuf,
@@ -126,20 +127,26 @@ pub struct Server {
     child: Mutex<Option<Child>>,
     pub pid: AtomicU32,
     pub incarnation: AtomicU32,
+    /// Where it listens: `cfg`'s ports until a start reads the bound ones
+    /// from its log, which restarts then bind again.
+    port: AtomicU16,
+    metrics_port: AtomicU16,
 }
 
 impl Server {
     pub fn new(cfg: ServerConfig) -> Server {
         Server {
-            cfg,
             child: Mutex::new(None),
             pid: AtomicU32::new(0),
             incarnation: AtomicU32::new(0),
+            port: AtomicU16::new(cfg.port),
+            metrics_port: AtomicU16::new(cfg.metrics_port),
+            cfg,
         }
     }
 
     pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.cfg.port)
+        format!("http://127.0.0.1:{}", self.port.load(Ordering::Relaxed))
     }
 
     /// Another server on the same stores, on ports of its own, logging to
@@ -147,8 +154,8 @@ impl Server {
     /// ([`QUIET_FLAGS`]), so it changes nothing the run is testing.
     pub fn fresh(&self, log: PathBuf) -> Server {
         Server::new(ServerConfig {
-            port: crate::free_port(),
-            metrics_port: crate::free_port(),
+            port: 0,
+            metrics_port: 0,
             log,
             extra: self.cfg.quiet.clone(),
             ..self.cfg.clone()
@@ -156,39 +163,111 @@ impl Server {
     }
 
     pub fn metrics_url(&self) -> String {
-        format!("http://127.0.0.1:{}/metrics", self.cfg.metrics_port)
+        format!(
+            "http://127.0.0.1:{}/metrics",
+            self.metrics_port.load(Ordering::Relaxed)
+        )
     }
 
     pub async fn start(&self) -> Result<()> {
+        // Counted before the spawn, with the last process gone: a scrape
+        // the new one answers is then never read as the old one's. A
+        // failed start still counts, as a restart in the chaos events does.
+        self.incarnation.fetch_add(1, Ordering::Relaxed);
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.cfg.log)?;
+        let from = log.metadata()?.len();
         let err = log.try_clone()?;
-        let child = Command::new(self.cfg.bin_dir.join("leep-server"))
-            .args(["--listen", &format!("127.0.0.1:{}", self.cfg.port)])
+        let (port, metrics_port) = (
+            self.port.load(Ordering::Relaxed),
+            self.metrics_port.load(Ordering::Relaxed),
+        );
+        let mut child = Command::new(self.cfg.bin_dir.join("leep-server"))
+            .args(["--listen", &format!("127.0.0.1:{port}")])
             .args(["--meta", &self.cfg.stores.meta])
             .args(["--blobs", &self.cfg.stores.blobs])
-            .args([
-                "--metrics-listen",
-                &format!("127.0.0.1:{}", self.cfg.metrics_port),
-            ])
+            .args(["--metrics-listen", &format!("127.0.0.1:{metrics_port}")])
             .args([
                 "--request-timeout",
                 &format!("{}s", self.cfg.request_timeout.as_secs()),
             ])
             .args(&self.cfg.extra)
-            .env("RUST_LOG", "warn")
+            // The listening lines say where it bound; health alone could
+            // come from whatever else took the port meanwhile.
+            .env("RUST_LOG", "warn,leep_server::listening=info")
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(err)
             .kill_on_drop(true)
             .spawn()
             .context("spawning leep-server")?;
+        let bound = self.wait_listening(&mut child, from).await;
+        let (addr, metrics) = match bound {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = child.kill().await;
+                return Err(e);
+            }
+        };
+        for (want, got, what) in [(port, addr, "listen"), (metrics_port, metrics, "metrics")] {
+            if want != 0 && want != got {
+                let _ = child.kill().await;
+                bail!("leep-server told to {what} on port {want} bound {got}");
+            }
+        }
+        self.port.store(addr, Ordering::Relaxed);
+        self.metrics_port.store(metrics, Ordering::Relaxed);
         self.pid.store(child.id().unwrap_or(0), Ordering::Relaxed);
-        self.incarnation.fetch_add(1, Ordering::Relaxed);
         *self.child.lock().await = Some(child);
         self.wait_healthy().await
+    }
+
+    /// The ports in this start's listening lines, past byte `from` of the
+    /// log. A server that exits first (its address taken) fails the start
+    /// with the log's last lines, which hold the bind error.
+    ///
+    /// Needs a `leep-server` as new as this soak (`--bin-dir` from the same
+    /// tree or later): an older one logs those lines under `leep_server`,
+    /// which the `warn` filter hides, so its start times out here.
+    async fn wait_listening(&self, child: &mut Child, from: u64) -> Result<(u16, u16)> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            // Exit first, then read: a server that logged its lines and
+            // exited is still seen to have logged them.
+            let exited = child.try_wait()?;
+            let new = read_after(&self.cfg.log, from).await;
+            let new = String::from_utf8_lossy(&new);
+            // Whole lines only: `addr=127.0.0.1:12` may be the start of
+            // port 12345.
+            let whole = &new[..new.rfind('\n').map_or(0, |i| i + 1)];
+            let port_of = |what: &str| {
+                whole
+                    .lines()
+                    .filter(|l| l.contains(what))
+                    .find_map(|l| l.split_whitespace().find_map(|w| w.strip_prefix("addr=")))
+                    .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+                    .map(|a| a.port())
+            };
+            if let (Some(a), Some(m)) = (
+                port_of("leep-server listening"),
+                port_of("metrics listening on /metrics"),
+            ) {
+                return Ok((a, m));
+            }
+            if exited.is_some() || Instant::now() > deadline {
+                let lines: Vec<&str> = new.lines().collect();
+                let tail = lines[lines.len().saturating_sub(20)..].join("\n");
+                bail!(
+                    "leep-server did not say where it listens ({}; a leep-server older \
+                     than this soak never does at warn); {}:\n{tail}",
+                    exited.map_or("60s".to_string(), |s| format!("exited: {s}")),
+                    self.cfg.log.display()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     async fn wait_healthy(&self) -> Result<()> {
@@ -253,13 +332,20 @@ impl Server {
     }
 }
 
+/// When restart `i` of `restarts` in a run of `total` seconds is due: the
+/// restarts split the run evenly, each moved by up to a fifth of a share
+/// either way (`u` in [0, 1) from the run's seeded rng).
+pub fn chaos_at(total: f64, i: usize, restarts: usize, u: f64) -> f64 {
+    let share = 1.0 / (restarts as f64 + 1.0);
+    total * ((i as f64 + 1.0) * share + (u - 0.5) * 0.4 * share)
+}
+
 /// Seeded restarts spread over the run: two graceful for each SIGKILL.
 pub async fn chaos_loop(server: Arc<Server>, sh: Arc<Shared>, restarts: usize) {
     let mut rng = Rng::new(sh.args.seed ^ 0xC4A05);
     let total = sh.args.duration.as_secs_f64();
     for i in 0..restarts {
-        let frac = (i as f64 + 1.0) / (restarts as f64 + 1.0);
-        let at = total * (frac + (rng.unit() - 0.5) * 0.4 / (restarts as f64 + 1.0));
+        let at = chaos_at(total, i, restarts, rng.unit());
         while sh.now_secs() < at {
             if sh.stopped() {
                 return;
@@ -981,6 +1067,19 @@ pub async fn final_verify(
                 .collect::<String>()
         ),
     );
+}
+
+/// What the log at `path` holds past byte `from`: this start's lines, not
+/// those of every earlier start of a long run.
+async fn read_after(path: &Path, from: u64) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut bytes = Vec::new();
+    if let Ok(mut f) = tokio::fs::File::open(path).await {
+        if f.seek(std::io::SeekFrom::Start(from)).await.is_ok() {
+            let _ = f.read_to_end(&mut bytes).await;
+        }
+    }
+    bytes
 }
 
 #[cfg(test)]

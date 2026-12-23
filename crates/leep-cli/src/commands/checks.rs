@@ -142,14 +142,14 @@ fn post(r: &Remote, a: &PostArgs) -> Result<i32> {
     }
     outln!(
         "Recorded {} {} on {}",
-        resp.check,
+        one_line(&resp.check),
         resp.outcome.as_str(),
         short(id)
     );
     for p in &resp.promoted {
         outln!(
             "{} moved to {} (every required check passed)",
-            p.green_ref,
+            one_line(&p.green_ref),
             short(p.to)
         );
     }
@@ -172,6 +172,13 @@ fn status(r: &Remote, a: &StatusArgs) -> Result<i32> {
 /// The results, `known good on REF` for each green ref holding them, then
 /// what the target ref requires and which of those have no result yet.
 fn status_lines(id: ChangesetId, resp: &ChecksResponse) -> Vec<String> {
+    status_lines_raw(id, resp)
+        .iter()
+        .map(|l| one_line(l))
+        .collect()
+}
+
+fn status_lines_raw(id: ChangesetId, resp: &ChecksResponse) -> Vec<String> {
     let mut out = Vec::new();
     if resp.checks.is_empty() {
         out.push(format!("{}: no check results", short(id)));
@@ -255,6 +262,10 @@ fn for_ref(r: &Remote, a: &RefArgs) -> Result<i32> {
 }
 
 fn head_lines(head: &ChecksResponse) -> Vec<String> {
+    head_lines_raw(head).iter().map(|l| one_line(l)).collect()
+}
+
+fn head_lines_raw(head: &ChecksResponse) -> Vec<String> {
     if head.checks.is_empty() {
         return vec!["head: no check results".to_string()];
     }
@@ -264,6 +275,10 @@ fn head_lines(head: &ChecksResponse) -> Vec<String> {
 }
 
 fn ref_lines(s: &RefChecksResponse) -> Vec<String> {
+    ref_lines_raw(s).iter().map(|l| one_line(l)).collect()
+}
+
+fn ref_lines_raw(s: &RefChecksResponse) -> Vec<String> {
     let mut out = vec![format!("{} at {}", s.name, short(s.head))];
     match (s.green, s.behind) {
         (None, _) if s.pattern.is_some() => out.push(format!(
@@ -363,7 +378,7 @@ fn pending(r: &Remote, a: &PendingArgs) -> Result<i32> {
                 eprintln!(
                     "leep: could not read the checks of {} ({}): {}",
                     short(*head),
-                    refs.join(" "),
+                    one_line(&refs.join(" ")),
                     e.message()
                 );
                 unread += 1;
@@ -446,6 +461,10 @@ fn glob(pattern: &str, name: &str) -> bool {
 }
 
 fn pending_lines(p: &PendingReport) -> Vec<String> {
+    pending_lines_raw(p).iter().map(|l| one_line(l)).collect()
+}
+
+fn pending_lines_raw(p: &PendingReport) -> Vec<String> {
     let checks = p.checks.join(", ");
     if p.pending.is_empty() {
         return vec![format!(
@@ -464,8 +483,8 @@ fn pending_lines(p: &PendingReport) -> Vec<String> {
         out.push(format!(
             "  {}  {:<14} {}",
             short(h.head),
-            h.missing.join(","),
-            h.refs.join(" ")
+            one_line(&h.missing.join(",")),
+            one_line(&h.refs.join(" "))
         ));
     }
     out.push("Post with: leep checks post <head> <check> pass|fail -m ...".into());
@@ -489,6 +508,10 @@ fn culprits(r: &Remote, a: &CulpritsArgs) -> Result<i32> {
 }
 
 fn culprit_lines(c: &CulpritsResponse) -> Vec<String> {
+    culprit_lines_raw(c).iter().map(|l| one_line(l)).collect()
+}
+
+fn culprit_lines_raw(c: &CulpritsResponse) -> Vec<String> {
     let from = match c.good {
         Some(g) => format!("above {}", short(g)),
         None => "from the start of the log".to_string(),
@@ -773,6 +796,51 @@ mod tests {
         assert!(pending_lines(&none)[0].starts_with("Nothing pending: 1 head has"));
     }
 
+    /// Every server field of check results, a ref's checks, pending heads
+    /// and suspects is shown plainly.
+    #[test]
+    fn check_server_text_is_shown_plainly() {
+        use crate::fmt::hostile::{assert_plain, TEXT};
+        let h = TEXT;
+        let entry = serde_json::json!({
+            "check": h, "outcome": "fail", "by": h, "url": h, "summary": h, "timestamp": 0
+        });
+        let resp: ChecksResponse = serde_json::from_value(serde_json::json!({
+            "checks": [entry], "green_on": [h], "required_for": h, "pattern": h,
+            "required": [h], "missing": [h]
+        }))
+        .unwrap();
+        assert_plain(&status_lines(id(2), &resp), 2);
+        assert_plain(&head_lines(&resp), 2);
+        let s: RefChecksResponse = serde_json::from_value(serde_json::json!({
+            "name": h, "head": id(2), "green_ref": h, "green": id(1), "required": [h],
+            "pattern": h, "missing": [h], "behind": 2,
+            "red": {"first_failed": id(1), "check": h, "since_seq": 3}
+        }))
+        .unwrap();
+        assert_plain(&ref_lines(&s), 2);
+        let p = PendingReport {
+            checks: vec![h.into()],
+            heads: 2,
+            pending: vec![PendingHead {
+                head: id(2),
+                refs: vec![h.into()],
+                missing: vec![h.into()],
+            }],
+        };
+        assert_plain(&pending_lines(&p), 2);
+        let c: CulpritsResponse = serde_json::from_value(serde_json::json!({
+            "name": h, "good": id(1), "bad": id(3), "truncated": false,
+            "suspects": [{
+                "changeset": id(3), "seq": 7, "operation": h, "actor": h, "time": 0,
+                "created_by": h, "author": h, "title": h, "agent_model": h,
+                "paths": [h], "more_paths": false
+            }]
+        }))
+        .unwrap();
+        assert_plain(&culprit_lines(&c), 2);
+    }
+
     #[test]
     fn suspects_are_never_called_the_culprit() {
         let c = CulpritsResponse {
@@ -922,7 +990,7 @@ mod tests {
 fn warn_if_stale(r: &Remote, id: &leep_core::ChangesetId) {
     let Ok(refs) = r.client.refs() else { return };
     if let Some(msg) = stale_warning(id, &refs.refs) {
-        eprintln!("{msg}");
+        eprintln!("{}", one_line(&msg));
     }
 }
 
