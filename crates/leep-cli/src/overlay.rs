@@ -16,14 +16,16 @@ use leep_core::{ChangesetId, FileChange, FileKind, Hash, RepoPath};
 
 use crate::commands::Ctx;
 use crate::error::{CliError, Result};
+use crate::fmt::one_line;
 use crate::markers::{relabel, Labels};
+use crate::materialize::Expect;
 use crate::materialize::{
     check_not_in_the_way, clear_tmp, list_files, remove_file, tmp_dir, write_file, Stats,
 };
 use crate::state::{
     ConflictSide, ConflictSides, FileState, MergeState, Overlaying, PickState, SideFile,
 };
-use crate::status::{self, mtime_ns, read_content, scan_file, Change};
+use crate::status::{self, mtime_ns, read_content, scan_file, Change, Status};
 
 /// What a path should contain once the overlay is applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -392,12 +394,30 @@ fn precheck(ctx: &Ctx, plan: &Plan, disk: &Disk, todo: &[&String], fetch: bool) 
 
 /// Make the disk match `plan.want`, and record `plan.new_base` and its files
 /// as the state, so the difference shows up as local changes.
-pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
+///
+/// `seen` is the status the command took before it asked the server for
+/// the plan, the local edits the plan carries; `None` when the command
+/// required a clean working copy, which the recorded state then describes.
+/// A file about to be written or removed that changed since (edited while
+/// the server worked or the blobs downloaded) stops the command before its
+/// first write; one changed while files are being written stops it, and
+/// what was written is put back. Either way the edit is kept.
+pub fn apply(ctx: &mut Ctx, plan: &Plan, seen: Option<&Status>) -> Result<Stats> {
     clear_tmp(&ctx.wc.root);
     let tmp = tmp_dir(&ctx.wc.root);
     let (disk, dirty) = disk_now(ctx)?;
     let todo = todo_of(plan, &disk);
     precheck(ctx, plan, &disk, &todo, true)?;
+    let expect = expectations(ctx, plan, &todo, seen);
+    let mut edited: Vec<&str> = todo
+        .iter()
+        .filter(|p| expect.get(p.as_str()).is_some_and(|e| !e.holds(&ctx.wc, p)))
+        .map(|p| p.as_str())
+        .collect();
+    if !edited.is_empty() {
+        edited.sort_unstable();
+        return Err(edited_before_writing(&edited));
+    }
 
     let before = ctx.wc.state.clone();
     // The journal lives in memory, so a process killed while writing
@@ -423,6 +443,10 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
     let outcome = (|| -> Result<()> {
         for p in &todo {
             let abs = ctx.wc.abs_for_write(p)?;
+            crate::materialize::test_hook::before_write(p);
+            if expect.get(p.as_str()).is_some_and(|e| !e.holds(&ctx.wc, p)) {
+                return Err(edited_while_writing(p));
+            }
             let prev = match fs::symlink_metadata(&abs) {
                 Ok(md) => {
                     let kind = scan_file(&abs, &md, None)?.kind;
@@ -524,6 +548,63 @@ pub fn apply(ctx: &mut Ctx, plan: &Plan) -> Result<Stats> {
         });
     }
     Ok(stats)
+}
+
+/// What each path in `todo` held when the command looked at the working
+/// copy (`seen`, or the recorded state for a command that required it
+/// clean), for [`apply`]'s checks before it writes.
+fn expectations(
+    ctx: &Ctx,
+    plan: &Plan,
+    todo: &[&String],
+    seen: Option<&Status>,
+) -> BTreeMap<String, Expect> {
+    let reported: BTreeMap<&str, Option<(Hash, FileKind)>> = seen
+        .map(|st| {
+            st.entries
+                .iter()
+                .map(|e| (e.path.as_str(), e.now.as_ref().map(|n| (n.content, n.kind))))
+                .collect()
+        })
+        .unwrap_or_default();
+    todo.iter()
+        .map(|p| {
+            let want = plan.want.get(p.as_str()).map(Want::hash);
+            let e = match (reported.get(p.as_str()), ctx.wc.state.files.get(p.as_str())) {
+                (Some(now), _) => Expect::Seen(*now, want),
+                (None, Some(rec)) => Expect::Recorded(rec.clone(), want.is_none()),
+                (None, None) => Expect::Seen(None, want),
+            };
+            (p.to_string(), e)
+        })
+        .collect()
+}
+
+/// The error for files changed after the command looked at the working
+/// copy, before anything was written.
+fn edited_before_writing(paths: &[&str]) -> CliError {
+    let shown: Vec<String> = paths.iter().take(5).map(|p| one_line(p)).collect();
+    let more = match paths.len().saturating_sub(shown.len()) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    CliError::user(format!(
+        "{}{more} changed while leep was preparing the files to write; nothing was \
+         written, and your edits are kept",
+        shown.join(", ")
+    ))
+    .with_hint("the working copy is as it was before this command, with your edits; run it again")
+}
+
+/// The error for a file changed while files were being written; [`apply`]
+/// then puts back what it wrote.
+fn edited_while_writing(path: &str) -> CliError {
+    CliError::user(format!(
+        "{} changed while leep was writing files; what this command wrote was put back, \
+         and your edit is kept",
+        one_line(path)
+    ))
+    .with_hint("the working copy is as it was before this command, with your edit; run it again")
 }
 
 /// Undo the journal newest first; returns the paths that could not be put back.
@@ -665,5 +746,6 @@ pub fn move_to(ctx: &mut Ctx, id: ChangesetId) -> Result<Stats> {
             pending: None,
             sides: BTreeMap::new(),
         },
+        None,
     )
 }

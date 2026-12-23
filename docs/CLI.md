@@ -1625,6 +1625,33 @@ warn about a new file of that shape next to a tracked `NAME`, but still
 list and commit it and never delete it: delete it yourself unless it is
 yours.
 
+A command that moves the working copy checks your files for local changes
+first, then downloads what it will write, which can take minutes. A file
+edited, created or deleted meanwhile would be overwritten, so every file it
+is about to write or remove is checked again after the downloads (and, for
+`sync`, `land` and `apply`, against the status they took before asking the
+server), and once more just before it is written:
+
+- Changed before the first write: the command stops with
+  `PATH changed while leep was downloading the files to write; nothing was
+  written, and your edits are kept` (exit 1). The working copy is as it
+  was, with your edit; commit or stash it, then run the command again.
+- Changed after `checkout`, `switch`, `sync` without local changes, `init`
+  or `clone` began writing: the edited file is left as it is and the
+  checkout stops, saying how many files it wrote. The working copy is part
+  way to the target and commands refuse until that checkout is finished:
+  copy your edit elsewhere, run `leep checkout --force ID`, then put the
+  edit back.
+- Changed after `merge`, `rebase`, `cherry-pick`, `revert`, `stash apply`,
+  `sync` carrying local changes, `land` or `apply` began writing: what the
+  command wrote is put back, your edit is kept, and you can run it again.
+
+`--force` discards edits, so it does not check. What is left: an edit made
+in the instant between a file's last check and its rename is still
+overwritten, and an edit that keeps a file's size and modification time
+(possible on file systems with coarse timestamps, within the same tick) is
+not seen. `restore` writes the files you name without these checks.
+
 ## Windows and macOS file systems
 
 - **Paths.** `leep` shows working-copy paths as you would type them

@@ -140,7 +140,7 @@ pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
     };
     let labels = crate::markers::Labels::landed(&ctx.wc.config.target_ref);
     let plan = overlay::plan(ctx, snapshot, new_base, &labels).map_err(kept_msg)?;
-    let stats = overlay::apply(ctx, &plan).map_err(kept_msg)?;
+    let stats = overlay::apply(ctx, &plan, Some(&st)).map_err(kept_msg)?;
     finish(
         ctx,
         new_base,

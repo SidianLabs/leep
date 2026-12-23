@@ -190,3 +190,120 @@ fn a_temp_file_left_by_an_older_leep_is_named_never_hidden() {
     assert!(stderr.contains("committing it"), "{stderr}");
     assert!(old.exists(), "never deleted");
 }
+
+/// Start `args` in `wc` with every blob download held, wait until it holds
+/// the working copy lock (so its clean check is done and it is
+/// downloading), run `edit`, and return its output.
+fn edit_while_downloading(
+    mock: &Mock,
+    cache: &Path,
+    wc: &Path,
+    args: &[&str],
+    edit: impl FnOnce(),
+) -> Output {
+    mock.data.lock().unwrap().blob_delay = Some(Duration::from_millis(1500));
+    let child = leep(cache, wc, args)
+        .env("LEEP_BLOB_BATCH", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let holder = wc.join(".leep/lock.holder");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !holder.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    edit();
+    let out = child.wait_with_output().unwrap();
+    mock.data.lock().unwrap().blob_delay = None;
+    out
+}
+
+/// A tracked file edited while a command downloads what it will write is
+/// not overwritten: the command stops before its first write, nothing in
+/// the working copy changes, and the edit is kept. For each command that
+/// moves the working copy to another changeset.
+#[test]
+fn an_edit_made_during_the_download_is_kept_and_nothing_is_written() {
+    for case in ["switch", "checkout", "sync", "sync with edits", "merge"] {
+        let mock = Mock::start();
+        let main = mock.seed(
+            None,
+            &[
+                ("a.txt", "a\n", FileKind::Regular),
+                ("x.txt", "x\n", FileKind::Regular),
+            ],
+            &[],
+        );
+        let cache = tempfile::tempdir().unwrap();
+        let wc = tempfile::tempdir().unwrap();
+        ok(leep(
+            cache.path(),
+            wc.path(),
+            &["--server", &mock.url, "init", "."],
+        )
+        .output()
+        .unwrap());
+        // The other side changes a.txt and adds c.txt, with new blobs.
+        let other_files = [
+            ("a.txt", "a on the other side\n", FileKind::Regular),
+            ("c.txt", "c\n", FileKind::Regular),
+        ];
+        let id = match case {
+            "sync" | "sync with edits" => mock.seed(Some(main), &other_files, &[]),
+            _ => mock.seed_on("b", Some(main), &other_files, &[]),
+        };
+        if case == "merge" {
+            // Diverged, so a real merge rather than a fast-forward.
+            mock.seed(Some(main), &[("m.txt", "m\n", FileKind::Regular)], &[]);
+            ok(leep(cache.path(), wc.path(), &["sync"]).output().unwrap());
+        }
+        if case == "sync with edits" {
+            fs::write(wc.path().join("x.txt"), "x edited before\n").unwrap();
+        }
+        let id = id.to_string();
+        let args: Vec<&str> = match case {
+            "switch" => vec!["switch", "b"],
+            "checkout" => vec!["checkout", &id],
+            "merge" => vec!["merge", "b"],
+            _ => vec!["sync"],
+        };
+        let before = fs::read_to_string(wc.path().join("x.txt")).unwrap();
+        let out = edit_while_downloading(&mock, cache.path(), wc.path(), &args, || {
+            fs::write(wc.path().join("a.txt"), "my edit\n").unwrap();
+        });
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "{case}: the edit was overwritten: {err}"
+        );
+        assert!(
+            err.contains("a.txt") && err.contains("changed"),
+            "{case}: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(wc.path().join("a.txt")).unwrap(),
+            "my edit\n",
+            "{case}"
+        );
+        assert!(!wc.path().join("c.txt").exists(), "{case}: nothing written");
+        assert_eq!(
+            fs::read_to_string(wc.path().join("x.txt")).unwrap(),
+            before,
+            "{case}"
+        );
+        // Commands work as before: the edit is a plain local change.
+        let st = ok(leep(cache.path(), wc.path(), &["--json", "status"])
+            .output()
+            .unwrap());
+        let v: serde_json::Value = serde_json::from_str(&st).unwrap();
+        let changed: Vec<&str> = v["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["path"].as_str().unwrap())
+            .collect();
+        assert!(changed.contains(&"a.txt"), "{case}: {st}");
+    }
+}

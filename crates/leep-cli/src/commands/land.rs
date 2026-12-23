@@ -424,7 +424,7 @@ fn carry(
 ) -> Result<overlay::Plan> {
     let snapshot = crate::snapshot::create(ctx, st, "leep: land snapshot".into(), "land")?;
     let plan = overlay::plan(ctx, snapshot, landed, &Labels::landed(target_ref))?;
-    overlay::apply(ctx, &plan)?;
+    overlay::apply(ctx, &plan, Some(st))?;
     Ok(plan)
 }
 

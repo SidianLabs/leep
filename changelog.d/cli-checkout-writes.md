@@ -10,3 +10,13 @@
   written through or removed (before, it was deleted). `status`, `commit`
   and `amend` warn about a leftover of the old shape, without hiding or
   deleting it.
+- **Fixed.** A tracked file edited while `switch`, `checkout`, `sync`,
+  `merge` or another command that moves the working copy was downloading
+  was overwritten without warning: the clean check ran before the
+  downloads. Every file about to be written or removed is now checked
+  again after the downloads (against the status `sync`, `land` and `apply`
+  took before asking the server) and just before its write. A change found
+  before the first write stops the command with nothing written; one found
+  later keeps the edit and stops (a checkout says how to finish; merge,
+  rebase, pick, stash apply, sync with edits, land and apply put back what
+  they wrote). About 0.1 s per 100,000 files written.

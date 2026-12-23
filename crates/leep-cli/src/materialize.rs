@@ -2,7 +2,7 @@
 //! prefixes, fetch missing blobs through the cache (in parallel), write, and
 //! prune.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::Path;
@@ -15,6 +15,7 @@ use leep_core::{ChangesetId, FileKind, Hash};
 use crate::client::jittered;
 use crate::commands::Ctx;
 use crate::error::{CliError, ErrorKind, Result};
+use crate::fmt::short;
 use crate::snapshot::{for_each_parallel_stoppable, jobs_from_env};
 use crate::state::FileState;
 use crate::status::{self, scan_file, Change};
@@ -80,8 +81,14 @@ fn run(
     }
     clear_tmp(&ctx.wc.root);
     let resuming = ctx.wc.state.materializing == Some(target);
+    // What status saw at each path it reported, for the checks before
+    // each write: the file as it is now, or `None` if it is gone.
+    let mut seen_dirty: BTreeMap<String, Option<(Hash, FileKind)>> = BTreeMap::new();
     let dirty: HashSet<String> = if force || resuming {
         let entries = status::status(&ctx.wc)?.entries;
+        for e in &entries {
+            seen_dirty.insert(e.path.clone(), e.now.as_ref().map(|n| (n.content, n.kind)));
+        }
         if !force {
             // A run cut off part-way leaves each file as it was or as the
             // target has it; anything else was edited since.
@@ -165,6 +172,37 @@ fn run(
         });
     fetch_all(ctx, missing, &|| downloads.bump())?;
     drop(downloads);
+    // The checks above ran before the downloads, which can take minutes:
+    // a file edited meanwhile would be overwritten. Look at every file
+    // about to be written or removed again, and stop before the first
+    // write if one changed. `--force` discards edits, so it does not look.
+    let expect: HashMap<String, Expect> = if force {
+        HashMap::new()
+    } else {
+        stale
+            .iter()
+            .map(|p| (p, None))
+            .chain(todo.iter().map(|(p, i)| (*p, Some(i.content))))
+            .map(|(p, want)| {
+                let e = match (seen_dirty.get(p), ctx.wc.state.files.get(p)) {
+                    (Some(seen), _) => Expect::Seen(*seen, want),
+                    (None, Some(rec)) => Expect::Recorded(rec.clone(), want.is_none()),
+                    (None, None) => Expect::Seen(None, want),
+                };
+                (p.clone(), e)
+            })
+            .collect()
+    };
+    let edited: Vec<&str> = expect
+        .iter()
+        .filter(|(p, e)| !e.holds(&ctx.wc, p))
+        .map(|(p, _)| p.as_str())
+        .collect();
+    if !edited.is_empty() {
+        let mut edited = edited;
+        edited.sort_unstable();
+        return Err(edited_while_downloading(&edited));
+    }
     if !stale.is_empty() || !todo.is_empty() {
         ctx.wc.state.materializing = Some(target);
         ctx.wc.save_state()?;
@@ -172,8 +210,14 @@ fn run(
 
     let mut stats = Stats::default();
     let tmp = tmp_dir(&ctx.wc.root);
+    let total = stale.len() + todo.len();
     for path in stale {
         let abs = ctx.wc.abs_for_write(&path)?;
+        if let Some(e) = expect.get(&path) {
+            if !e.holds(&ctx.wc, &path) {
+                return Err(edited_while_writing(&path, target, &stats, total));
+            }
+        }
         match fs::remove_file(&abs) {
             Ok(()) => stats.removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -187,6 +231,12 @@ fn run(
     for (path, info) in todo {
         let abs = ctx.wc.abs_for_write(path)?;
         let data = ctx.cache.fetch(&ctx.client, &info.content)?;
+        test_hook::before_write(path);
+        if let Some(e) = expect.get(path) {
+            if !e.holds(&ctx.wc, path) {
+                return Err(edited_while_writing(path, target, &stats, total));
+            }
+        }
         write_file(&tmp, &abs, &data, info.kind)?;
         let md = fs::symlink_metadata(&abs)?;
         let fs_state = scan_file(&abs, &md, None)?;
@@ -213,6 +263,135 @@ fn run(
     ctx.wc.state.overlaying = None;
     ctx.wc.state.base = Some(target);
     Ok(stats)
+}
+
+/// What a path held when a checkout made its checks, so the checkout can
+/// tell, just before it writes or removes the path, whether someone
+/// changed it since.
+#[derive(Clone, Debug)]
+pub(crate) enum Expect {
+    /// A tracked file status saw unchanged: it is as recorded. With
+    /// `removing`, the checkout deletes it, so finding it gone is fine.
+    Recorded(FileState, bool),
+    /// What is there (`None`: nothing) per status, or for an untracked
+    /// path; either way the target's content (`want`) is fine too, as
+    /// the checks before allowed a file already holding it.
+    Seen(Option<(Hash, FileKind)>, Option<Hash>),
+}
+
+impl Expect {
+    /// Whether the path still holds what was expected. A file that cannot
+    /// be read counts as changed, so nothing is written over it.
+    pub(crate) fn holds(&self, wc: &crate::state::WorkCopy, path: &str) -> bool {
+        let abs = wc.abs(path);
+        let gone = || match self {
+            Expect::Recorded(_, removing) => *removing,
+            Expect::Seen(seen, _) => seen.is_none(),
+        };
+        let md = match fs::symlink_metadata(&abs) {
+            // A directory holds no file: the command's own checks decide
+            // whether one may stand where it writes (one it empties).
+            Ok(md) if md.is_dir() => return gone(),
+            Ok(md) => md,
+            // Nothing there: also when a parent is a file, which the
+            // command removes before it writes below it.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return gone()
+            }
+            Err(_) => return false,
+        };
+        match self {
+            Expect::Recorded(rec, _) => scan_file(&abs, &md, Some(rec))
+                .is_ok_and(|now| now.content == rec.content && now.kind == rec.kind),
+            Expect::Seen(seen, want) => scan_file(&abs, &md, None).is_ok_and(|now| {
+                *seen == Some((now.content, now.kind)) || *want == Some(now.content)
+            }),
+        }
+    }
+}
+
+/// The error for files changed while a checkout downloaded: nothing was
+/// written.
+fn edited_while_downloading(paths: &[&str]) -> CliError {
+    let shown: Vec<String> = paths
+        .iter()
+        .take(5)
+        .map(|p| crate::fmt::one_line(p))
+        .collect();
+    let more = paths.len().saturating_sub(shown.len());
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    CliError::user(format!(
+        "{}{more} changed while leep was downloading the files to write; nothing was \
+         written, and your edits are kept",
+        shown.join(", ")
+    ))
+    .with_hint(
+        "the working copy is as it was before this command, with your edits: commit or stash \
+         them (or add --force to discard them), then run the command again",
+    )
+}
+
+/// The error for a file changed after a checkout began writing: it is
+/// kept, and the working copy is part way to `target`.
+fn edited_while_writing(path: &str, target: ChangesetId, done: &Stats, total: usize) -> CliError {
+    let id = target.to_string();
+    CliError::user(format!(
+        "{} changed while leep was writing files; it is kept as you left it, and the \
+         checkout stopped after {} of {total} files, part way to {}",
+        crate::fmt::one_line(path),
+        done.written + done.removed,
+        short(target),
+    ))
+    .with_hint(format!(
+        "until that checkout is finished, commands refuse. Copy your edit of {} elsewhere, \
+         run `leep checkout --force {id}`, then put the edit back",
+        crate::fmt::one_line(path)
+    ))
+}
+
+/// A test-only pause point before each file a checkout writes, so a test
+/// can change the working copy between the checks and the writes.
+#[doc(hidden)]
+pub mod test_hook {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut(&str)>;
+
+    thread_local! {
+        static BEFORE_WRITE: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Call `f` with each path, on this thread, just before the checks a
+    /// checkout makes before writing it; until the guard is dropped.
+    pub fn set(f: impl FnMut(&str) + 'static) -> Guard {
+        BEFORE_WRITE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+        Guard(())
+    }
+
+    pub struct Guard(());
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            BEFORE_WRITE.with(|h| *h.borrow_mut() = None);
+        }
+    }
+
+    pub(crate) fn before_write(path: &str) {
+        BEFORE_WRITE.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f(path)
+            }
+        });
+    }
 }
 
 /// Groups of repository paths that differ only in case, which a file system
@@ -986,6 +1165,61 @@ mod tests {
         for kind in [FileKind::Regular, FileKind::Executable, FileKind::Symlink] {
             assert!(stage(&taken, b"x", kind).is_err(), "{kind:?}");
             assert_eq!(fs::read(&taken).unwrap(), b"keep");
+        }
+    }
+
+    /// The cost of the checks a checkout makes before writing, against a
+    /// `status` of the same tree: `LEEP_BENCH_FILES` files (100,000).
+    /// `cargo test --release -p leep-cli --lib checks_cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn checks_cost() {
+        let n: usize = std::env::var("LEEP_BENCH_FILES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100_000);
+        let d = tempfile::tempdir().unwrap();
+        let mut wc = crate::state::WorkCopy::init(
+            d.path(),
+            crate::state::Config {
+                server: "http://127.0.0.1:1".into(),
+                target_ref: "main".into(),
+                prefixes: Vec::new(),
+                token: None,
+                author: None,
+                commit: Default::default(),
+                land: Default::default(),
+            },
+        )
+        .unwrap();
+        for i in 0..n {
+            let path = format!("d{:03}/f{i:06}.txt", i % 500);
+            let abs = d.path().join(&path);
+            fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            fs::write(&abs, format!("{i}\n")).unwrap();
+            let md = fs::symlink_metadata(&abs).unwrap();
+            let st = scan_file(&abs, &md, None).unwrap();
+            wc.state.files.insert(path, st);
+        }
+        let _pin = crate::state::pin_fs_clock(&[i64::MAX]);
+        wc.save_state().unwrap();
+        let expect: Vec<(String, Expect)> = wc
+            .state
+            .files
+            .iter()
+            .map(|(p, f)| (p.clone(), Expect::Recorded(f.clone(), false)))
+            .collect();
+        for round in 0..3 {
+            let t = Instant::now();
+            let st = status::status(&wc).unwrap();
+            let status_time = t.elapsed();
+            assert!(st.entries.is_empty());
+            let t = Instant::now();
+            assert!(expect.iter().all(|(p, e)| e.holds(&wc, p)));
+            let check_time = t.elapsed();
+            eprintln!(
+                "round {round}: {n} files: status {status_time:?}, one check pass {check_time:?}"
+            );
         }
     }
 
