@@ -1,5 +1,5 @@
 # 0137. A move builds the target's files from a proven diff
-Status: Proposed
+Status: Accepted
 Date: 2026-12-23
 
 ## Context

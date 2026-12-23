@@ -24,6 +24,10 @@ pub struct Data {
     pub diff_drop: bool,
     /// Answer every diff with this status (a 503 as an index behind).
     pub diff_status: Option<u16>,
+    /// Never answer a diff: hold it until the client gives up.
+    pub diff_hang: bool,
+    /// Give the first diff entry this path, its sides keeping theirs.
+    pub diff_wrong_entry_path: Option<String>,
     /// Set `next` on every diff answer, as if it went on.
     pub diff_next: bool,
     /// Answer every log with this status (a 503 as an index behind).
@@ -1662,6 +1666,18 @@ fn log_of(d: &Data, id: ChangesetId, raw: &Option<String>) -> Resp<LogResponse> 
 /// File-level diff between two changesets, with rename detection when asked,
 /// like the real server (`renames=true`, `rename_threshold`).
 async fn diff(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Resp<DiffResponse> {
+    let hang = {
+        let mut d = s.lock().unwrap();
+        if d.diff_hang {
+            record(&mut d, "diff", &raw);
+        }
+        d.diff_hang
+    };
+    if hang {
+        // Longer than any test; the client's limit ends it.
+        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        return Err(err(StatusCode::GATEWAY_TIMEOUT, "held"));
+    }
     let mut d = s.lock().unwrap();
     record(&mut d, "diff", &raw);
     if let Some(status) = d.diff_status {
@@ -1710,6 +1726,11 @@ async fn diff(State(s): State<Shared>, RawQuery(raw): RawQuery) -> Resp<DiffResp
     }
     if d.diff_drop {
         entries.pop();
+    }
+    if let Some(p) = &d.diff_wrong_entry_path {
+        if let Some(e) = entries.first_mut() {
+            e.path = RepoPath::new(p.as_str()).unwrap();
+        }
     }
     if let Some(p) = &d.diff_drop_path {
         entries.retain(|e| e.path.as_str() != p);

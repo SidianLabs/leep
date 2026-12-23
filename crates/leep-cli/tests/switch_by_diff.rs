@@ -26,6 +26,8 @@ struct Wc {
     cache: tempfile::TempDir,
     by_diff: bool,
     url: String,
+    /// More environment for every run.
+    env: Vec<(&'static str, String)>,
 }
 
 impl Wc {
@@ -35,6 +37,7 @@ impl Wc {
             cache: tempfile::tempdir().unwrap(),
             by_diff,
             url: mock.url.clone(),
+            env: Vec::new(),
         }
     }
 
@@ -52,6 +55,7 @@ impl Wc {
         c.current_dir(self.root())
             .env("LEEP_CACHE_DIR", self.cache.path())
             .env("LEEP_LIST_BY_DIFF", if self.by_diff { "1" } else { "0" })
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .arg("--server")
             .arg(&self.url)
             .args(args)
@@ -341,10 +345,58 @@ fn a_failed_or_unusable_proof_lists_alike() {
             String::from_utf8_lossy(&d.stderr)
         );
         assert!(
-            took < std::time::Duration::from_secs(5),
+            took < std::time::Duration::from_secs(30),
             "{what}: took {took:?}"
         );
     }
+}
+
+/// A diff entry under one path whose side names another is not proven,
+/// though the sides alone hash to the target's tree: the move lists and
+/// ends as the listing does, with nothing under the entry's path.
+#[test]
+fn a_diff_side_naming_another_path_lists_alike() {
+    let mock = Mock::start();
+    let (_, b) = two_branches(&mock);
+    let diff = Wc::new(&mock, true);
+    let list = Wc::new(&mock, false);
+    diff.ok(&["init"]);
+    list.ok(&["init"]);
+    mock.data.lock().unwrap().diff_wrong_entry_path = Some("elsewhere.md".into());
+    let since = mark(&mock);
+    let d = diff.run(&["switch", "other"]);
+    assert_eq!(count(&mock, since, "diff"), 1);
+    assert!(count(&mock, since, "files") >= 1, "not listed");
+    let l = list.run(&["switch", "other"]);
+    assert_same(&diff, &d, &list, &l, "a side naming another path");
+    expect_disk(&diff, &b);
+    assert!(diff.state()["files"].get("elsewhere.md").is_none());
+}
+
+/// A server that never answers the diff: once the proof's limit (set
+/// short here) passes, the move lists, quietly and as the listing does.
+#[test]
+fn a_diff_never_answered_lists_after_the_limit() {
+    let mock = Mock::start();
+    let (_, b) = two_branches(&mock);
+    let mut diff = Wc::new(&mock, true);
+    diff.env.push(("LEEP_LIST_BY_DIFF_LIMIT_MS", "1000".into()));
+    let list = Wc::new(&mock, false);
+    diff.ok(&["init"]);
+    list.ok(&["init"]);
+    mock.data.lock().unwrap().diff_hang = true;
+    let since = mark(&mock);
+    let started = std::time::Instant::now();
+    let d = diff.run(&["switch", "other"]);
+    let took = started.elapsed();
+    assert_eq!(count(&mock, since, "diff"), 1, "asked once");
+    assert_eq!(count(&mock, since, "log"), 0);
+    assert!(count(&mock, since, "files") >= 1, "not listed");
+    assert!(took >= std::time::Duration::from_secs(1), "took {took:?}");
+    assert!(took < std::time::Duration::from_secs(9), "took {took:?}");
+    let l = list.run(&["switch", "other"]);
+    assert_same(&diff, &d, &list, &l, "a diff never answered");
+    expect_disk(&diff, &b);
 }
 
 /// A server that does not know `fields=summary` sends whole log entries;

@@ -2039,6 +2039,8 @@ impl Client {
 
     fn json_once<T: DeserializeOwned>(&self, req: RequestBuilder, timeout: Duration) -> Result<T> {
         let resp = self.send_once(self.named(req.timeout(timeout)))?;
+        // As in `send`: the server's version and features (ADR 0120).
+        crate::skew::observe(resp.headers());
         if !resp.status().is_success() {
             return Err(self.error_from(resp));
         }

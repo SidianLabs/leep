@@ -108,13 +108,20 @@ fn recorded(ctx: &Ctx) -> Option<(ChangesetId, BTreeMap<String, FileInfo>)> {
 /// round trip, while the listing it replaces took 1.6 s and 2.4 s. A full
 /// page (10,000 entries, about 3 MB) still fits at about 300 KB/s. Past
 /// it, the move pays this much more than the listing, never a retry
-/// schedule or an index wait.
-const PROOF_LIMIT: Duration = Duration::from_secs(10);
+/// schedule or an index wait. `LEEP_LIST_BY_DIFF_LIMIT_MS` sets it, for
+/// tests only.
+fn proof_limit() -> Duration {
+    std::env::var("LEEP_LIST_BY_DIFF_LIMIT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map_or(Duration::from_secs(10), Duration::from_millis)
+}
 
 /// `files` (said to be `from`'s) with the diff to `to` applied, if the
 /// result's root tree is `to`'s as the server states it. `None` sends the
 /// caller to the listing, at once and silently: the diff or the log entry
-/// failed, or took past [`PROOF_LIMIT`] together (each is sent once, never
+/// failed, or took past [`proof_limit`] together (each is sent once, never
 /// retried or waited for); the diff ran past one page; an entry's path or
 /// old side is not what it should be; the map is not a tree; or its tree
 /// differs from `to`'s. That last catches a record that drifted anywhere
@@ -125,7 +132,7 @@ fn by_diff(
     mut files: BTreeMap<String, FileInfo>,
     to: &ChangesetId,
 ) -> Option<BTreeMap<String, FileInfo>> {
-    let deadline = Instant::now() + PROOF_LIMIT;
+    let deadline = Instant::now() + proof_limit();
     let left = || {
         deadline
             .checked_duration_since(Instant::now())
