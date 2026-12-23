@@ -27,6 +27,10 @@ pub fn exit_if_broken_pipe(e: &io::Error) {
 /// `print!` that exits quietly when the reader has gone. Any other error
 /// panics, as `print!` does.
 pub fn print(args: fmt::Arguments<'_>) {
+    #[cfg(feature = "test-support")]
+    if capture::take(|| fmt::format(args).into_bytes()) {
+        return;
+    }
     let res = io::stdout().lock().write_fmt(args);
     if let Err(e) = res {
         exit_if_broken_pipe(&e);
@@ -37,6 +41,10 @@ pub fn print(args: fmt::Arguments<'_>) {
 /// Write `bytes` and flush, exiting quietly when the reader has gone. Other
 /// errors (a full disk behind `>`) are the caller's to report.
 pub fn write_all(bytes: &[u8]) -> io::Result<()> {
+    #[cfg(feature = "test-support")]
+    if capture::take(|| bytes.to_vec()) {
+        return Ok(());
+    }
     let res = {
         let mut out = io::stdout().lock();
         out.write_all(bytes).and_then(|()| out.flush())
@@ -45,6 +53,44 @@ pub fn write_all(bytes: &[u8]) -> io::Result<()> {
         exit_if_broken_pipe(e);
     }
     res
+}
+
+/// For tests that call a command's functions in process: what they print
+/// through [`print()`] and [`write_all`] on this thread, instead of stdout.
+#[cfg(feature = "test-support")]
+pub mod capture {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SINK: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+    }
+
+    /// Run `f`, and return what it printed on this thread. A panic inside
+    /// `f` leaves nothing captured for the next call.
+    pub fn output<R>(f: impl FnOnce() -> R) -> (R, String) {
+        SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                SINK.with(|s| *s.borrow_mut() = None);
+            }
+        }
+        let _reset = Reset;
+        let r = f();
+        let out = SINK.with(|s| s.borrow_mut().take()).unwrap_or_default();
+        (r, String::from_utf8_lossy(&out).into_owned())
+    }
+
+    /// Whether a capture is on; if so, the bytes are added to it.
+    pub(super) fn take(bytes: impl FnOnce() -> Vec<u8>) -> bool {
+        SINK.with(|s| match s.borrow_mut().as_mut() {
+            Some(buf) => {
+                buf.extend(bytes());
+                true
+            }
+            None => false,
+        })
+    }
 }
 
 /// Stdout as an [`io::Write`] that exits quietly when the reader has gone,

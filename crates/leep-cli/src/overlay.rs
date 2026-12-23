@@ -80,6 +80,57 @@ pub enum Pending {
     Pick(PickState),
 }
 
+impl Pending {
+    /// This, with the paths its plan writes recorded (`wrote`).
+    fn with_wrote(&self, wrote: BTreeMap<String, Option<Hash>>) -> Pending {
+        match self {
+            Pending::Merge(m) => Pending::Merge(MergeState {
+                wrote: Some(wrote),
+                ..m.clone()
+            }),
+            Pending::Pick(p) => Pending::Pick(PickState {
+                wrote: Some(wrote),
+                ..p.clone()
+            }),
+        }
+    }
+
+    /// Record it in the state as the merge or pick in progress.
+    fn record(&self, state: &mut crate::state::State) {
+        match self {
+            Pending::Merge(m) => state.merge_in_progress = Some(m.clone()),
+            Pending::Pick(p) => state.pick_in_progress = Some(p.clone()),
+        }
+    }
+}
+
+/// Every path `plan` writes or removes over its base, with the content it
+/// writes there (`None`: removed): what an abort of the merge, cherry-pick or
+/// revert it stops throws away, and nothing else.
+pub fn written_paths(plan: &Plan) -> BTreeMap<String, Option<Hash>> {
+    let mut out: BTreeMap<String, Option<Hash>> = BTreeMap::new();
+    for (p, w) in &plan.want {
+        let same = plan
+            .base_files
+            .get(p)
+            .is_some_and(|f| f.content == w.hash() && f.kind == w.kind());
+        if !same || plan.conflicts.contains(p) || plan.unmerged.contains(p) {
+            out.insert(p.clone(), Some(w.hash()));
+        }
+    }
+    for p in plan
+        .base_files
+        .keys()
+        .filter(|p| !plan.want.contains_key(*p))
+    {
+        out.insert(p.clone(), None);
+    }
+    for p in plan.conflicts.iter().chain(&plan.unmerged) {
+        out.entry(p.clone()).or_insert(None);
+    }
+    out
+}
+
 #[derive(Debug)]
 pub struct Plan {
     pub new_base: ChangesetId,
@@ -513,17 +564,27 @@ pub fn apply_with(
     }
 
     let before = ctx.wc.state.clone();
+    let pending = plan
+        .pending
+        .as_ref()
+        .map(|p| p.with_wrote(written_paths(plan)));
     // The journal lives in memory, so a process killed while writing
     // cannot roll back, and until the final save a merge or pick is not
     // recorded as in progress (a commit would drop its other parent) and
     // markers would pass for plain edits. So the files about to be written
     // are recorded first; while they are, commands refuse
-    // (`Ctx::refuse_interrupted`) until a checkout puts them back.
+    // (`Ctx::refuse_interrupted`) until a checkout puts them back. The merge
+    // or pick is recorded with them, with every path it writes, so that its
+    // `--abort` can put them back from any point.
     if !todo.is_empty() {
         ctx.wc.state.overlaying = Some(Overlaying {
             base: before.base,
             paths: todo.iter().map(|p| p.to_string()).collect(),
+            aborting: false,
         });
+        if let Some(p) = &pending {
+            p.record(&mut ctx.wc.state);
+        }
         if let Err(e) = ctx.wc.save_state() {
             ctx.wc.state = before;
             return Err(e);
@@ -642,10 +703,8 @@ pub fn apply_with(
         ctx.wc.state.unresolved = plan.unmerged.clone();
         ctx.wc.state.sides = plan.sides.clone();
         ctx.wc.state.overlaying = None;
-        match &plan.pending {
-            Some(Pending::Merge(m)) => ctx.wc.state.merge_in_progress = Some(m.clone()),
-            Some(Pending::Pick(p)) => ctx.wc.state.pick_in_progress = Some(p.clone()),
-            None => {}
+        if let Some(p) = &pending {
+            p.record(&mut ctx.wc.state);
         }
         ctx.wc.save_state()
     });
@@ -660,6 +719,7 @@ pub fn apply_with(
                 ctx.wc.state.overlaying = Some(Overlaying {
                     base: ctx.wc.state.base,
                     paths: done.failed.iter().map(|l| l.path.clone()).collect(),
+                    aborting: false,
                 });
             }
             let _ = ctx.wc.save_state();

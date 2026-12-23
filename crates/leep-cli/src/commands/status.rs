@@ -623,6 +623,7 @@ mod tests {
                 other: id,
                 message: String::new(),
                 added: vec![],
+                wrote: None,
             }),
             ..State::default()
         };
@@ -633,6 +634,7 @@ mod tests {
                 message: String::new(),
                 revert,
                 added: vec![],
+                wrote: None,
             }),
             ..State::default()
         };

@@ -584,6 +584,15 @@ cherry-pick keeps the original's author, message and `extra` plus
 the id of the reverted changeset) and the message `Revert "<first line>"`,
 a blank line and `This reverts <id>.`.
 
+Both later gain the optional `wrote`: an object from each path the operation
+writes or removes to the content hash it writes there (`null`: removed),
+recorded before its first write. `--abort` throws away only those paths, and
+after a cut-off write only where the disk holds that content. Absent in a
+state an older leep wrote; `--abort` then keeps the edits it cannot be sure
+of. `overlaying` gains the optional `aborting` (`true` while an `--abort`
+puts its paths back; absent means `false`), so that a cut-off abort is named
+as one. An older leep ignores both.
+
 ## SQL schema (leep-meta)
 
 ```

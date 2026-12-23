@@ -1480,6 +1480,31 @@ sides changed identically does not make the lines next to it conflict
 criss-cross case: a file one side never touched after both lines merged
 the same work).
 
+## Giving up a merge, cherry-pick or revert
+
+`leep merge --abort`, `leep cherry-pick --abort` and `leep revert --abort`
+throw away only what the operation wrote: each path it wrote or removed goes
+back as the base has it, with any edits made to it since, and each file it
+created is removed, an ignored one too. Every other change stays as it is,
+and the output names both lists: `Aborted the cherry-pick; ... (2 changes
+discarded: a.txt, b.txt)`, then `Kept as they are, as the cherry-pick did not
+write them: c.txt`. `--json` gives `discarded` (the count of the discarded
+paths only), `discarded_paths`, `kept_paths`, `not_reached_paths` and
+`sure`.
+
+The operation records every path it writes, with the content it writes
+there, before its first write. When it was cut off while writing, a path goes
+back only where the disk holds what the operation wrote there; one it had not
+reached yet, or one edited since, is kept and named (`Kept as they are, as the
+cherry-pick was cut off before it wrote them or they were edited since`).
+The abort records the paths it puts back before its first write, too: while
+it is cut off, other commands refuse and name `leep cherry-pick --abort`,
+which runs it again to the end. Each path is looked at again just before it is
+written, so a file edited after the abort looked at it is not written over:
+the abort stops and says so, and running it again keeps that file. A stop
+recorded by an older leep, which did not record every path it wrote, keeps
+every edit it cannot tell is the operation's (`sure` is `false`) and says so.
+
 ## Resolving a conflicted land
 
 When `leep land` exits 5 the working copy is on the ref's head with your
