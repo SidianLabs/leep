@@ -82,10 +82,6 @@ impl Repo {
                 }
             }
         }
-        // From the stack's base rather than `parent`: the members between
-        // them are walked anyway, and stepping down them again for every
-        // member made a stack's scans cost its length squared. The floor is
-        // then the same or lower, which only widens the walk.
         // A link names `first`: it must be stored and be no copy, or the
         // chain may go on past it (a middle copy swept with its row, or a
         // changeset claiming an origin without the server's row).
@@ -96,6 +92,10 @@ impl Repo {
                 Err(e) => return Err(e),
             }
         }
+        // From the stack's base rather than `parent`: the members between
+        // them are walked anyway, and stepping down them again for every
+        // member made a stack's scans cost its length squared. The floor is
+        // then the same or lower, which only widens the walk.
         let floor = self
             .first_parent_lca(fork.unwrap_or(parent), first, FLOOR_STEPS)
             .await?;

@@ -1049,7 +1049,8 @@ branch whose changes landed on it lands only what the branch lacked, each as
 its own copy; when every member is skipped the land answers the head. A
 member that still changes files is skipped only when its own parent does
 not hold the change: its origin, what that was copied from (the origin's
-rows, followed to the first original, `MAX_REBASE_CHAIN` links; a longer or
+rows, followed to the first original, at most `MAX_REBASE_CHAIN` changesets
+in all; a longer or
 damaged chain replays, and so does one whose last link names a changeset
 not stored, or one claiming an origin without the server's row, which the
 chain may go on past), or a server copy of any of them
@@ -1062,7 +1063,8 @@ that original's proper ancestors, and no changeset of the chain nor a copy
 of one can be among them, since each copy's id hashes its origin's. The meeting
 point is found by skiplist jumps, once per member, from the base, so a
 stack is not stepped down again for each member. Everything else the
-walk meets is read, whatever its generation, to the same count; a walk cut
+walk meets is read, whatever its generation, up to `LANDED_COPY_SCAN`
+changesets; a walk cut
 short replays the member, and where the head still has the change, the
 replay lands an empty changeset with the member's message. The head's
 side stops at the origin's generation instead, where a miss only
