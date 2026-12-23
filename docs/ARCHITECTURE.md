@@ -1039,7 +1039,13 @@ A land onto a ref that does not exist creates it, unless the request says
 `main` of an empty repository); then the step that finds no head answers 404
 and the ref stays absent. The check uses the head the batch read for its CAS.
 Replaying the whole stack matters: rebasing only `cs` would silently drop the
-changes of unlanded changesets below it. The stack also stops at an entry
+changes of unlanded changesets below it. Where the stack joins the head's
+history is decided once per attempt (`land_stack`): a parent on `cs`'s
+first-parent chain is in the head's history exactly when it is one of the
+maximal common ancestors of `cs` and the head or behind one. After the first
+parent's cheap checks (the head itself, generations, the head's first-parent
+chain), one walk finds them, bounded by the land's deadline, instead of an
+ancestry search per member that walked the head's history down to each. The stack also stops at an entry
 whose rebased copy already landed: an agent that landed `a` (landed as `a'`)
 and built `b` on its own `a` lands only `b`, instead of a second, empty copy
 of `a`, or a false conflict when the ref changed `a`'s files since. The slow
