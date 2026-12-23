@@ -24,6 +24,21 @@ use common::*;
 
 const LINES: usize = 10;
 
+/// Small Postgres pools (SQLite ignores them): the tests run side by side,
+/// one server each, and together must stay well under Postgres's default
+/// 100 connections. At most 6 a server.
+const POOL: &[&str] = &[
+    "--meta-pool-size",
+    "4",
+    "--meta-land-pool-size",
+    "1",
+    "--meta-index-pool-size",
+    "1",
+];
+
+/// A server and its stores. A test that makes another drops the one before
+/// first, so its server and pool are gone: a shadowed one would live to the
+/// end of the test.
 struct World {
     _tmp: tempfile::TempDir,
     _server: Server,
@@ -42,14 +57,16 @@ fn world(marker: bool) -> World {
         Some(db) => Stores::with_meta(&tmp.path().join("data"), db.url.clone()),
         None => Stores::sqlite(tmp.path()),
     };
-    let mut server = Server::start(&stores, tmp.path());
+    let mut server = Server::start_with(0, &stores, tmp.path(), POOL);
     if marker {
         // The marker is set with the server stopped, as an operator would
         // after an upgrade, and read by the server it starts next.
         server.kill();
-        let out = server_cmd(&stores, &["index-squash-holds"]);
+        let mut args = vec!["index-squash-holds"];
+        args.extend_from_slice(POOL);
+        let out = server_cmd(&stores, &args);
         assert_ok(&out, "index-squash-holds");
-        server = Server::start(&stores, tmp.path());
+        server = Server::start_with(0, &stores, tmp.path(), POOL);
     }
     let leep = Client::new(&server.url, &tmp.path().join("cache"));
     World {
@@ -245,6 +262,7 @@ fn a_branch_stacked_on_what_landed_as_it_was_merges_and_squashes() {
             assert_ok(&merge(&w, &b, &[]), "merge main");
             expect(&w, &b, "@", "a1", true, false);
 
+            drop(w);
             let (w, b) = stacked(case, marker);
             let found = w.leep.json(&b, &["merge-base", "main", "review/b"]);
             let (a_tip, main) = (w.head(&b, "review/b~1"), w.head(&b, "main"));
@@ -279,6 +297,7 @@ fn a_commit_more_on_the_squashed_branch_conflicts_in_plain_mode() {
     let (w, b) = stacked(Case::MoreOnA, true);
     assert_ok(&merge(&w, &b, &[]), "merge main");
     expect(&w, &b, "@", "a2", true, false);
+    drop(w);
     let (w, b) = stacked(Case::MoreOnA, true);
     exits(&squash(&w, &b, &[]), 5, "leep merge main first");
 
@@ -286,10 +305,12 @@ fn a_commit_more_on_the_squashed_branch_conflicts_in_plain_mode() {
     // the base, and line 2 conflicts though B never touched it. No tree in
     // B's history equals the squash's, so the client cannot see it; a
     // conflict that is seen loses nothing.
+    drop(w);
     let (w, b) = stacked(Case::MoreOnA, false);
     let out = merge(&w, &b, &[]);
     assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
     assert!(stdout(&out).contains("C f.txt"), "{}", stdout(&out));
+    drop(w);
     let (w, b) = stacked(Case::MoreOnA, false);
     exits(
         &squash(&w, &b, &[]),
@@ -304,11 +325,13 @@ fn an_undo_of_the_squashed_branch_is_kept_or_stopped() {
     let (w, b) = stacked(Case::Undoes, true);
     assert_ok(&merge(&w, &b, &[]), "merge main");
     expect(&w, &b, "@", "l2", false, true);
+    drop(w);
     let (w, b) = stacked(Case::Undoes, true);
     exits(&squash(&w, &b, &[]), 5, "leep merge main first");
 
     // Without it, both commands stop before anything changes, name the
     // paths and give the commits to cherry-pick.
+    drop(w);
     let (w, b) = stacked(Case::Undoes, false);
     let before = w.head(&b, "@");
     let err = exits(&merge(&w, &b, &[]), 5, "already holds review/b");
@@ -326,12 +349,14 @@ fn an_undo_of_the_squashed_branch_is_kept_or_stopped() {
     );
     expect(&w, &b, "main", "l2", false, true);
 
+    drop(w);
     let (w, b) = stacked(Case::Undoes, false);
     exits(&squash(&w, &b, &[]), 5, "already holds review/b");
     // Going on all the same does what it did before: A's line and file
     // come back, and B's undo is lost without a word.
     assert_ok(&squash(&w, &b, &["--against-old-base"]), "squash anyway");
     expect(&w, &b, "main", "a1", true, true);
+    drop(w);
     let (w, b) = stacked(Case::Undoes, false);
     assert_ok(&merge(&w, &b, &["--against-old-base"]), "merge anyway");
     expect(&w, &b, "@", "a1", true, true);
@@ -554,6 +579,7 @@ fn the_printed_way_out_runs_in_sh_for_an_id_and_an_odd_name() {
 
     // A name with characters the shell reads, and BRANCH-2 taken.
     let name = "review/b&c;$x(y)";
+    drop(w);
     let (w, b) = stacked_as(Case::Undoes, false, name);
     let taken = w.wc("taken");
     w.ok(&taken, &["switch", "-c", &format!("{name}-2"), "main"]);
@@ -652,10 +678,12 @@ fn a_branch_main_holds_whole_stops_a_merge_that_would_undo_a_revert() {
             !revert.contains(&"a.txt")
         );
         // Going on brings A's files back on purpose.
+        drop(w);
         let (w, b) = held_whole(revert);
         assert_ok(&merge(&w, &b, &["--against-old-base"]), "merge anyway");
         assert!(w.cat(&b, "@", "a.txt").is_some());
         // A squash of it again lands its files again, as asked.
+        drop(w);
         let (w, b) = held_whole(revert);
         assert_ok(&squash(&w, &b, &[]), "squash again");
         assert!(w.cat(&b, "main", "a.txt").is_some());
