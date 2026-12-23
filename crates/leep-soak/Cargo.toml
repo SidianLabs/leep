@@ -20,6 +20,10 @@ name = "leep-swarm"
 path = "src/swarm.rs"
 
 [[bin]]
+name = "leep-scale"
+path = "src/scale/main.rs"
+
+[[bin]]
 name = "leep-perf-compare"
 path = "src/perf_compare.rs"
 
@@ -36,6 +40,10 @@ tokio.workspace = true
 clap = { version = "4", features = ["derive", "env"] }
 reqwest = { version = "0.12", default-features = false }
 sqlx = { workspace = true, features = ["postgres"] }
+
+# leep-scale only; it builds as a stub elsewhere.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 leep-core = { workspace = true, features = ["test-support"] }

@@ -107,16 +107,21 @@ leep config --global author "Alice Example <alice@example.com>"
 ## 3. Get a working copy
 
 ```console
-$ mkdir my-repo && cd my-repo
-$ leep --server $SERVER init .
-Initialized /home/alice/my-repo at 9671620d0e61 (2 files)
+$ leep clone $SERVER my-repo && cd my-repo
+Cloned main from http://127.0.0.1:8080 into /home/alice/my-repo at 9671620d0e61: downloaded all 2 files at main.
+History stays on the server: `log`, `show`, `blame`, `commit`, `sync` and
+`land` read or write it there, so they need the server. With the server
+unreachable, `status`, `diff` of uncommitted changes and `restore` still work.
 ```
 
-`init` checks out `main` (`--ref NAME` for another ref; `--prefix PATH`,
-repeatable, checks out only part of a large repository). The server's URL
-is saved in `.leep/config.json`, so commands inside the working copy no
-longer need `--server`. On an empty repository it says `ref main does not
-exist yet`, and your first land creates it.
+`clone` downloads every file at `main` into a new folder (`--ref NAME` for
+another ref; `--prefix PATH`, repeatable, downloads only part of a large
+repository). History is not copied: commands that read it ask the server.
+The server's URL is saved in `.leep/config.json`, so commands inside the
+working copy no longer need `--server`; your login is used but never
+written there. On an empty repository it says `ref main does not exist
+yet`, and your first land creates it. To make a working copy of a folder
+that already has files, run `leep --server $SERVER init .` in it instead.
 
 ## 4. Edit, look, commit
 

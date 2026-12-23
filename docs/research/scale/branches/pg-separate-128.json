@@ -1,0 +1,77 @@
+{
+  "run": "separate-128",
+  "mode": "separate",
+  "agents": 128,
+  "seconds": 60.949056812,
+  "commits": 5879,
+  "lands": 5879,
+  "lands_per_s": 96.45760422731445,
+  "land": {
+    "count": 5879,
+    "p50_s": 0.627832339,
+    "p95_s": 1.044478587,
+    "p99_s": 1.443081056,
+    "max_s": 1.820108348
+  },
+  "commit": {
+    "count": 5879,
+    "p50_s": 0.610651846,
+    "p95_s": 1.04720735,
+    "p99_s": 1.861757978,
+    "max_s": 2.315746961
+  },
+  "cycle_per_agent_s": 1.3270078707154278,
+  "land_attempts_max": 1,
+  "lands_with_retries": 0,
+  "errors": {},
+  "server_cpu_cores_mean": 2.270258571670603,
+  "server_cpu_cores_max": 2.909465330465654,
+  "server_rss_mb_max": 751.66015625,
+  "machine_cpu_busy_mean": 0.7992010595847586,
+  "client_cpu_cores_mean": 2.579910194263106,
+  "requests": 36057,
+  "by_route": {
+    "GET /v1/changesets/{id}": 5879,
+    "GET /v1/notices": 783,
+    "GET /v1/sessions": 5879,
+    "POST /v1/blobs/missing": 5879,
+    "POST /v1/changesets": 5879,
+    "POST /v1/land": 5879,
+    "PUT /v1/blobs/{hash}": 5879
+  },
+  "setup_s": 10.190599454000001,
+  "verify": [
+    "128 branches: each holds exactly its agent's commits in order, its own file only, content as written"
+  ],
+  "verify_ok": true,
+  "merge": {
+    "target": "scale/separate-128/main",
+    "landed": 125,
+    "refused_conflict": 3,
+    "other_failures": {},
+    "wall_s": 2.810841949,
+    "land": {
+      "count": 125,
+      "p50_s": 2.229119615,
+      "p95_s": 2.758948371,
+      "p99_s": 2.764165502,
+      "max_s": 2.782783018
+    },
+    "overlap_agents": 4,
+    "overlap_landed": 1,
+    "overlap_refused": 3,
+    "near_agents": 8,
+    "near_landed": 8,
+    "refusals": [
+      "squashed scale/separate-128/a0 (4cec30030422, 2 files) into fd931224d01e | notice: [same_file] session #71 of \"anonymous\" \"scale agent a2\" at \"scale/separate-128/overlap.txt\" (your \"scale/separate-128/overlap.txt\") | notice: [same_file] session #69 of \"anonymous\" \"scale agent a1\" at \"scale/separate-128/overlap.txt\" (your \"scale/separate-128/overlap.txt\") | notice: [same_file] session #65 of \"anonymous\" \"scale agent a3\" at \"scale/separate-128/overlap.txt\" (your \"scale/separate-128/overlap.txt\")",
+      "squashed scale/separate-128/a2 (1b4a6de9b444, 2 files) into 77f076b7003b | notice: [same_file] session #70 of \"anonymous\" \"scale agent a0\" at \"scale/separate-128/overlap.txt\" (your \"scale/separate-128/overlap.txt\") | notice: [same_file] session #69 of \"anonymous\" \"scale agent a1\" at \"scale/separate-128/overlap.txt\" (your \"scale/separate-128/overlap.txt\") | notice: [same_file] session #65 of \"anonymous\" \"scale agent a3\" at \"scale/separate-128/overlap.txt\" (your \"scale/separate-128/overlap.txt\")",
+      "squashed scale/separate-128/a3 (b1d25454fc2a, 2 files) into 23ec4c65b02d | notice: [same_file] session #69 of \"anonymous\" \"scale agent a1\" at \"scale/separate-128/overlap.txt\" (your \"scale/separate-128/overlap.txt\") | leep: scale/separate-128/a3 conflicts with what landed on scale/separate-128/main (now 9b3b59cac3c5) in scale/separate-128/overlap.txt; nothing landed | hint: `leep merge scale/separate-128/main`, `leep land --ref scale/separate-128/a3`, run the checks again, then squash"
+    ],
+    "checks": [
+      "scale/separate-128/overlap.txt: a1's version landed; the other 3 were refused with exit 5",
+      "scale/near.txt: 8 branches edited their own lines of it; all landed, every edit kept, no markers",
+      "scale/separate-128/main: 125 squashes landed, one changeset each, 3 refused as conflicts"
+    ],
+    "ok": true
+  }
+}

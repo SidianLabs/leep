@@ -2378,6 +2378,31 @@ database when `compact-changesets` runs. From now on, a format change that
 old servers cannot read is refused by them at startup, instead of failing
 their reads.
 
+## SQLite or Postgres
+
+SQLite takes one writer at a time, and every commit and every land writes,
+so it caps how many lands a server makes however many agents push. Move
+to Postgres before agents commit and land without pause in numbers that
+reach that cap, or once land latency grows with the number of agents.
+Measured 2026-12-23 ([PERFORMANCE.md](PERFORMANCE.md#agents-on-separate-branches)):
+real `leep` agents, each committing and landing on its own branch
+without pause. Agents, server and database all shared one 8-vCPU
+machine.
+
+| Agents | SQLite: lands/s, land p50 | Postgres: lands/s, land p50 |
+|---|---|---|
+| 8 | 78.7, 40 ms | |
+| 32 | 68.3, 211 ms | 117.3, 130 ms |
+| 128 | 58.9, 0.94 s | 96.5, 0.63 s |
+
+On SQLite, lands per second fell as agents were added while the machine
+stayed 56 - 69% busy, so the database was the limit; Postgres did 72%
+more at 32 agents and 64% more at 128, with the shared machine then the
+limit (80 - 82% busy). A server on its own machine, with the agents
+elsewhere, goes further on Postgres. These agents never paused; agents
+that think between changes land far less often, so the cap matters only
+once their lands add up to it.
+
 ## Connection pool and caches
 
 Two settings size a `leep-server` process. Both are global flags, so they

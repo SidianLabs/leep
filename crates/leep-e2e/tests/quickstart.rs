@@ -235,11 +235,11 @@ fn the_quickstart_works_on_a_default_server() {
         ],
     );
 
-    // 3. Get a working copy of the empty repository.
+    // 3. Get a working copy of the empty repository, with the stored login.
     let wc = root.join("my-repo");
-    std::fs::create_dir(&wc).unwrap();
-    let (_, err) = alice.ok(&wc, &["--server", url, "init", "."]);
+    let (_, err) = alice.ok(root, &["clone", url, "my-repo"]);
     assert!(err.contains("ref main does not exist yet"), "{err}");
+    assert!(err.contains("History stays on the server"), "{err}");
 
     // 4. Edit, look, commit; 5. land (the first land creates main).
     write(&wc, "README.md", "# Demo\n\nHello.\n");
