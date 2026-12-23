@@ -279,7 +279,7 @@ pub fn run(ctx: &mut Ctx, args: &ApplyArgs) -> Result<i32> {
             for (h, data) in &blobs {
                 ctx.cache.put(h, data)?;
             }
-            overlay::apply(ctx, &plan)?;
+            overlay::apply(ctx, &plan, Some(&st))?;
         }
     }
 

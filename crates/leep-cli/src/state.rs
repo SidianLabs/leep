@@ -520,10 +520,12 @@ impl WorkCopy {
     pub fn init(root: &Path, config: Config) -> Result<Self> {
         let dir = root.join(DIR);
         if dir.exists() {
-            return Err(CliError::user(format!(
-                "{} is already a leep working copy",
-                root.display()
-            )));
+            let err = CliError::user(format!("{} is already a leep working copy", root.display()));
+            let hint = Self::open(root).ok().and_then(|wc| wc.unfinished_hint());
+            return Err(match hint {
+                Some(h) => err.with_hint(h),
+                None => err,
+            });
         }
         fs::create_dir_all(&dir)?;
         let mut wc = WorkCopy {
@@ -534,6 +536,26 @@ impl WorkCopy {
         wc.save_config()?;
         wc.save_state()?;
         Ok(wc)
+    }
+
+    /// How to finish a working copy whose first checkout never happened or
+    /// was cut off, as an `init` or `clone` killed part way leaves it.
+    pub fn unfinished_hint(&self) -> Option<String> {
+        let at = self.root.display();
+        if let Some(id) = self.state.materializing {
+            return Some(format!(
+                "a checkout of {} there was cut off; `leep checkout {id}` in {at} finishes it",
+                crate::fmt::short(id)
+            ));
+        }
+        (self.state.base.is_none() && self.state.files.is_empty()).then(|| {
+            format!(
+                "nothing is checked out there yet, as when a `leep init` or `leep clone` \
+                 stopped before writing any file; `leep sync` in {at} checks out the head \
+                 of {}, if it has one",
+                self.config.target_ref
+            )
+        })
     }
 
     /// Find the working copy containing `start` by walking up to a `.leep`.
@@ -887,6 +909,31 @@ mod tests {
         assert!(st.pending_land.is_none() && !out.contains("pending_land"));
         assert!(st.pending_squash.is_none() && !out.contains("pending_squash"));
         assert!(st.materializing.is_none() && !out.contains("materializing"));
+    }
+
+    #[test]
+    fn a_second_init_says_how_to_finish_the_first() {
+        let d = tempfile::tempdir().unwrap();
+        let config: Config = serde_json::from_str(r#"{"server":"http://x"}"#).unwrap();
+        let mut wc = WorkCopy::init(d.path(), config.clone()).unwrap();
+        let hint = |e: CliError| format!("{e:?}");
+        let e = hint(WorkCopy::init(d.path(), config.clone()).unwrap_err());
+        assert!(
+            e.contains("already a leep working copy") && e.contains("`leep sync`"),
+            "{e}"
+        );
+
+        let id = ChangesetId(Hash::of_blob(b"x"));
+        wc.state.materializing = Some(id);
+        wc.save_state().unwrap();
+        let e = hint(WorkCopy::init(d.path(), config.clone()).unwrap_err());
+        assert!(e.contains(&format!("`leep checkout {id}`")), "{e}");
+
+        wc.state.materializing = None;
+        wc.state.base = Some(id);
+        wc.save_state().unwrap();
+        let e = hint(WorkCopy::init(d.path(), config).unwrap_err());
+        assert!(e.contains("hint: None"), "{e}");
     }
 
     #[test]

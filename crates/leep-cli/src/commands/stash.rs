@@ -211,7 +211,7 @@ fn apply(ctx: &mut Ctx, target: Option<&str>, pop: bool) -> Result<i32> {
     }
     let labels = crate::markers::Labels::new("working copy", format!("stash {}", short(id)));
     let plan = overlay::plan(ctx, id, base, &labels)?;
-    let stats = overlay::apply(ctx, &plan)?;
+    let stats = overlay::apply(ctx, &plan, None)?;
     let conflicted = !plan.conflicts.is_empty() || !plan.unmerged.is_empty();
     let code = if conflicted { exit::CONFLICT } else { exit::OK };
     let drop_it = pop && !conflicted;

@@ -202,6 +202,7 @@ pub fn run(ctx: &mut Ctx, args: &CommitArgs) -> Result<i32> {
     if !args.allow_secrets {
         warn_secrets(&st);
     }
+    super::status::warn_old_temp_files(ctx, &st, "committing");
 
     if let Some(wanted) = &ctx.wc.state.failed_switch {
         eprintln!(
