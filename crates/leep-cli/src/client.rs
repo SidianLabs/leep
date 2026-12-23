@@ -1056,6 +1056,19 @@ impl Client {
         }
     }
 
+    /// The server's features as the headers of an answer this process
+    /// already had named them (ADR 0120), so this usually costs no
+    /// request; [`Client::server_features`] only when no answer carried
+    /// them (something in between dropped the headers). For a choice that
+    /// is safe either way, as batching is: an answer from an older proxy
+    /// that kept the version and dropped the features reads as none.
+    pub fn known_features(&self) -> Result<Vec<String>> {
+        match crate::skew::seen() {
+            Some(info) => Ok(info.features),
+            None => self.server_features(),
+        }
+    }
+
     pub fn health(&self) -> Result<()> {
         self.send(self.http.get(self.url("/v1/health"))).map(|_| ())
     }

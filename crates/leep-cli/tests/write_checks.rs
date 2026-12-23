@@ -599,6 +599,37 @@ fn commands_that_carry_edits_download_in_batches() {
     }
 }
 
+/// A `sync` whose snapshot of the uncommitted changes cannot be stored
+/// (the server refuses the upload) says that nothing changed locally, and
+/// nothing did: the files, the edit and the record are as they were.
+#[test]
+fn a_sync_whose_snapshot_upload_fails_says_nothing_changed_locally() {
+    let mock = Mock::start();
+    let main = mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    mock.seed(Some(main), &[("b.txt", "b\n", FileKind::Regular)], &[]);
+    fs::write(dir.path().join("a.txt"), "mine\n").unwrap();
+    let state = fs::read(dir.path().join(".leep/state.json")).unwrap();
+    mock.data.lock().unwrap().put_refuse = Some(400);
+    let e = sync(&mut ctx, &SyncArgs::default()).unwrap_err();
+    assert!(
+        e.message().contains("nothing changed locally"),
+        "{}",
+        e.message()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "mine\n"
+    );
+    assert!(!dir.path().join("b.txt").exists());
+    assert_eq!(
+        fs::read(dir.path().join(".leep/state.json")).unwrap(),
+        state
+    );
+    assert_eq!(ctx.wc.state.base, Some(main));
+}
+
 /// The put back of a `sync` cannot save what a file it is leaving held
 /// before (here `.leep/saved` is a file, so no folder can be made there):
 /// the error says so, names the snapshot the sync saved the changes in, and

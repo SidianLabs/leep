@@ -156,6 +156,11 @@ pub struct Data {
     pub notes_delay: Option<std::time::Duration>,
     /// What `GET /v1/notices` answers, every time.
     pub notices: Vec<Notice>,
+    /// Name the version and the features of `GET /v1/ready` in the headers
+    /// of every answer, as a real server does (ADR 0120). Off by default:
+    /// a client keeps what it saw for its whole process, so only tests
+    /// that run the binary should turn it on.
+    pub feature_headers: bool,
     /// Advertise `blob-batch` in `GET /v1/ready` and answer `POST
     /// /v1/blobs/batch` (ADR 0111). Off, the mock is an older server.
     pub batch: bool,
@@ -188,6 +193,9 @@ pub struct Data {
     /// Batch uploads whose body was read.
     pub uploads_arrived: usize,
     /// Hold every single blob PUT this long before answering.
+    /// Answer every `PUT /v1/blobs/{hash}` with this status, storing
+    /// nothing.
+    pub put_refuse: Option<u16>,
     pub put_delay: Option<std::time::Duration>,
     /// Batch uploads held by `upload_hang`.
     pub uploads_hung: usize,
@@ -411,6 +419,10 @@ impl Mock {
             .route("/v1/whoami", get(whoami))
             .route("/v1/blobs/batch", post(blob_batch))
             .route("/v1/blobs/upload", post(blob_upload));
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            data.clone(),
+            feature_headers,
+        ));
         let app = match tokens {
             Some(t) => router.layer(axum::middleware::from_fn_with_state(t, gate)),
             None => router,
@@ -553,9 +565,15 @@ async fn put_blob(
     if Hash::of_blob(&body) != h {
         return Err(err(StatusCode::BAD_REQUEST, "hash mismatch"));
     }
-    let delay = s.lock().unwrap().put_delay;
+    let (delay, refuse) = {
+        let d = s.lock().unwrap();
+        (d.put_delay, d.put_refuse)
+    };
     if let Some(t) = delay {
         tokio::time::sleep(t).await;
+    }
+    if let Some(status) = refuse {
+        return Err(err(StatusCode::from_u16(status).unwrap(), "refused"));
     }
     let mut d = s.lock().unwrap();
     if d.fail_puts_after.is_some_and(|n| d.puts.len() >= n) {
@@ -2094,10 +2112,47 @@ async fn list_notes(
 }
 
 /// 404 unless `batch` or `land_ids` is on, like a server from before
+/// With `feature_headers`, the version and features on every answer.
+async fn feature_headers(
+    State(s): State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut resp = next.run(req).await;
+    let features = {
+        let d = s.lock().unwrap();
+        d.feature_headers.then(|| features_of(&d).join(","))
+    };
+    if let Some(f) = features {
+        let h = resp.headers_mut();
+        h.insert(
+            leep_core::version::VERSION_HEADER,
+            axum::http::HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+        );
+        h.insert(
+            leep_core::version::FEATURES_HEADER,
+            axum::http::HeaderValue::from_str(&f).unwrap(),
+        );
+    }
+    resp
+}
+
 /// `/v1/ready` named features; with one, ready and naming it.
 async fn ready(State(s): State<Shared>) -> Resp<ReadyResponse> {
     let mut d = s.lock().unwrap();
     d.ready_calls += 1;
+    let features = features_of(&d);
+    if features.is_empty() {
+        return Err(err(StatusCode::NOT_FOUND, "no such route"));
+    }
+    Ok(Json(ReadyResponse {
+        status: "ready".into(),
+        failed: vec![],
+        features,
+    }))
+}
+
+fn features_of(d: &Data) -> Vec<String> {
     let mut features = Vec::new();
     if d.batch {
         features.push(FEATURE_BLOB_BATCH.to_string());
@@ -2108,14 +2163,7 @@ async fn ready(State(s): State<Shared>) -> Resp<ReadyResponse> {
     if d.land_ids {
         features.push(FEATURE_LAND_ID.to_string());
     }
-    if features.is_empty() {
-        return Err(err(StatusCode::NOT_FOUND, "no such route"));
-    }
-    Ok(Json(ReadyResponse {
-        status: "ready".into(),
-        failed: vec![],
-        features,
-    }))
+    features
 }
 
 /// `POST /v1/blobs/batch`: corrupt blobs get garbage, `fail_blobs` are
