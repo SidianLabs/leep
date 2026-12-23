@@ -20,6 +20,10 @@ name = "leep-swarm"
 path = "src/swarm.rs"
 
 [[bin]]
+name = "leep-scale"
+path = "src/scale/main.rs"
+
+[[bin]]
 name = "leep-perf-compare"
 path = "src/perf_compare.rs"
 
@@ -30,6 +34,7 @@ blake3.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
 hex.workspace = true
+libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

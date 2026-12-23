@@ -5241,6 +5241,92 @@ so it fell to one upload at a time (27 s under a cap of 8). Before this,
 a refused upload failed the commit, so 8 jobs against a cap of 4 (or a
 cap of 8 with other requests in flight) could fail it.
 
+## Full checkout at 100,000 files
+
+How a full checkout, and the commands an agent runs in it, behave at
+100,000 files. Measured 2026-12-23 on one 8-vCPU, 8 GB sandbox (ext4):
+a release `leep-server` with SQLite and file blobs on localhost, the CLI
+on the same box, either directly or through `leep-scale proxy`, which
+delays every chunk by 25 ms each way (a 50 ms round trip, bandwidth not
+limited). `scripts/scale-checkout.sh` runs everything below; the raw
+measurements are in
+[research/scale/checkout-100k-2026-12-23.jsonl](research/scale/checkout-100k-2026-12-23.jsonl).
+
+**The tree** (`leep-scale tree --files 100000 --seed 1`,
+[research/scale/tree-100k.json](research/scale/tree-100k.json)): 100,000
+files, 755 MB, in 7,479 folders, 13 files to a folder on average. Most
+files are 3 to 6 folders deep (1% at the root, a tail to 12 deep). Text
+files have log-normal sizes (median 2.5 KB; the largest 1 MB); 1% are
+empty; 482 binary files (20 KB to 1 MB, incompressible) hold 251 MB. It
+was imported as one commit and land on `main`.
+
+**Method.** Each line was run three times, the median is given and the
+range follows. Peak memory is the CLI's from `wait4`; the server's is the
+high-water mark over the run, reset before it (`/proc/PID/clear_refs`),
+with the server's resident memory just before in brackets. Requests are
+the server's own `leep_http_requests_total` over the run. Cold means an
+empty `LEEP_CACHE_DIR`; warm means a new folder with the cache of the
+cold run. Every run starts once the server has been idle (background
+indexing of the import took about four minutes of one core).
+
+| Operation | Localhost | 50 ms RTT | Requests | CLI peak | Server peak |
+|---|---|---|---|---|---|
+| `leep init`, cold | 10.0 s (9.9 - 10.1) | 12.1 s (12.0 - 12.4) | 144 | 171 MB | 741 MB (from 506) |
+| `leep init`, warm | 7.5 s (7.4 - 13.9) | 8.1 s (7.9 - 8.8) | 11 | 91 MB | 519 MB (from 430) |
+| `leep status`, clean | 0.53 s | 0.64 s | 3 | 67 MB | unchanged |
+| `leep switch -c NAME` | 0.64 s | 0.72 s | 1 | 83 MB | unchanged |
+| `leep switch` to a branch 5 files away (each way) | 1.4 s | 2.2 - 2.3 s | 15 - 16 | 105 MB | unchanged |
+| `leep commit`, one changed file | 0.61 s | 0.73 s | 2 - 3 | 98 MB | unchanged |
+| `leep land`, that commit | 0.75 s | 0.92 s | 2 - 3 | 98 MB | unchanged |
+| first `leep commit` of the whole tree (once) | 62.5 s | 196 s | 98,980 / 99,041 | 128 / 180 MB | 607 / 996 MB |
+| `git clone` of the same tree (one commit, repacked; `git daemon`) | 15.1 s | 15.3 s | | 462 MB | |
+
+The 13.9 s warm run was the first, while the server was still indexing;
+the idle wait now needs 15 quiet seconds. A cold init is 132
+`POST /v1/blobs/batch` requests, 10 pages of `GET /v1/files` (15 MB
+of listing) and two small ones; the CLI spends 12.9 s of CPU in it, on
+several threads. A warm init is single-threaded and bound by the file
+system: `perf` puts most of its time in the kernel creating files
+(ext4 metadata checksums, path walks), 8% in hashing.
+
+**Disk.** The checkout is 992 MB and the object cache 958 MB (blobs are
+kept as they are, not compressed), 1.95 GB for each agent with its own
+cache. The server's store was 0.83 GB after shutdown (586 MB of
+compressed blobs, 234 MB of SQLite); it measured 1.67 - 1.78 GB while
+running. The git clone is 1.43 GB, of which the pack is 451 MB. The git
+numbers include history (one commit here), take three round trips, so
+latency hardly shows, and are bound by `index-pack` (15 s of CPU).
+
+**Killed part way.** A cold init was killed (SIGKILL) at a quarter and at
+three quarters of its median time, then finished:
+
+| Killed | State left | Finished with | Time | Downloaded again |
+|---|---|---|---|---|
+| while downloading (2.5 s local, 3.0 s at 50 ms) | no files, cache 292 - 671 MB; `status` says "no base yet", clean; `leep init` again refuses ("already a leep working copy") | `leep sync` | 8.7 s / 11.3 s | 2 MB of blobs plus the 15 MB listing (counted at 50 ms) |
+| while writing files (7.5 s / 9.1 s) | 49,000 - 65,000 files; `status` says the checkout was interrupted and to run `leep checkout ID` | `leep checkout ID` | 13.6 s / 12.3 s | only the 15 MB listing |
+
+Both retries reuse the cache, so almost nothing is downloaded twice. The
+second kind rewrites all 100,000 files, not just the missing ones. After
+it, `leep status` shows one file as added: `.NAME.leep-tmp-PID`, the
+temporary file the killed process was writing when it died
+(`materialize::write_file`), so the next commit would record it. This
+happened in all three runs that killed during writing.
+
+**Reading it.** At this size a full checkout costs seconds, not minutes,
+and latency adds about 2 s to a cold one (12 s against 10 s); requests
+stay at 144 for 100,000 files because downloads are batched (ADR 0111).
+Everyday commands in the checkout stay under a second, dominated by
+reading the 100,000 files' metadata (0.5 s). Two things scale with the
+size of the repository rather than with the change:
+
+- The first commit of a tree uploads each file as its own `PUT`: 99,000
+  requests, 62 s on localhost and 196 s at 50 ms (32 at a time). Uploads
+  have no batched form, unlike downloads.
+- Moving the working copy between two commits lists the whole target
+  (10 pages, 15 MB) even when 5 files differ: 1.4 s on localhost, 2.3 s at
+  50 ms, more on a link with little bandwidth. A warm init and both
+  retries pay the same 15 MB.
+
 ## Analysis
 
 Principle 5 (cost scales with the change, not the repository) holds for the
