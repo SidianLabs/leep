@@ -423,8 +423,30 @@ fn carry(
 ) -> Result<overlay::Plan> {
     let snapshot = crate::snapshot::create(ctx, st, "leep: land snapshot".into(), "land")?;
     let plan = overlay::plan(ctx, snapshot, landed, &Labels::landed(target_ref))?;
-    overlay::apply_with(ctx, &plan, Some(st), Some(snapshot))?;
+    overlay::apply_with(ctx, &plan, Some(st), Some(snapshot))
+        .map_err(|e| carry_failed(e, snapshot, landed))?;
     Ok(plan)
+}
+
+/// A carry that could not put back all it wrote: the working copy no
+/// longer holds the changes as they were, so say where they are (also in
+/// `--json`'s `error`) and how to move them once the files are dealt with.
+fn carry_failed(e: CliError, snapshot: ChangesetId, landed: ChangesetId) -> CliError {
+    if !e.left_partly() {
+        return e;
+    }
+    let mut hint = e.hint().map(|h| format!("{h}; ")).unwrap_or_default();
+    hint.push_str(&format!(
+        "to move onto {landed} once you have copied what you need: \
+         `leep checkout --force {landed}`, then `leep stash apply {snapshot}`"
+    ));
+    e.map_message(|m| {
+        format!(
+            "{m}; your uncommitted changes as they were before the land are saved on the \
+             server as snapshot {snapshot}"
+        )
+    })
+    .with_hint(hint)
 }
 
 fn uncommitted_json(st: &Status, carried: Option<&Result<overlay::Plan>>) -> serde_json::Value {
@@ -440,6 +462,17 @@ fn uncommitted_json(st: &Status, carried: Option<&Result<overlay::Plan>>) -> ser
 }
 
 fn not_carried_text(e: &CliError, base: ChangesetId, landed: ChangesetId) -> String {
+    if e.left_partly() {
+        // Not as it was: [`carry_failed`] says what is where.
+        return format!(
+            "warning: it landed, but your uncommitted changes could not be moved onto {}: {e}\n\
+             The working copy is on {}, but not all of what the move wrote could be put back.\n\
+             hint: {}",
+            short(landed),
+            short(base),
+            e.hint().unwrap_or_default()
+        );
+    }
     format!(
         "warning: it landed, but your uncommitted changes could not be moved onto {}: {e}\n\
          The working copy is still on {} with your changes. To move it: `leep stash`, \
@@ -1065,6 +1098,35 @@ mod tests {
     }
     use leep_core::api::FileInfo;
     use leep_core::Hash;
+
+    /// A carry that left the working copy part way does not say the
+    /// changes are still there; it names the snapshot that holds them, in
+    /// the warning and in the error `--json` reports.
+    #[test]
+    fn a_carry_left_part_way_names_the_snapshot() {
+        let [base, landed, snap] = [b"a", b"b", b"c"].map(|b| ChangesetId(Hash::of_blob(b)));
+        let partly = carry_failed(
+            CliError::user("a.txt could not be put back")
+                .with_hint("commands refuse until `leep checkout --force` puts a.txt back")
+                .with_left_partly(),
+            snap,
+            landed,
+        );
+        let text = not_carried_text(&partly, base, landed);
+        assert!(!text.contains("with your changes"), "{text}");
+        assert!(!text.contains("leep stash`"), "{text}");
+        assert!(partly.to_string().contains(&snap.to_string()), "{partly}");
+        assert!(text.contains(&format!("leep stash apply {snap}")), "{text}");
+        assert!(text.contains("commands refuse until"), "{text}");
+
+        let whole = carry_failed(CliError::user("server said no"), snap, landed);
+        assert_eq!(whole.to_string(), "server said no");
+        let text = not_carried_text(&whole, base, landed);
+        assert!(
+            text.contains("is still on") && text.contains("with your changes"),
+            "{text}"
+        );
+    }
 
     /// The files a message names print escaped, so an odd name stays one
     /// entry of the list.

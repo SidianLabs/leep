@@ -21,7 +21,8 @@
   rebase, pick, stash apply, sync with edits, land and apply put back what
   they wrote). A file such a command wrote and that was changed again
   afterwards is left as it is, and what it held before is saved under
-  `.leep/saved/`. A checkout that stops part way names every file holding
+  `.leep/saved/`; the error names every file not put back and where its
+  earlier content is. A checkout that stops part way names every file holding
   edits that `checkout --force` would overwrite. Where the file system
   ignores case, a command's own write to `A.txt` is not taken for an edit
   of `a.txt`. `land`'s local rebase of a conflicting stack is now one such

@@ -254,14 +254,12 @@ fn a_put_back_leaves_files_edited_after_they_were_written() {
         assert_eq!(fs::read_to_string(dir.path().join(f)).unwrap(), now, "{f}");
     }
     assert!(msg.contains("a.txt") && msg.contains("n.txt"), "{msg}");
-    // What a.txt held before the sync is saved, at a path the error names.
-    let saved = msg
-        .split_whitespace()
-        .map(|w| w.trim_matches(|c: char| "`'\",;:()".contains(c)))
-        .map(Path::new)
-        .find(|p| p.is_absolute() && p.join("a.txt").is_file())
-        .unwrap_or_else(|| panic!("no folder named holding a.txt: {msg}"));
-    assert_eq!(fs::read_to_string(saved.join("a.txt")).unwrap(), mine);
+    // What a.txt held before the sync is saved, at a path the error names;
+    // n.txt did not exist, so nothing is said to hold its earlier content.
+    let saved = copy_named(&msg, "a.txt");
+    assert_eq!(fs::read_to_string(saved).unwrap(), mine);
+    assert!(!msg.contains("n.txt held"), "{msg}");
+    assert!(msg.contains("except for a.txt, n.txt, z.txt"), "{msg}");
     assert_eq!(ctx.wc.state.base, Some(main));
     assert!(ctx.wc.state.overlaying.is_none());
 }
@@ -664,7 +662,8 @@ fn apply_saves_uncommitted_edits_before_writing_over_them() {
     let mut ctx = init_wc(&mock, dir.path(), cache.path());
     let mine = "1\n2\n3\nmine\n";
     fs::write(dir.path().join("a.txt"), mine).unwrap();
-    let patch = dir.path().join("../p.diff");
+    let patches = tempfile::tempdir().unwrap();
+    let patch = patches.path().join("p.diff");
     fs::write(
         &patch,
         "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n-1\n+one\n 2\n 3\n",
@@ -738,4 +737,299 @@ fn a_put_back_leaves_a_file_whose_mode_changed_after_it_was_written() {
         "one\n2\n3\n4\n5\n",
         "what sync wrote is left, not put back"
     );
+}
+
+/// The copy of `path` the error `msg` names: an absolute path that ends in
+/// it and is a file.
+fn copy_named(msg: &str, path: &str) -> std::path::PathBuf {
+    msg.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| "`'\",;:()".contains(c)))
+        .map(Path::new)
+        .find(|p| p.is_absolute() && p.ends_with(path) && p.is_file())
+        .unwrap_or_else(|| panic!("no copy of {path} named: {msg}"))
+        .to_path_buf()
+}
+
+/// Makes `dir` read-only, so nothing can be put back in it; `false` where
+/// that does not stop a write (as root), and the test cannot run.
+#[cfg(unix)]
+fn lock(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = dir.join(".probe");
+    if fs::write(&probe, "").is_ok() {
+        let _ = fs::remove_file(probe);
+        return false;
+    }
+    true
+}
+
+#[cfg(unix)]
+fn unlock(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn can_lock() -> bool {
+    let d = tempfile::tempdir().unwrap();
+    let ok = lock(d.path());
+    unlock(d.path());
+    ok
+}
+
+fn apply_args(patch: &Path) -> ApplyArgs {
+    ApplyArgs {
+        file: patch.to_string_lossy().into_owned(),
+        check: false,
+        max_binary_mib: leep_cli::patch::DEFAULT_MAX_BINARY_MIB,
+        max_patch_mib: DEFAULT_MAX_PATCH_MIB,
+    }
+}
+
+/// `leep apply` writes sub/a.txt (holding an uncommitted edit), sub/c.txt
+/// (clean) and stops at z.txt, edited meanwhile; sub/ has become read-only,
+/// so neither can be put back. The error does not say the working copy is
+/// as it was: it names the copy of the edit, which `checkout --force` would
+/// not bring back, and the committed version of the clean file.
+#[cfg(unix)]
+#[test]
+fn a_put_back_that_fails_says_where_each_earlier_content_is() {
+    if !can_lock() {
+        return;
+    }
+    let mock = Mock::start();
+    let main = mock.seed(
+        None,
+        &[
+            ("sub/a.txt", "1\n2\n3\n", FileKind::Regular),
+            ("sub/c.txt", "c\n", FileKind::Regular),
+            ("z.txt", "z\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    let mine = "1\n2\n3\nmine\n";
+    fs::write(dir.path().join("sub/a.txt"), mine).unwrap();
+    let patches = tempfile::tempdir().unwrap();
+    let patch = patches.path().join("p.diff");
+    fs::write(
+        &patch,
+        "diff --git a/sub/a.txt b/sub/a.txt\n--- a/sub/a.txt\n+++ b/sub/a.txt\n\
+         @@ -1,3 +1,3 @@\n-1\n+one\n 2\n 3\n\
+         diff --git a/sub/c.txt b/sub/c.txt\n--- a/sub/c.txt\n+++ b/sub/c.txt\n\
+         @@ -1 +1 @@\n-c\n+c2\n\
+         diff --git a/z.txt b/z.txt\n--- a/z.txt\n+++ b/z.txt\n@@ -1 +1 @@\n-z\n+z2\n",
+    )
+    .unwrap();
+    let root = dir.path().to_path_buf();
+    let _hook = test_hook::set(move |path| {
+        if path == "z.txt" {
+            assert!(lock(&root.join("sub")));
+            fs::write(root.join("z.txt"), "z after\n").unwrap();
+        }
+    });
+    let e = patch_apply::run(&mut ctx, &apply_args(&patch)).unwrap_err();
+    unlock(&dir.path().join("sub"));
+    let msg = said(&e);
+    assert!(e.left_partly());
+    assert!(
+        msg.contains("sub/a.txt, sub/c.txt could not be put back"),
+        "{msg}"
+    );
+    assert!(!msg.contains("as it was before"), "{msg}");
+    assert!(
+        !msg.contains("what this command wrote was put back"),
+        "{msg}"
+    );
+    assert_eq!(
+        fs::read_to_string(copy_named(&msg, "sub/a.txt")).unwrap(),
+        mine
+    );
+    assert!(
+        msg.contains(&format!(
+            "the committed version, `leep cat {main} sub/c.txt`"
+        )),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains(&format!("leep cat {main} sub/a.txt")),
+        "{msg}"
+    );
+    assert!(
+        e.hint()
+            .unwrap()
+            .contains("does not bring back the uncommitted edit sub/a.txt held"),
+        "{msg}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("z.txt")).unwrap(),
+        "z after\n"
+    );
+    let left = ctx.wc.state.overlaying.as_ref().expect("still part way");
+    assert_eq!(left.paths, ["sub/a.txt", "sub/c.txt"]);
+}
+
+/// `sync` writes a.txt, n.txt (new) and sub/b.txt, then stops at z.txt:
+/// n.txt was made by someone meanwhile, and sub/ became read-only. The
+/// error says which file was left and which could not be put back, the
+/// hint names both, and nothing is said to hold n.txt's earlier content.
+#[cfg(unix)]
+#[test]
+fn a_put_back_that_leaves_one_file_and_fails_another_names_both() {
+    if !can_lock() {
+        return;
+    }
+    let mock = Mock::start();
+    let main = mock.seed(
+        None,
+        &[
+            ("a.txt", "1\n2\n3\n4\n5\n", FileKind::Regular),
+            ("sub/b.txt", "b\n", FileKind::Regular),
+            ("z.txt", "z\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    mock.seed(
+        Some(main),
+        &[
+            ("a.txt", "1\n2\n3\n4\nfive\n", FileKind::Regular),
+            ("n.txt", "n\n", FileKind::Regular),
+            ("sub/b.txt", "b2\n", FileKind::Regular),
+            ("z.txt", "z2\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let mine = "one\n2\n3\n4\n5\n";
+    fs::write(dir.path().join("a.txt"), mine).unwrap();
+    let root = dir.path().to_path_buf();
+    let _hook = test_hook::set(move |path| {
+        if path == "z.txt" {
+            fs::write(root.join("n.txt"), "n after\n").unwrap();
+            assert!(lock(&root.join("sub")));
+            fs::write(root.join("z.txt"), "z after\n").unwrap();
+        }
+    });
+    let e = sync(&mut ctx, &SyncArgs::default()).unwrap_err();
+    unlock(&dir.path().join("sub"));
+    let msg = said(&e);
+    assert!(e.left_partly());
+    assert!(
+        msg.contains("n.txt was changed again after leep wrote it"),
+        "{msg}"
+    );
+    assert!(msg.contains("sub/b.txt could not be put back"), "{msg}");
+    assert!(
+        msg.contains("everything else this command wrote was put back"),
+        "{msg}"
+    );
+    assert!(!msg.contains("n.txt held"), "{msg}");
+    assert!(!msg.contains("as it was before"), "{msg}");
+    assert!(
+        msg.contains("in the snapshot of your changes, `leep cat ") && msg.contains(" sub/b.txt`"),
+        "{msg}"
+    );
+    let hint = e.hint().unwrap();
+    assert!(hint.contains("puts sub/b.txt back as committed"), "{hint}");
+    assert!(
+        hint.contains("n.txt, z.txt hold your later edits"),
+        "{hint}"
+    );
+    assert!(!msg.contains("nothing changed locally"), "{msg}");
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), mine);
+}
+
+/// A write that itself fails (sub/ is read-only when sub/b.txt is written)
+/// leaves sub/b.txt as it was: nothing needs putting back there, so the
+/// put back of a.txt is the whole of it and the working copy is whole.
+#[cfg(unix)]
+#[test]
+fn a_write_that_fails_leaves_nothing_to_put_back_at_that_file() {
+    if !can_lock() {
+        return;
+    }
+    let mock = Mock::start();
+    let main = mock.seed(
+        None,
+        &[
+            ("a.txt", "1\n2\n3\n4\n5\n", FileKind::Regular),
+            ("sub/b.txt", "b\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    mock.seed(
+        Some(main),
+        &[
+            ("a.txt", "1\n2\n3\n4\nfive\n", FileKind::Regular),
+            ("sub/b.txt", "b2\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let mine = "one\n2\n3\n4\n5\n";
+    fs::write(dir.path().join("a.txt"), mine).unwrap();
+    let root = dir.path().to_path_buf();
+    let _hook = test_hook::set(move |path| {
+        if path == "sub/b.txt" {
+            assert!(lock(&root.join("sub")));
+        }
+    });
+    let e = sync(&mut ctx, &SyncArgs::default()).unwrap_err();
+    unlock(&dir.path().join("sub"));
+    assert!(!e.left_partly(), "{}", said(&e));
+    assert!(ctx.wc.state.overlaying.is_none());
+    assert_eq!(ctx.wc.state.base, Some(main));
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), mine);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("sub/b.txt")).unwrap(),
+        "b\n"
+    );
+}
+
+/// When `leep apply` puts back everything it wrote, the copies it made of
+/// uncommitted edits are no longer needed and are removed.
+#[test]
+fn apply_removes_its_copies_when_everything_is_put_back() {
+    let mock = Mock::start();
+    mock.seed(
+        None,
+        &[
+            ("a.txt", "1\n2\n3\n", FileKind::Regular),
+            ("z.txt", "z\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    let mine = "1\n2\n3\nmine\n";
+    fs::write(dir.path().join("a.txt"), mine).unwrap();
+    let patches = tempfile::tempdir().unwrap();
+    let patch = patches.path().join("p.diff");
+    fs::write(
+        &patch,
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n-1\n+one\n 2\n 3\n\
+         diff --git a/z.txt b/z.txt\n--- a/z.txt\n+++ b/z.txt\n@@ -1 +1 @@\n-z\n+z2\n",
+    )
+    .unwrap();
+    let root = dir.path().to_path_buf();
+    let _hook = test_hook::set(move |path| {
+        if path == "z.txt" {
+            fs::write(root.join("z.txt"), "z after\n").unwrap();
+        }
+    });
+    let e = patch_apply::run(&mut ctx, &apply_args(&patch)).unwrap_err();
+    let msg = said(&e);
+    assert!(
+        msg.contains("what this command wrote was put back"),
+        "{msg}"
+    );
+    assert!(!e.left_partly());
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), mine);
+    let saved = dir.path().join(".leep/saved");
+    let left = fs::read_dir(&saved).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "no copies are left once everything is put back");
 }

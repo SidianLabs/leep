@@ -532,11 +532,16 @@ impl OwnWrites {
     }
 }
 
-/// Whether a file found on disk as `found` still has kind `left`: where
-/// the file system keeps no exec bit (Windows) only a link differs from a
-/// file, so a found plain file matches either plain kind.
+/// Whether a file found on disk as `found` still has kind `left`.
 pub(crate) fn same_kind(found: FileKind, left: FileKind) -> bool {
-    found == left || (!cfg!(unix) && found != FileKind::Symlink && left != FileKind::Symlink)
+    same_kind_where(found, left, cfg!(unix))
+}
+
+/// [`same_kind`] on a system that keeps file kinds or not. One that does
+/// not (Windows) keeps no exec bit and writes a link as a plain file
+/// holding its target, so a plain file found there matches any kind.
+fn same_kind_where(found: FileKind, left: FileKind, keeps_kinds: bool) -> bool {
+    found == left || (!keeps_kinds && found != FileKind::Symlink)
 }
 
 /// A test-only pause point before each file a checkout writes, so a test
@@ -1073,6 +1078,29 @@ fn set_exec(_: &Path, _: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where kinds are kept, only the same kind matches. Where they are
+    /// not, a link is written as a plain file and no exec bit is kept, so
+    /// a plain file found there matches every kind; a link found there is
+    /// still only a link.
+    #[test]
+    fn a_plain_file_matches_any_kind_where_kinds_are_not_kept() {
+        use FileKind::{Executable, Regular, Symlink};
+        let all = [Regular, Executable, Symlink];
+        for found in all {
+            for left in all {
+                assert_eq!(same_kind_where(found, left, true), found == left);
+                let plain = found != Symlink;
+                assert_eq!(
+                    same_kind_where(found, left, false),
+                    plain || left == Symlink,
+                    "{found:?} found, {left:?} left"
+                );
+            }
+        }
+        assert!(same_kind_where(Regular, Symlink, false));
+        assert!(!same_kind_where(Symlink, Regular, false));
+    }
 
     #[test]
     fn paths_differing_only_in_case_are_grouped() {
