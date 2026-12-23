@@ -458,6 +458,84 @@ fn tree_of(files: &[(&str, &str)]) -> Tree {
         .collect()
 }
 
+/// A checkout killed during a rename that changes only case (main's
+/// a5180072) leaves a record the next move must not start a diff from:
+/// still `materializing`, the old spelling recorded and, if killed later,
+/// the new one too; on disk only the new spelling. `switch` refuses there;
+/// the resume (`checkout` of the same changeset) and `checkout --force`
+/// elsewhere move, never ask for the diff, and end as the listing does.
+/// The same two-spelling record with `materializing` cleared (both files
+/// on disk, so nothing is uncommitted) fails its proof and lists.
+#[test]
+fn a_move_after_a_checkout_killed_in_a_case_rename_lists_alike() {
+    for (old, new) in [("Read.txt", "read.txt"), ("Dir/a.txt", "dir/a.txt")] {
+        for (to, recorded, guarded) in [
+            ("two", false, true),
+            ("two", true, true),
+            ("one", true, true),
+            ("two", true, false),
+        ] {
+            let case = format!("{old} -> {new}, to {to}, recorded {recorded}, guarded {guarded}");
+            let mock = Mock::start();
+            let a = tree_of(&[(old, "one\n"), ("x.txt", "x\n")]);
+            let one = seed(&mock, "main", None, &a);
+            let b = tree_of(&[(new, "two\n"), ("x.txt", "x\n")]);
+            let two = seed(&mock, "b", Some((one, &a)), &b);
+            let copies = [Wc::new(&mock, true), Wc::new(&mock, false)];
+            let mut outs = Vec::new();
+            for wc in &copies {
+                wc.ok(&["init"]);
+                let mut st = wc.state();
+                if guarded {
+                    st["materializing"] = serde_json::to_value(two).unwrap();
+                }
+                if recorded {
+                    st["files"][new] = serde_json::json!({
+                        "content": leep_core::Hash::of_blob(b"two\n"),
+                        "kind": FileKind::Regular,
+                        "size": 4,
+                        "mtime_ns": 0,
+                    });
+                }
+                wc.set_state(&st);
+                if guarded {
+                    fs::remove_file(wc.root().join(old)).unwrap();
+                    if let Some((d, _)) = old.rsplit_once('/') {
+                        fs::remove_dir(wc.root().join(d)).unwrap();
+                    }
+                }
+                let at = wc.root().join(new);
+                fs::create_dir_all(at.parent().unwrap()).unwrap();
+                fs::write(&at, "two\n").unwrap();
+                let since = mark(&mock);
+                let out = match (guarded, to) {
+                    (true, "two") => wc.run(&["checkout", &two.to_string()]),
+                    (true, _) => wc.run(&["checkout", "--force", &one.to_string()]),
+                    (false, _) => wc.run(&["switch", "b"]),
+                };
+                assert!(
+                    out.status.success(),
+                    "{case}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if wc.by_diff {
+                    let diffs = count(&mock, since, "diff");
+                    if guarded {
+                        assert_eq!(diffs, 0, "{case}: a diff from the killed record");
+                    } else {
+                        assert_eq!(diffs, 1, "{case}");
+                        assert!(count(&mock, since, "files") >= 1, "{case}: not listed");
+                    }
+                }
+                outs.push(out);
+            }
+            let [d, l] = &outs[..] else { unreachable!() };
+            assert_same(&copies[0], d, &copies[1], l, &case);
+            expect_disk(&copies[0], if to == "two" { &b } else { &a });
+        }
+    }
+}
+
 /// A sparse checkout never uses the diff; widening one to the whole
 /// repository leaves a record that is not the base's tree, so it lists.
 #[test]
