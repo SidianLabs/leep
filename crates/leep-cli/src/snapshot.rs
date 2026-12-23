@@ -179,7 +179,7 @@ fn plan_batches(blobs: &[(Hash, usize)]) -> Vec<&[(Hash, usize)]> {
 /// (`materialize::blob_timeout`), 30 s plus the body at 32 KiB/s, capped at
 /// the client's 300 s. A full 8 MiB batch gets 286 s, so with
 /// [`BATCH_JOBS`] in flight the slowest uplink that finishes is about
-/// 4 x 8 MiB / 286 s, 117 KiB/s (under 1 Mbit/s).
+/// 4 x 8 MiB / 286 s, about 115 KiB/s (under 1 Mbit/s).
 pub(crate) fn batch_timeout(bytes: usize) -> Duration {
     Duration::from_secs(30)
         .saturating_add(Duration::from_secs(bytes as u64 / (32 * 1024)))
@@ -437,6 +437,65 @@ pub fn create(ctx: &Ctx, st: &Status, message: String, kind: &str) -> Result<Cha
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    fn sized(sizes: &[usize]) -> Vec<(Hash, usize)> {
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (Hash::of_blob(&i.to_le_bytes()), *s))
+            .collect()
+    }
+
+    /// Batches stay within the record cap and the byte cap, framing
+    /// included, keep every blob once and in order.
+    #[test]
+    fn batches_stay_within_both_caps() {
+        use leep_core::api::{MAX_BLOB_UPLOAD_BATCH, MAX_BLOB_UPLOAD_BATCH_BYTES};
+        use leep_core::blob_batch::BLOB_OVERHEAD;
+        let framed =
+            |b: &[(Hash, usize)]| 6 + b.iter().map(|(_, s)| BLOB_OVERHEAD + s).sum::<usize>();
+        let cap = MAX_BLOB_UPLOAD_BATCH_BYTES as usize;
+        let cases = [
+            sized(&[]),
+            sized(&[10; 3000]),
+            sized(&[BATCH_BLOB_MAX; 20]),
+            // Exactly at the byte cap with its framing, then one byte over.
+            sized(&[cap - 6 - BLOB_OVERHEAD]),
+            sized(&[cap - 6 - 2 * BLOB_OVERHEAD - 1, 1, 0]),
+        ];
+        for blobs in &cases {
+            let batches = plan_batches(blobs);
+            let flat: Vec<_> = batches.iter().flat_map(|b| b.iter()).collect();
+            assert_eq!(flat, blobs.iter().collect::<Vec<_>>());
+            for b in &batches {
+                assert!(!b.is_empty());
+                assert!(b.len() <= MAX_BLOB_UPLOAD_BATCH);
+                assert!(framed(b) <= cap, "{} bytes", framed(b));
+            }
+        }
+        assert_eq!(plan_batches(&cases[1]).len(), 3);
+        assert_eq!(plan_batches(&cases[3]).len(), 1);
+        assert_eq!(
+            plan_batches(&cases[4])
+                .iter()
+                .map(|b| b.len())
+                .collect::<Vec<_>>(),
+            [2, 1]
+        );
+    }
+
+    /// 30 s plus the body at 32 KiB/s, at most 300 s: a full batch has
+    /// 286 s, so four in flight finish on an uplink of about 115 KiB/s.
+    #[test]
+    fn a_batch_has_time_for_its_size() {
+        assert_eq!(batch_timeout(0), Duration::from_secs(30));
+        assert_eq!(batch_timeout(32 * 1024), Duration::from_secs(31));
+        let full = leep_core::api::MAX_BLOB_UPLOAD_BATCH_BYTES as usize;
+        assert_eq!(batch_timeout(full), Duration::from_secs(286));
+        assert_eq!(batch_timeout(usize::MAX), Duration::from_secs(300));
+        let slowest = (BATCH_JOBS * full) as f64 / 286.0 / 1024.0;
+        assert!((114.0..115.0).contains(&slowest), "{slowest}");
+    }
 
     #[test]
     fn job_counts_parse_with_a_default_and_a_cap() {

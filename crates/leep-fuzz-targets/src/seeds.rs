@@ -267,6 +267,19 @@ fn objects(out: &mut Out) {
     batch.missing(&Hash::of_blob(b"gone"));
     batch.blob(&Hash::of_blob(b""), b"");
     out.add("blob_batch", "blobs-and-missing", batch.finish());
+    out.add(
+        "blob_upload",
+        "no-blobs",
+        leep_core::blob_batch::Encoder::new().finish(),
+    );
+    let mut upload = leep_core::blob_batch::Encoder::new();
+    upload.blob(&Hash::of_blob(b"hello\n"), b"hello\n");
+    out.add("blob_upload", "one-blob", upload.finish());
+    let mut upload = leep_core::blob_batch::Encoder::new();
+    for d in [&b"a"[..], b"", b"third"] {
+        upload.blob(&Hash::of_blob(d), d);
+    }
+    out.add("blob_upload", "three-blobs", upload.finish());
 }
 
 fn rows(out: &mut Out) {
@@ -557,6 +570,7 @@ fn api(out: &mut Out) {
             "BlobBatchRequest",
             json!({ "hashes": [blob], "max_bytes": 1024 }),
         ),
+        ("BlobUploadResponse", json!({ "stored": 3 })),
         ("Changeset", serde_json::to_value(&f.tip).unwrap()),
         (
             "AddSignatureRequest",
@@ -679,12 +693,18 @@ fn api(out: &mut Out) {
         ("POST", "/v1/merge"),
         ("POST", "/v1/rebase"),
         ("POST", "/v1/land"),
+        ("POST", "/v1/blobs/upload"),
     ];
     for (method, tpl) in routes {
         let mut v = vec![route_index(method, tpl) as u8, 0xFF];
         match (method, bodies.get(tpl)) {
             (_, Some(b)) => v.extend_from_slice(b.to_string().as_bytes()),
             ("PUT", _) => v.extend_from_slice(f.blobs[0]),
+            (_, None) if tpl == "/v1/blobs/upload" => {
+                let mut e = leep_core::blob_batch::Encoder::new();
+                e.blob(&Hash::of_blob(f.blobs[0]), f.blobs[0]);
+                v.extend_from_slice(&e.finish());
+            }
             _ => {}
         }
         let name = format!(

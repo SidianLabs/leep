@@ -137,6 +137,19 @@ pub struct Data {
     pub batch_cap: Option<usize>,
     /// The hashes of every batch request received.
     pub batches: Vec<Vec<Hash>>,
+    /// Advertise `blob-upload-batch` in `GET /v1/ready` and take `POST
+    /// /v1/blobs/upload` (ADR 0134). Off, the route answers a bare 404, as
+    /// an older server behind a proxy would.
+    pub upload_batch: bool,
+    /// Answer every batch upload with this status and a plain-text body,
+    /// like a proxy that refuses the path or the size.
+    pub upload_refuse: Option<u16>,
+    /// Hold every batch upload this long before answering.
+    pub upload_delay: Option<std::time::Duration>,
+    /// The hashes of every batch upload received, refused ones included.
+    pub uploads: Vec<Vec<Hash>>,
+    /// `GET /v1/ready` requests answered.
+    pub ready_calls: usize,
     /// Advertise `land-id`, and answer a land whose id was seen with that
     /// land's result (ADR 0057).
     pub land_ids: bool,
@@ -351,7 +364,8 @@ impl Mock {
             .route("/v1/notes", get(list_notes).post(add_note))
             .route("/v1/ready", get(ready))
             .route("/v1/whoami", get(whoami))
-            .route("/v1/blobs/batch", post(blob_batch));
+            .route("/v1/blobs/batch", post(blob_batch))
+            .route("/v1/blobs/upload", post(blob_upload));
         let app = match tokens {
             Some(t) => router.layer(axum::middleware::from_fn_with_state(t, gate)),
             None => router,
@@ -1910,10 +1924,14 @@ async fn list_notes(
 /// 404 unless `batch` or `land_ids` is on, like a server from before
 /// `/v1/ready` named features; with one, ready and naming it.
 async fn ready(State(s): State<Shared>) -> Resp<ReadyResponse> {
-    let d = s.lock().unwrap();
+    let mut d = s.lock().unwrap();
+    d.ready_calls += 1;
     let mut features = Vec::new();
     if d.batch {
         features.push(FEATURE_BLOB_BATCH.to_string());
+    }
+    if d.upload_batch {
+        features.push(FEATURE_BLOB_UPLOAD_BATCH.to_string());
     }
     if d.land_ids {
         features.push(FEATURE_LAND_ID.to_string());
@@ -1951,4 +1969,36 @@ async fn blob_batch(
         }
     }
     Ok(out.finish())
+}
+
+/// `POST /v1/blobs/upload`: every blob's hash checked before any is kept,
+/// as the server does; `upload_refuse` answers like a proxy instead.
+async fn blob_upload(State(s): State<Shared>, body: Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let delay = s.lock().unwrap().upload_delay;
+    if let Some(t) = delay {
+        tokio::time::sleep(t).await;
+    }
+    let mut d = s.lock().unwrap();
+    let items = match leep_core::blob_batch::decode_upload(&body, MAX_BLOB_UPLOAD_BATCH) {
+        Ok(items) => items,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &e.to_string()).into_response(),
+    };
+    d.uploads.push(items.iter().map(|(h, _)| *h).collect());
+    if !d.upload_batch {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    if let Some(code) = d.upload_refuse {
+        return (StatusCode::from_u16(code).unwrap(), "refused by proxy").into_response();
+    }
+    if items.iter().any(|(h, data)| Hash::of_blob(data) != *h) {
+        return err(StatusCode::BAD_REQUEST, "hash mismatch").into_response();
+    }
+    for (h, data) in &items {
+        d.blobs.insert(*h, data.to_vec());
+    }
+    Json(BlobUploadResponse {
+        stored: items.len() as u32,
+    })
+    .into_response()
 }

@@ -280,6 +280,119 @@ async fn blob_batch_stops_at_the_byte_budget() {
     assert_eq!(got.len(), 5);
 }
 
+fn upload_body(blobs: &[(Hash, &[u8])]) -> Vec<u8> {
+    let mut e = leep_core::blob_batch::Encoder::new();
+    for (h, d) in blobs {
+        e.blob(h, d);
+    }
+    e.finish()
+}
+
+#[tokio::test]
+async fn blob_upload_stores_every_blob_of_a_batch() {
+    let c = Client::new();
+    let (a, b, empty) = (&b"alpha"[..], &b"beta"[..], &b""[..]);
+    let blobs: Vec<(Hash, &[u8])> = [a, b, empty]
+        .iter()
+        .map(|d| (Hash::of_blob(d), *d))
+        .collect();
+    let r = c
+        .raw(Method::POST, "/v1/blobs/upload", upload_body(&blobs))
+        .await;
+    assert_eq!(
+        r.status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&r.body)
+    );
+    assert_eq!(r.json::<BlobUploadResponse>().stored, 3);
+    for (h, d) in &blobs {
+        let got = c.get(&format!("/v1/blobs/{h}")).await;
+        assert_eq!(got.status, StatusCode::OK);
+        assert_eq!(got.body, *d);
+    }
+    // Sending the same batch again stores nothing new and still succeeds.
+    let r = c
+        .raw(Method::POST, "/v1/blobs/upload", upload_body(&blobs))
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    let r = c.get("/v1/ready").await;
+    assert!(r
+        .json::<ReadyResponse>()
+        .features
+        .contains(&FEATURE_BLOB_UPLOAD_BATCH.to_string()));
+}
+
+#[tokio::test]
+async fn blob_upload_refuses_the_whole_batch_on_one_bad_blob() {
+    let c = Client::new();
+    let good = Hash::of_blob(b"good");
+    let liar = Hash::of_blob(b"what it claims");
+    let body = upload_body(&[(good, b"good"), (liar, b"something else")]);
+    let r = c.raw(Method::POST, "/v1/blobs/upload", body).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.code(), "invalid");
+    // Nothing of the batch was kept, not even the good blob before it.
+    assert_eq!(
+        c.get(&format!("/v1/blobs/{good}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn blob_upload_refuses_bad_framing() {
+    let c = Client::new();
+    let h = Hash::of_blob(b"x");
+    let mut e = leep_core::blob_batch::Encoder::new();
+    e.missing(&h);
+    let bodies: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", vec![]),
+        ("missing record", e.finish()),
+        ("trailing byte", {
+            let mut b = upload_body(&[(h, b"x")]);
+            b.push(0);
+            b
+        }),
+        ("cut", {
+            let b = upload_body(&[(h, b"x")]);
+            b[..b.len() - 3].to_vec()
+        }),
+        ("twice", upload_body(&[(h, b"x"), (h, b"x")])),
+    ];
+    for (what, body) in bodies {
+        let r = c.raw(Method::POST, "/v1/blobs/upload", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(r.code(), "invalid", "{what}");
+    }
+    assert_eq!(
+        c.get(&format!("/v1/blobs/{h}")).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn blob_upload_caps_the_records() {
+    let c = Client::new();
+    let data: Vec<Vec<u8>> = (0..=MAX_BLOB_UPLOAD_BATCH)
+        .map(|i| (i as u32).to_le_bytes().to_vec())
+        .collect();
+    let blobs: Vec<(Hash, &[u8])> = data.iter().map(|d| (Hash::of_blob(d), &d[..])).collect();
+    let r = c
+        .raw(Method::POST, "/v1/blobs/upload", upload_body(&blobs))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let e = r.json::<ErrorResponse>().error;
+    assert!(e.contains("more than 1024 blobs"), "{e}");
+    let r = c
+        .raw(Method::POST, "/v1/blobs/upload", upload_body(&blobs[1..]))
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(
+        r.json::<BlobUploadResponse>().stored as usize,
+        MAX_BLOB_UPLOAD_BATCH
+    );
+}
+
 #[tokio::test]
 async fn blob_batch_caps_the_list() {
     let c = Client::new();

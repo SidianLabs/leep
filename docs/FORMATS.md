@@ -1866,6 +1866,21 @@ version byte; servers answer version 1 only. `GET /v1/ready` lists
 changed; older clients never call it and the CLI asks only servers listing
 the feature.
 
+## Batched blob upload (new endpoint, ADR 0134)
+
+`POST /v1/blobs/upload` takes an `application/octet-stream` body in the
+framing above (version 1) with blob records only, at most
+`MAX_BLOB_UPLOAD_BATCH` (1024) of them and `MAX_BLOB_UPLOAD_BATCH_BYTES`
+(8 MiB) or `--max-blob-bytes`, whichever is smaller, in all. A `missing`
+record is refused, as is every fault the download decoder refuses
+(`blob_batch::decode_upload`); a body with no records is valid. Each
+blob's bytes must hash to its hash, and one that does not refuses the
+whole batch before anything is stored. The answer is JSON
+`BlobUploadResponse { stored }`. `GET /v1/ready` lists
+`blob-upload-batch` in `features`. Nothing stored and no existing
+endpoint or field changed; older clients never call it and the CLI sends
+batches only to servers listing the feature.
+
 ## Fenced garbage collection (new derived kinds, no other format change)
 
 ADR 0012 adds the three GC kinds in the table above (`blob-claim-v1` already

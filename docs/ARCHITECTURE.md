@@ -834,7 +834,11 @@ OPERATIONS.md.
 
 **Commit** (`leep commit`):
 1. The client hashes changed files and calls `POST /v1/blobs/missing`.
-2. It uploads only the blobs the server lacks, with `PUT /v1/blobs/{hash}`.
+2. It uploads only the blobs the server lacks: to a server that lists the
+   `blob-upload-batch` feature, blobs up to 1 MiB go up to 1024 (8 MiB) to a
+   `POST /v1/blobs/upload` (ADR 0134), stored all or nothing and claimed as
+   single uploads are; larger blobs, and every blob for an older server or
+   through a proxy that refuses batches, go with `PUT /v1/blobs/{hash}`.
 3. It sends `POST /v1/changesets`. The server validates the changeset, derives
    its tree and returns the id.
 Nothing mutable has changed yet; the changeset is just an addressable object.

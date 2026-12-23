@@ -1543,9 +1543,14 @@ a terminal a `downloading N/M files` line shows progress for checkouts of
 more than 200 files. To see which path a server takes, look for
 `blob-batch` in the `features` of
 `curl -s -H "Authorization: Bearer $LEEP_TOKEN" "$LEEP_SERVER/v1/ready"`.
+
 Measured over a link adding 100 ms to each request, a cold `leep init` of
 1,500 files (14 MB) takes 0.5 s and 7 requests batched, 5 s from an older
 server, and 152 s one blob at a time as CLIs before parallel downloads did.
+
+Commits are batched the same way: to a server that lists
+`blob-upload-batch`, new files up to 1 MiB go up to 1024 to a request,
+four requests in flight (ADR 0111's framing, ADR 0134).
 
 ## Windows and macOS file systems
 
@@ -1720,6 +1725,7 @@ changeset yet (exit 1: commit first, or name a ref).
   | `LEEP_CACHE_DIR` | Local blob cache, shared by every working copy (default `$XDG_CACHE_HOME/leep/objects`, else `~/.cache/leep/objects`). Point it at an empty directory to time a cold checkout. `leep cache` shows and prunes it (see "The object cache"). |
   | `LEEP_LOCK_WAIT` | Seconds a command waits for another one in the same working copy to finish (10; `0` fails at once with exit 5). See "One command at a time in a working copy". |
   | `LEEP_BLOB_BATCH` | `0` turns off batched blob downloads (`POST /v1/blobs/batch`, ADR 0111): a checkout then fetches each missing blob with its own request, as against a server without the `blob-batch` feature. |
+  | `LEEP_BLOB_UPLOAD_BATCH` | `0` turns off batched blob uploads (`POST /v1/blobs/upload`, ADR 0134): a commit then sends each new file with its own `PUT`, as to a server without the `blob-upload-batch` feature. |
   | `LEEP_UPLOAD_JOBS` | Blob uploads in flight at once when `commit`, `amend`, `sync` or `stash` send new files (32). A server that caps a token's requests in flight lower answers some with `429`: each round of those halves the number, and the refused file is sent again after the stated pause (up to 8 tries; a pause over 10 s fails the command). |
   | `LEEP_DOWNLOAD_JOBS` | Blob downloads in flight at once when `init`, `checkout`, `sync` or another command that moves the working copy fetches files missing from the cache (32). A download that gets no answer, stalls (30 s per try, plus 1 s per 32 KiB of the file, at most 300 s) or gets a 5xx is tried up to four times with jittered backoff; a 429 or a busy 503 is retried by the client after its `Retry-After`; a 4xx fails at once, and once one download has failed for good the others stop retrying. |
   | `NO_COLOR`, `CLICOLOR_FORCE`, `CLICOLOR` | Colour, as above; output to a pipe is plain unless `CLICOLOR_FORCE` is set. |
