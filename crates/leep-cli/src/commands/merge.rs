@@ -141,7 +141,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
         }
         MergeResponse::Conflicts { conflicts, clean } => {
             check_clean_reported(ctx, fork, other, base, &conflicts, &clean)?;
-            let base_files = crate::materialize::list_files(ctx, &base)?;
+            let base_files = crate::materialize::target_files(ctx, &base)?;
             let mut plan = overlay::plan_conflicts(
                 ctx,
                 base,

@@ -1139,7 +1139,12 @@ them the target already holds as server copies, found as a land finds them
 left out, so a commit that landed while the working copy stayed on it is
 not sent again ([ADR 0135](adr/0135-sync-skips-landed-commits.md)).
 `WorkCopy::save_state` is the only writer of `state.json`. Uncommitted
-work is whatever differs from that record. A plain checkout (`materialize.rs`)
+work is whatever differs from that record. A move to another changeset
+builds the target's files from that record and one `GET /v1/diff` from the
+base, and uses them only if their root tree, hashed by the client
+(`tree_hash.rs`), is the target's `root_tree`; anything else, and every
+sparse checkout, lists the target's files as before
+([ADR 0137](adr/0137-moves-list-by-a-proven-diff.md)). A plain checkout (`materialize.rs`)
 fetches every blob before its first write and names its target in
 `materializing` until the base is recorded, so a run cut off part-way blocks
 `status` and `commit` until it is run again. `sync` with local changes and
