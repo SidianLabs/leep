@@ -136,3 +136,20 @@ async fn a_copy_that_changes_files_is_not_left_out_through_its_origin() {
     assert_eq!(text(&r, got, "a").await.as_deref(), Some("a\n"));
     assert_eq!(text(&r, got, "x").await.as_deref(), Some("x\n"));
 }
+
+/// When the scan for the original's copy is cut short (more than
+/// `LANDED_COPY_SCAN` changesets above it on the ref), the empty copy is
+/// not left out on a guess: it replays, as before this rule.
+#[tokio::test]
+async fn an_empty_copy_replays_when_the_scan_is_cut_short() {
+    let (r, e, _) = replayed_after_landing().await;
+    let mut p = head(&r).await;
+    for i in 0..crate::land::LANDED_COPY_SCAN + 8 {
+        let body = format!("{i}\n");
+        p = commit(&r, &[p], &[("n", Some(body.as_str()))], "filler").await;
+    }
+    r.land(p, "main").await.unwrap();
+    let got = landed(r.land(e, "main").await.unwrap());
+    assert_ne!(got, p, "it replayed");
+    assert_eq!(on_ref(&r, got, "a").await, 2, "replayed as before");
+}

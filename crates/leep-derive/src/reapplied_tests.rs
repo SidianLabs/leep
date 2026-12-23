@@ -230,3 +230,118 @@ async fn a_pick_whose_parent_cannot_be_scanned_replays() {
     assert_ne!(got, before, "not skipped on an unfinished scan");
     assert_eq!(text(&r, got, "f").await.unwrap().lines().next(), Some("A"));
 }
+
+/// A branch forked early holds a pick of `a` below `a`'s generation: `a`
+/// landed on a long main at generation 100 and was reverted; the branch,
+/// forked at generation 3, picked `a` (4), reverted that pick (5) and
+/// picked `a` again on purpose (6). Landed on main, the second pick's
+/// parent has a copy of `a`, so it brings the change back and lands. The
+/// scan of the parent's side must read below `a`'s generation to see it.
+#[tokio::test]
+async fn a_pick_onto_a_branch_that_forked_early_and_held_a_copy_lands() {
+    let r = repo();
+    let mut h = commit(&r, &[], &[("f", Some("1\n"))], "base").await;
+    let mut fork = h;
+    for g in 2..100 {
+        let body = format!("{g}\n");
+        h = commit(&r, &[h], &[("n", Some(body.as_str()))], "filler").await;
+        if g == 3 {
+            fork = h;
+        }
+    }
+    r.land(h, "main").await.unwrap();
+    let a = commit(&r, &[h], &[("f", Some("A\n"))], "a").await;
+    r.land(a, "main").await.unwrap();
+    assert_eq!(r.generation(a).await.unwrap(), 100);
+    let undo = commit(&r, &[a], &[("f", Some("1\n"))], "revert a").await;
+    r.land(undo, "main").await.unwrap();
+    assert_eq!(r.generation(fork).await.unwrap(), 3);
+    let a2 = pick(&r, a, fork).await;
+    let r2 = commit(&r, &[a2], &[("f", Some("1\n"))], "revert a2").await;
+    let c = pick(&r, a, r2).await;
+    assert_eq!(r.generation(c).await.unwrap(), 6);
+    assert_eq!(text(&r, c, "f").await.as_deref(), Some("A\n"));
+    let got = landed(r.land(c, "main").await.unwrap());
+    assert_eq!(
+        text(&r, got, "f").await.as_deref(),
+        Some("A\n"),
+        "the change picked again on purpose must land"
+    );
+}
+
+/// An empty member that only claims `leep.rebased_from`, with no row from
+/// the server's rebase, is no copy: it lands like any other.
+#[tokio::test]
+async fn an_empty_member_without_an_origin_row_lands() {
+    let (r, a) = landed_then_reverted().await;
+    let base = r.get_changeset(a).await.unwrap().parents[0];
+    let x = commit(&r, &[base], &[("x", Some("x\n"))], "x").await;
+    let mut claim = r.get_changeset(x).await.unwrap();
+    claim.parents = vec![x];
+    claim.changes.clear();
+    claim.message = "claims a".into();
+    claim.extra.insert(
+        leep_core::changeset::EXTRA_REBASED_FROM.into(),
+        a.to_string(),
+    );
+    let e = r.create_changeset(claim).await.unwrap();
+    assert_eq!(r.rebased_origin(e).await.unwrap(), None);
+    let got = landed(r.land(e, "main").await.unwrap());
+    assert_eq!(
+        crate::landed_copy_tests::on_ref(&r, got, "claims a").await,
+        1
+    );
+    assert_eq!(text(&r, got, "x").await.as_deref(), Some("x\n"));
+}
+
+/// Deep in a stack, on a ref whose history holds a merge, a pick of a
+/// changeset the ref has (and reverted), made on a base without it, is
+/// left out; the members around it land, and the revert stands.
+#[tokio::test]
+async fn a_pick_deep_in_a_stack_is_left_out_past_a_merge() {
+    let (r, a) = landed_then_reverted().await;
+    let base = r.get_changeset(a).await.unwrap().parents[0];
+    let side = commit(&r, &[base], &[("s", Some("s\n"))], "side").await;
+    let MergeResponse::Merged { id: m } = r.merge(merge_req(head(&r).await, side)).await.unwrap()
+    else {
+        panic!("the side merges")
+    };
+    r.land(m, "main").await.unwrap();
+    let x1 = commit(&r, &[base], &[("x1", Some("1\n"))], "x1").await;
+    let c = pick(&r, a, x1).await;
+    let x2 = commit(&r, &[c], &[("x2", Some("2\n"))], "x2").await;
+    let x3 = commit(&r, &[x2], &[("x3", Some("3\n"))], "x3").await;
+    let got = landed(r.land(x3, "main").await.unwrap());
+    for (f, body) in [("x1", "1\n"), ("x2", "2\n"), ("x3", "3\n"), ("s", "s\n")] {
+        assert_eq!(text(&r, got, f).await.as_deref(), Some(body), "{f}");
+    }
+    assert_eq!(
+        text(&r, got, "f").await.unwrap().lines().next(),
+        Some("1"),
+        "the revert stands"
+    );
+    assert_eq!(crate::landed_copy_tests::on_ref(&r, got, "a").await, 1);
+}
+
+/// A land that left a pick out while a member below it landed, sent again
+/// under the same land id, is answered from its record and moves nothing
+/// more. (One that left every member out moved nothing and runs again to
+/// the same end: `a_stack_of_only_an_empty_copy_lands_nothing_and_says_so_again`.)
+#[tokio::test]
+async fn a_land_that_left_a_pick_out_answers_the_same_to_its_retry() {
+    let (r, a) = landed_then_reverted().await;
+    let base = r.get_changeset(a).await.unwrap().parents[0];
+    let x = commit(&r, &[base], &[("x", Some("x\n"))], "x").await;
+    let c = pick(&r, a, x).await;
+    let id = leep_core::LandId::from_bytes(&[3; 16]).unwrap();
+    let first = r
+        .land_keyed(c, "main", None, true, Some(id.clone()))
+        .await
+        .unwrap();
+    let h = head(&r).await;
+    assert_eq!(landed(first.clone()), h);
+    assert_eq!(text(&r, h, "x").await.as_deref(), Some("x\n"));
+    let again = r.land_keyed(c, "main", None, true, Some(id)).await.unwrap();
+    assert_eq!(landed(again), h);
+    assert_eq!(head(&r).await, h, "nothing moved");
+}

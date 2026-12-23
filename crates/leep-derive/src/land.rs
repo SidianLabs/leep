@@ -122,6 +122,18 @@ fn past_deadline(target_ref: &str) -> Error {
     ))
 }
 
+/// Where a landed-copy scan stops going down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Floor {
+    /// At the original's generation: a land's copy is above it. Cheap, and
+    /// a miss below it is safe where a miss replays.
+    Generation,
+    /// At the original's own history, which no copy of it can be in: a
+    /// cherry-pick's copy on a branch that forked early is below the
+    /// original's generation. A `None` from an uncut scan is certain.
+    History,
+}
+
 /// What [`Repo::landed_copy_scan`] found.
 struct CopyScan {
     found: Option<ChangesetId>,
@@ -2122,9 +2134,11 @@ impl Repo {
     /// `rebase` count, so a changeset that merely claims `leep.rebased_from`
     /// cannot make a land look done.
     ///
-    /// A copy sits on a head that was not below `cs`, so its generation is
-    /// above `cs`'s; the walk stops at that bound, and after
+    /// A copy a land made sits on a head that was not below `cs`, so its
+    /// generation is above `cs`'s; the walk stops at that bound, and after
     /// [`LANDED_COPY_SCAN`] changesets, past which a retry may land twice.
+    /// A cherry-pick's copy onto an older base can sit below that bound and
+    /// is then missed: callers on the head's side only replay on a miss.
     /// It goes by hops from the head, not down one parent first: a long merged
     /// branch then does not use the scan up before the ref's recent lands,
     /// whichever parent of the merge leads to them.
@@ -2136,17 +2150,21 @@ impl Repo {
         head: ChangesetId,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
     ) -> Result<Option<ChangesetId>> {
-        Ok(self.landed_copy_scan(cs, head, origins).await?.found)
+        Ok(self
+            .landed_copy_scan(cs, head, origins, Floor::Generation)
+            .await?
+            .found)
     }
 
-    /// [`Repo::landed_copy`], also saying whether a `None` is certain: not
-    /// when the scan stopped at [`LANDED_COPY_SCAN`] with changesets above
-    /// `cs`'s generation left unread.
+    /// [`Repo::landed_copy`] under `bound`, also saying whether a `None` is
+    /// certain: not when the scan stopped at [`LANDED_COPY_SCAN`] with
+    /// changesets inside the bound left unread.
     async fn landed_copy_scan(
         &self,
         cs: ChangesetId,
         head: ChangesetId,
         origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        bound: Floor,
     ) -> Result<CopyScan> {
         let floor = self.generation(cs).await?;
         let mut seen = HashSet::from([head]);
@@ -2179,7 +2197,12 @@ impl Repo {
                 break;
             }
             for &p in self.parents(id).await?.iter() {
-                if seen.insert(p) && self.generation(p).await? > floor {
+                if !seen.insert(p) {
+                    continue;
+                }
+                let inside = self.generation(p).await? > floor
+                    || (bound == Floor::History && p != cs && !self.is_ancestor(p, cs).await?);
+                if inside {
                     next.push_back(p);
                 }
             }
@@ -2256,7 +2279,10 @@ impl Repo {
         }
         // A chain too long to follow or a damaged row on the parent's side
         // leaves it unknown: replay, as for a scan cut short.
-        match self.landed_copy_scan(o, parent, origins).await {
+        match self
+            .landed_copy_scan(o, parent, origins, Floor::History)
+            .await
+        {
             Ok(scan) => Ok(scan.found.is_none() && scan.complete),
             Err(Error::Invalid(_) | Error::Encoding(_)) => Ok(false),
             Err(e) => Err(e),

@@ -1042,8 +1042,11 @@ in the head's history (git's "already upstream"), so `leep rebase main` of a
 branch whose changes landed on it lands only what the branch lacked, each as
 its own copy; when every member is skipped the land answers the head. A
 member that still changes files is skipped only when its own parent holds
-neither its origin nor a server copy of it (a scan bounded like the one
-above; one cut short replays the member): a copy made onto a parent that
+neither its origin nor a server copy of it (a scan of the parent's
+history that is not the origin's, which no copy of the origin can be in,
+read to the same count; one cut short replays the member; the head's side
+stops at the origin's generation instead, where a miss only replays): a
+copy made onto a parent that
 had its origin is the change applied again on purpose, a cherry-pick after
 a revert, and lands or conflicts. A copy onto a parent that lacked it is
 skipped even when the head has reverted the origin since, as git skips it;
