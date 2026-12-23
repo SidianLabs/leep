@@ -4332,7 +4332,11 @@ one process lives at least a share less the restarts' own time. A chaos
 run counts for this check from (`--chaos-restarts` + 1) x 240 s plus
 about 30 s for each restart: 22 minutes with the default 4 restarts, 58
 with 12. A shorter one says "retirement NOT JUDGED" and why in its
-summary, and passes that part.
+summary, and passes that part. Live segments are counted from the
+newest process that finished a pass (only one sets the gauge), with a
+note when that is not the last: a process stopped mid-pass leaves its
+lease for up to 60 s, and the next one's passes end busy until then. A
+last process that lived 90 s without a finished pass fails.
 
 It creates a throwaway Postgres database in the admin URL (`--postgres-url`,
 `LEEP_SOAK_POSTGRES_URL`, else `LEEP_TEST_POSTGRES_URL`; `--sqlite` or no URL

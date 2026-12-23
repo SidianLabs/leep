@@ -6,7 +6,10 @@
   them only when one incarnation lived 240 s, and otherwise says
   "retirement NOT JUDGED" with the longest incarnation. With the default
   4 restarts a chaos soak counts from 22 minutes; CI's 30-minute soak
-  does at any jitter. `scripts/perf-ratio.sh` takes a server's start as
+  does at any jitter. Live derived segments come from the newest server
+  incarnation that finished a pass, with a note when that is not the
+  last one; a last incarnation 90 s old without a finished pass still
+  fails. `scripts/perf-ratio.sh` takes a server's start as
   its own only once ss or lsof shows its pid on both ports, and stops
   where neither can show an owner. The e2e guard against new `free_port`
   users also catches it as a value or under another name, in `common/`

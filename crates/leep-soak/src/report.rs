@@ -75,6 +75,83 @@ pub fn retirement_not_judged(
     })
 }
 
+/// How long the last server incarnation may go without a finished
+/// derived segment pass (the `leep_derived_segments_live` gauge is set
+/// only by one) before the run fails: a process stopped mid-pass leaves its
+/// lease to lapse after `GC_LEASE_TTL` (60 s), and until then every pass of
+/// the next one ends busy; then up to one interval (5 s) to the next try,
+/// the first pass's own 5 s, and 20 s for that pass, which after a restart
+/// may have a backfill to do.
+pub const LIVE_GAUGE_ALLOWANCE_SECS: u64 = 60 + 5 + 5 + 20;
+
+/// How long the run's last server incarnation has lived at `run_secs`.
+pub fn last_incarnation(run_secs: f64, restarts: &[crate::shared::ChaosEvent]) -> f64 {
+    match restarts.iter().max_by(|a, b| a.start.total_cmp(&b.start)) {
+        None => run_secs,
+        Some(e) => e.end.map_or(0.0, |end| run_secs - end),
+    }
+}
+
+/// Where the report takes live segments from: the newest scrape (one per
+/// server incarnation) that has the gauge, since only a pass that ended ok
+/// sets it.
+pub struct LiveSource<'a> {
+    pub scrape: Option<&'a BTreeMap<String, f64>>,
+    /// Set when that scrape is not the last incarnation's.
+    pub note: Option<String>,
+    /// The last incarnation lived [`LIVE_GAUGE_ALLOWANCE_SECS`] without
+    /// one finished pass: a fault, not the restart's timing.
+    pub overdue: bool,
+}
+
+pub fn live_source(scrapes: &[BTreeMap<String, f64>], last_age: f64) -> LiveSource<'_> {
+    let has = |m: &BTreeMap<String, f64>| {
+        m.keys()
+            .any(|k| k.starts_with("leep_derived_segments_live"))
+    };
+    let Some(i) = scrapes.iter().rposition(has) else {
+        return LiveSource {
+            scrape: None,
+            note: None,
+            overdue: false,
+        };
+    };
+    let last = scrapes.len() - 1;
+    if i == last {
+        return LiveSource {
+            scrape: Some(&scrapes[i]),
+            note: None,
+            overdue: false,
+        };
+    }
+    let passes = |outcome: &str| {
+        crate::metrics::sum_prefix(
+            &scrapes[last],
+            &format!("leep_derived_segment_passes_total{{outcome=\"{outcome}\"}}"),
+        )
+    };
+    let overdue = last_age >= LIVE_GAUGE_ALLOWANCE_SECS as f64;
+    let mut note = format!(
+        "live segments from server incarnation {} of {}: the last, {last_age:.0} s old, \
+         has no finished pass ({} busy, {} failed)",
+        i + 1,
+        scrapes.len(),
+        passes("busy"),
+        passes("error"),
+    );
+    if overdue {
+        note.push_str(&format!(
+            "; that is over the {LIVE_GAUGE_ALLOWANCE_SECS} s allowed for a lapsed lease and \
+             one pass"
+        ));
+    }
+    LiveSource {
+        scrape: Some(&scrapes[i]),
+        note: Some(note),
+        overdue,
+    }
+}
+
 pub struct Inputs<'a> {
     pub args: &'a Args,
     pub sh: &'a Arc<Shared>,
@@ -364,14 +441,21 @@ pub fn write(i: Inputs) -> Result<bool> {
                 .sum()
         };
         let passes = sum("leep_derived_segment_passes_total{outcome=\"ok\"}");
-        let live = tr.scrapes.last().map_or(0.0, |m| {
+        let (not_judged, source) = {
+            let chaos = sh.chaos.lock().unwrap();
+            let retire_mode = args.derived_segments == "retire";
+            (
+                retire_mode
+                    .then(|| retirement_not_judged(run_secs, &chaos))
+                    .flatten(),
+                live_source(&tr.scrapes, last_incarnation(run_secs, &chaos)),
+            )
+        };
+        let live = source.scrape.map_or(0.0, |m| {
             crate::metrics::sum_prefix(m, "leep_derived_segments_live")
         });
         let retired = sum("leep_derived_segment_rows_retired_total");
         let retire_mode = args.derived_segments == "retire";
-        let not_judged = retire_mode
-            .then(|| retirement_not_judged(run_secs, &sh.chaos.lock().unwrap()))
-            .flatten();
         let retire = retire_mode && not_judged.is_none();
         // Per family: the last scrape's live segments, rows retired over
         // every incarnation.
@@ -385,9 +469,8 @@ pub fn write(i: Inputs) -> Result<bool> {
         let mut families = Vec::new();
         let mut families_pass = true;
         for family in ["changeset-v1", "changeset-v2", "content-v1"] {
-            let live = tr
-                .scrapes
-                .last()
+            let live = source
+                .scrape
                 .map_or(0.0, |m| of_family(m, "leep_derived_segments_live", family));
             let retired: f64 = tr
                 .scrapes
@@ -397,10 +480,20 @@ pub fn write(i: Inputs) -> Result<bool> {
             families_pass &= live >= 1.0 && (!retire || retired >= 1.0);
             families.push(json!({ "family": family, "live": live, "retired": retired }));
         }
-        let pass = passes >= 1.0 && live >= 1.0 && (!retire || retired >= 1.0) && families_pass;
+        let pass = passes >= 1.0
+            && live >= 1.0
+            && (!retire || retired >= 1.0)
+            && families_pass
+            && !source.overdue;
         let mut t = json!({ "name": "derived segment passes (ok, live segments, rows retired)", "limit": "at least one pass sealed (and retired), in every family", "value": [passes, live, retired, families], "pass": pass });
-        if let Some(why) = not_judged {
-            t["note"] = json!(format!("retirement NOT JUDGED: {why}"));
+        let notes: Vec<String> = source
+            .note
+            .clone()
+            .into_iter()
+            .chain(not_judged.map(|why| format!("retirement NOT JUDGED: {why}")))
+            .collect();
+        if !notes.is_empty() {
+            t["note"] = json!(notes.join("; "));
         }
         thresholds.push(t);
         if !pass {
@@ -410,7 +503,11 @@ pub fn write(i: Inputs) -> Result<bool> {
                 "derived_segments_idle",
                 format!(
                     "derived segment passes did not do their work: {passes} passes, {live} live \
-                     segments, {retired} rows retired; by family {families:?}"
+                     segments, {retired} rows retired; by family {families:?}{}",
+                    source
+                        .note
+                        .as_ref()
+                        .map_or(String::new(), |n| format!("; {n}"))
                 ),
             );
         }
@@ -846,6 +943,69 @@ mod tests {
             retirement_not_judged(200.0, &[]).as_deref(),
             Some("the run is shorter than 240 s")
         );
+    }
+
+    fn scrape(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
+        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    const LIVE_CS1: &str = "leep_derived_segments_live{family=\"changeset-v1\"}";
+    const BUSY: &str = "leep_derived_segment_passes_total{outcome=\"busy\"}";
+    const ERR: &str = "leep_derived_segment_passes_total{outcome=\"error\"}";
+
+    /// The 5-minute chaos soak of 2026-12-23 that failed on "-0 live
+    /// segments": the last incarnation, 58 s old, had no finished pass,
+    /// and earlier ones had the gauge.
+    #[test]
+    fn live_segments_come_from_the_newest_incarnation_with_a_finished_pass() {
+        let s = vec![
+            scrape(&[(LIVE_CS1, 3.0)]),
+            scrape(&[(LIVE_CS1, 7.0)]),
+            scrape(&[(BUSY, 11.0), (ERR, 0.0)]),
+        ];
+        let r = restarts(&[(58.49, 60.09), (241.19, 242.47)]);
+        let age = last_incarnation(300.2, &r);
+        assert!((age - 57.73).abs() < 0.01, "{age}");
+        let src = live_source(&s, age);
+        assert_eq!(src.scrape, Some(&s[1]));
+        assert!(!src.overdue);
+        let note = src.note.expect("says where live came from");
+        assert!(
+            note.contains("from server incarnation 2 of 3: the last, 58 s old, has no finished pass (11 busy, 0 failed)"),
+            "{note}"
+        );
+        // The last incarnation's own gauge wins, and needs no note.
+        let s2 = vec![scrape(&[(LIVE_CS1, 3.0)]), scrape(&[(LIVE_CS1, 0.0)])];
+        let src = live_source(&s2, 500.0);
+        assert_eq!(src.scrape, Some(&s2[1]));
+        assert!(src.note.is_none() && !src.overdue);
+        // No scrape with the gauge: nothing to take it from.
+        let none = vec![scrape(&[(BUSY, 2.0)])];
+        let src = live_source(&none, 30.0);
+        assert!(src.scrape.is_none() && src.note.is_none());
+    }
+
+    /// A last incarnation that lived the allowance with no finished pass
+    /// fails, whatever the earlier ones did: its passes never end.
+    #[test]
+    fn a_last_incarnation_without_a_finished_pass_past_the_allowance_fails() {
+        let s = vec![scrape(&[(LIVE_CS1, 7.0)]), scrape(&[(BUSY, 18.0)])];
+        let allow = LIVE_GAUGE_ALLOWANCE_SECS as f64;
+        assert!(!live_source(&s, allow - 0.5).overdue);
+        let src = live_source(&s, allow);
+        assert!(src.overdue);
+        assert!(src.note.unwrap().contains("over the 90 s allowed"),);
+        // A restart that never came back leaves no last incarnation to
+        // wait for; without restarts the whole run is the one.
+        let mut r = restarts(&[(100.0, 101.0)]);
+        assert_eq!(last_incarnation(400.0, &r), 299.0);
+        r.push(ChaosEvent {
+            start: 200.0,
+            end: None,
+            kind: "SIGKILL".into(),
+        });
+        assert_eq!(last_incarnation(400.0, &r), 0.0);
+        assert_eq!(last_incarnation(400.0, &[]), 400.0);
     }
 
     /// CI's soak, 30 minutes with the default 4 restarts, is judged at any
