@@ -131,7 +131,9 @@ fn take_side(ctx: &mut Ctx, picked: &[String], ours: bool) -> Result<i32> {
     for ((path, side), bytes) in chosen.iter().zip(&data) {
         let abs = ctx.wc.abs_for_write(path)?;
         match (&side.file, bytes) {
-            (Some(f), Some(b)) => write_file(&abs, b, f.kind)?,
+            (Some(f), Some(b)) => {
+                write_file(&crate::materialize::tmp_dir(&ctx.wc.root), &abs, b, f.kind)?
+            }
             _ => match fs::remove_file(&abs) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

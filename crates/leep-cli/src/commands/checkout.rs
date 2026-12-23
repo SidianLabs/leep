@@ -131,16 +131,23 @@ pub fn sync(ctx: &mut Ctx, args: &SyncArgs) -> Result<i32> {
     }
 
     let snapshot = snapshot::create(ctx, &st, "leep: sync snapshot".into(), "sync")?;
+    // The working copy is as it was: the snapshot is a second copy.
     let kept_msg = |e: CliError| {
         let note = format!(
             "{e}\nnothing changed locally; your uncommitted changes are also saved on the \
-             server as snapshot {snapshot} (`leep stash apply {snapshot}` re-applies them)"
+             server as snapshot {snapshot}"
         );
         e.map_message(|_| note)
     };
     let labels = crate::markers::Labels::landed(&ctx.wc.config.target_ref);
     let plan = overlay::plan(ctx, snapshot, new_base, &labels).map_err(kept_msg)?;
-    let stats = overlay::apply(ctx, &plan).map_err(kept_msg)?;
+    let stats = overlay::apply_with(ctx, &plan, Some(&st), Some(snapshot)).map_err(|e| {
+        if e.left_partly() {
+            overlay::left_part_way(e, &st, &plan, snapshot, "sync")
+        } else {
+            kept_msg(e)
+        }
+    })?;
     finish(
         ctx,
         new_base,
