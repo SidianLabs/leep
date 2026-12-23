@@ -1694,8 +1694,9 @@ The metadata schema is versioned (ADR 0023). Each database records the
 migrations applied to it in the `schema_migrations` table; the server knows
 the list that was compiled into it. The newest applied version is the
 `leep_schema_version` gauge, and `leep-server migrate --status` prints it.
-After the history it prints whether each write guard is set (ADR 0128): those
-are made by `index-reviews`, not by a migration.
+Once the schema is current it also prints whether each write guard is set
+(ADR 0128; while a migration is pending it prints none): those are made by
+`index-reviews`, not by a migration.
 
 **Procedure.** For every upgrade, whether or not it changes the schema:
 
@@ -1712,7 +1713,11 @@ are made by `index-reviews`, not by a migration.
    leep-server migrate --dry-run     # the SQL of every pending migration
    ```
    Both change nothing. Read the CHANGELOG for anything that needs the old
-   servers stopped first.
+   servers stopped first. A build of `main` between releases has its notes
+   only in `changelog.d/`, in the fragments the running build lacks; there
+   can be hundreds, so search them for `older server`, `old servers`,
+   `upgrade every` and `locked out`, and read the migration paragraphs
+   below for every version that `migrate --status` lists as pending.
 3. Apply it, deliberately:
    ```sh
    leep-server migrate
@@ -1721,12 +1726,16 @@ are made by `index-reviews`, not by a migration.
    all or nothing, and may run beside servers of the previous version when the
    release notes say they can coexist. Run it from one place; if two run at
    once the second waits and finds nothing to do.
-4. Start the new servers, then run `leep-server upgrade-index` to see whether
-   this version has indexes to build ([below](#upgrading), "Derived kinds that
-   change encoding"). The commands for an install from binaries are in
+4. Start the new servers in place of the old ones, then run `leep-server
+   upgrade-index` to see whether this version has indexes to build
+   ([below](#upgrading), "Derived kinds that change encoding"). The commands for an install from binaries are in
    [DEPLOY.md](DEPLOY.md#upgrades). With `--no-migrate` (`LEEP_NO_MIGRATE=1`) a server
    refuses to start while a migration is pending, which is how to make steps
-   2 and 3 mandatory in a deployment.
+   2 and 3 mandatory in a deployment. With one server, the service is down
+   from the old server's stop to the new one's `GET /v1/ready`: under a
+   second in a rehearsal on 22,000 changesets. Once a migration that older
+   servers refuse has run (13, below), an old server that stops cannot start
+   again, so stop each one only to start its replacement.
 5. Once every server runs a version with the review index (ADR 0128), run
    `leep-server index-reviews` once. From then on older servers are locked out
    until `index-reviews --undo` has run with this version, so keep it
@@ -1745,7 +1754,11 @@ are made by `index-reviews`, not by a migration.
    a branch and says to merge `main` first (CLI.md, "A branch stacked on a
    squashed branch"). Running it again adds nothing and mends a row that
    does not decode
-   or is out of order. Before going back to a version that does not write
+   or is out of order. A squash stored before the update has no
+   `squash-of-v1` row and this step cannot add one ("Squash claims" below),
+   so a branch stacked on it still merges against the squash's parent:
+   copy such a branch's own commits onto a new ref from `main` (CLI.md, "A
+   branch stacked on a squashed branch"). Before going back to a version that does not write
    the rows, run `leep-server index-squash-holds --undo`, which takes the
    marker away, so that squashes stored by the older version cannot be
    missed.
@@ -2017,6 +2030,19 @@ DELETE FROM schema_migrations WHERE version = 11;
 COMMIT;
 ```
 
+**Migrations 12 and 13 (agent identities, ADR 0112; note anchors, ADR
+0115).** Migration 12 creates one new, empty table (`agent_identities`)
+and its index and touches no existing table; v11 servers never read it.
+Migration 13 changes no column. It builds one index on `notes`
+(`notes_planned`, not concurrently: note writes wait for the build), and
+it exists so that a server from before it refuses the database, which may
+then hold note anchors such a server cannot read (`database schema v13 is
+newer than this server (max v11); upgrade the server`). Both may run
+beside v11 servers, which go on landing, reviewing and writing notes, but
+an old server that stops cannot start again on the migrated database. The
+way back is restoring the backup of step 1 with the old binary
+([Restoring](#restoring)).
+
 **Open review requests per requester** are capped at 100
 (`MAX_OPEN_REQUESTS`, a constant): one more is refused with 400 and code
 `too_many_review_requests`. An agent that hits it should cancel requests it
@@ -2108,7 +2134,11 @@ leep-server upgrade-index --yes --drop-retired --old-servers-stopped   # then dr
 - `--yes` derives the missing rows exactly as `repair rederive --missing
   --jobs N` does: from each ref's head, parents first, `--jobs` at a time,
   with rows, rate and an ETA every ten seconds. Stop it at any point and run
-  it again: it continues. If the counts show rows missing behind stored ones
+  it again: it continues. When it takes the index lease from a server's
+  warmer it first waits 60 s for that holder's writes. A run that dies
+  (killed, or its host lost) leaves its lease held for about 20 s, and a
+  run started meanwhile refuses with `the <kind> index lease is held by
+  upgrade-index-...`: wait, then run it again. If the counts show rows missing behind stored ones
   (a `repair drop` of a current kind that was stopped), it checks every
   reachable changeset and fills those too. It refuses to start when the free
   space is known to be smaller than its estimate (`--skip-space-check`).
@@ -4075,7 +4105,12 @@ Refusals, which are the point:
 An older schema is not a refusal: it is migrated on a scratch copy and loaded
 (ADR 0023), so a backup from before an upgrade restores into the new version.
 A restore interrupted by a crash leaves the metadata empty (it is loaded last,
-in one transaction), so run the same command again with `--resume`.
+in one transaction), so run the same command again with `--resume`. One
+interrupted after the load, in its closure check (`restore: checking the
+restored stores`), leaves the metadata in place, and `--resume` refuses it
+(`destination metadata store is not empty`): run `verify --full --rehash`
+on the stores, which checks the same and more, or restore again with
+`--force`.
 
 A backup can be restored into the other metadata backend: a snapshot taken
 from Postgres loads into SQLite and the other way round. That is also the
