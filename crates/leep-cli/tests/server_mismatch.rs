@@ -88,8 +88,11 @@ impl Env {
     }
 
     fn forget_requests(&self) {
-        self.ours.data.lock().unwrap().requests.clear();
-        self.other.data.lock().unwrap().requests.clear();
+        for m in [&self.ours, &self.other] {
+            let mut d = m.data.lock().unwrap();
+            d.requests.clear();
+            d.authorizations.clear();
+        }
     }
 
     fn edit(&self) {
@@ -102,6 +105,63 @@ impl Env {
         )
         .unwrap();
         c["server"].as_str().unwrap().to_string()
+    }
+
+    /// [`Env::run`] with more variables and, if given, `stdin`.
+    fn run_env(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        vars: &[(&str, &str)],
+        stdin: Option<&str>,
+    ) -> Output {
+        use std::io::Write;
+        let mut c = self.cmd(dir, args, None);
+        c.envs(vars.iter().copied());
+        c.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        if let Some(s) = stdin {
+            pipe.write_all(s.as_bytes()).unwrap();
+        }
+        drop(pipe);
+        child.wait_with_output().unwrap()
+    }
+
+    /// Give `other` this working copy's history, as the same server at a
+    /// new address would have it.
+    fn share_history(&self) {
+        let snapshot = self.ours.data.lock().unwrap().changesets.clone();
+        self.other.data.lock().unwrap().changesets.extend(snapshot);
+    }
+
+    fn base(&self) -> String {
+        let s: Value = serde_json::from_str(
+            &std::fs::read_to_string(self.repo().join(".leep/state.json")).unwrap(),
+        )
+        .unwrap();
+        s["base"].as_str().unwrap().to_string()
+    }
+
+    /// The `Authorization` headers `m` got on reads of the base changeset.
+    fn probe_auth(&self, m: &Mock) -> Vec<Option<String>> {
+        let want = format!("GET /v1/changesets/{}", self.base());
+        let d = m.data.lock().unwrap();
+        d.requests
+            .iter()
+            .zip(&d.authorizations)
+            .filter(|(r, _)| **r == want)
+            .map(|(_, a)| a.clone())
+            .collect()
+    }
+
+    fn set_config_token(&self, token: &str) {
+        let p = self.repo().join(".leep/config.json");
+        let mut c: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        c["token"] = Value::from(token);
+        std::fs::write(&p, serde_json::to_string_pretty(&c).unwrap()).unwrap();
     }
 
     fn set_recorded(&self, server: &str) {
@@ -387,4 +447,286 @@ fn whoami_says_when_leep_server_is_not_the_working_copys() {
     let out = env.ok(&env.repo(), &["--json", "whoami"], None);
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["local"]["server_mismatch"], false, "{v}");
+}
+
+/// The probe of `leep config server` sends only a token meant for the new
+/// address: `--token`, `LEEP_TOKEN` or a login stored for it, never the
+/// working copy's own token or the agent environment's token file. Each
+/// source has its own value, so a swapped source fails its assertion.
+#[test]
+fn config_server_probes_only_with_a_token_for_the_new_address() {
+    let bearer = |t: &str| Some(format!("Bearer {t}"));
+    // Kept by the working copy, for the old address: never sent.
+    let env = Env::new();
+    env.share_history();
+    env.set_config_token("config-json-token");
+    let url = env.other.url.clone();
+    let out = env.ok(&env.repo(), &["config", "server", &url], None);
+    assert_eq!(env.probe_auth(&env.other), vec![None]);
+    let err = text(&out.stderr);
+    assert!(err.contains(".leep/config.json keeps a token"), "{err}");
+
+    // The agent environment's token file: never sent, and named.
+    let env = Env::new();
+    env.share_history();
+    let out = env.run_env(
+        &env.repo(),
+        &["env", "set", "--token-stdin"],
+        &[],
+        Some("agent-file-token\n"),
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let url = env.other.url.clone();
+    let out = env.ok(&env.repo(), &["config", "server", &url], None);
+    assert_eq!(env.probe_auth(&env.other), vec![None]);
+    assert!(
+        text(&out.stderr).contains("the agent environment's token file keeps a token"),
+        "{}",
+        text(&out.stderr)
+    );
+
+    // LEEP_TOKEN, and --token over it.
+    let env = Env::new();
+    env.share_history();
+    env.set_config_token("config-json-token");
+    let url = env.other.url.clone();
+    let out = env.run_env(
+        &env.repo(),
+        &["config", "server", &url],
+        &[("LEEP_TOKEN", "env-token")],
+        None,
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(env.probe_auth(&env.other), vec![bearer("env-token")]);
+    env.set_recorded(&env.ours.url);
+    env.forget_requests();
+    let out = env.run_env(
+        &env.repo(),
+        &["--token", "flag-token", "config", "server", &url],
+        &[("LEEP_TOKEN", "env-token")],
+        None,
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(env.probe_auth(&env.other), vec![bearer("flag-token")]);
+    let config = std::fs::read_to_string(env.repo().join(".leep/config.json")).unwrap();
+    assert!(!config.contains("flag-token"), "--token is not stored");
+
+    // A login stored for the new address is sent; one for the old is not.
+    let env = Env::new();
+    env.share_history();
+    let ours = env.ours.url.clone();
+    let url = env.other.url.clone();
+    let login = |server: &str, token: &str| {
+        let out = env.run_env(
+            &env.repo(),
+            &["--server", server, "auth", "login", "--with-token"],
+            &[],
+            Some(&format!("{token}\n")),
+        );
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    };
+    login(&ours, "old-address-login");
+    env.ok(&env.repo(), &["config", "server", &url], None);
+    assert_eq!(env.probe_auth(&env.other), vec![None]);
+    env.set_recorded(&ours);
+    env.forget_requests();
+    login(&url, "new-address-login");
+    env.ok(&env.repo(), &["config", "server", &url], None);
+    assert_eq!(
+        env.probe_auth(&env.other),
+        vec![bearer("new-address-login")]
+    );
+}
+
+/// An address that answers for the base with another changeset is not the
+/// same server.
+#[test]
+fn config_server_checks_the_changeset_it_gets() {
+    let env = Env::new();
+    let base: leep_core::ChangesetId = env.base().parse().unwrap();
+    let theirs = {
+        let d = env.other.data.lock().unwrap();
+        d.changesets[&d.refs["main"]].clone()
+    };
+    env.other
+        .data
+        .lock()
+        .unwrap()
+        .changesets
+        .insert(base, theirs);
+    let url = env.other.url.clone();
+    let out = env.run(&env.repo(), &["config", "server", &url], None);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("answered with changeset"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(env.recorded(), env.ours.url);
+}
+
+/// What a server answers the probe with is printed without control
+/// characters and without the credentials that were sent.
+#[test]
+fn config_server_does_not_echo_what_a_server_sends_back() {
+    use std::io::{Read, Write};
+    let env = Env::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut buf = vec![0u8; 8192];
+        let n = conn.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let echoed: Vec<String> = req
+            .lines()
+            .filter_map(|l| l.split_once(": "))
+            .filter(|(k, _)| {
+                k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("x-gate")
+            })
+            .map(|(_, v)| v.to_string())
+            .collect();
+        let body = format!(
+            "{{\"error\":\"\\u001b[2Jno \\u0007such thing; you sent {}\"}}",
+            echoed.join(" and ")
+        );
+        let _ = write!(
+            conn,
+            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: \
+             {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    let out = env.run_env(
+        &env.repo(),
+        &["config", "server", &url],
+        &[
+            ("LEEP_TOKEN", "sent-token-value"),
+            ("LEEP_EXTRA_HEADERS", "X-Gate: sent-gate-value"),
+        ],
+        None,
+    );
+    server.join().unwrap();
+    assert!(!out.status.success());
+    let err = text(&out.stderr);
+    assert!(err.contains("could not confirm"), "{err}");
+    assert!(err.contains("you sent"), "the answer is shown: {err}");
+    assert!(!err.contains("sent-token-value"), "{err}");
+    assert!(!err.contains("sent-gate-value"), "{err}");
+    assert!(!err.contains('\u{1b}') && !err.contains('\u{7}'), "{err:?}");
+}
+
+/// `auth agent` makes a token with the one in use, so it refuses on a
+/// mismatch before anything is sent; `auth status` only warns.
+#[test]
+fn auth_agent_refuses_and_auth_status_warns() {
+    let env = Env::new();
+    env.set_config_token("config-json-token");
+    let out = env.run(&env.repo(), &["auth", "agent", "bot"], Some(&env.other.url));
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("`leep auth agent`"));
+    assert_eq!(env.requests(&env.other), Vec::<String>::new());
+    let out = env.run(&env.repo(), &["auth", "status"], Some(&env.other.url));
+    assert_eq!(
+        text(&out.stderr).matches("warning: LEEP_SERVER").count(),
+        1,
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+/// A working copy that is there but cannot be read cannot be shown to match
+/// LEEP_SERVER: writes refuse before any request, reads warn.
+#[test]
+fn an_unreadable_working_copy_refuses_writes() {
+    let env = Env::new();
+    std::fs::write(env.repo().join(".leep/config.json"), "{ not json").unwrap();
+    for args in [
+        &["note", "add", "a.txt", "-t", "x"][..],
+        &["agent", "spawn", "bot"],
+        &["undo", "main"],
+        &["review", "approve", "main"],
+        &["branch", "feat/x"],
+    ] {
+        let out = env.run(&env.repo(), args, Some(&env.other.url));
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{args:?}: {}",
+            text(&out.stderr)
+        );
+        let err = text(&out.stderr);
+        assert!(err.contains("cannot be read"), "{args:?}: {err}");
+        assert!(err.contains("was not sent"), "{args:?}: {err}");
+    }
+    assert_eq!(env.requests(&env.other), Vec::<String>::new());
+    let out = env.run(&env.repo(), &["--json", "refs"], Some(&env.other.url));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("cannot be told"));
+    // Outside any working copy nothing is checked.
+    let out = env.run(env.top.path(), &["--json", "refs"], Some(&env.other.url));
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(!text(&out.stderr).contains("LEEP_SERVER"));
+}
+
+/// `resolve --ours` and `--theirs` write files from the server's blobs, as
+/// `restore` does, so they refuse.
+#[test]
+fn resolve_taking_a_side_refuses() {
+    let env = Env::new();
+    for side in ["--ours", "--theirs"] {
+        let out = env.run(
+            &env.repo(),
+            &["resolve", side, "a.txt"],
+            Some(&env.other.url),
+        );
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("nothing was sent"));
+    }
+}
+
+/// `workspace add --server` naming another server would leave a folder
+/// recording the origin's server, without the branch it made: refused
+/// before anything is made.
+#[test]
+fn workspace_add_with_another_server_flag_refuses() {
+    let env = Env::new();
+    let before = std::fs::read_dir(env.top.path()).unwrap().count();
+    let url = env.other.url.clone();
+    let out = env.run(
+        &env.repo(),
+        &["--server", &url, "workspace", "add", "-c", "feat/x"],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(err.contains(&env.ours.url) && err.contains(&url), "{err}");
+    assert_eq!(std::fs::read_dir(env.top.path()).unwrap().count(), before);
+    assert_eq!(env.requests(&env.other), Vec::<String>::new());
+    assert_eq!(env.requests(&env.ours), Vec::<String>::new());
+    // The same server written differently is fine.
+    let slash = format!("{}/", env.ours.url);
+    env.ok(
+        &env.repo(),
+        &["--server", &slash, "workspace", "add", "-c", "feat/y"],
+        None,
+    );
+}
+
+/// After `config server`, workspaces linked with the working copy still
+/// name the old address, and the command says so.
+#[test]
+fn config_server_names_the_workspaces_left_behind() {
+    let env = Env::new();
+    env.ok(&env.repo(), &["workspace", "add", "-c", "feat/x"], None);
+    env.share_history();
+    let url = env.other.url.clone();
+    let out = env.ok(&env.repo(), &["--json", "config", "server", &url], None);
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["workspaces_left"], 1, "{v}");
+    assert!(
+        text(&out.stderr).contains("1 linked working copy"),
+        "{}",
+        text(&out.stderr)
+    );
 }

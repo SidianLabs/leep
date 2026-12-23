@@ -21,6 +21,8 @@ use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
 pub struct Data {
     /// Every request received, as `METHOD /path`, in order.
     pub requests: Vec<String>,
+    /// The `Authorization` header of each of [`Data::requests`], if any.
+    pub authorizations: Vec<Option<String>>,
     pub blobs: HashMap<Hash, Vec<u8>>,
     pub changesets: HashMap<ChangesetId, Changeset>,
     pub files: HashMap<ChangesetId, BTreeMap<String, FileInfo>>,
@@ -281,7 +283,16 @@ async fn log_request(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let line = format!("{} {}", req.method(), req.uri().path());
-    s.lock().unwrap().requests.push(line);
+    let auth = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    {
+        let mut d = s.lock().unwrap();
+        d.requests.push(line);
+        d.authorizations.push(auth);
+    }
     next.run(req).await
 }
 

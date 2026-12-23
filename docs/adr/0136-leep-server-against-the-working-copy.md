@@ -21,54 +21,92 @@ Commit 1 (this change):
 
 - **The flag and the variable are told apart.** `--server` no longer
   reads `LEEP_SERVER`; the CLI reads the variable itself and knows which
-  of the two named the server. `--server` is always meant: it is never
-  checked against the working copy.
+  of the two named the server. `--server` is always meant: it is not
+  checked against the working copy, except by `workspace add` (below).
 - **Compared as typed may differ.** A working copy's server and
   `LEEP_SERVER` match when they name the same address: scheme and host
   without case, a default port as no port, no trailing slash, the same
-  path prefix; credentials, query and fragment are not part of it. An
-  `https` address matches a recorded `http` one of the same host and port,
-  since the request then goes to the same server encrypted; a recorded
-  `https` with an `http` variable does not, since that sends it in the
-  clear.
+  path prefix; credentials, query and fragment are not part of it. Names
+  are not resolved: `localhost` and `127.0.0.1` are two servers, the safe
+  side. An `https` address matches a recorded `http` one of the same host
+  and port, since the request then goes to the same server encrypted; a
+  recorded `https` with an `http` variable does not, since that sends it
+  in the clear.
 - **Writes refuse, reads warn.** In a working copy whose server
   `LEEP_SERVER` does not match, and without `--server`, a command that
   writes to the server (`private::writes`: commit, land, branch, tag,
-  undo, review decisions, ...) or writes working files or folders from
-  what the server answers (checkout, switch, restore, reset, sync, apply,
-  bisect, the `--abort` forms, `workspace add` and `remove`, `stash drop`)
-  refuses before any request, exit 1, code `server_mismatch`, naming both
-  addresses and what to do: `--server` to mean that server, unset
-  `LEEP_SERVER`, or `leep config server URL`. Every other command goes on
-  as before, reading from `LEEP_SERVER`, after one warning on stderr; its
-  stdout and exit code are unchanged. The list is an exhaustive match, so
-  a new command has to choose.
+  undo, review decisions, checks post, sessions, notes, work start, agent
+  spawn and revoke, ...) or writes working files or folders from what the
+  server answers (checkout, switch, restore, reset, sync, apply, `resolve
+  --ours`/`--theirs`, bisect, the `--abort` forms, `workspace add` and
+  `remove`, `stash drop`) refuses before any request, exit 1, code
+  `server_mismatch`, naming both addresses and what to do: `--server` to
+  mean that server, unset `LEEP_SERVER`, or `leep config server URL`.
+  Every other command dispatched after the check goes on as before,
+  reading from `LEEP_SERVER`, after one warning on stderr; its stdout and
+  exit code are unchanged. The list is an exhaustive match
+  (`server_match::refuses`), so a new command has to choose.
+- **A working copy that cannot be read cannot be shown to match.** One
+  that is found (a `.leep` directory) but whose `config.json` or
+  `state.json` does not read, or a current directory that cannot be read,
+  makes the commands above refuse, as a private checkout's writes do
+  (`private::marked_here`), and the others warn. Outside a working copy
+  nothing is checked: there is no recorded server to compare with.
+- **Commands dispatched before the check.** `run_with` answers some
+  commands before it discovers the working copy. On a mismatch:
+  - `auth agent` refuses: it makes a token on the server with the token in
+    use, which may be the working copy's. `auth login` goes through, with
+    the warning: it sends only the token it is given or gets from the
+    browser login, to the server it names, and keeps it for that server
+    alone. `auth status`, `auth token` and `auth logout` warn.
+  - `upgrade` is not checked and does not warn. It downloads from the
+    release site, and only a release on the server's own origin gets the
+    server's token; that it may then send the working copy's
+    `config.json` token to `LEEP_SERVER`'s origin is open (below).
+  - `private`, `keygen`, `completions`, `env` and `cache` touch only local
+    files; `init` and `clone` make a new working copy and record the
+    server they were given; `config` asks a server only for `config
+    server URL`, the address it is given. None is checked.
 - **Never shown with credentials.** Both addresses go through
   `redact::url` in the refusal, the warning and `whoami`.
 - **Moving a working copy is explicit.** `leep config server URL` records
   a new address, under the working copy lock. It refuses when the working
-  copy has no base, and when the new address does not have the base
-  changeset, so it cannot point a checkout at an unrelated server. The
-  probe sends `LEEP_TOKEN` or the stored login for the new address, never
-  the token in `config.json`; when `config.json` keeps a token, a note
-  says it will now go to the new address. `--global` and `--unset` are
+  copy has no base, and unless the new address answers for the base with
+  that changeset (the answer's id and the changeset's own hash both equal
+  the base), so it cannot point a checkout at an unrelated server; a
+  hostile one that knows the base is not caught. The probe sends
+  `--token` (typed for this address; used, never stored), `LEEP_TOKEN`,
+  or the login stored for the new address. It never sends the token in
+  `config.json` or the agent environment's token file, both meant for the
+  old address. When either keeps a token, a note says later commands will
+  send it to the new address. `LEEP_EXTRA_HEADERS` go with the probe, as
+  with every request, so a mistyped address receives them. What the
+  address answers is shown without control characters and with every
+  value sent as a credential masked. Linked workspaces keep the old
+  address, and the command says how many. `--global` and `--unset` are
   refused.
 - **`whoami`** shows the recorded server and whether `LEEP_SERVER`
   differs (`local.recorded_server`, `local.server_mismatch`).
 - **Workspaces** record the origin's server, not the one in effect, and
-  `workspace add` and `remove` refuse on a mismatch.
+  `workspace add` and `remove` refuse on a mismatch. `workspace add
+  --server URL` for another server than the origin's is refused before
+  anything is made: the folder would record the origin's server, where a
+  branch made with `-c` on the other server does not exist.
 - **The e2e harness** strips `LEEP_TOKEN` and `LEEP_EXTRA_HEADERS` from the
   commands it runs, as it already did `LEEP_SERVER`, so a developer's
   environment cannot send their token to a test server.
 
 ## Open until commit 2
 The token is still picked without regard to the server it goes to.
-`LEEP_TOKEN`, `LEEP_EXTRA_HEADERS` and a working copy's `config.json`
-token are sent to whichever server the command uses: with `--server`
-another address, after `leep config server`, or in a read that warned.
-Commit 2 would send a working copy's token only to its recorded server,
-and is a change to token handling: it waits for the maintainer's
-agreement, and this ADR stays Proposed until then.
+`LEEP_TOKEN`, `LEEP_EXTRA_HEADERS`, the agent environment's token file and
+a working copy's `config.json` token are sent to whichever server the
+command uses: with `--server` another address, after `leep config
+server`, or in a read that warned. `LEEP_EXTRA_HEADERS` also go with
+`config server`'s probe to the address typed. `upgrade` can send the
+`config.json` token with a download from `LEEP_SERVER`'s origin. Commit 2
+would send a working copy's tokens only to its recorded server, and is a
+change to token handling: it waits for the maintainer's agreement, and
+this ADR stays Proposed until then.
 
 ## Consequences
 - A script that relied on `LEEP_SERVER` silently overriding a checkout's

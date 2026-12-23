@@ -252,31 +252,64 @@ control character is refused (exit 1); so is an empty one: use `--unset`.
 
 A working copy records its server in `.leep/config.json`. `LEEP_SERVER`
 naming another one is usually an environment exported for a different
-checkout, so ([ADR 0136](adr/0136-leep-server-against-the-working-copy.md)):
+checkout, so, without `--server`
+([ADR 0136](adr/0136-leep-server-against-the-working-copy.md)):
 
-- A command that writes to the server, or writes the working files or
-  folders from what it answers (`commit`, `amend`, `land`, `branch NAME`,
-  `tag NAME`, `undo`, `switch`, `checkout`, `restore`, `reset`, `sync`,
-  `apply`, `merge`, `rebase`, `cherry-pick`, `revert`, `bisect`, `stash`
-  except `list` and `show`, review decisions, `workspace add` and
-  `remove`), refuses before any request: exit 1, `--json` code
-  `server_mismatch`, naming both servers.
-- Every other command reads from `LEEP_SERVER` as before, after one
-  `leep: warning: LEEP_SERVER (...) is not this working copy's server
-  (...)` line on stderr. Its stdout and exit code do not change.
-- `--server URL` is always meant and is not checked.
+- **Refused** before any request, exit 1, `--json` code
+  `server_mismatch`, naming both servers: every command that writes to
+  the server or writes the working files or folders from what it answers.
+  That is `commit`, `amend`, `land`, `sync`, `rebase`, `merge`,
+  `cherry-pick` and `revert` (with or without `--abort`), `switch` (and
+  `-c`), `checkout`, `restore`, `reset`, `apply`, `resolve --ours` and
+  `--theirs`, `bisect` except `bisect log`, `branch NAME`, `tag NAME`,
+  `undo`, `stash` except `stash list` and `stash show`, `review approve`,
+  `reject`, `withdraw`, `request` and `cancel`, `checks post`,
+  `session start`, `update` and `end`, `note add`, `retract`, `report`
+  and `endorse`, `work start`, `agent spawn` and `revoke`, `workspace add`
+  and `remove`, and `auth agent`.
+- **One warning**, `leep: warning: LEEP_SERVER (...) is not this working
+  copy's server (...)` on stderr, then the command reads from
+  `LEEP_SERVER` as before, its stdout and exit code unchanged: every other
+  command that runs in a working copy and asks a server (`status`, `log`,
+  `show`, `cat`, `diff`, `refs`, `whoami`, `review status`, `note list`,
+  ...), and `auth login`, `auth status`, `auth token` and `auth logout`.
+  `auth login` is let through: it sends only the token it is given or
+  gets, and keeps it for the server it names.
+- **Not checked**, and no warning: commands that need no server or no
+  working copy (`init`, `clone`, `keygen`, `completions`, `cache`,
+  `private`, `env`, and `config`, whose `server` key asks only the address
+  it is given), and `upgrade`, which downloads from the release site and,
+  for a release on `LEEP_SERVER`'s own origin, may send the working
+  copy's token there (open until the token change, ADR 0136).
+- A working copy that is there but cannot be read (a broken
+  `.leep/config.json`), or a current directory that cannot be read,
+  cannot be shown to match: the commands above refuse, saying so, and the
+  others warn. Outside any working copy nothing is checked.
+- `--server URL` is always meant and is not checked, except by
+  `workspace add`: a workspace records its origin's server, so
+  `--server` naming another server is refused before anything is made.
 
 The two match when they name the same address: scheme and host without
 case, `:443` or `:80` as no port, without a trailing slash, the same path.
 `https` for a recorded `http` of the same host matches; the reverse does
-not. Credentials are never printed.
+not. Names are not resolved, so `localhost` and `127.0.0.1` are two
+servers. Credentials are never printed.
 
 When the server really moved, `leep config server URL` records the new
-address: it takes the working copy lock, refuses without a base or when
-the new address does not have the base changeset, and says so when
-`config.json` keeps a token, which will then go to the new address.
-`leep config server` prints the recorded address; `--global` and `--unset`
-are refused.
+address. It takes the working copy lock, and refuses without a base, or
+unless the new address answers for the base changeset with that changeset
+(its id and its hash). It asks with `--token` (used, never stored),
+`LEEP_TOKEN`, or a login stored for the new address; never with the token
+in `.leep/config.json` or the agent environment's token file, which were
+for the old one. `LEEP_EXTRA_HEADERS` go with that request, as with every
+request, so a mistyped address receives them. Afterwards it says when
+`.leep/config.json` or the agent environment keeps a token, which later
+commands then send to the new address, and when linked workspaces (`leep
+workspace list`) still name the old address (`workspaces_left` in
+`--json`): run it in each. What the address answers is shown without
+control characters and without the credentials that were sent. `leep
+config server` prints the recorded address; `--global` and `--unset` are
+refused.
 
 ## Commit messages
 
@@ -1746,7 +1779,7 @@ line, in addition to the usual text on stderr:
 | `not_found` | 4 | Something named does not exist. |
 | `conflict` | 5 | Conflicts to resolve, or (with `retryable: true`) a concurrent update that won. |
 | `nothing_to_do` | 6 | Nothing to record. |
-| `server_mismatch` | 1 | `LEEP_SERVER` names another server than the working copy's, and the command would write; nothing was sent (ADR 0136). |
+| `server_mismatch` | 1 | `LEEP_SERVER` names another server than the working copy's, or the working copy cannot be read to tell, and the command would write; or `workspace add --server` names another server. Nothing was sent (ADR 0136). |
 
 When the server named the error (servers since error codes; see
 [FORMATS.md](FORMATS.md), "Error codes"), the object also carries

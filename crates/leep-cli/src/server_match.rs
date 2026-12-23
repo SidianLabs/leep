@@ -89,6 +89,8 @@ pub fn refuses(cmd: &Command) -> Option<&'static str> {
             Some(StashCmd::Drop(_)) => Some("stash drop"),
             _ => None,
         },
+        // Writes the files from the server's blobs, as restore does.
+        Command::Resolve(a) if a.ours || a.theirs => Some("resolve"),
         // Local state only, or reads.
         Command::Resolve(_)
         | Command::Init(_)
@@ -187,6 +189,112 @@ pub fn refusal(what: &str, recorded: &str, used: &str) -> CliError {
     )
 }
 
+/// The check every command in a working copy goes through, before its
+/// first request, when `--server` was not given (`flag`) and `LEEP_SERVER`
+/// is set. `wc` is the working copy discovered here and `what` the name of
+/// the command if it must refuse on a mismatch ([`refuses`]). A working
+/// copy that is found but cannot be read, or a current directory that
+/// cannot be read, cannot be shown to match, so such a command refuses
+/// there too, as a private checkout's writes do; outside a working copy
+/// nothing is checked.
+pub fn gate(
+    flag: Option<&str>,
+    wc: &crate::error::Result<crate::state::WorkCopy>,
+    what: Option<&str>,
+) -> crate::error::Result<()> {
+    let (None, Some(used)) = (flag, env_server()) else {
+        return Ok(());
+    };
+    let why = match wc {
+        Ok(w) if same(&w.config.server, &used) => return Ok(()),
+        Ok(w) => {
+            return match what {
+                Some(what) => Err(refusal(what, &w.config.server, &used)),
+                None => {
+                    warn(&w.config.server, &used);
+                    Ok(())
+                }
+            }
+        }
+        Err(e) => match std::env::current_dir() {
+            Err(d) => format!("the current directory cannot be read ({d})"),
+            Ok(d) => match crate::wc_lock::root_of(&d) {
+                None => return Ok(()),
+                Some(root) => format!(
+                    "the working copy at {} cannot be read ({e})",
+                    root.display()
+                ),
+            },
+        },
+    };
+    match what {
+        Some(what) => Err(CliError::new(
+            ErrorKind::ServerMismatch,
+            format!(
+                "{why}, so whether LEEP_SERVER ({}) is its server cannot be told; `leep {what}` was not sent",
+                shown(&used)
+            ),
+        )
+        .with_hint("repair .leep/config.json and .leep/state.json, or pass --server URL to mean that server")),
+        None => {
+            eprintln!(
+                "leep: warning: {why}, so whether LEEP_SERVER ({}) is its server cannot be told; \
+                 reading from LEEP_SERVER",
+                shown(&used)
+            );
+            Ok(())
+        }
+    }
+}
+
+/// What `leep auth` must refuse on a mismatch: only `auth agent`, which
+/// makes a token on the server with the one in use. `auth login` goes
+/// through: it sends only the token it is given or gets, to the server
+/// it names, and keeps it for that server alone.
+pub fn auth_refuses(cmd: &crate::commands::auth::AuthCommand) -> Option<&'static str> {
+    use crate::commands::auth::AuthCommand;
+    match cmd {
+        AuthCommand::Agent(_) => Some("auth agent"),
+        AuthCommand::Login(_) | AuthCommand::Status | AuthCommand::Logout | AuthCommand::Token => {
+            None
+        }
+    }
+}
+
+/// The refusal of `workspace add --server URL` for a server other than the
+/// working copy's: the new folder records the origin's server, where a
+/// branch made on `flag` would not exist.
+pub fn workspace_refusal(recorded: &str, flag: &str) -> CliError {
+    CliError::new(
+        ErrorKind::ServerMismatch,
+        format!(
+            "--server is {}, but this working copy's server is {}; a workspace records its \
+             origin's server, so nothing was made",
+            shown(flag),
+            shown(recorded)
+        ),
+    )
+    .with_hint(
+        "drop --server to make it on this working copy's server, or make a working copy of \
+         the other server with `leep init --server URL`",
+    )
+}
+
+/// `text` from a server answer, fit to print: control characters (a
+/// hostile server's terminal escapes) dropped, and every value in
+/// `secrets`, which went out as credentials, masked, so a server cannot
+/// have one echoed to the screen or a log.
+pub fn scrubbed(text: &str, secrets: &[&str]) -> String {
+    let mut out: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    for s in secrets.iter().map(|s| s.trim()).filter(|s| s.len() >= 4) {
+        out = out.replace(s, "[redacted]");
+    }
+    out
+}
+
 /// The one warning of a command that only reads, on stderr so a script's
 /// output stays the same.
 pub fn warn(recorded: &str, used: &str) {
@@ -201,6 +309,16 @@ pub fn warn(recorded: &str, used: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrubbed_drops_control_characters_and_masks_what_was_sent() {
+        let got = scrubbed(
+            "\u{1b}[2Jbad\u{7} answer: tok-123456 and gate-abc",
+            &["tok-123456", "gate-abc", " "],
+        );
+        assert_eq!(got, " [2Jbad  answer: [redacted] and [redacted]");
+        assert!(!got.chars().any(char::is_control));
+    }
 
     #[test]
     fn the_same_server_written_differently_matches() {

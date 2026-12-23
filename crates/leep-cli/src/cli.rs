@@ -651,7 +651,7 @@ fn run_with(
         return keygen::run(args);
     }
     if let Command::Config(args) = &cli.command {
-        return config::run(args, cli.json);
+        return config::run(args, cli.token.as_deref(), cli.json);
     }
     if let Command::Completions(args) = &cli.command {
         return completions::run(args);
@@ -660,7 +660,9 @@ fn run_with(
         return env::run(args, cli.json);
     }
     if let Command::Auth(c) = &cli.command {
-        let wc = WorkCopy::discover(&std::env::current_dir()?).ok();
+        let wc = WorkCopy::discover(&std::env::current_dir()?);
+        server_match::gate(cli.server.as_deref(), &wc, server_match::auth_refuses(c))?;
+        let wc = wc.ok();
         let env = env_token();
         let ctx = auth::AuthCtx {
             server: given_server(&cli)
@@ -711,12 +713,19 @@ fn run_with(
     // In a working copy, LEEP_SERVER must name its own server unless
     // --server says otherwise (ADR 0136): a command that would write
     // refuses before it sends anything; one that reads says so once.
-    if let (None, Some(used), Ok(w)) = (&cli.server, server_match::env_server(), &wc) {
-        if !server_match::same(&w.config.server, &used) {
-            match server_match::refuses(&cli.command) {
-                Some(what) => return Err(server_match::refusal(what, &w.config.server, &used)),
-                None => server_match::warn(&w.config.server, &used),
-            }
+    server_match::gate(
+        cli.server.as_deref(),
+        &wc,
+        server_match::refuses(&cli.command),
+    )?;
+    if let (
+        Command::Workspace(crate::commands::workspace::WorkspaceCmd::Add(_)),
+        Some(flag),
+        Ok(w),
+    ) = (&cli.command, &cli.server, &wc)
+    {
+        if !server_match::same(&w.config.server, flag) {
+            return Err(server_match::workspace_refusal(&w.config.server, flag));
         }
     }
     let server_for = |wc: Option<&WorkCopy>| -> Result<String> {
