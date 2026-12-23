@@ -10,6 +10,7 @@ pub mod branch;
 pub mod cache;
 pub mod checkout;
 pub mod checks;
+pub mod clone;
 pub mod commit;
 pub mod completions;
 pub mod config;
