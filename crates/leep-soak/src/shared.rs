@@ -236,6 +236,8 @@ pub struct Shared {
     /// The CLI's output around each key a history check found wrong, for
     /// the report.
     pub cli_output: Mutex<BTreeMap<String, Vec<String>>>,
+    /// The run's tokens: replaced in anything kept of a command's output.
+    pub secrets: Mutex<Vec<String>>,
 }
 
 /// Commands kept per CLI agent.
@@ -266,7 +268,25 @@ impl Shared {
             evidence_tasks: Mutex::new(Vec::new()),
             cli_log: Mutex::new(HashMap::new()),
             cli_output: Mutex::new(BTreeMap::new()),
+            secrets: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Never keep `token` in a report.
+    pub fn keep_secret(&self, token: &str) {
+        let t = token.trim();
+        if !t.is_empty() {
+            self.secrets.lock().unwrap().push(t.to_string());
+        }
+    }
+
+    /// `text` with every token of the run replaced.
+    pub fn redact(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for t in self.secrets.lock().unwrap().iter() {
+            out = out.replace(t.as_str(), "[token]");
+        }
+        out
     }
 
     /// Keep what one `leep` command by CLI agent `label` printed.
@@ -278,13 +298,14 @@ impl Shared {
                 None => t.to_string(),
             }
         };
+        // Redacted before it is cut, so a cut cannot leave part of a token.
         let line = format!(
             "[{:.1}s] leep {} -> exit {}\n  stdout: {}\n  stderr: {}",
             self.now_secs(),
-            args.join(" "),
+            self.redact(&args.join(" ")),
             out.code,
-            cut(&out.stdout),
-            cut(&out.stderr)
+            cut(&self.redact(&out.stdout)),
+            cut(&self.redact(&out.stderr))
         );
         let mut log = self.cli_log.lock().unwrap();
         let q = log.entry(label.to_string()).or_default();
@@ -508,8 +529,14 @@ mod tests {
             stdout: s.into(),
             stderr: String::new(),
         };
+        sh.keep_secret("s3cr3t-value");
         for seq in 7..12 {
-            sh.cli_record("c00", seq, &["land"], &out(&format!("step {seq}")));
+            sh.cli_record(
+                "c00",
+                seq,
+                &["land"],
+                &out(&format!("step {seq} s3cr3t-value")),
+            );
         }
         sh.cli_evidence("r:c00:0000009");
         sh.cli_evidence("r:a01:0000009");
@@ -518,6 +545,9 @@ mod tests {
         let lines = &got["r:c00:0000009"];
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(lines[0].contains("stdout: step 9") && lines[2].contains("stdout: step 11"));
+        assert!(lines
+            .iter()
+            .all(|l| !l.contains("s3cr3t") && l.contains("[token]")));
     }
 
     #[test]

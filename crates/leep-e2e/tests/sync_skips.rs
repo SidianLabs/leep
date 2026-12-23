@@ -130,7 +130,7 @@ fn rebase_leaves_out_a_commit_that_landed_behind_the_working_copy() {
     s.client.ok(&s.a, &["land", "--ref", "main"]);
     assert_eq!(on_main(&s, "A"), 1, "A landed twice");
     assert!(
-        text.contains(&format!("Skipped {}: it is already on", &a[..12])),
+        text.contains(&format!("Skipped {}: it landed on", &a[..12])),
         "{text}"
     );
 }
@@ -185,9 +185,7 @@ fn sync_leaves_out_only_the_middle_commit_that_landed() {
     // Left out as `empty`: the pick's copy sits below `two`'s generation,
     // where the server's landed-copy scan does not look, so its replay is
     // what shows `main` has it.
-    let left_out = skipped(&v);
-    assert_eq!(left_out.len(), 1, "{v}");
-    assert_eq!(left_out[0].0, two, "{v}");
+    assert_eq!(skipped(&v), [(two, "empty".to_string())], "{v}");
     assert_eq!(v["rebased_commits"], 2, "{v}");
     for (f, body) in [("one.txt", "1\n"), ("two.txt", "2\n"), ("three.txt", "3\n")] {
         assert_eq!(s.client.ok(&s.a, &["cat", "main", f]), body);
@@ -221,4 +219,68 @@ fn sync_keeps_a_pick_of_a_reverted_commit() {
     );
     s.client.ok(&s.a, &["land", "--ref", "main"]);
     assert_eq!(s.client.ok(&s.a, &["cat", "main", "f.txt"]), "A\n2\n3\n");
+}
+
+/// `A` landed as `A2` while the working copy stayed on it, and `main`
+/// reverted `A2` since. `sync` leaves `A` out as `landed` (replaying it
+/// would undo the revert, as a land would decide too) and says so without
+/// claiming the change is on `main`, naming the revert and the command
+/// that brings the change back, which does. With `edits`, uncommitted
+/// edits to the same file are carried over.
+fn reverted_after_landing(edits: bool) {
+    let s = setup();
+    let a = commit(&s, &s.a, "f.txt", "A\n2\n3\n", "A");
+    move_main(&s, "o.txt");
+    land_behind(&s, &a);
+    // Another agent reverts A's copy on main.
+    s.client.ok(&s.b, &["sync"]);
+    let log = s.client.json(&s.b, &["log", "-n", "1", "main"]);
+    let a2 = log["entries"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(log["entries"][0]["changeset"]["message"], "A");
+    s.client.ok(&s.b, &["revert", &a2]);
+    s.client.ok(&s.b, &["land", "--ref", "main"]);
+    let r = s.client.json(&s.b, &["log", "-n", "1", "main"])["entries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    if edits {
+        write(&s.a, "f.txt", "A\n2\nmine\n");
+    }
+    let v = s.client.json(&s.a, &["sync"]);
+    assert_eq!(skipped(&v), [(a.clone(), "landed".to_string())], "{v}");
+    assert_eq!(v["skipped"][0]["landed_as"], a2.as_str(), "{v}");
+    assert_eq!(v["skipped"][0]["reverted_by"], r.as_str(), "{v}");
+    let want = if edits { "1\n2\nmine\n" } else { "1\n2\n3\n" };
+    assert_eq!(std::fs::read_to_string(s.a.join("f.txt")).unwrap(), want);
+    assert_eq!(s.client.ok(&s.a, &["cat", "main", "f.txt"]), "1\n2\n3\n");
+    if edits {
+        // Kept as an uncommitted change, not lost.
+        let st = s.client.json(&s.a, &["status"]);
+        assert_eq!(st["changes"].as_array().unwrap().len(), 1, "{st}");
+        return;
+    }
+    // The words: true, and the command they name.
+    s.client.ok(&s.a, &["reset", "--hard", &a]);
+    let text = s.client.ok(&s.a, &["sync"]);
+    let line = format!(
+        "Skipped {}: it landed on main as {}, which {} reverted since; `leep revert {r}` brings its change back",
+        &a[..12],
+        &a2[..12],
+        &r[..12]
+    );
+    assert!(text.contains(&line), "{text}");
+    assert!(!text.contains("already on main"), "{text}");
+    s.client.ok(&s.a, &["revert", &r]);
+    s.client.ok(&s.a, &["land", "--ref", "main"]);
+    assert_eq!(s.client.ok(&s.a, &["cat", "main", "f.txt"]), "A\n2\n3\n");
+}
+
+#[test]
+fn sync_leaves_out_a_landed_commit_main_reverted_and_names_the_way_back() {
+    reverted_after_landing(false);
+}
+
+#[test]
+fn sync_keeps_edits_to_a_file_whose_landed_change_main_reverted() {
+    reverted_after_landing(true);
 }

@@ -1871,12 +1871,15 @@ the feature.
 `POST /v1/landed-copies` takes JSON `LandedCopiesRequest { onto, changesets }`
 (at most `MAX_LANDED_COPIES`, 1,024, else 400) and answers
 `LandedCopiesResponse { copies }`: one entry per asked changeset, in order,
-the id of its server copy in `onto`'s history or `null`. A 404 when `onto`
-or an asked changeset is unknown. `GET /v1/ready` lists `landed-copies` in
+the id of its server copy in `onto`'s history or `null`. It needs a write
+token, as `/v1/rebase` does (403 for a read token). A 404 when `onto` or an
+asked changeset is unknown; as for a land, a 400 when a copy's chain of
+copies is too long to follow and a 500 when a `rebased-origin-v1` row on it
+does not decode. `GET /v1/ready` lists `landed-copies` in
 `features`. It reads the existing `rebased-origin-v1` rows only; nothing
 stored and no existing endpoint or field changed. Older clients never call
 it, and the CLI asks only servers listing the feature. `sync --json` and
-`rebase --json` gain a `skipped` array (`{commit, landed_as?, why}`).
+`rebase --json` gain a `skipped` array (`{commit, landed_as?, reverted_by?, why}`).
 
 ## Fenced garbage collection (new derived kinds, no other format change)
 

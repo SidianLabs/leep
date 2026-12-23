@@ -80,6 +80,14 @@ pub fn run(ctx: &mut Ctx, args: &RebaseArgs) -> Result<i32> {
             stats.written,
             stats.removed
         ),
+        _ if count == 0 && !skipped.is_empty() => outln!(
+            "No local commit left to rebase: each one landed on {} before, or replayed onto \
+             it changes nothing (see above); base is now {} ({} written, {} removed)",
+            short(onto),
+            short(tip),
+            stats.written,
+            stats.removed
+        ),
         _ => outln!(
             "Rebased {} onto {}: base is now {} ({} written, {} removed)",
             plural(count, "local commit"),

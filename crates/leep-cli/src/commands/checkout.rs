@@ -235,7 +235,10 @@ fn finish(
         if *n > 0 || skipped.is_empty() {
             outln!("Moved {} onto {target}", plural(*n, "local commit"));
         } else {
-            outln!("No local commit left to land: every one is already on {target}");
+            outln!(
+                "No local commit left to land: each one landed on {target} before, or \
+                 replayed onto it changes nothing (see above)"
+            );
         }
     }
     outln!(

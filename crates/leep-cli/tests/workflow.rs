@@ -205,6 +205,52 @@ fn snapshots(env: &Env, kind: &str) -> usize {
 
 // ---- sync ----
 
+/// The mock lists no `landed-copies` feature, as a server from before
+/// ADR 0135: `sync` does not ask it (the mock would answer 404) and
+/// replays every local commit as before.
+#[test]
+fn sync_against_a_server_without_the_lookup_replays_as_before() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    write(&ctx, "b.txt", "b committed\n");
+    commit::run(&mut ctx, &commit_args("local one")).unwrap();
+    let head = env
+        .mock
+        .seed(Some(cs1), &[("c.txt", "c\n", FileKind::Regular)], &[]);
+    assert_eq!(sync(&mut ctx, &SyncArgs::default()).unwrap(), 0);
+    let base = ctx.wc.state.base.unwrap();
+    let d = env.mock.data.lock().unwrap();
+    assert_eq!(d.rebases.len(), 1);
+    assert_eq!(d.changesets[&base].parents, [head]);
+    assert_eq!(d.changesets[&base].message, "local one");
+}
+
+/// A local commit with no changes, made so on purpose, is replayed and
+/// kept: only a commit that had changes and lost them is left out.
+#[test]
+fn sync_keeps_a_commit_that_was_empty_on_purpose() {
+    let mut env = Env::new();
+    let cs1 = seed_two(&env);
+    let mut ctx = env.wc();
+    let empty = env.mock.seed_as("side", "marker", Some(cs1), &[], &[]);
+    assert!(env.mock.data.lock().unwrap().changesets[&empty]
+        .changes
+        .is_empty());
+    // The same files as cs1: only the base moves.
+    ctx.wc.state.base = Some(empty);
+    ctx.wc.save_state().unwrap();
+    let head = env
+        .mock
+        .seed(Some(cs1), &[("c.txt", "c\n", FileKind::Regular)], &[]);
+    assert_eq!(sync(&mut ctx, &SyncArgs::default()).unwrap(), 0);
+    let base = ctx.wc.state.base.unwrap();
+    assert_ne!(base, head, "the empty commit was kept");
+    let d = env.mock.data.lock().unwrap();
+    assert_eq!(d.changesets[&base].parents, [head]);
+    assert_eq!(d.changesets[&base].message, "marker");
+}
+
 #[test]
 fn sync_carries_uncommitted_changes_onto_the_new_head() {
     let mut env = Env::new();

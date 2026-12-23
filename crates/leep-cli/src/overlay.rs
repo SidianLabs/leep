@@ -606,6 +606,7 @@ pub fn move_stack(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Result<Mov
             skipped.push(crate::landed::Skipped {
                 commit: *c,
                 landed_as: Some(copy),
+                reverted_by: None,
                 why: "landed",
             });
             continue;
@@ -618,6 +619,7 @@ pub fn move_stack(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Result<Mov
                 skipped.push(crate::landed::Skipped {
                     commit: *c,
                     landed_as: None,
+                    reverted_by: None,
                     why: "empty",
                 });
             }
@@ -633,6 +635,7 @@ pub fn move_stack(ctx: &Ctx, base: ChangesetId, head: ChangesetId) -> Result<Mov
             }
         }
     }
+    crate::landed::note_reverts(ctx, head, &mut skipped);
     Ok(Moved::Moved {
         tip: onto,
         count,
