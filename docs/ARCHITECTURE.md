@@ -1236,7 +1236,9 @@ files under the requested prefixes (`GET /v1/files`, in pages of 10,000). It the
 missing blobs through its local content-addressed cache and writes them. A
 server that lists the `blob-batch` feature is asked for many blobs per
 request (`POST /v1/blobs/batch`, up to 1024 blobs or 8 MiB an answer, a few
-requests in flight; ADR 0111), so a cold checkout is a handful of round trips
+requests in flight, one for at most 64 blobs under 1 MiB; ADR 0111; the
+features read from the `Leep-Features` header of an earlier answer, ADR
+0120), so a cold checkout is a handful of round trips
 rather than one per file; the client verifies each blob against its hash and
 leaves anything a batch did not bring to one `GET /v1/blobs/{hash}` per blob,
 which is also the only path against older servers. Only

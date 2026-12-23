@@ -35,6 +35,11 @@ static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// transfer of one answer overlaps the server's reads for the next.
 const BATCH_JOBS: usize = 4;
 
+/// Below both, [`Cache::prefetch`] asks in one request: the round trip,
+/// not the transfer, is then the cost, and splitting only adds trips.
+const ONE_REQUEST_BYTES: u64 = 1 << 20;
+const ONE_REQUEST_BLOBS: usize = 64;
+
 /// `LEEP_BLOB_BATCH=0` turns batched downloads off, to compare or to work
 /// around a proxy that mangles them.
 fn batch_enabled() -> bool {
@@ -277,35 +282,49 @@ impl Cache {
         Ok(())
     }
 
-    /// Bring the blobs of `hashes` that are not cached into the cache with
-    /// `POST /v1/blobs/batch` (ADR 0111), many to a request and
-    /// [`BATCH_JOBS`] requests at a time; returns how many it stored. Best
+    /// Bring the blobs of `blobs` (hash and size) that are not cached into
+    /// the cache with `POST /v1/blobs/batch` (ADR 0111), many to a request
+    /// and [`BATCH_JOBS`] requests at a time, or in one request when they
+    /// are few and small ([`ONE_REQUEST_BYTES`], [`ONE_REQUEST_BLOBS`]);
+    /// returns how many it stored. The server's features come from an
+    /// answer already had where one named them. Best
     /// effort: on a server without the feature, a failed request, an answer
     /// that does not decode, or a blob left out or not hashing to its hash,
     /// those blobs stay uncached for [`Cache::fetch`] to get one by one,
     /// which reports any error. So nothing is trusted here that `fetch`
-    /// would not verify, and an old server costs one `GET /v1/ready`.
+    /// would not verify, and an old server costs at most one
+    /// `GET /v1/ready`, when no answer before named its features.
     /// `stored` is called once per blob it keeps, from any thread.
     pub fn prefetch(
         &self,
         client: &Client,
-        hashes: impl IntoIterator<Item = Hash>,
+        blobs: impl IntoIterator<Item = (Hash, u64)>,
         stored: &(dyn Fn() + Sync),
     ) -> usize {
         self.in_use();
         let mut seen = HashSet::new();
-        let todo: Vec<Hash> = hashes
+        let mut bytes = 0u64;
+        let todo: Vec<Hash> = blobs
             .into_iter()
-            .filter(|h| seen.insert(*h) && !self.path(h).exists())
+            .filter(|(h, _)| seen.insert(*h) && !self.path(h).exists())
+            .map(|(h, size)| {
+                bytes = bytes.saturating_add(size);
+                h
+            })
             .collect();
         if todo.len() < 2 || !batch_enabled() {
             return 0;
         }
-        match client.server_features() {
+        match client.known_features() {
             Ok(f) if f.iter().any(|f| f == FEATURE_BLOB_BATCH) => {}
             _ => return 0,
         }
-        let per = todo.len().div_ceil(BATCH_JOBS).clamp(1, MAX_BLOB_BATCH);
+        let jobs = if bytes < ONE_REQUEST_BYTES && todo.len() <= ONE_REQUEST_BLOBS {
+            1
+        } else {
+            BATCH_JOBS
+        };
+        let per = todo.len().div_ceil(jobs).clamp(1, MAX_BLOB_BATCH);
         let lists: Vec<&[Hash]> = todo.chunks(per).collect();
         let kept = AtomicUsize::new(0);
         let next = AtomicUsize::new(0);

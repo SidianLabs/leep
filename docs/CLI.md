@@ -1628,9 +1628,13 @@ wins over the folder's key, so `add` warns when yours differs.
 working copy list the target's files once, skip every blob already in the
 object cache, and download the rest:
 
-- from a server whose `GET /v1/ready` lists the `blob-batch` feature, up to
-  1024 blobs (8 MiB) to a request, four requests in flight (ADR 0111): a
-  cold checkout of 1,500 files is a handful of requests;
+- from a server that lists the `blob-batch` feature, up to 1024 blobs
+  (8 MiB) to a request, four requests in flight (ADR 0111): a cold checkout
+  of 1,500 files is a handful of requests, and a move that needs at most 64
+  blobs under 1 MiB in all is one. The features come with every answer
+  (the `Leep-Features` header, ADR 0120), so this costs no extra request;
+  `GET /v1/ready` is asked only when no answer named a feature (something
+  in between dropped the header);
 - from an older server, one request per blob, `LEEP_DOWNLOAD_JOBS` (32) at a
   time.
 

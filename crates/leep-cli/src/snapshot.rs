@@ -154,11 +154,11 @@ fn batches_wanted(ctx: &Ctx) -> bool {
     if !batch_upload_enabled() {
         return false;
     }
-    let features = match crate::skew::seen() {
-        Some(info) => info.features,
-        None => ctx.client.server_features().unwrap_or_default(),
-    };
-    features.iter().any(|f| f == FEATURE_BLOB_UPLOAD_BATCH)
+    ctx.client
+        .known_features()
+        .unwrap_or_default()
+        .iter()
+        .any(|f| f == FEATURE_BLOB_UPLOAD_BATCH)
 }
 
 /// The version byte and the end record of a batch body.
