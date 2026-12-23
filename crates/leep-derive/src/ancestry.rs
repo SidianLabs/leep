@@ -454,10 +454,6 @@ impl Repo {
         Ok(out)
     }
 
-    /// git's paint-down walk (each changeset marked with the sides reaching
-    /// it; one both reach marks everything behind it stale): the maximal
-    /// common ancestors of `a` and `b`, newest first, and the changesets
-    /// only one side holds. Iterative, with batched reads.
     /// The maximal common ancestors of `a` and `b`, newest first, by
     /// [`Repo::paint_down`] alone: no squash row counts.
     pub(crate) async fn common_heads(
@@ -468,6 +464,10 @@ impl Repo {
         Ok(self.paint_down(a, b).await?.heads)
     }
 
+    /// git's paint-down walk (each changeset marked with the sides reaching
+    /// it; one both reach marks everything behind it stale): the maximal
+    /// common ancestors of `a` and `b`, newest first, and the changesets
+    /// only one side holds. Iterative, with batched reads.
     async fn paint_down(&self, a: ChangesetId, b: ChangesetId) -> Result<Walked> {
         let mut reader = Reader::default();
         let tips = reader.generations(self, &[a, b], u64::MAX).await?;
