@@ -7,6 +7,19 @@ Examples:
   leep --server http://leep.internal:7070 init          # here, tracking main
   leep init --ref release/1.0 --prefix src --prefix docs wc";
 
+pub const CLONE: &str = "\
+A clone downloads every file at the ref (or under each --prefix) into a new
+folder. History is not copied: it stays on the server, which `log`, `show`,
+`blame`, `commit`, `sync` and `land` read or write. Without the server,
+`status`, `diff` of uncommitted changes and `restore` still work. The token
+(--token, LEEP_TOKEN or `leep auth login`) is used, never written into the
+clone. With no --ref, the clone takes main: a server names no default branch.
+
+Examples:
+  leep clone https://leep.example.com/acme            # into ./acme, at main
+  leep clone https://leep.example.com/acme wc --ref release/1.0
+  leep clone https://leep.example.com/acme --prefix docs --prefix src";
+
 pub const CHECKOUT: &str = "\
 Examples:
   leep checkout main
@@ -394,8 +407,8 @@ pub const GROUPS: &[(&str, &[&str])] = &[
     (
         "Work",
         &[
-            "init", "checkout", "status", "diff", "commit", "amend", "stash", "restore", "apply",
-            "resolve", "reset", "sync", "land",
+            "clone", "init", "checkout", "status", "diff", "commit", "amend", "stash", "restore",
+            "apply", "resolve", "reset", "sync", "land",
         ],
     ),
     (

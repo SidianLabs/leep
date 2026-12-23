@@ -55,6 +55,20 @@ to.
 
 How releases are built and published: [docs/RELEASING.md](docs/RELEASING.md).
 
+## Quick start
+
+```sh
+leep clone https://leep.example.com/acme      # every file at main, into ./acme
+cd acme
+leep status && leep log                        # history is read from the server
+leep commit -m "docs: fix a typo" && leep land
+```
+
+`leep clone` downloads all the files at one ref; history stays on the
+server, so `log`, `commit` and `land` need it (only `status`, `diff` of
+your own changes and `restore` work without it). A first run on your own
+machine, server included: [docs/QUICKSTART.md](docs/QUICKSTART.md).
+
 ## Layout
 
 - `crates/leep-core`: data model, storage traits, HTTP API types
