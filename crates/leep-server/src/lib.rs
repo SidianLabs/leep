@@ -768,6 +768,10 @@ impl DiffQuery {
 struct MergeBaseQuery {
     a: String,
     b: String,
+    /// `squashes=1` adds what merges count of squashes (ADR 0129,
+    /// amendment of 2026-12-23). Without it the answer costs what it did.
+    #[serde(default)]
+    squashes: Option<String>,
 }
 
 /// Liveness: the process is up and answering HTTP. Checks nothing else, so an
@@ -1992,8 +1996,43 @@ async fn merge_base(
     State(repo): S,
     Query(q): Query<MergeBaseQuery>,
 ) -> ApiResult<Json<MergeBaseResponse>> {
-    let base = repo.merge_base(cid(&q.a)?, cid(&q.b)?).await?;
-    Ok(Json(MergeBaseResponse { base }))
+    let (a, b) = (cid(&q.a)?, cid(&q.b)?);
+    let base = repo.merge_base(a, b).await?;
+    if !matches!(q.squashes.as_deref(), Some("1" | "true")) {
+        return Ok(Json(MergeBaseResponse {
+            base,
+            ..Default::default()
+        }));
+    }
+    // What a merge counts is extra: if it fails, the plain base still
+    // answers, and the client treats it as a server that counts nothing.
+    let counted = async {
+        let bases = repo.merge_bases(a, b).await?;
+        let counted = repo.squash_held_complete().await?;
+        // Name the squash that made the base newer: a client refusing to
+        // squash on it says which.
+        let mut squash = None;
+        if let (Some(p), [held]) = (base, bases.as_slice()) {
+            if *held != p {
+                let floor = repo.generation(p).await?;
+                squash = repo.squash_holding(a, b, floor, *held, 64).await?;
+            }
+        }
+        Ok::<_, leep_core::Error>((bases, squash, counted))
+    };
+    let (bases, squash, squashes_counted) = match counted.await {
+        Ok((bases, squash, counted)) => (bases, squash, Some(counted)),
+        Err(e) => {
+            tracing::warn!(error = %e, "merge-base: could not count squashes; answering the plain base");
+            (Vec::new(), None, None)
+        }
+    };
+    Ok(Json(MergeBaseResponse {
+        base,
+        bases,
+        squash,
+        squashes_counted,
+    }))
 }
 
 async fn git_style(State(repo): S) -> ApiResult<Json<leep_core::api::GitStyleResponse>> {

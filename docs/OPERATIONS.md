@@ -1528,6 +1528,19 @@ need git credentials: they land in Leep and the mirror pushes.
    A change that adds an ADR runs `scripts/check-adr-numbers.sh --refs
    main` before each land: another review ref may have taken the same
    number under another file name, which no land conflict shows.
+   **A ref started on another review ref.** Once the lower ref has landed
+   as a squash, start a new ref from `main` and cherry-pick only your own
+   commits onto it; do not merge `main` into the stacked ref or land it
+   with `--squash`. This server does not record what a squash holds (its
+   squash lands print `note: the server does not record what a squash
+   holds`), so a merge takes the `main` from before the lower ref as the
+   base, and a commit of yours that undoes part of the lower ref is lost
+   without a word ([CLI.md](CLI.md#landing-a-branch-as-one-changeset)).
+   `leep merge` and `leep land --squash` stop with exit 5 when they see
+   this, and print the commands; do not go on with `--against-old-base`.
+   They do not see it when the lower ref got more commits after yours
+   started on it, and the loss is then silent: copy your own commits
+   whenever the lower ref has been squashed.
 3. If you want GitHub's CI before landing, open a pull request
    from that branch into `main`
    (`gh pr create --head review/<area>-<desc> --base main`). The body uses
@@ -1726,8 +1739,12 @@ are made by `index-reviews`, not by a migration.
    marker and prints how many squashes and held ids it went through. The
    marker is what turns the feature on: until it is set, merges count no
    squash row and are the merges of before ADR 0129, at the same cost; after
-   it, a branch stacked on a squashed review ref merges against the ref's
-   tip. Running it again adds nothing and mends a row that does not decode
+   it, `leep merge` of a branch stacked on a squashed review ref merges
+   against the ref's tip. `leep land --squash` and the replay of a stack in
+   a land count no squash row either way; `leep land --squash` refuses such
+   a branch and says to merge `main` first (CLI.md, "A branch stacked on a
+   squashed branch"). Running it again adds nothing and mends a row that
+   does not decode
    or is out of order. Before going back to a version that does not write
    the rows, run `leep-server index-squash-holds --undo`, which takes the
    marker away, so that squashes stored by the older version cannot be

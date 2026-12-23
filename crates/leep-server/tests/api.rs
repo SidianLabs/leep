@@ -982,6 +982,19 @@ async fn log_diff_blame_merge_base() {
         .await
         .json();
     assert_eq!(mb.base, Some(a));
+    // Without `squashes=1` the answer is what it was: no squash fields.
+    let raw: serde_json::Value = c
+        .get(&format!("/v1/merge-base?a={d}&b={side}"))
+        .await
+        .json();
+    assert_eq!(raw, serde_json::json!({ "base": a }));
+    let mb: MergeBaseResponse = c
+        .get(&format!("/v1/merge-base?a={d}&b={side}&squashes=1"))
+        .await
+        .json();
+    assert_eq!(mb.base, Some(a));
+    assert_eq!(mb.bases, [a]);
+    assert_eq!((mb.squash, mb.squashes_counted), (None, Some(false)));
     assert_eq!(
         c.get(&format!("/v1/merge-base?a={d}")).await.status,
         StatusCode::BAD_REQUEST

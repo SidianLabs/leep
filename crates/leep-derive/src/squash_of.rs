@@ -51,6 +51,44 @@ impl Repo {
         Ok(row.and_then(|b| SquashOf::decode(&b).ok()))
     }
 
+    /// A squash in `a`'s or `b`'s history, above generation `floor`, whose
+    /// row holds `held`: what made `held` a common ancestor in
+    /// [`Repo::merge_bases`]. Reads `held`'s `squash-held-v1` row, then
+    /// costs one row read and up to two ancestry tests for each of at most
+    /// `most` squashes it names; `None` if none of them is one. The row is
+    /// in id order, so these are the first `most` by id, not the newest.
+    /// Only the squash named in `/v1/merge-base`'s answer (and so in `leep
+    /// land --squash`'s refusal) depends on which; the bases do not.
+    pub async fn squash_holding(
+        &self,
+        a: ChangesetId,
+        b: ChangesetId,
+        floor: u64,
+        held: ChangesetId,
+        most: usize,
+    ) -> Result<Option<ChangesetId>> {
+        let Some(row) = self.meta().get_derived(SQUASH_HELD_KIND, &held.0).await? else {
+            return Ok(None);
+        };
+        let Ok(row) = SquashHeld::decode(&row) else {
+            return Ok(None);
+        };
+        for squash in row.squashes.into_iter().take(most) {
+            // An entry whose squash row does not name `held` is stale.
+            match self.squash_of(squash).await? {
+                Some(of) if of.holds.contains(&held) => {}
+                _ => continue,
+            }
+            if self.generation(squash).await? <= floor {
+                continue;
+            }
+            if self.is_ancestor(squash, b).await? || self.is_ancestor(squash, a).await? {
+                return Ok(Some(squash));
+            }
+        }
+        Ok(None)
+    }
+
     /// The row `cs` gets as a squash of `tip`, or why the claim is refused
     /// (`Invalid`, a 400): `cs` has one parent P, the tree of `tip`, and P
     /// is an ancestor of `tip`.
