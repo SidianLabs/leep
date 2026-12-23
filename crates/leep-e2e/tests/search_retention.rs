@@ -73,6 +73,19 @@ fn land(addr: SocketAddr, parent: Option<ChangesetId>, path: &str, body: &str) -
     }
 }
 
+/// Create `name` at `id`, a ref log move that adds no new head.
+fn land_ref(addr: SocketAddr, id: ChangesetId, name: &str) {
+    let req = LandRequest {
+        changeset: id,
+        target_ref: name.into(),
+        create: Some(true),
+        land_id: None,
+    };
+    let (status, body) =
+        http(addr, "POST", "/v1/land", &serde_json::to_vec(&req).unwrap()).unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+}
+
 fn search(addr: SocketAddr, rev: &str, q: &str) -> SearchResponse {
     let (status, _, body) = http_get(addr, &format!("/v1/search/{rev}?q={q}"), None);
     assert_eq!(status, 200, "{body}");
@@ -87,6 +100,38 @@ fn metric(addr: SocketAddr, name: &str, labels: &[&str]) -> f64 {
         .filter(|l| l.starts_with(name) && labels.iter().all(|x| l.contains(x)))
         .filter_map(|l| l.rsplit_once(' ')?.1.parse::<f64>().ok())
         .sum()
+}
+
+/// The derived segment counters of the server whose metrics are at `m`,
+/// one line each, for a timeout to say which step did not happen: passes
+/// by outcome, filters expired by place, filter rounds ended early by
+/// reason, rows retired, live segments and errors.
+fn segment_counts(m: SocketAddr) -> String {
+    let (status, _, body) = http_get(m, "/metrics", None);
+    if status != 200 {
+        return format!("  (metrics answered {status})");
+    }
+    let lines: Vec<String> = body
+        .lines()
+        .filter(|l| {
+            [
+                "leep_derived_segment_passes_total",
+                "leep_derived_segment_filters_expired_total",
+                "leep_derived_segment_filter_rounds_aborted_total",
+                "leep_derived_segment_rows_retired_total",
+                "leep_derived_segments_live",
+                "leep_derived_segment_errors_total",
+            ]
+            .iter()
+            .any(|n| l.starts_with(n))
+        })
+        .map(|l| format!("  {l}"))
+        .collect();
+    if lines.is_empty() {
+        "  (none of them yet)".into()
+    } else {
+        lines.join("\n")
+    }
 }
 
 fn wait_for(what: &str, secs: u64, mut done: impl FnMut() -> bool, log: impl Fn() -> String) {
@@ -260,12 +305,29 @@ fn old_revisions_search_right_after_filters_expire() {
         );
         std::thread::sleep(Duration::from_millis(300));
     }
+    // A pass walks what retention keeps live again only when the ref log
+    // moves (or an hour on), and keeps the heads of every move inside the
+    // window as of that walk. The first walk after the last land may come
+    // while the early lands are still inside it, and with lands close
+    // together leave fewer than two filters dead until the ref log moves.
+    // So move it once every land has left the window (1 s, stamps of
+    // whole seconds, no allowance for skew), with a ref of its own at the
+    // head: the walk then keeps only the head.
+    std::thread::sleep(Duration::from_secs(3));
+    land_ref(indexer, tip.unwrap(), "after-the-window");
     let expired = |m: SocketAddr| metric(m, "leep_derived_segment_filters_expired_total", &[]);
     wait_for(
         "a derived segment pass removed dead directory filters",
         90,
         || expired(servers[0].1) + expired(servers[1].1) >= 2.0,
-        log,
+        || {
+            format!(
+                "indexer:\n{}\nquery server:\n{}\n{}",
+                segment_counts(servers[0].1),
+                segment_counts(servers[1].1),
+                log()
+            )
+        },
     );
     for addr in [indexer, query] {
         for (rev, q) in [
