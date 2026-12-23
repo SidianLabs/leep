@@ -25,7 +25,11 @@
   edits that `checkout --force` would overwrite. Where the file system
   ignores case, a command's own write to `A.txt` is not taken for an edit
   of `a.txt`. `land`'s local rebase of a conflicting stack is now one such
-  checked write, put back if it stops. The checks cost about 0.1 s per
+  checked write, put back if it stops. `sync` carrying edits, `merge`,
+  `cherry-pick`, `revert`, `stash apply`, `apply` and that rebase download
+  what they write in batches before writing, as a checkout does, instead
+  of one request per file. `leep apply` copies a file holding uncommitted
+  edits to `.leep/saved/` before writing over it. The checks cost about 0.1 s per
   100,000 files written (release build, 8-vCPU 2.6 GHz Xeon VM, ext4).
 - **Fixed.** An `init` or `clone` killed after making `.leep` but before
   writing any file gave no hint how to finish: `init` again said only
