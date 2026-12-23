@@ -680,7 +680,7 @@ fn session_ended_line(s: &SessionEntry, base: ChangesetId, landed: ChangesetId) 
     if !ending && s.landed_as != Some(landed) {
         return None;
     }
-    let key = &s.session;
+    let key = one_line(&s.session);
     Some(if s.origin == "inferred" {
         format!("Session {key} ends with this land; your next commit starts it again")
     } else {
@@ -990,7 +990,7 @@ fn needs_review_text(
                     let (state, why) = super::review::path_state(p);
                     // The server's names, escaped, so a name cannot break a
                     // row; the width is the escaped one.
-                    (state != "ok").then(|| (state, why, one_line(p.path.as_str())))
+                    (state != "ok").then(|| (state, one_line(&why), one_line(p.path.as_str())))
                 })
                 .collect()
         })
@@ -1005,7 +1005,7 @@ fn needs_review_text(
             let mut out = format!(
                 "{} needs review before it can land on {}:",
                 short(id),
-                st.target_ref
+                one_line(&st.target_ref)
             );
             for (state, why, path) in waiting {
                 out.push_str(&format!("\n  {state:<8} {path:<width$}  {why}"));

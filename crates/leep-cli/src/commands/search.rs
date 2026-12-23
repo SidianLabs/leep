@@ -62,7 +62,14 @@ impl SearchArgs {
 pub fn search_lines(resp: &SearchResponse) -> Vec<String> {
     resp.matches
         .iter()
-        .map(|m| format!("{}:{}:{}", m.path, m.line_number, m.line))
+        .map(|m| {
+            format!(
+                "{}:{}:{}",
+                crate::fmt::one_line(m.path.as_str()),
+                m.line_number,
+                crate::fmt::content_line(&m.line)
+            )
+        })
         .collect()
 }
 

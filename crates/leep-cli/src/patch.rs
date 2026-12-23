@@ -1967,6 +1967,27 @@ pub fn whole(hunks: &[Hunk]) -> (String, String) {
 mod tests {
     use super::*;
 
+    /// What `leep diff` writes for any path, `leep apply` reads back as
+    /// that path: quoted ones included.
+    #[test]
+    fn every_quoted_path_reads_back() {
+        for p in [
+            "plain.txt",
+            "x\u{202e}y.txt",
+            "\u{2066}a\u{2069}/\u{2028}b",
+            "tab\there",
+            "q\"uote\\",
+            "שלום\u{200f}/é 🙂",
+        ] {
+            let quoted = crate::fmt::quote_path("a/", p);
+            assert_eq!(
+                header_path(&quoted, "a/").unwrap().as_deref(),
+                Some(p),
+                "{quoted}"
+            );
+        }
+    }
+
     fn parse_t(text: &str) -> Result<Vec<FilePatch>> {
         parse(text, &mut Budget::default())
     }

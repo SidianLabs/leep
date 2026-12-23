@@ -2436,7 +2436,9 @@ fn classify_auth(status: StatusCode, resp: Response, has_token: bool) -> CliErro
         .ok()
         .and_then(|b| serde_json::from_str::<ErrorResponse>(&b).ok());
     let code = parsed.as_ref().and_then(|e| e.code.clone());
-    let said = parsed.map(|e| e.error).filter(|e| !e.is_empty());
+    let said = parsed
+        .map(|e| crate::fmt::server_text(&e.error))
+        .filter(|e| !e.is_empty());
     if status == StatusCode::FORBIDDEN {
         // The server's reason (no write access, or not a reviewer).
         return CliError::new(
@@ -2546,10 +2548,13 @@ fn classify(resp: Response, has_token: bool) -> CliError {
             if amb.truncated {
                 candidates.push("...".into());
             }
-            return CliError::new(ErrorKind::Ambiguous, format!("server: {}", amb.error))
-                .with_server_code(amb.code)
-                .with_candidates(candidates)
-                .with_hint("give more digits of the id; the candidates are listed above");
+            return CliError::new(
+                ErrorKind::Ambiguous,
+                format!("server: {}", crate::fmt::server_text(&amb.error)),
+            )
+            .with_server_code(amb.code)
+            .with_candidates(candidates)
+            .with_hint("give more digits of the id; the candidates are listed above");
         }
     }
     let mut parsed = serde_json::from_str::<ErrorResponse>(&body).ok();
@@ -2564,7 +2569,8 @@ fn classify(resp: Response, has_token: bool) -> CliError {
                 ErrorKind::Indexing,
                 format!(
                     "indexing: {} changesets behind ({})",
-                    info.behind, info.kind
+                    info.behind,
+                    crate::fmt::one_line(&info.kind)
                 ),
             )
             .with_retry_after_ms(info.retry_after_ms)
@@ -2572,9 +2578,12 @@ fn classify(resp: Response, has_token: bool) -> CliError {
             .with_hint("the server's index is catching up; run the command again later, or pass --stale-ok");
         }
     }
-    let msg = parsed
-        .map(|e| e.error)
-        .unwrap_or_else(|| body.trim().to_string());
+    // Made safe once here, for every command that shows it; a page that
+    // is not Leep's is also cut short.
+    let msg = match parsed {
+        Some(e) => crate::fmt::server_text(&e.error),
+        None => crate::fmt::foreign_page(body.trim()),
+    };
     let msg = if msg.is_empty() {
         format!("server returned {status}")
     } else {
@@ -3973,6 +3982,71 @@ mod tests {
         let asked = asked.lock().unwrap();
         assert!(asked[0].starts_with("get http://leep.test/"), "{asked:?}");
         assert!(asked[1].starts_with("connect leep.test:443"), "{asked:?}");
+    }
+
+    /// The server's text in an error cannot drive the terminal or start a
+    /// line that reads as leep's own: control characters are escaped, and
+    /// a page of several lines (a proxy's) is indented after its first.
+    /// Ordinary text in any language is unchanged.
+    #[test]
+    fn server_error_text_is_made_safe_where_it_arrives() {
+        let answer = |status: &str, kind: &str, body: &str| {
+            format!(
+                "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let json = serde_json::to_string(&ErrorResponse::new(
+            "bad ref \u{1b}[31mmain\u{1b}[0m\rleep: done \u{202e}é 名前 🙂",
+        ))
+        .unwrap();
+        let auth = serde_json::to_string(&ErrorResponse::new("no\nleep: logged in")).unwrap();
+        // A proxy's long page is cut; Leep's own text never is.
+        let page: String = (1..=40).map(|i| format!("<p>{i}</p>\n")).collect();
+        let lines: String = (1..=40).map(|i| format!("{i}\n")).collect();
+        let long = serde_json::to_string(&ErrorResponse::new(lines.trim_end())).unwrap();
+        let (url, _) = recording_stub(vec![
+            answer("400 Bad Request", "application/json", &json),
+            answer(
+                "409 Conflict",
+                "text/html",
+                "<html>\r\n<b>busy</b>\nleep: ok\u{7}\n",
+            ),
+            answer("403 Forbidden", "application/json", &auth),
+            answer("409 Conflict", "text/html", &page),
+            answer("409 Conflict", "application/json", &long),
+        ]);
+        let c = Client::new(&url);
+        let e = c.get_ref("main").unwrap_err();
+        assert_eq!(
+            e.message(),
+            "server: bad ref \\u{1b}[31mmain\\u{1b}[0m\\rleep: done \\u{202e}é 名前 🙂 \
+             (400 Bad Request)"
+        );
+        let e = c.get_ref("main").unwrap_err();
+        assert!(
+            e.message()
+                .starts_with("server: <html>\n  <b>busy</b>\n  leep: ok\\u{7} (409"),
+            "{}",
+            e.message()
+        );
+        let e = c.get_ref("main").unwrap_err();
+        assert!(
+            e.message().contains("no\n  leep: logged in"),
+            "{}",
+            e.message()
+        );
+        assert!(!e.message().contains("\nleep"), "{}", e.message());
+        let e = c.get_ref("main").unwrap_err();
+        assert!(
+            e.message().contains("  <p>20</p>\n  [20 more lines and ")
+                && !e.message().contains("<p>21</p>"),
+            "{}",
+            e.message()
+        );
+        let e = c.get_ref("main").unwrap_err();
+        assert!(e.message().contains("\n  40 (409"), "{}", e.message());
     }
 
     /// A client for `https://leep.test` whose HTTPS goes through a proxy

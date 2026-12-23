@@ -14,7 +14,7 @@ use leep_core::{ChangesetId, RefLogEntry};
 
 use super::{print_json, Remote};
 use crate::error::{CliError, ErrorKind, Result};
-use crate::fmt::{short, utc_time};
+use crate::fmt::{one_line, short, utc_time};
 
 /// Most entries one server request returns.
 const PAGE: usize = 1000;
@@ -50,9 +50,9 @@ fn entry_line(e: &RefLogEntry) -> String {
         "{}  {}  {}  {}  {}  {} -> {}",
         e.seq,
         utc_time(e.time),
-        e.actor.as_deref().unwrap_or("-"),
-        e.operation,
-        e.name,
+        one_line(e.actor.as_deref().unwrap_or("-")),
+        one_line(&e.operation),
+        one_line(&e.name),
         side(e.old),
         side(e.new),
     );
@@ -61,7 +61,7 @@ fn entry_line(e: &RefLogEntry) -> String {
     }
     if let Some(m) = &e.message {
         line.push_str("  ");
-        line.push_str(m);
+        line.push_str(&crate::fmt::prose_line(m));
     }
     line
 }

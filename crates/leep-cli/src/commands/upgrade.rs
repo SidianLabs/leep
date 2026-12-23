@@ -113,21 +113,11 @@ pub fn run(
         update_available: newer && picked.is_some(),
         installed: Vec::new(),
     };
-    let describe = |v: Version, s: Option<&str>| match s {
-        Some(s) => format!("{v} (source {s})"),
-        None => v.to_string(),
-    };
     let now = describe(current, current_source);
     let then = describe(latest, latest_source);
 
     let Some((target, artifact)) = picked else {
-        let have: Vec<&str> = manifest.targets.keys().map(String::as_str).collect();
-        let msg = format!(
-            "release {then} has no build for this machine ({} {}; it has {})",
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            have.join(", ")
-        );
+        let msg = no_build(&then, manifest.targets.keys());
         if args.check {
             return finish(json, &report, &format!("leep {now} is installed; {msg}."));
         }
@@ -161,10 +151,7 @@ pub fn run(
     };
     let url = release::resolve_url(&manifest_url, &artifact.url).map_err(CliError::user)?;
     if !json {
-        eprintln!(
-            "downloading {target} release {then} from {}",
-            leep_core::redact::url(&url)
-        );
+        eprintln!("{}", downloading(target, &then, &url));
     }
     let bytes = fetch.get(&url, artifact.size)?;
     // The file name only: a signed address keeps its signature in the query.
@@ -172,8 +159,12 @@ pub fn run(
     let name = path.rsplit('/').next().unwrap_or(path);
     release::verify(&bytes, &artifact.sha256, name)
         .map_err(|e| CliError::new(ErrorKind::Server, e))?;
-    let files = release::extract(&bytes)
-        .map_err(|e| CliError::new(ErrorKind::Server, format!("{name}: {e}")))?;
+    let files = release::extract(&bytes).map_err(|e| {
+        CliError::new(
+            ErrorKind::Server,
+            format!("{}: {e}", crate::fmt::one_line(name)),
+        )
+    })?;
     let done = release::install(&dir, &files, &runs).map_err(CliError::user)?;
     report.installed = done.iter().map(|p| p.display().to_string()).collect();
     report.update_available = false;
@@ -187,6 +178,33 @@ pub fn run(
     finish(json, &report, &line)
 }
 
+/// A version and the source it was built from, which a manifest names.
+fn describe(v: Version, source: Option<&str>) -> String {
+    match source {
+        Some(s) => format!("{v} (source {})", crate::fmt::one_line(s)),
+        None => v.to_string(),
+    }
+}
+
+/// The manifest's targets are its own words: shown, not obeyed.
+fn no_build<'a>(then: &str, targets: impl Iterator<Item = &'a String>) -> String {
+    let have: Vec<String> = targets.map(|t| crate::fmt::one_line(t)).collect();
+    format!(
+        "release {then} has no build for this machine ({} {}; it has {})",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        have.join(", ")
+    )
+}
+
+fn downloading(target: &str, then: &str, url: &str) -> String {
+    format!(
+        "downloading {} release {then} from {}",
+        crate::fmt::one_line(target),
+        crate::fmt::one_line(&leep_core::redact::url(url))
+    )
+}
+
 /// Whether the program at `path` runs here: `--version` exits 0. Catches a
 /// build for a newer C library or another CPU before it replaces anything.
 fn runs(path: &std::path::Path) -> std::result::Result<(), String> {
@@ -198,7 +216,10 @@ fn runs(path: &std::path::Path) -> std::result::Result<(), String> {
     if out.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        // What the downloaded binary wrote is shown, not obeyed by the terminal.
+        Err(crate::fmt::server_text(
+            String::from_utf8_lossy(&out.stderr).trim(),
+        ))
     }
 }
 
@@ -311,7 +332,8 @@ impl Fetcher {
 
     /// GET `url` whole; `size`, when known, caps and checks the length.
     fn get(&self, url: &str, size: Option<u64>) -> Result<Vec<u8>> {
-        let shown = leep_core::redact::url(url);
+        // The address comes from the manifest: shown, not obeyed.
+        let shown = crate::fmt::one_line(&leep_core::redact::url(url));
         let parsed = reqwest::Url::parse(url)
             .map_err(|e| CliError::user(format!("bad release URL {shown}: {e}")))?;
         let resp = self.follow(parsed).map_err(|e| {
@@ -368,6 +390,65 @@ impl Fetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the manifest names (its source, targets, the artifact's
+    /// address, file name and checksum) and what a downloaded binary
+    /// prints are shown plainly.
+    #[test]
+    fn a_manifests_text_is_shown_plainly() {
+        use crate::fmt::hostile::{assert_plain, TEXT};
+        let v = Version::current();
+        let then = describe(v, Some(TEXT));
+        let targets = [TEXT.to_string()];
+        let url = format!("https://releases.test/{TEXT}?sig=x");
+        let mut lines = vec![
+            then.clone(),
+            no_build(&then, targets.iter()),
+            downloading(TEXT, &then, &url),
+            release::verify(b"x", TEXT, TEXT).unwrap_err(),
+        ];
+        let bad = serde_json::json!({
+            "schema": release::SCHEMA, "version": "0.2.0",
+            "targets": {TEXT: {"url": "", "sha256": "0"}}
+        });
+        lines.push(release::Manifest::parse(bad.to_string().as_bytes()).unwrap_err());
+        let (server, _a) = site(vec![
+            "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+        ]);
+        let f = Fetcher::new(None, None).unwrap();
+        lines.push(
+            f.get(&format!("{server}/{TEXT}"), None)
+                .unwrap_err()
+                .to_string(),
+        );
+        assert_plain(&lines, lines.len() - 1);
+    }
+
+    /// A downloaded binary that fails says why on stderr; its lines are
+    /// shown escaped and indented.
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_binarys_output_is_shown_plainly() {
+        use crate::fmt::hostile::assert_plain;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("leep");
+        std::fs::write(&bin, "#!/bin/sh\nprintf 'one \\033[2J\\342\\200\\256 \\303\\251\\ntwo\\rthree\\n' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Another test thread forking while the file was open for writing
+        // can make it busy for a moment.
+        let mut said = runs(&bin).unwrap_err();
+        for _ in 0..20 {
+            if !said.contains("busy") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            said = runs(&bin).unwrap_err();
+        }
+        let lines: Vec<String> = said.split('\n').map(str::to_string).collect();
+        assert_plain(&lines, 0);
+        assert_eq!(lines, ["one \\u{1b}[2J\\u{202e} é", "  two\\rthree"]);
+    }
 
     /// Answers each request with the next of `answers` and says what it was
     /// sent.
