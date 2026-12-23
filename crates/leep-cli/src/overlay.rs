@@ -20,7 +20,8 @@ use crate::fmt::one_line;
 use crate::markers::{relabel, Labels};
 use crate::materialize::{case_renames, download, same_kind, stage, Expect, OwnWrites};
 use crate::materialize::{
-    check_not_in_the_way, clear_tmp, list_files, remove_file, tmp_dir, write_file, Stats,
+    check_not_in_the_way, clear_tmp, files_from, remove_file, target_files, tmp_dir, write_file,
+    Stats,
 };
 use crate::state::{
     ConflictSide, ConflictSides, FileState, MergeState, Overlaying, PickState, SideFile,
@@ -118,14 +119,14 @@ pub fn sides_of(c: &Conflict, labels: &Labels) -> ConflictSides {
 /// answer into a [`Plan`]. Nothing local changes. Conflicts are never
 /// resolved here: they become marker files, as in `land`.
 pub fn plan(ctx: &Ctx, change: ChangesetId, onto: ChangesetId, labels: &Labels) -> Result<Plan> {
-    let base_files = list_files(ctx, &onto)?;
+    let base_files = target_files(ctx, &onto)?;
     let resp = ctx.client.rebase(&RebaseRequest {
         changeset: change,
         onto,
     })?;
     match resp {
         RebaseResponse::Rebased { id } => {
-            let want = list_files(ctx, &id)?
+            let want = files_from(ctx, &onto, &base_files, &id)?
                 .into_iter()
                 .map(|(p, f)| (p, Want::from_info(&f)))
                 .collect();
@@ -1294,7 +1295,7 @@ pub fn rebase_stack(
 /// `merge`, `rebase`, `cherry-pick` and `revert` use it instead of
 /// `materialize`, which keeps the files it already wrote.
 pub fn move_to(ctx: &mut Ctx, id: ChangesetId) -> Result<Stats> {
-    let base_files = list_files(ctx, &id)?;
+    let base_files = target_files(ctx, &id)?;
     let want = base_files
         .iter()
         .map(|(p, f)| (p.clone(), Want::from_info(f)))
