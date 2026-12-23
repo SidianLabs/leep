@@ -2224,7 +2224,19 @@ impl Repo {
             return Ok(false);
         };
         if !(o == head || self.is_ancestor(o, head).await?) {
-            return Ok(false);
+            // A copy that changes nothing, of a changeset `head` holds as a
+            // server copy: the duplicate an older client sends after its
+            // `sync` replayed a commit that had landed. Never one that
+            // changes files: on the strength of its origin alone, that
+            // could drop content. An unanswerable scan replays.
+            if !cs.changes.is_empty() {
+                return Ok(false);
+            }
+            return match self.landed_copy(o, head, origins).await {
+                Ok(found) => Ok(found.is_some()),
+                Err(Error::Invalid(_) | Error::Encoding(_)) => Ok(false),
+                Err(e) => Err(e),
+            };
         }
         // A copy that changes nothing duplicates what `head` has.
         if cs.changes.is_empty() {
@@ -2540,7 +2552,12 @@ impl Repo {
         }
 
         let started = Instant::now();
-        if let Some(map) = fast {
+        // A server copy that changes nothing may duplicate a change the head
+        // has through a copy of its origin; only the slow path checks that.
+        let empty_copy = members
+            .iter()
+            .any(|c| c.changes.is_empty() && c.extra.contains_key(EXTRA_REBASED_FROM));
+        if let Some(map) = fast.filter(|_| !empty_copy) {
             let base = fork.filter(|_| trunk);
             if let Some(pairs) = self
                 .replay_fast(&stack, &members, base, head, map, deadline)

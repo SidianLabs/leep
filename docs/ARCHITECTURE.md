@@ -1048,7 +1048,13 @@ had its origin is the change applied again on purpose, a cherry-pick after
 a revert, and lands or conflicts. A copy onto a parent that lacked it is
 skipped even when the head has reverted the origin since, as git skips it;
 the server cannot tell it from `leep rebase main` bringing along someone
-else's change that the head reverted. When a
+else's change that the head reverted. A member that changes nothing and
+whose origin is in the head only as a server copy (an older client's sync
+replayed a commit that had already landed, and its next land sends the
+empty copy) is skipped too; one that changes files never is on the
+strength of its origin alone. A stack holding such an empty copy skips the
+fast path, which would copy it. An empty cherry-pick of a change the head
+already has is skipped the same way, which loses nothing. When a
 member clashes with the head on its own but the stack merges as a whole, the
 land lands an empty copy of `cs` if the head already has everything the stack
 ends with, and otherwise answers the stack's change as a conflict with no

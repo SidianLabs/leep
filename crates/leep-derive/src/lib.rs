@@ -90,6 +90,8 @@ mod deep_blame_tests;
 #[cfg(test)]
 mod derive_walk_tests;
 #[cfg(test)]
+mod empty_copy_tests;
+#[cfg(test)]
 mod events_tests;
 #[cfg(test)]
 mod fault_tests;

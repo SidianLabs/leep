@@ -1418,7 +1418,10 @@ skips a patch already upstream, and lands what the branch lacked (`main`'s
 changesets) as their own copies: `leep land` says ORIGINAL `was already on
 REF ... so it did not land again`. A cherry-pick made on a base that had
 its original (bringing back a change reverted since) is not skipped: it
-lands or conflicts like any change. When a changeset of the stack still
+lands or conflicts like any change. A copy that changes nothing, of a
+changeset whose own copy is already on the ref (what an older `leep sync`
+made of a commit that had landed), is skipped too; so is a cherry-pick
+that comes out empty because the ref already has its change. When a changeset of the stack still
 clashes with the head on its own while the stack merges as a whole,
 `leep land` exits 5 with `Cannot land your stack one changeset at a time`
 (`--json`: `"whole_stack": true`), puts the working copy on the head with
