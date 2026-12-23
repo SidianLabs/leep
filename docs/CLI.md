@@ -306,8 +306,12 @@ request, so a mistyped address receives them. Afterwards it says when
 `.leep/config.json` or the agent environment keeps a token, which later
 commands then send to the new address, and when linked workspaces (`leep
 workspace list`) still name the old address (`workspaces_left` in
-`--json`): run it in each. What the address answers is shown without
-control characters and without the credentials that were sent. `leep
+`--json`): run it in each. Nothing the probed address chooses is shown
+or kept: a failure is told in Leep's own words (the HTTP status, no
+answer, the host of a redirect elsewhere, or "did not answer as a Leep
+server with this base"), never with the answer's text, and its version
+and features headers are not read, so they reach neither the version
+note nor `version-check.json`. `leep
 config server` prints the recorded address; `--global` and `--unset` are
 refused.
 

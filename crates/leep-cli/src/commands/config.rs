@@ -290,11 +290,12 @@ fn is_zero(n: &usize) -> bool {
 /// `.leep/config.json` or the agent environment's token file, both of which
 /// were for the old address; each stays where it is, and the command says
 /// it now goes to the new address. `LEEP_EXTRA_HEADERS` go with the probe,
-/// as with every request (ADR 0136). Holds the working copy lock
+/// as with every request (ADR 0136). Nothing the address chooses is shown
+/// or kept (`Client::probe_changeset`). Holds the working copy lock
 /// (`wc_lock::mode`), so no command here runs between the check and the
 /// write.
 fn run_server(args: &ConfigArgs, flag: Option<&str>, json: bool) -> Result<i32> {
-    use crate::server_match::{checked_url, scrubbed, shown};
+    use crate::server_match::{checked_url, shown};
     if args.global {
         return Err(
             CliError::user("the server is a setting of a working copy, not of the user")
@@ -338,25 +339,13 @@ fn run_server(args: &ConfigArgs, flag: Option<&str>, json: bool) -> Result<i32> 
     let token = set(flag.map(str::to_string))
         .or_else(|| set(std::env::var("LEEP_TOKEN").ok()))
         .or_else(|| super::auth::stored_token(&new));
-    // What went out as a credential, so the server's answer cannot show it.
-    let mut secrets: Vec<String> = token.iter().cloned().collect();
-    if let Ok(text) = std::env::var(crate::client::EXTRA_HEADERS_ENV) {
-        if let Ok(headers) = crate::client::parse_extra_headers(&text) {
-            secrets.extend(
-                headers
-                    .values()
-                    .filter_map(|v| v.to_str().ok().map(str::to_string)),
-            );
-        }
-    }
-    let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let not_confirmed = |why: String| {
         CliError::user(format!(
             "could not confirm that {} holds this working copy's base {}: {}; it still \
              points at {}",
             shown(&new),
             crate::fmt::short(base),
-            scrubbed(&why, &secrets),
+            why,
             shown(&old)
         ))
         .with_hint(
@@ -365,14 +354,11 @@ fn run_server(args: &ConfigArgs, flag: Option<&str>, json: bool) -> Result<i32> 
         )
     };
     let client = crate::client::Client::with_token(&new, token.as_deref());
-    let info = client
-        .get_changeset(&base)
-        .map_err(|e| not_confirmed(e.to_string()))?;
+    let info = client.probe_changeset(&base).map_err(not_confirmed)?;
     if info.id != base || info.changeset.id() != base {
-        return Err(not_confirmed(format!(
-            "it answered with changeset {} instead",
-            crate::fmt::short(info.changeset.id())
-        )));
+        return Err(not_confirmed(
+            "it did not answer as a Leep server with this base".into(),
+        ));
     }
     let mut wc = wc;
     wc.config.server = new.clone();

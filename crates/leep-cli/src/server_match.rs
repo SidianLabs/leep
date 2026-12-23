@@ -280,21 +280,6 @@ pub fn workspace_refusal(recorded: &str, flag: &str) -> CliError {
     )
 }
 
-/// `text` from a server answer, fit to print: control characters (a
-/// hostile server's terminal escapes) dropped, and every value in
-/// `secrets`, which went out as credentials, masked, so a server cannot
-/// have one echoed to the screen or a log.
-pub fn scrubbed(text: &str, secrets: &[&str]) -> String {
-    let mut out: String = text
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    for s in secrets.iter().map(|s| s.trim()).filter(|s| s.len() >= 4) {
-        out = out.replace(s, "[redacted]");
-    }
-    out
-}
-
 /// The one warning of a command that only reads, on stderr so a script's
 /// output stays the same.
 pub fn warn(recorded: &str, used: &str) {
@@ -309,16 +294,6 @@ pub fn warn(recorded: &str, used: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn scrubbed_drops_control_characters_and_masks_what_was_sent() {
-        let got = scrubbed(
-            "\u{1b}[2Jbad\u{7} answer: tok-123456 and gate-abc",
-            &["tok-123456", "gate-abc", " "],
-        );
-        assert_eq!(got, " [2Jbad  answer: [redacted] and [redacted]");
-        assert!(!got.chars().any(char::is_control));
-    }
 
     #[test]
     fn the_same_server_written_differently_matches() {

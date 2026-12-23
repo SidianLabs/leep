@@ -80,9 +80,14 @@ Commit 1 (this change):
   `config.json` or the agent environment's token file, both meant for the
   old address. When either keeps a token, a note says later commands will
   send it to the new address. `LEEP_EXTRA_HEADERS` go with the probe, as
-  with every request, so a mistyped address receives them. What the
-  address answers is shown without control characters and with every
-  value sent as a credential masked. Linked workspaces keep the old
+  with every request, so a mistyped address receives them. Nothing the
+  address chooses is shown or kept (`Client::probe_changeset`): a failure
+  is described in the client's own words (the HTTP status, no answer, the
+  host of a redirect elsewhere, or not a Leep answer for this base),
+  never with the answer's text, which could echo a credential in a form
+  no masking catches; and the answer's version and features headers are
+  not read, so nothing from them reaches the version note or
+  `version-check.json`. Linked workspaces keep the old
   address, and the command says how many. `--global` and `--unset` are
   refused.
 - **`whoami`** shows the recorded server and whether `LEEP_SERVER`

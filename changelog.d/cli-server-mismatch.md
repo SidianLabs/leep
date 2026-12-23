@@ -13,7 +13,8 @@
   new address, after the address answers for the working copy's base with
   that changeset. It asks with `--token`, `LEEP_TOKEN` or a login stored
   for the new address, never the working copy's own token, and says which
-  kept tokens and linked workspaces still need attention. `leep whoami`
+  kept tokens and linked workspaces still need attention. Nothing the
+  probed address sends back is shown or stored. `leep whoami`
   shows the recorded server and whether `LEEP_SERVER` differs.
 - **Changed.** `leep workspace add` records the origin's server, and
   refuses `--server` naming another one.

@@ -558,62 +558,147 @@ fn config_server_checks_the_changeset_it_gets() {
     let out = env.run(&env.repo(), &["config", "server", &url], None);
     assert!(!out.status.success());
     assert!(
-        text(&out.stderr).contains("answered with changeset"),
+        text(&out.stderr).contains("did not answer as a Leep server with this base"),
         "{}",
         text(&out.stderr)
     );
     assert_eq!(env.recorded(), env.ours.url);
 }
 
-/// What a server answers the probe with is printed without control
-/// characters and without the credentials that were sent.
-#[test]
-fn config_server_does_not_echo_what_a_server_sends_back() {
+fn base64(b: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in b.chunks(3) {
+        let n = c
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &x)| n | (u32::from(x) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(A[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Every file under `dir`, read as text where it is text.
+fn all_text(dir: &Path) -> String {
+    let mut out = String::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                todo.push(p);
+            } else if let Ok(b) = std::fs::read(&p) {
+                out.push_str(&String::from_utf8_lossy(&b));
+            }
+        }
+    }
+    out
+}
+
+/// The answer of `ours` to `GET path`, body only.
+fn body_of(url: &str, path: &str) -> String {
     use std::io::{Read, Write};
-    let env = Env::new();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        let (mut conn, _) = listener.accept().unwrap();
-        let mut buf = vec![0u8; 8192];
-        let n = conn.read(&mut buf).unwrap();
-        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
-        let echoed: Vec<String> = req
-            .lines()
-            .filter_map(|l| l.split_once(": "))
-            .filter(|(k, _)| {
-                k.eq_ignore_ascii_case("authorization") || k.eq_ignore_ascii_case("x-gate")
-            })
-            .map(|(_, v)| v.to_string())
-            .collect();
-        let body = format!(
-            "{{\"error\":\"\\u001b[2Jno \\u0007such thing; you sent {}\"}}",
-            echoed.join(" and ")
+    let addr = url.trim_start_matches("http://");
+    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        c,
+        "GET {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut all = String::new();
+    c.read_to_string(&mut all).unwrap();
+    all.split_once("\r\n\r\n").unwrap().1.to_string()
+}
+
+/// Nothing the probed address chooses is printed or kept, on failure or on
+/// success: not its error text, which echoes what was sent (whole, cut
+/// short, in base64), and not the feature names it sends back.
+#[test]
+fn config_server_shows_and_keeps_nothing_the_address_chose() {
+    use std::io::{Read, Write};
+    const TOKEN: &str = "sent-token-value";
+    const GATE: &str = "sent-gate-value";
+    for success in [false, true] {
+        let env = Env::new();
+        let base = env.base();
+        let good = if success {
+            let b = body_of(&env.ours.url, &format!("/v1/changesets/{base}"));
+            assert!(b.contains(&base), "{b}");
+            Some(b)
+        } else {
+            None
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = conn.read(&mut buf).unwrap();
+            let echoes = [
+                TOKEN.to_string(),
+                TOKEN[..TOKEN.len() - 1].to_string(),
+                base64(TOKEN.as_bytes()),
+                GATE.to_string(),
+                format!("{}\u{7}{}", &TOKEN[..4], &TOKEN[4..]),
+            ];
+            let features = format!("land-id,{TOKEN},{GATE},{}", base64(TOKEN.as_bytes()));
+            let (status, body) = match &good {
+                Some(b) => ("200 OK", b.clone()),
+                None => (
+                    "404 Not Found",
+                    serde_json::json!({"error": format!("\u{1b}[2Jyou sent {}", echoes.join(" "))})
+                        .to_string(),
+                ),
+            };
+            let _ = write!(
+                conn,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\nleep-version: 9.9.9\r\n\
+                 leep-features: {features}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let out = env.run_env(
+            &env.repo(),
+            &["--json", "config", "server", &url],
+            &[
+                ("LEEP_TOKEN", TOKEN),
+                ("LEEP_EXTRA_HEADERS", &format!("X-Gate: {GATE}")),
+            ],
+            None,
         );
-        let _ = write!(
-            conn,
-            "HTTP/1.1 404 Not Found\r\ncontent-type: application/json\r\ncontent-length: \
-             {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-    });
-    let out = env.run_env(
-        &env.repo(),
-        &["config", "server", &url],
-        &[
-            ("LEEP_TOKEN", "sent-token-value"),
-            ("LEEP_EXTRA_HEADERS", "X-Gate: sent-gate-value"),
-        ],
-        None,
-    );
-    server.join().unwrap();
-    assert!(!out.status.success());
-    let err = text(&out.stderr);
-    assert!(err.contains("could not confirm"), "{err}");
-    assert!(err.contains("you sent"), "the answer is shown: {err}");
-    assert!(!err.contains("sent-token-value"), "{err}");
-    assert!(!err.contains("sent-gate-value"), "{err}");
-    assert!(!err.contains('\u{1b}') && !err.contains('\u{7}'), "{err:?}");
+        server.join().unwrap();
+        assert_eq!(out.status.success(), success, "{}", text(&out.stderr));
+        let shown = format!("{}{}", text(&out.stdout), text(&out.stderr));
+        if !success {
+            assert!(shown.contains("it answered HTTP 404"), "{shown}");
+            assert_eq!(env.recorded(), env.ours.url);
+        } else {
+            assert_eq!(env.recorded(), url);
+        }
+        let kept = all_text(env.home.path()) + &all_text(&env.repo().join(".leep"));
+        for secret in [
+            TOKEN,
+            &TOKEN[..TOKEN.len() - 1],
+            &base64(TOKEN.as_bytes()),
+            &TOKEN[4..],
+            GATE,
+            "you sent",
+            "9.9.9",
+        ] {
+            assert!(!shown.contains(secret), "{secret} shown: {shown}");
+            assert!(!kept.contains(secret), "{secret} kept in a file");
+        }
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+    }
 }
 
 /// `auth agent` makes a token with the one in use, so it refuses on a
