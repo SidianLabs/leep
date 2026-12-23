@@ -189,6 +189,88 @@ fn a_slow_server_still_takes_the_batch() {
     assert_eq!(wc.uploaded().into_iter().collect::<HashSet<_>>(), small);
 }
 
+/// Write `n` files of `size` bytes with distinct contents.
+fn write_sized(wc: &Wc, n: usize, size: usize) {
+    std::fs::create_dir_all(wc.dir.path().join("big")).unwrap();
+    for i in 0..n {
+        let mut body = format!("file {i}\n").into_bytes();
+        body.resize(size, b'x');
+        std::fs::write(wc.dir.path().join(format!("big/f{i}.txt")), body).unwrap();
+    }
+}
+
+/// Batch timeouts divided by this, so a slow link takes seconds, not
+/// minutes: a batch of 4,096 files of 200 bytes gets about 0.75 s.
+const SCALE: (&str, &str) = ("LEEP_UPLOAD_BATCH_TIMEOUT_SCALE", "50");
+
+const TIMED_OUT: &str = "a batch of blobs timed out";
+
+/// An uplink too slow for four batches at once but fast enough for one:
+/// the batches that time out are sent again one at a time, and the commit
+/// finishes with every blob stored once in a batch.
+#[test]
+fn a_slow_uplink_narrows_to_one_batch_and_finishes() {
+    let wc = Wc::new(true);
+    // About 237 KiB a batch: alone 0.4 s, four sharing it 1.6 s, against
+    // 0.75 s each.
+    wc.mock.data.lock().unwrap().upload_link = Some(600 * 1024);
+    write_sized(&wc, 4 * leep_core::api::MAX_BLOB_UPLOAD_BATCH, 200);
+    let err = ok(&wc.run(&["commit", "-m", "x"], &[SCALE]));
+    assert!(
+        err.contains(&format!(
+            "{TIMED_OUT} (a slow link?); sending one batch at a time"
+        )),
+        "{err}"
+    );
+    assert_eq!(err.matches(TIMED_OUT).count(), 1, "one step down: {err}");
+    let d = wc.mock.data.lock().unwrap();
+    assert!(d.puts.is_empty(), "{} PUTs", d.puts.len());
+    let stored: HashSet<Hash> = d.blobs.keys().copied().collect();
+    assert!(stored.len() >= 4 * leep_core::api::MAX_BLOB_UPLOAD_BATCH);
+}
+
+/// An uplink too slow even for one batch: after one batch at a time also
+/// times out, the rest go with a PUT each (whose time is not scaled), and
+/// the commit still finishes.
+#[test]
+fn an_uplink_too_slow_for_one_batch_falls_back_to_single_puts() {
+    let wc = Wc::new(true);
+    // A batch alone takes 1.6 s against 0.75 s.
+    wc.mock.data.lock().unwrap().upload_link = Some(150 * 1024);
+    write_sized(&wc, 4 * leep_core::api::MAX_BLOB_UPLOAD_BATCH, 200);
+    let err = ok(&wc.run(&["commit", "-m", "x"], &[SCALE]));
+    assert!(err.contains("sending one batch at a time"), "{err}");
+    assert!(
+        err.contains(&format!(
+            "{TIMED_OUT} (a slow link?); sending the rest one at a time"
+        )),
+        "{err}"
+    );
+    assert!(
+        !err.contains("smaller batches"),
+        "a 237 KiB batch skips that step: {err}"
+    );
+    let d = wc.mock.data.lock().unwrap();
+    assert!(!d.puts.is_empty());
+    assert!(d.blobs.len() >= 4 * leep_core::api::MAX_BLOB_UPLOAD_BATCH);
+}
+
+/// A server that answers a batch with fewer blobs stored than were sent
+/// fails the commit rather than leaving it to the create to find out.
+#[test]
+fn a_short_stored_count_fails_the_commit() {
+    let wc = Wc::new(true);
+    wc.mock.data.lock().unwrap().upload_short = true;
+    wc.write_small(20);
+    let out = wc.commit();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("the server stored 19 of the 20 blobs of a batch"),
+        "{err}"
+    );
+}
+
 /// A one-file commit sends what it did before: one PUT, and no extra
 /// request to learn the server's features.
 #[test]

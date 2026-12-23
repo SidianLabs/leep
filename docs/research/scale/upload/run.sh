@@ -7,8 +7,7 @@
 # idle again. One JSON line per measurement goes to $WORK/results.jsonl.
 #
 # BEFORE and AFTER are directories holding `leep` and `leep-server`; SCALE is
-# a `leep-scale` binary (crates/leep-soak, review ref
-# review/test-scale-checkout-and-branches until that lands).
+# a `leep-scale` binary (crates/leep-soak).
 #
 # Never point it at a shared server: it is a load test.
 set -euo pipefail
@@ -22,7 +21,7 @@ RUNS=${RUNS:-3}
 DELAY_MS=${DELAY_MS:-25}
 PORT=${PORT:-7831}
 NETS=${NETS:-local lat}
-unset LEEP_TOKEN LEEP_SERVER LEEP_URL
+unset LEEP_TOKEN LEEP_SERVER LEEP_URL LEEP_EXTRA_HEADERS
 export NO_COLOR=1
 
 [[ -d $WORK && -z $(ls -A "$WORK") ]] || { echo "WORK must be an empty directory" >&2; exit 2; }

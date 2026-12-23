@@ -3687,6 +3687,83 @@ mod tests {
         let _ = t;
     }
 
+    /// Stores the first `keep` items of each `put_many` and then fails, as
+    /// a backend writing a batch item by item that fails part way; once
+    /// `failing` is cleared it stores as the memory store under it does.
+    struct PartWay {
+        inner: MemoryBlobStore,
+        keep: usize,
+        failing: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for PartWay {
+        async fn put_with_hash(&self, hash: Hash, data: Bytes) -> Result<()> {
+            self.inner.put_with_hash(hash, data).await
+        }
+
+        async fn put_many(&self, items: Vec<(Hash, Bytes)>) -> Result<Vec<Hash>> {
+            if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+                for (h, d) in items.into_iter().take(self.keep) {
+                    self.inner.put_with_hash(h, d).await?;
+                }
+                return Err(Error::Storage("the disk went away part way".into()));
+            }
+            self.inner.put_many(items).await
+        }
+
+        async fn get(&self, hash: &Hash) -> Result<Option<Bytes>> {
+            self.inner.get(hash).await
+        }
+
+        async fn list_page(&self, after: Option<Hash>, limit: usize) -> Result<Vec<BlobMeta>> {
+            self.inner.list_page(after, limit).await
+        }
+
+        async fn delete(&self, hash: &Hash) -> Result<()> {
+            self.inner.delete(hash).await
+        }
+    }
+
+    /// A batch the store fails part way is an error, with what it wrote
+    /// stored but not claimed: claims are written after every blob is.
+    /// That is safe because the client got no success and sends the batch
+    /// again, which stores and claims every blob (ADR 0134).
+    #[tokio::test]
+    async fn a_batch_failed_part_way_is_claimed_when_sent_again() {
+        let blobs = Arc::new(PartWay {
+            inner: MemoryBlobStore::new(),
+            keep: 2,
+            failing: true.into(),
+        });
+        let r = Repo::new(blobs.clone(), Arc::new(MemoryMetaStore::new()));
+        let items: Vec<(Hash, Bytes)> = (0..5)
+            .map(|i| {
+                let d = Bytes::from(format!("part way {i}"));
+                (Hash::of_blob(&d), d)
+            })
+            .collect();
+        let e = r.put_blob_batch(items.clone()).await.unwrap_err();
+        assert!(matches!(e, Error::Storage(_)), "{e}");
+        let mut stored = 0;
+        for (h, _) in &items {
+            stored += usize::from(blobs.inner.contains(h).await.unwrap());
+            assert!(
+                claim_at(&r, h).await.is_none(),
+                "{h} claimed by a failed batch"
+            );
+        }
+        assert_eq!(stored, 2, "written part way, so stored");
+        blobs
+            .failing
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(r.put_blob_batch(items.clone()).await.unwrap(), 5);
+        for (h, _) in &items {
+            assert!(blobs.inner.contains(h).await.unwrap());
+            assert!(claim_at(&r, h).await.is_some(), "{h} not claimed");
+        }
+    }
+
     /// One blob that does not hash to its hash refuses the whole batch
     /// before anything is written or claimed.
     #[tokio::test]

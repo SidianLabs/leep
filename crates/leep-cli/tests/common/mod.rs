@@ -146,6 +146,13 @@ pub struct Data {
     pub upload_refuse: Option<u16>,
     /// Hold every batch upload this long before answering.
     pub upload_delay: Option<std::time::Duration>,
+    /// Take batch bodies at most this many bytes a second, all batches in
+    /// flight sharing it, as a slow uplink does.
+    pub upload_link: Option<u64>,
+    /// When the shared link is next free.
+    pub link_free: Option<std::time::Instant>,
+    /// Answer a batch with a stored count one short.
+    pub upload_short: bool,
     /// The hashes of every batch upload received, refused ones included.
     pub uploads: Vec<Vec<Hash>>,
     /// `GET /v1/ready` requests answered.
@@ -1976,7 +1983,7 @@ async fn blob_batch(
 async fn blob_upload(
     State(s): State<Shared>,
     headers: axum::http::HeaderMap,
-    body: Bytes,
+    body: axum::body::Body,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     // The real server refuses any other type before it reads the body.
@@ -1986,6 +1993,15 @@ async fn blob_upload(
     {
         return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "wrong content type").into_response();
     }
+    let link = s.lock().unwrap().upload_link;
+    let body = match link {
+        None => axum::body::to_bytes(body, usize::MAX).await.ok(),
+        Some(rate) => read_over_link(&s, body, rate).await,
+    };
+    // A client that gave up closed the connection part way.
+    let Some(body) = body else {
+        return err(StatusCode::BAD_REQUEST, "body cut short").into_response();
+    };
     let delay = s.lock().unwrap().upload_delay;
     if let Some(t) = delay {
         tokio::time::sleep(t).await;
@@ -2009,7 +2025,36 @@ async fn blob_upload(
         d.blobs.insert(*h, data.to_vec());
     }
     Json(BlobUploadResponse {
-        stored: items.len() as u32,
+        stored: items.len() as u32 - u32::from(d.upload_short),
     })
     .into_response()
+}
+
+/// `body`, read in 4 KiB steps over a link of `rate` bytes a second that
+/// every batch in flight shares: each step waits until the link is free.
+async fn read_over_link(s: &Shared, mut body: axum::body::Body, rate: u64) -> Option<Bytes> {
+    use axum::body::HttpBody;
+    use std::time::{Duration, Instant};
+    let mut out = Vec::new();
+    while let Some(frame) =
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
+    {
+        let Ok(data) = frame.ok()?.into_data() else {
+            continue;
+        };
+        for step in data.chunks(4096) {
+            let until = {
+                let mut d = s.lock().unwrap();
+                let start = d
+                    .link_free
+                    .map_or(Instant::now(), |t| t.max(Instant::now()));
+                let free = start + Duration::from_secs_f64(step.len() as f64 / rate as f64);
+                d.link_free = Some(free);
+                free
+            };
+            tokio::time::sleep_until(until.into()).await;
+            out.extend_from_slice(step);
+        }
+    }
+    Some(Bytes::from(out))
 }

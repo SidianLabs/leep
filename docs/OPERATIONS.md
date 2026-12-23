@@ -575,6 +575,13 @@ while they are hashed and stored, so the budget bounds that memory whatever the
 number of clients. Requests without a valid token are refused before they hold
 anything.
 
+A batch of blobs (`POST /v1/blobs/upload`, ADR 0134) is capped at the smaller of
+8 MiB and `--max-blob-bytes`. Clients fill batches up to 8 MiB, so with
+`--max-blob-bytes` under 8 MiB the first batch larger than it is a `413`: the
+client says so once and sends the rest of that command's blobs one `PUT` each.
+Commits whose new small files fit under the cap still batch; larger ones lose
+batching on such a server.
+
 - Memory: plan for `--cache-bytes` plus `--derive-cache-bytes` plus
   `--max-inflight-bytes` plus a few hundred MB, and set the budget to fit the
   container. [Memory per process](#memory-per-process) has the parts. With 1 GiB of budget, four maximum-size uploads run at once; real
@@ -2424,7 +2431,7 @@ in brackets shows each part.
 | Derived-data caches (`leep_derive_cache_bytes`) | `--derive-cache-bytes` | 468 MiB |
 | Ancestry and skiplist caches (`ancestry`, `new-skiplists`) | entries, scaled with `--derive-cache-bytes` | about 117 MB and 26 MB |
 | Origins of unstored trees (ADR 0069) | entries, scaled the same way | a few MB |
-| Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes` | 256 MiB |
+| Blob cache (`leep_blob_cache_bytes`) | `--cache-bytes`, which bounds what it keeps alive: it holds copies, never slices of a batch upload's body (ADR 0134) | 256 MiB |
 | Decoded pack objects (`leep_pack_cache_bytes`) | fixed | 64 MiB |
 | Land fast path (ADR 0066), per ref this process leads | 4096 tips, 2^20 paths and directories | small unless a ref writes many distinct paths |
 | Repack's base objects | while a repack runs | up to 256 MiB |

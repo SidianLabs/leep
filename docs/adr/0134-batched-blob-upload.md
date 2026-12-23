@@ -62,10 +62,17 @@ an answer, an error, a cut body (400, nothing stored), a body idle past
 `--body-idle-timeout`, a request past `--request-timeout`, or the client
 going away, which drops the request's future. So a cancelled upload
 always gives its budget back. If it is cancelled before `put_blob_batch`
-starts writing, nothing is stored. If it is cancelled after that, some
-blobs may be stored and claimed without an answer; they are unreferenced
-uploads, which GC reclaims after its grace window, as for a PUT whose
-answer was lost.
+starts writing, nothing is stored. The claims are written in one batch
+after every blob is written, so a batch cancelled while writing, or one
+the store fails part way, may leave blobs stored and *not* claimed. That
+is safe: the client got no success, so it sends the batch again, which
+stores what is missing (storing a blob twice is a no-op) and claims every
+blob; until then, an unclaimed blob that GC condemns is simply missing,
+and the next upload sends it again
+(`gc::tests::a_batch_failed_part_way_is_claimed_when_sent_again`). A
+batch cancelled after its claims are written leaves its blobs stored and
+claimed without an answer: unreferenced uploads, which GC reclaims after
+its grace window, as for a PUT whose answer was lost.
 
 ### 4. The client
 Every command that uploads new files (`commit`, `amend`, `stash` and the
@@ -81,12 +88,23 @@ Blobs up to 1 MiB go in batches of at most 1024 blobs and 8 MiB framed,
 four batches in flight; larger blobs, and everything for an older server,
 go as single PUTs. Each batch has a timeout of 30 s plus its size at
 32 KiB/s, at most 300 s (the per-blob download rule): a full batch has
-286 s, so with four in flight the slowest uplink a full-size commit
-finishes on is about 4 x 8 MiB / 286 s, 115 KiB/s (under 1 Mbit/s). A
-`429` narrows how many batches are in flight, as for PUTs; a dropped
-connection or a 503 with `Retry-After` resends the batch, which is safe
-because storing a blob twice is a no-op. Any other failure, 5xx
-included, fails the command, as a failed PUT does.
+286 s, so four full batches in flight time out on an uplink under about
+4 x 8 MiB / 286 s, 115 KiB/s (under 1 Mbit/s), where single PUTs of small
+files finished. A batch that times out therefore does not end the
+command: the upload goes a step down and sends that batch again (safe,
+since storing a blob twice is a no-op). The steps are four batches in
+flight, then one, then one of at most 1 MiB, then a PUT per blob for the
+rest, which finishes wherever single uploads did; a step that would send
+the same batch the same way is skipped, and only a batch sent at the
+current step moves it, so a burst of timeouts on one link is one step.
+The client says so once per step ("a batch of blobs timed out (a slow
+link?); sending one batch at a time"). Each step down costs the timeout
+of the batch that failed, up to 286 s at the first.
+
+A `429` narrows how many batches are in flight, as for PUTs; a dropped
+connection or a 503 with `Retry-After` resends the batch. An answer whose
+`stored` is not the number of blobs sent fails the command, as does any
+other failure, 5xx included, as a failed PUT does.
 
 A 413, or a 404, 405 or 411 that carries no Leep error code (so a proxy
 or something else in between wrote it, not a Leep server), means the
@@ -95,7 +113,18 @@ path or the size is refused on the way. The client says so once
 does not send that batch again, and sends its blobs and every later
 batch's as single PUTs.
 
-### 5. Not chosen
+### 5. The blob cache keeps copies
+The blobs of a batch reach the store as slices of the request body. The
+server's blob cache (`--cache-bytes`) charges an entry its length, so a
+cached slice would keep its whole body, up to 8 MiB, alive for a few
+bytes of charge: memory far past the setting, by up to the batch size
+over the smallest blob. The cache therefore stores only bytes that own no
+more than they hold (`cache::Owned`): what comes from outside (`put`,
+`put_many`, and what the store answers a read with) is copied; only the
+pack reader's decoded objects, vectors of their own, go in without a
+copy. The copy is of what is cached, at most the capacity per entry.
+
+### 6. Not chosen
 - *A new server flag for the batch cap.* `--max-blob-bytes` already
   says how large a body an operator accepts for blobs; a second flag
   could only be set inconsistently with it.
@@ -107,12 +136,19 @@ batch's as single PUTs.
   PUTs are the path that already works through that proxy.
 - *Probing by POSTing.* As in ADR 0111, a status cannot tell an old
   server from a proxy; the feature list can.
+- *Failing the command on a batch timeout.* It made batches worse than
+  single PUTs on slow links, which they are meant to beat everywhere.
+- *Letting the caller say whether bytes are a slice.* `Bytes` cannot
+  tell, and a flag every caller must set right is a fault waiting for the
+  next caller; a type the cache alone builds cannot be got wrong.
 
 ## Consequences
 - Measured with release builds on one machine (`scripts/scale-checkout.sh`
   tree, 100,000 files, 755 MB; `docs/PERFORMANCE.md`, "Batched upload"):
-  the import commit and a one-file commit, before and after, are in that
-  section.
+  the first commit of the tree goes from 98,980 requests and 62.5 s to
+  113 requests and about 25 s on localhost, and from 196 s to about
+  24 s at 50 ms; the section has the server's memory and a 2,000-file
+  comparison.
 - One request may now write up to 1024 blobs. Rate limits count
   requests, so a batch costs a token one request; the 8 MiB cap and the
   in-flight budget bound what that request can make the server hold.

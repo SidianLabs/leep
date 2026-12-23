@@ -9,7 +9,16 @@
   every file for an older server, still go one `PUT` each. A one-file
   commit is unchanged. If a proxy refuses a batch (413, or a 404, 405 or
   411 not from Leep) the client says so once and sends the rest one at a
-  time. `LEEP_BLOB_UPLOAD_BATCH=0` turns batching off.
+  time. A batch that times out (an uplink too slow for four at once) is
+  sent again a step down, one at a time, then smaller, then one `PUT`
+  per blob, instead of failing the commit. An answer that stored fewer
+  blobs than were sent fails it. `LEEP_BLOB_UPLOAD_BATCH=0` turns
+  batching off.
+- **Changed.** The server's blob cache keeps copies of what it caches,
+  so `--cache-bytes` bounds the memory it holds: a blob of a batch upload
+  is a slice of the request body, and cached as it was it kept the whole
+  body (up to 8 MiB) alive.
 - **Tests.** Router, body budget, auth and private-checkout tests, client
-  fallback and slow-server tests, a `blob_upload` fuzz target, and GC
-  claim and rescue tests for batches.
+  fallback, slow-server and slow-uplink tests, a `blob_upload` fuzz
+  target, GC claim and rescue tests for batches (one where the store
+  fails part way), and cache tests that slices do not keep their buffers.
