@@ -2067,8 +2067,8 @@ impl Client {
     ///
     /// A land the server refused to admit (503 `unavailable` with
     /// `Leep-Refused`, ADR 0060) is sent again, with or without an id,
-    /// after `Retry-After` plus up to 50% jitter (at least
-    /// [`ADMISSION_MIN_PAUSE`]): the header says nothing was queued. For up
+    /// after `Retry-After` (at least [`ADMISSION_MIN_PAUSE`]) plus up to 50%
+    /// jitter: the header says nothing was queued. For up
     /// to [`ADMISSION_WAIT`] of waiting, one stderr line per resend; a
     /// client built without refusal retries (the MCP server) reports it at
     /// once instead.
@@ -2078,8 +2078,10 @@ impl Client {
         loop {
             match self.land(req) {
                 Err(e) if e.refused().is_some() => {
-                    let wait = jittered(Duration::from_millis(e.retry_after_ms().unwrap_or(1000)))
-                        .max(ADMISSION_MIN_PAUSE);
+                    let wait = jittered(
+                        Duration::from_millis(e.retry_after_ms().unwrap_or(1000))
+                            .max(ADMISSION_MIN_PAUSE),
+                    );
                     if !self.refusal_retries || waited + wait > self.admission_wait {
                         return Err(if waited.is_zero() {
                             e
@@ -3715,6 +3717,26 @@ mod tests {
         );
         assert!(pauses.iter().sum::<Duration>() <= Duration::from_secs(1));
         assert_eq!(seen.lock().unwrap().len(), pauses.len() + 1);
+    }
+
+    /// A refusal with `Retry-After: 0` is waited ADMISSION_MIN_PAUSE plus
+    /// jitter, like any other wait: never less, and not the same for every
+    /// client, or all the clients refused at once come back at once.
+    #[test]
+    fn a_retry_after_of_zero_is_jittered_above_the_floor() {
+        let req = land_request(true);
+        let (url, _) = body_stub(vec![not_admitted(0)]);
+        let (mut client, pauses) = recording(Client::new(&url));
+        client.admission_wait = Duration::from_secs(5);
+        client.land_resending(&req).unwrap_err();
+        let pauses = pauses.lock().unwrap();
+        assert!(pauses.len() >= 30, "{pauses:?}");
+        assert!(jittered_from(&pauses, ADMISSION_MIN_PAUSE), "{pauses:?}");
+        let distinct: std::collections::BTreeSet<_> = pauses.iter().collect();
+        assert!(
+            distinct.len() > pauses.len() / 2,
+            "the waits vary: {pauses:?}"
+        );
     }
 
     /// The MCP server's client never sleeps: the refusal comes back at
