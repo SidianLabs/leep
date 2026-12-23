@@ -40,6 +40,13 @@ const NAMED_PATHS: usize = 5;
 /// The most file bytes read to merge paths here; a path whose texts would
 /// pass it is not compared.
 const COMPARED_BYTES: u64 = 32 << 20;
+/// What all the check's text merges may cost together, in the steps of the
+/// server's price. In a release build the dearest merge it lets through (two
+/// sides that each rewrite all 8,000 lines of a file) takes about 1.4 s, and
+/// a merge past it is refused by its price in 0.5 s or less, so the check
+/// stays near two seconds at worst; a 10 MB file is priced, merged or
+/// refused in about 0.2 s (`price_bounds_the_check`).
+const CHECK_STEPS: u64 = 1 << 27;
 /// Names tried for the new ref: `BRANCH-2` up to this.
 const FREE_NAME_TRIES: u32 = 9;
 
@@ -58,6 +65,8 @@ pub enum Outcome {
     Risk {
         squash: ChangesetId,
         held: ChangesetId,
+        /// `held` is the branch's tip: the target holds all of it.
+        whole: bool,
         lost: Vec<String>,
         uncompared: Vec<String>,
         own: Vec<ChangesetId>,
@@ -126,7 +135,7 @@ pub fn merge3(
     base: State,
     ours: State,
     theirs: State,
-    text: &dyn Fn(&Hash) -> Option<Vec<u8>>,
+    texts: &Texts,
 ) -> std::result::Result<State, Conflict> {
     if ours == theirs || theirs == base {
         return Ok(ours);
@@ -157,10 +166,10 @@ pub fn merge3(
         }
         let read = |h: Option<Hash>| match h {
             None => Some(Vec::new()),
-            Some(h) => text(&h),
+            Some(h) => (texts.read)(&h),
         };
         let (Some(b), Some(o), Some(t)) = (read(bc), read(Some(oc)), read(Some(tc))) else {
-            return Err(Conflict::NotRead);
+            return Err(Conflict::NotCompared);
         };
         let (Ok(b), Ok(o), Ok(t)) = (
             std::str::from_utf8(&b),
@@ -169,10 +178,7 @@ pub fn merge3(
         ) else {
             return Err(Conflict::Seen);
         };
-        match leep_core::text_merge::merge(b, o, t, leep_core::text_merge::DEFAULT_MARKER_LEN) {
-            Ok(merged) => Hash::of_blob(merged.as_bytes()),
-            Err(_) => return Err(Conflict::Seen),
-        }
+        texts.merge(b, o, t)?
     };
     Ok(Some((kind, content)))
 }
@@ -182,8 +188,47 @@ pub fn merge3(
 pub enum Conflict {
     /// The merge conflicts.
     Seen,
-    /// A text it needed was not read.
-    NotRead,
+    /// A text it needed was not read, or merging it was past the check's
+    /// price.
+    NotCompared,
+}
+
+/// The texts the check merges, and what merging them may still cost: the
+/// server's price ([`leep_core::text_merge::merge_cost`], ADR 0122), for
+/// all of one check together, so two large files with most lines changed
+/// cannot hold the command for long. Once a merge is past what is left, no
+/// further text is merged, so pricing costs at most as much again.
+pub struct Texts<'a> {
+    read: &'a dyn Fn(&Hash) -> Option<Vec<u8>>,
+    left: std::cell::Cell<u64>,
+    spent: std::cell::Cell<bool>,
+}
+
+impl<'a> Texts<'a> {
+    pub fn new(read: &'a dyn Fn(&Hash) -> Option<Vec<u8>>, steps: u64) -> Self {
+        Texts {
+            read,
+            left: std::cell::Cell::new(steps),
+            spent: std::cell::Cell::new(false),
+        }
+    }
+
+    fn merge(&self, b: &str, o: &str, t: &str) -> std::result::Result<Hash, Conflict> {
+        use leep_core::text_merge::{merge, merge_cost, DEFAULT_MARKER_LEN, MAX_FILE_STEPS};
+        if self.spent.get() {
+            return Err(Conflict::NotCompared);
+        }
+        let left = self.left.get();
+        let Some(cost) = merge_cost(b, o, t, left.min(MAX_FILE_STEPS)) else {
+            self.spent.set(true);
+            return Err(Conflict::NotCompared);
+        };
+        self.left.set(left - cost);
+        match merge(b, o, t, DEFAULT_MARKER_LEN) {
+            Ok(merged) => Ok(Hash::of_blob(merged.as_bytes())),
+            Err(_) => Err(Conflict::Seen),
+        }
+    }
 }
 
 /// What a merge against the plain base does to one path, against what a
@@ -201,15 +246,11 @@ pub enum Verdict {
 
 /// The [`Verdict`] for one path from its states at P, C, the branch's tip
 /// and the target's head.
-pub fn verdict(
-    p: State,
-    c: State,
-    tip: State,
-    head: State,
-    text: &dyn Fn(&Hash) -> Option<Vec<u8>>,
-) -> Verdict {
-    match (merge3(p, tip, head, text), merge3(c, tip, head, text)) {
-        (Err(Conflict::NotRead), _) | (Ok(_), Err(Conflict::NotRead)) => Verdict::NotCompared,
+pub fn verdict(p: State, c: State, tip: State, head: State, texts: &Texts) -> Verdict {
+    match (merge3(p, tip, head, texts), merge3(c, tip, head, texts)) {
+        (Err(Conflict::NotCompared), _) | (Ok(_), Err(Conflict::NotCompared)) => {
+            Verdict::NotCompared
+        }
         (Err(Conflict::Seen), _) => Verdict::Safe,
         (Ok(_), Err(Conflict::Seen)) => Verdict::Lost,
         (Ok(a), Ok(b)) if a == b => Verdict::Safe,
@@ -285,8 +326,17 @@ fn above(
 /// `base`. Reads two logs (three past 64 changesets on the target); only
 /// when the target holds an equal tree does it read three diffs and the
 /// texts it merges.
-pub fn check(ctx: &Ctx, tip: ChangesetId, head: ChangesetId, base: ChangesetId) -> Outcome {
-    match check_inner(ctx, tip, head, base) {
+///
+/// `squashing` is for `leep land --squash`: a branch the target holds whole
+/// is then clear, since landing it again is what was asked for.
+pub fn check(
+    ctx: &Ctx,
+    tip: ChangesetId,
+    head: ChangesetId,
+    base: ChangesetId,
+    squashing: bool,
+) -> Outcome {
+    match check_inner(ctx, tip, head, base, squashing) {
         Ok(o) => o,
         Err(e) => Outcome::Unchecked(format!(
             "could not check for a squash of this branch on the target ({}); going on",
@@ -300,6 +350,7 @@ fn check_inner(
     tip: ChangesetId,
     head: ChangesetId,
     base: ChangesetId,
+    squashing: bool,
 ) -> Result<Outcome> {
     let client = &ctx.client;
     let unchecked = || {
@@ -329,11 +380,11 @@ fn check_inner(
         Pair::Ambiguous => return Ok(Outcome::Ambiguous),
         Pair::One { squash, held } => (squash, held),
     };
-    // The target holds the whole branch: nothing of the branch's own comes
-    // after it to lose. What the old base still changes is the target's
-    // own work since (a revert of part of the squash comes back), as a
-    // squash of an unrecorded branch always has.
-    if held == tip {
+    // The target holds the whole branch. A squash of it again is asked to
+    // land the branch's files again, the target's reverts of them
+    // included. A merge has nothing to bring in, and against the old base
+    // it would bring back what the target reverted: the rule runs.
+    if held == tip && squashing {
         return Ok(Outcome::Clear);
     }
     // Only a path P to C changed can merge differently against the two.
@@ -404,9 +455,10 @@ fn check_inner(
             None
         }
     };
+    let texts = Texts::new(&text, CHECK_STEPS);
     let (mut lost, mut uncompared) = (Vec::new(), Vec::new());
     for (path, [p, c, t, h]) in &rows {
-        match verdict(*p, *c, *t, *h, &text) {
+        match verdict(*p, *c, *t, *h, &texts) {
             Verdict::Safe => {}
             Verdict::Lost => lost.push(path.clone()),
             Verdict::NotCompared => uncompared.push(path.clone()),
@@ -419,6 +471,7 @@ fn check_inner(
     Ok(Outcome::Risk {
         squash,
         held,
+        whole: held == tip,
         lost,
         uncompared,
         own,
@@ -460,13 +513,14 @@ pub fn own_commits(
     (own.into_iter().map(|e| e.id).collect(), merges)
 }
 
-/// `s` as one word for a POSIX shell: as it is when every character is
-/// plainly safe, else in single quotes.
+/// `s` as one word for a POSIX shell, and for zsh: as it is when every
+/// character is plainly safe and it does not start with `-`, `=` (zsh's
+/// `=cmd`) or `~`, else in single quotes.
 pub fn sh_word(s: &str) -> String {
     let safe = !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "-_./:@%+=,".contains(c))
-        && !s.starts_with('-');
+        && !s.starts_with(['-', '=', '~']);
     if safe {
         s.to_string()
     } else {
@@ -481,6 +535,8 @@ pub struct WayOut {
     pub from: String,
     /// A ref name not in use, if one of the tried names is free.
     pub name: Option<String>,
+    /// Every tried name was answered as in use (not: a lookup failed).
+    pub all_taken: bool,
 }
 
 impl WayOut {
@@ -493,10 +549,31 @@ impl WayOut {
         head: ChangesetId,
     ) -> WayOut {
         let from = target_ref.map_or_else(|| head.to_string(), str::to_string);
-        let name = (2..=FREE_NAME_TRIES + 1)
-            .map(|n| format!("{branch}-{n}"))
-            .find(|n| matches!(client.get_ref(n), Ok(r) if r.target.is_none()));
-        WayOut { from, name }
+        for n in 2..=FREE_NAME_TRIES + 1 {
+            let name = format!("{branch}-{n}");
+            match client.get_ref(&name) {
+                Ok(r) if r.target.is_none() => {
+                    return WayOut {
+                        from,
+                        name: Some(name),
+                        all_taken: false,
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    return WayOut {
+                        from,
+                        name: None,
+                        all_taken: false,
+                    }
+                }
+            }
+        }
+        WayOut {
+            from,
+            name: None,
+            all_taken: true,
+        }
     }
 }
 
@@ -528,15 +605,45 @@ pub fn refusal(
     };
     let new_ref = |rest: &str| match &out.name {
         Some(n) => format!("leep switch -c {} {}{rest}", sh_word(n), sh_word(&out.from)),
-        None => format!(
+        None if out.all_taken => format!(
             "leep switch -c NAME {}{rest}   # NAME: a ref name not in use ({}-2 to {}-{} are)",
             sh_word(&out.from),
             branch,
             branch,
             FREE_NAME_TRIES + 1
         ),
+        None => format!(
+            "leep switch -c NAME {}{rest}   # NAME: a ref name not in use (no free name \
+             could be looked up)",
+            sh_word(&out.from)
+        ),
     };
     match outcome {
+        Outcome::Risk {
+            squash,
+            whole: true,
+            lost,
+            uncompared,
+            ..
+        } => {
+            let mut said = format!(
+                "{target} already holds all of {branch} as {} (one squash), so nothing \
+                 needs merging",
+                short(*squash)
+            );
+            let paths: Vec<String> = lost.iter().chain(uncompared).cloned().collect();
+            said.push_str(&format!(
+                "; {what} against the old base would bring back what {target} changed \
+                 since in {}: {}. Nothing changed",
+                plural(paths.len(), "path"),
+                list(&paths)
+            ));
+            CliError::new(ErrorKind::Conflict, said).with_hint(format!(
+                "go on from {target} with a new ref:\n  {}\nor bring {branch}'s files back on \
+                 purpose with --against-old-base",
+                new_ref("")
+            ))
+        }
         Outcome::Risk {
             squash,
             held,
@@ -544,6 +651,7 @@ pub fn refusal(
             uncompared,
             own,
             merges,
+            ..
         } => {
             let mut said = format!(
                 "{target} already holds {branch} up to {} as {} (one squash)",
@@ -701,19 +809,34 @@ mod tests {
     fn the_merge_decides_what_is_lost() {
         let (p, c) = (reg(0), reg(1));
         // c1: the branch edits another line; both merges give one file.
-        assert_eq!(verdict(p, c, reg(3), c, &read), Verdict::Safe);
+        assert_eq!(
+            verdict(p, c, reg(3), c, &Texts::new(&read, u64::MAX)),
+            Verdict::Safe
+        );
         // c4: line 2 back as it was: against P the squash's line comes back.
-        assert_eq!(verdict(p, c, reg(4), c, &read), Verdict::Lost);
+        assert_eq!(
+            verdict(p, c, reg(4), c, &Texts::new(&read, u64::MAX)),
+            Verdict::Lost
+        );
         // The branch edits the squash's own line further: against P that
         // conflicts, which is loud and loses nothing.
-        assert_eq!(verdict(p, c, reg(2), c, &read), Verdict::Safe);
+        assert_eq!(
+            verdict(p, c, reg(2), c, &Texts::new(&read, u64::MAX)),
+            Verdict::Safe
+        );
         // A file the squashed branch added and the branch deleted.
-        assert_eq!(verdict(None, reg(5), None, reg(5), &read), Verdict::Lost);
+        assert_eq!(
+            verdict(None, reg(5), None, reg(5), &Texts::new(&read, u64::MAX)),
+            Verdict::Lost
+        );
         // A target that reverted the squash holds P: nothing to lose.
-        assert_eq!(verdict(p, c, reg(4), p, &read), Verdict::Safe);
+        assert_eq!(
+            verdict(p, c, reg(4), p, &Texts::new(&read, u64::MAX)),
+            Verdict::Safe
+        );
         // A text not read is not compared.
         assert_eq!(
-            verdict(p, c, reg(4), reg(3), &|_| None),
+            verdict(p, c, reg(4), reg(3), &Texts::new(&|_| None, u64::MAX)),
             Verdict::NotCompared
         );
     }
@@ -732,7 +855,10 @@ mod tests {
         };
         let r = |n: usize| Some((FileKind::Regular, h(n)));
         assert!(diffy::merge(t[0], t[2], t[1]).is_err());
-        assert_eq!(verdict(r(0), r(1), r(2), r(1), &read), Verdict::Lost);
+        assert_eq!(
+            verdict(r(0), r(1), r(2), r(1), &Texts::new(&read, u64::MAX)),
+            Verdict::Lost
+        );
     }
 
     #[test]
@@ -744,11 +870,14 @@ mod tests {
         let tip = Some((FileKind::Regular, b));
         // Against P the target's mode change wins: 755 "b", not 644 "b".
         assert_eq!(
-            merge3(p, tip, c, &|_| None),
+            merge3(p, tip, c, &Texts::new(&|_| None, u64::MAX)),
             Ok(Some((FileKind::Executable, b)))
         );
-        assert_eq!(merge3(c, tip, c, &|_| None), Ok(tip));
-        assert_eq!(verdict(p, c, tip, c, &|_| None), Verdict::Lost);
+        assert_eq!(merge3(c, tip, c, &Texts::new(&|_| None, u64::MAX)), Ok(tip));
+        assert_eq!(
+            verdict(p, c, tip, c, &Texts::new(&|_| None, u64::MAX)),
+            Verdict::Lost
+        );
     }
 
     fn with_parents(mut e: LogSummaryEntry, parents: &[u8]) -> LogSummaryEntry {
@@ -785,6 +914,78 @@ mod tests {
         assert_eq!(sh_word("a&b;c$d(e"), "'a&b;c$d(e'");
         assert_eq!(sh_word("it's"), "'it'\\''s'");
         assert_eq!(sh_word("-x"), "'-x'");
+        assert_eq!(sh_word("=ls"), "'=ls'");
+        assert_eq!(sh_word("~x"), "'~x'");
+        assert_eq!(sh_word("a=b"), "a=b");
         assert_eq!(sh_word(""), "''");
+    }
+
+    /// The price bounds the check's merges (figures in the module docs and
+    /// CLI.md): `cargo test --release -p leep-cli --lib price_bounds_the_check
+    /// -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a timing, run by hand in a release build"]
+    fn price_bounds_the_check() {
+        let lines = |n: usize, f: &dyn Fn(usize) -> String| -> String {
+            (0..n).map(|i| f(i) + "\n").collect()
+        };
+        let time = |what: &str, p: &str, c: &str, tip: &str| {
+            let texts: Vec<Vec<u8>> = [p, c, tip].iter().map(|t| t.as_bytes().to_vec()).collect();
+            let read = |h: &Hash| texts.iter().find(|t| Hash::of_blob(t) == *h).cloned();
+            let st = |t: &str| Some((FileKind::Regular, Hash::of_blob(t.as_bytes())));
+            let started = std::time::Instant::now();
+            let got = verdict(
+                st(p),
+                st(c),
+                st(tip),
+                st(c),
+                &Texts::new(&read, CHECK_STEPS),
+            );
+            eprintln!(
+                "{what}: {} MB each, {:?} in {:?}",
+                p.len() >> 20,
+                got,
+                started.elapsed()
+            );
+            got
+        };
+        // The dearest merges the price lets through: every line changed on
+        // both sides, at sizes around the budget.
+        for n in [2_000usize, 4_000, 6_000, 8_000, 10_000, 12_000] {
+            let p = lines(n, &|i| format!("l{i}"));
+            let c = lines(n, &|i| format!("a{i}"));
+            let tip = lines(n, &|i| format!("b{i}"));
+            time(&format!("{n} lines all changed"), &p, &c, &tip);
+        }
+        // 200,000 lines, every line changed on both sides.
+        let n = 200_000;
+        let p = lines(n, &|i| format!("l{i}"));
+        let c = lines(n, &|i| format!("a{i}"));
+        let tip = lines(n, &|i| format!("b{i}"));
+        assert_eq!(
+            time("200,000 lines all changed", &p, &c, &tip),
+            Verdict::NotCompared
+        );
+        // 10 MB, every line changed on both sides.
+        let n = 10_000_000 / 50;
+        let pad = "x".repeat(40);
+        let p = lines(n, &|i| format!("{pad}{i:08}"));
+        let c = lines(n, &|i| format!("{pad}a{i:07}"));
+        let tip = lines(n, &|i| format!("{pad}b{i:07}"));
+        assert_eq!(
+            time("10 MB all changed", &p, &c, &tip),
+            Verdict::NotCompared
+        );
+        // 10 MB, one line changed on each side, far apart: merged.
+        let c = p.replacen(&format!("{pad}{:08}\n", 10), "a\n", 1);
+        let tip = p.replacen(&format!("{pad}{:08}\n", n - 10), "b\n", 1);
+        let tip = tip.replacen(&format!("{pad}{:08}\n", 10), "a\n", 1);
+        assert_eq!(
+            time("10 MB, two lines changed", &p, &c, &tip),
+            Verdict::Safe
+        );
+        // The same with the squash's line put back by the branch: lost.
+        let tip = p.replacen(&format!("{pad}{:08}\n", n - 10), "b\n", 1);
+        assert_eq!(time("10 MB, a line put back", &p, &c, &tip), Verdict::Lost);
     }
 }

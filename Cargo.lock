@@ -2524,6 +2524,8 @@ dependencies = [
 name = "leep-e2e"
 version = "0.0.1"
 dependencies = [
+ "bytes",
+ "leep-cli",
  "leep-core",
  "leep-derive",
  "leep-meta",

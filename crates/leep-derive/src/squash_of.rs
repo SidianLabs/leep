@@ -55,7 +55,10 @@ impl Repo {
     /// row holds `held`: what made `held` a common ancestor in
     /// [`Repo::merge_bases`]. Reads `held`'s `squash-held-v1` row, then
     /// costs one row read and up to two ancestry tests for each of at most
-    /// `most` squashes it names; `None` if none of them is one.
+    /// `most` squashes it names; `None` if none of them is one. The row is
+    /// in id order, so these are the first `most` by id, not the newest.
+    /// Only the squash named in `/v1/merge-base`'s answer (and so in `leep
+    /// land --squash`'s refusal) depends on which; the bases do not.
     pub async fn squash_holding(
         &self,
         a: ChangesetId,

@@ -19,11 +19,9 @@ use std::sync::{Arc, OnceLock};
 use leep_core::{Error, Result as CoreResult};
 use tokio::sync::Semaphore;
 
-pub(crate) use leep_core::text_merge::{longest_marker_run, LineIds, DEFAULT_MARKER_LEN};
-
-/// Most steps one file's merge may cost: at most about 5 seconds of one core,
-/// with the pricing. Two sides that each rewrite 11,000 lines into 11,000 others still merge.
-pub(crate) const MAX_FILE_STEPS: u64 = 1 << 28;
+pub(crate) use leep_core::text_merge::{
+    longest_marker_run, merge_cost, DEFAULT_MARKER_LEN, MAX_FILE_STEPS,
+};
 
 /// Most steps all the files of one merge, rebase or land (its whole stack)
 /// may cost together.
@@ -86,128 +84,6 @@ impl MergeWork {
         let cost = merge_cost(base, ours, theirs, left.min(MAX_FILE_STEPS)).ok_or(TooCostly)?;
         self.left.store(left - cost, Ordering::Relaxed);
         Ok(())
-    }
-}
-
-/// Steps it takes to merge the texts, or `None` if more than `limit`.
-/// Finding out never takes longer than a merge at the limit.
-fn merge_cost(base: &str, ours: &str, theirs: &str, limit: u64) -> Option<u64> {
-    // Splitting, hashing and copying the text.
-    let mut cost = (base.len() + ours.len() + theirs.len()) as u64 / 8;
-    if cost > limit {
-        return None;
-    }
-    let mut ids = LineIds::default();
-    let (b, o, t) = (ids.of(base), ids.of(ours), ids.of(theirs));
-    for side in [&o, &t] {
-        cost += diff_cost(&b, side, limit - cost)?;
-    }
-    Some(cost)
-}
-
-/// Steps diffy's Myers diff of `a` and `b` takes, or `None` if more than
-/// `limit`. This is its first and dearest search, for the middle of the
-/// shortest edit script, without keeping the script. Each halving after it
-/// searches for a quarter of the steps twice over, plus runs of equal lines,
-/// which the last term covers.
-fn diff_cost(a: &[u32], b: &[u32], limit: u64) -> Option<u64> {
-    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
-    let (a, b) = (&a[prefix..], &b[prefix..]);
-    let suffix = a
-        .iter()
-        .rev()
-        .zip(b.iter().rev())
-        .take_while(|(x, y)| x == y);
-    let suffix = suffix.count();
-    let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
-    let (n, m) = (a.len(), b.len());
-    if n == 0 || m == 0 {
-        return Some(0);
-    }
-    // At least this many lines are deleted or inserted, and a script of D
-    // edits is found after D/2 rounds: most hopeless merges end here.
-    if (lines_in_one_only(a, b) / 2).pow(2) > limit {
-        return None;
-    }
-    let delta = n as isize - m as isize;
-    let odd = delta & 1 == 1;
-    // No search goes past `sqrt(limit)` rounds: round d costs 2(d + 1).
-    let rounds = ((n + m).div_ceil(2) + 1).min(limit.isqrt() as usize + 2);
-    let mid = rounds as isize + 1;
-    let at = |k: isize| (k + mid) as usize;
-    // Furthest x reached on each diagonal, from the start and from the end.
-    let mut ahead = vec![0usize; 2 * rounds + 3];
-    let mut back = ahead.clone();
-    let mut cost = 0u64;
-    let done = |cost: u64, edits: isize| {
-        let runs = (n + m) as u64 * edits as u64 / 128;
-        Some(cost + runs).filter(|c| *c <= limit)
-    };
-    for d in 0..rounds as isize {
-        for k in (-d..=d).rev().step_by(2) {
-            let x = step(&ahead, at(k), k == -d, k == d);
-            let y = (x as isize - k) as usize;
-            let run = if x < n && y < m {
-                let pairs = a[x..].iter().zip(&b[y..]);
-                pairs.take_while(|(p, q)| p == q).count()
-            } else {
-                0
-            };
-            cost += run_cost(run);
-            ahead[at(k)] = x + run;
-            if odd && (k - delta).abs() < d && x + run + back[at(delta - k)] >= n {
-                return done(cost, 2 * d - 1);
-            }
-        }
-        for k in (-d..=d).rev().step_by(2) {
-            let x = step(&back, at(k), k == -d, k == d);
-            let y = (x as isize - k) as usize;
-            let run = if x < n && y < m {
-                let pairs = a[..n - x].iter().rev().zip(b[..m - y].iter().rev());
-                pairs.take_while(|(p, q)| p == q).count()
-            } else {
-                0
-            };
-            cost += run_cost(run);
-            back[at(k)] = x + run;
-            if !odd && (k - delta).abs() <= d && x + run + ahead[at(delta - k)] >= n {
-                return done(cost, 2 * d);
-            }
-        }
-        if cost > limit {
-            return None;
-        }
-    }
-    None
-}
-
-/// How many lines `a` and `b` have that the other lacks, in any order,
-/// counting repeats.
-fn lines_in_one_only(a: &[u32], b: &[u32]) -> u64 {
-    let ids = a.iter().chain(b).max().map_or(0, |&m| m as usize + 1);
-    let mut extra = vec![0i64; ids];
-    a.iter().for_each(|&l| extra[l as usize] += 1);
-    b.iter().for_each(|&l| extra[l as usize] -= 1);
-    extra.iter().map(|e| e.unsigned_abs()).sum()
-}
-
-/// Where the search enters diagonal `i`: from the neighbour that got
-/// further.
-fn step(reached: &[usize], i: usize, lowest: bool, highest: bool) -> usize {
-    if lowest || (!highest && reached[i - 1] < reached[i + 1]) {
-        reached[i + 1]
-    } else {
-        reached[i - 1] + 1
-    }
-}
-
-/// One step of the search, and the run of equal lines it follows: starting
-/// one costs far more than each line of it.
-fn run_cost(run: usize) -> u64 {
-    if run == 0 {
-        1
-    } else {
-        8 + run as u64 / 16
     }
 }
 

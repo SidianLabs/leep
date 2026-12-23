@@ -116,7 +116,7 @@ pub fn run(ctx: &mut Ctx, args: &MergeArgs) -> Result<i32> {
     if let (Some(fork), false, false) = (fork, counted, args.against_old_base) {
         let what = format!("merging {}", crate::fmt::one_line(name));
         let branch = ctx.wc.config.target_ref.clone();
-        match crate::stacked::check(ctx, base, other, fork) {
+        match crate::stacked::check(ctx, base, other, fork, false) {
             crate::stacked::Outcome::Clear => {}
             crate::stacked::Outcome::Unchecked(line) => eprintln!("warning: {line}"),
             o => {

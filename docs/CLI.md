@@ -982,27 +982,35 @@ anything, and stop with exit 5 when they see it:
   A merge against P that conflicts there loses nothing and goes on to the
   conflict. When the equal trees pair up in more than one way it stops too,
   rather than guess.
+- When C is B's tip, the target holds all of B. `leep land --squash` then
+  goes on without this look: landing B's files again, over what the target
+  reverted since, is what it asks for. `leep merge` runs the look as above:
+  there is nothing to merge, and against P it would bring back what the
+  target reverted since, so it stops, says the target holds all of B, and
+  prints a new ref from the target as the way on.
 - The stop prints the commands of the way out, quoted for the shell: a
   free name for the new ref (`BRANCH-2`, or the next free one), started
   from the target's ref, or from its id when REV is not a ref, and one
   `leep cherry-pick` for each of B's commits that is neither in C's history
   nor on the target. When B holds merges since C it names them and prints
   no list, since a list would not hold what the merges resolved.
-- Texts are read up to 32 MiB in all, smallest paths first; a path past
-  that is named as not compared, and the command stops for it too.
+- Texts are read up to 32 MiB in all, smallest paths first, and priced
+  as the server prices a merge (ADR 0122), within one budget for the whole
+  look, which keeps it near two seconds at worst; a path past either is
+  named as not compared, and the command stops for it too.
 - `--against-old-base` goes on all the same, with the old base, and loses
   what the message names.
 
 The look costs two log requests, three when the target has more than 64
 changesets since P. When it finds a pair it reads three diffs (P to C, C to
 B's tip, P to the target's head) and the texts it merges, in batches where
-the server can. When the history since P is longer than it reads (256
-changesets on B, 10,000 on the target) or a request fails, it prints one
-warning line and goes on. `leep --json merge-base A B` shows what the
-server knows: `base` counts no squash, `bases` lists the bases counting
-squashes, `squash` is the squash that makes them differ, and
-`squashes_counted` says whether the server counts squashes at all (an
-older server leaves the three out).
+the server can, and merges them within the budget above. When the history
+since P is longer than it reads (256 changesets on B, 10,000 on the target)
+or a request fails, it prints one warning line and goes on. `leep --json
+merge-base A B` shows what the server knows: `base` counts no squash,
+`bases` lists the bases counting squashes, `squash` is the squash that
+makes them differ, and `squashes_counted` says whether the server counts
+squashes at all (an older server leaves the three out).
 
 What the look cannot see: when A got more commits after B started on it,
 no tree of B equals the squash's. A merge against P then conflicts where B

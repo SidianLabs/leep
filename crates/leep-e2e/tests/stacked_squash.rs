@@ -605,6 +605,110 @@ fn many_shared_paths_that_only_add_pass() {
     }
 }
 
+/// A branch that is A's tip, with nothing of its own, while main holds A's
+/// squash and then reverts `revert` of it (`a.txt`, `f.txt` or both).
+fn held_whole(revert: &[&str]) -> (World, PathBuf) {
+    let w = world(false);
+    let a = w.wc("a");
+    let body: String = (1..=LINES).map(|i| format!("l{i}\n")).collect();
+    fs::write(a.join("f.txt"), body).unwrap();
+    w.commit(&a, "base");
+    w.ok(&a, &["land"]);
+    w.ok(&a, &["switch", "-c", "review/a"]);
+    set_line(&a, 2, "a1");
+    fs::write(a.join("a.txt"), "a\n").unwrap();
+    w.commit(&a, "A1");
+    w.ok(&a, &["land", "--ref", "review/a"]);
+    w.ok(&a, &["land", "--squash", "--ref", "main", "-m", "A squash"]);
+    let m = w.wc("m");
+    w.ok(&m, &["switch", "main"]);
+    if !revert.is_empty() {
+        if revert.contains(&"f.txt") {
+            set_line(&m, 2, "l2");
+        }
+        if revert.contains(&"a.txt") {
+            fs::remove_file(m.join("a.txt")).unwrap();
+        }
+        w.commit(&m, "revert part of A");
+        w.ok(&m, &["land"]);
+    }
+    let b = w.wc("b");
+    w.ok(&b, &["switch", "review/a"]);
+    (w, b)
+}
+
+#[test]
+fn a_branch_main_holds_whole_stops_a_merge_that_would_undo_a_revert() {
+    for revert in [&["a.txt", "f.txt"][..], &["a.txt"][..]] {
+        let (w, b) = held_whole(revert);
+        let err = exits(&merge(&w, &b, &[]), 5, "main already holds all of review/a");
+        assert!(err.contains("nothing needs merging"), "{err}");
+        assert!(err.contains(&format!(": {}.", revert.join(", "))), "{err}");
+        assert!(!err.contains("leep cherry-pick"), "{err}");
+        assert!(err.contains("leep switch -c review/a-2 main\n"), "{err}");
+        assert_ok(&sh(&w, &b, &way_out(&err)), "the way out");
+        assert_eq!(
+            w.cat(&b, "@", "a.txt").is_some(),
+            !revert.contains(&"a.txt")
+        );
+        // Going on brings A's files back on purpose.
+        let (w, b) = held_whole(revert);
+        assert_ok(&merge(&w, &b, &["--against-old-base"]), "merge anyway");
+        assert!(w.cat(&b, "@", "a.txt").is_some());
+        // A squash of it again lands its files again, as asked.
+        let (w, b) = held_whole(revert);
+        assert_ok(&squash(&w, &b, &[]), "squash again");
+        assert!(w.cat(&b, "main", "a.txt").is_some());
+    }
+    // Without a revert there is nothing to lose: the merge goes on.
+    let (w, b) = held_whole(&[]);
+    assert_ok(&merge(&w, &b, &[]), "merge main");
+    expect_a(&w, &b);
+}
+
+fn expect_a(w: &World, b: &Path) {
+    let f = w.cat(b, "@", "f.txt").unwrap();
+    assert_eq!(lines(&f)[1], "a1", "{f}");
+    assert!(w.cat(b, "@", "a.txt").is_some());
+}
+
+#[test]
+fn a_file_on_one_side_and_a_folder_on_the_other_is_not_lost_in_silence() {
+    // A adds the file `d`; B, on A's tip, turns it into a folder `d/x`.
+    let w = world(false);
+    let a = w.wc("a");
+    fs::write(a.join("f.txt"), "f\n").unwrap();
+    w.commit(&a, "base");
+    w.ok(&a, &["land"]);
+    w.ok(&a, &["switch", "-c", "review/a"]);
+    fs::write(a.join("d"), "d\n").unwrap();
+    w.commit(&a, "A: file d");
+    w.ok(&a, &["land", "--ref", "review/a"]);
+    let b = w.wc("b");
+    w.ok(&b, &["switch", "review/a"]);
+    w.ok(&b, &["switch", "-c", "review/b"]);
+    fs::remove_file(b.join("d")).unwrap();
+    fs::create_dir(b.join("d")).unwrap();
+    fs::write(b.join("d/x"), "x\n").unwrap();
+    w.commit(&b, "B: d is a folder");
+    w.ok(&b, &["land", "--ref", "review/b"]);
+    w.ok(&a, &["land", "--squash", "--ref", "main", "-m", "A squash"]);
+    // Against the old base the file `d` would come back beside `d/x`: the
+    // look sees B's removal of `d` lost and stops, naming it.
+    let err = exits(&merge(&w, &b, &[]), 5, "already holds review/b");
+    assert!(err.contains(": d."), "{err}");
+    // Going on, the server does not merge a file and a folder of one name
+    // in silence either.
+    let out = merge(&w, &b, &["--against-old-base"]);
+    assert_eq!(
+        out.status.code(),
+        Some(5),
+        "{}\n{}",
+        stdout(&out),
+        stderr(&out)
+    );
+}
+
 /// Random small histories: a squashed branch A, a branch B stacked on it
 /// that edits and undoes, and sometimes more commits on A after B started.
 /// When `leep merge` lets the merge through without a conflict, its files

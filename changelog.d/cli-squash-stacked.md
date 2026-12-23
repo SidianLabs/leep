@@ -9,9 +9,12 @@
   the commands, quoted for the shell, that copy the branch's own commits
   onto a new ref. `--against-old-base` goes on as before. On a server that
   counts what squashes hold, `leep land --squash` refuses such a branch and
-  says to merge the target first. The client cannot see a squashed ref
-  that got more commits after the branch started; copy the branch's own
-  commits then.
+  says to merge the target first. `leep merge` of a branch the target
+  already holds whole stops too when it would bring back what the target
+  reverted since, and says that nothing needs merging. The look merges
+  within a budget, so it takes about two seconds at worst. The client
+  cannot see a squashed ref that got more commits after the branch
+  started; copy the branch's own commits then.
 - **Changed.** The note `leep land --squash` prints when the server does
   not record a squash now says that a branch made on the squashed ref may
   lose a commit without a conflict when it merges the target.
