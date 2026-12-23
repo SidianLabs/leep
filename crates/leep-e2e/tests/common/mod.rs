@@ -30,15 +30,20 @@ pub fn serial() -> MutexGuard<'static, ()> {
 /// rebuilt the binaries with other features and the next workspace build
 /// rebuilt them back.
 pub fn bin(name: &str) -> PathBuf {
+    assert!(
+        BINARIES.iter().any(|(b, _)| *b == name),
+        "`{name}` is not in common::BINARIES: add it there, with its package"
+    );
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     if let Some(dir) = std::env::var_os("LEEP_E2E_BIN_DIR") {
-        let path = PathBuf::from(dir).join(&file);
-        assert!(
-            path.is_file(),
-            "binary `{name}` not found at {} (from LEEP_E2E_BIN_DIR)",
-            path.display()
-        );
-        return path;
+        let dir = PathBuf::from(dir);
+        // All of them at the first use, so a run never stops part way
+        // through for a binary nobody built.
+        static CHECKED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        if let Err(e) = CHECKED.get_or_init(|| check_bin_dir(&dir)) {
+            panic!("{e}");
+        }
+        return dir.join(&file);
     }
     let exe = std::env::current_exe().expect("current_exe");
     // target/<profile>/deps/<test-exe>  ->  target/<profile>/<name>
@@ -56,6 +61,59 @@ pub fn bin(name: &str) -> PathBuf {
         path.display()
     );
     path
+}
+
+/// Every binary the e2e tests run, with the package that builds it. `bin`
+/// refuses a name not here, so the list stays whole.
+pub const BINARIES: &[(&str, &str)] = &[
+    ("leep", "leep-cli"),
+    ("leep-server", "leep-server"),
+    ("leep-git", "leep-git"),
+    ("leep-mcp", "leep-mcp"),
+    ("leep-soak", "leep-soak"),
+];
+
+/// The command that builds every binary in [`BINARIES`].
+pub fn build_command() -> String {
+    let mut c = "cargo build".to_string();
+    for (_, pkg) in BINARIES {
+        c += &format!(" -p {pkg}");
+    }
+    c
+}
+
+/// The binaries of [`BINARIES`] missing from `dir`.
+pub fn missing_binaries(dir: &Path) -> Vec<&'static str> {
+    BINARIES
+        .iter()
+        .map(|(b, _)| *b)
+        .filter(|b| {
+            !dir.join(format!("{b}{}", std::env::consts::EXE_SUFFIX))
+                .is_file()
+        })
+        .collect()
+}
+
+/// `Err` naming every binary missing from `LEEP_E2E_BIN_DIR`, and how to
+/// build them all.
+pub fn check_bin_dir(dir: &Path) -> Result<(), String> {
+    let missing = missing_binaries(dir);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "LEEP_E2E_BIN_DIR={} lacks {}: the e2e tests run all of {}. Build them first with \
+         `{}` (add --release for a release directory), or unset LEEP_E2E_BIN_DIR to have \
+         the tests build the workspace themselves",
+        dir.display(),
+        missing.join(", "),
+        BINARIES
+            .iter()
+            .map(|(b, _)| *b)
+            .collect::<Vec<_>>()
+            .join(", "),
+        build_command()
+    ))
 }
 
 /// `cargo test --workspace --no-run` into `profile_dir`, once per process.
