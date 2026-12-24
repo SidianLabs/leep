@@ -6,7 +6,7 @@ for, and why the milestones are in this order, is in
 
 ## Where things stand
 
-Updated 2026-12-19. Update this section in the same change that ticks a box.
+Updated 2026-12-24. Update this section in the same change that ticks a box.
 
 | Milestone | State | What stands between it and its exit |
 |---|---|---|
@@ -14,7 +14,7 @@ Updated 2026-12-19. Update this section in the same change that ticks a box.
 | M2 Operable | Closed 2026-11-02 | — |
 | M3 Agent-native | Closed 2026-11-02 | — |
 | M4 History and search | Closed 2026-11-02 | — |
-| M5 Hardening | Every item done; exit not yet met | The two clean weeks have not started: see [M5 exit](#m5-exit-the-clock) |
+| M5 Hardening | Five "found by self-hosting" items open | Those items, then the two clean weeks: see [M5 exit](#m5-exit-the-clock) |
 | M6 Operations | All but two items | Design partners running Leep for real work; published verify and GC times |
 | M7 Product | Under half shipped | Multiple repositories, a second identity provider, the web view, sparse profiles |
 | M8 Scale out | Not started | — |
@@ -136,15 +136,21 @@ fault sweeps or agents landing on `leep.sidian.dev`.
 - [x] The soak bounds its final steps and gathers evidence for a missing tree (2026-12-18)
 - [x] The lazy-read sweep also logs unscoped reads that the caches answer,
   which it used to miss (2026-12-19; `scripts/lazy-read-sweep.sh`)
-- [ ] The GC sweep writes no derived rows: it read generations through a
+- [x] The GC sweep writes no derived rows: it read generations through a
   path that stored them, so one bad read left a wrong generation behind
-  (found 2026-12-19 by the fault sweep, seeds 57155 and 292; ADR 0059)
-- [ ] `leep-server verify --full` finishes inside the soak's limit: it took
-  1,805 s on 13,148 changesets, now 509 s (38.7 ms a changeset) on a review
-  ref; the soak's limit should follow the changeset count (2026-12-18)
+  (found 2026-12-19 by the fault sweep, seeds 57155 and 292; ADR 0059
+  section 4, "The mark derives nothing"; both seeds pass on `main`)
+- `leep-server verify --full` finishes inside the soak's limit (2026-12-18):
+  - [x] It took 1,805 s on 13,148 changesets, now 332 s with the default
+    blame budget and 509 s with every blame row recomputed, under the
+    soak's 20-minute `--final-step-timeout` (`docs/PERFORMANCE.md`)
+  - [ ] The soak's limit follows the changeset count
 - [ ] Every lazy tree read runs under a scope, so the lazy-read sweep's allow
   list can shrink to nothing (`scripts/lazy-read-sweep.sh`, ADR 0069 §5)
-- [ ] GC keeps whole copy chains, including a copy made inside the fence
+- GC keeps whole copy chains:
+  - [x] Of every copy in a ref head's scan window, up to 64 links (ADR 0059
+    root 3, amended 2026-12-18)
+  - [ ] Including a copy made inside the fence
 - [ ] A damaged row in the land's 1,024-changeset rebase window fails one
   check, not every non-fast-forward land
 - [ ] Deploy the land fixes above to `leep.sidian.dev`
