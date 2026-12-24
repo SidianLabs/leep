@@ -1466,6 +1466,17 @@ impl Client {
         )
     }
 
+    /// `GET /v1/refs/{name}/overlaps` (ADR 0140): the open review refs that
+    /// change files `name` changes. Only for a server whose features name
+    /// [`leep_core::api::FEATURE_REVIEW_OVERLAPS`]: an older one answers
+    /// it as a missing ref of that whole name.
+    pub fn review_overlaps(&self, name: &str) -> Result<leep_core::api::ReviewOverlapsResponse> {
+        self.json(
+            self.http
+                .get(self.url(&format!("/v1/refs/{}/overlaps", enc(name)))),
+        )
+    }
+
     /// `GET /v1/refs/{name}/culprits`: the suspects, the lands in the range
     /// from `good` (default: the known-good ref) to `bad` (default: the head).
     pub fn culprits(
