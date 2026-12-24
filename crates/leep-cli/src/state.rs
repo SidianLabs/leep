@@ -189,6 +189,14 @@ pub struct MergeState {
     /// them (they would otherwise look like the user's new files).
     #[serde(default)]
     pub added: Vec<String>,
+    /// Every path the merge writes or removes, recorded before its first
+    /// write, with the content it writes there (`None`: removed): the only
+    /// changes `--abort` throws away. The content tells a path it wrote from
+    /// one it had not reached yet when it was cut off. Absent in a state
+    /// written by a leep before it; `--abort` then keeps the edits it
+    /// cannot be sure of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrote: Option<BTreeMap<String, Option<Hash>>>,
 }
 
 /// A cherry-pick or revert that stopped on conflicts. The next `leep commit`
@@ -203,6 +211,9 @@ pub struct PickState {
     /// See [`MergeState::added`].
     #[serde(default)]
     pub added: Vec<String>,
+    /// See [`MergeState::wrote`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrote: Option<BTreeMap<String, Option<Hash>>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +292,15 @@ pub struct Overlaying {
     pub base: Option<ChangesetId>,
     /// The paths it writes or removes.
     pub paths: Vec<String>,
+    /// Set by the `--abort` of a merge, cherry-pick or revert while it puts
+    /// those paths back, so that a cut-off abort is named as one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aborting: bool,
+    /// With `aborting`: every path the abort throws away, saved before its
+    /// first write, so that a run after a cut-off names what the earlier
+    /// run already put back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discarded: Vec<String>,
 }
 
 /// Commits left behind that are remembered.
@@ -720,12 +740,14 @@ mod tests {
             other: ChangesetId(Hash::of_blob(b"other")),
             message: "Merge x".into(),
             added: vec!["src/new.rs".into()],
+            wrote: None,
         });
         wc.state.pick_in_progress = Some(PickState {
             from: ChangesetId(Hash::of_blob(b"from")),
             message: "Revert \"x\"".into(),
             revert: true,
             added: vec![],
+            wrote: None,
         });
         wc.save_state().unwrap();
         let back = WorkCopy::open(dir.path()).unwrap();

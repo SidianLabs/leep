@@ -12,6 +12,9 @@ use leep_cli::commands::apply::{self as patch_apply, ApplyArgs, DEFAULT_MAX_PATC
 use leep_cli::commands::checkout::{checkout, sync, CheckoutArgs, SyncArgs};
 use leep_cli::commands::init::{self, InitArgs};
 use leep_cli::commands::land::{self, LandArgs};
+use leep_cli::commands::pick::{self, CherryPickArgs};
+use leep_cli::commands::resolve::{self, ResolveArgs};
+use leep_cli::commands::restore::{self, RestoreArgs};
 use leep_cli::commands::Ctx;
 use leep_cli::materialize::test_hook;
 use leep_core::FileKind;
@@ -1320,4 +1323,134 @@ fn a_land_carry_left_part_way_gives_steps_that_work() {
     ] {
         assert_eq!(fs::read_to_string(dir.path().join(f)).unwrap(), want, "{f}");
     }
+}
+
+/// A cherry-pick that conflicts on x.txt writes sub/a.txt, sub/c.txt and
+/// x.txt and stops at z.txt, edited meanwhile; sub/ has become read-only,
+/// so neither file in it can be put back. The pick stays on record and the
+/// hint names `leep cherry-pick --abort`, which then puts back what the
+/// pick wrote and keeps the edit of z.txt.
+#[cfg(unix)]
+#[test]
+fn a_pick_that_cannot_roll_back_stays_on_record_so_the_abort_finishes() {
+    if !can_lock() {
+        return;
+    }
+    let mock = Mock::start();
+    let o = mock.seed(
+        None,
+        &[
+            ("sub/a.txt", "a\n", FileKind::Regular),
+            ("sub/c.txt", "c\n", FileKind::Regular),
+            ("x.txt", "x\n", FileKind::Regular),
+            ("z.txt", "z\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let side = mock.seed_on(
+        "side",
+        Some(o),
+        &[
+            ("sub/a.txt", "a2\n", FileKind::Regular),
+            ("sub/c.txt", "c2\n", FileKind::Regular),
+            ("x.txt", "x side\n", FileKind::Regular),
+            ("z.txt", "z2\n", FileKind::Regular),
+        ],
+        &[],
+    );
+    let main = mock.seed(Some(o), &[("x.txt", "x main\n", FileKind::Regular)], &[]);
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    let root = dir.path().to_path_buf();
+    let hook = test_hook::set(move |path| {
+        if path == "z.txt" {
+            assert!(lock(&root.join("sub")));
+            fs::write(root.join("z.txt"), "z after\n").unwrap();
+        }
+    });
+    let args = CherryPickArgs {
+        rev: Some(side.to_string()),
+        ..Default::default()
+    };
+    let e = pick::cherry_pick(&mut ctx, &args).unwrap_err();
+    drop(hook);
+    unlock(&dir.path().join("sub"));
+    let msg = said(&e);
+    assert!(e.left_partly(), "{msg}");
+    assert!(
+        msg.contains("sub/a.txt, sub/c.txt could not be put back"),
+        "{msg}"
+    );
+    assert!(
+        e.hint().unwrap().contains("`leep cherry-pick --abort`"),
+        "{msg}"
+    );
+    let st = &ctx.wc.state;
+    assert!(st.pick_in_progress.is_some(), "the pick is on record");
+    assert!(st.overlaying.is_some());
+    let abort = CherryPickArgs {
+        abort: true,
+        ..Default::default()
+    };
+    assert_eq!(pick::cherry_pick(&mut ctx, &abort).unwrap(), 0);
+    let st = &ctx.wc.state;
+    assert!(st.pick_in_progress.is_none() && st.overlaying.is_none());
+    assert_eq!(st.base, Some(main));
+    let read = |p: &str| fs::read_to_string(dir.path().join(p)).unwrap();
+    assert_eq!(read("sub/a.txt"), "a\n");
+    assert_eq!(read("sub/c.txt"), "c\n");
+    assert_eq!(read("x.txt"), "x main\n");
+    assert_eq!(read("z.txt"), "z after\n");
+}
+
+/// While a write is recorded as cut off, `leep restore` and `leep resolve`
+/// refuse: either would change a file the cut-off command may still have
+/// to put back, and `resolve` would also drop its conflict record.
+#[test]
+fn restore_and_resolve_refuse_while_a_write_is_cut_off() {
+    let mock = Mock::start();
+    mock.seed(None, &[("a.txt", "a\n", FileKind::Regular)], &[]);
+    let (dir, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut ctx = init_wc(&mock, dir.path(), cache.path());
+    fs::write(dir.path().join("a.txt"), "half\n").unwrap();
+    ctx.wc.state.overlaying = Some(leep_cli::state::Overlaying {
+        base: ctx.wc.state.base,
+        paths: vec!["a.txt".into()],
+        ..Default::default()
+    });
+    ctx.wc.save_state().unwrap();
+    let e = restore::run(
+        &mut ctx,
+        &RestoreArgs {
+            paths: vec!["a.txt".into()],
+            source: None,
+            force: false,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        said(&e).contains("was cut off while writing a.txt"),
+        "{}",
+        said(&e)
+    );
+    let e = resolve::run(
+        &mut ctx,
+        &ResolveArgs {
+            paths: vec!["a.txt".into()],
+            force: false,
+            ours: false,
+            theirs: false,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        said(&e).contains("was cut off while writing a.txt"),
+        "{}",
+        said(&e)
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "half\n"
+    );
+    assert!(ctx.wc.state.overlaying.is_some());
 }

@@ -42,6 +42,7 @@ mod land_fast;
 mod land_parent_scan;
 pub mod land_priority;
 mod land_split;
+mod land_stack;
 mod land_stage;
 mod landed_copies;
 pub mod lazy_tree;
@@ -150,6 +151,8 @@ mod scope_maint_tests;
 mod scope_tests;
 #[cfg(test)]
 mod sessions_equivalence_tests;
+#[cfg(test)]
+mod stack_join_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

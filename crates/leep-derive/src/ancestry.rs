@@ -845,9 +845,28 @@ impl Ancestors {
         id: ChangesetId,
         generation: u64,
     ) -> Result<bool> {
+        Ok(self
+            .contains_by(repo, id, generation, None)
+            .await?
+            .unwrap_or(false))
+    }
+
+    /// [`Ancestors::contains`], or `None` once `until` has passed, checked
+    /// before each changeset it expands: an in-memory store never makes a
+    /// read wait, so a timeout around the walk would not stop it.
+    pub(crate) async fn contains_by(
+        &mut self,
+        repo: &Repo,
+        id: ChangesetId,
+        generation: u64,
+        until: Option<tokio::time::Instant>,
+    ) -> Result<Option<bool>> {
         while let Some(&(g, top)) = self.heap.peek() {
             if self.seen.contains(&id) || g <= generation {
                 break;
+            }
+            if until.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                return Ok(None);
             }
             self.heap.pop();
             let parents = self.reader.parents(repo, top, g).await?;
@@ -863,7 +882,7 @@ impl Ancestors {
                 }
             }
         }
-        Ok(self.seen.contains(&id))
+        Ok(Some(self.seen.contains(&id)))
     }
 }
 

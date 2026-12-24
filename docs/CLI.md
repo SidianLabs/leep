@@ -1510,13 +1510,17 @@ cherry-pick, revert, stash apply, sync or land) that is killed while
 writing cannot undo them: the files it was about to write were recorded
 first, so until `leep checkout --force BASE` puts the base's files back,
 `leep status`, `leep commit`, `leep squash`, `leep checkout` without
-`--force` and the commands that write files refuse and name them. That
-checkout discards every uncommitted edit in the working copy, not only
-these files: copy any edit you want to keep elsewhere first. Files among
-them the base does not have stay, and are yours to delete. If the command
-was a `leep sync` that had taken a snapshot of your edits, the refusal does
-not name the snapshot. A merge or pick cut off this way is not recorded,
-so run it again. `leep restore PATH` puts a file back to its base version.
+`--force`, `leep restore`, `leep resolve` and the commands that write
+files refuse and name them. That checkout also drops every other
+uncommitted edit in the working copy, not only these files: copy the files
+you changed out of the folder first (`leep diff --stat` lists them). Files
+among them the base does not have stay, and are yours to delete. If the
+command was a `leep sync` that had taken a snapshot of your edits, the
+refusal does not name the snapshot. A merge, cherry-pick or revert is
+recorded with the files before its first write, so one cut off this way is
+refused with `leep merge --abort` (or `cherry-pick`, `revert`) instead,
+which puts back only what it wrote and keeps every other change
+("Giving up a merge, cherry-pick or revert" below).
 
 ## Resolving a conflicted file
 
@@ -1548,6 +1552,48 @@ sides changed identically does not make the lines next to it conflict
 ([ADR 0071](adr/0071-criss-cross-merges-check-every-base.md) covers the
 criss-cross case: a file one side never touched after both lines merged
 the same work).
+
+## Giving up a merge, cherry-pick or revert
+
+`leep merge --abort`, `leep cherry-pick --abort` and `leep revert --abort`
+throw away only what the operation wrote: each path it wrote or removed goes
+back as the base has it, with any edits made to it since, and each file it
+created is removed, an ignored one too. Every other change stays as it is,
+and the output names both lists: `Aborted the cherry-pick; ... (2 changes
+discarded: a.txt, b.txt)`, then `Kept as they are, as the cherry-pick did not
+write them: c.txt`. `--json` gives `discarded` (the count of the discarded
+paths only), `discarded_paths`, `kept_paths`, `not_reached_paths` and
+`sure`.
+
+The operation records every path it writes, with the content it writes
+there, before its first write. When it was cut off while writing, a path goes
+back only where the disk holds what the operation wrote there; one it had not
+reached yet, or one edited since, is kept and named (`Kept as they are, as the
+cherry-pick was cut off before it wrote them or they were edited since`).
+The abort records the paths it puts back before its first write, too: while
+it is cut off, other commands refuse and name `leep cherry-pick --abort`,
+which runs it again to the end. Each path is looked at again just before it is
+written, so a file edited after the abort looked at it is not written over:
+the abort stops and says so, and running it again keeps that file. The list
+of discarded paths is recorded before the first write as well, so the run
+that finishes a cut-off abort names what the earlier run threw away along
+with its own. While a write is cut off, `leep restore` and `leep resolve`
+refuse too.
+
+When the operation stops part way and cannot put back every file it wrote
+(a folder that became read-only, say), it stays recorded with them, so
+`leep cherry-pick --abort` (or `merge`, `revert`) puts them back later and
+keeps every other change; the hint names it.
+
+A stop recorded by an older leep, which did not record every path it wrote
+(`sure` is `false`), still throws away, and names as discarded, the edits
+of the paths it conflicted on and of the files it added: those it knows it
+wrote. An edit of any other path is kept, as the abort cannot tell whether
+the operation wrote it, and the output says so. An older leep cut off while
+writing left no record of the operation: commands then refuse and name
+`leep checkout --force`, which also drops every other uncommitted edit, so
+copy the files you changed (`leep diff --stat` lists them) out of the folder
+first.
 
 ## Resolving a conflicted land
 
@@ -1618,9 +1664,12 @@ skipped. A file the stack edited on top of a skipped change, and every
 path above or below it, is a conflict between the ref's version and the
 stack's own file, every difference marked; without markers when one side
 has no file, and `leep commit` then refuses until `leep resolve FILE`.
-The stack's side of such a conflict still holds the skipped change, marked
-as a difference like the rest: taking the stack's version there brings
-that change back, so keep only the lines your stack meant to change.
+The stack's side of such a conflict still holds the skipped change. Where
+the ref has reverted or changed those lines since, they are marked as a
+difference like the rest, and taking the stack's version there brings the
+skipped change back, so keep only the lines your stack meant to change;
+where the ref still has the change, both sides agree on those lines and
+nothing is marked there.
 
 `leep search` asked while the server sheds searches (503 with
 `Leep-Refused`) asks again up to 4 times within 30 s, saying so on stderr

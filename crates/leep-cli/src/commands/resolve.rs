@@ -44,6 +44,10 @@ pub struct ResolveArgs {
 }
 
 pub fn run(ctx: &mut Ctx, args: &ResolveArgs) -> Result<i32> {
+    // A write cut off part way leaves a mix: putting files back or taking
+    // a side there could remove what is the user's (an ignored file at a
+    // path the operation created); its `--abort` or a checkout settles it.
+    ctx.refuse_overlaying()?;
     let specs: Vec<String> = args
         .paths
         .iter()
