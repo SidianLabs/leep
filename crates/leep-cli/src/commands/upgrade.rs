@@ -11,7 +11,7 @@ use reqwest::blocking::Response;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, LOCATION};
 use serde::Serialize;
 
-use crate::client::{parse_extra_headers, EXTRA_HEADERS_ENV};
+use crate::client::parse_extra_headers;
 use crate::error::{CliError, ErrorKind, Result};
 use crate::redirect;
 use crate::release::{self, Manifest};
@@ -76,6 +76,7 @@ pub fn run(
     args: &UpgradeArgs,
     server: Option<&str>,
     token: Option<&str>,
+    extra: Option<&str>,
     json: bool,
 ) -> Result<i32> {
     let base = args
@@ -85,7 +86,7 @@ pub fn run(
         .map(|b| b.trim().to_string())
         .filter(|b| !b.is_empty())
         .unwrap_or_else(|| release::DEFAULT_BASE.to_string());
-    let fetch = Fetcher::new(server, token)?;
+    let fetch = Fetcher::new(server, token, extra)?;
     let manifest_url = release::manifest_url(&base, args.to.as_deref());
     let manifest = Manifest::parse(&fetch.get(&manifest_url, None)?).map_err(|e| {
         CliError::new(
@@ -279,7 +280,10 @@ fn http() -> Result<reqwest::blocking::Client> {
 }
 
 impl Fetcher {
-    fn new(server: Option<&str>, token: Option<&str>) -> Result<Fetcher> {
+    /// `token` and `extra` (the text of
+    /// [`EXTRA_HEADERS_ENV`](crate::client::EXTRA_HEADERS_ENV)) are what the
+    /// CLI lets go to `server` ([`crate::credentials`]).
+    fn new(server: Option<&str>, token: Option<&str>, extra: Option<&str>) -> Result<Fetcher> {
         let http = http()?;
         let origin = server
             .and_then(|s| reqwest::Url::parse(s).ok())
@@ -289,8 +293,8 @@ impl Fetcher {
             .map(|u| origin_of(&u));
         let mut auth = HeaderMap::new();
         if origin.is_some() {
-            if let Ok(extra) = std::env::var(EXTRA_HEADERS_ENV) {
-                auth = parse_extra_headers(&extra)?;
+            if let Some(extra) = extra {
+                auth = parse_extra_headers(extra)?;
             }
             if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
                 if let Ok(mut v) = HeaderValue::from_str(&format!("Bearer {t}")) {
@@ -310,6 +314,9 @@ impl Fetcher {
         for _ in 0..=redirect::MAX_HOPS {
             trusted = trusted && self.origin.as_ref() == Some(&origin_of(&url));
             let mut req = self.http.get(url.clone());
+            if self.origin.as_ref() == Some(&origin_of(&url)) {
+                crate::credentials::before_request();
+            }
             if trusted {
                 req = req.headers(self.auth.clone());
             }
@@ -415,7 +422,7 @@ mod tests {
         let (server, _a) = site(vec![
             "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
         ]);
-        let f = Fetcher::new(None, None).unwrap();
+        let f = Fetcher::new(None, None, None).unwrap();
         lines.push(
             f.get(&format!("{server}/{TEXT}"), None)
                 .unwrap_err()
@@ -489,7 +496,7 @@ mod tests {
         let (short, _a) = site(vec![cut.to_string()]);
         for (to, says) in [(&dead, dead.as_str()), (&short, "broke off")] {
             let (server, _b) = site(vec![answer("302 Found", &format!("{to}/a?sig=one-time"))]);
-            let f = Fetcher::new(None, None).unwrap();
+            let f = Fetcher::new(None, None, None).unwrap();
             let e = f.get(&format!("{server}/x"), None).unwrap_err().to_string();
             assert!(e.contains(says) && !e.contains("one-time"), "{e}");
         }
