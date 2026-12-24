@@ -387,7 +387,8 @@ fn reset(ctx: &mut Ctx) -> Result<i32> {
         ctx.wc.config.target_ref = bs.original_ref.clone();
         ctx.wc.save_config()?;
     }
-    if ctx.wc.state.failed_switch.take().is_some() {
+    let failed = ctx.wc.state.failed_switch.take().is_some();
+    if ctx.wc.state.squashed_from.take().is_some() || failed {
         ctx.wc.save_state()?;
     }
     BisectState::remove(&ctx.wc.root)?;

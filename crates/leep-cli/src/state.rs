@@ -288,6 +288,11 @@ pub struct State {
     /// names it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed_switch: Option<String>,
+    /// The branch whose `leep land --squash` moved this copy to its target.
+    /// A plain `leep land` would then land the next work on the target, so
+    /// it refuses while this is set; settled as `failed_switch` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squashed_from: Option<String>,
     /// Newest first, for `leep branch --left`; at most [`MAX_LEFT_BEHIND`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_behind: Vec<LeftBehind>,

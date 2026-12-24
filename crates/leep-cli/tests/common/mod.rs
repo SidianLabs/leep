@@ -246,6 +246,11 @@ pub struct Data {
     /// Apply this many more lands but answer them 500, like a server killed
     /// between the two.
     pub lose_land_answers: usize,
+    /// Apply this many more ref swaps but answer them 500.
+    pub lose_cas_answers: usize,
+    /// Run once when a merge is asked for, as another client would that
+    /// moves a ref after this one read it.
+    pub on_merge: Option<fn(&mut Data)>,
 }
 
 pub type Shared = Arc<Mutex<Data>>;
@@ -942,6 +947,25 @@ async fn cas_ref(
                 &format!("changeset {new} is not signed by a trusted key"),
             ));
         }
+        // As the server's policy asks of a swap what it asks of a land.
+        let approved = d
+            .reviews
+            .iter()
+            .rev()
+            .find(|(c, _)| *c == new)
+            .is_some_and(|(_, v)| *v == leep_core::review::Verdict::Approve);
+        if d.require_review.contains(&name) && !approved {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(
+                    ErrorResponse::new(format!(
+                        "changeset {new} {}",
+                        leep_core::review::NEEDS_REVIEW_MARKER
+                    ))
+                    .with_code(error_code::NEEDS_REVIEW),
+                ),
+            ));
+        }
     }
     d.set_ref(
         &name,
@@ -949,6 +973,10 @@ async fn cas_ref(
         r.operation.as_deref().unwrap_or("cas"),
         r.message,
     );
+    if d.lose_cas_answers > 0 {
+        d.lose_cas_answers -= 1;
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, "killed"));
+    }
     Ok((
         StatusCode::OK,
         Json(CasRefResponse {
@@ -1402,6 +1430,9 @@ async fn rebase(State(s): State<Shared>, Json(r): Json<RebaseRequest>) -> Resp<R
 /// are text. `clean` is relative to the first parent, like the real server's.
 async fn merge(State(s): State<Shared>, Json(r): Json<MergeRequest>) -> Resp<MergeResponse> {
     let mut d = s.lock().unwrap();
+    if let Some(hook) = d.on_merge.take() {
+        hook(&mut d);
+    }
     d.merges.push(r.clone());
     let [ours_id, theirs_id] = r.parents;
     for id in r.parents {

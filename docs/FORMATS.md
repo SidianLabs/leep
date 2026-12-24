@@ -2626,3 +2626,13 @@ pick refuse. While stopped, the working copy's target in
 `.leep/config.json` is `restack:NAME`, not a valid ref name, so a leep
 from before the field, which drops it when it rewrites the file, cannot
 land or sync from there. Nothing is sent to the server.
+
+## Squash mark (optional client state field, no server change)
+
+`.leep/state.json` gains the optional `squashed_from`: the branch whose
+`leep land --squash` moved the working copy to its target, set by that
+squash and cleared as `failed_switch` is (a switch that succeeds, `leep
+bisect reset`, or a land that names the target). While it is set, a plain
+`leep land` refuses. Absent means none; an older leep ignores it, and one
+that rewrites the file drops it, which only lifts the refusal. Nothing is
+sent to the server.
