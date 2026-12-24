@@ -138,7 +138,8 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
             CliError::user("nothing to land: this working copy has no commits yet")
         })?;
     let brought = land_merges(ctx, &branch, tip, target)?;
-    let done = squash_and_land(ctx, &branch, tip, target, &given, args, key);
+    let moved = brought.map(|from| (branch.as_str(), from, tip));
+    let done = squash_and_land(ctx, &branch, tip, target, &given, args, key, moved);
     if let (Err(_), Some(from)) = (&done, brought) {
         eprintln!(
             "note: {branch} moved from {} to {} with the clean merges of {target} this \
@@ -152,6 +153,7 @@ pub fn run(ctx: &mut Ctx, target: Option<&str>, args: &SquashArgs) -> Result<i32
 }
 
 /// The squash itself, once the branch's head is the working copy's base.
+#[allow(clippy::too_many_arguments)]
 fn squash_and_land(
     ctx: &mut Ctx,
     branch: &str,
@@ -160,6 +162,7 @@ fn squash_and_land(
     given: &str,
     args: &SquashArgs,
     key: Option<AuthorKey>,
+    branch_moved: Option<BranchMoved>,
 ) -> Result<i32> {
     let branch = branch.to_string();
     let given = given.to_string();
@@ -179,7 +182,7 @@ fn squash_and_land(
         None => match prepare(ctx, &branch, tip, target, &given, args)? {
             Prepared::Squash(id, checked) => (id, checked),
             Prepared::Already { head, why } => {
-                return already_there(ctx, &branch, tip, target, head, why)
+                return already_there(ctx, &branch, tip, target, head, why, branch_moved)
             }
         },
     };
@@ -217,6 +220,7 @@ fn squash_and_land(
             if ctx.json {
                 let mut v = land_json(&resp, target)?;
                 v["squashed"] = serde_json::json!({ "ref": branch, "head": tip, "changeset": id });
+                add_moved(&mut v, branch_moved);
                 print_json(&v)?;
             } else {
                 outln!("Landed {landed} on {target}: {branch} as one changeset");
@@ -457,6 +461,7 @@ fn already_there(
     target: &str,
     head: ChangesetId,
     why: Already,
+    moved: Option<BranchMoved>,
 ) -> Result<i32> {
     if ctx.wc.state.pending_squash.is_some() {
         ctx.wc.state.pending_squash = None;
@@ -470,7 +475,7 @@ fn already_there(
         // The land answer's shape, so decoders keep working; `squashed`
         // names no changeset, since none was made. `nothing_to_land` is
         // what says that nothing landed.
-        print_json(&serde_json::json!({
+        let mut v = serde_json::json!({
             "status": "landed",
             "landed": head,
             "rebased": false,
@@ -478,7 +483,9 @@ fn already_there(
             "target_ref": target,
             "squashed": { "ref": branch, "head": tip, "changeset": null },
             "nothing_to_land": { "reason": reason, "landed_as": landed_as },
-        }))?;
+        });
+        add_moved(&mut v, moved);
+        print_json(&v)?;
         return Ok(0);
     }
     match (reason, landed_as) {
@@ -659,10 +666,25 @@ fn create_claiming(
 /// Most local merges of the target that a squash lands on the branch itself.
 const MERGES_CAP: usize = 16;
 
+/// The branch, and its head before and after the squash landed local merges
+/// on it.
+type BranchMoved<'a> = (&'a str, ChangesetId, ChangesetId);
+
+/// Name in `--json` the branch's move by this command, so a script sees it:
+/// absent when the branch did not move.
+fn add_moved(v: &mut serde_json::Value, moved: Option<BranchMoved>) {
+    if let Some((branch, from, to)) = moved {
+        v["branch_moved"] = serde_json::json!({ "ref": branch, "from": from, "to": to });
+    }
+}
+
 /// Land on `branch` the local commits above its head when every one is a
 /// merge of the target exactly as the server makes it, unedited: nothing in
-/// them was written by hand, so nothing unreviewed or untested lands. The
-/// move swaps from the head read here, so a branch that moved meanwhile is
+/// them was written by hand. A clean merge can still fail to build or pass
+/// its tests when both sides changed things that depend on each other, so
+/// the combination is tested only if someone tested it, and nothing on the
+/// branch has seen it before this lands it there. The move swaps from the
+/// head read here, so a branch that moved meanwhile is
 /// refused, never rebased, and the server's policy for the branch applies as
 /// to a land. Anything else is left to [`check_at_branch_head`], which
 /// refuses it as before. Returns the head it moved the branch from.
@@ -746,7 +768,9 @@ fn land_merges(
         .with_hint("`leep sync` brings it in; check the result, then squash"));
     }
     eprintln!(
-        "landed {} on {branch} (from {}): {} of {target}, as the server makes them",
+        "landed {} on {branch} (from {}): {} of {target}, as the server makes them; the \
+         merged result was not on {branch} before, so no check that runs on {branch} has \
+         seen it",
         short(tip),
         short(head),
         plural(merges, "clean merge")
@@ -941,13 +965,16 @@ fn co_author_lines<'a>(messages: impl Iterator<Item = &'a str>) -> Vec<String> {
 }
 
 /// Put the clean working copy on what landed, so the next work starts there.
+/// The mark is saved before the target, so a save that fails between them
+/// leaves a copy that refuses a plain land, never one on the target without
+/// the mark.
 fn follow(ctx: &mut Ctx, branch: &str, target: &str, landed: ChangesetId) -> Result<()> {
     materialize(ctx, landed, false)?;
-    ctx.wc.config.target_ref = target.to_string();
-    ctx.wc.save_config()?;
     ctx.wc.state.failed_switch = None;
     ctx.wc.state.squashed_from = Some(branch.to_string());
-    ctx.wc.save_state()
+    ctx.wc.save_state()?;
+    ctx.wc.config.target_ref = target.to_string();
+    ctx.wc.save_config()
 }
 
 #[cfg(test)]

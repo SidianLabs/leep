@@ -1061,14 +1061,22 @@ if no file differs.
   `leep land` yet) is landed on the branch first, by the squash itself, but
   only when every local commit is a merge of the target into the branch
   and each is exactly the merge the server makes of the same two parents
-  (asked for again, it gives the same id). A merge whose conflicts were
-  resolved, or one edited since, holds lines nobody reviewed or tested and
-  is refused as above. The branch moves by a swap from the head the squash
-  read, so a branch that moved meanwhile is refused, not rebased, and the
-  server's policy for the branch applies as it does to a land. It prints
-  `landed ID on BRANCH (from OLD): N clean merges of TARGET, as the server
-  makes them`. If the squash then stops, a note says the branch has moved
-  and running it again goes on from there.
+  (asked for again, it gives the same id). Nothing in such a merge was
+  written by hand. A merge whose conflicts were resolved, or one edited
+  since, holds lines nobody wrote down for review and is refused as above.
+  A clean merge can still fail to build or pass its tests when both sides
+  changed things that depend on each other: the merged result was not on
+  the branch before, so no check that runs on the branch has seen it, and
+  it is tested only if someone tested it here. The branch moves by a swap
+  from the head the squash read, so a branch that moved meanwhile is
+  refused, not rebased, and the server's policy for the branch applies as
+  it does to a land. It prints `landed ID on BRANCH (from OLD): N clean
+  merges of TARGET, as the server makes them; the merged result was not on
+  BRANCH before, so no check that runs on BRANCH has seen it`, and `--json`
+  adds `branch_moved: {ref, from, to}` (absent when the branch did not
+  move). If the squash then stops, a note says the branch has moved and
+  running it again goes on from there. To land only what the branch's
+  checks saw, land the merge on the branch first and wait for them.
 - **Credit and provenance.** `Co-Authored-By` trailers of the branch's
   commits are copied, once each. `--trailer`, `--author`, `--sign` (see
   "Signing changesets"), the `agent.*` flags and `commit.trailers` work as
@@ -1077,7 +1085,10 @@ if no file differs.
   any land, so nothing that landed meanwhile is undone. A note names the
   base, the head it was rebased onto and what landed: its files are not the
   ones the checks ran on. `--exact` refuses instead. If it conflicts, nothing
-  lands (exit 5): merge the target into the branch, as above.
+  lands (exit 5): merge the target into the branch, as above. `--exact`
+  lands the branch's tree as it is after any clean local merge the squash
+  landed on the branch first (above): that tree is exact, but no check on
+  the branch has run on it.
 - **A cherry-picked change** from the target counts as the branch's own. If
   the target has reverted it since, landing the branch brings it back, as
   merging the branch would.
@@ -1087,7 +1098,9 @@ if no file differs.
   the ref is named once (`leep land --ref main`) or `leep switch main` (or
   any switch) settles it, as after a switch that failed: the next work would
   otherwise land on the target unreviewed. `land.require-ref` keeps its own
-  meaning.
+  meaning. `leep bisect reset` keeps the mark. The guard is the CLI's: the
+  MCP server's land and a new copy made by `leep workspace add` do not
+  carry it.
 - **Running it again** is safe. After a lost answer it sends the same land
   again, which cannot land twice; after a refusal for review it uses the same
   changeset, as long as the branch, the target and the message are the same.

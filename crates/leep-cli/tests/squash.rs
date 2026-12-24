@@ -726,10 +726,15 @@ fn a_plain_land_after_a_squash_waits_for_the_ref_to_be_named() {
     let env = Env::new();
     env.write("a.txt", "a2\n");
     env.commit("one");
-    let out = env.run(&SQUASH);
+    let out = env.run(&[&["--json"][..], &SQUASH[..]].concat());
     let err = text(&out.stderr);
     assert!(out.status.success(), "{err}");
     assert!(err.contains("A plain `leep land` here is refused"), "{err}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        v.get("branch_moved").is_none(),
+        "nothing moved the branch: {v}"
+    );
     let landed = env.head("main");
 
     env.write("a.txt", "a3\n");
@@ -801,16 +806,23 @@ fn a_clean_local_merge_of_the_target_is_landed_on_the_branch_first() {
     env.ok(&["merge", "main"]);
     let tip: ChangesetId = env.base().split(' ').nth(1).unwrap().parse().unwrap();
 
-    let out = env.run(&[&SQUASH[..], &["--exact"]].concat());
+    let out = env.run(&[&["--json"][..], &SQUASH[..], &["--exact"]].concat());
     let err = text(&out.stderr);
     assert!(out.status.success(), "{err}");
     let said = format!(
-        "landed {} on review/x (from {}): 2 clean merges of main, as the server makes them",
+        "landed {} on review/x (from {}): 2 clean merges of main, as the server makes them; \
+         the merged result was not on review/x before, so no check that runs on review/x has \
+         seen it",
         short(tip),
         short(head)
     );
     assert!(err.contains(&said), "{err}");
     assert_eq!(env.head("review/x"), tip);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["branch_moved"],
+        serde_json::json!({ "ref": "review/x", "from": head, "to": tip })
+    );
     let cs = env.changeset(env.head("main"));
     assert_eq!(cs.parents, [main]);
     let paths: Vec<&str> = cs.changes.keys().map(|p| p.as_str()).collect();
@@ -1026,4 +1038,91 @@ fn signatures_and_reviews_are_neither_dropped_nor_faked() {
         .map(|s| s.0)
         .collect();
     assert_eq!(signed, [env.head("main")]);
+}
+
+/// A bisect run after a squash puts the copy back on the target, so the
+/// mark stays.
+#[test]
+fn a_bisect_after_a_squash_keeps_the_guard() {
+    let env = Env::new();
+    let root = env.head("main");
+    env.write("a.txt", "a2\n");
+    env.commit("one");
+    env.ok(&SQUASH);
+    let mut at = env.head("main");
+    for i in 0..3 {
+        at = env
+            .mock
+            .seed(Some(at), &[(&format!("m{i}.txt"), "m\n", REG)], &[]);
+    }
+    env.ok(&["sync"]);
+    env.ok(&["bisect", "start", "main", &root.to_string()]);
+    env.ok(&["bisect", "reset"]);
+    env.write("a.txt", "a3\n");
+    env.ok(&["commit", "-m", "next"]);
+    let out = env.run(&["land"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("when review/x was squashed onto it"), "{err}");
+    assert_eq!(env.head("main"), at);
+}
+
+/// What is above the branch's head is not a merge of the target into it:
+/// a merge into an older head, a merge the other way round, and more
+/// merges than the cap. Each is refused and nothing moves.
+#[test]
+fn merges_that_are_not_the_targets_into_the_branch_are_refused() {
+    let check = |env: &Env, why: &str| {
+        let (x, main, made) = (env.head("review/x"), env.head("main"), env.made());
+        let out = env.run(&SQUASH);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains(why), "{why}: {err}");
+        assert_eq!((env.head("review/x"), env.head("main")), (x, main), "{why}");
+        // Asking a merge again may write that merge, nothing else.
+        assert!(env.made() <= made + 1, "{why}");
+    };
+
+    // Into an older head of the branch.
+    let env = Env::new();
+    env.write("new.txt", "n\n");
+    let older = env.commit("one");
+    env.write("new.txt", "n2\n");
+    env.commit("two");
+    env.mock
+        .seed(Some(env.head("main")), &[("theirs.txt", "t\n", REG)], &[]);
+    env.ok(&["reset", "--hard", "--force", &older.to_string()]);
+    env.ok(&["merge", "main"]);
+    check(&env, "would drop");
+
+    // The target's side first: main with the branch merged into it.
+    let env = Env::new();
+    env.write("new.txt", "n\n");
+    let head = env.commit("one");
+    let main = env
+        .mock
+        .seed(Some(env.head("main")), &[("theirs.txt", "t\n", REG)], &[]);
+    let reversed = {
+        let mut d = env.mock.data.lock().unwrap();
+        let mut cs = d.changesets[&main].clone();
+        cs.parents = vec![main, head];
+        cs.message = "main takes review/x".into();
+        cs.changes = d.changesets[&head].changes.clone();
+        d.insert(cs)
+    };
+    env.ok(&["reset", "--hard", "--force", &reversed.to_string()]);
+    check(&env, "is not a merge of main into review/x");
+
+    // More than the cap of 16.
+    let env = Env::new();
+    env.write("new.txt", "n\n");
+    env.commit("one");
+    let mut main = env.head("main");
+    for i in 0..17 {
+        main = env
+            .mock
+            .seed(Some(main), &[(&format!("t{i}.txt"), "t\n", REG)], &[]);
+        env.ok(&["merge", "main"]);
+    }
+    check(&env, "more than 16");
 }
