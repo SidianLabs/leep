@@ -588,10 +588,16 @@ Both later gain the optional `wrote`: an object from each path the operation
 writes or removes to the content hash it writes there (`null`: removed),
 recorded before its first write. `--abort` throws away only those paths, and
 after a cut-off write only where the disk holds that content. Absent in a
-state an older leep wrote; `--abort` then keeps the edits it cannot be sure
-of. `overlaying` gains the optional `aborting` (`true` while an `--abort`
-puts its paths back; absent means `false`), so that a cut-off abort is named
-as one. An older leep ignores both.
+state an older leep wrote; `--abort` then still throws away, and names, the
+edits of the conflicted paths and of the files the operation added, and
+keeps every other edit, which it cannot be sure of. `overlaying` gains the
+optional `aborting` (`true` while an `--abort` puts its paths back; absent
+means `false`), so that a cut-off abort is named as one, and the optional
+`discarded` (the paths the abort throws away, recorded before its first
+write; absent means none), so that the run that finishes a cut-off abort
+names them too. A merge or pick whose write stopped and could not put back
+every file stays recorded next to `overlaying`. An older leep ignores the
+new fields.
 
 ## SQL schema (leep-meta)
 

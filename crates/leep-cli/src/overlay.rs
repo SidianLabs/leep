@@ -581,6 +581,7 @@ pub fn apply_with(
             base: before.base,
             paths: todo.iter().map(|p| p.to_string()).collect(),
             aborting: false,
+            discarded: Vec::new(),
         });
         if let Some(p) = &pending {
             p.record(&mut ctx.wc.state);
@@ -714,13 +715,19 @@ pub fn apply_with(
         let done = rollback(ctx, journal, saved_in);
         if !todo.is_empty() {
             // Clear the record of the write, unless a file could not be put
-            // back: then it stays a mix, and commands keep refusing.
+            // back: then it stays a mix, and commands keep refusing. The
+            // merge or pick stays recorded with it, so that its `--abort`
+            // can put those files back and keep every other change.
             if !done.failed.is_empty() {
                 ctx.wc.state.overlaying = Some(Overlaying {
                     base: ctx.wc.state.base,
                     paths: done.failed.iter().map(|l| l.path.clone()).collect(),
                     aborting: false,
+                    discarded: Vec::new(),
                 });
+                if let Some(p) = &pending {
+                    p.record(&mut ctx.wc.state);
+                }
             }
             let _ = ctx.wc.save_state();
         }
@@ -731,9 +738,20 @@ pub fn apply_with(
                 let _ = fs::remove_dir_all(d);
             }
         }
+        let op = match (
+            &ctx.wc.state.merge_in_progress,
+            &ctx.wc.state.pick_in_progress,
+        ) {
+            _ if done.failed.is_empty() => None,
+            (Some(_), _) => Some("merge"),
+            (None, Some(p)) if p.revert => Some("revert"),
+            (None, Some(_)) => Some("cherry-pick"),
+            (None, None) => None,
+        };
         let back = Back {
             base,
             target_ref: &ctx.wc.config.target_ref,
+            op,
         };
         return Err(rolled_back(e, stopped_at, &done, snapshot, &back));
     }
@@ -963,6 +981,9 @@ fn listed(paths: &[&str]) -> (String, bool) {
 struct Back<'a> {
     base: Option<ChangesetId>,
     target_ref: &'a str,
+    /// The merge, cherry-pick or revert kept on record with the files that
+    /// could not be put back, whose `--abort` is the way out.
+    op: Option<&'static str>,
 }
 
 impl Back<'_> {
@@ -1115,11 +1136,17 @@ fn rolled_back(
                 by_count(one, "it", "them")
             )
         };
-        hint.push(format!(
-            "commands refuse until `leep checkout --force {rev}`{puts}; it discards every \
-             uncommitted edit in the working copy, so copy any edit you want to keep \
-             elsewhere first"
-        ));
+        match back.op {
+            Some(op) => hint.push(format!(
+                "commands refuse until `leep {op} --abort`, which puts back the files the \
+                 {op} wrote and keeps every other change"
+            )),
+            None => hint.push(format!(
+                "commands refuse until `leep checkout --force {rev}`{puts}; it also drops \
+                 every other uncommitted edit in the working copy, so copy the files you \
+                 changed out of the folder first"
+            )),
+        }
         for (existed, it, them) in [
             (false, "delete it", "delete them"),
             (
@@ -1403,6 +1430,7 @@ mod tests {
         let back = Back {
             base: None,
             target_ref: "main",
+            op: None,
         };
         let e = rolled_back(CliError::user("io error"), None, &done, None, &back);
         let msg = e.message();
@@ -1428,6 +1456,7 @@ mod tests {
         let back = Back {
             base: None,
             target_ref: "main",
+            op: None,
         };
         let e = rolled_back(CliError::user("io error"), None, &done, None, &back);
         let hint = e.hint().unwrap();

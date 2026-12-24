@@ -296,6 +296,11 @@ pub struct Overlaying {
     /// those paths back, so that a cut-off abort is named as one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub aborting: bool,
+    /// With `aborting`: every path the abort throws away, saved before its
+    /// first write, so that a run after a cut-off names what the earlier
+    /// run already put back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discarded: Vec<String>,
 }
 
 /// Commits left behind that are remembered.

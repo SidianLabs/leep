@@ -1501,9 +1501,26 @@ The abort records the paths it puts back before its first write, too: while
 it is cut off, other commands refuse and name `leep cherry-pick --abort`,
 which runs it again to the end. Each path is looked at again just before it is
 written, so a file edited after the abort looked at it is not written over:
-the abort stops and says so, and running it again keeps that file. A stop
-recorded by an older leep, which did not record every path it wrote, keeps
-every edit it cannot tell is the operation's (`sure` is `false`) and says so.
+the abort stops and says so, and running it again keeps that file. The list
+of discarded paths is recorded before the first write as well, so the run
+that finishes a cut-off abort names what the earlier run threw away along
+with its own. While a write is cut off, `leep restore` and `leep resolve`
+refuse too.
+
+When the operation stops part way and cannot put back every file it wrote
+(a folder that became read-only, say), it stays recorded with them, so
+`leep cherry-pick --abort` (or `merge`, `revert`) puts them back later and
+keeps every other change; the hint names it.
+
+A stop recorded by an older leep, which did not record every path it wrote
+(`sure` is `false`), still throws away, and names as discarded, the edits
+of the paths it conflicted on and of the files it added: those it knows it
+wrote. An edit of any other path is kept, as the abort cannot tell whether
+the operation wrote it, and the output says so. An older leep cut off while
+writing left no record of the operation: commands then refuse and name
+`leep checkout --force`, which also drops every other uncommitted edit, so
+copy the files you changed (`leep diff --stat` lists them) out of the folder
+first.
 
 ## Resolving a conflicted land
 

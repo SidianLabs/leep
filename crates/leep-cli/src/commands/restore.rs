@@ -118,6 +118,10 @@ pub fn check_scope(ctx: &Ctx, spec: &str) -> Result<()> {
 }
 
 pub fn run(ctx: &mut Ctx, args: &RestoreArgs) -> Result<i32> {
+    // A write cut off part way leaves a mix: putting files back or taking
+    // a side there could remove what is the user's (an ignored file at a
+    // path the operation created); its `--abort` or a checkout settles it.
+    ctx.refuse_overlaying()?;
     clear_tmp(&ctx.wc.root);
     let specs: Vec<String> = args
         .paths

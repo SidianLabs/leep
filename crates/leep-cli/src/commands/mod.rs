@@ -173,10 +173,12 @@ impl Ctx {
             ))
             .with_hint(format!(
                 "`leep checkout --force {back}` puts every file back as {has} it, \
-                 and discards every uncommitted edit in the working copy, not only \
-                 these files: copy any edit you want to keep elsewhere first. Files \
-                 among these that the base does not have stay; delete them. Then run \
-                 the command again"
+                 and it also drops every other uncommitted edit in the working copy, \
+                 not only these files. To keep your edits, copy the files you changed \
+                 out of the folder first (`leep diff --stat` lists every file that \
+                 differs from the base, these included), and put them back after. \
+                 Files among these that the base does not have stay; delete them. \
+                 Then run the command again"
             )));
         }
         Ok(())

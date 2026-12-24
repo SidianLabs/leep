@@ -11,7 +11,10 @@
 //! - `--abort` finishes, or refuses with a hint that, followed, lets it
 //!   finish; the folder then holds the base and the user's own changes;
 //! - every byte the user wrote is in the folder, in the commit they made,
-//!   or in a file the output lists as discarded; the count is that list's.
+//!   or in a file the output lists as discarded; the count is that list's;
+//! - the last run's list names every path whose edit is gone, also those
+//!   a killed earlier run threw away (the kills include one after the
+//!   abort's last write, before it saves).
 #![cfg(unix)]
 
 mod common;
@@ -25,6 +28,7 @@ use common::Mock;
 use leep_cli::cache::Cache;
 use leep_cli::commands::commit::{self, CommitArgs};
 use leep_cli::commands::init::{self, InitArgs};
+use leep_cli::commands::integrate::ABORT_WRITTEN;
 use leep_cli::commands::merge::{self, MergeArgs};
 use leep_cli::commands::pick::{self, CherryPickArgs, RevertArgs};
 use leep_cli::commands::resolve::{self, ResolveArgs};
@@ -63,16 +67,19 @@ enum Act {
     TakeTheirs,
     Folder,
     EditOther,
+    /// Edit `f.txt`, which always conflicts.
+    EditF,
     CommitByHand,
 }
 
-const ACTS: [Act; 7] = [
+const ACTS: [Act; 8] = [
     Act::Nothing,
     Act::Edit,
     Act::Delete,
     Act::TakeTheirs,
     Act::Folder,
     Act::EditOther,
+    Act::EditF,
     Act::CommitByHand,
 ];
 
@@ -359,6 +366,8 @@ struct Run<'a> {
     committed: Option<ChangesetId>,
     /// Paths the operation never wrote: an edit of one stays in the folder.
     untouched: BTreeSet<String>,
+    /// Paths moved out of the folder by following a hint.
+    moved: BTreeSet<String>,
     serial: usize,
     what: String,
 }
@@ -386,6 +395,7 @@ impl Run<'_> {
         fs::create_dir_all(to.parent().unwrap()).unwrap();
         fs::rename(self.dir.join(path), &to)
             .unwrap_or_else(|e| panic!("{}: move {path}: {e}", self.what));
+        self.moved.insert(path.to_string());
     }
 
     fn follow(&mut self, e: &CliError) -> bool {
@@ -504,7 +514,7 @@ fn one_case(c: Case, n: &mut Count) {
     made.0.unwrap();
     let mut k = 0;
     for op_kill in [None, Some(P), Some("f.txt")] {
-        for abort_kill in [None, Some(P), Some("f.txt")] {
+        for abort_kill in [None, Some(P), Some("f.txt"), Some(ABORT_WRITTEN)] {
             for act in ACTS {
                 k += 1;
                 let what = format!("{c:?} op kill {op_kill:?} {act:?} abort kill {abort_kill:?}");
@@ -537,6 +547,7 @@ fn one_run(
         theirs_too: BTreeSet::new(),
         committed: None,
         untouched: BTreeSet::new(),
+        moved: BTreeSet::new(),
         serial: 0,
         what: what.to_string(),
     };
@@ -590,6 +601,7 @@ fn one_run(
             r.write(&format!("{P}/inner.txt"), "folder");
         }
         Act::EditOther => r.write("g.txt", "edit of g"),
+        Act::EditF => r.write("f.txt", "edit of f"),
         Act::CommitByHand => {
             let st = &r.ctx.wc.state;
             let paths: Vec<String> = st
@@ -763,6 +775,17 @@ fn check(r: &Run, d: &serde_json::Value, n: &mut Count) {
             assert!(
                 !gone.iter().any(|g| g == top),
                 "{what}: {top} discarded ({d})"
+            );
+        }
+    }
+    // Every edit no longer in the folder, and not moved out by the test,
+    // is in the last run's list, whichever run threw it away.
+    for (path, bytes) in &r.mine {
+        let top = path.split('/').next().unwrap_or(path);
+        if disk.get(path) != Some(bytes) && !r.moved.contains(top) && !r.moved.contains(path) {
+            assert!(
+                gone.iter().any(|g| g == top || g == path),
+                "{what}: the user's {path} is gone and not named as discarded ({d})"
             );
         }
     }

@@ -77,6 +77,10 @@ pub fn print_conflicts(plan: &Plan, other: ChangesetId, labels: &Labels) {
     }
 }
 
+/// The name the write hooks see once an abort has written every path,
+/// before its final save.
+pub const ABORT_WRITTEN: &str = "(abort: all written)";
+
 /// Throw away an unfinished merge, cherry-pick or revert: the paths it wrote
 /// go back to the base, with any edits made to them since, and the files it
 /// created are removed. Every other change stays as it is: the base did not
@@ -103,6 +107,14 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
     };
     let sure = wrote.is_some();
     let cut = state.overlaying.is_some();
+    // Run again after a cut-off: what the earlier run threw away, saved
+    // before its first write, is named with what this run throws away.
+    let earlier: Vec<String> = state
+        .overlaying
+        .as_ref()
+        .filter(|o| o.aborting)
+        .map(|o| o.discarded.clone())
+        .unwrap_or_default();
     let mut ours: BTreeSet<String> = added
         .into_iter()
         .chain(wrote.iter().flat_map(|w| w.keys().cloned()))
@@ -135,12 +147,20 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
             not_reached.push(p);
         }
     }
+    let all_gone: Vec<String> = earlier
+        .iter()
+        .cloned()
+        .chain(back.iter().map(|(p, _)| p.clone()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     if !back.is_empty() {
         let state = &mut ctx.wc.state;
         state.overlaying = Some(Overlaying {
             base: state.base,
             paths: back.iter().map(|(p, _)| p.clone()).collect(),
             aborting: true,
+            discarded: all_gone.clone(),
         });
         let left: BTreeMap<String, Option<Hash>> = back.iter().cloned().collect();
         if let Some(m) = &mut state.merge_in_progress {
@@ -152,6 +172,8 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
         ctx.wc.save_state()?;
     }
     super::restore::put_back_checked(ctx, &back, &format!("leep {what} --abort"))?;
+    // For the tests of a kill after the last write, before the final save.
+    crate::materialize::test_hook::before_write(ABORT_WRITTEN);
     let state = &mut ctx.wc.state;
     state.merge_in_progress = None;
     state.pick_in_progress = None;
@@ -160,8 +182,8 @@ pub fn abort(ctx: &mut Ctx, what: &str) -> Result<i32> {
     state.sides.clear();
     state.overlaying = None;
     ctx.wc.save_state()?;
-    let gone: HashSet<&str> = back.iter().map(|(p, _)| p.as_str()).collect();
-    let discarded: Vec<&str> = back.iter().map(|(p, _)| p.as_str()).collect();
+    let gone: HashSet<&str> = all_gone.iter().map(String::as_str).collect();
+    let discarded: Vec<&str> = all_gone.iter().map(String::as_str).collect();
     let kept: Vec<&str> = entries
         .iter()
         .map(|e| e.path.as_str())
