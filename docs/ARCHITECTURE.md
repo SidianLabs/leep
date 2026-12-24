@@ -1214,6 +1214,12 @@ recorded server `LEEP_SERVER` does not name (`server_match.rs`), a command
 that writes refuses before its first request and a read warns once; only
 `leep config server URL` moves a working copy to a new address
 ([ADR 0136](adr/0136-leep-server-against-the-working-copy.md), Proposed).
+Credentials go only to the server they belong to (`credentials.rs`):
+`LEEP_TOKEN` and `LEEP_EXTRA_HEADERS` to the one `LEEP_SERVER` names, else
+the working copy's; the working copy's token to its server; the agent
+token to the server recorded with it; `--token` anywhere. What is held
+back is said once per command, and named again on a 401
+([ADR 0139](adr/0139-credentials-go-to-their-own-server.md), Proposed).
 `leep sync` and `leep rebase` replay local commits with `POST /v1/rebase`
 (`overlay::move_stack`), and first ask `POST /v1/landed-copies` which of
 them the target already holds as server copies, found as a land finds them

@@ -449,6 +449,7 @@ fn add(ctx: &mut Ctx, args: &AddArgs) -> Result<i32> {
             session: Some(session.clone()),
             model,
             token_file: None,
+            token_server: None,
         }
         .save(&new.root.join(DIR).join(agent_env::FILE))?;
         atomic_write(

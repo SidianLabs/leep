@@ -23,6 +23,9 @@ pub struct Data {
     pub requests: Vec<String>,
     /// The `Authorization` header of each of [`Data::requests`], if any.
     pub authorizations: Vec<Option<String>>,
+    /// Whether each of [`Data::requests`] carried [`GATE_HEADER`], the
+    /// header the tests put in `LEEP_EXTRA_HEADERS`.
+    pub gate_headers: Vec<bool>,
     /// Leave the last entry out of each diff answer, as a faulty server
     /// might; a client must notice rather than trust it.
     pub diff_drop: bool,
@@ -342,6 +345,9 @@ pub struct Tokens {
     pub read: &'static str,
 }
 
+/// The header name the tests give `LEEP_EXTRA_HEADERS`, with a made-up value.
+pub const GATE_HEADER: &str = "x-made-up-gate";
+
 /// Records every request in `Data::requests`, auth refusals included.
 async fn log_request(
     State(s): State<Shared>,
@@ -358,6 +364,7 @@ async fn log_request(
         let mut d = s.lock().unwrap();
         d.requests.push(line);
         d.authorizations.push(auth);
+        d.gate_headers.push(req.headers().contains_key(GATE_HEADER));
     }
     next.run(req).await
 }

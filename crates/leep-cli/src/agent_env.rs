@@ -37,6 +37,11 @@ pub struct AgentEnv {
     /// A file holding the token, owner-only and outside the working copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<PathBuf>,
+    /// The server the token is for, recorded when it was set (ADR 0139):
+    /// it goes to no other. Absent in a file from before; inside a working
+    /// copy the token then goes to the folder's own server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_server: Option<String>,
 }
 
 impl AgentEnv {
@@ -290,6 +295,7 @@ mod tests {
             session: Some("leep-1".into()),
             model: Some("m".into()),
             token_file: Some("/t".into()),
+            token_server: Some("https://leep.example/r".into()),
         };
         e.save(&p).unwrap();
         assert_eq!(AgentEnv::load(&p).unwrap(), e);

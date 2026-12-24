@@ -505,6 +505,13 @@ impl Client {
         )
     }
 
+    /// A client sending `token` and the extra headers `extra` (the text of
+    /// [`EXTRA_HEADERS_ENV`]) and nothing else: the CLI decides for each
+    /// server what goes ([`crate::credentials`]).
+    pub fn with_credentials(server: &str, token: Option<&str>, extra: Option<&str>) -> Self {
+        Self::with_headers(server, token, extra)
+    }
+
     /// [`Client::with_token`] with `extra` in place of [`EXTRA_HEADERS_ENV`].
     fn with_headers(server: &str, token: Option<&str>, extra: Option<&str>) -> Self {
         let mut builder = http_builder();
@@ -828,8 +835,10 @@ impl Client {
 
     /// The refusal for a request that writes from inside a private
     /// checkout (`crate::private`). Every request goes through here: through
-    /// [`Client::send`], or [`Client::send_once`] for one sent as built.
+    /// [`Client::send`], or [`Client::send_once`] for one sent as built. The
+    /// first also says what credentials were held back from this server.
     fn guard(&self, req: &reqwest::blocking::Request) -> Result<()> {
+        crate::credentials::before_request();
         let path = req.url().path();
         let base = reqwest::Url::parse(&self.base)
             .map(|u| u.path().trim_end_matches('/').to_string())
