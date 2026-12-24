@@ -116,3 +116,34 @@ since ADR 0119 made identities signed tokens that no server stores. The
   that is left for its own decision.
 - Not done: comments on pull requests are not brought into Leep notes,
   and GitHub check runs are not written back from Leep checks.
+
+## Amendment: only runs whose jobs ran decide a check
+
+Several workflow runs can cover one commit: main's push, a review ref made
+at that commit (the mirror pushes every new ref), a pull request whose run
+skips the jobs its push run already ran, a re-run. Taking the newest run
+per name let a skipped or cancelled copy decide. On one main commit, two
+push runs passed and a third, for a review ref, was cancelled by that ref's
+next push. Its check runs were the newest, so the commit read as failed. A
+skipped copy read as passed with no test run, which could also hide a
+failure.
+
+- Among a name's runs whose job ran or is still running (`success`,
+  `neutral`, `failure`, `timed_out`, `action_required`, `startup_failure`,
+  unfinished, or a conclusion GitHub adds later), the newest decides, as
+  before. A `skipped` or `cancelled` run never replaces one of them.
+- With none, `cancelled` runs are `fail`, as before. `skipped` runs alone
+  are no check: nothing is posted. This departs from GitHub's required
+  checks, which count a skipped job as passing. A Leep check says that a
+  test ran and passed.
+- A result posted under the old rule is put right at the next look at the
+  commit, while it is a mirrored ref's head (after a restart, and up to
+  hourly once finished). A pass posted for skipped runs alone is not taken
+  back, because there is nothing to post instead. `green/<ref>` never moves
+  back.
+- A checks policy that requires a check whose job is skipped on a ref's
+  push waits until a run of that job exists for the commit (an open pull
+  request runs `docker` and `perf`, which a review ref's push skips),
+  instead of seeing it pass.
+- A commit status with the same name as a check whose runs were all
+  skipped decides it; before, the skipped run did.

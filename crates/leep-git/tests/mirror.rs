@@ -3081,6 +3081,54 @@ fn github_checks_on_a_pushed_commit_become_leep_checks_on_its_changeset() {
     assert!(on(c1).contains(&("github.lint".to_string(), Outcome::Pass)));
 }
 
+/// A result the mirror posted is put right when GitHub's answer for the
+/// commit changes (a newer mirror reads a cancelled copy of a run that
+/// passed as a pass), also by a mirror started again. A check that is no
+/// longer there (only skipped runs) posts nothing, and Leep keeps the last.
+#[test]
+fn a_changed_github_answer_puts_a_posted_check_right() {
+    use leep_core::check::Outcome;
+    let f = fixture();
+    let leep = Local::new();
+    let (c1, _) = main_and_review(&leep, "review/git-a");
+    let gh = fake_github(&f);
+    *leep.check_grant.lock().unwrap() = vec!["github.test".to_string()];
+    let open = || {
+        let mut m = mirror::Mirror::open(sync_config(&f, false, true), &leep).unwrap();
+        m.set_github(Box::new(SharedGitHub(gh.clone())));
+        m
+    };
+    let on = |id| {
+        leep.checks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((c, _), _)| *c == id)
+            .map(|((_, n), e)| (n.clone(), e.outcome))
+            .collect::<Vec<_>>()
+    };
+    let mut m = open();
+    assert!(m.run_once());
+    let main = remote_head(&f, "refs/heads/main").unwrap();
+    gh.check(&main, "test", GhCheckState::Fail);
+    assert!(m.run_once());
+    assert_eq!(on(c1), vec![("github.test".to_string(), Outcome::Fail)]);
+    drop(m);
+
+    let mut m = open();
+    gh.check(&main, "test", GhCheckState::Pass);
+    assert!(m.run_once());
+    assert_eq!(on(c1), vec![("github.test".to_string(), Outcome::Pass)]);
+
+    let posts = *leep.check_posts.lock().unwrap();
+    gh.commit_checks.lock().unwrap().remove(&main);
+    for _ in 0..3 {
+        assert!(m.run_once());
+    }
+    assert_eq!(*leep.check_posts.lock().unwrap(), posts);
+    assert_eq!(on(c1), vec![("github.test".to_string(), Outcome::Pass)]);
+}
+
 /// Nothing happens, so GitHub is not asked: a new ref is looked at once for
 /// its pull request, and its checks only after a while. A landing is still
 /// noticed at once.
