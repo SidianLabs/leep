@@ -100,11 +100,15 @@ pub fn switch(ctx: &mut Ctx, args: &SwitchArgs) -> Result<i32> {
     if let Ok(mut wc) = WorkCopy::open(&ctx.wc.root) {
         let failed =
             (done.is_err() && args.name != wc.config.target_ref).then(|| args.name.clone());
-        if wc.state.failed_switch != failed {
+        // A switch that succeeds settles the target, so a squash's mark too.
+        let squashed = wc.state.squashed_from.clone().filter(|_| done.is_err());
+        if wc.state.failed_switch != failed || wc.state.squashed_from != squashed {
             wc.state.failed_switch = failed.clone();
+            wc.state.squashed_from = squashed.clone();
             let _ = wc.save_state();
         }
         ctx.wc.state.failed_switch = failed;
+        ctx.wc.state.squashed_from = squashed;
     }
     done
 }
