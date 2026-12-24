@@ -40,7 +40,26 @@ pub fn run(
     cache: Cache,
     json: bool,
 ) -> Result<(Ctx, i32)> {
-    let client = Client::with_token(server, token.as_deref()).with_busy_notes(!json);
+    let creds = crate::credentials::Creds {
+        token,
+        ..Default::default()
+    };
+    run_with(args, server, &creds, store_token, cache, json)
+}
+
+/// [`run`] sending what `creds` lets go to `server`
+/// ([`crate::credentials`]).
+pub fn run_with(
+    args: &InitArgs,
+    server: &str,
+    creds: &crate::credentials::Creds,
+    store_token: bool,
+    cache: Cache,
+    json: bool,
+) -> Result<(Ctx, i32)> {
+    let token = creds.token.clone();
+    let client = Client::with_credentials(server, token.as_deref(), creds.extra.as_deref())
+        .with_busy_notes(!json);
     // Ask first so an unreachable server does not leave a half-made `.leep`.
     let head = head_of(&client, &args.target_ref)?;
     let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));

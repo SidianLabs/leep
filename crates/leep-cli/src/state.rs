@@ -197,6 +197,11 @@ pub struct MergeState {
     /// cannot be sure of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrote: Option<BTreeMap<String, Option<Hash>>>,
+    /// The kind of each file in `wrote`, so that a mode change alone tells
+    /// a path it wrote from one it had not reached. A path missing here
+    /// (a state from a leep before it) is told by its content alone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wrote_kinds: BTreeMap<String, FileKind>,
 }
 
 /// A cherry-pick or revert that stopped on conflicts. The next `leep commit`
@@ -214,6 +219,9 @@ pub struct PickState {
     /// See [`MergeState::wrote`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrote: Option<BTreeMap<String, Option<Hash>>>,
+    /// See [`MergeState::wrote_kinds`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub wrote_kinds: BTreeMap<String, FileKind>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +291,136 @@ pub struct State {
     /// Newest first, for `leep branch --left`; at most [`MAX_LEFT_BEHIND`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_behind: Vec<LeftBehind>,
+    /// A `leep restack` stopped on a conflict, or about to publish its ref:
+    /// `--continue` and `--abort` read it, and other commands refuse while
+    /// it is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restack: Option<RestackState>,
+}
+
+impl State {
+    /// The command that gives up what is stopped here: a restack's stop is
+    /// recorded as a pick (so a commit records it as one), but only
+    /// `leep restack --abort` gives it up.
+    pub fn stopped_op(&self) -> Option<&'static str> {
+        match (
+            &self.restack,
+            &self.merge_in_progress,
+            &self.pick_in_progress,
+        ) {
+            (Some(_), _, _) => Some("restack"),
+            (None, Some(_), _) => Some("merge"),
+            (None, None, Some(p)) if p.revert => Some("revert"),
+            (None, None, Some(_)) => Some("cherry-pick"),
+            (None, None, None) => None,
+        }
+    }
+}
+
+/// See [`State::restack`]. An older leep that rewrites `state.json` drops
+/// it; the working copy's target then still names no ref the server takes
+/// ([`RestackState::stopped_target`]), so a plain land or sync from there
+/// fails instead of landing a part of the copies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestackState {
+    /// The stacked branch and its tip when the restack began.
+    pub branch: String,
+    pub branch_tip: ChangesetId,
+    /// What the copies go onto, as typed, and its head then.
+    pub target: String,
+    pub target_head: ChangesetId,
+    /// The ref the restack makes.
+    pub name: String,
+    /// Commits still to copy, oldest first; while stopped, the first is the
+    /// one whose conflict is being resolved.
+    pub left: Vec<ChangesetId>,
+    /// Copies made so far, oldest first: original and copy.
+    pub copied: Vec<(ChangesetId, ChangesetId)>,
+    /// Where the copies made so far end (`target_head` before the first).
+    pub onto: ChangesetId,
+    /// Lines saying what was left out, printed when it ends.
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// Set once every copy is made: the changeset `name` is created at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish: Option<ChangesetId>,
+    /// What the run took as already on the target, for its JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken: Option<Taken>,
+    /// The paths the current stop writes, each with the content it writes
+    /// there (`None`: it removes the path), saved before its first write.
+    /// A path is the stop's to throw away only once the stop was written
+    /// (`pick_in_progress`) or the path holds what the stop writes; with the
+    /// conflicting commit's paths, these are the only ones `--continue`
+    /// commits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stop_paths: BTreeMap<String, Option<Hash>>,
+    /// The kind of each file in `stop_paths`; a path missing here (a state
+    /// from a leep before it) is told by its content alone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stop_kinds: BTreeMap<String, FileKind>,
+    /// Copies that hold a resolution, oldest first: `--abort` names them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved: Vec<ChangesetId>,
+    /// Set by `--abort` in one save before its first write: from then on
+    /// `--continue` refuses, and `--abort` runs again to the end with what
+    /// it found the first time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aborting: Option<Aborting>,
+    /// Paths an ignore rule matches that a resolution `--continue`
+    /// committed took in, for its output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub took_ignored: Vec<String>,
+}
+
+/// See [`RestackState::aborting`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Aborting {
+    /// The commits made while stopped, oldest first, and the newest that
+    /// holds them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<ChangesetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_tip: Option<ChangesetId>,
+    /// The paths it throws away.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discarded: Vec<String>,
+    /// The branch's head on the server then (`None`: deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_head: Option<ChangesetId>,
+    /// Whether the new ref was already made, before a cut-off.
+    #[serde(default)]
+    pub made: bool,
+}
+
+/// See [`RestackState::taken`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taken {
+    /// The newest commit of the branch taken as on the target.
+    pub held: ChangesetId,
+    /// How many of the branch's commits that takes.
+    pub count: usize,
+    /// How `held` was found.
+    pub how: String,
+    /// Whether the target shows it.
+    pub confirmed: bool,
+    /// `--force` took it although the target shows another.
+    #[serde(default)]
+    pub forced: bool,
+    /// The commits taken, newest first, when nothing confirms them or
+    /// `--force` took them; else empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<ChangesetId>,
+}
+
+impl RestackState {
+    /// The working copy's target while a restack is stopped: not a valid
+    /// ref name (it holds `:`), so `land`, `sync` and `switch` of any leep,
+    /// including one that does not know restacks, are refused by the
+    /// server rather than moving a ref to a part of the copies.
+    pub fn stopped_target(&self) -> String {
+        format!("restack:{}", self.name)
+    }
 }
 
 /// The files an interrupted overlay was writing (`overlaying`).
@@ -301,6 +439,10 @@ pub struct Overlaying {
     /// run already put back.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discarded: Vec<String>,
+    /// With `aborting`: the stop was recorded by an older leep, without
+    /// `wrote`, which the abort fills in; a rerun stays as unsure.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsure: bool,
 }
 
 /// Commits left behind that are remembered.
@@ -741,6 +883,7 @@ mod tests {
             message: "Merge x".into(),
             added: vec!["src/new.rs".into()],
             wrote: None,
+            wrote_kinds: Default::default(),
         });
         wc.state.pick_in_progress = Some(PickState {
             from: ChangesetId(Hash::of_blob(b"from")),
@@ -748,6 +891,7 @@ mod tests {
             revert: true,
             added: vec![],
             wrote: None,
+            wrote_kinds: Default::default(),
         });
         wc.save_state().unwrap();
         let back = WorkCopy::open(dir.path()).unwrap();

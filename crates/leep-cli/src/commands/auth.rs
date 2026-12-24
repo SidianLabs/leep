@@ -228,38 +228,6 @@ impl TokenSource {
     }
 }
 
-/// The token a command for `server` uses and where it comes from, first
-/// found wins: `--token`, `LEEP_TOKEN`, the agent environment's token file
-/// (`leep env set --token-stdin`), the working copy's `.leep/config.json`,
-/// then the login stored for the server. Empty values count as unset.
-pub fn pick_token(
-    flag: Option<&str>,
-    env: Option<&str>,
-    working_copy: Option<&str>,
-    server: Option<&str>,
-) -> Option<(String, TokenSource)> {
-    let set = |t: Option<&str>| {
-        t.map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-    };
-    if let Some(t) = set(flag) {
-        return Some((t, TokenSource::Flag));
-    }
-    if let Some(t) = set(env) {
-        return Some((t, TokenSource::Env));
-    }
-    if let Some((t, _)) = crate::agent_env::token() {
-        return Some((t, TokenSource::AgentEnv));
-    }
-    if let Some(t) = set(working_copy) {
-        return Some((t, TokenSource::WorkingCopy));
-    }
-    server
-        .and_then(stored_token)
-        .map(|t| (t, TokenSource::Store))
-}
-
 /// What `run` needs from the command line around it.
 pub struct AuthCtx<'a> {
     /// `--server`/`LEEP_SERVER`, else the working copy's server.
@@ -267,7 +235,35 @@ pub struct AuthCtx<'a> {
     pub flag: Option<&'a str>,
     pub env: Option<&'a str>,
     pub working_copy: Option<&'a str>,
+    /// The working copy's server, when run in one.
+    pub folder: Option<String>,
+    /// The server the command line names: `--server`, else `LEEP_SERVER`.
+    pub named: Option<String>,
     pub json: bool,
+}
+
+impl AuthCtx<'_> {
+    /// What goes to `server` ([`crate::credentials::pick_for`]), kept to
+    /// be said at the first request. What belongs to the server named
+    /// belongs to the one the command line names, the same for every
+    /// server asked: `auth status` asks saved logins nobody named.
+    pub fn creds(&self, server: &str) -> crate::credentials::Creds {
+        let found = crate::credentials::Found::now(self.flag, self.working_copy);
+        let place = match &self.folder {
+            Some(f) => crate::credentials::Place::Folder(f),
+            None => crate::credentials::Place::Outside,
+        };
+        let c = crate::credentials::pick_for(
+            &found,
+            server,
+            place,
+            self.named.as_deref(),
+            stored_token,
+            || crate::agent_env::token().map(|(t, _)| t),
+        );
+        crate::credentials::say(server, &c.held);
+        c
+    }
 }
 
 pub fn run(cmd: &AuthCommand, ctx: &AuthCtx) -> Result<i32> {
@@ -376,17 +372,16 @@ fn obtain_token(a: &LoginArgs, server: &str, json: bool) -> Result<String> {
 fn agent(a: &AgentArgs, ctx: &AuthCtx) -> Result<i32> {
     let server = need_server(ctx)?;
     let shown = leep_core::redact::url(&server);
-    let (parent, _) =
-        pick_token(ctx.flag, ctx.env, ctx.working_copy, Some(&server)).ok_or_else(|| {
-            CliError::new(
-                crate::error::ErrorKind::Auth,
-                format!("no token for {shown}, so there is nothing to derive an agent token from"),
-            )
-            .with_hint({
-                let (server, again) = crate::client::hint_server(&server);
-                format!("log in first: leep auth login --server {server}{again}")
-            })
-        })?;
+    let parent = ctx.creds(&server).token.ok_or_else(|| {
+        CliError::new(
+            crate::error::ErrorKind::Auth,
+            format!("no token for {shown}, so there is nothing to derive an agent token from"),
+        )
+        .with_hint({
+            let (server, again) = crate::client::hint_server(&server);
+            format!("log in first: leep auth login --server {server}{again}")
+        })
+    })?;
     let issued = super::auth_device::delegate(
         &server,
         &parent,
@@ -425,12 +420,13 @@ fn login(a: &LoginArgs, ctx: &AuthCtx) -> Result<i32> {
         );
     }
     let tok = obtain_token(a, &server, ctx.json)?;
-    let who = Client::with_token(&server, Some(&tok))
+    let extra = ctx.creds(&server).extra;
+    let who = Client::with_credentials(&server, Some(&tok), extra.as_deref())
         .whoami()
         .map_err(|e| {
-            CliError::user(format!(
+            crate::credentials::name_held(CliError::user(format!(
                 "{shown} did not accept the token, so nothing was stored: {e}"
-            ))
+            )))
         })?;
     if who.name.is_none() {
         return Err(CliError::user(format!(
@@ -511,10 +507,23 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
     let path = store_path()?;
     let hosts = Hosts::load(&path)?;
     let mut out = Vec::new();
-    for (k, e) in &hosts.hosts {
-        let s = match Client::with_token(e.checked_with.as_deref().unwrap_or(k), Some(&e.token))
-            .whoami()
-        {
+    // Every server's credentials first, so the one line about what is held
+    // back, said at the first request, names them all.
+    let asked: Vec<(&String, &HostEntry, &str, crate::credentials::Creds)> = hosts
+        .hosts
+        .iter()
+        .map(|(k, e)| {
+            let url = e.checked_with.as_deref().unwrap_or(k);
+            (k, e, url, ctx.creds(url))
+        })
+        .collect();
+    for (k, e, url, creds) in asked {
+        let extra = creds.extra;
+        let headers_held = creds
+            .held
+            .iter()
+            .any(|(kind, _)| *kind == crate::credentials::Kind::ExtraHeaders);
+        let s = match Client::with_credentials(url, Some(&e.token), extra.as_deref()).whoami() {
             Ok(w) => HostStatus {
                 server: leep_core::redact::without_credentials(k),
                 name: w.name,
@@ -527,15 +536,21 @@ fn status(ctx: &AuthCtx) -> Result<i32> {
                 name: e.name.clone(),
                 role: None,
                 kind: None,
-                state: leep_core::redact::text(&err.to_string()),
+                state: {
+                    let mut state = leep_core::redact::text(&err.to_string());
+                    if headers_held {
+                        state.push_str(
+                            "; LEEP_EXTRA_HEADERS was not sent here: LEEP_SERVER names the \
+                             server it is for",
+                        );
+                    }
+                    state
+                },
             },
         };
         out.push(s);
     }
-    let token_source = ctx
-        .server
-        .as_ref()
-        .and_then(|s| pick_token(ctx.flag, ctx.env, ctx.working_copy, Some(s)).map(|(_, src)| src));
+    let token_source = ctx.server.as_ref().and_then(|s| ctx.creds(s).source);
     // Like `gh auth status`: exit 1 when nothing is logged in, or the server
     // asked about has no token, so scripts can test it.
     let mut failed = out.is_empty() || (ctx.server.is_some() && token_source.is_none());

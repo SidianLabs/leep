@@ -301,6 +301,51 @@ fn an_older_leeps_stop_keeps_what_it_cannot_be_sure_of_and_says_so() {
     );
 }
 
+/// The abort of an older leep's stop fills in `wrote` before its first
+/// write; killed there and run again, it is still not sure and says so.
+#[test]
+fn an_older_leeps_stop_stays_unsure_when_its_abort_runs_again() {
+    for json in [false, true] {
+        let s = stopped("revert");
+        let path = s.wc.join(".leep/state.json");
+        let mut state: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let pick = state["pick_in_progress"].as_object_mut().unwrap();
+        assert!(pick.remove("wrote").is_some(), "{state}");
+        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        write(&s.wc, "g.txt", "the user's g\n");
+        killed_at(
+            &s,
+            &["revert", "--abort"],
+            ("LEEP_DEBUG_PAUSE_BEFORE_WRITE", "f.txt"),
+            "leep: paused before writing f.txt",
+        );
+        let args: &[&str] = if json {
+            &["--json", "revert", "--abort"]
+        } else {
+            &["revert", "--abort"]
+        };
+        let out = s.client.run(&s.wc, args);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(0), "{all}");
+        if json {
+            let d: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(d["sure"], false, "{d}");
+            assert_eq!(d["discarded_paths"], serde_json::json!(["f.txt"]), "{d}");
+            assert_eq!(
+                d["kept_paths"],
+                serde_json::json!(["a_main.txt", "g.txt"]),
+                "{d}"
+            );
+        } else {
+            assert!(
+                all.contains("This revert was started by an older leep"),
+                "{all}"
+            );
+        }
+    }
+}
+
 /// Run `args` with `env` set, and kill it once it prints `line` on stderr.
 fn killed_at(s: &Setup, args: &[&str], env: (&str, &str), line: &str) {
     let mut child = s
@@ -348,13 +393,8 @@ fn a_killed_abort_is_refused_by_other_commands_and_runs_again_to_the_end() {
         let out = s.client.run(&s.wc, &[op, "--abort"]);
         let all = format!("{}{}", stdout(&out), stderr(&out));
         assert_eq!(out.status.code(), Some(0), "{op}: {all}");
-        // The rerun names what the killed run threw away too: the file a
-        // revert removed, or the one the others added.
-        let first = if op == "revert" {
-            "a_main.txt"
-        } else {
-            "a_new.txt"
-        };
+        // The rerun names what the killed run threw away too.
+        let first = first_written(op);
         assert!(
             all.contains(&format!("(2 changes discarded: {first}, f.txt)")),
             "{op}: {all}"
@@ -433,5 +473,129 @@ fn a_file_it_created_goes_even_where_an_ignore_rule_hides_it() {
         let mut want = main_files();
         want.insert(".gitignore".into(), "a_new.txt\n".into());
         assert_eq!(files(&s.wc), want, "{op}");
+    }
+}
+
+#[test]
+fn a_commit_names_a_file_it_created_where_an_ignore_rule_matches() {
+    for op in ["cherry-pick", "merge"] {
+        let s = stopped(op);
+        write(&s.wc, ".gitignore", "a_new.txt\n");
+        write(&s.wc, "f.txt", "1\nresolved\n3\n");
+        s.client.ok(&s.wc, &["resolve", "f.txt"]);
+        let out = s.client.run(&s.wc, &["--json", "commit", "-m", "resolved"]);
+        assert_eq!(out.status.code(), Some(0), "{op}: {}", stderr(&out));
+        let note: Vec<String> = stderr(&out)
+            .lines()
+            .filter(|l| l.contains("ignore rule"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            note,
+            [format!(
+                "note: this commit takes in a_new.txt, which an ignore rule matches: the {op} added it"
+            )],
+            "{op}"
+        );
+        let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert_eq!(
+            doc["ignored_paths"],
+            serde_json::json!(["a_new.txt"]),
+            "{op}"
+        );
+        let id = doc["id"].as_str().unwrap();
+        let shown = s.client.ok(&s.wc, &["cat", id, "a_new.txt"]);
+        assert_eq!(shown, "side's new\n", "{op}");
+        // A commit that takes in no such file says nothing and adds no field.
+        write(&s.wc, "g.txt", "g2\n");
+        let out = s.client.run(&s.wc, &["--json", "commit", "-m", "g"]);
+        assert_eq!(out.status.code(), Some(0), "{op}: {}", stderr(&out));
+        assert!(
+            !stderr(&out).contains("ignore rule"),
+            "{op}: {}",
+            stderr(&out)
+        );
+        let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert!(doc.get("ignored_paths").is_none(), "{op}: {doc}");
+    }
+}
+
+#[test]
+fn a_commit_names_a_file_a_revert_brought_back_where_an_ignore_rule_matches() {
+    let (s, _) = setup("revert");
+    fs::remove_file(s.wc.join("g.txt")).unwrap();
+    write(&s.wc, "f.txt", "1\ngone\n3\n");
+    s.client.ok(&s.wc, &["commit", "-m", "drop g"]);
+    s.client.ok(&s.wc, &["land"]);
+    let dropped = head(&s.client, &s.wc, "main");
+    write(&s.wc, "f.txt", "1\nafter\n3\n");
+    write(&s.wc, ".gitignore", "g.txt\n");
+    s.client.ok(&s.wc, &["commit", "-m", "after, and ignore g"]);
+    s.client.ok(&s.wc, &["land"]);
+    let out = s.client.run(&s.wc, &["revert", &dropped]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    write(&s.wc, "f.txt", "1\nresolved\n3\n");
+    s.client.ok(&s.wc, &["resolve", "f.txt"]);
+    let out = s.client.run(&s.wc, &["--json", "commit"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains(
+            "note: this commit takes in g.txt, which an ignore rule matches: the revert added it"
+        ),
+        "{}",
+        stderr(&out)
+    );
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(doc["ignored_paths"], serde_json::json!(["g.txt"]));
+}
+
+#[test]
+fn a_mode_change_made_while_the_abort_runs_is_not_written_over() {
+    use std::os::unix::fs::PermissionsExt;
+    for op in OPS {
+        let s = stopped(op);
+        let mut child = s
+            .client
+            .cmd(&s.wc)
+            .args([op, "--abort"])
+            .env("LEEP_DEBUG_WAIT_BEFORE_WRITE", "f.txt")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut err = std::io::BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        while err.read_line(&mut line).unwrap() > 0 {
+            if line.contains("leep: waiting before writing f.txt") {
+                break;
+            }
+            line.clear();
+        }
+        assert!(line.contains("waiting"), "{op}: never waited");
+        let f = s.wc.join("f.txt");
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"\n").unwrap();
+        }
+        let mut rest = String::new();
+        std::io::Read::read_to_string(&mut err, &mut rest).unwrap();
+        let out = child.wait().unwrap();
+        assert_eq!(out.code(), Some(1), "{op}: {rest}");
+        assert!(
+            rest.contains("f.txt changed since it was looked at; it was not written over"),
+            "{op}: {rest}"
+        );
+        let mode = fs::metadata(&f).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "{op}: the mode change is kept");
+        // Run again: it is no longer what the operation wrote, so it is kept.
+        let out = s.client.run(&s.wc, &[op, "--abort"]);
+        let all = format!("{}{}", stdout(&out), stderr(&out));
+        assert_eq!(out.status.code(), Some(0), "{op}: {all}");
+        assert!(all.contains("edited since: f.txt"), "{op}: {all}");
+        let mode = fs::metadata(&f).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "{op}: {all}");
     }
 }

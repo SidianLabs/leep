@@ -53,7 +53,7 @@ Moving refs, landing, merging and rebasing, and the checks that gate a land.
 | POST | `/v1/merge` | [`MergeRequest`](#mergerequest) | [`MergeResponse`](#mergeresponse) |
 | POST | `/v1/rebase` | [`RebaseRequest`](#rebaserequest) | [`RebaseResponse`](#rebaseresponse) |
 | POST | `/v1/landed-copies` | [`LandedCopiesRequest`](#landedcopiesrequest) | [`LandedCopiesResponse`](#landedcopiesresponse) (for each changeset, the server's rebased copy of it that `onto`'s history already holds, found as a land finds one; needs a write token, like `/v1/rebase`; at most `1024` changesets, else 400; 404 if `onto` or an asked changeset is unknown; 400 when a copy's chain of copies is too long to follow and 500 when a row on it is damaged, as for a land; advertised as `landed-copies`; ADR 0135) |
-| POST | `/v1/land` | [`LandRequest`](#landrequest) | [`LandResponse`](#landresponse), sent as [`LandAnswer`](#landanswer) with `notices` beside it (ADR 0096) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
+| POST | `/v1/land` | [`LandRequest`](#landrequest) | [`LandResponse`](#landresponse), sent as [`LandAnswer`](#landanswer) with `notices` beside it (ADR 0096), and `moved` and `skipped` from servers that report them (ADR 0135) (`create: false` refuses to create a missing `target_ref` with 404; absent creates it, as before; ADR 0036. `land_id` makes retries idempotent at any age; ADR 0057) |
 | POST | `/v1/refs/{name}/rebase-onto` | [`RebaseOntoRequest`](#rebaseontorequest) | [`RebaseOntoResponse`](#rebaseontoresponse) (replays the ref's first-parent stack above `expected_base` onto `onto` and moves the ref once, ordered with lands; 409 if the merge base of the head and `onto` is not `expected_base`; 422 `not_forward` on a `--protect-ref` ref; needs a write token; ADR 0062) |
 
 ### Review
@@ -1612,12 +1612,32 @@ pub struct IssuedToken {
 its fields, the notices for the land's session (ADR 0096). A client that
 reads only [`LandResponse`](#landresponse) ignores `notices`.
 
+A landed answer from a server that reports it also says whether the
+land moved the ref and which changesets of its stack it left out, each
+with the changeset in the ref's history that was the reason (ADR 0135).
+Both are absent when not known: from an older server, and after a move
+of an earlier attempt whose outcome was unknown. `skipped` is also
+absent for an answer rebuilt from a land id's record, which keeps no
+skips, and when a member clashed with the head alone while the whole
+stack, without the members left out, came out empty against it: the
+ref then moves to one empty copy of the top, and which members that
+folds in is not known one by one.
+
 ```rust
 pub struct LandAnswer {
     #[serde(flatten)]
     pub answer: LandResponse,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<Notice>,
+    /// Whether the land this answer describes moved the ref. An answer
+    /// rebuilt from a land id's record is `true`, though the request that
+    /// got it changed nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved: Option<bool>,
+    /// The changesets of the stack the land left out, oldest first. Not
+    /// always every one: see [`LandSkipReason::AlreadyLanded`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<Vec<LandSkip>>,
 }
 ```
 
@@ -1696,6 +1716,42 @@ pub enum LandResponse {
         #[serde(default)]
         clean: BTreeMap<RepoPath, FileChange>,
     },
+}
+```
+
+### LandSkip
+
+A changeset a land left out of its stack, and why.
+
+```rust
+pub struct LandSkip {
+    pub changeset: ChangesetId,
+    pub reason: LandSkipReason,
+    /// The changeset in the ref's history that the reason names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<ChangesetId>,
+}
+```
+
+### LandSkipReason
+
+Why a land left a changeset out. Open: a reason a client does not know
+reads as `Other`, so a new one never breaks a land's
+answer.
+
+```rust
+#[serde(rename_all = "snake_case")]
+pub enum LandSkipReason {
+    /// A server copy whose original (`evidence`) is in the ref's history.
+    OriginalInHistory,
+    /// An empty server copy whose original landed on the ref as `evidence`.
+    CopyInHistory,
+    /// The ref's history holds `evidence`, a copy of this changeset: an
+    /// earlier land of the stack. Only the stack's top is named; the server
+    /// did not look at the members below it one by one.
+    AlreadyLanded,
+    #[serde(other)]
+    Other,
 }
 ```
 

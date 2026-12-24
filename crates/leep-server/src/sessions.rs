@@ -444,6 +444,8 @@ pub(crate) async fn land_answer(
         return LandAnswer {
             answer,
             notices: Vec::new(),
+            moved: None,
+            skipped: None,
         };
     };
     let principal = actor.unwrap_or(ANONYMOUS).to_string();
@@ -475,7 +477,12 @@ pub(crate) async fn land_answer(
             metrics::counter!("leep_notices_omitted_total", "reason" => "timeout").increment(1);
             Vec::new()
         });
-    LandAnswer { answer, notices }
+    LandAnswer {
+        answer,
+        notices,
+        moved: None,
+        skipped: None,
+    }
 }
 
 /// After a land of `submitted` onto `target_ref` answered `resp`: end the

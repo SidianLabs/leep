@@ -29,6 +29,8 @@ pub struct CheckoutArgs {
 }
 
 pub fn checkout(ctx: &mut Ctx, args: &CheckoutArgs) -> Result<i32> {
+    // Forced too: `leep restack --abort` is the way out of a restack.
+    ctx.refuse_restacking()?;
     let id = ctx.remote().resolve(&args.rev)?;
     // Rerunning an interrupted checkout finishes it; `materialize` checks
     // that every difference on disk is part of that move.

@@ -1214,12 +1214,22 @@ recorded server `LEEP_SERVER` does not name (`server_match.rs`), a command
 that writes refuses before its first request and a read warns once; only
 `leep config server URL` moves a working copy to a new address
 ([ADR 0136](adr/0136-leep-server-against-the-working-copy.md), Proposed).
+Credentials go only to the server they belong to (`credentials.rs`):
+`LEEP_TOKEN` and `LEEP_EXTRA_HEADERS` to the one `LEEP_SERVER` names, else
+the working copy's; the working copy's token to its server; the agent
+token to the server recorded with it; `--token` anywhere. What is held
+back is said once per command, and named again on a 401
+([ADR 0139](adr/0139-credentials-go-to-their-own-server.md), Proposed).
 `leep sync` and `leep rebase` replay local commits with `POST /v1/rebase`
 (`overlay::move_stack`), and first ask `POST /v1/landed-copies` which of
 them the target already holds as server copies, found as a land finds them
 (`Repo::landed_copies`); those, and any whose replay comes out empty, are
 left out, so a commit that landed while the working copy stayed on it is
 not sent again ([ADR 0135](adr/0135-sync-skips-landed-commits.md)).
+A land's answer says whether it moved the ref and which members of its
+stack it left out, with the changeset behind each (`LandAnswer.moved`,
+`skipped`): the replay records each skip `copy_of_landed` decides, per
+batch attempt, and the server copies them from the land's facts.
 `WorkCopy::save_state` is the only writer of `state.json`. Uncommitted
 work is whatever differs from that record. A move to another changeset
 builds the target's files from that record and one `GET /v1/diff` from the
@@ -1278,6 +1288,20 @@ there is no text merge), the base stays put, and `state.json` records
 and, for a merge, the second parent; `--abort` removes what the operation
 added and resets hard. `MergeResponse::Conflicts` carries `clean` so the client
 has the cleanly merged paths; the CLI checks that a server reported them.
+
+**Restack.** `leep restack` (`commands/restack.rs`) copies a stacked
+branch's own commits onto the target as a new ref with the same
+`POST /v1/rebase` calls, and finds where the target's squash of the lower
+ref ends with the merge base counting squashes and `stacked::find_pair`.
+No ref holds the copies until the last one; then one ref create publishes
+them. A conflict is written like a cherry-pick's, plus a `restack` journal
+in `state.json` that `--continue` and `--abort` read and that makes other
+commands refuse (`Ctx::refuse_restacking`); the target is set to a name
+the server refuses meanwhile, so an older client cannot land a part of the
+copies. The journal records the paths a stop writes before it writes them:
+`--abort` throws away only those and refuses before writing over anything
+else, and `--continue` commits nothing outside them and the conflicting
+commit's paths. FORMATS.md, "Restack journal".
 
 **Bisect.** `leep bisect` needs no endpoint of its own. Its marks live in
 `.leep/bisect.json` (`bisect.rs`), apart from `state.json`, and each step

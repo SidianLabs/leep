@@ -26,6 +26,7 @@ use leep_core::{
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::LandFacts;
 use crate::Repo;
 
 /// The forwarding protocol this build speaks. A live lease naming another
@@ -551,11 +552,40 @@ impl Repo {
         from_peer: bool,
         forward: &dyn LandForward<A>,
     ) -> Result<Coordinated<A>> {
+        Ok(
+            match self
+                .land_coordinated_facts(cs, target_ref, actor, create, land_id, from_peer, forward)
+                .await?
+            {
+                Coordinated::Landed((r, _)) => Coordinated::Landed(r),
+                Coordinated::Forwarded(a) => Coordinated::Forwarded(a),
+                Coordinated::NotLeader => Coordinated::NotLeader,
+            },
+        )
+    }
+
+    /// [`land_coordinated`](Self::land_coordinated), with the facts of a
+    /// land batched here; a forwarded land's stay with the server that
+    /// batched it, whose answer carries what it reports.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn land_coordinated_facts<A: Send>(
+        &self,
+        cs: ChangesetId,
+        target_ref: &str,
+        actor: Option<&str>,
+        create: bool,
+        land_id: Option<LandId>,
+        from_peer: bool,
+        forward: &dyn LandForward<A>,
+    ) -> Result<Coordinated<A, (LandResponse, LandFacts)>> {
+        let keyed = |land_id| async move {
+            let (r, facts) = self
+                .land_keyed_facts(cs, target_ref, actor, create, land_id)
+                .await;
+            r.map(|r| (r, facts))
+        };
         if self.land_coordinator.is_none() {
-            return Ok(Coordinated::Landed(
-                self.land_keyed(cs, target_ref, actor, create, land_id)
-                    .await?,
-            ));
+            return Ok(Coordinated::Landed(keyed(land_id).await?));
         }
         refname::validate(target_ref)?;
         if refname::is_tag(target_ref) {
@@ -571,13 +601,11 @@ impl Repo {
             forward,
             |led| async move {
                 if led {
-                    self.land_led(cs, target_ref, actor, create, land_id.clone(), from_peer)
+                    self.land_led_facts(cs, target_ref, actor, create, land_id.clone(), from_peer)
                         .await
+                        .map(|(r, facts)| r.map(|r| (r, facts)))
                 } else {
-                    Some(
-                        self.land_keyed(cs, target_ref, actor, create, land_id.clone())
-                            .await,
-                    )
+                    Some(keyed(land_id.clone()).await)
                 }
             },
         )
