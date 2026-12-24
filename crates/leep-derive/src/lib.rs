@@ -122,6 +122,8 @@ mod land_fast_tests;
 #[cfg(test)]
 mod land_pipeline_tests;
 #[cfg(test)]
+mod land_report_tests;
+#[cfg(test)]
 mod land_stack_tests;
 #[cfg(test)]
 mod landed_copy_tests;

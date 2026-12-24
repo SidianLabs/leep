@@ -67,6 +67,7 @@ json_types! {
     BlobUploadResponse,
     LandedCopiesRequest,
     LandedCopiesResponse,
+    LandAnswer,
 }
 
 /// The first byte picks the type; the rest is the body.
