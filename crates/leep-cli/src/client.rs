@@ -2159,9 +2159,7 @@ impl Client {
     pub fn land_reply(&self, req: &LandRequest) -> Result<LandReply> {
         let v: serde_json::Value = self.json(self.http.post(self.url("/v1/land")).json(req))?;
         let raw_skipped = v.get("skipped").filter(|s| !s.is_null()).cloned();
-        let r: LandAnswer = serde_json::from_value(v).map_err(|e| {
-            CliError::server(format!("bad response from server: {e}")).retryable(false)
-        })?;
+        let r: LandAnswer = serde_json::from_value(v).map_err(bad_answer)?;
         self.gather(r.notices);
         Ok(LandReply {
             answer: r.answer,
@@ -2392,6 +2390,11 @@ pub(crate) fn jittered(wait: Duration) -> Duration {
 /// An answer that does not decode: a version mismatch or a broken proxy, so
 /// running the command again will not help.
 fn bad_response(e: reqwest::Error) -> CliError {
+    bad_answer(e)
+}
+
+/// An answer that does not decode as what was asked for.
+fn bad_answer(e: impl std::fmt::Display) -> CliError {
     CliError::server(format!(
         "bad response from server: {}",
         leep_core::redact::text(&e.to_string())

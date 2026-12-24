@@ -10,20 +10,7 @@ use leep_core::ChangesetId;
 
 use crate::commands::Ctx;
 use crate::fmt::short;
-use crate::landed::{recent_reverts, reverts_of, Reverts, REVERT_SCAN};
-
-/// What the revert lookup said about one skip's evidence.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RevertCheck {
-    /// Not looked for: the reason names no change of the member's that the
-    /// ref could have reverted.
-    NotAsked,
-    /// The ref's recent history could not be read.
-    Failed,
-    /// What the ref's last [`REVERT_SCAN`] changesets say; `whole` when that
-    /// is its whole history.
-    Read { reverts: Reverts, whole: bool },
-}
+use crate::landed::{copied_from, look, recent_reverts, Looked, RecentLog, RevertCheck};
 
 /// A member the land left out, as the server named it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,28 +30,23 @@ fn asks(s: &LandSkip) -> bool {
 }
 
 /// `skipped` (the land answer's list, oldest first), each with the revert
-/// lookup in `head`'s recent history: one log request, only when a reason
-/// calls for it.
+/// lookup in `head`'s recent history: one log request, and a read of each
+/// such member's record, only when a reason calls for it.
 pub fn named(ctx: &Ctx, head: ChangesetId, skipped: &[LandSkip]) -> Vec<Named> {
     let log = skipped.iter().any(asks).then(|| recent_reverts(ctx, head));
-    with_log(skipped, log.as_ref().map(Option::as_deref))
-}
-
-/// A head's recent history, newest first, as (id, `leep.revert_of`).
-type Log<'a> = &'a [(ChangesetId, Option<String>)];
-
-/// [`named`], given what reading the log gave: `None` when not read,
-/// `Some(None)` when the read failed.
-fn with_log(skipped: &[LandSkip], log: Option<Option<Log<'_>>>) -> Vec<Named> {
     skipped
         .iter()
         .map(|s| {
-            let revert = match (asks(s), log, s.evidence) {
-                (true, Some(Some(log)), Some(e)) => RevertCheck::Read {
-                    reverts: reverts_of(log, e),
-                    whole: log.len() < REVERT_SCAN as usize,
-                },
-                (true, Some(None), _) => RevertCheck::Failed,
+            let revert = match (&log, asks(s), s.evidence) {
+                (Some(None), true, _) => RevertCheck::Failed,
+                (Some(Some(log)), true, Some(e)) => {
+                    let member = ctx.cache.changeset(&ctx.client, &s.changeset);
+                    let from = member
+                        .as_ref()
+                        .map(|m| copied_from(&m.changeset.extra))
+                        .unwrap_or_default();
+                    RevertCheck::Read(of_evidence(log, e, &from, member.is_ok()))
+                }
                 _ => RevertCheck::NotAsked,
             };
             Named {
@@ -73,6 +55,20 @@ fn with_log(skipped: &[LandSkip], log: Option<Option<Log<'_>>>) -> Vec<Named> {
             }
         })
         .collect()
+}
+
+/// The look for reverts of one skip's change: by its evidence `e` and what
+/// that was copied from (known when `e` is in the log), and by what the
+/// member was copied from (`member_from`, when its record was read).
+fn of_evidence(
+    log: &RecentLog,
+    e: ChangesetId,
+    member_from: &[ChangesetId],
+    member_read: bool,
+) -> Looked {
+    let mut ids = vec![e];
+    ids.extend(member_from.iter().filter(|id| **id != e));
+    look(log, &ids, &[e], member_read)
 }
 
 impl Named {
@@ -104,45 +100,13 @@ impl Named {
                 );
             }
         };
-        let after = match self.revert {
-            RevertCheck::Read {
-                reverts: Reverts::Standing(r),
-                ..
-            } => format!(
-                ", which {} reverted since; `leep revert {r}` brings its change back",
-                short(r)
-            ),
-            RevertCheck::Read {
-                reverts: Reverts::Other,
-                ..
-            } => format!(
-                "; its reverts on {target} were reverted or repeated, so no one revert is named"
-            ),
-            RevertCheck::Read {
-                reverts: Reverts::NoneFound,
-                whole: true,
-            } => format!("; {target}'s history has no revert of it"),
-            RevertCheck::Read {
-                reverts: Reverts::NoneFound,
-                whole: false,
-            } => format!(
-                "; no revert of it is among {target}'s last {REVERT_SCAN} changesets (older ones \
-                 were not looked for)"
-            ),
-            RevertCheck::Failed => {
-                format!("; whether {target} reverted it since could not be looked up")
-            }
-            RevertCheck::NotAsked => String::new(),
-        };
+        let after = self.revert.suffix(target);
         format!("Skipped {commit}: {why}{after}")
     }
 
     /// The revert that alone brings its change back, if the lookup found one.
     pub fn standing_revert(&self) -> Option<ChangesetId> {
-        match self.revert {
-            RevertCheck::Read { reverts, .. } => reverts.standing(),
-            _ => None,
-        }
+        self.revert.standing()
     }
 }
 
@@ -166,6 +130,7 @@ pub fn followed_line(target: &str, landed: ChangesetId) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::landed::{Entry, Reverts};
     use leep_core::Hash;
 
     fn id(n: usize) -> ChangesetId {
@@ -180,65 +145,88 @@ mod tests {
         }
     }
 
+    fn entry(id: ChangesetId, of: Option<ChangesetId>, from: &[ChangesetId]) -> Entry {
+        Entry {
+            id,
+            revert_of: of,
+            copied_from: from.to_vec(),
+        }
+    }
+
+    fn named_with(s: LandSkip, revert: RevertCheck) -> Named {
+        Named { skip: s, revert }
+    }
+
+    /// An empty copy left out, whose original `a` landed as `a2` with its
+    /// revert `r2`, which names `a`: found through the copy's other id.
     #[test]
-    fn a_line_names_a_revert_only_when_reverting_it_is_enough() {
-        let (x, o, r) = (id(1), id(2), id(3));
-        let of = |c: ChangesetId| Some(c.to_string());
-        let s = [skip(x, LandSkipReason::OriginalInHistory, o)];
-        let reverted = [(r, of(o)), (o, None)];
-        let n = &with_log(&s, Some(Some(&reverted)))[0];
+    fn a_revert_is_found_by_every_id_of_the_evidence() {
+        let (x, a, a2, r, r2) = (id(1), id(2), id(3), id(4), id(5));
+        let log = RecentLog {
+            entries: vec![entry(r2, Some(a), &[r]), entry(a2, None, &[a])],
+            whole: true,
+        };
+        let s = skip(x, LandSkipReason::CopyInHistory, a2);
+        let looked = of_evidence(&log, a2, &[a], true);
+        assert_eq!(looked.reverts, Reverts::Standing(r2));
+        let n = named_with(s, RevertCheck::Read(looked));
         let line = n.line("main");
-        assert!(line.contains(&format!("original {}", short(o))), "{line}");
-        assert!(line.contains(&format!("`leep revert {r}`")), "{line}");
-        assert_eq!(n.standing_revert(), Some(r));
-        let twice = [(id(5), of(o)), (r, of(o)), (o, None)];
-        let line = with_log(&s, Some(Some(&twice)))[0].line("main");
-        assert!(line.contains("no one revert is named"), "{line}");
-        assert!(!line.contains("leep revert"), "{line}");
+        assert!(line.contains(&format!("`leep revert {r2}`")), "{line}");
+        assert_eq!(n.standing_revert(), Some(r2));
     }
 
     #[test]
     fn a_line_says_what_the_lookup_did_not_cover() {
         let (x, o) = (id(1), id(2));
-        let s = [skip(x, LandSkipReason::CopyInHistory, o)];
-        let line = with_log(&s, Some(Some(&[(o, None)])))[0].line("main");
+        let s = skip(x, LandSkipReason::OriginalInHistory, o);
+        let whole = RecentLog {
+            entries: vec![entry(o, None, &[])],
+            whole: true,
+        };
+        let line = named_with(
+            s.clone(),
+            RevertCheck::Read(of_evidence(&whole, o, &[], true)),
+        )
+        .line("main");
         assert!(
             line.ends_with("main's history has no revert of it"),
             "{line}"
         );
-        let full: Vec<_> = (0..REVERT_SCAN as usize)
-            .map(|i| (id(100 + i), None))
-            .collect();
-        let line = with_log(&s, Some(Some(&full)))[0].line("main");
+        // The evidence is older than the log: what it was copied from is
+        // not known.
+        let older = RecentLog {
+            entries: vec![entry(id(9), None, &[])],
+            whole: false,
+        };
+        let line = named_with(
+            s.clone(),
+            RevertCheck::Read(of_evidence(&older, o, &[], true)),
+        )
+        .line("main");
         assert!(line.contains("older ones were not looked for"), "{line}");
-        let line = with_log(&s, Some(None))[0].line("main");
+        assert!(line.contains("were not known"), "{line}");
+        let line = named_with(s, RevertCheck::Failed).line("main");
         assert!(line.contains("could not be looked up"), "{line}");
-        for line in [
-            with_log(&s, Some(None))[0].line("main"),
-            with_log(&s, Some(Some(&full)))[0].line("main"),
-        ] {
-            assert!(!line.contains("if that is reverted later"), "{line}");
-        }
+        assert!(!line.contains("if that is reverted later"), "{line}");
     }
 
     #[test]
     fn already_landed_and_unknown_reasons_claim_no_list() {
         let (x, c) = (id(1), id(2));
-        let s = [
+        let n = named_with(
             skip(x, LandSkipReason::AlreadyLanded, c),
-            skip(x, LandSkipReason::Other, c),
-        ];
-        let n = with_log(&s, None);
-        assert_eq!(n[0].revert, RevertCheck::NotAsked);
+            RevertCheck::NotAsked,
+        );
         assert_eq!(
-            n[0].line("main"),
+            n.line("main"),
             format!(
                 "Skipped {}: this stack landed on main before, as {}",
                 short(x),
                 short(c)
             )
         );
-        let line = n[1].line("main");
+        let line =
+            named_with(skip(x, LandSkipReason::Other, c), RevertCheck::NotAsked).line("main");
         assert!(line.contains("a reason this leep does not know"), "{line}");
         assert!(!line.contains("already has"), "{line}");
     }

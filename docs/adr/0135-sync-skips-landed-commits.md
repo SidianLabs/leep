@@ -43,9 +43,20 @@ copy of each stack member in the head's history before replaying it
   copy since: replaying it would undo the revert, and a land of it would
   not replay it either. Its change is then not on the target, so the words
   never say it is; the line names a changeset among the target's last 200
-  whose `leep.revert_of` names the copy, and `leep revert` of it, which
+  whose `leep.revert_of` names the change, and `leep revert` of it, which
   brings the change back. A revert that a later changeset there reverts
   in turn no longer keeps the change out, and is not named.
+- A revert names the id the reverted changeset had where it was made, and
+  a rebase keeps that, so a change and its revert landed together as
+  copies leave a revert that names the local id. The look therefore knows
+  each changeset by its id and by what `leep.rebased_from` says it was
+  copied from, at the start (the copy, what it and the commit were copied
+  from) and at each link of the chain. A revert of the copy and one of
+  the original are two reverts: neither alone brings the change back, so
+  none is named. When an id may be missing, the words say what was looked
+  for and never that there is no revert. `leep.rebased_from` is a claim a
+  client writes; here it only chooses words, and nothing is decided by
+  it.
 - `leep land` names exactly the members of its stack the land answer's
   `skipped` lists ("Amendment: the land answer says what it left out"),
   with the server's reason and evidence, in the same words, and looks up

@@ -22,7 +22,7 @@ struct Setup {
     a_id: String,
     /// The revert of `A` on `main`.
     r: String,
-    _server: Server,
+    server: Server,
 }
 
 fn head(c: &Client, wc: &Path) -> String {
@@ -67,7 +67,7 @@ fn setup() -> Setup {
         base,
         a_id,
         r,
-        _server: server,
+        server,
     }
 }
 
@@ -211,4 +211,161 @@ fn a_refused_pick_of_a_reverted_change_names_the_revert() {
         )),
         "{err}"
     );
+}
+
+/// The id of the working copy's base.
+fn base_of(s: &Setup, wc: &Path) -> String {
+    s.client.json(wc, &["log", "-n", "1"])["entries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// `main`'s `n` newest ids, newest first.
+fn main_ids(s: &Setup, n: usize) -> Vec<String> {
+    s.client.json(&s.a, &["log", "-n", &n.to_string(), "main"])["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// `G` (adding g.txt) and `reverts` reverts of it in a chain, made locally
+/// and landed together onto a `main` that moved meanwhile, so each lands
+/// as a copy whose `leep.revert_of` names the local id. Returns the local
+/// `G` and the copies on `main`, oldest first.
+fn landed_with_reverts(s: &Setup, reverts: usize) -> (String, Vec<String>) {
+    s.client.ok(&s.a, &["sync"]);
+    write(&s.a, "g.txt", "g\n");
+    s.client.ok(&s.a, &["commit", "-m", "G"]);
+    let g = base_of(s, &s.a);
+    for _ in 0..reverts {
+        let last = base_of(s, &s.a);
+        s.client.ok(&s.a, &["revert", &last]);
+    }
+    s.client.ok(&s.b, &["sync"]);
+    write(&s.b, "o.txt", "o\n");
+    s.client.ok(&s.b, &["commit", "-m", "other"]);
+    s.client.ok(&s.b, &["land", "--ref", "main"]);
+    let v = s.client.json(&s.a, &["land", "--ref", "main"]);
+    assert_eq!(v["rebased"], true, "{v}");
+    let mut copies = main_ids(s, reverts + 1);
+    copies.reverse();
+    assert!(!copies.contains(&g), "G landed as a copy");
+    (g, copies)
+}
+
+/// The server's empty copy of `g` onto `g2`, which already has its change,
+/// checked out in `a`: a land of it leaves it out as a copy whose original
+/// landed as `g2`.
+fn empty_copy(s: &Setup, g: &str, g2: &str) -> String {
+    let (code, body) = post_json(
+        s.server.addr,
+        "/v1/rebase",
+        &format!(r#"{{"changeset":"{g}","onto":"{g2}"}}"#),
+    );
+    assert_eq!(code, 200, "{body}");
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let e = v["id"].as_str().unwrap().to_string();
+    s.client.ok(&s.a, &["checkout", &e]);
+    e
+}
+
+/// `G` and its revert `R`, landed together as `G2` and `R2`: `R2` names
+/// `G`, not `G2`. A land that leaves out an empty copy of `G` still finds
+/// `R2` and names it, and a refused pick of `G2` does too.
+#[test]
+fn a_revert_landed_with_its_change_is_found_by_the_local_id() {
+    let s = setup();
+    let (g, copies) = landed_with_reverts(&s, 1);
+    let (g2, r2) = (&copies[0], &copies[1]);
+    let e = empty_copy(&s, &g, g2);
+    let v = s.client.json(&s.a, &["land", "--ref", "main"]);
+    assert_eq!(v["moved"], false, "{v}");
+    assert_eq!(v["skipped"][0]["changeset"], e.as_str(), "{v}");
+    assert_eq!(v["skipped"][0]["reason"], "copy_in_history", "{v}");
+    assert_eq!(v["skipped"][0]["evidence"], g2.as_str(), "{v}");
+    assert_eq!(
+        v["skipped_reverted_by"][0]["reverted_by"],
+        r2.as_str(),
+        "{v}"
+    );
+    s.client.ok(&s.a, &["checkout", &e]);
+    let text = s.client.ok(&s.a, &["land", "--ref", "main"]);
+    let line = format!(
+        "Skipped {}: it changes nothing, and its original landed on main as {}, which {} \
+         reverted since; `leep revert {r2}` brings its change back",
+        &e[..12],
+        &g2[..12],
+        &r2[..12]
+    );
+    assert!(text.contains(&line), "{text}");
+    assert!(!text.contains("has no revert"), "{text}");
+    // A pick of `G2` onto `main` is refused, and names `R2` too.
+    s.client.ok(&s.b, &["sync"]);
+    let out = s.client.run(&s.b, &["cherry-pick", g2]);
+    assert!(!out.status.success());
+    let err = stderr(&out);
+    assert!(
+        err.contains(&format!("`leep revert {r2}` brings its change back")),
+        "{err}"
+    );
+}
+
+/// `G`, `R` and a revert `RR` of `R`, landed together: `RR2` names `R`, not
+/// `R2`, and has brought the change back. Neither the land nor a refused
+/// pick names `R2` as the way back.
+#[test]
+fn a_revert_reverted_in_the_same_land_is_not_named() {
+    let s = setup();
+    let (g, copies) = landed_with_reverts(&s, 2);
+    let g2 = &copies[0];
+    assert_eq!(s.client.ok(&s.a, &["cat", "main", "g.txt"]), "g\n");
+    let e = empty_copy(&s, &g, g2);
+    let v = s.client.json(&s.a, &["land", "--ref", "main"]);
+    assert_eq!(v["skipped"][0]["changeset"], e.as_str(), "{v}");
+    assert!(v.get("skipped_reverted_by").is_none(), "{v}");
+    s.client.ok(&s.a, &["checkout", &e]);
+    let text = s.client.ok(&s.a, &["land", "--ref", "main"]);
+    assert!(
+        text.contains("its reverts on main were reverted or repeated, so no one revert is named"),
+        "{text}"
+    );
+    assert!(!text.contains("leep revert"), "{text}");
+    s.client.ok(&s.b, &["sync"]);
+    let out = s.client.run(&s.b, &["cherry-pick", g2]);
+    assert!(!out.status.success());
+    assert!(!stderr(&out).contains("leep revert"), "{}", stderr(&out));
+}
+
+/// A revert of the copy `G2` and one of the original `G` are both on
+/// `main`: reverting either alone does not bring the change back, so
+/// neither is named.
+#[test]
+fn a_revert_of_the_copy_and_one_of_the_original_are_not_named() {
+    let s = setup();
+    let (g, copies) = landed_with_reverts(&s, 0);
+    let g2 = &copies[0];
+    // `b` reverts the copy.
+    s.client.ok(&s.b, &["sync"]);
+    s.client.ok(&s.b, &["revert", g2]);
+    s.client.ok(&s.b, &["land", "--ref", "main"]);
+    // `a` reverts its own `G`, on top of it, and lands that too.
+    s.client.ok(&s.a, &["checkout", &g]);
+    s.client.ok(&s.a, &["revert", &g]);
+    let v = s.client.json(&s.a, &["land", "--ref", "main"]);
+    assert_eq!(v["status"], "landed", "{v}");
+    assert_eq!(s.client.ok(&s.a, &["cat", "main", "f.txt"]), "1\n2\n3\n");
+    let e = empty_copy(&s, &g, g2);
+    let text = s.client.ok(&s.a, &["land", "--ref", "main"]);
+    assert!(
+        text.contains(&format!("Skipped {}: it changes nothing", &e[..12])),
+        "{text}"
+    );
+    assert!(
+        text.contains("its reverts on main were reverted or repeated, so no one revert is named"),
+        "{text}"
+    );
+    assert!(!text.contains("leep revert"), "{text}");
 }

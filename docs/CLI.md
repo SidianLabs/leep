@@ -1825,7 +1825,15 @@ original landed on REF as C`), then what a look at the ref's last 200
 changesets found: `, which R reverted since; leep revert R brings its
 change back`, that none of them reverts it (and that older ones were not
 looked at), that its reverts were reverted or repeated so no one revert is
-named, or that the look failed. A stack the ref already had says
+named, or that the look failed. The change is looked for by every id it
+has: the one the server names, what that and the left-out changeset were
+copied from (`leep.rebased_from`), and, at each link of a chain of
+reverts, the revert's id and what it was copied from, since a revert
+names the id the reverted changeset had where it was made and a rebase
+keeps that; when an id may be missing (a changeset older than the 200,
+a record that could not be read), the line says what it looked for
+instead of claiming there is no revert. `leep sync`, `leep rebase` and
+a refused `leep cherry-pick` look the same way. A stack the ref already had says
 `Skipped ID: this stack landed on REF before, as C`; a reason this `leep`
 does not know gets a neutral line. When the answer says the ref did not
 move, the land says `Nothing new landed: REF did not move`; it still exits

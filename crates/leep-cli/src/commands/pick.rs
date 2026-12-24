@@ -91,8 +91,15 @@ pub fn cherry_pick(ctx: &mut Ctx, args: &CherryPickArgs) -> Result<i32> {
             short(base)
         ));
         // Picking it again cannot bring back a change the base reverted.
-        let reverted = crate::landed::recent_reverts(ctx, base)
-            .and_then(|log| crate::landed::standing_revert(&log, rev));
+        // Known by its id and what it was copied from, as a revert names
+        // the id the changeset had where it was made.
+        let mut ids = vec![rev];
+        ids.extend(crate::landed::copied_from(&picked.extra));
+        let reverted = crate::landed::recent_reverts(ctx, base).and_then(|log| {
+            crate::landed::look(&log, &ids, &[], true)
+                .reverts
+                .standing()
+        });
         return Err(match reverted {
             Some(r) => err.with_hint(format!(
                 "{} reverted it since; `leep revert {r}` brings its change back",

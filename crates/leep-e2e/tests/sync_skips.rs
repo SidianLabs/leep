@@ -284,3 +284,49 @@ fn sync_leaves_out_a_landed_commit_main_reverted_and_names_the_way_back() {
 fn sync_keeps_edits_to_a_file_whose_landed_change_main_reverted() {
     reverted_after_landing(true);
 }
+
+/// The working copy's base.
+fn wc_head(s: &Setup) -> String {
+    s.client.json(&s.a, &["log", "-n", "1"])["entries"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// `A`, its revert `R` and a revert `RR` of `R` landed together as copies
+/// while the working copy stayed on `RR`: `R2` names `A`, and `RR2` names
+/// `R`, not `R2`, and has brought the change back. `sync` leaves all three
+/// out and names no revert as the way back for `A`.
+#[test]
+fn sync_does_not_name_a_revert_reverted_in_the_same_land() {
+    let s = setup();
+    let a = commit(&s, &s.a, "g.txt", "g\n", "A");
+    s.client.ok(&s.a, &["revert", &a]);
+    let r = wc_head(&s);
+    s.client.ok(&s.a, &["revert", &r]);
+    let rr = wc_head(&s);
+    move_main(&s, "o.txt");
+    land_behind(&s, &rr);
+    assert_eq!(s.client.ok(&s.a, &["cat", "main", "g.txt"]), "g\n");
+    let v = s.client.json(&s.a, &["sync"]);
+    let got = skipped(&v);
+    assert_eq!(got.len(), 3, "{v}");
+    let of_a = v["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["commit"] == a.as_str())
+        .unwrap();
+    assert!(of_a.get("reverted_by").is_none(), "{v}");
+    s.client.ok(&s.a, &["reset", "--hard", &rr]);
+    let text = s.client.ok(&s.a, &["sync"]);
+    let line = text
+        .lines()
+        .find(|l| l.starts_with(&format!("Skipped {}:", &a[..12])))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        line.contains("its reverts on main were reverted or repeated, so no one revert is named"),
+        "{line}"
+    );
+    assert!(!line.contains("leep revert"), "{line}");
+}
