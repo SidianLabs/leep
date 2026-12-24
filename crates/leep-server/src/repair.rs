@@ -177,6 +177,16 @@ enum RepairCmd {
         #[command(flatten)]
         fence: IndexFenceArgs,
     },
+    /// Rewrite rebased-origin-v1 rows that do not decode from their copies'
+    /// leep.rebased_from. Rows that decode are left alone. Safe beside
+    /// servers and to repeat.
+    RebasedOrigin {
+        /// Report what would be rewritten and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Delete every row of a kind so it derives again on demand. Refused for
     /// kinds that history cannot regenerate.
     Drop {
@@ -505,6 +515,24 @@ fn print_rederive(r: &RederiveReport) {
     );
 }
 
+fn print_origin_repair(r: &integrity::OriginRepairReport) {
+    let verb = if r.dry_run {
+        "would rewrite"
+    } else {
+        "rewrote"
+    };
+    outln!(
+        "rebased-origin-v1: {} rows, {} decode, {verb} {}, {} could not be repaired",
+        r.examined,
+        r.decoded,
+        r.rewritten,
+        r.failed.len()
+    );
+    for f in &r.failed {
+        outln!("  {}: {}", f.copy, f.why);
+    }
+}
+
 fn print_drop(r: &DropReport) {
     outln!(
         "drop{}: ({:.1}s)",
@@ -641,6 +669,21 @@ async fn repair_inner(meta: &str, blobs: &str, args: RepairArgs) -> anyhow::Resu
                 print_json(!bad, code, &report)?;
             } else {
                 print_rederive(&report);
+            }
+            Ok(code)
+        }
+        RepairCmd::RebasedOrigin { dry_run, json } => {
+            // Only metadata: the blob store is never read.
+            check_exists(meta, None)?;
+            let meta = crate::open_meta(meta).await.context("opening meta store")?;
+            let repo = Repo::new(Arc::new(leep_core::memory::MemoryBlobStore::new()), meta);
+            let report = integrity::repair_rebased_origins(&repo, dry_run).await?;
+            let bad = !report.failed.is_empty() || (dry_run && report.rewritten > 0);
+            let code = if bad { EXIT_PROBLEMS } else { EXIT_CLEAN };
+            if json {
+                print_json(!bad, code, &report)?;
+            } else {
+                print_origin_repair(&report);
             }
             Ok(code)
         }

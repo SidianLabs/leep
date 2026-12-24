@@ -133,7 +133,7 @@ impl Repo {
         o: ChangesetId,
         parent: ChangesetId,
         fork: Option<ChangesetId>,
-        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        origins: &mut crate::land_damaged_origin::Origins,
         looks: &mut Looks,
     ) -> Result<Holds> {
         let mut chain: HashSet<ChangesetId> = HashSet::from([o]);

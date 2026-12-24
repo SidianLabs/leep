@@ -13,8 +13,6 @@
 //! only the head's side is walked: a land on a long branch whose earlier
 //! pieces landed as copies does not walk the branch.
 
-use std::collections::HashMap;
-
 use leep_core::{Changeset, ChangesetId, Error, Result};
 
 use crate::ancestry::Ancestors;
@@ -87,7 +85,7 @@ impl Repo {
         &self,
         cs: ChangesetId,
         head: ChangesetId,
-        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        origins: &mut crate::land_damaged_origin::Origins,
         deadline: ReplayDeadline<'_>,
     ) -> Result<Collected> {
         let mut stack = Vec::new();
@@ -154,7 +152,7 @@ impl Repo {
         &self,
         cs: ChangesetId,
         head: ChangesetId,
-        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        origins: &mut crate::land_damaged_origin::Origins,
     ) -> Result<Collected> {
         let mut stack = Vec::new();
         let mut members = Vec::new();

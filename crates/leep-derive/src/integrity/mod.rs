@@ -5,6 +5,7 @@
 //! through the HTTP API.
 
 pub mod kinds;
+mod origin_rows;
 pub(crate) mod problems;
 pub mod repair;
 pub(crate) mod rows;
@@ -17,6 +18,7 @@ mod walk;
 #[cfg(test)]
 mod tests;
 
+pub use origin_rows::{repair_rebased_origins, OriginRepairReport, OriginRowFailure};
 pub use problems::{Problem, Progress, Quiet};
 pub use repair::{
     drop_kinds, drop_kinds_holding, rederive, DropReport, RederiveOptions, RederiveReport, Scope,

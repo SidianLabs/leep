@@ -2,8 +2,6 @@
 //! server's rebased copies, so `leep sync` and `leep rebase` do not replay
 //! them again as empty duplicates (ADR 0135).
 
-use std::collections::HashMap;
-
 use leep_core::api::MAX_LANDED_COPIES;
 use leep_core::{ChangesetId, Error, Result};
 
@@ -25,7 +23,7 @@ impl Repo {
             )));
         }
         self.get_changeset(onto).await?;
-        let mut origins = HashMap::new();
+        let mut origins = crate::land_damaged_origin::Origins::default();
         let mut out = Vec::with_capacity(ids.len());
         for &id in ids {
             out.push(self.landed_copy(id, onto, &mut origins).await?);

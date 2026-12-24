@@ -38,6 +38,7 @@ pub mod indexing;
 pub mod integrity;
 mod land;
 pub mod land_coord;
+mod land_damaged_origin;
 mod land_fast;
 mod land_parent_scan;
 pub mod land_priority;
@@ -117,6 +118,8 @@ mod index_lease_tests;
 mod land_batch_tests;
 #[cfg(test)]
 mod land_coord_tests;
+#[cfg(test)]
+mod land_damaged_origin_tests;
 #[cfg(test)]
 mod land_fast_tests;
 #[cfg(test)]

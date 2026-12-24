@@ -275,6 +275,7 @@ measured until the response head is ready, not until the body is streamed.
 | `leep_query_index_wait_refused_total` | counter | none | Requests that found every waiter's place taken and did not wait. |
 | `leep_query_rows_vanished_total` | counter | `kind` | Bounded queries that met index rows deleted under them (a `repair drop` racing them) and answered 503. |
 | `leep_create_last_merge_skipped_total` | counter | none | Changesets stored without their `last_merge-v1` row because the parent's was missing; `upgrade-index` backfills them. |
+| `leep_land_damaged_origin_rows_total` | counter | none | `rebased-origin-v1` rows in a land's scan window that did not decode and that a land went past, each counted once per server; repair them with `leep-server repair rebased-origin`. |
 | `leep_squash_held_appends_total` | counter | none | `squash-held-v1` rows a squash's write or the backfill added a squash to (ADR 0129): one compare-and-swap each, sent 256 to a call. |
 | `leep_squash_held_append_retries_total` | counter | none | Those swaps lost to another writer of the same row; each such row is read again and swapped in the next round. Steady growth means many squashes of one review ref at once. |
 | `leep_squash_held_undecodable_total` | counter | none | `squash-held-v1` rows that did not decode and were replaced, losing their other entries; run `leep-server index-squash-holds`. Should stay 0. |
@@ -3815,7 +3816,7 @@ history, trees and blobs first, derived rows after.
 | `bad_attestation`, `invalid_signature` | A signature or review row does not decode, does not belong to any changeset, or a signature does not verify | These are not derived from history and are never rewritten by `repair`. Restore the row from a backup, or delete it with SQL if it is junk, and have the author sign again |
 | `missing_review_index`, `stale_review_index` | The review index (ADR 0128). Missing: while the index is in use, a review has no `review-by-changeset-v1` row, so a land would not see it (`--full` only: a review row alone does not say its changeset). Stale: an index row names a review that is not stored; decisions read the review and find none, so it only costs a read (the rows checked, in either mode). An index row that does not decode or sits under another key is `bad_attestation` | Missing: `leep-server index-reviews` writes it. Stale or `bad_attestation`: `leep-server repair drop --kind review-by-changeset-v1`, then `leep-server index-reviews`. `repair rederive` does not write these rows |
 | `missing_squash_held` | `--full`, once `index-squash-holds` has set its marker: a `squash-of-v1` row names a changeset whose `squash-held-v1` row does not name the squash, so a merge could miss a base the squash gives (ADR 0129). Before the marker such entries are only counted as missing. An entry naming a squash that is not stored, or whose row does not name the key, is stale: counted as skipped, not a problem (a write that failed after its appends, or a swept squash). A `squash-held-v1` row that does not decode or is out of order is `bad_attestation` | `leep-server index-squash-holds`, which rewrites both. Find out how the entry was lost: a server older than the marker storing squashes is the expected cause |
-| `bad_rebased_origin`, `bad_gc_row` | Bookkeeping rows that are malformed or name changesets that do not exist (a rebased-origin row may name a swept original, but must agree with its copy's `leep.rebased_from`) | Restore from a backup. A bad GC row can be deleted with SQL while no `gc` runs; `repair` refuses to touch them |
+| `bad_rebased_origin`, `bad_gc_row` | Bookkeeping rows that are malformed or name changesets that do not exist (a rebased-origin row may name a swept original, but must agree with its copy's `leep.rebased_from`) | A rebased-origin row that is not a changeset id: `leep-server repair rebased-origin` rewrites it from its copy's `leep.rebased_from`. Otherwise restore from a backup. A bad GC row can be deleted with SQL while no `gc` runs; `repair` refuses to touch them |
 | `bad_gc_segment` | A GC mark segment the manifest names does not decode, or holds a different number of marks (ADR 0103). One that is not stored is only a note (normal after restoring a backup taken while `gc` ran) | Nothing is lost: the next `gc` trusts only the segments before it, walks the rest and stops naming it. Run `gc` (or `gc --full`) |
 | `bad_derived_manifest` | The `derived-segments-v1` row does not decode (ADR 0104). No derived segment is read (rows still are), and `gc` keeps every blob that starts like a derived segment (it cannot tell live segments from orphans) while collecting the rest | In mode `build` every row is still stored: the next derived segments pass replaces the row. After `retire`, a pass refuses to; run `repair drop --kind skiplist --kind history-tree-v4` (it replaces the manifest with an empty one and drops the rows), then `repair rederive --kind history-tree-v4 --missing` or let reads derive them |
 | `bad_derived_segment` | A live derived segment's index or data does not decode (ADR 0104). One that is not stored is only a note (a lost blob, an older `gc` that collected it, or a backup taken by an older `leep-server`, whose listing copy could reach a segment after `gc` had collected it, a merge having retired it since the metadata snapshot) | Nothing wrong is read: its keys read as rows or derive again, and the next pass drops it from the manifest and seals the rows again. After `retire`, `repair rederive --kind skiplist --kind history-tree-v4 --missing` writes the rows at once |
@@ -3836,7 +3837,18 @@ leep-server repair rederive --kind all                    # every kind that can 
 leep-server repair rederive --kind history-tree-v4 --missing --jobs 16   # build an index after an import; resumable
 leep-server repair drop --kind blame-v2 blob-trigrams-v2  # delete rows; they derive again when asked for
 leep-server repair drop --kind history-tree-v4 --dry-run  # also removes history-node-v4; counts only
+leep-server repair rebased-origin --dry-run               # rebased-origin rows that do not decode; exit 1 if any
 ```
+
+`rebased-origin` rewrites each `rebased-origin-v1` row that does not decode
+(a land whose chain it is on refuses until then) from its copy's
+`leep.rebased_from`, which the server's rebase set to the same original.
+It swaps against the damaged bytes, so it is safe beside servers and to
+repeat. A row that decodes is never rewritten, even one `verify` reports
+as disagreeing with its copy: its value may be what keeps an original from
+the changeset sweep. It exits `1` when a row could not be rewritten (the
+copy is gone, or names no single original) or, with `--dry-run`, when one
+would be.
 
 `rederive` walks the chosen changesets parents first, recomputes each
 selected kind and every kind it depends on (so a skiplist is never rebuilt

@@ -1024,7 +1024,19 @@ a land that applied (a timeout, a killed server, an error after commit) can
 send it again and gets the copy back instead of a second one. It looks for a
 rebased copy that `Repo::rebase` recorded (`rebased-origin-v1`), not for the
 forgeable `leep.rebased_from` extra, among the head's ancestors above `cs`'s
-generation, and gives up after 1024 changesets (ADR 0021). Past that window
+generation, and gives up after 1024 changesets (ADR 0021). A row in that
+window that does not decode is judged by its copy's `leep.rebased_from`:
+a land whose changeset, stack member, or a chain of either it leads to is
+refused (400, naming the row and `leep-server repair rebased-origin`),
+since skipping the row could land it twice. With no claim to read, or a
+chain followed to `MAX_REBASE_CHAIN` links without an answer, the copy is
+compared with the changeset landing by author, timestamp and message,
+which a copy keeps, and a match is refused. Any other land goes on, and
+the row is logged and counted (`leep_land_damaged_origin_rows_total`)
+once per server. A land or a batch reads each such row, its changeset and
+its chain once. The claim only refuses: a row exists only for a server
+copy, whose claim the server wrote, so a client's claim blocks nothing.
+A read that fails in the store fails the land. Past that window
 only a land id recognises the retry
 ([ADR 0057](adr/0057-land-ids.md)): a client that names its land
 (`land_id`, random, the same on every retry) has the id stored in the ref

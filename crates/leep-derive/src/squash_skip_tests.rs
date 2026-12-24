@@ -2,8 +2,6 @@
 //! holds a change only inside a squash (ADR 0129) holds it, so a pick of
 //! it made again after a revert lands and is not left out.
 
-use std::collections::HashMap;
-
 use bytes::Bytes;
 use leep_core::api::{LandResponse, RebaseResponse};
 use leep_core::squash_of::{SquashLooks, SquashOf, SQUASH_LOOKS_KIND, SQUASH_OF_KIND};
@@ -209,7 +207,7 @@ async fn land_branch(held: Held) -> (Holds, Option<String>) {
             o,
             rv,
             Some(b0),
-            &mut HashMap::new(),
+            &mut crate::land_damaged_origin::Origins::default(),
             &mut Default::default(),
         )
         .await
@@ -301,7 +299,13 @@ async fn a_squash_of_other_changes_does_not_hold_the_change() {
         let m = pick(&r, o, s).await;
         let cold = Repo::new(r.blobs().clone(), r.meta().clone());
         let holds = cold
-            .parent_holds(o, s, Some(b0), &mut HashMap::new(), &mut Default::default())
+            .parent_holds(
+                o,
+                s,
+                Some(b0),
+                &mut crate::land_damaged_origin::Origins::default(),
+                &mut Default::default(),
+            )
             .await
             .unwrap();
         let got = match cold.land(m, "main").await.unwrap() {
@@ -360,7 +364,7 @@ async fn past_the_held_cap_the_answer_is_unknown() {
                 x,
                 tip,
                 Some(base),
-                &mut HashMap::new(),
+                &mut crate::land_damaged_origin::Origins::default(),
                 &mut Default::default(),
             )
             .await
@@ -389,7 +393,7 @@ async fn a_look_from_a_row_does_not_stand_in_for_a_missing_changeset() {
         .await
         .unwrap();
     let cold = Repo::new(r.blobs().clone(), r.meta().clone());
-    let mut origins = HashMap::new();
+    let mut origins = crate::land_damaged_origin::Origins::default();
     let mut looks = crate::land_parent_scan::Looks::default();
     let first = cold
         .parent_holds(o, a, None, &mut origins, &mut looks)

@@ -1095,6 +1095,66 @@ async fn a_rebased_origin_row_must_agree_with_the_copy() {
     assert!(p.message.contains("leep.rebased_from"), "{p:?}");
 }
 
+/// `repair rebased-origin` rewrites a row that does not decode from its
+/// copy's claim, after a dry run that writes nothing; `verify` is then
+/// clean, and a row that decodes is left as it is.
+#[tokio::test]
+async fn a_rebased_origin_row_that_does_not_decode_is_rewritten_from_the_claim() {
+    let w = world().await;
+    let good = w
+        .meta
+        .get_derived(REBASED_ORIGIN_KIND, &w.copy.0)
+        .await
+        .unwrap()
+        .unwrap();
+    put_row(&w, REBASED_ORIGIN_KIND, &w.copy.0, &b"bad"[..]).await;
+    let p = only(
+        &run_verify(&w, &VerifyOptions::default()).await,
+        "bad_rebased_origin",
+    )
+    .clone();
+    assert!(p.message.contains("is 3 bytes"), "{p:?}");
+
+    let dry = repair_rebased_origins(&w.repo, true).await.unwrap();
+    assert_eq!((dry.examined, dry.decoded, dry.rewritten), (1, 0, 1));
+    assert!(dry.failed.is_empty(), "{dry:?}");
+    let row = w.meta.get_derived(REBASED_ORIGIN_KIND, &w.copy.0).await;
+    assert_eq!(
+        row.unwrap().as_deref(),
+        Some(&b"bad"[..]),
+        "a dry run writes nothing"
+    );
+
+    let done = repair_rebased_origins(&w.repo, false).await.unwrap();
+    assert_eq!((done.decoded, done.rewritten), (0, 1));
+    let row = w.meta.get_derived(REBASED_ORIGIN_KIND, &w.copy.0).await;
+    assert_eq!(row.unwrap(), Some(good));
+    assert_clean(&w).await;
+    let again = repair_rebased_origins(&w.repo, false).await.unwrap();
+    assert_eq!((again.decoded, again.rewritten), (1, 0));
+
+    // One that decodes but disagrees is reported by verify, never rewritten:
+    // its value may be what keeps an original from the sweep.
+    let wrong = w.ids[0].0.as_bytes().to_vec();
+    put_row(&w, REBASED_ORIGIN_KIND, &w.copy.0, wrong.clone()).await;
+    let left = repair_rebased_origins(&w.repo, false).await.unwrap();
+    assert_eq!((left.decoded, left.rewritten), (1, 0));
+    let row = w.meta.get_derived(REBASED_ORIGIN_KIND, &w.copy.0).await;
+    assert_eq!(row.unwrap().as_deref(), Some(&wrong[..]));
+}
+
+/// A row on a changeset that names no single original is left and reported.
+#[tokio::test]
+async fn a_damaged_rebased_origin_row_without_a_claim_is_reported() {
+    let w = world().await;
+    put_row(&w, REBASED_ORIGIN_KIND, &w.ids[0].0, &b"bad"[..]).await;
+    let r = repair_rebased_origins(&w.repo, false).await.unwrap();
+    assert_eq!(r.rewritten, 0);
+    assert_eq!(r.failed.len(), 1, "{r:?}");
+    assert_eq!(r.failed[0].copy, w.ids[0]);
+    assert!(r.failed[0].why.contains("absent"), "{r:?}");
+}
+
 #[tokio::test]
 async fn a_full_run_matches_attestations_to_changesets_and_checks_signatures() {
     let w = world().await;

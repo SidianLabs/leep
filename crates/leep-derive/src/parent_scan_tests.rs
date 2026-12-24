@@ -1018,7 +1018,7 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
                 o,
                 parent,
                 fork,
-                &mut HashMap::new(),
+                &mut crate::land_damaged_origin::Origins::default(),
                 &mut Default::default(),
             )
             .await
@@ -1079,7 +1079,7 @@ async fn random_history_agrees(seed: u64, seen: &mut Seen) {
         .unwrap();
     let gone: HashSet<ChangesetId> = swept.into_iter().collect();
     let cold = Repo::new(r.blobs().clone(), r.meta().clone());
-    let mut origins = HashMap::new();
+    let mut origins = crate::land_damaged_origin::Origins::default();
     let mut looks_kept = crate::land_parent_scan::Looks::default();
     for &q in &asked {
         let (o, parent, fork, want) = q;

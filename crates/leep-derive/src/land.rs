@@ -228,6 +228,9 @@ pub(crate) struct LandQueues {
     /// How many queues hold each number of batches above zero, so the
     /// largest is known without visiting every ref's queue.
     depths: Mutex<BTreeMap<usize, usize>>,
+    /// Changesets whose `rebased-origin-v1` row a land found damaged and
+    /// went past, so each is counted and logged once.
+    pub(crate) damaged_origins: Mutex<HashSet<ChangesetId>>,
     /// Leader tasks, so a test can kill a simulated server mid-batch.
     #[cfg(test)]
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
@@ -1373,7 +1376,7 @@ impl Repo {
         // changeset's row is written with it, before any ref can reach it,
         // and never changes, so a later attempt reads only the rows of the
         // head's new ancestors instead of scanning the whole stretch again.
-        let mut carried: HashMap<ChangesetId, Option<ChangesetId>> = HashMap::new();
+        let mut carried = crate::land_damaged_origin::Origins::default();
         let mut offer = Some(offer);
         // Held from this batch's first commit: what the batch behind waits on.
         let mut landed: Option<oneshot::Sender<bool>> = None;
@@ -2006,7 +2009,7 @@ impl Repo {
                 target_ref,
                 1,
                 &mut Checked::default(),
-                &mut HashMap::new(),
+                &mut crate::land_damaged_origin::Origins::default(),
                 None,
                 tokio::time::Instant::now() + REPLAY_BUDGET,
                 &mut None,
@@ -2071,7 +2074,7 @@ impl Repo {
         target_ref: &str,
         attempt: u32,
         checked: &mut Checked,
-        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        origins: &mut crate::land_damaged_origin::Origins,
         fast: Option<&WriteMap>,
         deadline: tokio::time::Instant,
         skips: &mut Option<Vec<LandSkip>>,
@@ -2157,7 +2160,7 @@ impl Repo {
         &self,
         head: ChangesetId,
         ids: &[ChangesetId],
-        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        origins: &mut crate::land_damaged_origin::Origins,
     ) {
         let Some(floor) = ids
             .iter()
@@ -2190,14 +2193,19 @@ impl Repo {
     }
 
     /// Read the rebased-origin rows of `want` into `origins`, in one batched
-    /// read. A row that does not decode is not recorded and comes back in
-    /// the answer, for the caller to judge.
+    /// read. A row that does not decode, now or when read before, comes back
+    /// in the answer, for the caller to judge, and is not read again.
     pub(crate) async fn read_origins(
         &self,
         want: Vec<ChangesetId>,
-        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        origins: &mut crate::land_damaged_origin::Origins,
     ) -> Result<HashSet<ChangesetId>> {
-        let mut bad = HashSet::new();
+        let mut bad: HashSet<ChangesetId> = want
+            .iter()
+            .filter(|id| origins.is_damaged(id))
+            .copied()
+            .collect();
+        let want: Vec<ChangesetId> = want.into_iter().filter(|id| !bad.contains(id)).collect();
         if want.is_empty() {
             return Ok(bad);
         }
@@ -2215,6 +2223,7 @@ impl Repo {
                     origins.insert(id, Some(ChangesetId(leep_core::Hash(arr))));
                 }
                 Some(Err(_)) => {
+                    origins.note_damaged(id);
                     bad.insert(id);
                 }
             }
@@ -2241,7 +2250,7 @@ impl Repo {
         &self,
         cs: ChangesetId,
         head: ChangesetId,
-        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        origins: &mut crate::land_damaged_origin::Origins,
     ) -> Result<Option<ChangesetId>> {
         let floor = self.generation(cs).await?;
         let mut seen = HashSet::from([head]);
@@ -2249,14 +2258,27 @@ impl Repo {
         let mut scanned = 0;
         // Each scanned copy's origin, and the copy it leads back to.
         let mut lead: HashMap<ChangesetId, ChangesetId> = HashMap::new();
+        // Rows that do not decode, judged once the scan found no copy.
+        let mut damaged = Vec::new();
         while let Some(id) = next.pop_front() {
             let origin = match origins.get(&id) {
                 Some(o) => *o,
-                None => {
-                    let o = self.rebased_origin(id).await?;
-                    origins.insert(id, o);
-                    o
+                None if origins.is_damaged(&id) => {
+                    damaged.push(id);
+                    None
                 }
+                None => match self.rebased_origin(id).await {
+                    Ok(o) => {
+                        origins.insert(id, o);
+                        o
+                    }
+                    Err(Error::Encoding(_)) => {
+                        origins.note_damaged(id);
+                        damaged.push(id);
+                        None
+                    }
+                    Err(e) => return Err(e),
+                },
             };
             if origin == Some(cs) {
                 return Ok(Some(id));
@@ -2277,8 +2299,15 @@ impl Repo {
                 }
             }
         }
-        self.copy_of_a_copy(&HashSet::from([cs]), cs, lead, origins)
-            .await
+        let targets = HashSet::from([cs]);
+        let found = self
+            .copy_of_a_copy(&targets, cs, lead, origins, &mut damaged)
+            .await?;
+        if found.is_none() {
+            self.judge_damaged_origins(&targets, &damaged, origins)
+                .await?;
+        }
+        Ok(found)
     }
 
     /// Whether `id` (whose changeset is `cs`) is the server's copy (a
@@ -2302,7 +2331,7 @@ impl Repo {
         cs: &leep_core::Changeset,
         head: ChangesetId,
         fork: Option<ChangesetId>,
-        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        origins: &mut crate::land_damaged_origin::Origins,
         looks: &mut crate::land_parent_scan::Looks,
     ) -> Result<Option<(LandSkipReason, ChangesetId)>> {
         if !cs.extra.contains_key(EXTRA_REBASED_FROM) {
@@ -2369,8 +2398,9 @@ impl Repo {
     /// origins are followed, one batched read a level, through chains of up
     /// to `MAX_REBASE_CHAIN` copies (the cap of `rebase_chain`). Past the
     /// first level only copies that look like `cs` are followed; a longer
-    /// chain of those is refused (400) rather than guessed, and a damaged
-    /// row on one fails the land (500). Run only when the scan found no
+    /// chain of those is refused (400) rather than guessed. A row that does
+    /// not decode goes to `damaged`, for the caller to judge by its
+    /// changeset's claim once nothing was found. Run only when the scan found no
     /// direct copy: a land among copies of other changes costs one batched
     /// read of small rows, nearly always absent.
     ///
@@ -2384,7 +2414,8 @@ impl Repo {
         targets: &HashSet<ChangesetId>,
         cs: ChangesetId,
         mut lead: HashMap<ChangesetId, ChangesetId>,
-        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        origins: &mut crate::land_damaged_origin::Origins,
+        damaged: &mut Vec<ChangesetId>,
     ) -> Result<Option<ChangesetId>> {
         let mut done: HashSet<ChangesetId> = HashSet::new();
         // Whether the leads left are known to look like `cs`.
@@ -2400,13 +2431,12 @@ impl Repo {
                 .filter(|id| !origins.contains_key(id))
                 .copied()
                 .collect();
+            // Known damaged rows come back in `bad` without a read.
             let bad = self.read_origins(want, origins).await?;
             let mut deeper = HashMap::new();
-            // Leads whose row does not decode, by copy.
-            let mut damaged = Vec::new();
             for (id, copy) in lead {
                 if bad.contains(&id) {
-                    damaged.push(copy);
+                    damaged.push(id);
                     continue;
                 }
                 match origins.get(&id).copied().flatten() {
@@ -2417,25 +2447,17 @@ impl Repo {
                     None => {}
                 }
             }
-            // Only a lead that goes on (a copy of a copy, rare) or whose row
-            // is damaged is compared with `cs`: every copy keeps its
-            // original's author, timestamp and message (`rebased_copy`), so
-            // one that does not look like `cs` cannot lead back to it. A
-            // land among copies of other changes reads no changeset here,
-            // and an unrelated long chain never meets the bound.
-            if !alike && (!deeper.is_empty() || !damaged.is_empty()) {
-                let mut copies: Vec<ChangesetId> = deeper.values().copied().collect();
-                copies.extend(&damaged);
+            // Only a lead that goes on (a copy of a copy, rare) is compared
+            // with `cs`: every copy keeps its original's author, timestamp
+            // and message (`rebased_copy`), so one that does not look like
+            // `cs` cannot lead back to it. A land among copies of other
+            // changes reads no changeset here, and an unrelated long chain
+            // never meets the bound.
+            if !alike && !deeper.is_empty() {
+                let copies: Vec<ChangesetId> = deeper.values().copied().collect();
                 let like = self.looks_like(cs, copies).await?;
                 deeper.retain(|_, c| like.contains(c));
-                damaged.retain(|c| like.contains(c));
                 alike = true;
-            }
-            if let Some(copy) = damaged.first() {
-                return Err(Error::Encoding(format!(
-                    "bad rebased-origin value on the rebase chain of {copy}, a copy that may \
-                     be of {cs}"
-                )));
             }
             lead = deeper;
         }
@@ -2455,7 +2477,7 @@ impl Repo {
 
     /// Those of `copies` with `cs`'s author, timestamp and message, read in
     /// one batch with `cs`.
-    async fn looks_like(
+    pub(crate) async fn looks_like(
         &self,
         cs: ChangesetId,
         mut copies: Vec<ChangesetId>,
@@ -2612,7 +2634,7 @@ impl Repo {
         &self,
         cs: ChangesetId,
         head: ChangesetId,
-        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        origins: &mut crate::land_damaged_origin::Origins,
         fast: Option<&WriteMap>,
         policy: ConflictPolicy,
         deadline: ReplayDeadline<'_>,
@@ -2736,7 +2758,7 @@ impl Repo {
         head: ChangesetId,
         stack: &[ChangesetId],
         members: &[leep_core::Changeset],
-        origins: &mut HashMap<ChangesetId, Option<ChangesetId>>,
+        origins: &mut crate::land_damaged_origin::Origins,
         fork: Option<ChangesetId>,
         policy: ConflictPolicy,
         deadline: ReplayDeadline<'_>,
@@ -3184,7 +3206,7 @@ impl Repo {
             .replay_stack(
                 head,
                 onto,
-                &mut HashMap::new(),
+                &mut crate::land_damaged_origin::Origins::default(),
                 None,
                 ConflictPolicy::Merge,
                 ReplayDeadline {

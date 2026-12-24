@@ -315,10 +315,10 @@ async fn work_on_squashed_commits_replays_them_empty_or_conflicts() {
     }
 }
 
-/// A rebased-origin row that does not decode fails a land (500) only when
-/// it is on a chain of copies that look like the changeset landed: there
-/// it would be a guess either way. On an unrelated copy in the window the
-/// land goes ahead.
+/// A rebased-origin row that does not decode refuses a land (400) only
+/// when its copy's claim leads to the changeset landed: there it would be a
+/// guess either way. On an unrelated copy in the window the land goes
+/// ahead.
 #[tokio::test]
 async fn a_malformed_row_fails_only_a_land_whose_chain_it_is_on() {
     let bad = || bytes::Bytes::from_static(b"bad");
@@ -342,7 +342,7 @@ async fn a_malformed_row_fails_only_a_land_whose_chain_it_is_on() {
         let on = if related { o } else { base };
         let d = commit(&r, &[on], &[("d", Some("d\n"))], "d").await;
         match (related, r.land(d, "main").await) {
-            (true, Err(leep_core::Error::Encoding(_))) => {}
+            (true, Err(leep_core::Error::Invalid(_))) => {}
             (false, Ok(LandResponse::Landed { landed: head, .. })) => {
                 assert_eq!(on_ref(&r, head, "d").await, 1);
             }

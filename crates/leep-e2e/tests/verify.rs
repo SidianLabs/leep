@@ -421,6 +421,33 @@ fn verify_and_repair_over_a_populated_postgres_store() {
     run_verify_workflow(&stores, tmp.path());
 }
 
+/// A rebased-origin row that does not decode: verify names it, and `repair
+/// rebased-origin` rewrites it from the copy's `leep.rebased_from`.
+#[test]
+fn repair_rebased_origin_rewrites_a_row_that_does_not_decode() {
+    let _g = serial();
+    let tmp = tempfile::tempdir().unwrap();
+    let stores = Stores::sqlite(&tmp.path().join("data"));
+    let p = populate(&stores, tmp.path());
+    // The stale working copy's land, which the server rebased.
+    let copy: Hash = p.ids.last().unwrap().parse().unwrap();
+    let good = get_row(&stores, "rebased-origin-v1", &copy);
+    assert_eq!(good.len(), 32);
+    put_row(&stores, "rebased-origin-v1", &copy, b"bad".to_vec());
+    let v = json(&stores, &["verify"], 1);
+    assert_eq!(with_code(&v, "bad_rebased_origin").len(), 1, "{v:#}");
+
+    let dry = json(&stores, &["repair", "rebased-origin", "--dry-run"], 1);
+    assert_eq!(dry["rewritten"], 1, "{dry:#}");
+    assert_eq!(get_row(&stores, "rebased-origin-v1", &copy), b"bad");
+    let done = json(&stores, &["repair", "rebased-origin"], 0);
+    assert_eq!(done["rewritten"], 1, "{done:#}");
+    assert_eq!(get_row(&stores, "rebased-origin-v1", &copy), good);
+    json(&stores, &["verify"], 0);
+    let again = json(&stores, &["repair", "rebased-origin"], 0);
+    assert_eq!(again["rewritten"], 0, "{again:#}");
+}
+
 /// A changeset row damaged in place is damage, not "could not run".
 #[test]
 fn a_damaged_changeset_row_is_reported_not_fatal() {

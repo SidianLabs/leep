@@ -3,7 +3,7 @@
 //! deadline; and a long stack forked far below is collected within a
 //! store-call budget.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -145,10 +145,17 @@ async fn random_history_agrees(seed: u64, seen: &mut Shapes) {
         let cs = nodes[g.below(nodes.len())];
         let h1 = nodes[g.below(nodes.len())];
         let h2 = nodes[g.below(nodes.len())];
-        let mut origins = HashMap::new();
+        let mut origins = crate::land_damaged_origin::Origins::default();
         for h in [h1, h2] {
             let got = shape(r.collect_stack(cs, h, &mut origins, far("main")).await);
-            let want = shape(r.collect_stack_reference(cs, h, &mut HashMap::new()).await);
+            let want = shape(
+                r.collect_stack_reference(
+                    cs,
+                    h,
+                    &mut crate::land_damaged_origin::Origins::default(),
+                )
+                .await,
+            );
             assert_eq!(got, want, "seed {seed}, query {q}: cs {cs}, head {h}");
             if let Ok((stack, fork, trunk)) = &want {
                 count_shapes(&r, stack, *fork, *trunk, h, seen).await;
@@ -309,7 +316,7 @@ async fn a_long_stack_forked_far_below_is_collected_within_budget() {
     let (blobs, meta, top, head) = copies_forked_far_below(2_000).await;
     let budget = leep_testkit::budget::Budget::new(blobs, meta);
     let r = Repo::new(budget.clone(), budget.clone());
-    let mut origins = HashMap::new();
+    let mut origins = crate::land_damaged_origin::Origins::default();
     budget.start();
     let got = r
         .collect_stack(top, head, &mut origins, far("main"))
@@ -348,7 +355,15 @@ async fn the_walk_for_the_join_stops_at_the_deadline() {
         target_ref: "main",
     };
     let before = plan.calls(Op::GetChangeset);
-    match r.collect_stack(cs, head, &mut HashMap::new(), soon).await {
+    match r
+        .collect_stack(
+            cs,
+            head,
+            &mut crate::land_damaged_origin::Origins::default(),
+            soon,
+        )
+        .await
+    {
         Err(Error::Conflict(m)) => assert!(m.contains("did not finish"), "{m}"),
         Err(e) => panic!("{e}"),
         Ok(c) => panic!("collected {} members past the deadline", c.stack.len()),
@@ -509,7 +524,12 @@ async fn a_branch_landed_in_pieces_is_collected_within_budget() {
     let r = Repo::new(budget.clone(), budget.clone());
     budget.start();
     let got = r
-        .collect_stack(n2, main, &mut HashMap::new(), far("main"))
+        .collect_stack(
+            n2,
+            main,
+            &mut crate::land_damaged_origin::Origins::default(),
+            far("main"),
+        )
         .await
         .unwrap();
     let usage = budget.stop();

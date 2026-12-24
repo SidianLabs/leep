@@ -422,7 +422,7 @@ impl Staging {
     /// staged entry may never have been stored (its swap lost, or its write
     /// failed) and must not outlive the attempt.
     /// The staging below counts as staged too: its batch may not land.
-    pub(crate) fn retain_stored(&self, origins: &mut HashMap<ChangesetId, Option<ChangesetId>>) {
+    pub(crate) fn retain_stored(&self, origins: &mut crate::land_damaged_origin::Origins) {
         origins.retain(|id, _| !self.staged_origin(id));
     }
 

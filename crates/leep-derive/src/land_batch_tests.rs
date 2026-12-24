@@ -48,9 +48,14 @@ pub(crate) struct Gate {
     /// `find_lands` calls left to fail.
     find_fails: AtomicUsize,
     /// Keys of every `rebased-origin-v1` row read from the store.
-    origin_reads: Mutex<Vec<Hash>>,
+    pub(crate) origin_reads: Mutex<Vec<Hash>>,
     /// Calls that read `skiplist` rows: one round trip each.
     skiplist_reads: AtomicUsize,
+    /// A `rebased-origin-v1` row whose reads fail in the store.
+    pub(crate) origin_fail: Mutex<Option<Hash>>,
+    /// Written to a `rebased-origin-v1` row just before the next swap of
+    /// it, as another writer would.
+    pub(crate) origin_swap_race: Mutex<Option<Bytes>>,
 }
 
 impl Gate {
@@ -70,6 +75,8 @@ impl Gate {
             find_fails: AtomicUsize::new(0),
             origin_reads: Mutex::new(Vec::new()),
             skiplist_reads: AtomicUsize::new(0),
+            origin_fail: Mutex::new(None),
+            origin_swap_race: Mutex::new(None),
         })
     }
 
@@ -194,6 +201,11 @@ impl MetaStore for Gate {
     async fn get_derived(&self, kind: &str, key: &Hash) -> Result<Option<Bytes>> {
         if kind == crate::REBASED_ORIGIN_KIND {
             self.origin_reads.lock().unwrap().push(*key);
+            if *self.origin_fail.lock().unwrap() == Some(*key) {
+                return Err(leep_core::Error::Storage(
+                    "rebased-origin read failed".into(),
+                ));
+            }
         }
         if kind == SKIPLIST {
             self.skiplist_reads.fetch_add(1, Ordering::SeqCst);
@@ -203,6 +215,12 @@ impl MetaStore for Gate {
     async fn get_derived_many(&self, kind: &str, keys: &[Hash]) -> Result<Vec<Option<Bytes>>> {
         if kind == crate::REBASED_ORIGIN_KIND {
             self.origin_reads.lock().unwrap().extend_from_slice(keys);
+            let fail = *self.origin_fail.lock().unwrap();
+            if fail.is_some_and(|f| keys.contains(&f)) {
+                return Err(leep_core::Error::Storage(
+                    "rebased-origin read failed".into(),
+                ));
+            }
         }
         if kind == SKIPLIST && !keys.is_empty() {
             self.skiplist_reads.fetch_add(1, Ordering::SeqCst);
@@ -212,6 +230,14 @@ impl MetaStore for Gate {
     async fn put_derived(&self, kind: &str, key: &Hash, value: Bytes) -> Result<()> {
         self.inner.put_derived(kind, key, value).await
     }
+    async fn list_derived(
+        &self,
+        kind: &str,
+        after: Option<Hash>,
+        limit: usize,
+    ) -> Result<Vec<(Hash, Bytes)>> {
+        self.inner.list_derived(kind, after, limit).await
+    }
 
     async fn cas_derived(
         &self,
@@ -220,6 +246,12 @@ impl MetaStore for Gate {
         expected: Option<&[u8]>,
         new: Bytes,
     ) -> Result<bool> {
+        if kind == crate::REBASED_ORIGIN_KIND {
+            let race = self.origin_swap_race.lock().unwrap().take();
+            if let Some(v) = race {
+                self.inner.put_derived(kind, key, v).await?;
+            }
+        }
         self.inner.cas_derived(kind, key, expected, new).await
     }
 }
@@ -231,7 +263,7 @@ pub(crate) fn plain_repo() -> Repo {
     )
 }
 
-fn gated_repo() -> (Repo, Arc<Gate>) {
+pub(crate) fn gated_repo() -> (Repo, Arc<Gate>) {
     let gate = Gate::new();
     let r = Repo::new(Arc::new(MemoryBlobStore::new()), gate.clone());
     (r, gate)
@@ -864,8 +896,8 @@ async fn staged_origins_are_not_carried_to_the_next_attempt() {
         other => panic!("{other:?}"),
     };
     assert!(r.meta().get_changeset(&copy).await.unwrap().is_none());
-    let mut origins =
-        std::collections::HashMap::from([(copy, Some(ids[0])), (base, None), (ids[0], None)]);
+    let mut origins = crate::land_damaged_origin::Origins::default();
+    origins.extend([(copy, Some(ids[0])), (base, None), (ids[0], None)]);
     staging.retain_stored(&mut origins);
     assert!(!origins.contains_key(&copy), "the staged copy is dropped");
     assert_eq!(origins.len(), 2, "rows read from the store are kept");
