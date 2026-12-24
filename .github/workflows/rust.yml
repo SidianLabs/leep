@@ -26,7 +26,11 @@ defaults:
     shell: bash
 
 jobs:
-  test:
+  # `test` was one job of about 34 minutes; its parts below run side by side
+  # and `test` now only gathers them, so a required check named `test` still
+  # means that every one of them passed.
+  test-lint:
+    name: test (lint)
     runs-on: ubuntu-latest
     # A pull request from a review ref of this repository is tested by the
     # push run of the same commit; one from another branch (Dependabot) or a
@@ -35,9 +39,51 @@ jobs:
       github.event_name != 'pull_request'
       || github.event.pull_request.head.repo.full_name != github.repository
       || !startsWith(github.event.pull_request.head.ref, 'review/')
-    # A hung test fails the job with its log instead of holding a runner for
+    # A hung step fails the job with its log instead of holding a runner for
     # the 6-hour default.
-    timeout-minutes: 90
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+      # Installs the version pinned in rust-toolchain.toml.
+      - run: rustup show active-toolchain || rustup toolchain install
+      # Saved from main only: three parts saving on every review ref would
+      # pass the repository's 10 GB of caches. A review ref restores main's.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all -- --check
+      # Versions move only when the maintainer decides; see docs/ROADMAP.md.
+      - run: ./scripts/check-version.sh
+      # Every alert in docs/OPERATIONS.md has a runbook in docs/RUNBOOKS.md and the other way round.
+      - run: ./scripts/check-runbooks.sh
+      # No two ADRs share a number (docs/adr/README.md).
+      - run: ./scripts/check-adr-numbers.sh
+      # leep-core's test-support feature runs processes; only dev-dependencies may enable it (ADR 0131).
+      - run: ./scripts/check-test-support.sh
+      - run: cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee test.log
+      # Compile only, so the benches do not rot.
+      - run: cargo bench --no-run -p leep-derive 2>&1 | tee -a test.log
+      # A log needs a GitHub sign-in to read; an annotation does not.
+      - name: Name the failed tests
+        if: failure()
+        run: |
+          touch test.log
+          grep -E '^test .* FAILED' test.log | head -n 5 | sed 's/^/::error::/' || true
+          grep -A 2 -E "panicked at" test.log | grep -v '^--' | head -n 12 |
+            awk '{ printf "%s%s", (NR > 1 ? "%0A" : "::error::"), $0 } END { print "" }' || true
+
+  test-unit:
+    name: test (unit)
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || !startsWith(github.event.pull_request.head.ref, 'review/')
+    timeout-minutes: 60
     services:
       # The image's default max_connections (100) is enough for the tests on
       # this 4-core runner. CONTRIBUTING.md asks 500 of a Postgres of your
@@ -64,17 +110,12 @@ jobs:
       - uses: actions/checkout@v7
       # Installs the version pinned in rust-toolchain.toml.
       - run: rustup show active-toolchain || rustup toolchain install
+      # Saved from main only: three parts saving on every review ref would
+      # pass the repository's 10 GB of caches. A review ref restores main's.
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
-      # Versions move only when the maintainer decides; see docs/ROADMAP.md.
-      - run: ./scripts/check-version.sh
-      # Every alert in docs/OPERATIONS.md has a runbook in docs/RUNBOOKS.md and the other way round.
-      - run: ./scripts/check-runbooks.sh
-      # No two ADRs share a number (docs/adr/README.md).
-      - run: ./scripts/check-adr-numbers.sh
-      # leep-core's test-support feature runs processes; only dev-dependencies may enable it (ADR 0131).
-      - run: ./scripts/check-test-support.sh
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+        with:
+          key: unit
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # For the completion tests, which skip a shell they do not find (bash
       # is on the image).
       - name: Install zsh and fish
@@ -83,16 +124,6 @@ jobs:
       # Tests that need a tool they do not find pass and print this.
       - name: No test skipped for want of Postgres, git or a shell
         run: "! grep 'SKIPPED:' test.log"
-      # The e2e tests drive the built binaries. The crash target runs in the
-      # `crash` job; every other leep-e2e test target runs here.
-      - run: cargo build --workspace
-      - name: End-to-end tests, all but crash
-        run: |
-          targets=$(cargo metadata --no-deps --format-version 1 | jq -r '
-            .packages[] | select(.name == "leep-e2e") | .targets[]
-            | select(.kind[0] == "test" and .name != "crash") | "--test=\(.name)"')
-          test -n "$targets"
-          cargo test -p leep-e2e $targets 2>&1 | tee -a test.log
       # A log needs a GitHub sign-in to read; an annotation does not.
       - name: Name the failed tests
         if: failure()
@@ -104,8 +135,104 @@ jobs:
       - name: Disk usage after the tests
         if: always()
         run: df -h . && du -sh target
-      # Compile only, so the benches do not rot.
-      - run: cargo bench --no-run -p leep-derive
+
+  test-e2e:
+    name: test (e2e)
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || !startsWith(github.event.pull_request.head.ref, 'review/')
+    timeout-minutes: 60
+    services:
+      # The image's default max_connections (100) is enough for the tests on
+      # this 4-core runner. CONTRIBUTING.md asks 500 of a Postgres of your
+      # own, as 8 cores open more than 100: a larger runner needs that too,
+      # and a service container takes no server flags, so it would need a
+      # step that runs `ALTER SYSTEM SET max_connections` and a restart.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: leep
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      LEEP_TEST_POSTGRES_URL: postgres://postgres:leep@localhost:5432/postgres
+      # A Postgres test that finds no URL fails instead of passing unrun.
+      LEEP_TEST_REQUIRE_POSTGRES: "1"
+      # Line tables keep file:line in backtraces at a fraction of the size of
+      # full debug info; the workspace's test binaries with full debug info
+      # outgrew the runner's disk.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v7
+      # Installs the version pinned in rust-toolchain.toml.
+      - run: rustup show active-toolchain || rustup toolchain install
+      # Saved from main only: three parts saving on every review ref would
+      # pass the repository's 10 GB of caches. A review ref restores main's.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: e2e
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The e2e tests drive the built binaries, built by a workspace build
+      # as before the split, not by the test build. The crash target runs in
+      # the `crash` job; every other leep-e2e test target runs here.
+      - run: cargo build --workspace
+      - name: End-to-end tests, all but crash
+        run: |
+          targets=$(cargo metadata --no-deps --format-version 1 | jq -r '
+            .packages[] | select(.name == "leep-e2e") | .targets[]
+            | select(.kind[0] == "test" and .name != "crash") | "--test=\(.name)"')
+          test -n "$targets"
+          cargo test -p leep-e2e $targets 2>&1 | tee test.log
+      # Tests that need a tool they do not find pass and print this.
+      - name: No test skipped for want of Postgres, git or a shell
+        run: "! grep 'SKIPPED:' test.log"
+      # A log needs a GitHub sign-in to read; an annotation does not.
+      - name: Name the failed tests
+        if: failure()
+        run: |
+          touch test.log
+          grep -E '^test .* FAILED' test.log | head -n 5 | sed 's/^/::error::/' || true
+          grep -A 2 -E "panicked at" test.log | grep -v '^--' | head -n 12 |
+            awk '{ printf "%s%s", (NR > 1 ? "%0A" : "::error::"), $0 } END { print "" }' || true
+      - name: Disk usage after the tests
+        if: always()
+        run: df -h . && du -sh target
+
+  # The check that was the whole job: it passes only if every part passed.
+  # `always()` makes it run when a part failed, was cancelled or was
+  # skipped, so it fails then instead of being skipped (a skipped required
+  # check counts as passed). Where the parts are skipped by their `if`
+  # above, it is skipped too, as before.
+  test:
+    needs: [test-lint, test-unit, test-e2e]
+    runs-on: ubuntu-latest
+    if: >-
+      always() && (
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || !startsWith(github.event.pull_request.head.ref, 'review/'))
+    timeout-minutes: 5
+    steps:
+      - name: Every part passed
+        env:
+          LINT: ${{ needs.test-lint.result }}
+          UNIT: ${{ needs.test-unit.result }}
+          E2E: ${{ needs.test-e2e.result }}
+        # Anything but success fails, an empty result too.
+        run: |
+          failed=0
+          for part in "lint=$LINT" "unit=$UNIT" "e2e=$E2E"; do
+            echo "test (${part%%=*}): ${part#*=}"
+            if [ "${part#*=}" != success ]; then
+              echo "::error::test (${part%%=*}) ended ${part#*=}, not success"
+              failed=1
+            fi
+          done
+          exit "$failed"
 
   # The SIGKILL crash tests run one at a time behind `serial()` and took most
   # of `test`'s 90 minutes, so they run here, split across two runners. The
