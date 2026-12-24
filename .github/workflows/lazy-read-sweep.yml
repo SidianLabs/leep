@@ -21,11 +21,14 @@ env:
 jobs:
   sweep:
     runs-on: ubuntu-latest
-    # The build (uncached), then two passes (forced lazy, then the eager
-    # tests) of up to LEEP_SWEEP_TIMEOUT each.
+    # The build (uncached, about 40 minutes) of up to 60, then two passes
+    # (forced lazy, then the eager tests) of up to 120 each: 300 minutes,
+    # which leaves 30 for checkout, the toolchain and the upload. A job past
+    # its limit ends cancelled, and `if: failure()` would not upload.
     timeout-minutes: 330
     env:
-      LEEP_SWEEP_TIMEOUT: 150m
+      LEEP_SWEEP_BUILD_TIMEOUT: 60m
+      LEEP_SWEEP_TIMEOUT: 120m
       # Frames are what the sweep reads; line tables keep inlined ones at a
       # fraction of full debug info's size (as in rust.yml).
       CARGO_PROFILE_DEV_DEBUG: line-tables-only

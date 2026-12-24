@@ -145,8 +145,9 @@ fault sweeps or agents landing on `leep.sidian.dev`.
     blame budget and 509 s with every blame row recomputed, under the
     soak's 20-minute `--final-step-timeout` (`docs/PERFORMANCE.md`)
   - [ ] The soak's limit follows the changeset count
-- [x] Every lazy tree read runs under a scope: the lazy-read sweep's allow
-  list holds only read machinery, recorded decisions and test helpers
+- [x] Every lazy tree read outside the recorded decisions runs under a
+  scope: the lazy-read sweep's allow list holds only read machinery,
+  recorded decisions and test helpers
   (2026-12-24; `scripts/lazy-read-sweep.sh`, ADR 0069 §5)
 - GC keeps whole copy chains:
   - [x] Of every copy in a ref head's scan window, up to 64 links (ADR 0059

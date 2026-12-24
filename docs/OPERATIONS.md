@@ -4416,10 +4416,13 @@ can move a little between runs (a miss that cannot go on returns an
 error, and what follows depends on test order), so run it again before
 adding a line for a new site. The tests in `eager.txt`
 assume stored trees and run in a second pass without forced lazy
-creation; `skip.txt` lists the tests it does not run, each with why. A
+creation; `skip.txt` lists the tests it leaves out, each with why, and
+`#[ignore]` tests do not run either. A
 name in either that is not a test fails the run, as does a second pass
 that ran fewer tests than `eager.txt` lists. Memory stores only, about an
-hour on 8 cores; `LEEP_SWEEP_TIMEOUT` bounds each pass (default `2h`).
+hour on 8 cores; `LEEP_SWEEP_BUILD_TIMEOUT` bounds the listing, which
+builds the tests (default `1h`), and `LEEP_SWEEP_TIMEOUT` each pass
+(default `2h`).
 The Lazy-read sweep workflow (`.github/workflows/lazy-read-sweep.yml`)
 runs it every night, and by hand from the Actions tab, never on a push; it
 is not a required check. A failed night keeps the `--keep` directory as
