@@ -2627,6 +2627,17 @@ pick refuse. While stopped, the working copy's target in
 from before the field, which drops it when it rewrites the file, cannot
 land or sync from there. Nothing is sent to the server.
 
+## Squash mark (optional client state field, no server change)
+
+`.leep/state.json` gains the optional `squashed_from`: the branch whose
+`leep land --squash` moved the working copy to its target, set by that
+squash and cleared by a switch that succeeds or a land that names the
+target (not by `leep bisect reset`, which puts the copy back on that
+target). While it is set, a plain
+`leep land` refuses. Absent means none; an older leep ignores it, and one
+that rewrites the file drops it, which only lifts the refusal. Nothing is
+sent to the server.
+
 ## Review overlap notices (new notice level, field and sub-path, ADR 0140)
 
 A landed `POST /v1/land` answer on a `review/` ref may carry notices of the
@@ -2640,5 +2651,6 @@ sub-path of the existing ref route (like `/checks`) and answers JSON
 `ReviewOverlapsResponse { head?, notices, pending }`. An older server
 answers it as a ref of that full name that does not exist (`RefResponse`
 with `target: null`), so a client asks only servers that list
-`review-overlaps` in `features` (`GET /v1/ready` and the features header). Nothing is stored (the paths are kept in
-memory only), and no existing endpoint or field changed.
+`review-overlaps` in `features` (`GET /v1/ready` and the features
+header). Nothing is stored (the paths are kept in memory only), and no
+existing endpoint or field changed.
