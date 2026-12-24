@@ -104,4 +104,30 @@ fn soak_smoke() {
         v["invariants"]["checks"]["ticks"].as_u64().unwrap_or(0) >= 2,
         "the invariant checks did not run"
     );
+    // No --final-step-timeout: the limit follows the changesets counted in
+    // the store, which a run this small puts at the floor.
+    let limit = &v["final_step_limit"];
+    assert_eq!(limit["from"], "changesets", "{limit}");
+    assert!(limit["changesets"].as_u64().unwrap_or(0) > 0, "{limit}");
+    assert_eq!(limit["secs"], 600, "{limit}");
+    let steps: Vec<&str> = v["final_step_secs"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|s| s["step"].as_str()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        steps,
+        [
+            "final check",
+            "final verify",
+            "final backup",
+            "restore of the final backup",
+            "verify of the restored stores"
+        ],
+        "{}",
+        v["final_step_secs"]
+    );
+    assert!(v["stopped_early"].is_null(), "{}", v["stopped_early"]);
+    let err = stderr(&output);
+    assert!(err.contains("final steps: "), "{err}");
+    assert!(err.contains("[final] final verify starts at"), "{err}");
 }
