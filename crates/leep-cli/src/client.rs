@@ -2629,11 +2629,16 @@ fn error_from(resp: Response, has_token: bool, sent: &str) -> (CliError, bool) {
     let was_echoed = echoed.is_some();
     let id = Some(echoed.unwrap_or_else(|| sent.to_string()));
     let status = resp.status().as_u16();
+    // Whether the request reached leep-server, which a land's id depends
+    // on, takes a Leep- header: some gateways echo the request id too.
+    // An older server without the header counts as something in front,
+    // which keeps a land's id: the safe side.
+    let proven = names_leep(resp.headers());
     let (e, leep) = classify(resp, has_token);
     let e = e
         .with_request_id(id)
         .with_http_status(status)
-        .with_delivery(if leep {
+        .with_delivery(if proven {
             Delivery::Leep
         } else {
             Delivery::Foreign
@@ -4200,9 +4205,23 @@ mod tests {
         let (url, _) = body_stub(vec![gateway("403 Forbidden")]);
         let e = Client::new(&url).land_resending(&req).unwrap_err();
         assert_eq!(e.delivery(), Delivery::Foreign, "{e:?}");
-        let (url, _) = body_stub(vec![reply("403 Forbidden", "", r#"{"error":"no"}"#)]);
+        let (url, _) = body_stub(vec![reply(
+            "403 Forbidden",
+            "leep-version: 0.0.1\r\n",
+            r#"{"error":"no"}"#,
+        )]);
         let e = Client::new(&url).land_resending(&req).unwrap_err();
         assert_eq!(e.delivery(), Delivery::Leep, "{e:?}");
+
+        // A gateway that echoes the request id, after an attempt that timed
+        // out: its JSON reads as Leep's in messages, but proves nothing of
+        // the land, which stays lost.
+        let echoing_gateway = reply("403 Forbidden", "", r#"{"error":"sign in"}"#);
+        let (url, seen) = body_stub(vec![gateway("504 Gateway Timeout"), echoing_gateway]);
+        let (client, _) = recording(Client::new(&url));
+        let e = client.land_resending(&req).unwrap_err();
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(e.delivery(), Delivery::Lost, "{e:?}");
     }
 
     /// The header says nothing was queued, so even a land without an id is

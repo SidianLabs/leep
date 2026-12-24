@@ -2430,8 +2430,11 @@ fails only when neither says anything.
 
 A `leep land` whose answer was lost, cut or unreadable may have been
 carried out; it says so, and keeps the land id it sent. Only
-leep-server's own answer to a later run ends that id: a gateway's page,
-such as a login that ran out, leaves it kept. Run the same `leep
+leep-server's own answer to a later run ends that id, and for that only an
+answer with a `Leep-` header counts, as some gateways echo the request id:
+a gateway's page or JSON, such as a login that ran out, leaves it kept, and
+the run says so. A gateway's 408 and every 5xx can come after it passed the
+land on, so they keep even a new id. Run the same `leep
 land` again from the same working copy, with no commit, amend or sync
 before it, and it lands once (a server without land ids makes it stop
 instead); from another working copy it is a new land. For `leep land
