@@ -1238,6 +1238,36 @@ impl Client {
         Ok(r)
     }
 
+    /// `GET /v1/changesets/{id}` for `leep config server`'s probe of an
+    /// address not yet trusted: nothing it chooses is kept or shown. Its
+    /// version and features headers are not read (`skew::observe` is not
+    /// called), and a failure is told in this client's own words: the HTTP
+    /// status, no answer, the host of a redirect elsewhere, or an answer
+    /// that is not a Leep changeset; never the answer's text.
+    pub fn probe_changeset(&self, id: &ChangesetId) -> std::result::Result<ChangesetInfo, String> {
+        self.usable().map_err(|e| e.to_string())?;
+        let req = self.named(self.http.get(self.url(&format!("/v1/changesets/{id}"))));
+        let (http, built) = req.build_split();
+        let built = built.map_err(|_| "the request could not be built".to_string())?;
+        self.guard(&built).map_err(|e| e.to_string())?;
+        let resp = match http.execute(built) {
+            Ok(r) => r,
+            Err(e) => {
+                return Err(match crate::redirect::elsewhere_host(&e) {
+                    Some(host) => format!("it answered with a redirect to {host}"),
+                    None if e.is_timeout() => "it did not answer in time".into(),
+                    None => "no answer (the connection failed)".into(),
+                })
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("it answered HTTP {}", status.as_u16()));
+        }
+        resp.json::<ChangesetInfo>()
+            .map_err(|_| "it did not answer as a Leep server with this base".to_string())
+    }
+
     pub fn get_changeset(&self, id: &ChangesetId) -> Result<ChangesetInfo> {
         self.json(self.http.get(self.url(&format!("/v1/changesets/{id}"))))
     }

@@ -787,7 +787,11 @@ impl Client {
             .env_remove("LEEP_AGENT_PROMPT")
             .env_remove("LEEP_AGENT_TESTS")
             .env_remove("LEEP_LAND_REQUIRE_REF")
-            .env_remove("LEEP_SIGNING_KEY");
+            .env_remove("LEEP_SIGNING_KEY")
+            // Never the caller's credentials for another server: a test
+            // that needs a token sets it after this.
+            .env_remove("LEEP_TOKEN")
+            .env_remove("LEEP_EXTRA_HEADERS");
         c
     }
 
