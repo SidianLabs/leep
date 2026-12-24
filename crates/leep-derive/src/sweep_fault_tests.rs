@@ -296,7 +296,7 @@ async fn unreachable_sweep_never_deletes_a_reachable_changeset() {
         assert!(last.flag_cleared, "seed {seed}: flag left up");
         assert_eq!(last.deleted, 0, "seed {seed}: garbage survived: {last:?}");
     }
-    if seeds().count() >= 10 {
+    if sweeping() {
         assert!(
             deleted_under_faults > 0,
             "the faulty runs never deleted anything"

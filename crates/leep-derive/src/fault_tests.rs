@@ -272,6 +272,14 @@ pub(crate) fn seeds() -> std::ops::RangeInclusive<u64> {
     }
 }
 
+/// Whether this run covers enough seeds for a claim about the sweep as a
+/// whole: that some seed injected a fault, lost a lease or refused a land.
+/// No single seed need do so, so a replay of one (`LEEP_FAULT_SEED`) or a
+/// short range checks only what each seed must hold.
+pub(crate) fn sweeping() -> bool {
+    seeds().count() >= 10
+}
+
 /// What one simulated agent was told.
 pub(crate) struct Agent {
     pub(crate) n: usize,
@@ -452,7 +460,7 @@ async fn lands_under_faults_lose_nothing_and_duplicate_nothing() {
     }
     // Commits are slow and fail, so batches replay behind them and some of
     // those replays are dropped (ADR 0072).
-    if seeds().count() >= 10 {
+    if sweeping() {
         assert!(
             kept > 0 && dropped > 0,
             "staged: {kept} kept, {dropped} dropped"
@@ -806,7 +814,9 @@ async fn a_rebased_squash_keeps_its_row_under_faults() {
         assert_ref_sound(seed, c, "main").await;
         assert_ref_log_replays(seed, &*w.meta).await;
     }
-    assert!(faulted > 0, "no fault was injected");
+    if sweeping() {
+        assert!(faulted > 0, "no fault was injected");
+    }
 }
 
 /// A squash claim (ADR 0129) appends the squash to the `squash-held-v1`
@@ -865,7 +875,9 @@ async fn a_squash_claim_names_what_it_holds_under_faults() {
             assert_eq!(entries, vec![s], "seed {seed}: {held}");
         }
     }
-    assert!(faulted > 0, "no fault was injected");
+    if sweeping() {
+        assert!(faulted > 0, "no fault was injected");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3503,10 +3515,12 @@ async fn search_rows_stay_closed_when_derivation_stops_anywhere() {
             chained += 1;
         }
     }
-    assert!(
-        failed > 0 && lost > 0 && chained > 0,
-        "{failed} failed writes, {lost} lost leases, {chained} failed lands"
-    );
+    if sweeping() {
+        assert!(
+            failed > 0 && lost > 0 && chained > 0,
+            "{failed} failed writes, {lost} lost leases, {chained} failed lands"
+        );
+    }
 }
 
 /// Search row retention under faults (ADR 0102): a delete applied then
@@ -3520,7 +3534,9 @@ async fn retention_keeps_every_head_row_under_faults() {
     for seed in seeds() {
         failures += crate::search::retention_tests::retention_fault_sweep(seed).await;
     }
-    assert!(failures > 0, "no fault hit a pass");
+    if sweeping() {
+        assert!(failures > 0, "no fault hit a pass");
+    }
 }
 
 /// Seed 60324 of the retention sweep: its fault-free passes retire a head
