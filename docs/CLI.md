@@ -12,7 +12,7 @@ command's options with examples for the common ones.
 
 | Group | Commands |
 |---|---|
-| Work | `clone`, `init`, `checkout`, `status`, `diff`, `commit`, `amend`, `stash`, `restore`, `apply`, `resolve`, `reset`, `sync`, `land` |
+| Work | `clone`, `init`, `checkout`, `status`, `files`, `diff`, `commit`, `amend`, `stash`, `restore`, `apply`, `resolve`, `reset`, `sync`, `land` |
 | Branches | `branch`, `switch`, `tag`, `merge`, `rebase`, `restack`, `cherry-pick`, `revert` |
 | History | `log`, `show`, `bisect`, `cat`, `blame`, `last-change`, `search`, `provenance`, `merge-base`, `refs`, `reflog` |
 | Review | `review` (`approve`, `reject`, `withdraw`, `status`, `list`, `request`, `inbox`, `cancel`, `show`), `reviews`, `checks` (`post`, `status`, `ref`, `culprits`) |
@@ -208,6 +208,26 @@ where a rule matches it. That commit says so in one line on stderr,
 `note: this commit takes in PATH, which an ignore rule matches: the merge
 added it`, and with `--json` lists such paths in `ignored_paths` (absent
 when there are none).
+
+## Listing tracked files
+
+`leep files [PATH...]` prints, one per line and sorted, the repository path
+of every file a commit here would record: the base's files as the working
+copy recorded them, with uncommitted adds and edits, without uncommitted
+deletes, and without files an ignore rule hides (above). A conflicted file
+is listed while it is on disk. The listing reads only `.leep` and the disk,
+so it needs no server; as for any command, a check for notices may still be
+sent, and its failure is ignored. Names print as `leep status` prints them,
+with control characters escaped; `--json` prints the exact names,
+`{rev: null, files: [{path, kind, size}]}`, with the sizes on disk now.
+Paths are relative to the current directory, files or directories; one
+that matches no file gets a note on stderr naming it, and the exit is 0.
+
+A sparse working copy lists only its prefixes, says so on stderr, and adds
+`prefixes` to the JSON; a path outside it is refused (exit 1), as by
+`leep restore`. `leep files --rev REV [PATH...]` (`-r`) lists a revision's
+files from the server instead (`/v1/files`), and `rev` is its id; a sparse
+copy does not limit its paths, and `--rev @` is the base's whole tree.
 
 ## Author of new changesets
 

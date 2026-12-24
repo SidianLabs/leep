@@ -17,6 +17,7 @@ pub mod config;
 pub mod context;
 pub mod diff;
 pub mod env;
+pub mod files;
 pub mod history;
 pub mod init;
 pub mod integrate;
