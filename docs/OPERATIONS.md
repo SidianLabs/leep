@@ -4419,8 +4419,12 @@ assume stored trees and run in a second pass without forced lazy
 creation; `skip.txt` lists the tests it does not run, each with why. A
 name in either that is not a test fails the run, as does a second pass
 that ran fewer tests than `eager.txt` lists. Memory stores only, about an
-hour on 8 cores; `LEEP_SWEEP_TIMEOUT` bounds each pass (default `2h`). It
-reports and is not a required check yet.
+hour on 8 cores; `LEEP_SWEEP_TIMEOUT` bounds each pass (default `2h`).
+The Lazy-read sweep workflow (`.github/workflows/lazy-read-sweep.yml`)
+runs it every night, and by hand from the Actions tab, never on a push; it
+is not a required check. A failed night keeps the `--keep` directory as
+the artifact `lazy-read-sweep-<run>`: `unlisted` names the sites no line
+allows, `sites` every site logged, `lazy.log` and `eager.log` the tests.
 
 ```sh
 scripts/lazy-read-sweep.sh --keep /tmp/sweep   # sites.log, lazy.log, eager.log kept
