@@ -348,7 +348,17 @@ fn a_killed_abort_is_refused_by_other_commands_and_runs_again_to_the_end() {
         let out = s.client.run(&s.wc, &[op, "--abort"]);
         let all = format!("{}{}", stdout(&out), stderr(&out));
         assert_eq!(out.status.code(), Some(0), "{op}: {all}");
-        assert!(all.contains("(1 change discarded: f.txt)"), "{op}: {all}");
+        // The rerun names what the killed run threw away too: the file a
+        // revert removed, or the one the others added.
+        let first = if op == "revert" {
+            "a_main.txt"
+        } else {
+            "a_new.txt"
+        };
+        assert!(
+            all.contains(&format!("(2 changes discarded: {first}, f.txt)")),
+            "{op}: {all}"
+        );
         let mut want = main_files();
         want.insert("g.txt".into(), "the user's g\n".into());
         assert_eq!(files(&s.wc), want, "{op}");
