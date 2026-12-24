@@ -26,6 +26,9 @@ impl Repo {
         let mut origins = crate::land_damaged_origin::Origins::default();
         let mut out = Vec::with_capacity(ids.len());
         for &id in ids {
+            // An unknown changeset is a 404 here; `landed_copy` itself
+            // takes it for a swept original and scans by rows.
+            self.generation(id).await?;
             out.push(self.landed_copy(id, onto, &mut origins).await?);
         }
         Ok(out)

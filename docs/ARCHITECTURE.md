@@ -1114,7 +1114,12 @@ else's change that the head reverted. A member that changes nothing and
 whose origin is in the head only as a server copy (an older client's sync
 replayed a commit that had already landed, and its next land sends the
 empty copy) is skipped too; one that changes files never is on the
-strength of its origin alone. A stack holding such an empty copy skips the
+strength of its origin alone. An origin the changeset sweep deleted
+(ADR 0059) is in no head's history: a copy of it that changes files
+replays, and an empty one is looked for by rows alone, up to
+`LANDED_COPY_SCAN` changesets with no generation to stop at, and replays
+when none is found; any other changeset or row missing still fails the
+land. A stack holding such an empty copy skips the
 fast path, which would copy it. An empty cherry-pick of a change the head
 already has is skipped the same way, which loses nothing. When a
 member clashes with the head on its own but the stack merges as a whole, the

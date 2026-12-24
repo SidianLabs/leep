@@ -129,6 +129,8 @@ mod land_report_tests;
 #[cfg(test)]
 mod land_stack_tests;
 #[cfg(test)]
+mod land_swept_origin_tests;
+#[cfg(test)]
 mod landed_copy_tests;
 #[cfg(test)]
 mod lazy_tree_tests;

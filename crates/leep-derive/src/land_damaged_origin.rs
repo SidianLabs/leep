@@ -114,7 +114,17 @@ impl Repo {
             // keeps its original's author, timestamp and message.
             if hit.is_none() && (claims.is_empty() || cut || d_cut) {
                 for &t in targets {
-                    if self.looks_like(t, vec![d]).await?.contains(&d) {
+                    let alike = match self.looks_like(t, vec![d]).await {
+                        Ok(like) => like.contains(&d),
+                        // A target swept cannot be compared: refuse.
+                        Err(Error::NotFound(_))
+                            if self.meta().get_changeset(&t).await?.is_none() =>
+                        {
+                            true
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if alike {
                         hit = Some(t);
                         break;
                     }

@@ -2252,7 +2252,13 @@ impl Repo {
         head: ChangesetId,
         origins: &mut crate::land_damaged_origin::Origins,
     ) -> Result<Option<ChangesetId>> {
-        let floor = self.generation(cs).await?;
+        // `cs` swept (ADR 0059), as the original of a copy can be: with no
+        // generation to stop at, the scan stops at its bound.
+        let floor = match self.generation(cs).await {
+            Ok(g) => Some(g),
+            Err(Error::NotFound(_)) if self.meta().get_changeset(&cs).await?.is_none() => None,
+            Err(e) => return Err(e),
+        };
         let mut seen = HashSet::from([head]);
         let mut next = VecDeque::from([head]);
         let mut scanned = 0;
@@ -2294,7 +2300,11 @@ impl Repo {
                 if !seen.insert(p) {
                     continue;
                 }
-                if self.generation(p).await? > floor {
+                let above = match floor {
+                    Some(f) => self.generation(p).await? > f,
+                    None => true,
+                };
+                if above {
                     next.push_back(p);
                 }
             }
@@ -2353,7 +2363,16 @@ impl Repo {
         let Some(o) = origin else {
             return Ok(None);
         };
-        if !(o == head || self.is_ancestor(o, head).await?) {
+        let in_head = o == head
+            || match self.is_ancestor(o, head).await {
+                Ok(holds) => holds,
+                // The origin was swept: the sweep never deletes an ancestor
+                // of a ref's head (ADR 0059), so `head` does not hold it.
+                // Anything else missing is damage, and fails the land.
+                Err(Error::NotFound(_)) if self.meta().get_changeset(&o).await?.is_none() => false,
+                Err(e) => return Err(e),
+            };
+        if !in_head {
             // A copy that changes nothing, of a changeset `head` holds as a
             // server copy: the duplicate an older client sends after its
             // `sync` replayed a commit that had landed. Never one that
@@ -2455,7 +2474,15 @@ impl Repo {
             // never meets the bound.
             if !alike && !deeper.is_empty() {
                 let copies: Vec<ChangesetId> = deeper.values().copied().collect();
-                let like = self.looks_like(cs, copies).await?;
+                let like = match self.looks_like(cs, copies).await {
+                    Ok(like) => like,
+                    // `cs` swept: nothing can be compared with it, so no
+                    // deeper lead is followed and a miss replays.
+                    Err(Error::NotFound(_)) if self.meta().get_changeset(&cs).await?.is_none() => {
+                        HashSet::new()
+                    }
+                    Err(e) => return Err(e),
+                };
                 deeper.retain(|_, c| like.contains(c));
                 alike = true;
             }
