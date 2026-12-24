@@ -597,8 +597,32 @@ means `false`), so that a cut-off abort is named as one, and the optional
 `discarded` (the paths the abort throws away, recorded before its first
 write; absent means none), so that the run that finishes a cut-off abort
 names them too. A merge or pick whose write stopped and could not put back
-every file stays recorded next to `overlaying`. An older leep ignores the
-new fields.
+every file stays recorded next to `overlaying`. `overlaying` also gains the
+optional `unsure` (`true` when the abort's stop was recorded without
+`wrote`, which the abort fills in before its first write; absent means
+`false`), so that a rerun still says it cannot be sure. While an abort runs,
+`.leep/abort-progress` lists each path it has put back, one JSON string per
+line, appended once the path is written; a rerun reads it to name as
+discarded only what was put back, and the finished abort removes it.
+Both also gain the optional `wrote_kinds`: an object from each path in
+`wrote` that the operation writes a file to, to the kind it writes there
+(`regular`, `executable`, `symlink`), so that a mode change alone tells a
+path it wrote from one edited since. A path missing from it (a state from
+a leep before it) is told by its content alone. A file system that keeps
+no modes matches any kind but a link.
+
+An older leep ignores the new fields. Its `--abort` on such a state does
+what it always did: it puts the whole working copy back to the base and
+drops every other uncommitted edit, the ones a newer leep would keep too.
+An older leep that rewrites `.leep/state.json` (any command that saves it,
+`leep restore` for one, which an older leep does not refuse during a
+cut-off) drops the new fields. A later `--abort` by this leep then sees a
+stop without `wrote`, as an older leep recorded it: it throws away the
+edits of the conflicted paths and of the files the operation added, keeps
+every other edit and says it cannot be sure (`sure: false`). A cut-off
+abort that lost `aborting` and `discarded` is refused as a cut-off write
+instead, and its rerun names only what it throws away itself, not what the
+earlier run did.
 
 ## SQL schema (leep-meta)
 
@@ -2544,3 +2568,33 @@ without it loads unchanged (`serde(default)`), and an older CLI ignores it.
 The extra is a forgeable hint: a server that carries review verdicts across
 the rebase compares content and never trusts the ids alone. No changeset,
 tree, hash or API shape changed.
+
+## Restack journal (optional client state field, no server change)
+
+While `leep restack` is stopped on a conflict, or between its last copy and
+the end of its run, `.leep/state.json` gains the optional `restack`:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `branch` | string | The stacked branch, and the working copy's target before the restack. |
+| `branch_tip` | changeset id | Its tip when the restack began; `--abort` goes back to it. |
+| `target` | string | What the copies go onto, as typed (`--onto`, default `main`). |
+| `target_head` | changeset id | Its head then: the first copy's parent. |
+| `name` | string | The ref the restack makes. |
+| `left` | array of changeset ids | Commits still to copy, oldest first; while stopped, the first is the one whose conflict is being resolved. |
+| `copied` | array of [original, copy] pairs | Copies made so far, oldest first. |
+| `onto` | changeset id | Where the copies so far end. |
+| `notes` | array of strings, optional | What was left out, printed at the end. |
+| `publish` | changeset id, optional | Set once every copy is made: where `name` is created. |
+| `taken` | object, optional | What the run took as already on the target: `held` (changeset id), `count`, `how` (string), `confirmed`, `forced` (booleans), and `ids` (changeset ids, newest first, only when not confirmed or forced). For the JSON output. |
+| `stop_paths` | object, optional | The paths the current stop writes, each with the content it writes there (a blob hash, or null where it removes the path), saved before its first write. A path is the stop's to throw away once the stop was written in full (`pick_in_progress`) or while it holds that content; with the conflicting commit's paths, these are the only ones `--continue` commits. |
+| `stop_kinds` | object, optional | The kind each file in `stop_paths` is written with (`regular`, `executable`, `symlink`); a path missing from it (a journal from before it) is told by its content alone. |
+| `took_ignored` | array of strings, optional | Paths an ignore rule matches that the resolution `--continue` committed took in; for its JSON output (`ignored_paths`). |
+| `resolved` | array of changeset ids, optional | Commits made while stopped (resolutions and commits by hand) that the copies hold, oldest first; `--abort` names them. |
+| `aborting` | object, optional | Set by `--abort` in one save before its first write, with what it found: `kept` and `kept_tip` (the commits made while stopped), `discarded` (paths), `branch_head` and `made`. While set, `--continue`, `commit` and `status` refuse and `--abort` runs again to the end. |
+
+While it is set, commands that move the base, land, or start a merge or
+pick refuse. While stopped, the working copy's target in
+`.leep/config.json` is `restack:NAME`, not a valid ref name, so a leep
+from before the field, which drops it when it rewrites the file, cannot
+land or sync from there. Nothing is sent to the server.

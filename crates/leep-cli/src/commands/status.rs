@@ -28,6 +28,9 @@ struct Report<'a> {
     /// about, and which of the two it is.
     #[serde(skip_serializing_if = "Option::is_none")]
     picking: Option<Picking>,
+    /// A `leep restack` stopped here, or about to make its ref.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restacking: Option<&'a crate::state::RestackState>,
     /// A land that stopped on conflicts and was rebased here: what it tried
     /// to land, and where. The next `leep land` that lands ends it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -380,6 +383,7 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
                 operation: if p.revert { "revert" } else { "cherry-pick" },
             }),
             resolving: ctx.wc.state.resolving.as_ref(),
+            restacking: ctx.wc.state.restack.as_ref(),
             bisecting: bisect.map(|b| Bisecting {
                 bad: b.bad,
                 good: b.good,
@@ -432,7 +436,16 @@ pub fn run(ctx: &Ctx) -> Result<i32> {
             short(m.other)
         );
     }
-    if let Some(p) = &ctx.wc.state.pick_in_progress {
+    if let Some(r) = &ctx.wc.state.restack {
+        outln!(
+            "restacking {} as {}: {} of {} copied (fix the conflicts, then `leep restack \
+             --continue`; `leep restack --abort` gives it up)",
+            one_line(&r.branch),
+            one_line(&r.name),
+            r.copied.len(),
+            r.copied.len() + r.left.len()
+        );
+    } else if let Some(p) = &ctx.wc.state.pick_in_progress {
         let (what, ing) = if p.revert {
             ("revert", "reverting")
         } else {
@@ -624,6 +637,7 @@ mod tests {
                 message: String::new(),
                 added: vec![],
                 wrote: None,
+                wrote_kinds: Default::default(),
             }),
             ..State::default()
         };
@@ -635,6 +649,7 @@ mod tests {
                 revert,
                 added: vec![],
                 wrote: None,
+                wrote_kinds: Default::default(),
             }),
             ..State::default()
         };

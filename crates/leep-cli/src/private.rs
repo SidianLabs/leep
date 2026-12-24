@@ -223,6 +223,10 @@ pub fn writes(cmd: &Command) -> Option<&'static str> {
         // Each may ask the server to merge or rebase, which stores the result.
         Command::Merge(a) if !a.abort => Some("merge"),
         Command::Rebase(_) => Some("rebase"),
+        // Copies with the server's rebase and makes a ref; an abort only
+        // reads.
+        Command::Restack(a) if a.abort => None,
+        Command::Restack(_) => Some("restack"),
         Command::CherryPick(a) if !a.abort => Some("cherry-pick"),
         Command::Revert(a) if !a.abort => Some("revert"),
         Command::Merge(_) | Command::CherryPick(_) | Command::Revert(_) => None,

@@ -1,7 +1,7 @@
 //! Working-copy scanning: walk files under the sparse prefixes, honour
 //! `.gitignore` and `.leepignore`, and compare against the materialized state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, Metadata};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
@@ -58,6 +58,9 @@ pub struct StatusEntry {
 #[derive(Debug, Default)]
 pub struct Status {
     pub entries: Vec<StatusEntry>,
+    /// Paths among `entries` that an ignore rule matches, listed because
+    /// the merge or pick in progress created them: a commit takes them in.
+    pub ignored: Vec<String>,
 }
 
 impl Status {
@@ -320,6 +323,7 @@ pub fn status(wc: &WorkCopy) -> Result<Status> {
     // it keeps them as the other side has them.
     let made = wc.state.merge_in_progress.iter().flat_map(|m| &m.added);
     let made = made.chain(wc.state.pick_in_progress.iter().flat_map(|p| &p.added));
+    let mut forced: HashSet<String> = HashSet::new();
     for p in made {
         if found.contains_key(p) || !wc.in_scope(p) {
             continue;
@@ -327,6 +331,7 @@ pub fn status(wc: &WorkCopy) -> Result<Status> {
         if let Ok(md) = fs::symlink_metadata(wc.abs(p)) {
             if is_recordable(&md) {
                 found.insert(p.clone(), md);
+                forced.insert(p.clone());
             }
         }
     }
@@ -383,7 +388,12 @@ pub fn status(wc: &WorkCopy) -> Result<Status> {
         }
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(Status { entries })
+    let ignored = entries
+        .iter()
+        .filter(|e| forced.contains(&e.path))
+        .map(|e| e.path.clone())
+        .collect();
+    Ok(Status { entries, ignored })
 }
 
 /// Renames among the files `st` reports deleted and added. Exact renames
