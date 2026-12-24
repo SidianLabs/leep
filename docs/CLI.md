@@ -1664,9 +1664,12 @@ skipped. A file the stack edited on top of a skipped change, and every
 path above or below it, is a conflict between the ref's version and the
 stack's own file, every difference marked; without markers when one side
 has no file, and `leep commit` then refuses until `leep resolve FILE`.
-The stack's side of such a conflict still holds the skipped change, marked
-as a difference like the rest: taking the stack's version there brings
-that change back, so keep only the lines your stack meant to change.
+The stack's side of such a conflict still holds the skipped change. Where
+the ref has reverted or changed those lines since, they are marked as a
+difference like the rest, and taking the stack's version there brings the
+skipped change back, so keep only the lines your stack meant to change;
+where the ref still has the change, both sides agree on those lines and
+nothing is marked there.
 
 `leep search` asked while the server sheds searches (503 with
 `Leep-Refused`) asks again up to 4 times within 30 s, saying so on stderr

@@ -1039,7 +1039,15 @@ A land onto a ref that does not exist creates it, unless the request says
 `main` of an empty repository); then the step that finds no head answers 404
 and the ref stays absent. The check uses the head the batch read for its CAS.
 Replaying the whole stack matters: rebasing only `cs` would silently drop the
-changes of unlanded changesets below it. The stack also stops at an entry
+changes of unlanded changesets below it. Where the stack joins the head's
+history is decided with one walk per attempt (`land_stack`). After the first
+parent's cheap checks (the head itself, generations, the head's first-parent
+chain), one walk of the head's history only (`ancestry::Ancestors`) is kept
+for the whole stack: members are asked newest first, at falling
+generations, so each continues it down to its parent's generation and no
+further, instead of an ancestry search per member that walked the head's
+history down to each. A member's parent's generation is its own less one,
+so it is not read. The land's deadline is checked inside the walk. The stack also stops at an entry
 whose rebased copy already landed: an agent that landed `a` (landed as `a'`)
 and built `b` on its own `a` lands only `b`, instead of a second, empty copy
 of `a`, or a false conflict when the ref changed `a`'s files since. The slow
@@ -1112,7 +1120,9 @@ member wrote), or one above, below or at such a path, cannot be split
 (taken again until none is new: a file above such a path relates every
 path under the file): it is never in `clean` and is a conflict once,
 between the head's file and the stack's own, which still holds the
-skipped change, with every differing region marked (`merged_with_markers` is
+skipped change (marked, so taking the stack's side brings it back, only
+where the head reverted or changed those lines since), with every
+differing region marked (`merged_with_markers` is
 `None` where one side has no file, a link or no text; the client then
 blocks `leep commit` until `leep resolve`). The head already holding the
 stack's file there is no conflict. So a path that was clean before (the
