@@ -19,6 +19,10 @@ use leep_core::{Changeset, ChangesetId, FileChange, FileKind, Hash, RepoPath};
 
 #[derive(Default)]
 pub struct Data {
+    /// Every request received, as `METHOD /path`, in order.
+    pub requests: Vec<String>,
+    /// The `Authorization` header of each of [`Data::requests`], if any.
+    pub authorizations: Vec<Option<String>>,
     /// Leave the last entry out of each diff answer, as a faulty server
     /// might; a client must notice rather than trust it.
     pub diff_drop: bool,
@@ -338,6 +342,26 @@ pub struct Tokens {
     pub read: &'static str,
 }
 
+/// Records every request in `Data::requests`, auth refusals included.
+async fn log_request(
+    State(s): State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let line = format!("{} {}", req.method(), req.uri().path());
+    let auth = req
+        .headers()
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    {
+        let mut d = s.lock().unwrap();
+        d.requests.push(line);
+        d.authorizations.push(auth);
+    }
+    next.run(req).await
+}
+
 /// The token the auth gate answers "token expired" for.
 pub const EXPIRED_TOKEN: &str = "expired-token";
 
@@ -430,6 +454,10 @@ impl Mock {
             Some(t) => router.layer(axum::middleware::from_fn_with_state(t, gate)),
             None => router,
         }
+        .layer(axum::middleware::from_fn_with_state(
+            data.clone(),
+            log_request,
+        ))
         .with_state(data.clone());
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();

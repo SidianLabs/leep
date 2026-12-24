@@ -2691,11 +2691,7 @@ impl Repo {
         // read each skiplist row once.
         let skip_reads = crate::ancestry::skiplist_reads_for(true);
         // And compare the changesets they walk, the members first, once.
-        let mut looks: crate::land_parent_scan::Looks = stack
-            .iter()
-            .zip(members)
-            .map(|(id, m)| (*id, crate::land_parent_scan::look(m)))
-            .collect();
+        let mut looks = crate::land_parent_scan::Looks::of_members(stack.iter().zip(members));
         let mut skipped = Vec::with_capacity(stack.len());
         for (&id, member) in stack.iter().zip(members) {
             deadline.check()?;

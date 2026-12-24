@@ -1758,7 +1758,15 @@ Once the schema is current it also prints whether each write guard is set
    `squash-of-v1` row and this step cannot add one ("Squash claims" below),
    so a branch stacked on it still merges against the squash's parent:
    copy such a branch's own commits onto a new ref from `main` (CLI.md, "A
-   branch stacked on a squashed branch"). Before going back to a version that does not write
+   branch stacked on a squashed branch"). It also writes the
+   `squash-looks-v1` row (ADR 0138) of every squash that lacks one or whose
+   row is damaged, where every held changeset is still stored or in an
+   inner squash's looks row, removes looks rows whose squash is no longer
+   stored, and prints how many of each and how many squashes stay without
+   one; a land through one of those replays a member it cannot judge. A
+   server older than ADR 0138 writes no looks row, for its squashes and for
+   the copies its lands make, so run the step again once the last older
+   server has stopped; it can be run any number of times. Before going back to a version that does not write
    the rows, run `leep-server index-squash-holds --undo`, which takes the
    marker away, so that squashes stored by the older version cannot be
    missed.

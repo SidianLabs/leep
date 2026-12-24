@@ -860,7 +860,19 @@ impl Repo {
         // A squash's copy holds what the squash holds (ADR 0129), under the
         // same rule: only the write that inserts the copy writes the row.
         let if_new = match squash {
-            Some(row) => vec![crate::squash_of::squash_row(copy.id(), &row)],
+            Some(row) => {
+                let mut rows = vec![crate::squash_of::squash_row(copy.id(), &row)];
+                // The original's looks row, or the looks read again where it
+                // has none (a squash an older server made or copied).
+                let looks = match self.squash_looks(cs, &row).await? {
+                    Some(looks) => Some(looks),
+                    None => self.looks_of(&row).await?,
+                };
+                if let Some(looks) = looks {
+                    rows.push(crate::squash_of::looks_row(copy.id(), &looks));
+                }
+                rows
+            }
             None => Vec::new(),
         };
         self.store_changeset(copy, false, vec![link], if_new).await
