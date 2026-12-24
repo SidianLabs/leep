@@ -966,6 +966,32 @@ async fn history_names_the_creator_of_a_rebased_land() {
     assert_eq!(h.changeset, landed);
     assert_eq!(h.created_by.as_deref(), Some("bo"));
     assert_eq!(h.untrusted.agent_model.as_deref(), Some("model-b"));
+
+    // The copy's row no longer decodes: the chain ends at the copy, which
+    // has no creator of its own, and the section still comes whole.
+    r.meta()
+        .put_derived(
+            crate::REBASED_ORIGIN_KIND,
+            &landed.0,
+            Bytes::from_static(b"bad"),
+        )
+        .await
+        .unwrap();
+    let p = r
+        .context_pack(&ask("dee", "fix a", &["src/a.rs"]))
+        .await
+        .unwrap();
+    assert!(omitted(&p).is_empty(), "{:?}", omitted(&p));
+    let h = p
+        .history
+        .iter()
+        .find(|h| h.untrusted.path.as_deref() == Some("src/a.rs"))
+        .unwrap();
+    assert_eq!((h.changeset, h.created_by.as_deref()), (landed, None));
+    assert!(p
+        .history
+        .iter()
+        .any(|h| h.untrusted.path.as_deref() == Some("src/b.rs")));
 }
 
 fn scoped(key: &str, title: &str, scope: &str) -> DeclareSessionRequest {

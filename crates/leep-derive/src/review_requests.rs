@@ -145,6 +145,24 @@ impl Repo {
     pub async fn created_by_through_rebases(&self, id: ChangesetId) -> Result<Option<CreatedBy>> {
         let mut chain = vec![id];
         chain.extend(self.rebase_chain(id).await?);
+        self.created_by_among(&chain).await
+    }
+
+    /// [`Self::created_by_through_rebases`] for an answer that goes on past
+    /// a `rebased-origin-v1` row that does not decode: the chain ends there,
+    /// and `at` notes the row.
+    pub(crate) async fn created_by_past_damage(
+        &self,
+        id: ChangesetId,
+        at: &'static str,
+    ) -> Result<Option<CreatedBy>> {
+        let mut chain = vec![id];
+        chain.extend(self.rebase_chain_past_damage(id, at).await?);
+        self.created_by_among(&chain).await
+    }
+
+    /// The first of `chain` with a recorded creator.
+    async fn created_by_among(&self, chain: &[ChangesetId]) -> Result<Option<CreatedBy>> {
         let keys: Vec<_> = chain.iter().map(|c| c.0).collect();
         Ok(self
             .meta()
@@ -468,10 +486,17 @@ impl Repo {
             if !cs.extra.contains_key(EXTRA_REBASED_FROM) {
                 continue;
             }
-            let (Ok(candidates), Ok(origin)) = (
-                self.carry_candidates(id).await,
-                self.rebased_origin(id).await,
-            ) else {
+            let origin = match self.rebased_origin(id).await {
+                Ok(origin) => origin,
+                // Its candidates, from the changeset's own hints, still
+                // count; only the row's own word is lost.
+                Err(Error::Encoding(_)) => {
+                    self.note_damaged_origin(id, "review_requests");
+                    None
+                }
+                Err(_) => break,
+            };
+            let Ok(candidates) = self.carry_candidates(id).await else {
                 break;
             };
             total += candidates.len();
@@ -586,8 +611,14 @@ impl Repo {
             None => CarryScope::for_ref(false, None),
         };
         for z in added {
-            if let Some(origin) = self.rebased_origin(z).await? {
-                copies.entry(origin).or_insert(z);
+            match self.rebased_origin(z).await {
+                Ok(Some(origin)) => {
+                    copies.entry(origin).or_insert(z);
+                }
+                Ok(None) => {}
+                // Closed by its hints below, or left open.
+                Err(Error::Encoding(_)) => self.note_damaged_origin(z, "review_requests"),
+                Err(e) => return Err(e),
             }
             let candidates = self.carry_candidates(z).await?;
             if !candidates.is_empty() {
@@ -681,7 +712,13 @@ impl Repo {
             }
             match from {
                 Some(old) if old == Some(id) => break,
-                None if id != landed && self.rebased_origin(id).await?.is_none() => break,
+                None if id != landed => match self.rebased_origin(id).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    // A row is there, so it is a server copy: go on.
+                    Err(Error::Encoding(_)) => self.note_damaged_origin(id, "review_requests"),
+                    Err(e) => return Err(e),
+                },
                 _ => {}
             }
             out.push(id);
