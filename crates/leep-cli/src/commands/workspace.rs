@@ -142,6 +142,15 @@ fn list_of(origin: &Path) -> Result<List> {
     Ok(read_json(&origin.join(DIR).join(LIST_FILE))?.unwrap_or_default())
 }
 
+/// How many other working copies are linked with the one at `root`: the
+/// workspaces it lists, and its origin if it is a workspace. Each keeps the
+/// server it recorded when `leep config server` moves this one.
+pub fn linked_count(root: &Path) -> usize {
+    let listed = list_of(root).map_or(0, |l| l.workspaces.len());
+    let origin = usize::from(matches!(link_of(root), Ok(Some(_))));
+    listed + origin
+}
+
 fn save_list(origin: &Path, list: &List) -> Result<()> {
     atomic_write(
         &origin.join(DIR).join(LIST_FILE),

@@ -306,8 +306,9 @@ fn off_says_when_an_outer_mark_still_guards() {
 #[test]
 fn no_request_skips_the_private_check() {
     let allowed: &[(&str, &str, usize)] = &[
-        // `send` and `send_once` themselves, after `guard`.
-        ("client.rs", ".execute(", 2),
+        // `send`, `send_once` and `probe_changeset` (`leep config
+        // server`), each after `guard`.
+        ("client.rs", ".execute(", 3),
         // GitHub's device flow and the two Leep writes, which call
         // `check_request` first, and `GET /v1/auth/config`.
         ("auth_device.rs", ".send()", 5),
